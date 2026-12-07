@@ -77,6 +77,22 @@ template <detail::parsed_integer t_type>
     return value;
 }
 
+// Parse a complete, finite decimal floating-point value without trimming.
+template <std::floating_point number_type>
+    requires std::same_as<number_type, std::remove_cv_t<number_type>>
+[[nodiscard]] std::optional<number_type> parse_finite_float(std::string_view text) noexcept {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    number_type value{};
+    const auto* last = text.data() + text.size();
+    const auto [end, error] = std::from_chars(text.data(), last, value, std::chars_format::general);
+    if (error != std::errc{} || end != last || !std::isfinite(value)) {
+        return std::nullopt;
+    }
+    return value;
+}
+
 // The single saturating addition for sizes, counters and durations: the sum,
 // or the type's maximum when the sum would wrap.
 template <std::unsigned_integral value_type>

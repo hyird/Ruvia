@@ -543,7 +543,7 @@ ruvia-web 另有基于同一机制的强类型，见 [ruvia-web](ruvia-web.md)�
 ### 4.3 `"ruvia/decimal_text.h"`
 <a id="api-decimal-text-h"></a>
 
-通用十进制文本原语（不限于 HTTP）：严格整数解析、饱和解析与加法、整数与浮点格式化。全部为头内模板或 `constexpr`/`inline` 函数。源码：[`ruvia-http/include/ruvia/decimal_text.h`](../ruvia-http/include/ruvia/decimal_text.h)
+通用十进制文本原语（不限于 HTTP）：严格整数与有限浮点解析、饱和解析与加法、整数与浮点格式化。全部为头内模板或 `constexpr`/`inline` 函数。源码：[`ruvia-http/include/ruvia/decimal_text.h`](../ruvia-http/include/ruvia/decimal_text.h)
 
 #### 4.3.1 自由函数与常量
 
@@ -551,6 +551,10 @@ ruvia-web 另有基于同一机制的强类型，见 [ruvia-web](ruvia-web.md)�
 namespace ruvia {
 template </* std::integral，且不是 bool、char、wchar_t、char8_t、char16_t、char32_t */ t_type>
 [[nodiscard]] constexpr std::optional<t_type> parse_integer(std::string_view text) noexcept;
+
+template <std::floating_point number_type>
+    requires std::same_as<number_type, std::remove_cv_t<number_type>>
+[[nodiscard]] std::optional<number_type> parse_finite_float(std::string_view text) noexcept;
 
 template <std::unsigned_integral value_type>
 [[nodiscard]] constexpr value_type saturating_add(value_type left, value_type right) noexcept;
@@ -580,6 +584,7 @@ void append_finite_number(std::string& output, number_type value, const char* fi
 | 符号 | 语义 |
 | --- | --- |
 | `parse_integer<T>(text)` | 唯一严格十进制整数解析（基于 `std::from_chars`，基数 10）。空输入、空白、前导 `+`、尾随字符或越界返回 `std::nullopt`；前导 `-` 仅对有符号类型有效，因此无符号结果恰为 `1*DIGIT`。`T` 不得是 `bool` 或字符类型。 |
+| `parse_finite_float<T>(text)` | 解析完整的十进制浮点数，支持科学计数法。空输入、空白、前导 `+`、尾随字符、超出 `T` 的可表示范围、NaN 或无穷大均返回 `std::nullopt`。 |
 | `saturating_add(left, right)` | 无符号整数唯一饱和加法：返回和，若回绕则返回该类型最大值。 |
 | `accumulate_decimal_digit(value, digit, maximum)` | 把一位十进制数字 `digit`（0–9）追加到 `value` 末尾（`value * 10 + digit`），结果饱和到 `maximum`。前置条件：`value <= maximum`。供无法一次拿到整段数字的流式解析器逐位调用。 |
 | `parse_saturating_decimal(digits, maximum)` | 解析溢出时钳制到上界的 `1*DIGIT` 字段（delta-seconds、`Max-Forwards`、字节范围位置等）：空输入或任一非数字字节返回 `std::nullopt`，否则返回饱和到 `maximum` 的值。 |

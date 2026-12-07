@@ -190,12 +190,15 @@ std::filesystem::path write_temp_env(const std::filesystem::path& directory, std
 
 TEST(Ruvia, dotenv_typed_lookup_does_not_hide_invalid_values) {
     const ruvia::test::scoped_temp_directory directory("ruvia_dotenv_typed");
-    const auto path = write_temp_env(directory.path(), "ruvia_dotenv_typed.env", "PORT=8080\nBAD_PORT=not-a-port\nENABLED=maybe\nBAD_DOUBLE=nan\nBAD_INF=inf\n");
+    const auto path = write_temp_env(directory.path(), "ruvia_dotenv_typed.env", "PORT=8080\nBAD_PORT=not-a-port\nENABLED=maybe\nREAL=-1.25e1\nBAD_DOUBLE=nan\nBAD_INF=inf\nBAD_SUFFIX=1.25x\nBAD_RANGE=1e400\n");
     ruvia::env env;
     env.load_dotenv(path);
 
     EXPECT_TRUE(!env.get<std::uint16_t>("MISSING").has_value());
     EXPECT_EQ(env.get<std::uint16_t>("PORT").value_or(0), std::uint16_t{8080});
+    EXPECT_EQ(env.get<float>("REAL"), -12.5F);
+    EXPECT_THROW((void)env.get<double>("BAD_SUFFIX"), std::invalid_argument);
+    EXPECT_THROW((void)env.get<double>("BAD_RANGE"), std::invalid_argument);
     EXPECT_TRUE(!env.empty());
 
     bool bad_port_threw = false;

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <charconv>
-#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +16,7 @@
 #include <utility>
 
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/utf8.h"
 
 namespace ruvia {
@@ -33,13 +33,7 @@ template <std::floating_point t_type>
     if (!nonzero_significand) {
         return validated.starts_with('-') ? -t_type{0} : t_type{0};
     }
-    t_type value = 0;
-    const auto* end = validated.data() + validated.size();
-    const auto converted = std::from_chars(validated.data(), end, value, std::chars_format::general);
-    if (converted.ec != std::errc{} || converted.ptr != end) {
-        return std::nullopt;
-    }
-    return value;
+    return parse_finite_float<t_type>(validated);
 }
 
 template <std::floating_point t_type = double>
@@ -449,7 +443,7 @@ template <typename number_t_type>
     const auto number = input.substr(0, token.length_);
     if constexpr (std::is_floating_point_v<number_t_type>) {
         const auto parsed_value = detail::convert_decimal_number<number_t_type>(number, token.nonzero_significand_);
-        if (!parsed_value || !std::isfinite(*parsed_value)) {
+        if (!parsed_value) {
             return false;
         }
         value = *parsed_value;

@@ -1,7 +1,6 @@
 #pragma once
 
-#include <charconv>
-#include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -10,7 +9,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <type_traits>
 #include <variant>
 
@@ -100,9 +98,6 @@ private:
     template <typename t_type>
     [[nodiscard]] static std::optional<std::remove_cvref_t<t_type>> parse_typed_value(std::string_view value) noexcept;
 
-    template <typename t_type>
-    [[nodiscard]] static std::optional<t_type> parse_arithmetic_value(std::string_view value) noexcept;
-
     template <typename>
     static constexpr bool unsupported_typed_env_value = false;
 
@@ -147,27 +142,10 @@ std::optional<std::remove_cvref_t<t_type>> env::parse_typed_value(std::string_vi
     } else if constexpr (detail::parsed_integer<value_type>) {
         return parse_integer<value_type>(value);
     } else if constexpr (std::is_floating_point_v<value_type>) {
-        return parse_arithmetic_value<value_type>(value);
+        return parse_finite_float<value_type>(value);
     } else {
         static_assert(unsupported_typed_env_value<value_type>, "env::get<T>() supports string_view, bool, integral, and floating-point values");
     }
-}
-
-template <typename t_type>
-std::optional<t_type> env::parse_arithmetic_value(std::string_view value) noexcept {
-    if (value.empty()) {
-        return std::nullopt;
-    }
-
-    t_type parsed_value{};
-    const auto* first = value.data();
-    const auto* last = value.data() + value.size();
-    const auto [ptr, ec] = std::from_chars(first, last, parsed_value);
-    if (ec != std::errc{} || ptr != last || !std::isfinite(parsed_value)) {
-        return std::nullopt;
-    }
-
-    return parsed_value;
 }
 
 }  // namespace ruvia

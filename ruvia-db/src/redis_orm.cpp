@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +11,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -184,7 +182,7 @@ using node_kind = redis_predicate_node::kind_type;
 }
 
 void require_redis_exact_number(double value) {
-    if (!std::isfinite(value) || std::fabs(value) > redis_max_exact_integer) {
+    if (!(std::fabs(value) <= redis_max_exact_integer)) {
         throw_inexact_redis_number();
     }
 }
@@ -659,12 +657,11 @@ private:
 // Written values are our own encodings of numeric columns, so this only
 // enforces the exact range RediSearch can index.
 void require_exact_numeric_text(std::string_view value) {
-    double number = 0.0;
-    const auto parsed_value = std::from_chars(value.data(), value.data() + value.size(), number, std::chars_format::general);
-    if (parsed_value.ec != std::errc{} || parsed_value.ptr != value.data() + value.size()) {
+    const auto number = parse_finite_float<double>(value);
+    if (!number) {
         throw_inexact_redis_number();
     }
-    require_redis_exact_number(number);
+    require_redis_exact_number(*number);
 }
 
 void append_hex_tag_resp_bulk(std::string& output, std::string_view value) {
