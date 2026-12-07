@@ -77,7 +77,7 @@ public:
         }
         const auto first_use_index = find_first_use(hash);
         if (!first_use_index.has_value() && !prepare_immediately) {
-            remember(hash);
+            record_first_use(hash);
             return {std::nullopt, false, std::nullopt, hash};
         }
         if (!may_insert) {
@@ -130,7 +130,7 @@ public:
         }
         entry_index_.insert(index, hash);
         if (first_use_index.has_value()) {
-            clear_first_use(*first_use_index, hash);
+            clear_first_use(*first_use_index);
         }
         ++generation_;
         return {entry_ref{index, next_generation}, true, std::move(evicted), hash};
@@ -164,8 +164,8 @@ public:
             return entries_[index].hash_;
         });
         found->generation_ = 0;
-        if (use_again) {
-            remember(old_hash);
+        if (use_again && !find_first_use(old_hash).has_value()) {
+            record_first_use(old_hash);
         }
         return std::move(found->payload_);
     }
@@ -285,22 +285,18 @@ private:
         });
     }
 
-    void clear_first_use(std::size_t position, std::size_t hash) noexcept {
-        first_use_index_.erase(position, hash, [this](std::size_t stored) noexcept {
+    void clear_first_use(std::size_t position) noexcept {
+        first_use_index_.erase(position, first_uses_[position], [this](std::size_t stored) noexcept {
             return first_uses_[stored];
         });
         first_uses_[position] = 0;
     }
 
-    void remember(std::size_t hash) noexcept {
-        if (find_first_use(hash).has_value()) {
-            return;
-        }
+    // The caller has already established that this hash is absent.
+    void record_first_use(std::size_t hash) noexcept {
         const auto position = next_first_use_;
         if (first_uses_[position] != 0) {
-            first_use_index_.erase(position, first_uses_[position], [this](std::size_t stored) noexcept {
-                return first_uses_[stored];
-            });
+            clear_first_use(position);
         }
         first_uses_[position] = hash;
         first_use_index_.insert(position, hash);
