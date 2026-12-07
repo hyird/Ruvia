@@ -99,7 +99,7 @@ document_root_publisher::~document_root_publisher() = default;
 
 document_root_publisher::mailbox::~mailbox() {
     // The graph has joined every worker before destroying the mailbox host.
-    const publication_owner superseded(pending_.exchange(nullptr, std::memory_order_acq_rel));
+    const generation_owner superseded(pending_.exchange(nullptr, std::memory_order_acq_rel));
 }
 
 document_root_publisher::mailbox& document_root_publisher::register_worker() noexcept {
@@ -115,19 +115,19 @@ void document_root_publisher::record_failure(std::exception_ptr failure) noexcep
 }
 
 void document_root_publisher::publish(document_root_snapshot snapshot) {
-    std::vector<publication_owner> publication;
+    std::vector<generation_owner> publication;
     publication.reserve(mailboxes_.size());
     for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
-        publication.push_back(std::make_unique<document_root_snapshot>(snapshot));
+        publication.push_back(std::make_unique<document_root_generation>(snapshot));
     }
     // Every allocation has succeeded before any worker can see this snapshot.
     commit_publication(std::move(snapshot), publication);
 }
 
-void document_root_publisher::commit_publication(document_root_snapshot snapshot, std::vector<publication_owner>& publication) noexcept {
+void document_root_publisher::commit_publication(document_root_snapshot snapshot, std::vector<generation_owner>& publication) noexcept {
     current_.swap(snapshot);
     for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
-        publication_owner superseded(mailboxes_[i].pending_.exchange(publication[i].release(), std::memory_order_acq_rel));
+        const generation_owner superseded(mailboxes_[i].pending_.exchange(publication[i].release(), std::memory_order_acq_rel));
     }
     // Unread nodes are reclaimed by the next publish; adopted snapshots live
     // only as long as a worker's current generation or request leases need them.
@@ -222,17 +222,13 @@ void static_root_runtime::adopt_published() {
     if (pending_ == nullptr) {
         return;
     }
-    // The exchanged node is exclusively ours, so copying its shared_ptr cannot
-    // race the publisher reclaiming or replacing the source object.
-    auto next = std::make_unique<document_root_generation>(*pending_);
     if (current_->leased()) {
         // If vector growth fails both current_ and pending_ remain owned here;
         // adoption retries next interval, or skips to a newer mailbox node.
         retired_.push_back(std::move(current_));
     }
-    current_ = std::move(next);
+    current_ = std::move(pending_);
     options_.document_root_.publish(*current_);
-    pending_.reset();
 }
 
 task<void> static_root_runtime::refresh(stop_token stop) {

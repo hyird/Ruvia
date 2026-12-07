@@ -58,17 +58,17 @@ public:
 private:
     friend class static_root_runtime;
 
-    using publication_owner = std::unique_ptr<document_root_snapshot>;
+    using generation_owner = std::unique_ptr<document_root_generation>;
 
     struct mailbox final {
         ~mailbox();
 
-        // Exchange transfers exclusive ownership of the node, not a borrowed
-        // shared_ptr source. Exactly one exchanging thread reclaims each node.
-        std::atomic<document_root_snapshot*> pending_{nullptr};
+        // The generation is unleased until a worker takes it. An exchange
+        // transfers exclusive ownership to the worker or to the reclaimer.
+        std::atomic<document_root_generation*> pending_{nullptr};
     };
 
-    static_assert(std::atomic<document_root_snapshot*>::is_always_lock_free);
+    static_assert(std::atomic<document_root_generation*>::is_always_lock_free);
 
     // The coordinator registers every worker before starting any of them.
     // The fixed mailbox storage then outlives all workers and joined tasks.
@@ -76,7 +76,7 @@ private:
     [[nodiscard]] mailbox& register_worker() noexcept;
 
     void publish(document_root_snapshot snapshot);
-    void commit_publication(document_root_snapshot snapshot, std::vector<publication_owner>& publication) noexcept;
+    void commit_publication(document_root_snapshot snapshot, std::vector<generation_owner>& publication) noexcept;
 
     // The configured path, not the snapshot's canonical one: a refresh must
     // re-resolve symlinks so a retargeted root (atomic deploy) is followed.
@@ -112,7 +112,7 @@ public:
     [[nodiscard]] task<void> refresh(stop_token stop = {});
 
 private:
-    using generation_owner = std::unique_ptr<document_root_generation>;
+    using generation_owner = document_root_publisher::generation_owner;
 
     void adopt_published();
 
@@ -121,9 +121,9 @@ private:
     document_root_publisher::mailbox* mailbox_;
     const worker_ref& worker_;
     const http_server_worker_state& state_;
-    // Retained locally if preparing a worker generation fails; a later
-    // publication supersedes it instead of accumulating missed snapshots.
-    document_root_publisher::publication_owner pending_;
+    // Retained if retirement cannot reserve space for the leased generation;
+    // a later publication may supersede it.
+    generation_owner pending_;
     generation_owner current_;
     std::vector<generation_owner> retired_;
     const bool refreshes_;
