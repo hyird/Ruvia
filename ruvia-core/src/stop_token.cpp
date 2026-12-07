@@ -7,6 +7,7 @@
 #include <span>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace ruvia {
 
@@ -131,24 +132,49 @@ namespace {
     return true;
 }
 
-[[nodiscard]] std::size_t extra_parent_count(std::span<const stop_token> parents) noexcept {
-    if (parents.size() <= 2) {
-        return 0;
-    }
-    std::size_t count = 0;
-    for (std::size_t index = 0; index != parents.size(); ++index) {
-        if (parents[index].stop_requested()) {
-            return 0;
-        }
-        count += unique_parent(parents, index);
-    }
-    return count > 2 ? count - 2 : 0;
-}
-
 }  // namespace
 
-stop_group::stop_group(std::span<const stop_token> parents) :
-    extra_parents_(extra_parent_count(parents)) {
+stop_group::stop_group(std::span<const stop_token> parents) {
+    const stop_token* first = nullptr;
+    const stop_token* second = nullptr;
+    while (!parents.empty()) {
+        const auto& parent = parents.front();
+        parents = parents.subspan(1);
+        if (parent.stop_requested()) {
+            output_ = parent;
+            return;
+        }
+        if (!parent.stoppable() || (first != nullptr && parent == *first)) {
+            continue;
+        }
+        if (first != nullptr) {
+            second = &parent;
+            break;
+        }
+        first = &parent;
+    }
+    if (second == nullptr) {
+        if (first != nullptr) {
+            output_ = *first;
+        }
+        return;
+    }
+
+    const auto is_extra_parent = [first, second, parents](std::size_t index) noexcept {
+        return parents[index] != *first && parents[index] != *second && unique_parent(parents, index);
+    };
+    std::size_t extra_count = 0;
+    for (std::size_t index = 0; index != parents.size(); ++index) {
+        if (parents[index].stop_requested()) {
+            output_ = parents[index];
+            return;
+        }
+        extra_count += is_extra_parent(index);
+    }
+    if (extra_count != 0) {
+        extra_parents_ = std::vector<stop_registration>(extra_count);
+    }
+
     // Capture the state, never this: downstream callbacks may destroy the
     // group, including the parent registration currently invoking us.
     const auto register_parent = [this](const stop_token& parent, stop_registration& registration) {
@@ -156,49 +182,18 @@ stop_group::stop_group(std::span<const stop_token> parents) :
             state->request_stop();
         });
     };
-    if (!extra_parents_.empty()) {
-        source_.emplace();
-        output_ = source_->token();
-        std::size_t slot = 0;
-        for (std::size_t index = 0; index != parents.size(); ++index) {
-            if (!unique_parent(parents, index)) {
-                continue;
-            }
-            if (slot < parents_.size()) {
-                register_parent(parents[index], parents_[slot]);
-            } else {
-                register_parent(parents[index], extra_parents_[slot - parents_.size()]);
-            }
-            ++slot;
-        }
-        return;
-    }
-    const stop_token* first = nullptr;
-    const stop_token* second = nullptr;
-    for (std::size_t index = 0; index != parents.size(); ++index) {
-        if (parents[index].stop_requested()) {
-            output_ = parents[index];
-            return;
-        }
-        if (unique_parent(parents, index)) {
-            if (first == nullptr) {
-                first = &parents[index];
-            } else {
-                second = &parents[index];
-            }
-        }
-    }
-    if (first == nullptr) {
-        return;
-    }
-    if (second == nullptr) {
-        output_ = *first;
-        return;
-    }
     source_.emplace();
     output_ = source_->token();
     register_parent(*first, parents_[0]);
     register_parent(*second, parents_[1]);
+    if (extra_count != 0) {
+        std::size_t slot = 0;
+        for (std::size_t index = 0; index != parents.size(); ++index) {
+            if (is_extra_parent(index)) {
+                register_parent(parents[index], extra_parents_[slot++]);
+            }
+        }
+    }
 }
 
 }  // namespace ruvia

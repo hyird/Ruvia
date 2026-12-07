@@ -737,11 +737,13 @@ TEST(Ruvia, stop_group_concurrent_parents_notify_each_registration_once) {
 TEST(Ruvia, stop_group_supports_many_parents_and_merges_duplicate_notifications) {
     for (std::size_t selected = 0; selected != 8; ++selected) {
         std::array<ruvia::stop_source, 8> sources;
-        std::array<ruvia::stop_token, 9> tokens;
+        std::array<ruvia::stop_token, 12> tokens;
         for (std::size_t index = 0; index != sources.size(); ++index) {
-            tokens[index] = sources[index].token();
+            tokens[index + 2] = sources[index].token();
         }
-        tokens.back() = tokens.front();
+        tokens[1] = tokens[2];
+        tokens[10] = tokens[3];
+        tokens[11] = tokens[6];
         ruvia::stop_group group{tokens};
         int calls = 0;
         auto registration = group.token().register_callback([&calls] {
@@ -781,6 +783,7 @@ TEST(Ruvia, stop_group_rebinding_to_a_pre_stopped_parent_runs_immediately) {
     ruvia::stop_group live{first.token(), second.token(), third.token()};
     stopped.request_stop();
     ruvia::stop_group already_stopped{first.token(), second.token(), third.token(), stopped.token()};
+    EXPECT_EQ(already_stopped.token(), stopped.token());
     ruvia::stop_registration registration;
     int live_calls = 0;
     int stopped_calls = 0;
