@@ -196,9 +196,8 @@ public:
         bool building_trailers_{false};
         bool received_head_{false};
         detail::http_request_continue_gate request_continue_gate_;
-        bool connect_{false};
         bool tunnel_active_{false};
-        bool websocket_{false};
+        bool websocket_requested_{false};
         // Server: the head is an RFC 9220 WebSocket bootstrap that left the
         // stream open and declared no content.
         bool websocket_bootstrap_{false};
@@ -216,6 +215,9 @@ public:
         // event names the stream.
         bool unprocessed_{false};
 
+        [[nodiscard]] bool is_connect_request() const noexcept {
+            return request_method_ == http_known_method::connect;
+        }
         [[nodiscard]] bool head_submitted() const noexcept {
             return send_phase_ != send_phase::head_pending;
         }

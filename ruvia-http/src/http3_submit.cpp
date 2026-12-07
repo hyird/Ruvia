@@ -152,7 +152,7 @@ std::optional<http_response_head_error> http3_connection::impl::response_head_ad
     if (stream == nullptr || stream->write_aborted_) {
         return http_response_head_error::closed;
     }
-    if (!stream->received_head_ || stream->head_submitted() || (final_status.has_value() && final_status->is_successful() && stream->connect_)) {
+    if (!stream->received_head_ || stream->head_submitted() || (final_status.has_value() && final_status->is_successful() && stream->is_connect_request())) {
         return http_response_head_error::invalid_state;
     }
     return std::nullopt;
@@ -213,7 +213,7 @@ tl::expected<http3_connection::impl::stream_state*, http_finish_status> http3_co
     if (stream == nullptr) {
         return tl::unexpected(http_finish_status::closed);
     }
-    if (role_ == http_connection_role::client && !stream->connect_) {
+    if (role_ == http_connection_role::client && !stream->is_connect_request()) {
         if (stream->request_continue_gate_.pending()) {
             throw std::logic_error("HTTP/3 stream is awaiting 100-continue");
         }
@@ -303,7 +303,6 @@ http_submit_status http3_connection::impl::submit_connect_request(std::int64_t s
     if (status == http_submit_status::accepted) {
         auto& stream = *find_stream(stream_id);
         stream.request_method_ = http_known_method::connect;
-        stream.connect_ = true;
         stream.local_content_.begin_forbidden();
     }
     return status;
@@ -328,8 +327,6 @@ http_submit_status http3_connection::impl::submit_extended_connect_request(std::
     if (status == http_submit_status::accepted) {
         auto& stream = *find_stream(stream_id);
         stream.request_method_ = http_known_method::connect;
-        stream.connect_ = true;
-        stream.websocket_ = *protocol == "websocket";
         stream.local_content_.begin_forbidden();
     }
     return status;
@@ -387,7 +384,7 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
     if (stream == nullptr) {
         return {.status_ = http_data_submit_status::closed};
     }
-    if (impl_->role_ == http_connection_role::client && !stream->connect_) {
+    if (impl_->role_ == http_connection_role::client && !stream->is_connect_request()) {
         if (stream->request_continue_gate_.pending()) {
             return {.status_ = http_data_submit_status::expectation_pending};
         }
@@ -605,7 +602,7 @@ http_submit_status http3_connection::submit_connect_response_head(http_stream_id
         return *error == http_response_head_error::closed ? http_submit_status::closed : http_submit_status::invalid_state;
     }
     const auto* stream = impl_->find_stream(*native_id);
-    if (!stream->received_head_ || !stream->connect_) {
+    if (!stream->received_head_ || !stream->is_connect_request()) {
         return http_submit_status::invalid_state;
     }
     if (!detail::is_valid_http_binary_connect_response_head(response) || detail::http_binary_final_response_control_plan(response).has_value()) {
@@ -642,7 +639,7 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
         return tl::unexpected(*error);
     }
     const auto* stream = impl_->find_stream(*native_id);
-    if (!stream->received_head_ || !stream->connect_ || !stream->websocket_ || !validation.has_value()) {
+    if (!stream->received_head_ || !stream->websocket_requested_ || !validation.has_value()) {
         return tl::unexpected(http_response_head_error::invalid_state);
     }
     const auto subprotocol = detail::choose_websocket_subprotocol(request, options.supported_subprotocols_);

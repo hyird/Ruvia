@@ -124,7 +124,7 @@ bool http3_connection::impl::validate_received_response_trailers(stream_state& s
 }
 
 bool http3_connection::impl::validate_received_request_trailers(stream_state& stream, const std::vector<http_header>& fields) noexcept {
-    if (!stream.received_head_ || stream.connect_ || fields.size() > max_http_header_fields) {
+    if (!stream.received_head_ || stream.is_connect_request() || fields.size() > max_http_header_fields) {
         return false;
     }
     for (const auto& field : fields) {
@@ -341,12 +341,6 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
                 .value_offset_ = value_offset,
                 .value_size_ = static_cast<std::uint32_t>(value_view.size()),
             });
-            if (name_view == ":method") {
-                stream->request_method_ = classify_http_method(value_view);
-                stream->connect_ = value_view == "CONNECT";
-            } else if (name_view == ":protocol") {
-                stream->websocket_ = http_canonical_extended_connect_protocol(value_view) == "websocket";
-            }
             return;
         }
         stream->building_fields_->emplace_back(name_view, value_view);
@@ -388,10 +382,12 @@ void http3_connection::impl::receive_request_head_section(std::int64_t stream_id
         return;
     }
     ++received_stream_progress_;
-    stream.tunnel_active_ = head->connect();
+    stream.request_method_ = classify_http_method(head->method());
+    stream.tunnel_active_ = stream.is_connect_request();
+    stream.websocket_requested_ = http_canonical_extended_connect_protocol(head->protocol()) == "websocket";
     // RFC 9220 uses the extended CONNECT request in place of the HTTP/1
     // key exchange.
-    stream.websocket_bootstrap_ = head->connect() && http_canonical_extended_connect_protocol(head->protocol()) == "websocket" && !head->stream_ended() && (!head->declared_content_length().has_value() || *head->declared_content_length() == 0);
+    stream.websocket_bootstrap_ = stream.websocket_requested_ && !head->stream_ended();
     publish(http3_request_head_event(std::move(*head)));
 }
 
