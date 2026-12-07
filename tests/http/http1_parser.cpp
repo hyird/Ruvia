@@ -1314,13 +1314,15 @@ TEST(Ruvia, http1_parse_caps_header_field_count) {
     // answer one field past it with 431.
     for (const std::size_t excess : {std::size_t{0}, std::size_t{1}}) {
         const auto field_count = ruvia::max_http_header_fields + excess;
-        std::string request = "GET / HTTP/1.1\r\nHost: x\r\n";
-        std::vector<ruvia::http_header_view> fields{{"Host", "x"}};
+        std::string request = "GET / HTTP/1.1\r\n";
+        std::vector<ruvia::http_header_view> fields;
+        fields.reserve(field_count);
         for (std::size_t index = 1; index < field_count; ++index) {
             request.append("X:a\r\n");
             fields.emplace_back("X", "a");
         }
-        request.append("\r\n");
+        request.append("Host: x\r\n\r\n");
+        fields.emplace_back("Host", "x");
         const auto result_value = parse_http1_request_message(request);
         const auto constructed = ruvia::make_http_request("GET", "/", fields, {});
         if (excess == 0) {
@@ -1328,6 +1330,7 @@ TEST(Ruvia, http1_parse_caps_header_field_count) {
             EXPECT_EQ(result_value.state_.request().headers().size(), field_count);
             ASSERT_TRUE(constructed.has_value());
             EXPECT_EQ(constructed->headers().size(), field_count);
+            EXPECT_EQ(constructed->header("host"), "x");
         } else {
             EXPECT_TRUE(is_failure(result_value, http_parse_error::header_too_large));
             EXPECT_TRUE(!constructed && constructed.error() == http_parse_error::header_too_large);

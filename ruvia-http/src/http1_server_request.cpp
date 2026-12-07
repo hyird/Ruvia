@@ -411,8 +411,9 @@ namespace {
     // resolving to one of their lines.
     http_field_section_budget budget;
     detail::request_field_state fields(binary_framing ? detail::request_field_framing::binary : detail::request_field_framing::http1);
-    static constexpr std::size_t inline_kind_capacity = 32;
-    std::array<detail::http_field_kind, inline_kind_capacity> inline_kinds{};
+    // A successful budget charge grants a slot. Only initialized slots reach
+    // the commit pass, after every field has been validated.
+    std::array<detail::http_field_kind, max_http_header_fields> kinds;
     for (std::size_t i = 0; i < headers.size(); ++i) {
         const auto& header = headers[i];
         if (!is_valid_http_header_name(header.name()) || !is_valid_http_header_value(header.value())) {
@@ -422,9 +423,7 @@ namespace {
             return tl::unexpected(http_parse_error::header_too_large);
         }
         const auto kind = detail::classify_http_field(header.name());
-        if (i < inline_kind_capacity) {
-            inline_kinds[i] = kind;
-        }
+        kinds[i] = kind;
         if (detail::validate_request_field(kind, header.value(), http_field_list_role::recipient, fields) != detail::request_field_status::ok) {
             return tl::unexpected(kind == detail::http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header);
         }
@@ -440,7 +439,7 @@ namespace {
     http_request_access::reserve_headers(request, headers.size());
     for (std::size_t i = 0; i < headers.size(); ++i) {
         auto field = headers[i];
-        const auto kind = i < inline_kind_capacity ? inline_kinds[i] : detail::classify_http_field(field.name());
+        const auto kind = kinds[i];
         if (kind == detail::http_field_kind::host && rebind_host) {
             field = http_header_view{field.name(), target_view.authority_};
         }

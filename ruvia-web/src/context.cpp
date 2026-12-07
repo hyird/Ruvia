@@ -682,22 +682,25 @@ task<dispatch_response> context::dispatch(dispatch_options options) & {
 }
 
 task<dispatch_response> context::dispatch_task(std::string method, std::string target, std::string body_storage, std::vector<http_header> headers, ::ruvia::stop_token stop_token_value) {
-    const std::string_view body = body_storage;
     std::array<char, max_decimal_size> content_length_text;
-    const auto content_length = format_decimal(content_length_text, body.size());
-    detail::inline_http_header_views<16> active_headers(2U + headers.size());
-    active_headers.push_back(http_header_view("Host", "localhost"));
-    for (const auto& header : headers) {
-        active_headers.push_back(http_header_view(header.name(), header.value()));
-    }
-    active_headers.push_back(http_header_view("Content-Length", content_length));
-    const auto parsed = make_http_request({
-        .method_ = method,
-        .target_ = target,
-        .headers_ = active_headers.view(),
-        .body_ = std::as_bytes(std::span(body.data(), body.size())),
-        .request_target_policy_ = runtime_services().request_target_policy(),
-    });
+    const auto parsed = [&] {
+        const std::string_view body = body_storage;
+        const auto content_length = format_decimal(content_length_text, body.size());
+        detail::inline_http_header_views<16> active_headers(2U + headers.size());
+        active_headers.push_back(http_header_view("Host", "localhost"));
+        for (const auto& header : headers) {
+            active_headers.push_back(http_header_view(header.name(), header.value()));
+        }
+        active_headers.push_back(http_header_view("Content-Length", content_length));
+        // The parsed request stores its own descriptors but borrows the bytes.
+        return make_http_request({
+            .method_ = method,
+            .target_ = target,
+            .headers_ = active_headers.view(),
+            .body_ = std::as_bytes(std::span(body.data(), body.size())),
+            .request_target_policy_ = runtime_services().request_target_policy(),
+        });
+    }();
     if (!parsed) {
         throw std::invalid_argument("invalid subrequest");
     }

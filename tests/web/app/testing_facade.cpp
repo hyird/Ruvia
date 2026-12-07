@@ -594,7 +594,9 @@ private:
             } catch (const std::invalid_argument&) {
             }
         }
-        const ruvia::http_header_view encoding_headers[] = {{"Accept-Encoding", "identity;q=0"}};
+        std::array<ruvia::http_header_view, 17> encoding_headers;
+        encoding_headers.fill({"X-Test-Field", "present"});
+        encoding_headers.back() = {"Accept-Encoding", "identity;q=0"};
         const auto not_acceptable = co_await c.dispatch({
             .method_ = "GET",
             .target_ = "/t/hello",
