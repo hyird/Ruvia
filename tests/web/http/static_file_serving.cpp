@@ -813,6 +813,11 @@ TEST(Ruvia, static_selected_encodings_revalidate_only_their_own_representation) 
     ASSERT_TRUE((std::ofstream(path, std::ios::binary) << plain).good());
     ASSERT_TRUE((std::ofstream(sidecar, std::ios::binary) << *encoded).good());
     fs::last_write_time(path, fs::last_write_time(sidecar) - std::chrono::hours(1));
+    // Surround the real gzip variant and the absent brotli variant with
+    // similarly named entries in a large enough index to use binary lookup.
+    for (const char* decoy : {"a.txt", "asset-.txt", "asset.txt.b.txt", "asset.txt.br.txt", "asset.txt.g.txt", "asset.txt.gz.txt", "z.txt"}) {
+        ASSERT_TRUE((std::ofstream(directory.path() / decoy, std::ios::binary) << "not a sidecar").good());
+    }
     const ruvia::static_root files(directory.path(), {.cache_control_ = "max-age=60"});
 
     decltype(auto) io = ruvia::test::new_test_io_context();

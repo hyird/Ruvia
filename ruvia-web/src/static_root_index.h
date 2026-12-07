@@ -430,7 +430,7 @@ public:
     [[nodiscard]] static bool has_directory_index(const static_root& root) noexcept;
     [[nodiscard]] static bool has_sidecars(const static_root& root) noexcept;
     [[nodiscard]] static std::optional<static_root_entry_view> find(const static_root& root, std::string_view relative_path) noexcept;
-    [[nodiscard]] static std::optional<static_root_entry_view> find_variant(const static_root& root, std::string_view relative_path) noexcept;
+    [[nodiscard]] static std::optional<static_root_entry_view> find_indexed(const static_root& root, std::string_view relative_path, std::string_view suffix = {}) noexcept;
     [[nodiscard]] static bool is_indexed_directory(const static_root& root, std::string_view relative_path) noexcept;
     // Resolves a decoded relative file path the way a static file response
     // does: normalizes it, falls back to the directory index file, and leaves
@@ -457,24 +457,34 @@ public:
 // Above this many entries an index lookup binary-searches instead of scanning.
 inline constexpr std::size_t static_root_linear_lookup_limit = 8;
 
-// Looks a key up in an index vector sorted by `projection` (a string_view of
-// each entry): a short vector is scanned, a longer one binary-searched.
+// Lookup key followed by suffix in the byte-sorted index without assembling
+// the two pieces. Small indexes still use an equality scan.
 template <typename entry_type, typename projection_type>
-[[nodiscard]] const entry_type* find_static_index_entry(const std::vector<entry_type>& entries, std::string_view key, projection_type projection) noexcept {
+[[nodiscard]] const entry_type* find_static_index_entry(const std::vector<entry_type>& entries, std::string_view key, projection_type projection, std::string_view suffix = {}) noexcept {
+    const auto matches = [key, suffix](std::string_view indexed) noexcept {
+        if (suffix.empty()) {
+            return indexed == key;
+        }
+        return indexed.size() >= key.size() && indexed.size() - key.size() == suffix.size() && indexed.starts_with(key) && indexed.ends_with(suffix);
+    };
     if (entries.size() <= static_root_linear_lookup_limit) {
         for (const auto& entry : entries) {
-            if (projection(entry) == key) {
+            if (matches(projection(entry))) {
                 return &entry;
             }
         }
         return nullptr;
     }
 
-    const auto iter = std::ranges::lower_bound(entries, key, std::ranges::less{}, projection);
-    if (iter == entries.end() || projection(*iter) != key) {
-        return nullptr;
-    }
-    return &*iter;
+    const auto iter = std::ranges::partition_point(entries, [&](const entry_type& entry) noexcept {
+        const std::string_view indexed = projection(entry);
+        if (suffix.empty()) {
+            return indexed < key;
+        }
+        const auto prefix_order = indexed.substr(0, key.size()).compare(key);
+        return prefix_order != 0 ? prefix_order < 0 : indexed.substr(key.size()) < suffix;
+    });
+    return iter != entries.end() && matches(projection(*iter)) ? &*iter : nullptr;
 }
 
 // Precompressed sidecars (foo.js.br / .zst / .gz) in selection preference
