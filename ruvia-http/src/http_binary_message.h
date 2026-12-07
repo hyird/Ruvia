@@ -23,11 +23,13 @@
 #include "http_response_framing.h"
 #include "http_uri_syntax.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_content_plan.h"
+#include "ruvia/http_request_expectation.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
@@ -240,6 +242,59 @@ template <typename prepare_type>
     }
     return name;
 }
+
+// RFC 9110 §10.1.1: only 100 (or the caller's timeout) releases pending
+// content. A final response closes the gate only if the content still waits.
+class http_request_continue_gate final {
+public:
+    void begin(http_client_request_expectation expectation) noexcept {
+        state_ = expectation == http_client_request_expectation::continue_ ? state_type::awaiting_continue : state_type::open;
+    }
+
+    [[nodiscard]] bool open() const noexcept {
+        return state_ == state_type::open;
+    }
+
+    [[nodiscard]] bool pending() const noexcept {
+        return state_ == state_type::awaiting_continue;
+    }
+
+    [[nodiscard]] bool canceled() const noexcept {
+        return state_ == state_type::canceled;
+    }
+
+    [[nodiscard]] http_request_content_release_status release() noexcept {
+        if (!pending()) {
+            return http_request_content_release_status::not_pending;
+        }
+        state_ = state_type::open;
+        return http_request_content_release_status::released;
+    }
+
+    [[nodiscard]] std::optional<http_client_request_content_signal> on_informational(http_status_code status) noexcept {
+        if (status == http_status::continue_ && release() == http_request_content_release_status::released) {
+            return http_client_request_content_signal::continue_;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<http_client_request_content_signal> on_final() noexcept {
+        if (!pending()) {
+            return std::nullopt;
+        }
+        state_ = state_type::canceled;
+        return http_client_request_content_signal::exchange_complete;
+    }
+
+private:
+    enum class state_type : std::uint8_t {
+        open,
+        awaiting_continue,
+        canceled,
+    };
+
+    state_type state_{state_type::open};
+};
 
 // Local HTTP message content accounting is distinct from the peer-body accounting
 // stored on the same bidirectional stream. In particular, a server receives request

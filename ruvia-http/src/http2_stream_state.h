@@ -771,12 +771,6 @@ private:
     std::variant<phase_type, http2_connect_pending> state_{phase_type::not_connect};
 };
 
-enum class http2_local_request_content_gate : std::uint8_t {
-    open,
-    awaiting_continue,
-    canceled,
-};
-
 enum class http2_push_reservation : std::uint8_t { none,
     local,
     remote };
@@ -821,7 +815,7 @@ class http2_stream_state final {
     std::string cookie_;
     http2_header_list headers_;
     std::vector<http_header> trailers_;
-    http2_local_request_content_gate local_request_content_gate_{http2_local_request_content_gate::open};
+    http_request_continue_gate request_continue_gate_;
 
 public:
     explicit http2_stream_state(std::uint32_t stream_id) noexcept :
@@ -1008,32 +1002,8 @@ public:
         return local_send_.begin_request_content();
     }
 
-    void await_request_continue() noexcept {
-        local_request_content_gate_ = http2_local_request_content_gate::awaiting_continue;
-    }
-
-    [[nodiscard]] bool request_continue_pending() const noexcept {
-        return local_request_content_gate_ == http2_local_request_content_gate::awaiting_continue;
-    }
-
-    [[nodiscard]] bool release_request_continue() noexcept {
-        if (!request_continue_pending()) {
-            return false;
-        }
-        local_request_content_gate_ = http2_local_request_content_gate::open;
-        return true;
-    }
-
-    [[nodiscard]] bool cancel_pending_request_continue() noexcept {
-        if (!request_continue_pending()) {
-            return false;
-        }
-        local_request_content_gate_ = http2_local_request_content_gate::canceled;
-        return true;
-    }
-
-    [[nodiscard]] bool request_content_canceled() const noexcept {
-        return local_request_content_gate_ == http2_local_request_content_gate::canceled;
+    [[nodiscard]] http_request_continue_gate& request_continue_gate() & noexcept RUVIA_LIFETIMEBOUND {
+        return request_continue_gate_;
     }
 
     [[nodiscard]] bool begin_local_response_content() noexcept {

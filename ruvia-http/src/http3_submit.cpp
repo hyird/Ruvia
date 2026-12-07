@@ -214,10 +214,10 @@ tl::expected<http3_connection::impl::stream_state*, http_finish_status> http3_co
         return tl::unexpected(http_finish_status::closed);
     }
     if (role_ == http_connection_role::client && !stream->connect_) {
-        if (stream->continue_pending_) {
+        if (stream->request_continue_gate_.pending()) {
             throw std::logic_error("HTTP/3 stream is awaiting 100-continue");
         }
-        if (stream->request_content_canceled_) {
+        if (stream->request_continue_gate_.canceled()) {
             throw std::logic_error("HTTP/3 request content was canceled");
         }
     }
@@ -287,7 +287,7 @@ http_submit_status http3_connection::impl::submit_regular_request(std::int64_t s
     if (status == http_submit_status::accepted) {
         auto& stream = *find_stream(stream_id);
         stream.request_method_ = method;
-        stream.continue_pending_ = request.expectation_ == http_client_request_expectation::continue_;
+        stream.request_continue_gate_.begin(request.expectation_);
     }
     return status;
 }
@@ -388,10 +388,10 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
         return {.status_ = http_data_submit_status::closed};
     }
     if (impl_->role_ == http_connection_role::client && !stream->connect_) {
-        if (stream->continue_pending_) {
+        if (stream->request_continue_gate_.pending()) {
             return {.status_ = http_data_submit_status::expectation_pending};
         }
-        if (stream->request_content_canceled_) {
+        if (stream->request_continue_gate_.canceled()) {
             throw std::logic_error("HTTP/3 request content was canceled");
         }
     }
@@ -458,11 +458,10 @@ http_request_content_release_status http3_connection::release_request_content(ht
     if (stream == nullptr || stream->write_aborted_) {
         return http_request_content_release_status::closed;
     }
-    if (impl_->role_ != http_connection_role::client || !stream->continue_pending_) {
+    if (impl_->role_ != http_connection_role::client) {
         return http_request_content_release_status::not_pending;
     }
-    stream->continue_pending_ = false;
-    return http_request_content_release_status::released;
+    return stream->request_continue_gate_.release();
 }
 
 std::size_t http3_connection::unacknowledged_data_bytes(http_stream_id stream_id) const noexcept {

@@ -221,10 +221,10 @@ http_data_submit_result http2_engine::submit_data(std::uint32_t stream_id, std::
         throw std::logic_error("HTTP/2 stream is not open for DATA submission");
     }
     if (local_send.request_content_open() != nullptr) {
-        if (stream->request_continue_pending()) {
+        if (stream->request_continue_gate().pending()) {
             return {0, http_data_submit_status::expectation_pending};
         }
-        if (stream->request_content_canceled()) {
+        if (stream->request_continue_gate().canceled()) {
             throw std::logic_error("HTTP/2 request content was canceled");
         }
     }
@@ -270,7 +270,7 @@ http_request_content_release_status http2_engine::release_request_content(std::u
     if (stream == nullptr) {
         return http_request_content_release_status::closed;
     }
-    return stream->release_request_continue() ? http_request_content_release_status::released : http_request_content_release_status::not_pending;
+    return stream->request_continue_gate().release();
 }
 
 http_submit_status http2_engine::submit_connect_response_head(std::uint32_t stream_id, const http_response& response, std::optional<std::time_t> generated_date) {
@@ -318,7 +318,7 @@ http_finish_status http2_engine::finish_request(std::uint32_t stream_id, std::sp
     if (stream == nullptr) {
         return http_finish_status::closed;
     }
-    if (role_ != http_connection_role::client || stream->local_send().request_content_open() == nullptr || stream->request_continue_pending() || stream->request_content_canceled()) {
+    if (role_ != http_connection_role::client || stream->local_send().request_content_open() == nullptr || !stream->request_continue_gate().open()) {
         throw std::logic_error("HTTP/2 stream is not open for finishing request");
     }
     if (!stream->local_content().length_complete()) {
@@ -364,7 +364,7 @@ http_finish_status http2_engine::finish_stream(std::uint32_t stream_id) {
     }
     const auto& local_send = stream->local_send();
     const bool request_content = local_send.request_content_open() != nullptr;
-    if ((!request_content && local_send.response_content_open() == nullptr && local_send.tunnel_open() == nullptr) || (request_content && (stream->request_continue_pending() || stream->request_content_canceled()))) {
+    if ((!request_content && local_send.response_content_open() == nullptr && local_send.tunnel_open() == nullptr) || (request_content && !stream->request_continue_gate().open())) {
         throw std::logic_error("HTTP/2 stream is not open for finishing");
     }
     if (!stream->local_content().length_complete()) {
@@ -575,9 +575,7 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_regular_req
             (void)stream.commit_local_head_end_stream();
         } else {
             (void)stream.begin_local_request_content();
-            if (request.expectation_ == http_client_request_expectation::continue_) {
-                stream.await_request_continue();
-            }
+            stream.request_continue_gate().begin(request.expectation_);
         }
     });
 }

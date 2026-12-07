@@ -195,9 +195,7 @@ public:
         send_phase send_phase_{send_phase::head_pending};
         bool building_trailers_{false};
         bool received_head_{false};
-        // Client: the request waits for 100 (Continue) (RFC 9110 §10.1.1).
-        bool continue_pending_{false};
-        bool request_content_canceled_{false};
+        detail::http_request_continue_gate request_continue_gate_;
         bool connect_{false};
         bool tunnel_active_{false};
         bool websocket_{false};

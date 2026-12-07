@@ -3463,6 +3463,7 @@ TEST(Ruvia, http3_client_response_heads_carry_request_content_signals) {
         http3_event_log request;
         ASSERT_TRUE(peers.client_.submit_request_head(0, ruvia::http_request_head_view{.method_ = "POST", .authority_ = "example.test", .target_ = "/upload", .content_ = ruvia::http_request_content_plan::streaming(3), .expectation_ = ruvia::http_client_request_expectation::continue_}) == ruvia::http_submit_status::accepted);
         ASSERT_TRUE(peers.to_server(request));
+        ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints)), ruvia::http_submit_status::accepted);
         if (continue_first) {
             ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::continue_)), ruvia::http_submit_status::accepted);
             ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::continue_)), ruvia::http_submit_status::accepted);
@@ -3486,12 +3487,14 @@ TEST(Ruvia, http3_client_response_heads_carry_request_content_signals) {
         }));
         EXPECT_TRUE(final_ended);
         if (continue_first) {
-            ASSERT_EQ(interim_signals.size(), std::size_t{2});
-            EXPECT_TRUE(interim_signals[0] == ruvia::http_client_request_content_signal::continue_);
-            EXPECT_FALSE(interim_signals[1].has_value());
+            ASSERT_EQ(interim_signals.size(), 3U);
+            EXPECT_FALSE(interim_signals[0].has_value());
+            EXPECT_EQ(interim_signals[1], ruvia::http_client_request_content_signal::continue_);
+            EXPECT_FALSE(interim_signals[2].has_value());
             EXPECT_FALSE(final_signal.has_value());
         } else {
-            EXPECT_TRUE(interim_signals.empty());
+            ASSERT_EQ(interim_signals.size(), 1U);
+            EXPECT_FALSE(interim_signals[0].has_value());
             EXPECT_TRUE(final_signal == ruvia::http_client_request_content_signal::exchange_complete);
         }
     }

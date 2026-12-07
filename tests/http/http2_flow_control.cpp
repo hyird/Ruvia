@@ -1623,7 +1623,8 @@ TEST(Ruvia, http2_public_expectation_gate_does_not_consume_or_retain_data) {
         EXPECT_EQ(client.pending_data_output_bytes(id), std::size_t{0});
         EXPECT_TRUE(!client.wants_write());
         if (timeout_release) {
-            (void)client.release_request_content(id);
+            EXPECT_EQ(client.release_request_content(id), ruvia::http_request_content_release_status::released);
+            EXPECT_EQ(client.release_request_content(id), ruvia::http_request_content_release_status::not_pending);
         } else {
             std::string wire;
             append_peer_settings(wire);

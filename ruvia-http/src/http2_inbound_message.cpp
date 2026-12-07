@@ -396,14 +396,10 @@ bool http2_engine::finish_response_head(http2_stream_state& stream, header_block
         if (!block.informational_fields_.empty()) {
             http_client_response_head_access::headers(head) = std::move(block.informational_fields_);
         }
-        std::optional<http_client_request_content_signal> signal;
-        if (block.status_->status() == http_status::continue_ && stream.release_request_continue()) {
-            signal = http_client_request_content_signal::continue_;
-        }
+        const auto signal = stream.request_continue_gate().on_informational(block.status_->status());
         publish_event(http2_queued_event(http_stream_event_access::make<http_stream_informational_head_event>(stream.id(), std::move(head), signal)));
         return true;
     }
-    (void)stream.cancel_pending_request_continue();
     if (!stream.set_response_status(*block.status_)) {
         return false;
     }
@@ -553,7 +549,7 @@ void http2_engine::emit_request_headers(http2_stream_state& stream) {
             return;
         }
     } else {
-        const auto request_content_signal = stream.request_content_canceled() ? std::optional<http_client_request_content_signal>(http_client_request_content_signal::exchange_complete) : std::nullopt;
+        const auto request_content_signal = stream.request_continue_gate().on_final();
         publish_event(http2_queued_event(http_stream_event_access::make<http_stream_response_head_event>(stream_id, response_head_from_stream(stream), request_content_signal, !body_open)));
         if (stream.tunnel().open() != nullptr) {
             if (remote_closed) {

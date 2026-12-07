@@ -157,13 +157,12 @@ bool http3_connection::impl::publish_received_response_head(std::int64_t stream_
     if (!fields.empty()) {
         detail::http_client_response_head_access::headers(head) = std::move(fields);
     }
+    // Commit the gate only after its event is queued successfully.
+    auto request_continue_gate = stream.request_continue_gate_;
     if (status->status().is_informational()) {
-        std::optional<http_client_request_content_signal> signal;
-        if (status->status() == http_status::continue_ && stream.continue_pending_) {
-            signal = http_client_request_content_signal::continue_;
-        }
+        const auto signal = request_continue_gate.on_informational(status->status());
         publish(detail::http_stream_event_access::make<http_stream_informational_head_event>(static_cast<http_stream_id>(stream_id), std::move(head), signal));
-        stream.continue_pending_ = stream.continue_pending_ && !signal;
+        stream.request_continue_gate_ = request_continue_gate;
         return true;
     }
     auto content = stream.remote_content_;
@@ -182,14 +181,9 @@ bool http3_connection::impl::publish_received_response_head(std::int64_t stream_
     if (has_length) {
         detail::http_client_response_head_access::content_length(head, length.value());
     }
-    // A final head while Expect still gates the content ends the exchange
-    // for it (RFC 9110 §10.1.1).
-    const auto signal = stream.continue_pending_ ? std::optional(http_client_request_content_signal::exchange_complete) : std::nullopt;
+    const auto signal = request_continue_gate.on_final();
     publish(detail::http_stream_event_access::make<http_stream_response_head_event>(static_cast<http_stream_id>(stream_id), std::move(head), signal, stream_ended));
-    if (stream.continue_pending_) {
-        stream.continue_pending_ = false;
-        stream.request_content_canceled_ = true;
-    }
+    stream.request_continue_gate_ = request_continue_gate;
     stream.remote_content_ = content;
     stream.received_head_ = true;
     stream.metadata_only_ = plan.content_semantics() == http_response_content_semantics::without_content;
