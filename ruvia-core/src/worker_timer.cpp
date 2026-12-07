@@ -447,15 +447,9 @@ void worker_dispatcher::stop_timers() noexcept {
     }
     ++timer_generation_;
     timer_armed_ = false;
-    if (timer_) {
-        timer_->cancel();
-        // The timer object is bound to the worker io_context service.  A
-        // worker_ref may keep the dispatcher endpoint alive after shutdown,
-        // so stopping timers must release the Asio object while the context is
-        // still known to be alive rather than leaving that work to the
-        // dispatcher's eventual destructor.
-        timer_.reset();
-    }
+    // Destruction cancels the native wait. The endpoint may outlive the
+    // io_context, so retire the timer while its service is still alive.
+    timer_.reset();
 
     // Invalidate every heap index before moving or invoking a completion:
     // either operation can cancel a different timer on this worker.

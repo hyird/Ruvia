@@ -145,7 +145,7 @@ const worker_dispatcher* current_worker_dispatcher() noexcept {
 
 worker_dispatcher::worker_dispatcher(asio::io_context& io_context, std::size_t capacity, ruvia::blocking_pool* pool) :
     io_context_(io_context),
-    timer_(std::make_unique<asio::steady_timer>(io_context)),
+    timer_(std::in_place, io_context),
     capacity_(checked_queue_capacity(capacity)),
     blocking_pool_(pool),
     worker_id_(g_next_worker_id.fetch_add(1, std::memory_order_relaxed)) {
@@ -596,8 +596,6 @@ void worker_dispatcher::close() noexcept {
 }
 
 void worker_dispatcher::detach_context() noexcept {
-    std::vector<timer_entry> abandoned_timers;
-    std::unique_ptr<asio::steady_timer> detached_timer;
     bool detaching = false;
     {
         std::unique_lock lock(mutex_);
@@ -605,12 +603,10 @@ void worker_dispatcher::detach_context() noexcept {
             accepting_ = false;
             context_attached_ = false;
             abandon_drain_ = true;
-            detached_timer = std::move(timer_);
             detaching = true;
         }
-        // Every return lets the caller destroy the context, so defers admitted
-        // before the detach must have queued into it first, a concurrent
-        // second detach included.
+        // Even a repeated detach waits for admitted defers to finish queuing
+        // into the context.
         pending_changed_.wait(lock, [this] {
             return defer_count_ == 0;
         });
@@ -642,14 +638,14 @@ void worker_dispatcher::detach_context() noexcept {
     // primitive cannot deadlock. Slots stay in place: bound registrations may
     // still read their activity until the dispatcher itself is destroyed.
     timers_stopping_.store(true, std::memory_order_release);
-    abandoned_timers.swap(timers_);
+    std::vector<timer_entry>().swap(timers_);
     timer_armed_ = false;
+    timer_.reset();
     for (std::size_t index = 0; index < timer_slots_.size(); ++index) {
         if (timer_slots_[index].occupied_) {
             static_cast<void>(release_timer_slot(index));
         }
     }
-    detached_timer.reset();
     if (external_runner_.exchange(false, std::memory_order_acq_rel)) {
         unregister_external_runner(this);
     }

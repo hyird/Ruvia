@@ -230,7 +230,7 @@ private:
     [[nodiscard]] move_only_function<void(worker_timer_status)> take_timer(std::size_t slot, std::uint64_t generation) noexcept;
 
     asio::io_context& io_context_;
-    std::unique_ptr<asio::steady_timer> timer_;
+    std::optional<asio::steady_timer> timer_;
     std::size_t capacity_;
     ruvia::blocking_pool* const blocking_pool_;
     std::vector<node_type> nodes_;

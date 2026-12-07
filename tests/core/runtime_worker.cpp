@@ -2129,6 +2129,15 @@ bool test_external_attachment_handles_context_destruction() {
     }
     auto attachment = ruvia::event_loop_attachment(*io_context);
     const auto loop = attachment.loop();
+    std::optional<ruvia::worker_timer_status> timer_outcome;
+    ruvia::worker_timer_registration registration;
+    bool scheduled = false;
+    asio::post(*io_context, [&loop, &registration, &timer_outcome, &scheduled] {
+        scheduled = registration.schedule(loop.worker(), std::chrono::steady_clock::now() + std::chrono::hours(1), [&timer_outcome](ruvia::worker_timer_status status) {
+            timer_outcome = status;
+        });
+    });
+    io_context->poll_one();
     io_context.reset();
 
     bool io_context_rejected = false;
@@ -2145,7 +2154,7 @@ bool test_external_attachment_handles_context_destruction() {
     }
     const bool post_rejected = loop.worker().post([] {}) == ruvia::post_status::stopping;
     attachment.request_stop();
-    return io_context_rejected && executor_rejected && post_rejected && !attachment.valid() && !loop.worker().valid();
+    return scheduled && timer_outcome == ruvia::worker_timer_status::cancelled && io_context_rejected && executor_rejected && post_rejected && !attachment.valid() && !loop.worker().valid();
 }
 
 bool test_stopped_attachment_with_queued_post_handles_context_destruction() {
