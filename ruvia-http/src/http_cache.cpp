@@ -720,15 +720,21 @@ private:
     bool escaped_{false};
 };
 
+enum class field_304_action : std::uint8_t {
+    replace_all,
+    set,
+    append,
+};
+
 struct planned_304_line final {
     std::string_view name_;
     std::string_view value_;
-    bool repeated_{false};
+    field_304_action action_{field_304_action::replace_all};
 };
 
-// Fields a message carries once; a later 304 line replaces the earlier one.
-[[nodiscard]] bool is_single_valued_304_field(std::string_view name) noexcept {
-    return http_ascii_equals_ignore_case(name, "Date") || http_ascii_equals_ignore_case(name, "ETag") || http_ascii_equals_ignore_case(name, "Expires") || http_ascii_equals_ignore_case(name, "Content-Location") || http_ascii_equals_ignore_case(name, "Last-Modified");
+// These headers replace earlier 304 lines rather than appending to them.
+[[nodiscard]] bool replaces_on_repeated_304_field(std::string_view name) noexcept {
+    return http_ascii_equals_ignore_case(name, "Date") || http_ascii_equals_ignore_case(name, "ETag") || http_ascii_equals_ignore_case(name, "Content-Location") || http_ascii_equals_ignore_case(name, "Last-Modified");
 }
 }  // namespace
 
@@ -878,7 +884,15 @@ bool http_vary_requests_match(const http_vary_spec& vary, const http_header_rang
     return true;
 }
 
-std::optional<std::uint64_t> parse_http_age(std::string_view field_value) noexcept {
+namespace {
+
+struct http_age_field final {
+    std::uint64_t seconds_;
+    // Borrows the received field value.
+    std::string_view digits_;
+};
+
+[[nodiscard]] std::optional<http_age_field> parse_http_age_field(std::string_view field_value) noexcept {
     // RFC 9111 §5.1: discard later members before validating the first.
     while (!field_value.empty() && is_http_ows_char(field_value.front())) {
         field_value.remove_prefix(1);
@@ -891,11 +905,22 @@ std::optional<std::uint64_t> parse_http_age(std::string_view field_value) noexce
     if (digits == 0) {
         return std::nullopt;
     }
+    const auto spelling = field_value.substr(0, digits);
     field_value.remove_prefix(digits);
     while (!field_value.empty() && is_http_ows_char(field_value.front())) {
         field_value.remove_prefix(1);
     }
-    return field_value.empty() || field_value.front() == ',' ? std::optional(age) : std::nullopt;
+    if (!field_value.empty() && field_value.front() != ',') {
+        return std::nullopt;
+    }
+    return http_age_field{age, spelling};
+}
+
+}  // namespace
+
+std::optional<std::uint64_t> parse_http_age(std::string_view field_value) noexcept {
+    const auto age = parse_http_age_field(field_value);
+    return age ? std::optional(age->seconds_) : std::nullopt;
 }
 
 std::uint64_t compute_http_cache_age(const http_header_range_view& response_headers, std::time_t request_time, std::time_t response_time, std::time_t now) noexcept {
@@ -1062,32 +1087,16 @@ void replace_stored_304_fields(editable_http_headers stored_headers, std::span<c
     // previously stored value cannot survive an Age-less 304.
     stored_headers.remove("Age");
     for (const auto& line : replacements) {
-        if (!line.repeated_ && !http_ascii_equals_ignore_case(line.name_, "Age")) {
+        if (line.action_ == field_304_action::replace_all) {
             stored_headers.remove(line.name_);
         }
     }
     for (const auto& line : replacements) {
-        auto value = line.value_;
-        if (http_ascii_equals_ignore_case(line.name_, "Age")) {
-            // RFC 9111 §5.1: retain only the first member of the Age field.
-            if (line.repeated_) {
-                continue;
-            }
-            value = http_trim_ows(value.substr(0, value.find(',')));
-            if (!parse_http_age(value).has_value()) {
-                continue;
-            }
-        } else if (line.repeated_) {
-            // RFC 9111 §4.2.1: use the first Expires value, not the last.
-            if (http_ascii_equals_ignore_case(line.name_, "Expires")) {
-                continue;
-            }
-            if (!is_single_valued_304_field(line.name_)) {
-                stored_headers.append(line.name_, value);
-                continue;
-            }
+        if (line.action_ == field_304_action::append) {
+            stored_headers.append(line.name_, line.value_);
+        } else {
+            stored_headers.set(line.name_, line.value_);
         }
-        stored_headers.set(line.name_, value);
     }
 }
 
@@ -1181,12 +1190,33 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
     std::array<planned_304_line, 16> inline_lines{};
     std::size_t inline_count = 0;
     std::vector<planned_304_line> overflow_lines;
+    bool age_seen = false;
     const auto append_line = [&](std::string_view name, std::string_view value) {
-        const auto current = overflow_lines.empty() ? std::span<const planned_304_line>(inline_lines.data(), inline_count) : std::span<const planned_304_line>(overflow_lines);
-        const bool repeated = std::ranges::any_of(current, [name](const planned_304_line& earlier) noexcept {
-            return http_ascii_equals_ignore_case(earlier.name_, name);
-        });
-        const planned_304_line line{name, value, repeated};
+        planned_304_line line{name, value, field_304_action::replace_all};
+        if (http_ascii_equals_ignore_case(name, "Age")) {
+            // RFC 9111 §5.1: an invalid first Age is not repaired by a later one.
+            if (std::exchange(age_seen, true)) {
+                return;
+            }
+            const auto age = parse_http_age_field(value);
+            if (!age) {
+                return;
+            }
+            line.value_ = age->digits_;
+            line.action_ = field_304_action::set;  // The commit already clears Age.
+        } else {
+            const auto current = overflow_lines.empty() ? std::span<const planned_304_line>(inline_lines.data(), inline_count) : std::span<const planned_304_line>(overflow_lines);
+            const bool repeated = std::ranges::any_of(current, [name](const planned_304_line& earlier) noexcept {
+                return http_ascii_equals_ignore_case(earlier.name_, name);
+            });
+            if (repeated) {
+                // RFC 9111 §4.2.1: use the first Expires value.
+                if (http_ascii_equals_ignore_case(name, "Expires")) {
+                    return;
+                }
+                line.action_ = replaces_on_repeated_304_field(name) ? field_304_action::set : field_304_action::append;
+            }
+        }
         if (!overflow_lines.empty()) {
             overflow_lines.push_back(line);
         } else if (inline_count < inline_lines.size()) {
