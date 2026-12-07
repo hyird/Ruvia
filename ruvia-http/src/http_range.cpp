@@ -519,12 +519,12 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
         return;
     }
 
+    const bool is_multipart = total_ranges > 1;
     // Multipart framing can overwrite the terminator or invalidate the source
     // before its next slice. The single-range append handles overlap directly.
-    if (multipart() && detail::http_text_aliases_string(chunk, output)) {
-        const std::string chunk_copy(chunk);
-        write(chunk_offset, chunk_copy, output);
-        return;
+    std::optional<std::string> chunk_copy;
+    if (is_multipart && detail::http_text_aliases_string(chunk, output)) {
+        chunk = chunk_copy.emplace(chunk);
     }
     const auto output_size = output.size();
     auto index = range_index_;
@@ -536,23 +536,28 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
             if (chunk_end <= next_needed) {
                 break;
             }
-            if (progress == 0 && multipart()) {
+            if (progress == 0 && is_multipart) {
                 append_range_part_head(output, boundary_, media_type_, range, representation_length_);
             }
             const auto slice_start = static_cast<std::size_t>(next_needed - chunk_offset);
             const auto copy_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(range.length_ - progress, chunk.size() - slice_start));
-            detail::append_http_text(output, chunk.substr(slice_start, copy_bytes));
+            const auto slice = chunk.substr(slice_start, copy_bytes);
+            if (is_multipart) {
+                output.append(slice);
+            } else {
+                detail::append_http_text(output, slice);
+            }
             progress += copy_bytes;
             if (progress != range.length_) {
                 break;
             }
-            if (multipart()) {
+            if (is_multipart) {
                 output.append(part_end);
             }
             ++index;
             progress = 0;
         }
-        if (index == total_ranges && multipart()) {
+        if (index == total_ranges && is_multipart) {
             append_multipart_range_end(output, boundary_);
         }
     } catch (...) {
