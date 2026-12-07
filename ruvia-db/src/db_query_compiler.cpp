@@ -566,13 +566,13 @@ public:
     // fills. Bare bitwise integers share the same range and SQL type in bound
     // and literal output; other casts leave literals to PostgreSQL's parser.
     void bound(const db_value& value, pg_parameter_cast cast = pg_parameter_cast::context) {
-        append_parameter(value, nullptr, cast);
+        append_parameter(value, cast);
     }
 
     // Binds value node `index` of `s`. PostgreSQL numbers each node once,
     // however often grouped or repeated SQL emits it.
     void bound_node(const db_query_storage& s, std::size_t index, pg_parameter_cast cast) {
-        append_parameter(s.nodes_[index].value_, parameter_position(s, index), cast);
+        append_parameter(s.nodes_[index].value_, cast, &s, index);
     }
 
     void number(std::uint64_t value) {
@@ -591,13 +591,15 @@ public:
     }
 
 private:
-    void append_parameter(const db_value& value, std::uint32_t* position, pg_parameter_cast cast) {
-        const bool bitwise_integer = pg() && cast == pg_parameter_cast::bitwise_integer;
-        if (bitwise_integer && value.type() == db_value_type::unsigned_value && value.unsigned_value() > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+    void append_parameter(const db_value& value, pg_parameter_cast cast, const db_query_storage* node_owner = nullptr, std::size_t node = 0) {
+        const auto value_type = value.type();
+        const bool postgres = pg();
+        const bool bitwise_integer = postgres && cast == pg_parameter_cast::bitwise_integer;
+        if (bitwise_integer && value_type == db_value_type::unsigned_value && value.unsigned_value() > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
             throw std::invalid_argument("PostgreSQL integer bitwise operand exceeds bigint range");
         }
-        if (mode_ == db_parameter_mode::literal || value.type() == db_value_type::null) {
-            const bool decimal = pg() && cast == pg_parameter_cast::numeric;
+        if (mode_ == db_parameter_mode::literal || value_type == db_value_type::null) {
+            const bool decimal = postgres && cast == pg_parameter_cast::numeric;
             if (bitwise_integer || decimal) {
                 sql_ += '(';
             }
@@ -608,30 +610,27 @@ private:
             }
             return;
         }
+        auto* const position = postgres && node_owner != nullptr ? parameter_position(*node_owner, node) : nullptr;
         if (position != nullptr && *position != 0) {
             pg_parameter(*position, value, cast);
             return;
         }
-        if (pg() && params_.size() == max_postgresql_parameters) {
+        if (postgres && params_.size() == max_postgresql_parameters) {
             throw std::length_error("PostgreSQL statement exceeds 65535 bound parameters");
         }
         params_.push_back(db_value(value));
         if (position != nullptr) {
             *position = static_cast<std::uint32_t>(params_.size());
         }
-        if (pg()) {
+        if (postgres) {
             pg_parameter(params_.size(), value, cast);
         } else {
             sql_ += '?';
         }
     }
 
-    // The parameter slot of a PostgreSQL bound value node, or nullptr where
-    // parameters are not numbered.
+    // Only non-NULL PostgreSQL bound nodes need a slot.
     [[nodiscard]] std::uint32_t* parameter_position(const db_query_storage& s, std::size_t index) {
-        if (!pg() || mode_ != db_parameter_mode::bound) {
-            return nullptr;
-        }
         if (positions_owner_ != &s) {
             if (inline_positions_owner_ == nullptr && s.nodes_.size() <= inline_positions_.size()) {
                 inline_positions_owner_ = &s;

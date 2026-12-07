@@ -1344,10 +1344,10 @@ TEST(Ruvia, db_query_nested_ctes_are_owned_and_use_one_parameter_sequence) {
     db_query query;
     {
         db_query incoming;
-        const std::array row{db_expr::value(db_value(7)), db_expr::value(db_value("first"))};
+        const std::array row{db_expr::null(), db_expr::value(db_value(7)), db_expr::value(db_value("first"))};
         incoming.values(row);
         std::string column_name("name");
-        const borrowed_text columns[]{"id", column_name};
+        const borrowed_text columns[]{"note", "id", column_name};
         const db_cte_options options{.materialization_ = db_materialization::materialized, .columns_ = columns};
         query.with("incoming", incoming, options);
         column_name.assign("gone");
@@ -1357,7 +1357,7 @@ TEST(Ruvia, db_query_nested_ctes_are_owned_and_use_one_parameter_sequence) {
     filter.select(db_expr::column("id")).from("incoming").where(db_expr::binary(db_expr::column("name"), op_type::equal, db_expr::value(db_value("first"))));
     query.select(db_expr::value(db_value(11))).from(filter, "filtered");
     const auto statement = query.compile(db_driver::postgresql);
-    EXPECT_EQ(statement.sql(), "WITH \"incoming\" (\"id\", \"name\") AS MATERIALIZED (VALUES ($1, $2)) SELECT $3 FROM (SELECT \"id\" FROM \"incoming\" WHERE (\"name\" = $4)) AS \"filtered\"");
+    EXPECT_EQ(statement.sql(), "WITH \"incoming\" (\"note\", \"id\", \"name\") AS MATERIALIZED (VALUES (NULL, $1, $2)) SELECT $3 FROM (SELECT \"id\" FROM \"incoming\" WHERE (\"name\" = $4)) AS \"filtered\"");
     EXPECT_EQ(statement.params().size(), std::size_t{4});
 }
 
