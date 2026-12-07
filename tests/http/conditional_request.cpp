@@ -21,6 +21,10 @@ TEST(RuviaHttpPublicApi, entity_tag_validation_comparison_and_weakening) {
     EXPECT_TRUE(ruvia::http_strong_etag_equals("\"v1\"", "\"v1\""));
     EXPECT_FALSE(ruvia::http_strong_etag_equals("W/\"v1\"", "\"v1\""));
     EXPECT_TRUE(ruvia::http_weak_etag_equals("W/\"v1\"", "\"v1\""));
+    EXPECT_TRUE(ruvia::http_weak_etag_equals("\"v1\"", "W/\"v1\""));
+    EXPECT_FALSE(ruvia::http_strong_etag_equals(R"("two words")", R"("two words")"));
+    EXPECT_FALSE(ruvia::http_weak_etag_equals(R"(W/"two words")", R"("two words")"));
+    EXPECT_FALSE(ruvia::http_weak_etag_equals(R"(W/"v1")", R"(W/W/"v1")"));
     EXPECT_EQ(ruvia::weaken_http_etag("\"v1\""), "W/\"v1\"");
     EXPECT_EQ(ruvia::weaken_http_etag("W/\"v1\""), "W/\"v1\"");
 }

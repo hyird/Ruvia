@@ -149,11 +149,12 @@ bool is_strong_http_entity_tag(std::string_view value) noexcept {
 }
 
 bool http_strong_etag_equals(std::string_view left, std::string_view right) noexcept {
-    return is_strong_http_entity_tag(left) && is_strong_http_entity_tag(right) && left == right;
+    return detail::http_strong_etag_equals(left, right) && is_valid_http_entity_tag(left);
 }
 
 bool http_weak_etag_equals(std::string_view left, std::string_view right) noexcept {
-    return is_valid_http_entity_tag(left) && is_valid_http_entity_tag(right) && detail::http_weak_etag_equals(left, right);
+    // Equal opaque tags share validity; the optional prefix was stripped exactly once.
+    return detail::http_weak_etag_equals(left, right) && is_valid_http_entity_tag(left);
 }
 
 std::string weaken_http_etag(std::string_view etag) {

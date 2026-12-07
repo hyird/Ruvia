@@ -15,6 +15,7 @@
 
 #include "http_date_parts.h"
 #include "http_field_text.h"
+#include "http_field_validation.h"
 #include "http_message_framing_fields.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_content_coding.h"
@@ -1144,13 +1145,12 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
         // RFC 9111 §4.3.4: absent a stored tag, another shared strong
         // validator can still identify this response for freshening.
     } else if (validating.etag_.status_ == unique_lookup_status::found) {
-        if (!http_weak_etag_equals(cached.etag_.value_, validating.etag_.value_)) {
-            return http_cache_validator_match::none;
+        const auto stored_tag = cached.etag_.value_;
+        const auto validating_tag = validating.etag_.value_;
+        if (detail::http_is_weak_etag(validating_tag)) {
+            return http_weak_etag_equals(stored_tag, validating_tag) ? http_cache_validator_match::weak : http_cache_validator_match::none;
         }
-        if (is_strong_http_entity_tag(validating.etag_.value_)) {
-            return http_strong_etag_equals(cached.etag_.value_, validating.etag_.value_) ? http_cache_validator_match::strong : http_cache_validator_match::none;
-        }
-        return http_cache_validator_match::weak;
+        return http_strong_etag_equals(stored_tag, validating_tag) ? http_cache_validator_match::strong : http_cache_validator_match::none;
     }
     if (cached.modified_.status_ == unique_lookup_status::repeated || validating.modified_.status_ == unique_lookup_status::repeated) {
         return http_cache_validator_match::none;
