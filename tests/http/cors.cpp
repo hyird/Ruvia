@@ -190,8 +190,8 @@ TEST(RuviaHttpPublicApi, cors_preflight_merges_already_listed_vary_and_respects_
         .allowed_methods_ = {"Report"},
     });
     const std::array fields{
-        ruvia::http_header_view{"Origin", "https://app.example.com"},
-        ruvia::http_header_view{"Access-Control-Request-Method", "Report"},
+        ruvia::http_header_view{"oRiGiN", "https://app.example.com"},
+        ruvia::http_header_view{"access-control-request-method", "Report"},
         ruvia::http_header_view{"Access-Control-Request-Headers", "x-report-format"},
         ruvia::http_header_view{"access-control-request-headers", "x-timezone"},
     };
@@ -211,6 +211,24 @@ TEST(RuviaHttpPublicApi, cors_preflight_merges_already_listed_vary_and_respects_
     const auto vary = ruvia::find_unique_http_header(response.headers(), "Vary");
     ASSERT_EQ(vary.status_, ruvia::unique_lookup_status::found);
     EXPECT_EQ(vary.value_, "Accept-Encoding, origin, access-control-request-method, access-control-request-headers");
+}
+
+TEST(RuviaHttpPublicApi, cors_preflight_raw_fields_reject_repeated_singletons) {
+    constexpr char origin[] = "https://app.example.com";
+    const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{.allowed_origins_ = {origin}, .allowed_methods_ = {"POST"}});
+    const std::array duplicates{
+        ruvia::http_header_view{"oRiGiN", origin},
+        ruvia::http_header_view{"access-control-request-method", "POST"},
+    };
+    for (const auto duplicate : duplicates) {
+        SCOPED_TRACE(duplicate.name());
+        const std::array fields{
+            ruvia::http_header_view{"Origin", origin},
+            ruvia::http_header_view{"Access-Control-Request-Method", "POST"},
+            duplicate,
+        };
+        EXPECT_FALSE(policy.evaluate_preflight("OPTIONS", fields).accepted());
+    }
 }
 
 TEST(RuviaHttpPublicApi, cors_preflight_matches_the_exact_method_token) {

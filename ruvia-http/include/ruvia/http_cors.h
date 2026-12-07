@@ -121,6 +121,12 @@ public:
 private:
     template <typename config_type>
     void initialize(config_type&& config);
+
+    struct preflight_fields final {
+        http_unique_field_lookup origin_;
+        http_unique_field_lookup requested_method_;
+    };
+    [[nodiscard]] http_cors_preflight_result evaluate_preflight_fields(const preflight_fields& preflight, const http_header_range_view& fields, std::size_t max_requested_headers) const;
     [[nodiscard]] bool collect_requested_headers(const http_header_range_view& fields, std::size_t maximum, std::string* reflected) const;
 
     struct suffix_rule final {

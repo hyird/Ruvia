@@ -467,13 +467,26 @@ http_cors_preflight_result http_cors_policy::evaluate_preflight(http_cors_prefli
 }
 
 http_cors_preflight_result http_cors_policy::evaluate_preflight(borrowed_text method, const http_header_range_view& fields, std::size_t max_requested_headers) const {
-    const auto origin_field = find_unique_http_header(fields, "Origin");
-    const auto method_field = find_unique_http_header(fields, "Access-Control-Request-Method");
-    if (method.view() != "OPTIONS" || origin_field.status_ != unique_lookup_status::found || method_field.status_ != unique_lookup_status::found) {
+    if (method.view() != "OPTIONS") {
         return {};
     }
-    const auto origin = http_trim_ows(origin_field.value_);
-    const auto requested_method = http_trim_ows(method_field.value_);
+    preflight_fields preflight;
+    for (const auto field : fields) {
+        if (http_ascii_equals_ignore_case(field.name(), "Origin")) {
+            preflight.origin_.add_occurrence(field.value());
+        } else if (http_ascii_equals_ignore_case(field.name(), "Access-Control-Request-Method")) {
+            preflight.requested_method_.add_occurrence(field.value());
+        }
+    }
+    return evaluate_preflight_fields(preflight, fields, max_requested_headers);
+}
+
+http_cors_preflight_result http_cors_policy::evaluate_preflight_fields(const preflight_fields& preflight, const http_header_range_view& fields, std::size_t max_requested_headers) const {
+    if (preflight.origin_.status_ != unique_lookup_status::found || preflight.requested_method_.status_ != unique_lookup_status::found) {
+        return {};
+    }
+    const auto origin = http_trim_ows(preflight.origin_.value_);
+    const auto requested_method = http_trim_ows(preflight.requested_method_.value_);
     if (origin.empty() || !allows_origin(origin) || requested_method.empty() || !allows_method(requested_method)) {
         return {};
     }
@@ -515,7 +528,14 @@ http_cors_preflight_result http_cors_policy::evaluate_preflight(borrowed_text me
 }
 
 http_cors_preflight_result http_cors_policy::evaluate_preflight(const http_request& request, std::size_t max_requested_headers) const {
-    return evaluate_preflight(request.method(), request.headers(), max_requested_headers);
+    if (request.known_method() != http_known_method::options) {
+        return {};
+    }
+    const preflight_fields preflight{
+        .origin_ = request.unique_header("Origin"),
+        .requested_method_ = request.unique_header("Access-Control-Request-Method"),
+    };
+    return evaluate_preflight_fields(preflight, request.headers(), max_requested_headers);
 }
 
 bool http_cors_policy::rewrite_response_headers(borrowed_text request_origin, editable_http_headers response_headers) const {
@@ -564,16 +584,19 @@ bool http_cors_policy::apply_response_headers(const http_request& request, http_
     };
     merge_http_vary_tokens(response, std::span(vary_tokens).first(options ? vary_tokens.size() : 1U));
 
-    const auto origin_field = find_unique_http_header(request, "Origin");
-    const auto method_field = find_unique_http_header(request, "Access-Control-Request-Method");
-    if (origin_field.status_ == unique_lookup_status::repeated || (options && method_field.status_ == unique_lookup_status::repeated)) {
+    const auto origin_field = request.unique_header("Origin");
+    if (origin_field.status_ == unique_lookup_status::repeated) {
         return false;
     }
     const auto origin = origin_field.status_ == unique_lookup_status::found ? std::optional(http_trim_ows(origin_field.value_)) : std::nullopt;
     if (origin.has_value() && !allows_origin(*origin)) {
         return false;
     }
-    const auto requested_method = options && method_field.status_ == unique_lookup_status::found ? std::optional(http_trim_ows(method_field.value_)) : std::nullopt;
+    const auto method_field = options ? request.unique_header("Access-Control-Request-Method") : http_unique_field_lookup{};
+    if (method_field.status_ == unique_lookup_status::repeated) {
+        return false;
+    }
+    const auto requested_method = method_field.status_ == unique_lookup_status::found ? std::optional(http_trim_ows(method_field.value_)) : std::nullopt;
     if (requested_method.has_value() && !allows_method(*requested_method)) {
         return false;
     }
