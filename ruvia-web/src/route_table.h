@@ -65,12 +65,11 @@ public:
 private:
     friend class route_endpoint;
 
-    buffered_route_endpoint(route_handler::invoke_type invoke, detail::request_body_mode request_body_mode_value) noexcept :
-        invoke_(invoke),
-        request_body_mode_(request_body_mode_value) {}
+    explicit buffered_route_endpoint(route_handler::invoke_type invoke) noexcept :
+        invoke_(invoke) {}
 
     route_handler::invoke_type invoke_;
-    detail::request_body_mode request_body_mode_;
+    detail::request_body_mode request_body_mode_{detail::request_body_mode::buffered};
 };
 
 class response_stream_route_endpoint final {
@@ -186,11 +185,8 @@ public:
     route_endpoint(route_endpoint&&) noexcept = default;
     route_endpoint& operator=(route_endpoint&&) = delete;
 
-    // Handlers come from the controller macros' bind()/bind_stream(), which
-    // always supply an invoker; body modes and stream kinds are the builder's
-    // own enumerators.
-    [[nodiscard]] static route_endpoint buffered(route_handler::invoke_type invoke, request_body_mode request_body_mode_value) {
-        return route_endpoint(buffered_route_endpoint(invoke, request_body_mode_value));
+    [[nodiscard]] static route_endpoint buffered(route_handler::invoke_type invoke) {
+        return route_endpoint(buffered_route_endpoint(invoke));
     }
 
     [[nodiscard]] static route_endpoint response_stream(route_stream_handler::invoke_type invoke, request_body_mode request_body_mode_value = request_body_mode::buffered) {
@@ -281,6 +277,16 @@ public:
     }
 
 private:
+    friend class router;
+
+    void select_streamed_request_body() noexcept {
+        if (auto* buffered = std::get_if<buffered_route_endpoint>(&value_)) {
+            buffered->request_body_mode_ = request_body_mode::stream;
+        } else if (auto* streaming = std::get_if<response_stream_route_endpoint>(&value_)) {
+            streaming->request_body_mode_ = request_body_mode::stream;
+        }
+    }
+
     using value_type = std::variant<buffered_route_endpoint, response_stream_route_endpoint, websocket_route_endpoint, tunnel_route_endpoint>;
 
     template <typename endpoint_type>
@@ -1136,7 +1142,7 @@ private:
 
     void validate_route_target(http_known_method method, std::string_view method_token, std::string_view path, const route_endpoint& endpoint) const;
     void validate_no_dynamic_route_conflict() const;
-    [[nodiscard]] std::size_t append_route_middlewares(std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
+    [[nodiscard]] std::size_t append_route_middlewares(route_endpoint& endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
     void build_middleware_frames();
     void build_static_index();
     void build_static_method_mask();

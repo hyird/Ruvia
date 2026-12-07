@@ -109,20 +109,21 @@ void detail::router::set_global_middlewares(std::span<const controller_middlewar
     global_middleware_descriptors_.assign(descriptors.begin(), descriptors.end());
 }
 
-std::size_t detail::router::append_route_middlewares(std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
+std::size_t detail::router::append_route_middlewares(route_endpoint& endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
     const auto offset = route_middleware_descriptors_.size();
     std::size_t body_limit = 0;
     for (const auto middlewares : {controller_middlewares, route_middlewares}) {
         for (const auto& descriptor : middlewares) {
+            // Body policies take effect before any request middleware runs.
             const auto declared_limit = descriptor.request_body_limit();
-            if (declared_limit != 0) {
-                if (body_limit == 0 || declared_limit < body_limit) {
-                    body_limit = declared_limit;
-                }
-                continue;
+            const bool stream_body = descriptor.stream_request_body();
+            if (declared_limit != 0 && (body_limit == 0 || declared_limit < body_limit)) {
+                body_limit = declared_limit;
             }
-            // Declarations the server reads before the body is accepted.
-            if (descriptor.stream_request_body()) {
+            if (stream_body) {
+                endpoint.select_streamed_request_body();
+            }
+            if (declared_limit != 0 || stream_body) {
                 continue;
             }
             const auto* const key = descriptor.validated_model_type_key();
@@ -260,7 +261,7 @@ void detail::router::register_owned_endpoint(std::size_t slot, http_known_method
 
     const bool dynamic = (tunnel == nullptr || !tunnel->protocol().empty()) && is_dynamic_path(path);
     const auto index = routes.size();
-    const auto max_request_body_bytes = append_route_middlewares(controller_middlewares, route_middlewares);
+    const auto max_request_body_bytes = append_route_middlewares(endpoint, controller_middlewares, route_middlewares);
     routes.emplace_back(route_entry::init_type{.index_ = index, .controller_ = slot, .method_ = method, .method_token_ = method_token, .path_ = path, .endpoint_ = std::move(endpoint), .dynamic_ = dynamic, .max_request_body_bytes_ = max_request_body_bytes});
     route_hashes_.push_back(hash);
 }

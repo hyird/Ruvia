@@ -43,6 +43,11 @@
 namespace public_router_test {
 using namespace std::chrono_literals;
 
+struct limited_stream_body final {
+    static constexpr bool ruvia_stream_request_body = true;
+    static constexpr std::size_t ruvia_request_body_limit_bytes = 4;
+};
+
 struct scoped_header final {
     ruvia::task<void> invoke(ruvia::context& context, ruvia::next& next) {
         context.policy().header("X-Router", "scoped");
@@ -172,6 +177,13 @@ TEST(Ruvia, public_router_dispatches_parameters_bodies_streams_methods_and_middl
         routes.add<ruvia::body_limit<4>>("POST", "/api/body", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
             co_return context.text(co_await context.request().body_text());
         });
+        routes.add<limited_stream_body>("POST", "/api/bounded-upload", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
+            std::string content;
+            while (auto chunk = co_await context.request_body().read_text()) {
+                content.append(*chunk);
+            }
+            co_return context.text(std::move(content));
+        });
         routes.stream("GET", "/api/stream/:id", [](ruvia::context& context) -> ruvia::task<void> {
             if (co_await context.stream().commit() == ruvia::stream_commit_result::body) {
                 co_await context.stream().write(context.request().param("id").value());
@@ -237,7 +249,7 @@ TEST(Ruvia, public_router_dispatches_parameters_bodies_streams_methods_and_middl
                 EXPECT_FALSE(response.header("X-Router").has_value());
                 (void)co_await response.collect_body();
             }
-            for (const auto path : {"/api/body", "/api/upload"}) {
+            for (const auto path : {"/api/body", "/api/upload", "/api/bounded-upload"}) {
                 auto response = co_await client.ref().post(path).body("four").send();
                 EXPECT_EQ(response.status(), ruvia::http_status::ok);
                 EXPECT_EQ(response.header("X-Router").value_or(""), "scoped");

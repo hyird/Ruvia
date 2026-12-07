@@ -1,6 +1,5 @@
 #include "ruvia/router.h"
 
-#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <compare>
@@ -204,14 +203,14 @@ public:
         }
     };
 
-    [[nodiscard]] static route_endpoint make_endpoint(const registration& route, route_stream_handler::invoke_type invoke, request_body_mode body_mode) {
+    [[nodiscard]] static route_endpoint make_endpoint(const registration& route, route_stream_handler::invoke_type invoke) {
         if (const auto* websocket = std::get_if<websocket_route_config>(&route.upgrade_)) {
             return route_endpoint::websocket(invoke, *websocket);
         }
         if (const auto* tunnel = std::get_if<tunnel_upgrade>(&route.upgrade_)) {
             return route_endpoint::tunnel(invoke, tunnel->protocol_, tunnel->config_);
         }
-        return route_endpoint::response_stream(invoke, body_mode);
+        return route_endpoint::response_stream(invoke);
     }
 
     void freeze() {
@@ -231,19 +230,14 @@ public:
             for (const auto& route : registrations_) {
                 const auto method = classify_http_method(route.method_);
                 const auto token = method == http_known_method::unknown ? std::string_view(route.method_) : std::string_view{};
-                const auto body_mode = std::ranges::any_of(route.modifiers_, [](const auto& value) {
-                    return value.stream_request_body();
-                })
-                    ? request_body_mode::stream
-                    : request_body_mode::buffered;
                 std::visit([&](const auto& handler) {
                     using view_type = std::conditional_t<std::same_as<std::remove_cvref_t<decltype(handler)>, router_handler>, route_handler, route_stream_handler>;
                     const view_type view(handler);
                     auto endpoint = [&] {
                         if constexpr (std::same_as<std::remove_cvref_t<decltype(handler)>, router_handler>) {
-                            return route_endpoint::buffered(view.raw_invoke(), body_mode);
+                            return route_endpoint::buffered(view.raw_invoke());
                         } else {
-                            return make_endpoint(route, view.raw_invoke(), body_mode);
+                            return make_endpoint(route, view.raw_invoke());
                         }
                     }();
                     builder.register_owned_endpoint(targets.size(), method, token, route.path_, std::move(endpoint), {}, route.modifiers_);

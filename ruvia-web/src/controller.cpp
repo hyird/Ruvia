@@ -107,17 +107,6 @@ struct scoped_controller_path final {
     middlewares.insert(middlewares.end(), extra.begin(), extra.end());
     return middlewares;
 }
-
-[[nodiscard]] request_body_mode declared_request_body_mode(std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) noexcept {
-    for (const auto descriptors : {controller_middlewares, route_middlewares}) {
-        for (const auto& descriptor : descriptors) {
-            if (descriptor.stream_request_body()) {
-                return request_body_mode::stream;
-            }
-        }
-    }
-    return request_body_mode::buffered;
-}
 }  // namespace
 
 detail::controller_route_builder::controller_route_builder(router& router_value, std::string_view prefix, std::vector<controller_middleware_descriptor> middlewares) :
@@ -131,15 +120,13 @@ detail::controller_route_builder::controller_route_builder(router& router_value,
 detail::controller_route_builder::~controller_route_builder() = default;
 
 void detail::controller_route_builder::register_route(http_known_method method, std::string_view method_token, std::string_view path, route_handler handler, std::span<const controller_middleware_descriptor> middlewares) const {
-    const auto body_mode = declared_request_body_mode(middlewares_, middlewares);
     const scoped_controller_path joined(prefix_, path);
-    router_.register_endpoint(method, method_token, joined.view_, route_endpoint::buffered(handler.raw_invoke(), body_mode), handler.raw_target(), middlewares_, middlewares);
+    router_.register_endpoint(method, method_token, joined.view_, route_endpoint::buffered(handler.raw_invoke()), handler.raw_target(), middlewares_, middlewares);
 }
 
 void detail::controller_route_builder::register_route(http_known_method method, std::string_view method_token, std::string_view path, route_stream_handler handler, std::span<const controller_middleware_descriptor> middlewares) const {
-    const auto body_mode = declared_request_body_mode(middlewares_, middlewares);
     const scoped_controller_path joined(prefix_, path);
-    router_.register_endpoint(method, method_token, joined.view_, route_endpoint::response_stream(handler.raw_invoke(), body_mode), handler.raw_target(), middlewares_, middlewares);
+    router_.register_endpoint(method, method_token, joined.view_, route_endpoint::response_stream(handler.raw_invoke()), handler.raw_target(), middlewares_, middlewares);
 }
 
 void detail::controller_route_builder::register_tunnel_route(std::string_view protocol, std::string_view target, route_stream_handler handler, std::span<const controller_middleware_descriptor> middlewares, http_tunnel_route_config config) const {
