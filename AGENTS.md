@@ -27,7 +27,7 @@ flowchart TB
 ## 2. 生命期、并发与内存安全
 
 - **C++20 判据**：以 ISO/IEC 14882:2020（[n4861](https://timsong-cpp.github.io/cppwp/n4861/)）为准，区分 UB、未指定、实现定义与约定（依赖 ABI/扩展须写明条件并隔离）；参考 [Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)、[CTR51-CPP](https://wiki.sei.cmu.edu/confluence/display/cplusplus/CTR51-CPP.+Use+valid+references%2C+pointers%2C+and+iterators+to+reference+elements+of+a+container)。
-- **RAII 与守卫作用域**：优先 Rule of Zero（自定义/删除其一时核对其余）；取得资源即交标准容器、`unique_ptr` 或锁守卫（可移动独占句柄移后置空）；在途 I/O 宿主禁拷移，可移动句柄绑稳定状态块；`commit`/`flush`/`join` 显式执行，不藏析构；**线程互斥锁在可能挂起的 `co_await` 前释放**，跨挂起租约由执行协程持有至完成/取消清理。
+- **RAII 与守卫作用域**：优先 Rule of Zero（自定义/删除其一时核对其余）；在下一次可能失败操作前将资源交标准容器、`unique_ptr` 或守卫（可移动独占句柄移后置空，保多步构造中途抛错逆序回滚）；在途 I/O 宿主禁拷移，可移动句柄绑稳定状态块；`commit`/`flush`/`join` 显式执行，不藏析构；**线程互斥锁在可能挂起的 `co_await` 前释放**，跨挂起租约由执行协程持有至完成/取消清理。
 - **指针、引用与对象生存期**：禁裸 `new`/`delete`（侵入计数、无锁交接、协程帧前缀与 SBO 原语除外）；`shared_ptr` 限跨异步共享状态块、`shared_ptr<const T>` 快照与可插拔存储，**禁非拥有观察指针改 `shared_ptr`/`weak_ptr`**；不可空不重绑用引用，仅可空、置空、解绑、值句柄、侵入链表或 C 边界用裸指针（禁 `optional<reference_wrapper<T>>`）。大小对齐!=开始生存，C 数组用 `vector`/`array`，SBO 存构造返回指针不强转首字节；联合体访问前须在生存期，原位替换禁先析构再抛错留计入 `size()` 空槽。
 - **借用期限与协程寿命**：返回/保存 `span`/`string_view`/迭代器须明示拥有者与失效操作（`borrowed_range` 不保活，扩容/擦除后重取）；可留存 `borrowed_text`/`borrowed_span` 拒临时容器与 `initializer_list`（同步消费可），宿主借用访问器限左值删右值，临时等待物删一元 `operator&`（`RUVIA_LIFETIMEBOUND` 与删拷移不阻纯右值直构返回成员）。**成员协程不延 `*this` 寿命且引用参数不变拥有者**，可留存冷任务返回前须拥有化或绑 `operation_scope`；挂起协程 lambda 禁读短命闭包捕获（即使按值，优先按值接参具名协程）。
 - **防重入、自别名与求值顺序**：重置包装先 `std::exchange` 置空再析构；终结回调前栈上快照，调用后禁访 `this`，成员按析构逆序声明（取消解链放末位）；输入借用目标存储先构独立缓冲再替换，嵌套移动测自包含，同数组用索引/偏移（跨对象 `uintptr_t` 作差非可移植保证）；转发才用 `std::forward` 不重复消费，NRVO 写 `return value;`，禁同调用既移走又读移前状态；有界投递先快照句柄取准入槽位再调同步工厂，被拒退回完整负载。
@@ -73,7 +73,7 @@ flowchart LR
 | **显式禁用** | 用 `variant`/静态分派、手写单遍状态机、`using`、`static_cast`/`bit_cast` | 禁 C++20 Modules、编译器扩展、业务 `dynamic_cast`（`typeid` 限异常归并）、`<regex>`、库内 `<iostream>`、`typedef`、C 强转、VLA/`alloca` |
 
 - **数值、时钟与流式解析**：整数窄化/转无符号前原始域校验（`in_range` 限标准整数），浮点窄化前比原值上下界（不用 `isfinite` 代）保字面量精度，掩码单项验 2 的幂；时长容量用饱和算术或 `limit - used < delta`，正延迟低精度转换向上取整 ceil，超时限流用 `steady_clock`。外部格式按字段宽度/字节序/编码序列化且禁写填充（`trivially_copyable` 不可直写，`bit_cast` 不转格式，`memcmp` 不代比较）。复杂流提具名函数/协程，单遍词法转义扫描（禁二次遍历/格式再解析），跨行流式折叠，`need_input` 存偏移防 $O(N^2)$，未转义零拷贝、按需 Copy-on-Unescape。
-- **错误与异常边界**（四级分流与形状见 `STYLE.md`）：外部输入错误返回值禁吞 `bad_alloc`；异常禁作控制流，仅能恢复/补上下文/履行契约层捕获（禁逐层重抛或转空值）；DLL 与 C 回调禁穿透 C++ 异常，`catch (...)` 仅顶层/`exception_ptr`/C 边界兜底并 `report_unhandled_failure` 上报（禁吞取消/停机）。至少基本异常保证，关键变更两阶段强保证，不可回滚状态机（`nghttp2`/`nghttp3`/HPACK）失败置毒至 `reset()`/断连；析构/释放/停止回调禁抛，`noexcept` 以实际为准（禁旧 `throw(...)`）。
+- **错误与异常边界**（四级分流与形状见 `STYLE.md`）：外部输入错误返回值禁吞 `bad_alloc`；异常禁作控制流，仅能恢复/补上下文/履行契约层捕获（禁逐层重抛或转空值）；DLL 与 C 回调禁穿透 C++ 异常，`catch (...)` 仅顶层/`exception_ptr`/C 边界兜底并 `report_unhandled_failure` 上报（禁吞取消/停机）。至少基本异常保证，关键变更两阶段强保证，不可回滚状态机（`nghttp2`/`nghttp3`/HPACK）失败置毒至 `reset()`/断连；析构/释放/停止回调禁外抛（清理错误内部消化/上报，防成员传染 `noexcept(false)`）；底层不抛的移动构造/移动赋值标（条件）`noexcept` 保容器扩容与两阶段提交强保证；可能分配或外抛的函数禁盲标 `noexcept`（逸出即 `std::terminate()` 且不保证栈展开，见 [except.terminate](https://timsong-cpp.github.io/cppwp/n4861/except.terminate)；禁旧 `throw(...)`）。
 
 ## 4. C++ 工程、构建与模块演进
 
