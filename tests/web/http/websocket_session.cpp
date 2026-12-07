@@ -39,11 +39,15 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
         auto websocket = session.open();
         std::exception_ptr failure;
         try {
-            auto message = co_await websocket.read();
-            if (!message) {
-                throw std::runtime_error("WebSocket message expected");
+            {
+                // Creating a read does not reserve the lane for a cold task.
+                auto unread = websocket.read();
+                auto message = co_await websocket.read();
+                if (!message) {
+                    throw std::runtime_error("WebSocket message expected");
+                }
+                co_await websocket.send(std::move(*message));
             }
-            co_await websocket.send(std::move(*message));
             EXPECT_FALSE(co_await websocket.read());
             EXPECT_EQ(websocket.peer_close_reason(), close_reason);
             server_end = websocket.termination();

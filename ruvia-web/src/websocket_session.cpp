@@ -27,6 +27,7 @@
 #include "ruvia/crypto.h"
 #include "ruvia/duplex_byte_transport.h"
 #include "ruvia/inbound_buffer.h"
+#include "ruvia/operation_interrupt.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/suspend_race.h"
 #include "ruvia/task.h"
@@ -42,7 +43,7 @@
 namespace ruvia::detail {
 namespace {
 
-// Thrown only by throw_interrupted(): read_owned() recognizes an interruption
+// Thrown only by throw_interrupted(): read() recognizes an interruption
 // by this type, so a write or transport failure that happens to carry the same
 // error code keeps its own handling.
 class websocket_interruption final : public std::system_error {
@@ -408,43 +409,30 @@ private:
 class websocket_session_core::read_guard_type final {
 public:
     explicit read_guard_type(websocket_session_core& connection) :
-        connection_(&connection) {
-        if (connection_->read_phase_ != read_phase_type::idle) {
-            connection_ = nullptr;
+        connection_(connection) {
+        if (connection_.reading_) {
             throw std::logic_error("concurrent websocket reads are not supported");
         }
-        connection_->read_phase_ = read_phase_type::reserved;
+        connection_.reading_ = true;
+        connection_.resume_pong_window_on_read_start();
+        connection_.resume_message_clock();
     }
 
     read_guard_type(const read_guard_type&) = delete;
     read_guard_type& operator=(const read_guard_type&) = delete;
-    read_guard_type(read_guard_type&& other) noexcept :
-        connection_(std::exchange(other.connection_, nullptr)) {}
-    read_guard_type& operator=(read_guard_type&&) = delete;
-
-    void start() {
-        if (connection_ == nullptr || connection_->read_phase_ != read_phase_type::reserved) {
-            std::terminate();
-        }
-        connection_->read_phase_ = read_phase_type::active;
-        connection_->resume_pong_window_on_read_start();
-        connection_->resume_message_clock();
-    }
 
     ~read_guard_type() {
-        if (connection_ != nullptr) {
-            if (!connection_->worker_.is_current()) {
-                std::terminate();
-            }
-            connection_->read_phase_ = read_phase_type::idle;
-            connection_->pause_message_clock();
-            connection_->read_interrupt_.reset();
-            connection_->reader_done_signal_.notify();
+        if (!connection_.worker_.is_current()) {
+            std::terminate();
         }
+        connection_.reading_ = false;
+        connection_.pause_message_clock();
+        connection_.read_interrupt_.reset();
+        connection_.reader_done_signal_.notify();
     }
 
 private:
-    websocket_session_core* connection_;
+    websocket_session_core& connection_;
 };
 
 websocket_session_core::websocket_session_core(duplex_byte_transport& transport, const worker_ref& worker_value, websocket_session_options options) :
@@ -585,7 +573,7 @@ bool websocket_session_core::liveness_active() const noexcept {
 }
 
 bool websocket_session_core::pong_observable() const noexcept {
-    return !write_lane_.write_in_progress() && read_phase_ == read_phase_type::active;
+    return !write_lane_.write_in_progress() && reading_;
 }
 
 void websocket_session_core::resume_pong_window_on_read_start() noexcept {
@@ -700,11 +688,6 @@ void websocket_session_core::fail_background(std::exception_ptr failure) noexcep
     }
 }
 
-task<std::optional<websocket_message>> websocket_session_core::read(operation_options options) {
-    require_current_worker();
-    return read_owned(read_guard_type(*this), std::move(options));
-}
-
 const std::shared_ptr<websocket_session_core::cancellation_target_type>& websocket_session_core::cancellation_target() {
     if (!cancellation_target_) {
         cancellation_target_ = make_worker_cancellation_target(*this, worker_);
@@ -714,7 +697,7 @@ const std::shared_ptr<websocket_session_core::cancellation_target_type>& websock
 
 void websocket_session_core::interrupt(operation_lane lane, operation_interrupt reason) noexcept {
     if (lane == operation_lane::read) {
-        if (read_phase_ != read_phase_type::active || read_interrupt_.has_value()) {
+        if (!reading_ || read_interrupt_.has_value()) {
             return;
         }
         read_interrupt_ = reason;
@@ -749,12 +732,15 @@ void websocket_session_core::throw_interrupted(operation_interrupt reason, const
     throw websocket_interruption(std::make_error_code(std::errc::operation_canceled), operation_name);
 }
 
-task<std::optional<websocket_message>> websocket_session_core::read_owned(read_guard_type read_guard_value, operation_options options) {
+task<std::optional<websocket_message>> websocket_session_core::read(operation_options options, bool* facade_read_lane) {
     require_current_worker();
+    std::optional<operation_lane_lease> facade_lease;
+    if (facade_read_lane != nullptr) {
+        facade_lease.emplace(claim_operation_lane(*facade_read_lane, "concurrent websocket reads are not supported"));
+    }
     std::optional<operation_interrupt> interrupted;
     {
-        read_guard_type active_read(std::move(read_guard_value));
-        active_read.start();
+        const read_guard_type active_read(*this);
         if (options.stop_token_.stop_requested()) {
             throw_interrupted(operation_interrupt::cancelled, "websocket read cancelled");
         }
@@ -1029,7 +1015,7 @@ task<void> websocket_session_core::close(websocket_close_code code, std::string 
             // validating frames and handling control traffic.
             const bool awaiting_peer_close = protocol_.liveness_mode() == websocket_liveness_mode::awaiting_peer_close;
             while (protocol_.liveness_mode() == websocket_liveness_mode::awaiting_peer_close || protocol_.liveness_mode() == websocket_liveness_mode::awaiting_peer_eof) {
-                if (read_phase_ != read_phase_type::idle) {
+                if (reading_) {
                     co_await reader_done_signal_.wait();
                 } else {
                     (void)co_await read();
@@ -1069,10 +1055,10 @@ task<void> websocket_session_core::detach_and_drain_writes() {
     // as heartbeat writes can outlive the periodic callback, so both phases are
     // part of the same structured drain. Force a transport abort when active
     // I/O remains even if the protocol already committed its normal close.
-    const bool has_active_io = read_phase_ == read_phase_type::active || write_lane_.write_in_progress();
+    const bool has_active_io = reading_ || write_lane_.write_in_progress();
     abort_transport(websocket_termination::aborted, has_active_io);
     while (has_operations_to_drain()) {
-        if (read_phase_ != read_phase_type::idle) {
+        if (reading_) {
             co_await reader_done_signal_.wait();
         } else {
             co_await write_lane_.wait();

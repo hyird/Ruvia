@@ -233,7 +233,8 @@ public:
 
     // A cancelled or timed-out read ends only its own wait: buffered input,
     // the read lane and the session stay intact for the next read.
-    [[nodiscard]] task<std::optional<websocket_message>> read(operation_options options = {});
+    // Facade reads also claim the lane that protects borrowed message bytes.
+    [[nodiscard]] task<std::optional<websocket_message>> read(operation_options options = {}, bool* facade_read_lane = nullptr);
     // A cancelled or timed-out output operation aborts the session, since a
     // partly written frame cannot be withdrawn.
     [[nodiscard]] task<void> write(websocket_opcode opcode, std::string_view payload, bool compress, websocket_write_extent extent, operation_options options);
@@ -288,12 +289,6 @@ private:
         adopt,
     };
 
-    enum class read_phase_type : std::uint8_t {
-        idle,
-        reserved,
-        active,
-    };
-
     enum class operation_lane : std::uint8_t {
         read,
         write,
@@ -330,7 +325,6 @@ private:
     void track_message_completion() noexcept;
     void resume_message_clock() noexcept;
     void pause_message_clock() noexcept;
-    [[nodiscard]] task<std::optional<websocket_message>> read_owned(read_guard_type read_guard, operation_options options);
     [[nodiscard]] task<void> write_owned(websocket_opcode opcode, std::string_view payload, write_operation_lease_type write_lease, bool compress, websocket_write_extent extent, operation_options options);
     [[nodiscard]] task<void> write_heartbeat_ping();
     bool accept_submitted_frame(websocket_frame_submit_status status);
@@ -349,7 +343,7 @@ private:
     }
     void notify_write_idle() noexcept;
     [[nodiscard]] bool has_operations_to_drain() const noexcept {
-        return read_phase_ != read_phase_type::idle || write_active_ || write_lane_.write_in_progress();
+        return reading_ || write_active_ || write_lane_.write_in_progress();
     }
 
     std::shared_ptr<websocket_state> facade_;
@@ -371,7 +365,7 @@ private:
     websocket_write_lane write_lane_;
     worker_signal reader_done_signal_;
     bool write_active_{false};
-    read_phase_type read_phase_{read_phase_type::idle};
+    bool reading_{false};
     std::optional<operation_interrupt> read_interrupt_;
     std::optional<operation_interrupt> write_interrupt_;
     std::uint64_t read_operation_id_{0};

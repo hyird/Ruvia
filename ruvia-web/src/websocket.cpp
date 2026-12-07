@@ -20,11 +20,6 @@
 #include "ruvia/worker_ref.h"
 #include "websocket_session.h"
 namespace {
-ruvia::task<std::optional<ruvia::websocket_message>> read_websocket(ruvia::detail::websocket_session_core& core, bool& read_active, ruvia::operation_options operation) {
-    auto lease = ruvia::claim_operation_lane(read_active, "concurrent websocket reads are not supported");
-    co_return co_await core.read(std::move(operation));
-}
-
 // The final fragment releases the data lane of its fragmented message.
 ruvia::task<void> write_websocket_payload(ruvia::detail::websocket_session_core& core, ruvia::websocket_opcode opcode, std::string payload_value, bool& write_active, bool compress, ruvia::detail::websocket_write_extent extent, ruvia::operation_options operation, bool& fragmented_message_active) {
     auto lease = ruvia::claim_operation_lane(write_active, "concurrent websocket output operations are not supported");
@@ -165,7 +160,7 @@ task<std::optional<websocket_message>> detail::websocket_state::read(operation_o
     if (read_timeout_) {
         operation = override_operation_options({.timeout_ = read_timeout_->value()}, std::move(operation));
     }
-    return operation_scope_.attach(read_websocket(core_, read_active_, std::move(operation)));
+    return operation_scope_.attach(core_.read(std::move(operation), &read_active_));
 }
 task<void> detail::websocket_state::send(websocket_message&& message, websocket_send_options options, operation_options operation) & {
     require_active();
