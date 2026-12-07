@@ -233,14 +233,34 @@ cache_control parse_cache_control(std::string_view value) noexcept {
     return std::move(parser).take_control();
 }
 
-cache_control parse_cache_control(const http_header_range_view& headers) noexcept {
+namespace {
+
+constexpr std::string_view cache_control_name = "Cache-Control";
+
+[[nodiscard]] bool is_cache_control_line(http_header_view field) noexcept {
+    return http_ascii_equals_ignore_case(field.name(), cache_control_name);
+}
+
+// `first` is a matching line. Continue at that position rather than
+// revisiting the part of the header block that preceded it.
+[[nodiscard]] cache_control parse_cache_control_lines(http_header_range_view::iterator first, const http_header_range_view::iterator& end) noexcept {
     cache_control_field_parser parser;
-    for (const auto field : headers) {
-        if (http_ascii_equals_ignore_case(field.name(), "Cache-Control")) {
+    parser.update((*first).value());
+    for (++first; first != end; ++first) {
+        const auto field = *first;
+        if (is_cache_control_line(field)) {
             parser.update(field.value());
         }
     }
     return std::move(parser).take_control();
+}
+
+}  // namespace
+
+cache_control parse_cache_control(const http_header_range_view& headers) noexcept {
+    const auto first = std::ranges::find_if(headers, is_cache_control_line);
+    const auto end = headers.end();
+    return first == end ? cache_control{} : parse_cache_control_lines(first, end);
 }
 
 bool has_http_cache_no_transform(std::string_view field_value) noexcept {
@@ -464,26 +484,23 @@ std::optional<cache_control> parse_targeted_cache_control(const http_header_rang
 }
 
 targeted_cache_control_selection resolve_targeted_cache_control(const http_header_range_view& headers, std::span<const borrowed_text> target_headers) {
-    const auto has_cache_control = [&headers]() noexcept {
-        for (const auto field : headers) {
-            if (http_ascii_equals_ignore_case(field.name(), "Cache-Control")) {
-                return true;
-            }
-        }
-        return false;
-    };
+    const auto end = headers.end();
+    auto first_standard = end;
+    auto standard_name = cache_control_name;
+    bool checked_standard = false;
     for (const auto target_entry : target_headers) {
         const auto target_name = target_entry.view();
         if (target_name.empty()) {
             continue;
         }
-        if (http_ascii_equals_ignore_case(target_name, "Cache-Control")) {
-            if (has_cache_control()) {
-                return {
-                    .control_ = parse_cache_control(headers),
-                    .selected_header_ = target_name,
-                    .targeted_ = false,
-                };
+        if (http_ascii_equals_ignore_case(target_name, cache_control_name)) {
+            if (!checked_standard) {
+                checked_standard = true;
+                first_standard = std::ranges::find_if(headers, is_cache_control_line);
+                if (first_standard != end) {
+                    standard_name = target_name;
+                    break;
+                }
             }
             continue;
         }
@@ -495,9 +512,15 @@ targeted_cache_control_selection resolve_targeted_cache_control(const http_heade
             };
         }
     }
+    if (!checked_standard) {
+        first_standard = std::ranges::find_if(headers, is_cache_control_line);
+    }
+    if (first_standard == end) {
+        return {};
+    }
     return {
-        .control_ = parse_cache_control(headers),
-        .selected_header_ = has_cache_control() ? std::string_view("Cache-Control") : std::string_view{},
+        .control_ = parse_cache_control_lines(first_standard, end),
+        .selected_header_ = standard_name,
         .targeted_ = false,
     };
 }

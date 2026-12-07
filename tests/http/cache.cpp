@@ -396,6 +396,30 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_selects_first_valid_targeted_fie
     EXPECT_EQ(selected.control_.max_age(), std::optional<std::uint64_t>(600));
 }
 
+TEST(RuviaHttpPublicApi, targeted_cache_control_distinguishes_empty_standard_field_from_absence) {
+    const std::array headers{
+        ruvia::http_header_view{"CDN-Cache-Control", "max-age=600"},
+        ruvia::http_header_view{"cache-control", ""},
+        ruvia::http_header_view{"CACHE-CONTROL", "max-age=20, immutable"},
+    };
+    const std::array<ruvia::borrowed_text, 3> targets{"CaChE-CoNtRoL", "Cache-Control", "CDN-Cache-Control"};
+
+    const auto absent_standard = ruvia::resolve_targeted_cache_control(std::span(headers).first(1), targets);
+    EXPECT_TRUE(absent_standard.targeted_);
+    EXPECT_EQ(absent_standard.control_.max_age(), 600U);
+
+    const auto empty_standard = ruvia::resolve_targeted_cache_control(std::span(headers).first(2), targets);
+    EXPECT_FALSE(empty_standard.targeted_);
+    EXPECT_EQ(empty_standard.selected_header_, "CaChE-CoNtRoL");
+    EXPECT_FALSE(empty_standard.control_.max_age().has_value());
+
+    const auto fallback = ruvia::resolve_targeted_cache_control(headers, {});
+    EXPECT_FALSE(fallback.targeted_);
+    EXPECT_EQ(fallback.selected_header_, "Cache-Control");
+    EXPECT_EQ(fallback.control_.max_age(), 20U);
+    EXPECT_TRUE(fallback.control_.immutable());
+}
+
 TEST(RuviaHttpPublicApi, targeted_cache_control_combines_only_the_selected_fields) {
     const std::array<ruvia::borrowed_text, 2> targets{"Partner-Cache-Control", "CDN-Cache-Control"};
     std::array headers{
