@@ -1381,6 +1381,9 @@ TEST(Ruvia, http_client_redirect_resolves_relative_paths_under_long_base_directo
         const auto current = directory + "/index;lang=en?old=yes";
         check_resolved_target(origin, current, "./sub//../item;v=2?name=a%2Fb&empty=#details", directory + "/sub/item;v=2?name=a%2Fb&empty=");
         check_resolved_target(origin, current, "../list/./", "/catalog/list/");
+        check_resolved_target(origin, current, "../../..?", "/?");
+        check_resolved_target(origin, directory + "//index", ".?name=a%2Fb", directory + "//?name=a%2Fb");
+        check_redirect_target_failure(origin, current, "../list/%00", http_client_redirect_resolution_error::invalid_location);
         check_resolved_target(origin, current, "?", directory + "/index;lang=en?");
     }
 }

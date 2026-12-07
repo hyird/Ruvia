@@ -1,6 +1,5 @@
 #include "ruvia/http_client_redirect.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -17,52 +16,35 @@
 namespace ruvia {
 namespace {
 
-void remove_http_client_last_path_segment(std::string& path) noexcept {
-    const auto slash = path.rfind('/');
-    if (slash == std::string::npos) {
-        path.clear();
+// Compact the merged absolute path in place. Empty segments are significant:
+// RFC 3986 section 5.2.4 turns "/a//." into "/a//", not "/a/".
+void normalize_http_client_absolute_path(std::string& path) {
+    if (path.find("/.") == std::string::npos) {
         return;
     }
-    path.erase(slash);
-}
-
-// `path` is always absolute: every caller builds it from a '/'-prefixed
-// reference path or base directory, so only the '/'-led dot-segment cases of
-// RFC 3986 section 5.2.4 can occur.
-void normalize_http_client_absolute_path(std::string_view path, std::size_t extra_reserve, std::string& normalized) {
-    normalized.clear();
-    normalized.reserve((path.empty() ? 1U : path.size()) + extra_reserve);
-    if (!path.empty() && path.find("/.") == std::string_view::npos) {
-        normalized.append(path.data(), path.size());
-        return;
-    }
-    auto remaining = path;
-    while (!remaining.empty()) {
-        // RFC 3986 section 5.2.4 deliberately moves one path segment at a
-        // time. Empty segments are significant: reducing the path to a stack
-        // of non-dot segments would turn "/a//." into "/a/" instead of the
-        // required "/a//".
-        if (remaining.starts_with("/./")) {
-            remaining.remove_prefix(2);
-        } else if (remaining == "/.") {
-            remaining = "/";
-        } else if (remaining.starts_with("/../")) {
-            remaining.remove_prefix(3);
-            remove_http_client_last_path_segment(normalized);
-        } else if (remaining == "/..") {
-            remaining = "/";
-            remove_http_client_last_path_segment(normalized);
+    const std::string_view input = path;
+    std::size_t written = 0;
+    for (std::size_t start = 0; start < input.size();) {
+        const auto slash = input.find('/', start + 1);
+        const auto end = slash == std::string_view::npos ? input.size() : slash;
+        const auto segment = input.substr(start, end - start);
+        if (segment == "/." || segment == "/..") {
+            if (segment == "/..") {
+                const auto previous = input.substr(0, written).rfind('/');
+                written = previous == std::string_view::npos ? 0 : previous;
+            }
+            if (end == input.size()) {
+                path[written++] = '/';
+            }
         } else {
-            const auto next_slash = remaining.find('/', 1);
-            const auto segment_bytes = next_slash == std::string_view::npos ? remaining.size() : next_slash;
-            normalized.append(remaining.substr(0, segment_bytes));
-            remaining.remove_prefix(segment_bytes);
+            if (written != start) {
+                std::memmove(path.data() + written, segment.data(), segment.size());
+            }
+            written += segment.size();
         }
+        start = end;
     }
-
-    if (normalized.empty()) {
-        normalized.push_back('/');
-    }
+    path.resize(written);
 }
 
 // Merges the reference's path/query with the current origin-form target per
@@ -80,61 +62,41 @@ void normalize_http_client_absolute_path(std::string_view path, std::size_t extr
         return false;
     }
 
-    static constexpr std::size_t inline_path_capacity = 256;
-    std::array<char, inline_path_capacity> inline_merged_path{};
-    std::string merged_path_storage;
-    std::string_view merged_path;
-    std::string_view selected_query;
+    std::string_view directory;
+    auto path = reference_path;
+    auto selected_query = reference_query;
     bool has_selected_query = has_reference_query;
-
+    const bool preserve_base_path = !has_authority && reference_path.empty();
     if (has_authority) {
-        if (!reference_path.empty() && reference_path.front() != '/') {
+        if (path.empty()) {
+            path = "/";
+        } else if (path.front() != '/') {
             return false;
         }
-        merged_path = reference_path.empty() ? std::string_view("/") : reference_path;
-        selected_query = reference_query;
-    } else {
+    } else if (preserve_base_path || path.front() != '/') {
         const auto base_query_at = current_target.find('?');
-        const bool has_base_query = base_query_at != std::string_view::npos;
-        const auto base_path = has_base_query ? current_target.substr(0, base_query_at) : current_target;
-        const auto base_query = has_base_query ? current_target.substr(base_query_at + 1) : std::string_view{};
-
-        if (reference_path.empty()) {
-            merged_path = base_path;
-            if (has_reference_query) {
-                selected_query = reference_query;
-            } else {
-                has_selected_query = has_base_query;
-                selected_query = base_query;
+        const auto base_path = current_target.substr(0, base_query_at);
+        if (preserve_base_path) {
+            // RFC 3986 section 5.2.2 copies the base path verbatim.
+            path = base_path;
+            if (!has_reference_query && base_query_at != std::string_view::npos) {
+                has_selected_query = true;
+                selected_query = current_target.substr(base_query_at + 1);
             }
-        } else if (reference_path.front() == '/') {
-            merged_path = reference_path;
-            selected_query = reference_query;
         } else {
-            const auto prefix_size = base_path.rfind('/') + 1U;
-            const auto total_path_size = prefix_size + reference_path.size();
-            if (total_path_size <= inline_merged_path.size()) {
-                std::memcpy(inline_merged_path.data(), base_path.data(), prefix_size);
-                std::memcpy(inline_merged_path.data() + prefix_size, reference_path.data(), reference_path.size());
-                merged_path = std::string_view(inline_merged_path.data(), total_path_size);
-            } else {
-                merged_path_storage.reserve(total_path_size);
-                merged_path_storage.append(base_path.data(), prefix_size);
-                merged_path_storage.append(reference_path.data(), reference_path.size());
-                merged_path = merged_path_storage;
-            }
-            selected_query = reference_query;
+            directory = base_path.substr(0, base_path.rfind('/') + 1);
         }
     }
 
     const std::size_t query_extra = has_selected_query ? 1U + selected_query.size() : 0U;
-    if (!has_authority && reference_path.empty()) {
-        // RFC 3986 section 5.2.2 copies the base path for an empty reference path.
-        resolved.clear();
-        resolved.reserve(merged_path.size() + query_extra);
-        resolved.append(merged_path.data(), merged_path.size());
-    } else {
-        normalize_http_client_absolute_path(merged_path, query_extra, resolved);
+    resolved.clear();
+    resolved.reserve(directory.size() + path.size() + query_extra);
+    if (!directory.empty()) {
+        resolved.append(directory);
+    }
+    resolved.append(path);
+    if (!preserve_base_path) {
+        normalize_http_client_absolute_path(resolved);
     }
     if (has_selected_query) {
         resolved.push_back('?');
