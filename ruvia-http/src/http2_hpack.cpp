@@ -9,7 +9,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include <nghttp2/nghttp2.h>
 
@@ -209,19 +208,14 @@ public:
             owned_value.assign(value);
             value = owned_value;
         }
-        const bool sensitive = never_index || http_field_never_indexed(name);
-        const nghttp2_nv field{
-            .name = reinterpret_cast<std::uint8_t*>(const_cast<char*>(name.data())),
-            .value = reinterpret_cast<std::uint8_t*>(const_cast<char*>(value.data())),
-            .namelen = name.size(),
-            .valuelen = value.size(),
-            .flags = static_cast<std::uint8_t>(sensitive ? NGHTTP2_NV_FLAG_NO_INDEX : NGHTTP2_NV_FLAG_NONE),
-        };
+        const auto field = make_nv(name, value, never_index);
         encode_nv(output, &field, 1);
     }
 
     void encode_block(std::string& output, std::span<const http_header_view> headers) {
         std::string aliased_storage;
+        http_header_descriptor_storage<nghttp2_nv> storage;
+        storage.reserve(headers.size());
         std::size_t aliased_bytes = 0;
         const auto count_aliased = [&](std::string_view text) {
             if (http_text_aliases_string(text, output)) {
@@ -232,40 +226,42 @@ public:
             }
         };
         for (const auto& header : headers) {
-            count_aliased(header.name());
-            count_aliased(header.value());
+            const auto name = header.name();
+            const auto value = header.value();
+            count_aliased(name);
+            count_aliased(value);
+            storage.append(make_nv(name, value));
         }
+        const auto fields = storage.mutable_view();
         if (aliased_bytes != 0) {
             aliased_storage.reserve(aliased_bytes);
-        }
-        std::vector<nghttp2_nv> fields;
-        fields.reserve(headers.size());
-        for (const auto& header : headers) {
-            auto name = header.name();
-            auto value = header.value();
-            if (http_text_aliases_string(name, output)) {
-                const auto offset = aliased_storage.size();
-                aliased_storage.append(name);
-                name = std::string_view(aliased_storage).substr(offset, name.size());
+            const auto preserve = [&](std::string_view text, std::uint8_t*& pointer) {
+                if (http_text_aliases_string(text, output)) {
+                    const auto offset = aliased_storage.size();
+                    aliased_storage.append(text);
+                    pointer = reinterpret_cast<std::uint8_t*>(aliased_storage.data() + offset);
+                }
+            };
+            for (std::size_t index = 0; index < fields.size(); ++index) {
+                preserve(headers[index].name(), fields[index].name);
+                preserve(headers[index].value(), fields[index].value);
             }
-            if (http_text_aliases_string(value, output)) {
-                const auto offset = aliased_storage.size();
-                aliased_storage.append(value);
-                value = std::string_view(aliased_storage).substr(offset, value.size());
-            }
-            const bool sensitive = http_field_never_indexed(name);
-            fields.push_back(nghttp2_nv{
-                .name = reinterpret_cast<std::uint8_t*>(const_cast<char*>(name.data())),
-                .value = reinterpret_cast<std::uint8_t*>(const_cast<char*>(value.data())),
-                .namelen = name.size(),
-                .valuelen = value.size(),
-                .flags = static_cast<std::uint8_t>(sensitive ? NGHTTP2_NV_FLAG_NO_INDEX : NGHTTP2_NV_FLAG_NONE),
-            });
         }
         encode_nv(output, fields.empty() ? nullptr : fields.data(), fields.size());
     }
 
 private:
+    [[nodiscard]] static nghttp2_nv make_nv(std::string_view name, std::string_view value, bool never_index = false) noexcept {
+        const bool sensitive = never_index || http_field_never_indexed(name);
+        return {
+            .name = reinterpret_cast<std::uint8_t*>(const_cast<char*>(name.data())),
+            .value = reinterpret_cast<std::uint8_t*>(const_cast<char*>(value.data())),
+            .namelen = name.size(),
+            .valuelen = value.size(),
+            .flags = static_cast<std::uint8_t>(sensitive ? NGHTTP2_NV_FLAG_NO_INDEX : NGHTTP2_NV_FLAG_NONE),
+        };
+    }
+
     struct deflater_deleter final {
         void operator()(nghttp2_hd_deflater* deflater) const noexcept {
             nghttp2_hd_deflate_del(deflater);

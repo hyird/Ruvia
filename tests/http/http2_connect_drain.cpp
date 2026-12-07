@@ -1003,6 +1003,45 @@ TEST(Ruvia, hpack_public_encoder_accepts_fields_borrowed_from_output) {
     }
 }
 
+TEST(Ruvia, hpack_public_bulk_encoder_preserves_borrowed_fields_when_output_grows) {
+    for (const std::size_t count : {3U, 40U}) {
+        SCOPED_TRACE(count);
+        std::string output;
+        prepare_alias_output(output, true);
+        const std::string prefix(output);
+        const auto alias_offset = prefix.find("x-alias-name");
+        const auto value_offset = prefix.find("abcdefghijklmnopqrstuvwxyz");
+        const auto view = std::string_view(output);
+        std::vector<ruvia::http_header_view> fields(count, {"x-outside", "outside-value"});
+        fields.front() = {view.substr(alias_offset, 12), "first"};
+        fields[1] = {"authorization", view.substr(value_offset, 100)};
+        fields.back() = {"x-terminator", std::string_view(output.data() + output.size(), 1)};
+
+        ruvia::hpack_encoder encoder(4096);
+        encoder.encode_headers(output, fields);
+        EXPECT_TRUE(output.starts_with(prefix));
+        fields.front() = {std::string_view(prefix).substr(alias_offset, 12), "first"};
+        fields[1] = {"authorization", std::string_view(prefix).substr(value_offset, 100)};
+        fields.back() = {"x-terminator", std::string_view("\0", 1)};
+
+        ruvia::hpack_decoder decoder;
+        std::size_t received = 0;
+        EXPECT_EQ(decoder.decode(std::string_view(output).substr(prefix.size()), [&](std::string_view name, std::string_view value, bool never_index) {
+            if (received >= fields.size()) {
+                ADD_FAILURE() << "unexpected extra header";
+                return false;
+            }
+            EXPECT_EQ(name, fields[received].name());
+            EXPECT_EQ(value, fields[received].value());
+            EXPECT_EQ(never_index, received == 1);
+            ++received;
+            return true;
+        }),
+            ruvia::hpack_decode_status::accepted);
+        EXPECT_EQ(received, count);
+    }
+}
+
 TEST(Ruvia, hpack_public_encoder_never_indexes_sensitive_fields) {
     // RFC 7541 section 7.1.3: credentials use the never-indexed literal form,
     // even when the static table holds an exact name/value match.

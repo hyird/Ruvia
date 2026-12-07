@@ -26,6 +26,7 @@
 #include "ruvia/http1_server_response.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
+#include "ruvia/http2_hpack.h"
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
 #include <ngtcp2/ngtcp2.h>
@@ -338,6 +339,41 @@ TEST(Ruvia, http2_outbound_hpack_allocation_failures_preserve_state_and_reclaim_
     EXPECT_NE(terminal, 0U);
     ::testing::Test::RecordProperty("allocation_failure_sites", std::to_string(baseline.allocations_));
     ::testing::Test::RecordProperty("terminal_failure_sites", std::to_string(terminal));
+}
+
+TEST(Ruvia, hpack_bulk_encoding_of_one_field_needs_no_extra_allocation) {
+    const std::array fields{ruvia::http_header_view{":method", "GET"}};
+    ruvia::hpack_encoder single_field;
+    std::string reference;
+    reference.reserve(256);
+    std::size_t allocation_budget = 0;
+    {
+        // Account for allocations inside nghttp2 without pinning their count.
+        const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
+        single_field.encode_field(reference, fields.front().name(), fields.front().value());
+        allocation_budget = allocation_index;
+    }
+
+    ruvia::hpack_encoder encoder;
+    std::string output;
+    output.reserve(256);
+    {
+        const allocation_scope scope(allocation_budget);
+        encoder.encode_headers(output, fields);
+    }
+    ruvia::hpack_decoder decoder;
+    std::size_t received = 0;
+    EXPECT_EQ(decoder.decode(output, [&](std::string_view name, std::string_view value) {
+        if (received == fields.size()) {
+            return false;
+        }
+        EXPECT_EQ(name, fields[received].name());
+        EXPECT_EQ(value, fields[received].value());
+        ++received;
+        return true;
+    }),
+        ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(received, fields.size());
 }
 #endif
 
