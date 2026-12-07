@@ -629,23 +629,9 @@ void worker_dispatcher::detach_context() noexcept {
         }
     }
 
-    // The caller guarantees no worker-thread timer activity runs concurrently
-    // with detach_context: event_loop_pool joins its threads first, an attached
-    // loop invokes this from its terminal context handler, and the external
-    // context service invokes it while the context is shutting down. The timer
-    // heap is therefore exclusively owned here. All user-owned closures are
-    // destroyed outside the mutex so a destructor that releases another worker
-    // primitive cannot deadlock. Slots stay in place: bound registrations may
-    // still read their activity until the dispatcher itself is destroyed.
-    timers_stopping_.store(true, std::memory_order_release);
-    std::vector<timer_entry>().swap(timers_);
-    timer_armed_ = false;
-    timer_.reset();
-    for (std::size_t index = 0; index < timer_slots_.size(); ++index) {
-        if (timer_slots_[index].occupied_) {
-            static_cast<void>(release_timer_slot(index));
-        }
-    }
+    // Worker timer activity is serialized with detachment. Destroy any
+    // remaining closures outside the mutex without invoking them.
+    stop_timers(timer_stop_delivery::discard);
     if (external_runner_.exchange(false, std::memory_order_acq_rel)) {
         unregister_external_runner(this);
     }

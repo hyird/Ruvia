@@ -124,7 +124,12 @@ public:
     // `cancelled` inline from the handler a foreign thread posts, or deferred
     // when the caller is already running on this worker.
     void request_timer_cancellation(std::size_t slot, std::uint64_t generation, bool notify) noexcept;
-    void stop_timers() noexcept;
+    enum class timer_stop_delivery : std::uint8_t {
+        notify_cancelled,
+        discard,
+    };
+    // On the worker, or after detachment has serialized its timer activity.
+    void stop_timers(timer_stop_delivery delivery = timer_stop_delivery::notify_cancelled) noexcept;
     // Runs the owned/attached io_context with a thread-local worker identity so
     // worker-affine hot paths do not lock merely to prove their current worker.
     // External owners that run an attached context directly retain the safe

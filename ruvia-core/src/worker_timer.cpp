@@ -441,8 +441,9 @@ move_only_function<void(worker_timer_status)> worker_dispatcher::take_timer(std:
     return release_timer_slot(slot_index);
 }
 
-void worker_dispatcher::stop_timers() noexcept {
-    if (timers_stopping_.exchange(true, std::memory_order_acq_rel)) {
+void worker_dispatcher::stop_timers(timer_stop_delivery delivery) noexcept {
+    const bool notify = delivery == timer_stop_delivery::notify_cancelled;
+    if (timers_stopping_.exchange(true, std::memory_order_acq_rel) && notify) {
         return;
     }
     ++timer_generation_;
@@ -456,15 +457,16 @@ void worker_dispatcher::stop_timers() noexcept {
     for (const auto& entry : timers_) {
         timer_slots_[entry.slot_].heap_index_ = no_timer_slot;
     }
-    timers_.clear();
-    release_drained_timer_heap();
+    // Admission is closed permanently. Free the heap but keep the stable slots
+    // so outstanding registrations can still read their inactive generation.
+    std::vector<timer_entry>().swap(timers_);
     for (std::size_t index = 0; index < timer_slots_.size(); ++index) {
         if (!timer_slots_[index].occupied_) {
             continue;
         }
         auto completion = release_timer_slot(index);
         try {
-            if (completion) {
+            if (notify && completion) {
                 completion(worker_timer_status::cancelled);
             }
         } catch (...) {
