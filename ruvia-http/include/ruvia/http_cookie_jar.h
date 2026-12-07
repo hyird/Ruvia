@@ -64,7 +64,7 @@ public:
         if (cookies_.empty()) {
             return;
         }
-        if (next_expiry_.has_value() && now >= *next_expiry_) {
+        if (next_expiry_check_.has_value() && now >= *next_expiry_check_) {
             discard_expired(now);
         }
         if (cookies_.empty()) {
@@ -150,14 +150,14 @@ private:
     void discard_expired(std::chrono::system_clock::time_point now);
     [[nodiscard]] static std::size_t entry_storage_bytes(std::string_view name, std::string_view value, std::string_view path, std::string_view domain) noexcept;
     [[nodiscard]] bool has_capacity(std::size_t replaced_bytes, std::size_t replacement_bytes, bool adding) const noexcept;
-    void recompute_next_expiry() noexcept;
 
     std::string host_;
     http_scheme scheme_{http_scheme::http};
     std::size_t max_cookies_{256};
     std::size_t max_cookie_bytes_{std::size_t{32} * 1024};
     std::vector<stored_cookie> cookies_;
-    std::optional<std::chrono::system_clock::time_point> next_expiry_{};
+    // Lower bound on the next expiry; deletion and extension may leave an earlier check.
+    std::optional<std::chrono::system_clock::time_point> next_expiry_check_{};
     std::size_t cookie_bytes_{0};
 };
 

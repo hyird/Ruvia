@@ -957,6 +957,25 @@ TEST(RuviaHttpPublicApi, cookie_jar_does_not_charge_due_cookies_against_batch_ca
     }
 }
 
+TEST(RuviaHttpPublicApi, cookie_jar_reuses_capacity_at_the_next_deadline_after_batch_updates) {
+    using namespace std::chrono;
+    const auto start = sys_days{year{2024} / 1 / 1};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test", {.max_cookies_ = 3});
+    ASSERT_TRUE(jar.apply_set_cookie("/", "first=old; Max-Age=2", start));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "second=old; Max-Age=4", start));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "third=old; Max-Age=6", start));
+    const std::array fields{
+        ruvia::http_header_view("Set-Cookie", "first=; Max-Age=0"),
+        ruvia::http_header_view("Set-Cookie", "second=new; Max-Age=9"),
+        ruvia::http_header_view("Set-Cookie", "fourth=keep"),
+    };
+    jar.apply_response_cookies("/", fields, start + seconds{1});
+    EXPECT_FALSE(jar.apply_set_cookie("/", "fifth=keep", start + seconds{5}));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "fifth=keep", start + seconds{6}));
+    EXPECT_EQ(jar.format_cookie_header("/", true, start + seconds{6}), "second=new; fourth=keep; fifth=keep");
+    EXPECT_EQ(jar.format_cookie_header("/", true, start + seconds{10}), "fourth=keep; fifth=keep");
+}
+
 TEST(RuviaHttpPublicApi, cookie_jar_uses_the_path_of_an_absolute_request_target) {
     const auto now = std::chrono::sys_days{std::chrono::year{2024} / 1 / 1};
     ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "shop.example.test");

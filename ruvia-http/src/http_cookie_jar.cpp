@@ -133,15 +133,6 @@ void http_cookie_jar::reserve_cookie_slot() {
     cookies_.reserve(cookies_.size() + growth);
 }
 
-void http_cookie_jar::recompute_next_expiry() noexcept {
-    next_expiry_.reset();
-    for (const auto& cookie : cookies_) {
-        if (cookie.expires_.has_value() && (!next_expiry_.has_value() || *cookie.expires_ < *next_expiry_)) {
-            next_expiry_ = *cookie.expires_;
-        }
-    }
-}
-
 void http_cookie_jar::discard_expired(std::chrono::system_clock::time_point now) {
     std::optional<std::chrono::system_clock::time_point> earliest_expiry;
     std::erase_if(cookies_, [this, now, &earliest_expiry](const stored_cookie& cookie) {
@@ -157,12 +148,12 @@ void http_cookie_jar::discard_expired(std::chrono::system_clock::time_point now)
         cookie_bytes_ -= entry_storage_bytes(cookie.name_, cookie.value_, cookie.path_, cookie.domain_);
         return true;
     });
-    next_expiry_ = earliest_expiry;
+    next_expiry_check_ = earliest_expiry;
 }
 
 void http_cookie_jar::clear() noexcept {
     cookies_.clear();
-    next_expiry_.reset();
+    next_expiry_check_.reset();
     cookie_bytes_ = 0;
 }
 
@@ -270,11 +261,10 @@ bool http_cookie_jar::store_received_cookie(const received_cookie& cookie, std::
     // A saturated future deadline can already be due at the clock maximum.
     if (cookie.expired_ || (cookie.expires_.has_value() && *cookie.expires_ <= now)) {
         if (match != cookies_.end()) {
-            const bool removed_earliest = match->expires_.has_value() && next_expiry_ == match->expires_;
             cookie_bytes_ -= replaced_bytes;
             cookies_.erase(match);
-            if (removed_earliest) {
-                recompute_next_expiry();
+            if (cookies_.empty()) {
+                next_expiry_check_.reset();
             }
         }
         return true;
@@ -294,11 +284,7 @@ bool http_cookie_jar::store_received_cookie(const received_cookie& cookie, std::
         const auto insertion_index = (insertion == end ? current : insertion) - cookies_.begin();
         reserve_cookie_slot();
         cookies_.emplace(cookies_.begin() + insertion_index, std::move(replacement));
-        if (cookie.expires_.has_value() && (!next_expiry_.has_value() || *cookie.expires_ < *next_expiry_)) {
-            next_expiry_ = *cookie.expires_;
-        }
     } else {
-        const auto old_expires = match->expires_;
         // Stage both changes before touching the stored cookie. Large reductions
         // return obsolete capacity instead of keeping it outside the byte budget.
         const auto prepare_text = [](const std::string& stored, std::string_view incoming) -> std::optional<std::string> {
@@ -323,18 +309,16 @@ bool http_cookie_jar::store_received_cookie(const received_cookie& cookie, std::
         match->expires_ = cookie.expires_;
         match->secure_ = cookie.secure_;
         match->partitioned_ = cookie.partitioned_;
-        if (cookie.expires_.has_value() && (!next_expiry_.has_value() || *cookie.expires_ <= *next_expiry_)) {
-            next_expiry_ = *cookie.expires_;
-        } else if (old_expires.has_value() && next_expiry_ == old_expires) {
-            recompute_next_expiry();
-        }
+    }
+    if (cookie.expires_.has_value() && (!next_expiry_check_.has_value() || *cookie.expires_ < *next_expiry_check_)) {
+        next_expiry_check_ = *cookie.expires_;
     }
     cookie_bytes_ = cookie_bytes_ - replaced_bytes + replacement_bytes;
     return true;
 }
 
 bool http_cookie_jar::apply_set_cookie(std::string_view request_target, std::string_view set_cookie_value, std::chrono::system_clock::time_point now) {
-    if (!cookies_.empty() && next_expiry_.has_value() && now >= *next_expiry_) {
+    if (!cookies_.empty() && next_expiry_check_.has_value() && now >= *next_expiry_check_) {
         discard_expired(now);
     }
     auto accepted = accept_set_cookie_view(set_cookie_value, now);
@@ -356,7 +340,7 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
         }
         if (!discarded_expired) {
             discarded_expired = true;
-            if (next_expiry_.has_value() && now >= *next_expiry_) {
+            if (next_expiry_check_.has_value() && now >= *next_expiry_check_) {
                 discard_expired(now);
             }
         }
