@@ -213,6 +213,40 @@ TEST(RuviaHttpPublicApi, cors_preflight_merges_already_listed_vary_and_respects_
     EXPECT_EQ(vary.value_, "Accept-Encoding, origin, access-control-request-method, access-control-request-headers");
 }
 
+TEST(RuviaHttpPublicApi, cors_preflight_promotes_first_allow_without_overwriting_route_headers) {
+    const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{
+        .allowed_origins_ = {"https://app.example.com"},
+        .allow_credentials_ = true,
+        .max_age_ = std::chrono::seconds{60},
+    });
+    const std::array fields{
+        ruvia::http_header_view{"Origin", "https://app.example.com"},
+        ruvia::http_header_view{"Access-Control-Request-Method", "POST"},
+        ruvia::http_header_view{"Access-Control-Request-Headers", "X-Requested"},
+    };
+    const auto request = ruvia::make_http_request("OPTIONS", "/resource", fields, {}).value();
+    for (const bool has_route_header : {false, true}) {
+        SCOPED_TRACE(has_route_header);
+        ruvia::http_response response;
+        response.header("Allow", "GET, HEAD, POST, OPTIONS");
+        response.header("allow", "DELETE", {.mode_ = ruvia::http_response_header_mode::append});
+        if (has_route_header) {
+            response.header("access-control-allow-headers", "X-Route");
+        }
+        ASSERT_TRUE(policy.apply_response_headers(request, response));
+        ASSERT_TRUE(policy.apply_response_headers(request, response));
+        const auto methods = ruvia::find_unique_http_header(response.headers(), "Access-Control-Allow-Methods");
+        const auto headers = ruvia::find_unique_http_header(response.headers(), "Access-Control-Allow-Headers");
+        EXPECT_EQ(methods.status_, ruvia::unique_lookup_status::found);
+        EXPECT_EQ(methods.value_, "GET, HEAD, POST, OPTIONS");
+        EXPECT_EQ(headers.status_, ruvia::unique_lookup_status::found);
+        EXPECT_EQ(headers.value_, has_route_header ? "X-Route" : "X-Requested");
+        EXPECT_EQ(response.header("Access-Control-Allow-Origin"), "https://app.example.com");
+        EXPECT_EQ(response.header("Access-Control-Allow-Credentials"), "true");
+        EXPECT_EQ(response.header("Access-Control-Max-Age"), "60");
+    }
+}
+
 TEST(RuviaHttpPublicApi, cors_preflight_raw_fields_reject_repeated_singletons) {
     constexpr char origin[] = "https://app.example.com";
     const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{.allowed_origins_ = {origin}, .allowed_methods_ = {"POST"}});

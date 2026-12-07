@@ -584,60 +584,68 @@ bool http_cors_policy::apply_response_headers(const http_request& request, http_
         return false;
     }
     const bool preflight = options && origin.has_value() && requested_method.has_value();
-    const bool reflect_headers = preflight && reflect_request_headers_ && !response.header("Access-Control-Allow-Headers").has_value();
+    const auto has_header = [&response](std::string_view name) noexcept {
+        return response.header(name).has_value();
+    };
+    const bool add_allow_headers = preflight && !has_header("Access-Control-Allow-Headers");
     std::string reflected_headers;
-    if (options && !collect_requested_headers(request.headers(), max_http_header_fields, reflect_headers ? &reflected_headers : nullptr)) {
+    if (options && !collect_requested_headers(request.headers(), max_http_header_fields, add_allow_headers && reflect_request_headers_ ? &reflected_headers : nullptr)) {
         return false;
     }
 
-    editable_http_headers(response).transact([&](editable_http_headers candidate) {
-        const auto has_header = [&](std::string_view name) noexcept {
-            return find_first_http_header(candidate.headers(), name).has_value();
-        };
-        bool has_allow_origin = has_header("Access-Control-Allow-Origin");
-        if (!has_allow_origin) {
-            if (allow_any_origin_) {
-                candidate.set("Access-Control-Allow-Origin", "*");
-                has_allow_origin = true;
-            } else if (origin.has_value()) {
-                candidate.set("Access-Control-Allow-Origin", *origin);
-                has_allow_origin = true;
-            } else if (exact_origins_.size() == 1 && suffix_rules_.empty()) {
-                candidate.set("Access-Control-Allow-Origin", exact_origins_.front());
-                has_allow_origin = true;
-            }
+    std::array<http_header_view, 5> additions;
+    std::size_t count = 0;
+    const auto add = [&additions, &count](std::string_view name, std::string_view value) noexcept {
+        additions[count++] = http_header_view(name, value);
+    };
+    bool has_allow_origin = has_header("Access-Control-Allow-Origin");
+    if (!has_allow_origin) {
+        if (allow_any_origin_) {
+            add("Access-Control-Allow-Origin", "*");
+            has_allow_origin = true;
+        } else if (origin.has_value()) {
+            add("Access-Control-Allow-Origin", *origin);
+            has_allow_origin = true;
+        } else if (exact_origins_.size() == 1 && suffix_rules_.empty()) {
+            add("Access-Control-Allow-Origin", exact_origins_.front());
+            has_allow_origin = true;
         }
-        if (has_allow_origin && allow_credentials_ && !has_header("Access-Control-Allow-Credentials")) {
-            candidate.set("Access-Control-Allow-Credentials", "true");
-        }
+    }
+    if (has_allow_origin && allow_credentials_ && !has_header("Access-Control-Allow-Credentials")) {
+        add("Access-Control-Allow-Credentials", "true");
+    }
 
-        if (preflight) {
-            if (!has_header("Access-Control-Allow-Methods")) {
-                if (!joined_allowed_methods_.empty()) {
-                    candidate.set("Access-Control-Allow-Methods", joined_allowed_methods_);
-                } else if (const auto allow = find_first_http_header(candidate.headers(), "Allow"); allow.has_value() && !allow->empty()) {
-                    candidate.set("Access-Control-Allow-Methods", *allow);
-                } else {
-                    candidate.set("Access-Control-Allow-Methods", *requested_method);
-                }
+    if (preflight) {
+        if (!has_header("Access-Control-Allow-Methods")) {
+            if (!joined_allowed_methods_.empty()) {
+                add("Access-Control-Allow-Methods", joined_allowed_methods_);
+            } else if (const auto allow = response.header("Allow"); allow.has_value() && !allow->empty()) {
+                add("Access-Control-Allow-Methods", *allow);
+            } else {
+                add("Access-Control-Allow-Methods", *requested_method);
             }
-            if (!has_header("Access-Control-Allow-Headers")) {
-                if (!reflect_request_headers_ && !joined_allowed_headers_.empty()) {
-                    candidate.set("Access-Control-Allow-Headers", joined_allowed_headers_);
-                } else if (reflect_request_headers_ && !reflected_headers.empty()) {
-                    candidate.set("Access-Control-Allow-Headers", reflected_headers);
-                }
-            }
-            if (!max_age_.empty() && !has_header("Access-Control-Max-Age")) {
-                candidate.set("Access-Control-Max-Age", max_age_);
-            }
-            return;
         }
+        if (add_allow_headers) {
+            const std::string_view allowed = reflect_request_headers_ ? reflected_headers : joined_allowed_headers_;
+            if (!allowed.empty()) {
+                add("Access-Control-Allow-Headers", allowed);
+            }
+        }
+        if (!max_age_.empty() && !has_header("Access-Control-Max-Age")) {
+            add("Access-Control-Max-Age", max_age_);
+        }
+    } else if (has_allow_origin && !joined_expose_headers_.empty() && !has_header("Access-Control-Expose-Headers")) {
+        add("Access-Control-Expose-Headers", joined_expose_headers_);
+    }
 
-        if (has_allow_origin && !joined_expose_headers_.empty() && !has_header("Access-Control-Expose-Headers")) {
-            candidate.set("Access-Control-Expose-Headers", joined_expose_headers_);
-        }
-    }, 5);
+    if (count != 0) {
+        // Allow may borrow the original block, which stays alive until commit.
+        editable_http_headers(response).transact([fields = std::span(additions).first(count)](editable_http_headers candidate) {
+            for (const auto field : fields) {
+                candidate.set(field.name(), field.value());
+            }
+        }, count);
+    }
     return true;
 }
 
