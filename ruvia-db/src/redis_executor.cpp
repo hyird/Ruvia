@@ -1219,80 +1219,50 @@ redis_owned_command redis_blocking_pop_args(std::string_view command, std::span<
     });
 }
 
-redis_owned_command redis_xread_args(std::span<const redis_stream_read_view> streams, const redis_xread_options& options) {
-    if (streams.empty()) {
-        throw std::invalid_argument("redis xread requires at least one stream");
-    }
-    for (const auto& stream : streams) {
-        if (stream.id_.empty()) {
-            throw std::invalid_argument("redis xread id must not be empty");
-        }
-    }
-    std::array<char, max_decimal_size> count_scratch{};
-    std::string_view count_text;
-    if (options.count_.has_value()) {
-        count_text = format_decimal(count_scratch, options.count_->value());
-    }
-    std::array<char, max_decimal_size> block_scratch{};
-    std::string_view block_text;
-    if (options.block_.has_value()) {
-        const auto delay = redis_block_wire_delay(*options.block_).value_or(std::chrono::milliseconds::zero());
-        block_text = format_decimal(block_scratch, static_cast<std::int64_t>(delay.count()));
-    }
-    return encode_redis_command([&](const auto& emit) {
-        emit("XREAD");
-        if (options.count_.has_value()) {
-            emit("COUNT");
-            emit(count_text);
-        }
-        if (options.block_.has_value()) {
-            emit("BLOCK");
-            emit(block_text);
-        }
-        emit("STREAMS");
-        for (const auto& stream : streams) {
-            emit(stream.stream_.view());
-        }
-        for (const auto& stream : streams) {
-            emit(stream.id_.view());
-        }
-    });
-}
+namespace {
 
-redis_owned_command redis_xread_group_args(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, const redis_xread_group_options& options) {
-    if (group.empty() || consumer.empty()) {
+struct redis_stream_read_group final {
+    std::string_view name_;
+    std::string_view consumer_;
+    redis_xread_group_acknowledgement_policy acknowledgement_;
+};
+
+[[nodiscard]] redis_owned_command encode_redis_stream_read(std::span<const redis_stream_read_view> streams, const std::optional<redis_positive_count>& count, const std::optional<redis_block_wait>& block, const redis_stream_read_group* group) {
+    if (group != nullptr && (group->name_.empty() || group->consumer_.empty())) {
         throw std::invalid_argument("redis xreadgroup requires a group and consumer");
     }
     if (streams.empty()) {
-        throw std::invalid_argument("redis xreadgroup requires at least one stream");
+        throw std::invalid_argument(group != nullptr ? "redis xreadgroup requires at least one stream" : "redis xread requires at least one stream");
     }
     for (const auto& stream : streams) {
         if (stream.id_.empty()) {
-            throw std::invalid_argument("redis xreadgroup id must not be empty");
+            throw std::invalid_argument(group != nullptr ? "redis xreadgroup id must not be empty" : "redis xread id must not be empty");
         }
     }
-    const auto use_no_ack = redis_xread_group_uses_no_ack(options.acknowledgement_);
-    std::array<char, max_decimal_size> count_scratch{};
-    std::string_view count_text;
-    if (options.count_.has_value()) {
-        count_text = format_decimal(count_scratch, options.count_->value());
-    }
-    std::array<char, max_decimal_size> block_scratch{};
+    const bool use_no_ack = group != nullptr && redis_xread_group_uses_no_ack(group->acknowledgement_);
+
+    std::array<char, max_decimal_size> count_scratch;
+    const std::string_view count_text = count ? format_decimal(count_scratch, count->value()) : std::string_view{};
+    std::array<char, max_decimal_size> block_scratch;
     std::string_view block_text;
-    if (options.block_.has_value()) {
-        const auto delay = redis_block_wire_delay(*options.block_).value_or(std::chrono::milliseconds::zero());
+    if (block) {
+        const auto delay = redis_block_wire_delay(*block).value_or(std::chrono::milliseconds::zero());
         block_text = format_decimal(block_scratch, static_cast<std::int64_t>(delay.count()));
     }
-    return encode_redis_command([&](const auto& emit) {
-        emit("XREADGROUP");
-        emit("GROUP");
-        emit(group);
-        emit(consumer);
-        if (options.count_.has_value()) {
+    return encode_redis_command([streams, group, count_text, block_text, use_no_ack](const auto& emit) {
+        if (group == nullptr) {
+            emit("XREAD");
+        } else {
+            emit("XREADGROUP");
+            emit("GROUP");
+            emit(group->name_);
+            emit(group->consumer_);
+        }
+        if (!count_text.empty()) {
             emit("COUNT");
             emit(count_text);
         }
-        if (options.block_.has_value()) {
+        if (!block_text.empty()) {
             emit("BLOCK");
             emit(block_text);
         }
@@ -1307,6 +1277,17 @@ redis_owned_command redis_xread_group_args(std::string_view group, std::string_v
             emit(stream.id_.view());
         }
     });
+}
+
+}  // namespace
+
+redis_owned_command redis_xread_args(std::span<const redis_stream_read_view> streams, const redis_xread_options& options) {
+    return encode_redis_stream_read(streams, options.count_, options.block_, nullptr);
+}
+
+redis_owned_command redis_xread_group_args(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, const redis_xread_group_options& options) {
+    const redis_stream_read_group reader{.name_ = group, .consumer_ = consumer, .acknowledgement_ = options.acknowledgement_};
+    return encode_redis_stream_read(streams, options.count_, options.block_, &reader);
 }
 
 }  // namespace ruvia::detail
