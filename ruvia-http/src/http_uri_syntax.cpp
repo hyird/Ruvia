@@ -276,22 +276,27 @@ std::optional<std::array<std::uint16_t, 8>> parse_ipv6_address(std::string_view 
         if (size == groups.size()) {
             return std::nullopt;
         }
-        const auto next_dot = literal.find('.', offset);
-        const auto next_colon = literal.find(':', offset);
-        if (is_decimal_digit(literal[offset]) && next_dot != std::string_view::npos && (next_colon == std::string_view::npos || next_dot < next_colon)) {
-            const auto tail = parse_ipv4_address(literal.substr(offset));
-            if (!tail || size > groups.size() - 2) {
+        const auto group_begin = offset;
+        // The first IPv4 octet also fits the hex scan. A dot at its
+        // boundary selects the shared decimal parser for the entire tail.
+        if (!parse_ipv6_hex_group(literal, offset, groups[size])) {
+            return std::nullopt;
+        }
+        const bool at_end = offset == literal.size();
+        if (!at_end && literal[offset] == '.') {
+            if (size > groups.size() - 2) {
+                return std::nullopt;
+            }
+            const auto tail = parse_ipv4_address(literal.substr(group_begin));
+            if (!tail) {
                 return std::nullopt;
             }
             groups[size++] = static_cast<std::uint16_t>((*tail)[0] << 8 | (*tail)[1]);
             groups[size++] = static_cast<std::uint16_t>((*tail)[2] << 8 | (*tail)[3]);
             break;
         }
-        if (!parse_ipv6_hex_group(literal, offset, groups[size])) {
-            return std::nullopt;
-        }
         ++size;
-        if (offset == literal.size()) {
+        if (at_end) {
             break;
         }
         if (literal[offset] != ':') {
