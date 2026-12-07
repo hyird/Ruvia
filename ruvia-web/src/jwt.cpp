@@ -37,13 +37,12 @@ struct jwt_payload_access final {
 
     [[nodiscard]] static bool decode_jwt_payload_claim(jwt_payload& payload_value, std::string_view key, std::string_view& value, std::uint8_t& seen_reserved_mask);
     [[nodiscard]] static std::optional<jwt_payload> decode_payload_json(std::string_view json);
-    [[nodiscard]] static jwt_result result(jwt_payload payload) noexcept {
+    [[nodiscard]] static jwt_result result(jwt_payload&& payload) noexcept {
         return jwt_result(std::move(payload));
     }
     [[nodiscard]] static jwt_result result(jwt_error_code code) noexcept {
         return jwt_result(code);
     }
-    [[nodiscard]] static jwt_payload& stored_payload(jwt_result& result);
 };
 
 namespace {
@@ -750,13 +749,17 @@ std::optional<jwt_payload> jwt_payload_access::decode_payload_json(std::string_v
     return payload_value;
 }
 
-jwt_payload& jwt_payload_access::stored_payload(jwt_result& result) {
-    auto* payload = std::get_if<jwt_payload>(&result.state_);
+namespace {
+
+template <typename payload_type>
+[[nodiscard]] payload_type& require_jwt_payload(payload_type* payload) {
     if (payload == nullptr) {
         throw std::logic_error("JWT result holds an error, not a payload");
     }
     return *payload;
 }
+
+}  // namespace
 
 }  // namespace detail
 
@@ -1004,11 +1007,11 @@ namespace {
 
 tl::expected<std::pair<jwt_payload, std::string>, jwt_error_code> verify_jwt_with_raw_payload(const jwt_verify_options& options) {
     std::string raw_payload;
-    auto res = verify_jwt_internal(options, &raw_payload);
-    if (!res.has_value()) {
-        return tl::unexpected(*res.error());
+    auto result = verify_jwt_internal(options, &raw_payload);
+    if (const auto error = result.error()) {
+        return tl::unexpected(*error);
     }
-    return std::pair<jwt_payload, std::string>{std::move(res).take_value(), std::move(raw_payload)};
+    return std::pair<jwt_payload, std::string>{std::move(result).take_value(), std::move(raw_payload)};
 }
 
 }  // namespace detail
@@ -1045,11 +1048,11 @@ jwt_result decode_jwt_unverified(const jwt_decode_unverified_options& options) {
 }
 
 const jwt_payload& jwt_result::value() const& {
-    return detail::jwt_payload_access::stored_payload(const_cast<jwt_result&>(*this));
+    return detail::require_jwt_payload(std::get_if<jwt_payload>(&state_));
 }
 
 jwt_payload jwt_result::take_value() && {
-    return std::move(detail::jwt_payload_access::stored_payload(*this));
+    return std::move(detail::require_jwt_payload(std::get_if<jwt_payload>(&state_)));
 }
 
 std::optional<std::string_view> extract_bearer_token(std::string_view authorization) noexcept {

@@ -226,7 +226,7 @@ public:
 private:
     friend struct detail::jwt_payload_access;
 
-    explicit jwt_result(jwt_payload payload) noexcept :
+    explicit jwt_result(jwt_payload&& payload) noexcept :
         state_(std::in_place_type<jwt_payload>, std::move(payload)) {}
     explicit jwt_result(jwt_error_code code) noexcept :
         state_(std::in_place_type<jwt_error_code>, code) {}
