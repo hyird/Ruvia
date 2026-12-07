@@ -1,5 +1,6 @@
 #ifdef RUVIA_ENABLE_REDIS
 
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -39,11 +40,11 @@ void* create_redis_registry(asio::io_context& io_context, const worker_ref& work
     if (definitions == nullptr || definitions->empty()) {
         return nullptr;
     }
-    return new redis_registry(io_context, std::span<const redis_definition_type>(*definitions), worker_value);
+    return std::make_unique<redis_registry>(io_context, std::span<const redis_definition_type>(*definitions), worker_value).release();
 }
 
 void destroy_redis_registry(void* instance) noexcept {
-    delete static_cast<redis_registry*>(instance);
+    std::default_delete<redis_registry>{}(static_cast<redis_registry*>(instance));
 }
 
 bool redis_registry_empty(const void* instance) noexcept {

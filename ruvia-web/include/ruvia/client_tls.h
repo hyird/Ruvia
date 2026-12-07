@@ -55,7 +55,7 @@ void count_tls_records(int writing, int version, int content_type, const void* b
 // created synchronously inside native C libraries (such as libpq or libmariadb).
 class native_tls_context_scope final {
 public:
-    native_tls_context_scope(std::string_view host, std::uint64_t record_limit);
+    native_tls_context_scope(borrowed_text host, std::uint64_t record_limit);
     ~native_tls_context_scope();
     native_tls_context_scope(const native_tls_context_scope&) = delete;
     native_tls_context_scope& operator=(const native_tls_context_scope&) = delete;

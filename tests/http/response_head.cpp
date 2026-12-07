@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -18,6 +16,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http1_client_request.h"
@@ -49,18 +49,18 @@ ruvia::http1_request_connection_plan connection_plan_for(ruvia::http_protocol_ve
     return ruvia::plan_http1_request_connection(protocol_version, false, false);
 }
 
-std::string emit_head(http_response& response, const http1_response_head_plan& plan) {
+std::string emit_head(http_response& response, const http1_response_head_plan& plan, std::optional<std::time_t> generated_date = std::nullopt) {
     ruvia::http_response_head_buffer buffer;
-    if (!ruvia::append_http1_response_head(response, buffer, plan)) {
+    if (!ruvia::append_http1_response_head(response, buffer, plan, generated_date)) {
         throw std::invalid_argument("HTTP/1 response head rejected");
     }
     const auto view = buffer.view();
     return std::string(view.data(), view.size());
 }
 
-std::string emit_buffered_head(http_response& response, http_known_method request_method = http_known_method::get, ruvia::http_protocol_version protocol_version = ruvia::http_protocol_version::http11) {
+std::string emit_buffered_head(http_response& response, http_known_method request_method = http_known_method::get, ruvia::http_protocol_version protocol_version = ruvia::http_protocol_version::http11, std::optional<std::time_t> generated_date = std::nullopt) {
     const auto write_plan = ruvia::plan_buffered_http_response_write(request_method, response);
-    return emit_head(response, plan_http1_buffered_response_head(write_plan, connection_plan_for(protocol_version)));
+    return emit_head(response, plan_http1_buffered_response_head(write_plan, connection_plan_for(protocol_version)), generated_date);
 }
 
 std::string emit_chunked_stream_head(http_response& response, http_known_method request_method = http_known_method::get, ruvia::http_protocol_version protocol_version = ruvia::http_protocol_version::http11) {
@@ -456,12 +456,19 @@ TEST(Ruvia, response_head_emits_well_formed_normal) {
     response.status(ruvia::http_status::ok);
     response.header("X-Foo", "bar");
     response.body("hello");
-    const auto head = emit_buffered_head(response);
+    const auto clockless_head = emit_buffered_head(response);
+    EXPECT_TRUE(clockless_head.starts_with("HTTP/1.1 200 OK\r\n"));
+    EXPECT_TRUE((clockless_head.find("X-Foo: bar\r\n") != std::string_view::npos));
+    EXPECT_TRUE(!(clockless_head.find("Server:") != std::string_view::npos));  // product policy is explicit
+    EXPECT_TRUE(!(clockless_head.find("Date:") != std::string_view::npos));    // omitted without clock
+    EXPECT_TRUE((clockless_head.find("Content-Length: 5\r\n") != std::string_view::npos));
+
+    const auto head = emit_buffered_head(response, http_known_method::get, ruvia::http_protocol_version::http11, std::time_t{1'700'000'000});
 
     EXPECT_TRUE(head.starts_with("HTTP/1.1 200 OK\r\n"));
     EXPECT_TRUE((head.find("X-Foo: bar\r\n") != std::string_view::npos));
-    EXPECT_TRUE(!(head.find("Server:") != std::string_view::npos));               // product policy is explicit
-    EXPECT_TRUE((head.find("Date: ") != std::string_view::npos));                 // auto-injected
+    EXPECT_TRUE(!(head.find("Server:") != std::string_view::npos));  // product policy is explicit
+    EXPECT_TRUE((head.find("Date: Tue, 14 Nov 2023 22:13:20 GMT\r\n") != std::string_view::npos));
     EXPECT_TRUE((head.find("Content-Length: 5\r\n") != std::string_view::npos));  // auto, body size
     EXPECT_TRUE(head.ends_with("\r\n\r\n"));                                      // blank-line terminator
 }
@@ -591,7 +598,7 @@ TEST(Ruvia, http1_response_head_counts_generated_fields_in_the_wire_limit) {
                 ? plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, response.status()), connection, http1_message_framing::chunked())
                 : plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::get, response), connection);
             ruvia::http_response_head_buffer buffer;
-            ASSERT_TRUE(ruvia::append_http1_response_head(response, buffer, plan).has_value());
+            ASSERT_TRUE(ruvia::append_http1_response_head(response, buffer, plan, std::time_t{1'700'000'000}).has_value());
             EXPECT_EQ(count_occurrences(buffer.view(), "\r\n"), ruvia::max_http_header_fields + 2);
             EXPECT_TRUE(buffer.view().find("Date: ") != std::string_view::npos);
             EXPECT_TRUE(buffer.view().find(chunked ? "Transfer-Encoding: chunked\r\n" : "Content-Length: 5\r\n") != std::string_view::npos);
@@ -599,7 +606,7 @@ TEST(Ruvia, http1_response_head_counts_generated_fields_in_the_wire_limit) {
             response.header("X-Extra", "x");
             buffer.reset();
             buffer.append("existing output");
-            const auto rejected = ruvia::append_http1_response_head(response, buffer, plan);
+            const auto rejected = ruvia::append_http1_response_head(response, buffer, plan, std::time_t{1'700'000'000});
             ASSERT_FALSE(rejected.has_value());
             EXPECT_EQ(rejected.error(), ruvia::http_response_head_error::invalid_message);
             EXPECT_EQ(buffer.view(), "existing output");

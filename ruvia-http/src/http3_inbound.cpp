@@ -1,5 +1,3 @@
-#include <nghttp3/nghttp3.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -13,6 +11,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <nghttp3/nghttp3.h>
 
 #include "http3_connection_impl.h"
 #include "http_advertisement_payload.h"
@@ -79,7 +79,11 @@ void http3_connection::impl::reject_received_message(std::int64_t stream_id, str
     if (stream.read_aborted_) {
         return;
     }
+    abandon_header_block(stream);
     stream.read_aborted_ = true;
+    stream.write_aborted_ = true;
+    stream.body_.clear();
+    stream.pending_bytes_ = 0;
     if (!stream.abort_source_) {
         stream.abort_source_ = http_stream_close_source::local;
     }
@@ -90,11 +94,15 @@ void http3_connection::impl::reject_received_message(std::int64_t stream_id, str
 void http3_connection::impl::report_unprocessed(std::int64_t stream_id, stream_state& stream, bool read_open, bool write_open) {
     stream.unprocessed_ = true;
     stream.read_aborted_ = true;
+    abandon_header_block(stream);
     publish(detail::http_stream_event_access::make<http_stream_request_unprocessed_event>(static_cast<http_stream_id>(stream_id)));
     if (read_open) {
         publish_action(stream_id, http3_transport_action::stop_sending, http3_error_code::request_cancelled, http3_transport_action_origin::local);
     }
     if (write_open) {
+        stream.write_aborted_ = true;
+        stream.body_.clear();
+        stream.pending_bytes_ = 0;
         publish_action(stream_id, http3_transport_action::reset_stream, http3_error_code::request_cancelled, http3_transport_action_origin::local);
     }
 }
@@ -252,6 +260,11 @@ int http3_connection::impl::begin_section(impl& self, nghttp3_conn* connection, 
         if (result != 0) {
             throw std::logic_error("failed to bind nghttp3 stream state");
         }
+        stream.building_field_count_ = 0;
+        stream.building_header_size_ = detail::binary_field_section_size(self.max_field_section_size_);
+        if (stream.read_aborted_) {
+            return;
+        }
         if (!trailers && self.role_ == http_connection_role::server) {
             stream.building_request_slices_.emplace();
             stream.building_request_slices_->reserve(16);
@@ -262,10 +275,8 @@ int http3_connection::impl::begin_section(impl& self, nghttp3_conn* connection, 
             stream.building_fields_->reserve(trailers ? 4 : 16);
         }
         stream.building_trailers_ = trailers;
-        stream.building_field_count_ = 0;
         stream.building_status_.reset();
         stream.building_status_invalid_ = false;
-        stream.building_header_size_ = detail::binary_field_section_size(self.max_field_section_size_);
         ++self.active_header_blocks_;
         self.observe_field(stream_id, stream, http3_field_observation_phase::begin, 0);
     });
@@ -282,6 +293,17 @@ int http3_connection::impl::begin_trailers_callback(nghttp3_conn* connection, st
 int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void* stream_user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
     auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
+    if (stream != nullptr && stream->read_aborted_) {
+        const auto name_view = rcbuf_view(name);
+        const auto value_view = rcbuf_view(value);
+        const auto field_index = stream->building_field_count_++;
+        self.observe_field(stream_id, *stream, http3_field_observation_phase::field, field_index, name_view, value_view);
+        if (!stream->building_header_size_.add(name_view, value_view)) {
+            self.connection_error_ = http3_error_code::excessive_load;
+            return NGHTTP3_ERR_CALLBACK_FAILURE;
+        }
+        return 0;
+    }
     if (stream == nullptr || (!stream->building_fields_ && !stream->building_request_slices_)) {
         self.callback_error_ = std::make_exception_ptr(std::logic_error("nghttp3 header callback without section"));
         return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -386,6 +408,10 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
     auto& self = *static_cast<impl*>(user_data);
     return callback_guard(self, [&] {
         auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
+        if (stream != nullptr && stream->read_aborted_) {
+            self.abandon_header_block(*stream);
+            return;
+        }
         if (stream == nullptr || (!stream->building_fields_ && !stream->building_request_slices_)) {
             throw std::logic_error("nghttp3 ended unknown field section");
         }
@@ -412,8 +438,12 @@ int http3_connection::impl::stop_sending_callback(nghttp3_conn*, std::int64_t st
         return 0;
     }
     return callback_guard(self, [&] {
-        if (auto* stream = self.find_stream(stream_id); stream != nullptr && !stream->abort_source_) {
-            stream->abort_source_ = http_stream_close_source::local;
+        if (auto* stream = self.find_stream(stream_id); stream != nullptr) {
+            stream->read_aborted_ = true;
+            self.abandon_header_block(*stream);
+            if (!stream->abort_source_) {
+                stream->abort_source_ = http_stream_close_source::local;
+            }
         }
         self.publish_action(stream_id, http3_transport_action::stop_sending, static_cast<http3_error_code>(error), http3_transport_action_origin::local);
     });
@@ -425,8 +455,13 @@ int http3_connection::impl::reset_stream_callback(nghttp3_conn*, std::int64_t st
         return 0;
     }
     return callback_guard(self, [&] {
-        if (auto* stream = self.find_stream(stream_id); stream != nullptr && !stream->abort_source_) {
-            stream->abort_source_ = http_stream_close_source::local;
+        if (auto* stream = self.find_stream(stream_id); stream != nullptr) {
+            stream->write_aborted_ = true;
+            stream->body_.clear();
+            stream->pending_bytes_ = 0;
+            if (!stream->abort_source_) {
+                stream->abort_source_ = http_stream_close_source::local;
+            }
         }
         self.publish_action(stream_id, http3_transport_action::reset_stream, static_cast<http3_error_code>(error), http3_transport_action_origin::local);
     });

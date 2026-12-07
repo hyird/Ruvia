@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -9,6 +7,8 @@
 #include <string>
 #include <string_view>
 #include <variant>
+
+#include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http1_chunked_body.h"

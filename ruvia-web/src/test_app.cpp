@@ -276,7 +276,7 @@ struct test_app::impl_type final {
         const auto* ready = preparation.ready();
         const auto prepared = ready != nullptr ? *ready : co_await tail.finish_prepare(preparation, response, options_, routes_value, request_services);
 
-        dispatch_response result_value(std::move(response));
+        std::string body;
         // On the wire, HEAD responses and content-forbidden statuses carry no
         // body, so the facade must not surface one
         // either. Writer-synthesized fields (Content-Length, Date, Connection)
@@ -292,12 +292,14 @@ struct test_app::impl_type final {
                     if (chunk.kind() == detail::response_body_chunk::kind_type::failed) {
                         throw std::runtime_error("failed to read file response in test_app");
                     }
-                    result_value.body_.append(chunk.bytes());
+                    body.append(chunk.bytes());
                 }
             } else {
-                result_value.body_ = std::move(response).take_body();
+                body = std::move(response).take_body();
             }
         }
+        dispatch_response result_value(std::move(response));
+        result_value.body_ = std::move(body);
         co_return result_value;
     }
 };

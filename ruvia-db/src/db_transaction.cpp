@@ -231,18 +231,20 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
                         const auto keys = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
                             return client.query_on_transaction_slot(lease_value.slot_, std::string(maria_savepoint_key_sql), std::move(key_params), *savepoint_budget, keep_on_failure, &lease_kept);
                         });
-                        // No savepoint command has executed yet.
-                        lease_kept = true;
-                        savepoint_name.assign(keys.front()[std::size_t{0}].value().value());
-                        // Both waits share the original deadline. An interrupt
-                        // observed after this read must not retire a clean lease.
-                        if (savepoint_budget->stop_token_.stop_requested()) {
-                            throw db_error(backend_error_code::cancelled, std::nullopt, "database operation cancelled");
+                        try {
+                            savepoint_name.assign(keys.front()[std::size_t{0}].value().value());
+                            if (savepoint_budget->stop_token_.stop_requested()) {
+                                throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
+                            }
+                            if (deadline.expired()) {
+                                throw db_error(backend_error_code::timeout, driver, "database operation timed out");
+                            }
+                            savepoint_budget->timeout_ = deadline.timeout();
+                        } catch (...) {
+                            lease_kept = false;
+                            lease_value.abort();
+                            throw;
                         }
-                        if (deadline.expired()) {
-                            throw db_error(backend_error_code::timeout, driver, "database operation timed out");
-                        }
-                        savepoint_budget->timeout_ = deadline.timeout();
                     } else {
                         for (char& ch : savepoint_name) {
                             if (ch >= 'a' && ch <= 'z') {

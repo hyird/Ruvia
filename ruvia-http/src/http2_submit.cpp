@@ -1,5 +1,3 @@
-#include <nghttp2/nghttp2.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -12,6 +10,8 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+
+#include <nghttp2/nghttp2.h>
 
 #include "http2_engine.h"
 #include "http2_stream_state.h"
@@ -130,8 +130,8 @@ std::optional<http_response_head_error> http2_engine::response_head_admission_er
     return std::nullopt;
 }
 
-bool http2_engine::commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_framed_response_head_plan& head_plan, http2_end_stream end_stream, std::optional<std::uint64_t> content_length) {
-    if (!append_http_binary_response_fields(fields_, response, head_plan, max_http_header_bytes)) {
+bool http2_engine::commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_framed_response_head_plan& head_plan, http2_end_stream end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date) {
+    if (!append_http_binary_response_fields(fields_, response, head_plan, max_http_header_bytes, generated_date)) {
         return false;
     }
     apply_response_priority(stream, response.headers());
@@ -158,7 +158,7 @@ bool http2_engine::commit_final_response_head(http2_stream_state& stream, const 
     return true;
 }
 
-tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_engine::submit_response_head(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
+tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_engine::submit_response_head(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date) {
     auto* stream = find_outbound_stream(stream_id);
     if (const auto error = response_head_admission_error(stream, response.status())) {
         return tl::unexpected(*error);
@@ -176,13 +176,13 @@ tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_
         return tl::unexpected(response_plan_mismatch ? http_response_head_error::response_plan_mismatch : http_response_head_error::invalid_message);
     }
     const auto end_stream = write_plan.send_body() ? http2_end_stream::keep_open : http2_end_stream::end_stream;
-    if (!commit_final_response_head(*stream, response, *head_plan_result, end_stream, write_plan.content_length())) {
+    if (!commit_final_response_head(*stream, response, *head_plan_result, end_stream, write_plan.content_length(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     return write_plan;
 }
 
-tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_engine::submit_streaming_response_head(std::uint32_t stream_id, http_response response, http_response_trailer_intent trailer_intent) {
+tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_engine::submit_streaming_response_head(std::uint32_t stream_id, http_response response, http_response_trailer_intent trailer_intent, std::optional<std::time_t> generated_date) {
     auto* stream = find_outbound_stream(stream_id);
     if (const auto error = response_head_admission_error(stream, response.status())) {
         return tl::unexpected(*error);
@@ -207,7 +207,7 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_e
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto end_stream = commit_plan.head_disposition() == http_response_stream_head_disposition::message_ended ? http2_end_stream::end_stream : http2_end_stream::keep_open;
-    if (!commit_final_response_head(*stream, stream_head.response(), *head_plan_result, end_stream, head_plan_result->streaming_content_length())) {
+    if (!commit_final_response_head(*stream, stream_head.response(), *head_plan_result, end_stream, head_plan_result->streaming_content_length(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     return commit_plan;
@@ -295,7 +295,7 @@ http_request_content_release_status http2_engine::release_request_content(std::u
     return stream->release_request_continue() ? http_request_content_release_status::released : http_request_content_release_status::not_pending;
 }
 
-http_submit_status http2_engine::submit_connect_response_head(std::uint32_t stream_id, const http_response& response) {
+http_submit_status http2_engine::submit_connect_response_head(std::uint32_t stream_id, const http_response& response, std::optional<std::time_t> generated_date) {
     auto* stream = find_outbound_stream(stream_id);
     if (stream == nullptr) {
         return http_submit_status::closed;
@@ -307,7 +307,7 @@ http_submit_status http2_engine::submit_connect_response_head(std::uint32_t stre
         return http_submit_status::invalid_message;
     }
     const auto head_plan_result = http_framed_connect_response_head_plan(plan_http_response_body(http_known_method::connect, response.status()));
-    if (!head_plan_result || !append_http_binary_response_fields(fields_, response, *head_plan_result, max_http_header_bytes)) {
+    if (!head_plan_result || !append_http_binary_response_fields(fields_, response, *head_plan_result, max_http_header_bytes, generated_date)) {
         return http_submit_status::invalid_message;
     }
     apply_response_priority(*stream, response.headers());
@@ -315,7 +315,7 @@ http_submit_status http2_engine::submit_connect_response_head(std::uint32_t stre
     return http_submit_status::accepted;
 }
 
-tl::expected<websocket_extended_connect_negotiation, http_response_head_error> http2_engine::submit_websocket_handshake(std::uint32_t stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options) {
+tl::expected<websocket_extended_connect_negotiation, http_response_head_error> http2_engine::submit_websocket_handshake(std::uint32_t stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options, std::optional<std::time_t> generated_date) {
     auto* stream = find_outbound_stream(stream_id);
     if (stream == nullptr) {
         return tl::unexpected(http_response_head_error::closed);
@@ -327,7 +327,7 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
     const auto compression = websocket_negotiate_permessage_deflate(request, options.deflate_);
     const websocket_compression_extension extensions(compression);
     validate_websocket_response_headers(options.response_headers_, subprotocol, extensions.view());
-    if (!append_http_binary_websocket_response_fields(fields_, subprotocol, extensions.view(), options.response_headers_, max_http_header_bytes)) {
+    if (!append_http_binary_websocket_response_fields(fields_, subprotocol, extensions.view(), options.response_headers_, max_http_header_bytes, generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     std::string owned_subprotocol(subprotocol);

@@ -21,7 +21,6 @@
 #include "db_query_plan.h"
 #include "db_query_storage.h"
 #include "ruvia/db_query.h"
-#include "ruvia/db_sql_scan.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"

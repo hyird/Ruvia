@@ -64,7 +64,7 @@ public:
     [[nodiscard]] task_scope::join_operation join();
 
 private:
-    static const std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> bio_method_;
+    static BIO_METHOD* bio_method();
     static int create_bio(BIO* bio) noexcept;
     static int destroy_bio(BIO* bio) noexcept;
     static int write_bio(BIO* bio, const char* bytes, std::size_t size, std::size_t* written) noexcept;

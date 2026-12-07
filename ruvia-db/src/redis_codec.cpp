@@ -1,7 +1,5 @@
 #include "redis_codec.h"
 
-#include <hiredis/hiredis.h>
-
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -19,6 +17,8 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+
+#include <hiredis/hiredis.h>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"

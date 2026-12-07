@@ -1,8 +1,5 @@
 #include "ruvia/websocket_handshake.h"
 
-#include <gtest/gtest.h>
-#include <zlib.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -19,6 +16,9 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <gtest/gtest.h>
+#include <zlib.h>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/borrowed_text.h"

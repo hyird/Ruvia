@@ -1,7 +1,5 @@
 #include "ruvia/model_json.h"
 
-#include <gtest/gtest.h>
-
 #include <array>
 #include <concepts>
 #include <cstddef>
@@ -17,6 +15,8 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+
+#include <gtest/gtest.h>
 
 #include "ruvia/http_request.h"
 #include "ruvia/json_codec.h"

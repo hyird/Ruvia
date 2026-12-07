@@ -1,7 +1,5 @@
 #include "ruvia/session.h"
 
-#include <gtest/gtest.h>
-
 #include <chrono>
 #include <cstddef>
 #include <map>
@@ -11,6 +9,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include <gtest/gtest.h>
 
 #include "ruvia/context.h"
 #include "ruvia/controller.h"

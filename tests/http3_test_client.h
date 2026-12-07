@@ -1,9 +1,5 @@
 #pragma once
 
-#include <nghttp3/nghttp3.h>
-#include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_ossl.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -31,6 +27,9 @@
 #include <asio/ip/udp.hpp>
 #include <asio/socket_base.hpp>
 #include <asio/steady_timer.hpp>
+#include <nghttp3/nghttp3.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>

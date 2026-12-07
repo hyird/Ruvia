@@ -1154,12 +1154,20 @@ bool redis_predicate::empty() const noexcept {
     return storage_ == nullptr;
 }
 
-redis_predicate& redis_predicate::and_where(const redis_predicate& other) {
+redis_predicate& redis_predicate::and_where(const redis_predicate& other) & {
     return combine(detail::redis_binary_operator::logical_and, other);
 }
 
-redis_predicate& redis_predicate::or_where(const redis_predicate& other) {
+redis_predicate&& redis_predicate::and_where(const redis_predicate& other) && {
+    return std::move(and_where(other));
+}
+
+redis_predicate& redis_predicate::or_where(const redis_predicate& other) & {
     return combine(detail::redis_binary_operator::logical_or, other);
+}
+
+redis_predicate&& redis_predicate::or_where(const redis_predicate& other) && {
+    return std::move(or_where(other));
 }
 
 redis_predicate operator&&(redis_predicate left, const redis_predicate& right) {

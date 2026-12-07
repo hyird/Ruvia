@@ -112,6 +112,10 @@ template <typename t_type>
 class one_shot_completion final {
 public:
     one_shot_completion() noexcept = default;
+    one_shot_completion(const one_shot_completion&) = delete;
+    one_shot_completion& operator=(const one_shot_completion&) = delete;
+    one_shot_completion(one_shot_completion&&) noexcept = default;
+    one_shot_completion& operator=(one_shot_completion&&) noexcept = default;
 
     [[nodiscard]] bool valid() const noexcept {
         return state_ != nullptr;

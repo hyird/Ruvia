@@ -4,17 +4,19 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <tl/expected.hpp>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -572,12 +574,12 @@ public:
     // derives; connection-specific fields are rejected. A head whose plan
     // sends content leaves the stream open for submit_data(), whose total
     // must equal the planned length before finish_stream().
-    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date = std::nullopt);
     // Streaming final head: an application Content-Length becomes the exact
     // content total; otherwise the content is unbounded. A body-suppressed
     // response (HEAD request, 204, 304) ends the stream with its head; the
     // request method is the one the stream received.
-    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
+    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none, std::optional<std::time_t> generated_date = std::nullopt);
     // A 1xx response before the final head (RFC 9114 §4.1). invalid_message:
     // the field section exceeds the local or peer field section limit.
     [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
@@ -592,7 +594,7 @@ public:
     // finish_stream()). Any other answer takes submit_response_head().
     // invalid_state: the stream did not receive a CONNECT head or already
     // answered it; invalid_message: the head cannot accept a tunnel.
-    [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response);
+    [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
     // Validates an RFC 9220 Extended CONNECT WebSocket bootstrap: the stream
     // received a CONNECT head with :protocol websocket that left the stream
     // open and declared no content, and `request` carries acceptable
@@ -603,7 +605,7 @@ public:
     // validate_websocket_handshake() accepted: the 200 head carries the
     // negotiated subprotocol and permessage-deflate parameters, and the
     // stream continues as a tunnel like submit_connect_response_head().
-    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {});
+    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {}, std::optional<std::time_t> generated_date = std::nullopt);
 
     // One QUIC DATAGRAM frame payload (RFC 9221) carrying an HTTP/3 Datagram.
     // A datagram for a stream whose head was not decoded, or that closed, is

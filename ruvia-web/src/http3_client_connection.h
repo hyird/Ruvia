@@ -90,6 +90,7 @@ public:
     [[nodiscard]] bool connecting() const noexcept;
     // An open session without streams.
     [[nodiscard]] bool idle() const noexcept;
+    void on_idle_if_unused() noexcept;
     // Nothing runs on or borrows this owner any longer; the pool may destroy it.
     [[nodiscard]] bool reclaimable() const noexcept;
 

@@ -24,7 +24,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
-#include "ruvia/db_sql_scan.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/operation_interrupt.h"
@@ -598,7 +597,7 @@ public:
 };
 
 void db_migrator::storage_deleter_type::operator()(storage_type* storage) const noexcept {
-    delete storage;
+    std::default_delete<storage_type>{}(storage);
 }
 
 db_migrator::storage_owner_type db_migrator::make_storage(event_loop loop, const db_config& config, const db_migrator_options& options) {
@@ -608,7 +607,7 @@ db_migrator::storage_owner_type db_migrator::make_storage(event_loop loop, const
     const auto validated_config = detail::validated_db_config(config);
     validate_db_migrator_options(options, validated_config.get().driver_);
     require_client_host_lookup(validated_config.get().host_, loop.worker());
-    return storage_owner_type(new storage_type(std::move(loop), validated_config, options), storage_deleter_type{});
+    return storage_owner_type(std::make_unique<storage_type>(std::move(loop), validated_config, options).release(), storage_deleter_type{});
 }
 
 db_migrator::db_migrator(event_loop loop, const db_config& config, const db_migrator_options& options) :

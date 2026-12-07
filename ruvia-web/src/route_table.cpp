@@ -41,6 +41,35 @@ namespace ruvia {
 
 using namespace detail;
 
+namespace {
+
+[[nodiscard]] task<http_response> return_moved_response(http_response response) {
+    co_return response;
+}
+
+[[nodiscard]] task<void> invoke_bound_stream_terminal(bool check_before_commit, bool& handler_invoked, route_stream_handler handler, context& terminal_context) {
+    if (check_before_commit && !context_access::try_before_commit_sync(terminal_context)) {
+        co_await context_access::run_before_commit(terminal_context);
+    }
+    handler_invoked = true;
+    co_await handler(terminal_context);
+}
+
+}  // namespace
+
+task<http_response> detail::route_table::invoke_not_found_terminal(const route_table& table, http_not_found_handler_ref not_found_handler, context& terminal_context) {
+    if (not_found_handler == nullptr) {
+        co_return make_route_not_found_response();
+    }
+    std::exception_ptr exception;
+    try {
+        co_return co_await not_found_handler(terminal_context);
+    } catch (...) {
+        exception = std::current_exception();
+    }
+    co_return co_await table.respond_exception(terminal_context, exception);
+}
+
 const detail::route_table& detail::route_table::empty() noexcept {
     static const compiled_route_plan empty_plan;
     static const route_table instance(empty_plan);
@@ -792,8 +821,8 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                 }
                 auto& context_value = unmatched_scoped.emplace(request, services).context_;
                 detail::context_access::services(context_value).bind_routes(*this);
-                auto terminal = [&unmatched_response](context&) -> task<http_response> {
-                    co_return std::move(*unmatched_response);
+                auto terminal = [&unmatched_response](context&) {
+                    return return_moved_response(std::move(*unmatched_response));
                 };
                 response = co_await run_unmatched_chain(context_value, route_handler(terminal));
                 co_return;
@@ -1008,17 +1037,8 @@ task<http_response> detail::route_table::respond_not_found(const http_request& r
     detail::context_access::services(context_value).bind_routes(*this);
     // The handler's own failure keeps going through respond_exception, exactly as
     // before; wrapping it in the chain must not change which layer answers it.
-    auto terminal = [this, not_found_handler](context& terminal_context) -> task<http_response> {
-        if (not_found_handler == nullptr) {
-            co_return make_route_not_found_response();
-        }
-        std::exception_ptr exception;
-        try {
-            co_return co_await not_found_handler(terminal_context);
-        } catch (...) {
-            exception = std::current_exception();
-        }
-        co_return co_await respond_exception(terminal_context, exception);
+    auto terminal = [this, not_found_handler](context& terminal_context) {
+        return invoke_not_found_terminal(*this, not_found_handler, terminal_context);
     };
     std::exception_ptr exception;
     try {
@@ -1138,12 +1158,9 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
             // registered before-commit hooks (such as session commit) before its
             // handshake head, then the handler runs. A response stream runs them
             // explicitly during commit() (or finish() for an empty response).
-            auto terminal = [&handler_invoked, &handler, &route](context& terminal_context) -> task<void> {
-                if (route.endpoint().response_stream() == nullptr && !context_access::try_before_commit_sync(terminal_context)) {
-                    co_await context_access::run_before_commit(terminal_context);
-                }
-                handler_invoked = true;
-                co_await handler(terminal_context);
+            const bool check_before_commit = route.endpoint().response_stream() == nullptr;
+            auto terminal = [check_before_commit, &handler_invoked, handler](context& terminal_context) {
+                return invoke_bound_stream_terminal(check_before_commit, handler_invoked, handler, terminal_context);
             };
             auto chain = route_chain(route);
             chain.terminal_ = route_stream_handler(terminal);

@@ -27,8 +27,6 @@
 #include <unistd.h>
 #endif
 
-#include <gtest/gtest.h>
-
 #include <asio/co_spawn.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/ip/tcp.hpp>
@@ -39,6 +37,7 @@
 #include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/db_executor.h"

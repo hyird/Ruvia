@@ -852,6 +852,7 @@ private:
     [[nodiscard]] task<http_response> respond_exception(context& context, std::exception_ptr exception) const;
     [[nodiscard]] task<http_response> respond_exception(context& context, std::exception_ptr exception, http_error_handler_ref error_handler) const;
     [[nodiscard]] task<http_response> respond_exception(const http_request& request, std::exception_ptr exception, const context_services& services, http_error_handler_ref error_handler) const;
+    [[nodiscard]] static task<http_response> invoke_not_found_terminal(const route_table& table, http_not_found_handler_ref not_found_handler, context& terminal_context);
 
     [[nodiscard]] http_error_handler_ref error_handler_for(std::string_view path) const noexcept;
     explicit route_table(const compiled_route_plan& plan);

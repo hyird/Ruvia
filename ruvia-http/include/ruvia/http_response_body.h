@@ -50,11 +50,11 @@ inline void http_assign_native_path(http_native_path_string_type& output, const 
 class http_response_file_identity final {
 public:
     [[nodiscard]] static constexpr http_response_file_identity unchecked() noexcept {
-        return http_response_file_identity({}, false);
+        return http_response_file_identity({}, 0, false);
     }
 
-    [[nodiscard]] static constexpr http_response_file_identity checked(std::array<std::uint64_t, 4> words) noexcept {
-        return http_response_file_identity(words, true);
+    [[nodiscard]] static constexpr http_response_file_identity checked(std::array<std::uint64_t, 4> words, std::uint64_t modified_token = 0) noexcept {
+        return http_response_file_identity(words, modified_token, true);
     }
 
     [[nodiscard]] constexpr bool requires_validation() const noexcept {
@@ -64,15 +64,20 @@ public:
         return words_;
     }
     [[nodiscard]] constexpr const std::array<std::uint64_t, 4>& words() const&& = delete;
+    [[nodiscard]] constexpr std::uint64_t modified_token() const noexcept {
+        return modified_token_;
+    }
 
     friend constexpr bool operator==(const http_response_file_identity&, const http_response_file_identity&) noexcept = default;
 
 private:
-    constexpr http_response_file_identity(std::array<std::uint64_t, 4> words, bool checked) noexcept :
+    constexpr http_response_file_identity(std::array<std::uint64_t, 4> words, std::uint64_t modified_token, bool checked) noexcept :
         words_(words),
+        modified_token_(modified_token),
         checked_(checked) {}
 
     std::array<std::uint64_t, 4> words_{};
+    std::uint64_t modified_token_{0};
     bool checked_{false};
 };
 

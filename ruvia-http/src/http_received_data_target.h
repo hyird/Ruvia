@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <utility>
 
 #include "ruvia/http_multiplexed_stream.h"
 
@@ -20,6 +21,11 @@ public:
 
     http_received_data_target(const http_received_data_target&) = delete;
     http_received_data_target& operator=(const http_received_data_target&) = delete;
+
+    template <typename derived_type, typename... args_type>
+    [[nodiscard]] static derived_type* create(args_type&&... args) {
+        return new derived_type(std::forward<args_type>(args)...);
+    }
 
     void retain() noexcept {
         ++references_;

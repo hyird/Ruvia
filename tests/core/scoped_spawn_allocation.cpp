@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <cstddef>
 #include <memory>
 #include <new>
@@ -7,6 +5,7 @@
 #include <utility>
 
 #include <asio/io_context.hpp>
+#include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"

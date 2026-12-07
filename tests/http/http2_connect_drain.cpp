@@ -2,8 +2,6 @@
 // round trip, SETTINGS_ENABLE_CONNECT_PROTOCOL from a client, and extension frames
 // on an established tunnel (RFC 9113 sections 5.5, 6.8, 8.5; RFC 8441 section 3;
 // RFC 9298 section 5 as updated by RFC 9931).
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -18,6 +16,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http2_connection.h"

@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -37,6 +35,7 @@
 #include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 
 #include "backend_client_fixture.h"
 #include "http_server_fixture.h"
@@ -3359,6 +3358,218 @@ TEST(Ruvia, redis_client_tls_constructor_defers_credential_io_until_connect) {
     config.tls_.ca_file_ = identity.ca_file_.parent_path() / "absent-client-ca.pem";
     ruvia::redis_client client(attachment.loop(), config);
     ruvia::test::run_worker_tasks(attachment, verify_tls_connect_defers_credential_io(client));
+}
+
+ruvia::task<void> check_subscription_retained_past_shutdown(std::optional<ruvia::redis_client>& client) {
+    co_await client->connect();
+    auto retained = client->redis().subscription();
+    co_await retained.subscribe("events");
+    const auto confirmed = co_await retained.read();
+    EXPECT_TRUE(confirmed && confirmed->confirmation());
+    co_await client->shutdown();
+    client.reset();
+    retained.abort();
+    bool read_rejected = false;
+    try {
+        (void)co_await retained.read();
+    } catch (const std::logic_error&) {
+        read_rejected = true;
+    }
+    bool subscribe_rejected = false;
+    try {
+        (void)retained.subscribe("other");
+    } catch (const std::logic_error&) {
+        subscribe_rejected = true;
+    }
+    EXPECT_TRUE(read_rejected);
+    EXPECT_TRUE(subscribe_rejected);
+}
+
+TEST(Ruvia, redis_subscription_retained_past_client_shutdown_expires_cleanly) {
+    pubsub_peer peer;
+    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    std::optional<ruvia::redis_client> client;
+    client.emplace(pool.loop(0), probed_config(peer));
+    pool.start();
+    pool.loop(0).submit(check_subscription_retained_past_shutdown(client)).take_value().take_value();
+    pool.request_stop();
+    pool.join();
+}
+
+class delayed_connect_redis_peer final {
+public:
+    delayed_connect_redis_peer() :
+        acceptor_(io_, {asio::ip::address_v4::loopback(), 0}),
+        thread_([this] {
+            asio::co_spawn(io_, serve(), asio::detached);
+            io_.run();
+        }) {}
+
+    ~delayed_connect_redis_peer() {
+        asio::post(io_, [this] {
+            std::error_code ignored;
+            acceptor_.close(ignored);
+            if (active_socket_ != nullptr) {
+                active_socket_->close(ignored);
+            }
+        });
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    [[nodiscard]] std::uint16_t port() const {
+        return acceptor_.local_endpoint().port();
+    }
+
+private:
+    static asio::awaitable<std::size_t> read_command_count(asio::ip::tcp::socket& socket, std::string& input, std::array<char, 1024>& buffer) {
+        const auto try_consume = [&]() -> std::optional<std::size_t> {
+            std::size_t pos = 0;
+            if (input.empty() || input[pos] != '*') {
+                return std::nullopt;
+            }
+            const auto header_end = input.find("\r\n", pos);
+            if (header_end == std::string::npos) {
+                return std::nullopt;
+            }
+            const auto count = std::stoul(std::string(std::string_view(input).substr(pos + 1, header_end - pos - 1)));
+            pos = header_end + 2;
+            for (std::size_t i = 0; i < count; ++i) {
+                if (pos >= input.size() || input[pos] != '$') {
+                    return std::nullopt;
+                }
+                const auto len_end = input.find("\r\n", pos);
+                if (len_end == std::string::npos) {
+                    return std::nullopt;
+                }
+                const auto len = std::stoul(std::string(std::string_view(input).substr(pos + 1, len_end - pos - 1)));
+                pos = len_end + 2;
+                if (input.size() < pos + len + 2) {
+                    return std::nullopt;
+                }
+                pos += len + 2;
+            }
+            input.erase(0, pos);
+            return count;
+        };
+        for (;;) {
+            if (const auto count = try_consume()) {
+                co_return *count;
+            }
+            const auto bytes = co_await socket.async_read_some(asio::buffer(buffer), asio::use_awaitable);
+            input.append(buffer.data(), bytes);
+        }
+    }
+
+    asio::awaitable<void> serve_connection(std::size_t& step) {
+        using namespace std::chrono_literals;
+        asio::ip::tcp::socket socket(io_);
+        co_await acceptor_.async_accept(socket, asio::use_awaitable);
+        active_socket_ = &socket;
+        struct socket_guard final {
+            asio::ip::tcp::socket*& slot_;
+            ~socket_guard() {
+                slot_ = nullptr;
+            }
+        } guard{active_socket_};
+        std::string input;
+        std::array<char, 1024> buffer{};
+        asio::steady_timer timer(io_);
+        const auto wait_for = [&](std::chrono::milliseconds delay) -> asio::awaitable<void> {
+            timer.expires_after(delay);
+            co_await timer.async_wait(asio::use_awaitable);
+        };
+        for (;;) {
+            (void)co_await read_command_count(socket, input, buffer);
+            ++step;
+            if (step == 1) {
+                co_await asio::async_write(socket, asio::buffer("+OK\r\n", 5), asio::use_awaitable);
+            } else if (step == 2) {
+                co_await wait_for(200ms);
+                co_await asio::async_write(socket, asio::buffer("$4\r\nhold\r\n", 10), asio::use_awaitable);
+            } else if (step == 3) {
+                co_await wait_for(180ms);
+                co_await asio::async_write(socket, asio::buffer("$6\r\nparked\r\n", 12), asio::use_awaitable);
+                std::error_code ignored;
+                socket.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
+                socket.close(ignored);
+                co_return;
+            } else if (step == 4) {
+                co_await wait_for(180ms);
+                co_await asio::async_write(socket, asio::buffer("+OK\r\n", 5), asio::use_awaitable);
+            } else {
+                co_await wait_for(180ms);
+                co_await asio::async_write(socket, asio::buffer("$11\r\nreconnected\r\n", 18), asio::use_awaitable);
+                co_return;
+            }
+        }
+    }
+
+    asio::awaitable<void> serve() {
+        try {
+            std::size_t step = 0;
+            co_await serve_connection(step);
+            co_await serve_connection(step);
+        } catch (...) {
+        }
+    }
+
+    asio::io_context io_;
+    asio::ip::tcp::acceptor acceptor_;
+    asio::ip::tcp::socket* active_socket_{nullptr};
+    std::thread thread_;
+};
+
+ruvia::task<void> run_redis_hold_pipeline(ruvia::redis_client& client, std::optional<std::string>& out) {
+    auto batch = client.redis().pipeline();
+    batch.get("hold");
+    const auto replies = co_await std::move(batch).exec();
+    out = replies.size() == 1 && replies.front().is_string() ? std::optional<std::string>(replies.front().string()) : std::nullopt;
+}
+
+ruvia::task<void> run_redis_get_command(ruvia::redis_client& client, std::string_view key, std::optional<std::string>& out) {
+    const auto value = co_await client.redis().command("GET", key);
+    out = value.is_string() ? std::optional<std::string>(value.string()) : std::nullopt;
+}
+
+ruvia::task<void> check_command_timeout_excludes_connect_and_admission(ruvia::redis_client& client, std::optional<std::string>& hold, std::optional<std::string>& parked, std::optional<std::string>& reconnected) {
+    using namespace std::chrono_literals;
+    co_await client.connect();
+    ruvia::task_scope tasks(client.worker());
+    tasks.spawn(run_redis_hold_pipeline(client, hold));
+    tasks.spawn(run_redis_get_command(client, "parked", parked));
+    co_await tasks.join();
+    (void)co_await ruvia::sleep_for(client.worker(), 15ms);
+    co_await run_redis_get_command(client, "reconnected", reconnected);
+    co_await client.shutdown();
+}
+
+TEST(Ruvia, redis_command_timeout_starts_after_slot_admission_and_connect) {
+    using namespace std::chrono_literals;
+    delayed_connect_redis_peer peer;
+    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::redis_config config{
+        .host_ = "127.0.0.1",
+        .port_ = peer.port(),
+        .password_ = "secret",
+        .tls_ = {.mode_ = ruvia::client_tls_mode::disabled},
+        .pool_size_per_worker_ = 1,
+        .connect_timeout_ = 5s,
+        .command_timeout_ = 300ms,
+        .acquire_timeout_ = 5s,
+    };
+    ruvia::redis_client client(pool.loop(0), config);
+    std::optional<std::string> hold;
+    std::optional<std::string> parked;
+    std::optional<std::string> reconnected;
+    pool.start();
+    pool.loop(0).submit(check_command_timeout_excludes_connect_and_admission(client, hold, parked, reconnected)).take_value().take_value();
+    pool.request_stop();
+    pool.join();
+    EXPECT_EQ(hold, std::optional<std::string>("hold"));
+    EXPECT_EQ(parked, std::optional<std::string>("parked"));
+    EXPECT_EQ(reconnected, std::optional<std::string>("reconnected"));
 }
 
 }  // namespace redis_subscription_tests

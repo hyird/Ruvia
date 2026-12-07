@@ -1,7 +1,5 @@
 #include "ruvia/worker_timer.h"
 
-#include <gtest/gtest.h>
-
 #include <atomic>
 #include <barrier>
 #include <chrono>
@@ -26,6 +24,7 @@
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
+#include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/channel.h"

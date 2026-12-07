@@ -1,6 +1,3 @@
-#include <brotli/decode.h>
-#include <brotli/encode.h>
-
 #include <algorithm>
 #include <bit>
 #include <cstddef>
@@ -11,6 +8,9 @@
 #include <string>
 #include <string_view>
 #include <variant>
+
+#include <brotli/decode.h>
+#include <brotli/encode.h>
 
 #include "http_c_library_memory.h"
 #include "http_compression_codec.h"

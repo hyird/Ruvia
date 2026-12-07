@@ -3,7 +3,7 @@ function(ruvia_add_example name)
     add_executable(${name} ${ARGN})
     target_link_libraries(${name} PRIVATE ruvia::web)
     if(MSVC)
-        target_compile_options(${name} PRIVATE /W4 /permissive- /bigobj /FS /MP)
+        target_compile_options(${name} PRIVATE /W4 /bigobj /FS /MP)
         target_compile_definitions(${name} PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
         set_target_properties(${name} PROPERTIES
             INTERPROCEDURAL_OPTIMIZATION OFF

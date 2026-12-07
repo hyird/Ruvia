@@ -153,6 +153,7 @@ public:
     // closes the connection at once. An idle HTTP/1 connection is also
     // watched: peer EOF, reset or unsolicited bytes close it at once.
     void begin_idle() noexcept;
+    void on_idle_if_unused() noexcept;
     void end_idle() noexcept;
     // Closes a connection nothing uses; an HTTP/2 session sends GOAWAY first.
     void close_idle() noexcept;

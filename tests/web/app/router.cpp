@@ -1,7 +1,5 @@
 #include "ruvia/router.h"
 
-#include <gtest/gtest.h>
-
 #include <array>
 #include <chrono>
 #include <exception>
@@ -17,6 +15,7 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"

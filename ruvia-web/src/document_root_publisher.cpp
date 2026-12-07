@@ -99,7 +99,7 @@ document_root_publisher::~document_root_publisher() = default;
 
 document_root_publisher::mailbox::~mailbox() {
     // The graph has joined every worker before destroying the mailbox host.
-    delete pending_.exchange(nullptr);
+    const publication_owner superseded(pending_.exchange(nullptr, std::memory_order_acq_rel));
 }
 
 document_root_publisher::mailbox& document_root_publisher::register_worker() noexcept {
@@ -133,7 +133,7 @@ void document_root_publisher::commit_publication(document_root_snapshot snapshot
     // only as long as a worker's current generation or request leases need them.
 }
 
-task<void> document_root_publisher::refresh(const worker_ref& worker, const http_server_worker_state& state, const stop_token& stop) {
+task<void> document_root_publisher::refresh(const worker_ref& worker, const http_server_worker_state& state, stop_token stop) {
     // Shared ownership lets the blocking jobs read the previous snapshot while
     // workers keep serving it, and lets resident bytes and precompression
     // reuse its unchanged file versions.
@@ -235,7 +235,7 @@ void static_root_runtime::adopt_published() {
     pending_.reset();
 }
 
-task<void> static_root_runtime::refresh(const stop_token& stop) {
+task<void> static_root_runtime::refresh(stop_token stop) {
     if (publisher_ == nullptr) {
         std::terminate();
     }

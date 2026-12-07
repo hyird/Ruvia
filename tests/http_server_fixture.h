@@ -1,12 +1,9 @@
 #pragma once
 
 #if defined(_WIN32)
-#include <windows.h>
-
 #include <cwchar>
+#include <windows.h>
 #endif
-
-#include <gtest/gtest.h>
 
 #include <array>
 #include <atomic>
@@ -45,6 +42,7 @@
 #include <asio/ssl/error.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>

@@ -25,35 +25,34 @@
 #include "ruvia/middleware.h"
 #include "ruvia/task.h"
 
-namespace ruvia {
-namespace detail {
-
-struct session_untouched final {};
-
-struct session_unrecognized final {
-    std::string id_;
-};
-
-struct session_loaded final {
-    std::string id_;
-    std::string payload_;
-};
-
-struct session_persist_new final {
-    std::string payload_;
-};
-
-struct session_rotate final {
-    std::string old_id_;
-    std::string payload_;
-};
-
-struct session_clear final {
-    std::optional<std::string> old_id_;
-};
+namespace ruvia::detail {
 
 class context_session_state final {
 public:
+    struct untouched_state final {};
+
+    struct unrecognized_state final {
+        std::string id_;
+    };
+
+    struct loaded_state final {
+        std::string id_;
+        std::string payload_;
+    };
+
+    struct persist_new_state final {
+        std::string payload_;
+    };
+
+    struct rotate_state final {
+        std::string old_id_;
+        std::string payload_;
+    };
+
+    struct clear_state final {
+        std::optional<std::string> old_id_;
+    };
+
     context_session_state(const session_cookie_policy& policy, function_ref<session_store&(context&)> resolve_store) noexcept :
         policy_(&policy),
         resolve_store_(resolve_store) {}
@@ -87,35 +86,35 @@ public:
     [[nodiscard]] std::string_view payload() const& noexcept;
     [[nodiscard]] std::string_view payload() const&& = delete;
 
-    [[nodiscard]] const session_untouched* untouched() const& noexcept {
-        return std::get_if<session_untouched>(&value_);
+    [[nodiscard]] const untouched_state* untouched() const& noexcept {
+        return std::get_if<untouched_state>(&value_);
     }
-    [[nodiscard]] const session_untouched* untouched() const&& = delete;
+    [[nodiscard]] const untouched_state* untouched() const&& = delete;
 
-    [[nodiscard]] const session_unrecognized* unrecognized() const& noexcept {
-        return std::get_if<session_unrecognized>(&value_);
+    [[nodiscard]] const unrecognized_state* unrecognized() const& noexcept {
+        return std::get_if<unrecognized_state>(&value_);
     }
-    [[nodiscard]] const session_unrecognized* unrecognized() const&& = delete;
+    [[nodiscard]] const unrecognized_state* unrecognized() const&& = delete;
 
-    [[nodiscard]] const session_loaded* loaded() const& noexcept {
-        return std::get_if<session_loaded>(&value_);
+    [[nodiscard]] const loaded_state* loaded() const& noexcept {
+        return std::get_if<loaded_state>(&value_);
     }
-    [[nodiscard]] const session_loaded* loaded() const&& = delete;
+    [[nodiscard]] const loaded_state* loaded() const&& = delete;
 
-    [[nodiscard]] const session_persist_new* persist_new() const& noexcept {
-        return std::get_if<session_persist_new>(&value_);
+    [[nodiscard]] const persist_new_state* persist_new() const& noexcept {
+        return std::get_if<persist_new_state>(&value_);
     }
-    [[nodiscard]] const session_persist_new* persist_new() const&& = delete;
+    [[nodiscard]] const persist_new_state* persist_new() const&& = delete;
 
-    [[nodiscard]] const session_rotate* rotate() const& noexcept {
-        return std::get_if<session_rotate>(&value_);
+    [[nodiscard]] const rotate_state* rotate() const& noexcept {
+        return std::get_if<rotate_state>(&value_);
     }
-    [[nodiscard]] const session_rotate* rotate() const&& = delete;
+    [[nodiscard]] const rotate_state* rotate() const&& = delete;
 
-    [[nodiscard]] const session_clear* cleared() const& noexcept {
-        return std::get_if<session_clear>(&value_);
+    [[nodiscard]] const clear_state* cleared() const& noexcept {
+        return std::get_if<clear_state>(&value_);
     }
-    [[nodiscard]] const session_clear* cleared() const&& = delete;
+    [[nodiscard]] const clear_state* cleared() const&& = delete;
 
 private:
     enum class phase_type : unsigned char {
@@ -131,7 +130,7 @@ private:
     session_store* cached_store_{nullptr};
     phase_type phase_{phase_type::active};
     std::exception_ptr failure_;
-    std::variant<session_untouched, session_unrecognized, session_loaded, session_persist_new, session_rotate, session_clear> value_;
+    std::variant<untouched_state, unrecognized_state, loaded_state, persist_new_state, rotate_state, clear_state> value_;
 };
 
 // Privileged access to a context's session slot, owned by session_middleware
@@ -208,31 +207,31 @@ void context_session_state::fail_commit(std::exception_ptr exception) noexcept {
 
 void context_session_state::observe_presented_id(std::string_view id) {
     require_mutable();
-    value_.template emplace<session_unrecognized>(std::string(id));
+    value_.template emplace<unrecognized_state>(std::string(id));
 }
 
 namespace {
 
 template <typename payload_type>
-void load_recognized_session(std::variant<session_untouched, session_unrecognized, session_loaded, session_persist_new, session_rotate, session_clear>& value, payload_type&& payload) {
-    auto* presented = std::get_if<session_unrecognized>(&value);
+void load_recognized_session(std::variant<context_session_state::untouched_state, context_session_state::unrecognized_state, context_session_state::loaded_state, context_session_state::persist_new_state, context_session_state::rotate_state, context_session_state::clear_state>& value, payload_type&& payload) {
+    auto* presented = std::get_if<context_session_state::unrecognized_state>(&value);
     if (presented == nullptr) {
         throw std::logic_error("recognized session requires a presented id");
     }
     std::string owned_payload(std::forward<payload_type>(payload));
     auto id = std::move(presented->id_);
-    value.template emplace<session_loaded>(std::move(id), std::move(owned_payload));
+    value.template emplace<context_session_state::loaded_state>(std::move(id), std::move(owned_payload));
 }
 
 template <typename payload_type>
-void assign_session_payload(std::variant<session_untouched, session_unrecognized, session_loaded, session_persist_new, session_rotate, session_clear>& value, payload_type&& payload) {
-    if (auto* loaded_state = std::get_if<session_loaded>(&value)) {
+void assign_session_payload(std::variant<context_session_state::untouched_state, context_session_state::unrecognized_state, context_session_state::loaded_state, context_session_state::persist_new_state, context_session_state::rotate_state, context_session_state::clear_state>& value, payload_type&& payload) {
+    if (auto* loaded_state = std::get_if<context_session_state::loaded_state>(&value)) {
         std::string owned_payload(std::forward<payload_type>(payload));
         auto id = std::move(loaded_state->id_);
-        value.template emplace<session_rotate>(std::move(id), std::move(owned_payload));
+        value.template emplace<context_session_state::rotate_state>(std::move(id), std::move(owned_payload));
         return;
     }
-    if (auto* rotated = std::get_if<session_rotate>(&value)) {
+    if (auto* rotated = std::get_if<context_session_state::rotate_state>(&value)) {
         if constexpr (std::is_same_v<payload_type&&, std::string&&>) {
             rotated->payload_ = std::move(payload);
         } else {
@@ -240,7 +239,7 @@ void assign_session_payload(std::variant<session_untouched, session_unrecognized
         }
         return;
     }
-    if (auto* fresh = std::get_if<session_persist_new>(&value)) {
+    if (auto* fresh = std::get_if<context_session_state::persist_new_state>(&value)) {
         if constexpr (std::is_same_v<payload_type&&, std::string&&>) {
             fresh->payload_ = std::move(payload);
         } else {
@@ -248,17 +247,17 @@ void assign_session_payload(std::variant<session_untouched, session_unrecognized
         }
         return;
     }
-    if (auto* cleared = std::get_if<session_clear>(&value)) {
+    if (auto* cleared = std::get_if<context_session_state::clear_state>(&value)) {
         if (!cleared->old_id_.has_value()) {
-            value.template emplace<session_persist_new>(std::string(std::forward<payload_type>(payload)));
+            value.template emplace<context_session_state::persist_new_state>(std::string(std::forward<payload_type>(payload)));
             return;
         }
         std::string owned_payload(std::forward<payload_type>(payload));
         auto old_id = std::move(*cleared->old_id_);
-        value.template emplace<session_rotate>(std::move(old_id), std::move(owned_payload));
+        value.template emplace<context_session_state::rotate_state>(std::move(old_id), std::move(owned_payload));
         return;
     }
-    value.template emplace<session_persist_new>(std::string(std::forward<payload_type>(payload)));
+    value.template emplace<context_session_state::persist_new_state>(std::string(std::forward<payload_type>(payload)));
 }
 
 [[nodiscard]] context_response_state& require_unbound_session_response_state(context& context_value) {
@@ -300,45 +299,45 @@ void context_session_state::set(std::string&& payload) {
 
 void context_session_state::clear() {
     require_mutable();
-    if (std::get_if<session_clear>(&value_) != nullptr) {
+    if (std::get_if<clear_state>(&value_) != nullptr) {
         return;
     }
-    if (auto* loaded_state = std::get_if<session_loaded>(&value_)) {
-        std::optional<std::string> id(std::move(loaded_state->id_));
-        value_.template emplace<session_clear>(std::move(id));
+    if (auto* state = std::get_if<loaded_state>(&value_)) {
+        std::optional<std::string> id(std::move(state->id_));
+        value_.template emplace<clear_state>(std::move(id));
         return;
     }
-    if (auto* rotated = std::get_if<session_rotate>(&value_)) {
+    if (auto* rotated = std::get_if<rotate_state>(&value_)) {
         std::optional<std::string> id(std::move(rotated->old_id_));
-        value_.template emplace<session_clear>(std::move(id));
+        value_.template emplace<clear_state>(std::move(id));
         return;
     }
-    value_.template emplace<session_clear>(std::nullopt);
+    value_.template emplace<clear_state>(std::nullopt);
 }
 
 void context_session_state::regenerate() {
     require_mutable();
-    auto* loaded_state = std::get_if<session_loaded>(&value_);
-    if (loaded_state == nullptr) {
+    auto* state = std::get_if<loaded_state>(&value_);
+    if (state == nullptr) {
         return;
     }
-    auto old_id = std::move(loaded_state->id_);
-    auto payload = std::move(loaded_state->payload_);
+    auto old_id = std::move(state->id_);
+    auto payload = std::move(state->payload_);
     if (payload.empty()) {
-        value_.template emplace<session_clear>(std::optional<std::string>(std::move(old_id)));
+        value_.template emplace<clear_state>(std::optional<std::string>(std::move(old_id)));
     } else {
-        value_.template emplace<session_rotate>(std::move(old_id), std::move(payload));
+        value_.template emplace<rotate_state>(std::move(old_id), std::move(payload));
     }
 }
 
 std::string_view context_session_state::payload() const& noexcept {
-    if (const auto* state = std::get_if<session_loaded>(&value_)) {
+    if (const auto* state = std::get_if<loaded_state>(&value_)) {
         return state->payload_;
     }
-    if (const auto* state = std::get_if<session_persist_new>(&value_)) {
+    if (const auto* state = std::get_if<persist_new_state>(&value_)) {
         return state->payload_;
     }
-    if (const auto* state = std::get_if<session_rotate>(&value_)) {
+    if (const auto* state = std::get_if<rotate_state>(&value_)) {
         return state->payload_;
     }
     return {};
@@ -362,7 +361,9 @@ task<void> session_access::commit(void* target, context& context_value) {
     return commit(context_value, *static_cast<context_session_state*>(target));
 }
 
-}  // namespace detail
+}  // namespace ruvia::detail
+
+namespace ruvia {
 
 std::string_view session::payload() const& noexcept {
     return state_->payload();

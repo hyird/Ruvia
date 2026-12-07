@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -20,6 +18,7 @@
 #include <asio/socket_base.hpp>
 #include <asio/ssl.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 #include <openssl/ssl.h>
 
 #include "http_server_fixture.h"

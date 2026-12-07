@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <chrono>
 #include <optional>
@@ -7,6 +5,8 @@
 #include <stdexcept>
 #include <string_view>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 #include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"

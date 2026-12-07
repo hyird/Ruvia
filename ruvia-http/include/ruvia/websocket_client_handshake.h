@@ -7,8 +7,9 @@
 #include <initializer_list>
 #include <span>
 #include <string_view>
-#include <tl/expected.hpp>
 #include <type_traits>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http1_client_request.h"

@@ -173,7 +173,7 @@ private:
     }
 
     [[nodiscard]] http_response_stream_commit_plan submit_streaming_head(http_response&& response, http_response_trailer_intent trailer_intent) {
-        const auto head_result = session_.codec().submit_streaming_response_head(stream_.id(), std::move(response), trailer_intent);
+        const auto head_result = session_.codec().submit_streaming_response_head(stream_.id(), std::move(response), trailer_intent, detail::current_http_date_seconds());
         if (head_result) {
             return *head_result;
         }
@@ -1040,7 +1040,7 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
                 return true;
             }
             void submit_connect_head(const http_response& head_response) const {
-                if (session_.codec().submit_connect_response_head(stream_.id(), head_response) != http_submit_status::accepted) {
+                if (session_.codec().submit_connect_response_head(stream_.id(), head_response, detail::current_http_date_seconds()) != http_submit_status::accepted) {
                     throw std::invalid_argument("HTTP/3 CONNECT response head rejected");
                 }
             }
@@ -1048,7 +1048,7 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
                 return session_.codec().validate_websocket_handshake(stream_.id(), req, opts);
             }
             [[nodiscard]] websocket_extended_connect_negotiation submit_websocket(const http_request& req, const websocket_handshake_validation_result& validation, websocket_server_handshake_options opts) const {
-                const auto result = session_.codec().submit_websocket_handshake(stream_.id(), req, validation, opts);
+                const auto result = session_.codec().submit_websocket_handshake(stream_.id(), req, validation, opts, detail::current_http_date_seconds());
                 if (!result) {
                     throw std::invalid_argument("HTTP/3 WebSocket handshake rejected");
                 }
@@ -1503,7 +1503,7 @@ struct http3_buffered_response_adapter final {
         return status == http3_data_write_status::completed;
     }
     [[nodiscard]] std::optional<multiplexed_committed_head> submit_head(const http_response& response, http_buffered_response_write_plan write_plan) {
-        const auto head_result = session_.codec().submit_response_head(stream_id_, response, std::move(write_plan));
+        const auto head_result = session_.codec().submit_response_head(stream_id_, response, std::move(write_plan), detail::current_http_date_seconds());
         if (!head_result) {
             if (head_result.error() != http_response_head_error::closed) {
                 reset_internal_error();

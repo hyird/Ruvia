@@ -1,7 +1,5 @@
 #include "ruvia/model_binding.h"
 
-#include <gtest/gtest.h>
-
 #include <cstdint>
 #include <exception>
 #include <optional>
@@ -9,6 +7,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include <gtest/gtest.h>
 
 #include "ruvia/controller.h"
 #include "ruvia/http_error.h"

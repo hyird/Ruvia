@@ -25,8 +25,9 @@ inline constexpr std::size_t http_imf_fixdate_size = 29;
 [[nodiscard]] std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept;
 
 // Parse an HTTP-date (RFC 9110 §5.6.7: IMF-fixdate / RFC 850 / asctime).
-// RFC 850 uses a rolling 50-year future cutoff. Returns std::nullopt if malformed.
-[[nodiscard]] std::optional<std::time_t> parse_http_date(std::string_view value) noexcept;
+// Obsolete two-digit-year RFC 850 dates require `rfc850_reference` for the
+// rolling 50-year future cutoff; when omitted, RFC 850 inputs return nullopt.
+[[nodiscard]] std::optional<std::time_t> parse_http_date(std::string_view value, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
 
 // Fractional-second width emitted by format_rfc3339_utc() / format_rfc3339_utc_to().
 enum class rfc3339_subsecond_precision : std::uint8_t {

@@ -1,6 +1,4 @@
 
-#include <gtest/gtest.h>
-
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -22,6 +20,7 @@
 #include <asio/read.hpp>
 #include <asio/ssl.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"

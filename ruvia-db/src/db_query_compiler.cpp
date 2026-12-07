@@ -16,7 +16,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
-#include "ruvia/db_sql_scan.h"
 
 namespace ruvia::detail {
 namespace {

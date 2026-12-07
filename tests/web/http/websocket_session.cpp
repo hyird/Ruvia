@@ -1,7 +1,5 @@
 #include "ruvia/websocket_session.h"
 
-#include <gtest/gtest.h>
-
 #include <exception>
 #include <optional>
 #include <stdexcept>
@@ -9,6 +7,7 @@
 #include <utility>
 
 #include <asio/ip/tcp.hpp>
+#include <gtest/gtest.h>
 
 #include "ruvia/duplex_byte_transport.h"
 #include "ruvia/event_loop.h"

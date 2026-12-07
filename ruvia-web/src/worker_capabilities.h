@@ -41,6 +41,60 @@ struct worker_capability_slot final {
     erased_capability_registry registry_{};
 };
 
+// Destroys registered extensions in reverse registration order on teardown or
+// partial worker_capabilities construction unwind.
+class worker_capability_slot_list final {
+public:
+    worker_capability_slot_list() = default;
+    worker_capability_slot_list(worker_capability_slot_list&&) noexcept = default;
+    worker_capability_slot_list& operator=(worker_capability_slot_list&& other) noexcept {
+        if (this != &other) {
+            clear();
+            items_ = std::move(other.items_);
+        }
+        return *this;
+    }
+    ~worker_capability_slot_list() {
+        clear();
+    }
+
+    void reserve(std::size_t count) {
+        items_.reserve(count);
+    }
+    void push_back(worker_capability_slot slot) {
+        items_.push_back(std::move(slot));
+    }
+    void clear() noexcept {
+        while (!items_.empty()) {
+            items_.pop_back();
+        }
+    }
+    [[nodiscard]] bool empty() const noexcept {
+        return items_.empty();
+    }
+    [[nodiscard]] std::size_t size() const noexcept {
+        return items_.size();
+    }
+    [[nodiscard]] const worker_capability_slot* data() const noexcept {
+        return items_.data();
+    }
+    [[nodiscard]] auto begin() noexcept {
+        return items_.begin();
+    }
+    [[nodiscard]] auto end() noexcept {
+        return items_.end();
+    }
+    [[nodiscard]] auto rbegin() noexcept {
+        return items_.rbegin();
+    }
+    [[nodiscard]] auto rend() noexcept {
+        return items_.rend();
+    }
+
+private:
+    std::vector<worker_capability_slot> items_{};
+};
+
 struct worker_capability_definitions final {
     std::span<const worker_capability_extension> extensions_{};
     std::span<const worker_state_definition> worker_states_{};
@@ -101,7 +155,7 @@ public:
 
 private:
     const worker_ref& worker_;
-    std::vector<worker_capability_slot> extensions_;
+    worker_capability_slot_list extensions_;
     http_client_worker_services http_client_services_;
     http_client_registry http_clients_;
     worker_state_registry worker_states_;

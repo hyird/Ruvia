@@ -8,9 +8,10 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <tl/expected.hpp>
 #include <utility>
 #include <variant>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http1_connection_plan.h"

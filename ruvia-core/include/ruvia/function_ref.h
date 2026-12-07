@@ -28,14 +28,17 @@ public:
     constexpr function_ref() noexcept = default;
     constexpr function_ref(std::nullptr_t) noexcept {}
 
-    constexpr function_ref(const move_only_function<signature_type>& owner RUVIA_LIFETIMEBOUND) noexcept {
+    template <std::same_as<move_only_function<signature_type>> owner_type>
+    constexpr function_ref(const owner_type& owner RUVIA_LIFETIMEBOUND) noexcept {
         if (owner) {
             target_ = const_cast<void*>(static_cast<const void*>(std::addressof(owner)));
             invoke_ = &invoke_callable<const move_only_function<signature_type>>;
         }
     }
-    function_ref(move_only_function<signature_type>&&) = delete;
-    function_ref(const move_only_function<signature_type>&&) = delete;
+    template <std::same_as<move_only_function<signature_type>> owner_type>
+    function_ref(owner_type&&) = delete;
+    template <std::same_as<move_only_function<signature_type>> owner_type>
+    function_ref(const owner_type&&) = delete;
 
     template <typename callable_type>
         requires(!std::same_as<std::remove_cvref_t<callable_type>, function_ref>) &&

@@ -1,7 +1,7 @@
 # Keep useful diagnostics without the noise from partially initialized fixtures.
 function(ruvia_apply_test_warnings name)
     if(MSVC)
-        target_compile_options(${name} PRIVATE /W4 /permissive- /bigobj /FS /MP)
+        target_compile_options(${name} PRIVATE /W4 /bigobj /FS /MP)
         target_compile_definitions(${name} PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
         set_target_properties(${name} PROPERTIES
             INTERPROCEDURAL_OPTIMIZATION OFF
@@ -57,6 +57,7 @@ if(RUVIA_BUILD_CORE)
                 "-Dbuild_dir=${PROJECT_BINARY_DIR}"
                 "-Dconfig=$<CONFIG>"
                 "-Dlibdir=${CMAKE_INSTALL_LIBDIR}"
+                "-Dbuild_http=${RUVIA_BUILD_HTTP}"
                 "-Dbuild_web=${RUVIA_BUILD_WEB}"
                 "-Dbuild_db=${RUVIA_BUILD_DB}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_lookup.cmake")
@@ -174,8 +175,8 @@ if(RUVIA_BUILD_WEB)
     endif()
     ruvia_add_web_test(ruvia_app_accept_ownership 60 web/app/accept_ownership.cpp)
     if(RUVIA_ENABLE_HTTP2)
-        ruvia_add_web_test(ruvia_app_http2_goaway 30 web/http2/http2_goaway.cpp)
-        ruvia_add_web_test(ruvia_app_http2_request_limit 30 web/http2/http2_request_limit.cpp)
+        ruvia_add_web_test(ruvia_app_http2_goaway 30 web/http2/goaway.cpp)
+        ruvia_add_web_test(ruvia_app_http2_request_limit 30 web/http2/request_limit.cpp)
         ruvia_add_web_test(ruvia_app_http2_frame_observation 60 web/app/http2_frame_observation.cpp)
     endif()
     ruvia_add_web_test(ruvia_app_tls_paths 30 web/app/tls_paths.cpp)

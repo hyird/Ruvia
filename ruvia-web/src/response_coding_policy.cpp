@@ -180,7 +180,7 @@ http_buffered_compression_step apply_response_compression(const http_response_co
     }
 }
 
-task<http_response_compression_status> compress_response_offloaded(http_response_coding_selection selection, http_response& response, const worker_ref& worker_value, const stop_token& stop_token_value) {
+task<http_response_compression_status> compress_response_offloaded(http_response_coding_selection selection, http_response& response, const worker_ref& worker_value, stop_token stop_token_value) {
     try {
         const auto coding = selection.coding();
         const bool identity_accepted = selection.identity_accepted();

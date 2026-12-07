@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -17,6 +15,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http1_chunked_body.h"
@@ -2283,7 +2283,8 @@ TEST(Ruvia, parse_http_date_rfc850_uses_a_rolling_century) {
         const auto canonical = format_date(expected);
         std::string wire(weekdays[weekday{day}.c_encoding()]);
         wire.append(", ").append(canonical, 5, 2).append("-").append(canonical, 8, 3).append("-").append(canonical, 14, 2).append(canonical, 16);
-        EXPECT_EQ(ruvia::parse_http_date(wire), expected) << wire;
+        EXPECT_FALSE(ruvia::parse_http_date(wire).has_value()) << wire;
+        EXPECT_EQ(ruvia::parse_http_date(wire, now), expected) << wire;
     }
 }
 
@@ -2291,10 +2292,10 @@ TEST(Ruvia, obsolete_http_dates_keep_a_leap_second_before_midnight) {
     constexpr std::time_t midnight{1'483'228'800};
     for (const auto date : {"Saturday, 31-Dec-16 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"}) {
         SCOPED_TRACE(date);
-        EXPECT_EQ(ruvia::parse_http_date(date), midnight);
-        EXPECT_TRUE(ruvia::http_date_not_modified(date, midnight - 1));
-        EXPECT_FALSE(ruvia::http_date_not_modified(date, midnight));
-        EXPECT_FALSE(ruvia::http_if_range_allows(date, {}, midnight, true));
+        EXPECT_EQ(ruvia::parse_http_date(date, midnight), midnight);
+        EXPECT_TRUE(ruvia::http_date_not_modified(date, midnight - 1, midnight));
+        EXPECT_FALSE(ruvia::http_date_not_modified(date, midnight, midnight));
+        EXPECT_FALSE(ruvia::http_if_range_allows(date, {}, midnight, true, midnight));
     }
 }
 
@@ -2504,4 +2505,22 @@ TEST(Ruvia, request_rvalue_borrow_guards_and_trailers_zero_copy_transfer) {
     EXPECT_EQ(taken.data(), vec_ptr);
     EXPECT_EQ(taken[0].value().data(), raw_ptr);
     EXPECT_TRUE(trailers.fields().empty());
+}
+
+TEST(Ruvia, received_status_explicit_constructors_validate_range_and_digits) {
+    const ruvia::http_received_status ok(200);
+    EXPECT_EQ(ok.status(), ruvia::http_status::ok);
+    EXPECT_EQ(ok.value(), std::uint16_t{200});
+
+    const ruvia::http_received_status mapped(999);
+    EXPECT_EQ(mapped.status(), ruvia::http_status::internal_server_error);
+    EXPECT_EQ(mapped.value(), std::uint16_t{999});
+
+    const ruvia::http_received_status parsed("999");
+    EXPECT_EQ(parsed, mapped);
+
+    EXPECT_THROW((void)ruvia::http_received_status(-1), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_received_status(1000), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_received_status("99"), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_received_status("abc"), std::invalid_argument);
 }

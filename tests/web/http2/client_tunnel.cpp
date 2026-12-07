@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -20,6 +18,7 @@
 #include <vector>
 
 #include <asio.hpp>
+#include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
 #include "http_server_fixture.h"

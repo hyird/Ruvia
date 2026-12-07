@@ -1,6 +1,6 @@
-#include <gtest/gtest.h>
-
 #include <array>
+
+#include <gtest/gtest.h>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_client_ip.h"

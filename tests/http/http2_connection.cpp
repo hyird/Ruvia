@@ -1,7 +1,5 @@
 #include "ruvia/http2_connection.h"
 
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -19,6 +17,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http2_hpack.h"

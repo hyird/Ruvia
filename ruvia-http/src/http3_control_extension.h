@@ -1,7 +1,5 @@
 #pragma once
 
-#include <nghttp3/nghttp3.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +8,8 @@
 #include <span>
 #include <string_view>
 #include <vector>
+
+#include <nghttp3/nghttp3.h>
 
 #include "ruvia/http3_connection.h"
 #include "ruvia/http_multiplexed_stream.h"

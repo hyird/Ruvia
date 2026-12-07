@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -20,6 +18,7 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/ssl/stream.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 #include <openssl/ssl.h>
 
 #include "http_server_fixture.h"

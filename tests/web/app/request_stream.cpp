@@ -1,7 +1,5 @@
 #include "ruvia/request_stream.h"
 
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -29,6 +27,7 @@
 #include <asio/read.hpp>
 #include <asio/read_until.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"

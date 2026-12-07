@@ -359,7 +359,7 @@ public:
         }
     }
     void begin_idle() noexcept {
-        if (!open_ || !streams_.empty() || !pool_.config().idle_timeout_) {
+        if (!open_ || !streams_.empty() || !pool_.config().idle_timeout_ || idle_timer_.registered()) {
             return;
         }
         try {
@@ -1613,6 +1613,11 @@ bool http3_client_connection::connecting() const noexcept {
 }
 bool http3_client_connection::idle() const noexcept {
     return !race_->selecting_ && session_ && session_->usable() && session_->streams_.empty() && !session_->migrating_;
+}
+void http3_client_connection::on_idle_if_unused() noexcept {
+    if (users_ == 0 && idle()) {
+        session_->begin_idle();
+    }
 }
 bool http3_client_connection::reclaimable() const noexcept {
     if (users_ != 0 || race_->selecting_ || race_->pending()) {

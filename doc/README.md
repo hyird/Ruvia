@@ -31,8 +31,8 @@
 | `RUVIA_BUILD_TESTS` | `OFF` | — | 构建 `tests/` 测试套件 |
 | `RUVIA_ENABLE_HTTP2` | `ON` | `RUVIA_ENABLE_HTTP2`（`ruvia::http`，经链接传递给 `ruvia::web`） | 启用 nghttp2 会话与 HTTP/2 公开 API；与 `RUVIA_ENABLE_HTTP3` 相互独立 |
 | `RUVIA_ENABLE_HTTP3` | `ON` | `RUVIA_ENABLE_HTTP3`（`ruvia::http`，经链接传递给 `ruvia::web`） | 启用 nghttp3/ngtcp2 协议层与 Web QUIC TLS 接入；与 `RUVIA_ENABLE_HTTP2` 相互独立 |
-| `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 MariaDB 驱动与 `"ruvia/db_config.h"` / `"ruvia/db_entity.h"` / `"ruvia/db_entity_codec.h"` / `"ruvia/db_executor.h"` / `"ruvia/db_migration.h"` / `"ruvia/db_pg.h"` / `"ruvia/db_query.h"` / `"ruvia/db_query_cache_store.h"` / `"ruvia/db_repository.h"` / `"ruvia/db_schema.h"` / `"ruvia/db_sql_scan.h"` 公开头 |
-| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 PostgreSQL 驱动、ORM 与上述 11 个 SQL 公开头（含 `"ruvia/db_pg.h"`） |
+| `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 MariaDB 驱动与 `"ruvia/db_config.h"` / `"ruvia/db_entity.h"` / `"ruvia/db_entity_codec.h"` / `"ruvia/db_executor.h"` / `"ruvia/db_migration.h"` / `"ruvia/db_pg.h"` / `"ruvia/db_query.h"` / `"ruvia/db_query_cache_store.h"` / `"ruvia/db_repository.h"` / `"ruvia/db_schema.h"` 公开头 |
+| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 PostgreSQL 驱动、ORM 与上述 10 个 SQL 公开头（含 `"ruvia/db_pg.h"`） |
 | `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 `"ruvia/redis_config.h"` / `"ruvia/redis_executor.h"` / `"ruvia/redis_orm.h"` / `"ruvia/redis_session.h"`（含 `make_redis_session_store` 与 `redis_session_middleware`；`"ruvia/session.h"` 留在 `ruvia::web` 且零 Redis 依赖）与 Redis 查询缓存后端 |
 
 本表是公开编译定义与选项的唯一来源；“公开编译宏”列均为 `PUBLIC` 编译定义，下游链接对应 target 即继承，不得取消或改写。此外每个组件 target（`ruvia::core`、`ruvia::http`、`ruvia::web`、`ruvia::db`）无条件传播：
@@ -41,7 +41,7 @@
 | --- | --- | --- |
 | 全部编译器 | `cxx_std_20`（编译特性） | 使用方至少以 C++20 编译 |
 | MSVC | `_WIN32_WINNT=0x0A00` | 以 Windows 10 API 为目标 |
-| MSVC | `/utf-8`、`/Zc:preprocessor` | 源码与执行字符集为 UTF-8；符合标准的预处理器 |
+| MSVC | `/utf-8`、`/Zc:preprocessor`、`/permissive-` | 源码与执行字符集为 UTF-8；符合标准的预处理器与语言模式 |
 
 - **Asio 定义一致**：凡包含 Asio 的翻译单元都必须看到 `ruvia::core` 的四个 `ASIO_*` 定义；它们关闭 Asio 处理器小块缓存与 awaitable 帧缓存，分配复用只归 mimalloc，并禁用 Asio 弃用接口。
 

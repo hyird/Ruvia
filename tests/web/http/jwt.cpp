@@ -1,7 +1,5 @@
 #include "ruvia/jwt.h"
 
-#include <gtest/gtest.h>
-
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -14,6 +12,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <gtest/gtest.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 

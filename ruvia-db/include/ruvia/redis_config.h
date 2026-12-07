@@ -22,9 +22,9 @@ struct redis_config final {
     std::string password_{};
     client_tls_config tls_{};
     std::uint32_t database_{0};
-    // Must be greater than zero. Each ordinary command or explicit pipeline/
-    // transaction batch acquires one exclusive pooled connection lease for its
-    // duration.
+    // Must be greater than zero. Ordinary commands share pooled connections via
+    // bounded pipelining when eligible; explicit pipeline and transaction
+    // batches acquire one exclusive pooled connection lease for their duration.
     std::size_t pool_size_per_worker_{4};
     // Blocking commands are routed to a separate lazy-connect pool under the
     // same alias, so they cannot consume ordinary request/reply connections.

@@ -68,55 +68,24 @@ std::optional<std::time_t> http_civil_to_time_t(int year, int month, int day, in
 
 namespace {
 
-// "Date: <value>\r\n" -- the cache is the single owner of this wire format.
-// Both the full-line accessor (HTTP/1 text response) and the
-// value-only accessor (HPACK :date for HTTP/2) derive their views from these
-// constants, so the framing lives in exactly one place.
 inline constexpr std::string_view date_header_prefix = "Date: ";
 inline constexpr std::string_view date_header_suffix = "\r\n";
 
-struct date_cache final {
-    std::array<char, 64> line_{};
-    std::size_t size_{0};
-    std::time_t second_{};
-    bool initialized_{false};
-};
-
-[[nodiscard]] date_cache& worker_date_cache() noexcept {
-    thread_local date_cache cache;
-    return cache;
-}
-
 }  // namespace
 
-std::string_view cached_date_header() noexcept {
-    const auto now = std::time(nullptr);
-    auto& cache = worker_date_cache();
-    if (!cache.initialized_ || cache.second_ != now) {
-        cache.second_ = now;
-        cache.initialized_ = true;
-        cache.size_ = 0;
-        // RFC 9110 section 6.6.1: do not generate Date without a usable clock.
-        if (now != std::time_t{-1}) {
-            if (const auto date = format_http_date(now)) {
-                std::memcpy(cache.line_.data(), date_header_prefix.data(), date_header_prefix.size());
-                std::memcpy(cache.line_.data() + date_header_prefix.size(), date->data(), date->size());
-                cache.size_ = date_header_prefix.size() + date->size();
-                cache.line_[cache.size_++] = date_header_suffix[0];
-                cache.line_[cache.size_++] = date_header_suffix[1];
-            }
-        }
-    }
-    return std::string_view(cache.line_.data(), cache.size_);
-}
-
-std::string_view cached_date_value() noexcept {
-    const auto line = cached_date_header();
-    constexpr std::size_t framing = date_header_prefix.size() + date_header_suffix.size();
-    if (line.size() <= framing) {
+std::string_view format_http_date_header_line(std::array<char, http_date_header_line_size>& storage, std::optional<std::time_t> generated_date) noexcept {
+    if (!generated_date) {
         return {};
     }
-    return line.substr(date_header_prefix.size(), line.size() - framing);
+    const auto date = format_http_date(*generated_date);
+    if (!date) {
+        return {};
+    }
+    std::memcpy(storage.data(), date_header_prefix.data(), date_header_prefix.size());
+    std::memcpy(storage.data() + date_header_prefix.size(), date->data(), date->size());
+    storage[date_header_prefix.size() + date->size()] = date_header_suffix[0];
+    storage[date_header_prefix.size() + date->size() + 1] = date_header_suffix[1];
+    return std::string_view(storage.data(), storage.size());
 }
 
 }  // namespace ruvia::detail
@@ -187,7 +156,10 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return detail::http_civil_to_time_t(year, month, day, hour, minute, second);
 }
 
-[[nodiscard]] std::optional<std::time_t> parse_rfc850_date(std::string_view value, bool ignore_case) noexcept {
+[[nodiscard]] std::optional<std::time_t> parse_rfc850_date(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
+    if (!rfc850_reference.has_value()) {
+        return std::nullopt;
+    }
     const auto comma = value.find(", ");
     if (comma == std::string_view::npos || !is_long_weekday(value.substr(0, comma), ignore_case)) {
         return std::nullopt;
@@ -205,14 +177,10 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (!detail::parse_fixed_digits(body, 0, 2, day) || month == 0 || !detail::parse_fixed_digits(body, 7, 2, short_year) || !detail::parse_fixed_digits(body, 10, 2, hour) || !detail::parse_fixed_digits(body, 13, 2, minute) || !detail::parse_fixed_digits(body, 16, 2, second)) {
         return std::nullopt;
     }
-    const auto now = std::time(nullptr);
-    if (now == std::time_t{-1}) {
-        return std::nullopt;
-    }
     using namespace std::chrono;
     // The clock reference is not an IMF-fixdate and need not fit its four-digit year.
     constexpr auto calendar_end = duration_cast<seconds>((sys_days{(year::max)() / December / 31} + days{1}).time_since_epoch()).count();
-    const auto current_utc = detail::http_utc_tm(now, detail::utc_year_start(0), calendar_end);
+    const auto current_utc = detail::http_utc_tm(*rfc850_reference, detail::utc_year_start(0), calendar_end);
     if (!current_utc) {
         return std::nullopt;
     }
@@ -234,12 +202,12 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return detail::http_civil_to_time_t(year, month, day, hour, minute, second);
 }
 
-[[nodiscard]] std::optional<std::time_t> parse_http_date_impl(std::string_view value, bool ignore_case) noexcept {
+[[nodiscard]] std::optional<std::time_t> parse_http_date_impl(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
     value = http_trim_ows(value);
     if (const auto imf = parse_imf_fixdate(value, ignore_case)) {
         return imf;
     }
-    if (const auto rfc850 = parse_rfc850_date(value, ignore_case)) {
+    if (const auto rfc850 = parse_rfc850_date(value, ignore_case, rfc850_reference)) {
         return rfc850;
     }
     return parse_asctime_date(value, ignore_case);
@@ -304,12 +272,12 @@ std::optional<std::array<char, http_imf_fixdate_size>> detail::format_cookie_exp
     return format_utc_wire_date(value, detail::utc_year_start(1601));
 }
 
-std::optional<std::time_t> parse_http_date(std::string_view value) noexcept {
-    return parse_http_date_impl(value, false);
+std::optional<std::time_t> parse_http_date(std::string_view value, std::optional<std::time_t> rfc850_reference) noexcept {
+    return parse_http_date_impl(value, false, rfc850_reference);
 }
 
-std::optional<std::time_t> detail::parse_http_cache_date(std::string_view value) noexcept {
-    return parse_http_date_impl(value, true);
+std::optional<std::time_t> detail::parse_http_cache_date(std::string_view value, std::optional<std::time_t> rfc850_reference) noexcept {
+    return parse_http_date_impl(value, true, rfc850_reference);
 }
 
 namespace {

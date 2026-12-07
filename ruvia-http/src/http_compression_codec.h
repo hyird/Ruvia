@@ -1,10 +1,5 @@
 #pragma once
 
-#include <brotli/decode.h>
-#include <brotli/encode.h>
-#include <zlib.h>
-#include <zstd.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <exception>
@@ -16,6 +11,11 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+
+#include <brotli/decode.h>
+#include <brotli/encode.h>
+#include <zlib.h>
+#include <zstd.h>
 
 #include "http_c_library_memory.h"
 #include "ruvia/http_content_codec.h"

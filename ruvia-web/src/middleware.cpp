@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <exception>
 #include <memory>
-#include <new>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -141,6 +140,10 @@ task<http_response> mark_explicit_head_route_response(task<http_response> operat
     co_return response;
 }
 
+task<void> invoke_buffered_terminal(route_handler terminal, context& terminal_context) {
+    detail::context_access::set_response(terminal_context, co_await terminal(terminal_context));
+}
+
 }  // namespace
 
 task<http_response> detail::route_table::invoke_route(const resolved_route& resolved, context& context_value) const {
@@ -159,8 +162,8 @@ task<http_response> detail::route_table::invoke_route(const resolved_route& reso
 }
 
 task<http_response> detail::route_table::respond_through_chain(middleware_chain chain, context& context_value, route_handler terminal) const {
-    auto respond = [terminal](context& terminal_context) -> task<void> {
-        detail::context_access::set_response(terminal_context, co_await terminal(terminal_context));
+    auto respond = [terminal](context& terminal_context) {
+        return invoke_buffered_terminal(terminal, terminal_context);
     };
     chain.terminal_ = route_stream_handler(respond);
     co_await run_chain(chain, context_value);

@@ -80,12 +80,13 @@ public:
         return *this = static_cast<const request_io_metrics&>(other);
     }
 
-    constexpr void record(std::string_view category, std::uint64_t duration_micros) noexcept {
-        if (category.empty()) {
+    constexpr void record(borrowed_text category, std::uint64_t duration_micros) noexcept {
+        const auto category_view = category.view();
+        if (category_view.empty()) {
             return;
         }
         for (std::size_t i = 0; i < size_; ++i) {
-            if (entries_[i].category_ == category) {
+            if (entries_[i].category_ == category_view) {
                 if (entries_[i].count_ < (std::numeric_limits<std::uint64_t>::max)()) {
                     ++entries_[i].count_;
                 }
@@ -96,7 +97,7 @@ public:
         }
         if (size_ < max_categories) {
             entries_[size_++] = outbound_io_metric{
-                .category_ = category,
+                .category_ = category_view,
                 .count_ = 1,
                 .duration_micros_ = duration_micros,
             };
@@ -126,9 +127,9 @@ private:
 // static `category` name upon scope exit; null `metrics` disables timing.
 class scoped_request_io_timer final {
 public:
-    scoped_request_io_timer(request_io_metrics* metrics, std::string_view category) noexcept :
+    scoped_request_io_timer(request_io_metrics* metrics, borrowed_text category) noexcept :
         metrics_(metrics),
-        category_(category),
+        category_(category.view()),
         started_at_(metrics_ != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
 
     ~scoped_request_io_timer() noexcept {
@@ -156,17 +157,19 @@ private:
 // and all returned views are valid only for the callback.
 class access_log_record final {
 public:
-    [[nodiscard]] constexpr std::string_view method() const noexcept {
+    [[nodiscard]] constexpr std::string_view method() const& noexcept RUVIA_LIFETIMEBOUND {
         return method_;
     }
+    std::string_view method() const&& = delete;
 
     [[nodiscard]] constexpr http_known_method known_method() const noexcept {
         return known_method_;
     }
 
-    [[nodiscard]] constexpr std::string_view path() const noexcept {
+    [[nodiscard]] constexpr std::string_view path() const& noexcept RUVIA_LIFETIMEBOUND {
         return path_;
     }
+    std::string_view path() const&& = delete;
 
     [[nodiscard]] constexpr ip_address client_address() const noexcept {
         return client_address_;
@@ -184,9 +187,10 @@ public:
         return duration_micros_;
     }
 
-    [[nodiscard]] constexpr std::span<const outbound_io_metric> outbound_io() const noexcept {
+    [[nodiscard]] constexpr std::span<const outbound_io_metric> outbound_io() const& noexcept RUVIA_LIFETIMEBOUND {
         return outbound_io_;
     }
+    std::span<const outbound_io_metric> outbound_io() const&& = delete;
 
     [[nodiscard]] constexpr outbound_io_metric outbound_io(std::string_view category) const noexcept {
         for (const auto& metric : outbound_io_) {
@@ -207,13 +211,15 @@ public:
 
     // Matched route template (for example "/users/:id"); empty when no route
     // matched or the request was served outside routing.
-    [[nodiscard]] constexpr std::string_view route_pattern() const noexcept {
+    [[nodiscard]] constexpr std::string_view route_pattern() const& noexcept RUVIA_LIFETIMEBOUND {
         return route_pattern_;
     }
+    std::string_view route_pattern() const&& = delete;
 
-    [[nodiscard]] constexpr std::span<const access_log_attribute> attributes() const noexcept {
+    [[nodiscard]] constexpr std::span<const access_log_attribute> attributes() const& noexcept RUVIA_LIFETIMEBOUND {
         return attributes_;
     }
+    std::span<const access_log_attribute> attributes() const&& = delete;
 
 private:
     friend struct detail::access_log_record_access;

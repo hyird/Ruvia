@@ -83,6 +83,11 @@ inline constexpr std::size_t http_body_buffer_bytes = std::size_t{8} * 1024;
 // much before any body bytes arrive; beyond it capacity doubles from arrivals.
 inline constexpr std::size_t known_length_min_read_bytes = std::size_t{64} * 1024;
 
+[[nodiscard]] inline std::optional<std::time_t> current_http_date_seconds() noexcept {
+    const auto now = std::time(nullptr);
+    return now != std::time_t{-1} ? std::optional<std::time_t>(now) : std::nullopt;
+}
+
 // A view of `error`'s own fields: it borrows, it does not copy. The caller's
 // http_protocol_error lvalue must outlive every read of the view, including
 // one by an error handler across a suspension; a rejection that leaves its

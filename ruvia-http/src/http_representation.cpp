@@ -91,8 +91,8 @@ http_etag_preconditions get_http_etag_preconditions(const http_header_range_view
 
 namespace {
 
-std::optional<bool> modified_at_or_before(std::string_view header_value, std::time_t modified_seconds) noexcept {
-    const auto date = parse_http_date(header_value);
+std::optional<bool> modified_at_or_before(std::string_view header_value, std::time_t modified_seconds, std::optional<std::time_t> rfc850_reference) noexcept {
+    const auto date = parse_http_date(header_value, rfc850_reference);
     if (!date) {
         return std::nullopt;
     }
@@ -101,15 +101,15 @@ std::optional<bool> modified_at_or_before(std::string_view header_value, std::ti
 
 }  // namespace
 
-bool http_date_not_modified(std::string_view header_value, std::time_t modified_seconds) noexcept {
-    return modified_at_or_before(header_value, modified_seconds).value_or(false);
+bool http_date_not_modified(std::string_view header_value, std::time_t modified_seconds, std::optional<std::time_t> rfc850_reference) noexcept {
+    return modified_at_or_before(header_value, modified_seconds, rfc850_reference).value_or(false);
 }
 
-bool http_date_unmodified(std::string_view header_value, std::time_t modified_seconds) noexcept {
-    return modified_at_or_before(header_value, modified_seconds).value_or(true);
+bool http_date_unmodified(std::string_view header_value, std::time_t modified_seconds, std::optional<std::time_t> rfc850_reference) noexcept {
+    return modified_at_or_before(header_value, modified_seconds, rfc850_reference).value_or(true);
 }
 
-bool http_if_range_allows(std::string_view header_value, std::string_view etag, std::optional<std::time_t> modified_seconds, bool date_validator_strong) noexcept {
+bool http_if_range_allows(std::string_view header_value, std::string_view etag, std::optional<std::time_t> modified_seconds, bool date_validator_strong, std::optional<std::time_t> rfc850_reference) noexcept {
     if (header_value.empty()) {
         return false;
     }
@@ -120,7 +120,7 @@ bool http_if_range_allows(std::string_view header_value, std::string_view etag, 
     if (!date_validator_strong || !modified_seconds) {
         return false;
     }
-    const auto date = parse_http_date(value);
+    const auto date = parse_http_date(value, rfc850_reference);
     return date.has_value() && *modified_seconds == *date && !detail::http_date_uses_leap_second(value);
 }
 
@@ -254,7 +254,7 @@ http_representation_response_plan plan_http_representation_response(const http_r
         if (!etags.if_match_.matches()) {
             return http_representation_response_plan(http_representation_response_plan::precondition_failed_type{});
         }
-    } else if (representation.last_modified_ && !headers.if_unmodified_since_.empty() && !http_date_unmodified(headers.if_unmodified_since_, *representation.last_modified_)) {
+    } else if (representation.last_modified_ && !headers.if_unmodified_since_.empty() && !http_date_unmodified(headers.if_unmodified_since_, *representation.last_modified_, options.rfc850_date_reference_)) {
         return http_representation_response_plan(http_representation_response_plan::precondition_failed_type{});
     }
 
@@ -265,7 +265,7 @@ http_representation_response_plan plan_http_representation_response(const http_r
             }
             return http_representation_response_plan(http_representation_response_plan::precondition_failed_type{});
         }
-    } else if (method.evaluates_if_modified_since_ && representation.last_modified_ && !headers.if_modified_since_.empty() && http_date_not_modified(headers.if_modified_since_, *representation.last_modified_)) {
+    } else if (method.evaluates_if_modified_since_ && representation.last_modified_ && !headers.if_modified_since_.empty() && http_date_not_modified(headers.if_modified_since_, *representation.last_modified_, options.rfc850_date_reference_)) {
         return http_representation_response_plan(http_representation_response_plan::not_modified_type{});
     }
 
@@ -273,7 +273,7 @@ http_representation_response_plan plan_http_representation_response(const http_r
         return make_full();
     }
 
-    if (headers.has_if_range_ && !http_if_range_allows(headers.if_range_, representation.etag_, representation.last_modified_, representation.strong_date_validator_)) {
+    if (headers.has_if_range_ && !http_if_range_allows(headers.if_range_, representation.etag_, representation.last_modified_, representation.strong_date_validator_, options.rfc850_date_reference_)) {
         return make_full();
     }
 

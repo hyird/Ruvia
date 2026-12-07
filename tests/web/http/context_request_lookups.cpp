@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -20,6 +18,7 @@
 
 #include <asio.hpp>
 #include <asio/io_context.hpp>
+#include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"

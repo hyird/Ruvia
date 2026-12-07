@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -19,12 +17,12 @@
 #include <asio/ssl/context.hpp>
 #include <asio/ssl/stream.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 
 #if !defined(_WIN32)
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/socket.h>
-
-#include <cerrno>
 #endif
 
 #include "http_server_fixture.h"

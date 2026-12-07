@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -28,6 +26,7 @@
 #include <asio/ip/udp.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
+#include <gtest/gtest.h>
 #if defined(_WIN32)
 #include <windows.h>
 #endif
@@ -3299,6 +3298,9 @@ public:
 
         [[nodiscard]] task<void> join() {
             ++owner_.join_calls_;
+            if (owner_.fail_join_) {
+                throw std::runtime_error("join failed");
+            }
             co_return;
         }
 
@@ -3332,6 +3334,7 @@ public:
     std::promise<void> connect_entered_;
     std::atomic<int> close_now_calls_{0};
     std::atomic<int> join_calls_{0};
+    bool fail_join_{false};
 
 private:
     friend class client_lifecycle<lifecycle_mock_owner>;
@@ -3462,4 +3465,26 @@ TEST(Ruvia, event_loop_pool_retires_abandoned_root_cleanup_before_join_returns) 
     pool.request_stop();
     pool.join();
     EXPECT_TRUE(cleanup_ran.load(std::memory_order_acquire));
+}
+
+TEST(Ruvia, client_lifecycle_caller_shutdown_failure_does_not_stop_shared_pool) {
+    using ruvia::test::runtime_worker_lifecycle_tests::lifecycle_mock_owner;
+
+    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8});
+    const auto loop = loops.loop(0);
+    auto owner = lifecycle_mock_owner::create(loop);
+    owner->fail_join_ = true;
+    loops.start();
+
+    EXPECT_THROW(loop.submit(owner->lifecycle().shutdown()).take_value().take_value(), std::runtime_error);
+    owner.reset();
+
+    const auto next_task = []() -> ruvia::task<int> {
+        co_return 42;
+    };
+    const int next_value = loop.submit(next_task()).take_value().take_value();
+    EXPECT_EQ(next_value, 42);
+
+    loops.request_stop();
+    loops.join();
 }

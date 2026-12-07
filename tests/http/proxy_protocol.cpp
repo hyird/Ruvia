@@ -1,7 +1,5 @@
 #include "ruvia/proxy_protocol.h"
 
-#include <gtest/gtest.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -10,6 +8,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include <gtest/gtest.h>
 
 #include "ruvia/borrowed_text.h"
 

@@ -2,9 +2,6 @@
 
 #if defined(RUVIA_ENABLE_HTTP3)
 
-#include <ngtcp2/ngtcp2.h>
-#include <ngtcp2/ngtcp2_crypto.h>
-
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -25,6 +22,8 @@
 #include <vector>
 
 #include <asio/ip/udp.hpp>
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
 #include <openssl/ssl.h>
 
 #include "connection_lifecycle.h"

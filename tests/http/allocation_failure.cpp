@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -18,6 +16,8 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+
+#include <gtest/gtest.h>
 
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_client_request.h"

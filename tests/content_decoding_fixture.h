@@ -1,10 +1,5 @@
 #pragma once
 
-#include <brotli/encode.h>
-#include <gtest/gtest.h>
-#include <zlib.h>
-#include <zstd.h>
-
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -22,6 +17,11 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+
+#include <brotli/encode.h>
+#include <gtest/gtest.h>
+#include <zlib.h>
+#include <zstd.h>
 
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_client_request.h"

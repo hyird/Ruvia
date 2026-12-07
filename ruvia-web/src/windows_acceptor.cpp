@@ -1,9 +1,6 @@
 #include "windows_acceptor.h"
 
 #if defined(_WIN32)
-#include <mswsock.h>
-#include <ws2tcpip.h>
-
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -20,6 +17,8 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+#include <mswsock.h>
+#include <ws2tcpip.h>
 
 #include <asio/bind_executor.hpp>
 #include <asio/error.hpp>

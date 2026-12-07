@@ -1,7 +1,5 @@
 #include "ruvia/worker_wait.h"
 
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <chrono>
 #include <concepts>
@@ -21,6 +19,7 @@
 
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
+#include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
@@ -1110,6 +1109,8 @@ TEST(Ruvia, one_shot_committed_move_only_value_survives_stop_and_close_before_re
 }
 
 TEST(Ruvia, one_shot_completion_pins_state_during_reentrant_rebinding) {
+    static_assert(!std::is_copy_constructible_v<ruvia::one_shot_completion<int>> && !std::is_copy_assignable_v<ruvia::one_shot_completion<int>>);
+    static_assert(std::is_nothrow_move_constructible_v<ruvia::one_shot_completion<int>> && std::is_nothrow_move_assignable_v<ruvia::one_shot_completion<int>>);
     using namespace ruvia::test::one_shot_tests;
     for (const bool fail_move : {false, true}) {
         SCOPED_TRACE(fail_move);

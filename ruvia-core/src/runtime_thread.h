@@ -1,8 +1,6 @@
 #pragma once
 
 #if defined(__linux__)
-#include <pthread.h>
-
 #include <cerrno>
 #include <concepts>
 #include <cstddef>
@@ -11,6 +9,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <pthread.h>
 #else
 #include <thread>
 #endif

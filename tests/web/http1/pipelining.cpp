@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -16,6 +14,7 @@
 #include <asio/read.hpp>
 #include <asio/read_until.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
 #include "ruvia/context.h"

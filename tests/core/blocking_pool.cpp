@@ -1,7 +1,5 @@
 #include "ruvia/blocking_pool.h"
 
-#include <gtest/gtest.h>
-
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -21,6 +19,7 @@
 
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
+#include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"

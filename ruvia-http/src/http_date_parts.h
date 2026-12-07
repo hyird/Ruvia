@@ -28,14 +28,13 @@ inline constexpr std::array<std::string_view, 12> http_month_names{"Jan", "Feb",
 }
 
 // Cache freshness accepts ASCII case variations (RFC 9111 section 4.2).
-[[nodiscard]] std::optional<std::time_t> parse_http_cache_date(std::string_view value) noexcept;
+[[nodiscard]] std::optional<std::time_t> parse_http_cache_date(std::string_view value, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
 
-// Full "Date: <value>\r\n" line for the current second, for HTTP/1 text response
-// heads. Empty when the clock reports failure (-1) or a date outside the
-// four-digit wire year range.
-[[nodiscard]] std::string_view cached_date_header() noexcept;
+// Wire width of a generated "Date: <IMF-fixdate>\r\n" header field line.
+inline constexpr std::size_t http_date_header_line_size = 6 + http_imf_fixdate_size + 2;
 
-// Bare date value (no field name, no CRLF) for HTTP/2 and HTTP/3 headers.
-[[nodiscard]] std::string_view cached_date_value() noexcept;
+// Formats "Date: <value>\r\n" into `storage` for `generated_date`, or returns an
+// empty view when no timestamp is supplied or outside the wire year range.
+[[nodiscard]] std::string_view format_http_date_header_line(std::array<char, http_date_header_line_size>& storage, std::optional<std::time_t> generated_date) noexcept;
 
 }  // namespace ruvia::detail

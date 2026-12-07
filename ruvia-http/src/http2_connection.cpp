@@ -17,8 +17,6 @@
 
 #include "ruvia/http2_connection.h"
 
-#include <nghttp2/nghttp2.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -35,6 +33,8 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+
+#include <nghttp2/nghttp2.h>
 
 #include "http2_engine.h"
 #include "http2_stream_state.h"

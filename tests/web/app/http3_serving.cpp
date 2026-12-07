@@ -25,8 +25,6 @@
 #include <sys/socket.h>
 #endif
 
-#include <gtest/gtest.h>
-
 #include <asio/co_spawn.hpp>
 #include <asio/connect.hpp>
 #include <asio/io_context.hpp>
@@ -37,6 +35,7 @@
 #include <asio/ssl.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 #include <openssl/ssl.h>
 
 #include "http3_test_client.h"

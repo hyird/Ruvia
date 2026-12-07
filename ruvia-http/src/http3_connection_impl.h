@@ -1,7 +1,5 @@
 #pragma once
 
-#include <nghttp3/nghttp3.h>
-
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -17,6 +15,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <nghttp3/nghttp3.h>
 
 #include "http3_control_extension.h"
 #include "http_binary_fields.h"
@@ -446,7 +446,7 @@ public:
     [[nodiscard]] std::optional<http_response_head_error> response_head_admission_error(std::int64_t stream_id, std::optional<http_status_code> final_status = std::nullopt) noexcept;
     [[nodiscard]] static http_response_head_error head_error_from(http_submit_status status) noexcept;
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
-    [[nodiscard]] std::optional<http_response_head_error> submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, bool end_stream, std::optional<std::uint64_t> content_length);
+    [[nodiscard]] std::optional<http_response_head_error> submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, bool end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date);
     [[nodiscard]] stream_state* open_content_stream(std::int64_t stream_id);
     [[nodiscard]] tl::expected<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
     [[nodiscard]] http_finish_status finish_status_from(int result) noexcept;

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <optional>
 #include <span>
@@ -622,7 +623,7 @@ template <typename sink_type>
 }
 
 template <typename sink_type>
-[[nodiscard]] inline bool append_http_binary_response_fields(sink_type& fields, const http_response& response, const http_framed_response_head_plan& plan, std::uint64_t limit) {
+[[nodiscard]] inline bool append_http_binary_response_fields(sink_type& fields, const http_response& response, const http_framed_response_head_plan& plan, std::uint64_t limit, std::optional<std::time_t> generated_date = std::nullopt) {
     // The owning header block already enforces syntax, sender metadata grammar
     // and singleton rules. Only binary framing and section limits remain here.
     const auto known_bits = response_known_header_bits(response);
@@ -642,11 +643,15 @@ template <typename sink_type>
             return false;
         }
     }
-    std::string_view generated_date;
-    if ((known_bits & response_header_date) == 0) {
-        generated_date = cached_date_value();
-        if (!generated_date.empty() && !section_size.add("date", generated_date)) {
-            return false;
+    std::optional<std::array<char, http_imf_fixdate_size>> formatted_date;
+    std::string_view generated_date_value;
+    if ((known_bits & response_header_date) == 0 && generated_date) {
+        formatted_date = format_http_date(*generated_date);
+        if (formatted_date) {
+            generated_date_value = std::string_view(formatted_date->data(), formatted_date->size());
+            if (!section_size.add("date", generated_date_value)) {
+                return false;
+            }
         }
     }
     std::array<char, max_decimal_size> content_length_bytes;
@@ -674,8 +679,8 @@ template <typename sink_type>
         }
         append_http_binary_response_field(fields, header.name(), header.value(), known_bit);
     }
-    if (!generated_date.empty()) {
-        fields.add("date", generated_date, false);
+    if (!generated_date_value.empty()) {
+        fields.add_owned_value("date", generated_date_value, false);
     }
     if (!content_length_value.empty()) {
         if (static_content_length) {
@@ -696,11 +701,17 @@ template <typename sink_type>
 }
 
 template <typename sink_type>
-[[nodiscard]] inline bool append_http_binary_websocket_response_fields(sink_type& fields, std::string_view subprotocol, std::string_view extensions, std::span<const http_header_view> response_fields, std::uint64_t limit) {
-    const bool has_date = std::ranges::any_of(response_fields, [](const http_header_view& field) {
+[[nodiscard]] inline bool append_http_binary_websocket_response_fields(sink_type& fields, std::string_view subprotocol, std::string_view extensions, std::span<const http_header_view> response_fields, std::uint64_t limit, std::optional<std::time_t> generated_date = std::nullopt) {
+    std::optional<std::array<char, http_imf_fixdate_size>> formatted_date;
+    std::string_view date;
+    if (generated_date && std::ranges::none_of(response_fields, [](const http_header_view& field) {
         return http_ascii_equals_ignore_case(field.name(), "date");
-    });
-    const auto date = has_date ? std::string_view{} : cached_date_value();
+    })) {
+        formatted_date = format_http_date(*generated_date);
+        if (formatted_date) {
+            date = std::string_view(formatted_date->data(), formatted_date->size());
+        }
+    }
     binary_field_section_size section_size(limit);
     if (!section_size.add(":status", "200") || (!date.empty() && !section_size.add("date", date)) || (!subprotocol.empty() && !section_size.add("sec-websocket-protocol", subprotocol)) || (!extensions.empty() && !section_size.add("sec-websocket-extensions", extensions))) {
         return false;

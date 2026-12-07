@@ -2,8 +2,9 @@
 
 #include <cstdint>
 #include <optional>
-#include <tl/expected.hpp>
 #include <type_traits>
+
+#include <tl/expected.hpp>
 
 #include "http_connection_fields.h"
 #include "http_field_kind.h"

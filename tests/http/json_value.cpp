@@ -1,7 +1,5 @@
 #include "ruvia/json_value.h"
 
-#include <gtest/gtest.h>
-
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -9,6 +7,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 TEST(Ruvia, json_value_header_is_self_contained_for_document_parsing_and_extraction) {
     const auto parsed = ruvia::json_object::parse("{\"id\":42,\"name\":\"ruvia\",\"tags\":[\"http\",\"db\"],\"nested\":{\"ok\":true}}");

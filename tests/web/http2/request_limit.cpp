@@ -3,8 +3,6 @@
 // GOAWAY advertises 2^31-1 (RFC 9113 section 6.8), so that head is served like
 // any accepted stream even when it is a CONNECT tunnel or an RFC 8441 WebSocket
 // handshake.
-#include <gtest/gtest.h>
-
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -19,6 +17,7 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/read.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"

@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <barrier>
@@ -25,6 +23,7 @@
 #include <vector>
 
 #include <asio/io_context.hpp>
+#include <gtest/gtest.h>
 
 #include "backend_client_fixture.h"
 #include "ruvia/blocking_pool.h"

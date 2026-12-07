@@ -62,6 +62,41 @@ struct timer_slot final {
 // mutex once they know they run on their own worker.
 [[nodiscard]] const worker_dispatcher* current_worker_dispatcher() noexcept;
 
+inline constexpr std::size_t no_dispatcher_node = static_cast<std::size_t>(-1);
+
+struct dispatcher_waiter_node final {
+    explicit dispatcher_waiter_node(move_only_function<void()> callback_value) noexcept :
+        callback_(std::move(callback_value)) {}
+
+    move_only_function<void()> callback_;
+    dispatcher_waiter_node* next_{nullptr};
+};
+
+struct dispatcher_waiter_list final {
+    dispatcher_waiter_node* head_{nullptr};
+    dispatcher_waiter_node* tail_{nullptr};
+
+    void push_back(dispatcher_waiter_node* node) noexcept {
+        node->next_ = nullptr;
+        if (tail_ == nullptr) {
+            head_ = node;
+        } else {
+            tail_->next_ = node;
+        }
+        tail_ = node;
+    }
+
+    [[nodiscard]] dispatcher_waiter_node* take_all() noexcept {
+        tail_ = nullptr;
+        return std::exchange(head_, nullptr);
+    }
+};
+
+struct dispatcher_node final {
+    move_only_function<void()> task_;
+    std::size_t next_{no_dispatcher_node};
+};
+
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4324)
@@ -77,13 +112,9 @@ public:
     worker_dispatcher& operator=(const worker_dispatcher&) = delete;
 
     // The endpoint `worker` shares; null for an empty worker_ref.
-    [[nodiscard]] static worker_dispatcher* of(const worker_ref& worker) noexcept {
-        return worker.dispatcher_.get();
-    }
+    [[nodiscard]] static worker_dispatcher* of(const worker_ref& worker) noexcept;
     // A worker_ref sharing `dispatcher`.
-    [[nodiscard]] static worker_ref make_ref(std::shared_ptr<worker_dispatcher> dispatcher) noexcept {
-        return worker_ref(std::move(dispatcher));
-    }
+    [[nodiscard]] static worker_ref make_ref(std::shared_ptr<worker_dispatcher> dispatcher) noexcept;
 
     // The one bounded admission; see worker_ref::post_factory(), which has
     // already rejected an empty `factory`.
@@ -96,18 +127,7 @@ public:
     // the io_context without the dispatcher mutex or type erasure; elsewhere it
     // takes defer_if_attached(). Dispatch failure is terminal.
     template <typename fn_type>
-    void defer_or_terminate(fn_type&& fn) noexcept {
-        try {
-            if (running_on_worker()) {
-                asio::post(io_context_, std::forward<fn_type>(fn));
-            } else if (!defer_if_attached(move_only_function<void()>(std::forward<fn_type>(fn)))) {
-                std::terminate();
-            }
-        } catch (...) {
-            report_unhandled_failure("worker_dispatcher::defer_or_terminate", std::current_exception());
-            std::terminate();
-        }
-    }
+    void defer_or_terminate(fn_type&& fn) noexcept;
     // Links `registration`, a member of the object `owner` aliases, for both
     // stop phases; false once the worker stops accepting.
     [[nodiscard]] bool register_shutdown(worker_shutdown_registration& registration, std::weak_ptr<void> owner, const worker_shutdown_operations_type& operations);
@@ -148,70 +168,29 @@ public:
     void detach_context() noexcept;
     void wait_for_reservations() noexcept;
     [[nodiscard]] bool attached() const noexcept;
-    [[nodiscard]] asio::io_context& io_context() const noexcept {
-        return io_context_;
-    }
+    [[nodiscard]] asio::io_context& io_context() const noexcept;
     [[nodiscard]] asio::io_context::executor_type executor() const;
-    [[nodiscard]] bool timers_stopping() const noexcept {
-        return timers_stopping_.load(std::memory_order_acquire);
-    }
+    [[nodiscard]] bool timers_stopping() const noexcept;
     [[nodiscard]] bool is_current() const noexcept;
     // Publish the fully attached worker and its failure route before native
     // Asio handlers can discover it through worker_ref::current().
     void enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> failure_handler);
     [[nodiscard]] bool accepting() const noexcept;
     [[nodiscard]] worker_id_type id() const noexcept;
-    [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept {
-        return blocking_pool_;
-    }
+    [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept;
 
 private:
     friend class ::ruvia::worker_shutdown_registration;
-    static constexpr std::size_t no_node = static_cast<std::size_t>(-1);
-    struct waiter_node_type final {
-        explicit waiter_node_type(move_only_function<void()> callback_value) noexcept :
-            callback_(std::move(callback_value)) {}
+    static constexpr std::size_t no_node = no_dispatcher_node;
+    using waiter_node_type = dispatcher_waiter_node;
+    using waiter_list_type = dispatcher_waiter_list;
+    using node_type = dispatcher_node;
 
-        move_only_function<void()> callback_;
-        waiter_node_type* next_{nullptr};
-    };
-    struct waiter_list_type final {
-        waiter_node_type* head_{nullptr};
-        waiter_node_type* tail_{nullptr};
-
-        void push_back(waiter_node_type* node) noexcept {
-            node->next_ = nullptr;
-            if (tail_ == nullptr) {
-                head_ = node;
-            } else {
-                tail_->next_ = node;
-            }
-            tail_ = node;
-        }
-
-        [[nodiscard]] waiter_node_type* take_all() noexcept {
-            tail_ = nullptr;
-            return std::exchange(head_, nullptr);
-        }
-    };
-
-    struct node_type final {
-        move_only_function<void()> task_;
-        std::size_t next_{no_node};
-    };
-
-    [[nodiscard]] static std::size_t checked_queue_capacity(std::size_t capacity) {
-        if (capacity == 0 || capacity > (std::numeric_limits<std::size_t>::max)() / 2) {
-            throw std::invalid_argument("worker queue capacity is out of range");
-        }
-        return capacity;
-    }
+    [[nodiscard]] static std::size_t checked_queue_capacity(std::size_t capacity);
 
     // True only inside this worker's run_context(), where the io_context is
     // alive and detach_context() cannot run concurrently (see its contract).
-    [[nodiscard]] bool running_on_worker() const noexcept {
-        return current_worker_dispatcher() == this && attached();
-    }
+    [[nodiscard]] bool running_on_worker() const noexcept;
     [[nodiscard]] waiter_node_type* take_idle_callbacks_locked() noexcept;
     static void notify_waiters(waiter_node_type* head, bool invoke = true) noexcept;
     // Returns whether this call opened the (single) stopping batch.
@@ -235,20 +214,8 @@ private:
     void fire_timers();
     void fail_timers(std::string_view context_value, std::exception_ptr failure) noexcept;
     [[nodiscard]] bool has_occupied_timer(std::size_t slot, std::uint64_t generation) const noexcept;
-    [[nodiscard]] bool timer_due_this_round(const timer_entry& entry) const noexcept {
-        return entry.deadline_ <= timer_round_deadline_ && entry.sequence_ < timer_round_sequence_limit_;
-    }
-    [[nodiscard]] bool timer_entry_earlier(const timer_entry& left, const timer_entry& right) const noexcept {
-        // A callback can add overdue timers ahead of the next eligible one.
-        // Without rewriting deadlines, keep this round's expirations first.
-        if (dispatching_timers_) {
-            const bool left_due = timer_due_this_round(left);
-            if (left_due != timer_due_this_round(right)) {
-                return left_due;
-            }
-        }
-        return left.deadline_ < right.deadline_ || (left.deadline_ == right.deadline_ && left.sequence_ < right.sequence_);
-    }
+    [[nodiscard]] bool timer_due_this_round(const timer_entry& entry) const noexcept;
+    [[nodiscard]] bool timer_entry_earlier(const timer_entry& left, const timer_entry& right) const noexcept;
     void sift_timer_up(std::size_t index) noexcept;
     void sift_timer_down(std::size_t index) noexcept;
     void erase_timer_heap_entry(std::size_t slot_index) noexcept;
@@ -311,6 +278,67 @@ private:
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
+
+inline worker_dispatcher* worker_dispatcher::of(const worker_ref& worker) noexcept {
+    return worker.dispatcher_.get();
+}
+
+inline worker_ref worker_dispatcher::make_ref(std::shared_ptr<worker_dispatcher> dispatcher) noexcept {
+    return worker_ref(std::move(dispatcher));
+}
+
+template <typename fn_type>
+inline void worker_dispatcher::defer_or_terminate(fn_type&& fn) noexcept {
+    try {
+        if (running_on_worker()) {
+            asio::post(io_context_, std::forward<fn_type>(fn));
+        } else if (!defer_if_attached(move_only_function<void()>(std::forward<fn_type>(fn)))) {
+            std::terminate();
+        }
+    } catch (...) {
+        report_unhandled_failure("worker_dispatcher::defer_or_terminate", std::current_exception());
+        std::terminate();
+    }
+}
+
+inline asio::io_context& worker_dispatcher::io_context() const noexcept {
+    return io_context_;
+}
+
+inline bool worker_dispatcher::timers_stopping() const noexcept {
+    return timers_stopping_.load(std::memory_order_acquire);
+}
+
+inline ruvia::blocking_pool* worker_dispatcher::blocking_pool() const noexcept {
+    return blocking_pool_;
+}
+
+inline std::size_t worker_dispatcher::checked_queue_capacity(std::size_t capacity) {
+    if (capacity == 0 || capacity > (std::numeric_limits<std::size_t>::max)() / 2) {
+        throw std::invalid_argument("worker queue capacity is out of range");
+    }
+    return capacity;
+}
+
+inline bool worker_dispatcher::running_on_worker() const noexcept {
+    return current_worker_dispatcher() == this && attached();
+}
+
+inline bool worker_dispatcher::timer_due_this_round(const timer_entry& entry) const noexcept {
+    return entry.deadline_ <= timer_round_deadline_ && entry.sequence_ < timer_round_sequence_limit_;
+}
+
+inline bool worker_dispatcher::timer_entry_earlier(const timer_entry& left, const timer_entry& right) const noexcept {
+    // A callback can add overdue timers ahead of the next eligible one.
+    // Without rewriting deadlines, keep this round's expirations first.
+    if (dispatching_timers_) {
+        const bool left_due = timer_due_this_round(left);
+        if (left_due != timer_due_this_round(right)) {
+            return left_due;
+        }
+    }
+    return left.deadline_ < right.deadline_ || (left.deadline_ == right.deadline_ && left.sequence_ < right.sequence_);
+}
 
 // The one stop/finalize sequence of a worker, shared by worker_runtime and by
 // event loops attached to a caller-owned io_context.

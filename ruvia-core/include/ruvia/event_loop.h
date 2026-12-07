@@ -527,7 +527,7 @@ public:
     // resume lane of an operation the worker already admitted.
     // Does not move or copy fn if retirement protection cannot be acquired.
     template <typename fn_type>
-        requires detail::move_only_function_target<void, fn_type>
+        requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && detail::move_only_function_target<void, fn_type>
     [[nodiscard]] bool defer_cleanup(fn_type&& fn) const {
         if constexpr (std::same_as<std::remove_cvref_t<fn_type>, move_only_function<void()>> || std::is_pointer_v<std::remove_reference_t<fn_type>>) {
             if (fn == nullptr) {

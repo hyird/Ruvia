@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -19,6 +17,7 @@
 #include <asio/deferred.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
+#include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"

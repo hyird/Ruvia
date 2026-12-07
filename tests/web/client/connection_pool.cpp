@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -27,6 +25,7 @@
 #include <asio/streambuf.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
 #include "http_client_fixture.h"
@@ -1264,6 +1263,55 @@ TEST(Ruvia, http_client_enforces_max_in_flight_bytes_across_retained_responses) 
             }
             EXPECT_EQ(second_error, ruvia::make_error_code(ruvia::http_client_errc::result_budget_exceeded));
             EXPECT_EQ(response_text(co_await first.collect_body()), body_chunk);
+        });
+    };
+    run_operation(worker, io, operation);
+}
+
+TEST(Ruvia, http_client_recovers_max_open_one_after_orphan_reader_completion) {
+    using namespace http_client_pool_test;
+    auto& io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.worker_);
+    const auto script = [&]() -> asio::awaitable<void> {
+        {
+            auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+            origin.watch(socket.lowest_layer());
+            asio::streambuf request;
+            co_await asio::async_read_until(socket, request, "\r\n\r\n", asio::use_awaitable);
+            constexpr std::string_view head = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello";
+            co_await asio::async_write(socket, asio::buffer(head), asio::use_awaitable);
+            asio::steady_timer pause(io);
+            pause.expires_after(std::chrono::milliseconds(40));
+            co_await pause.async_wait(asio::use_awaitable);
+            std::error_code ignored;
+            (void)co_await asio::async_write(socket, asio::buffer(std::string_view("world")), asio::redirect_error(asio::use_awaitable, ignored));
+        }
+        {
+            auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+            origin.watch(socket.lowest_layer());
+            asio::streambuf request;
+            co_await asio::async_read_until(socket, request, "\r\n\r\n", asio::use_awaitable);
+            constexpr std::string_view second = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            co_await asio::async_write(socket, asio::buffer(second), asio::use_awaitable);
+        }
+    };
+    origin.start(script());
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(origin.port());
+    auto config = local_http_client_config(config_url);
+    config.connection_limits_.max_open_ = 1;
+    config.request_timeout_ = std::chrono::seconds(2);
+    ruvia::http_client client(worker.attachment_.loop(), config);
+    ruvia::task_scope requests(worker.worker_);
+    auto operation = [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
+            {
+                auto abandoned = co_await client.ref().get("/first").send();
+                EXPECT_EQ(abandoned.status(), ruvia::http_status::ok);
+            }
+            auto second = co_await client.ref().get("/second").send();
+            EXPECT_EQ(second.status(), ruvia::http_status::ok);
+            EXPECT_EQ(response_text(co_await second.collect_body()), "ok");
         });
     };
     run_operation(worker, io, operation);

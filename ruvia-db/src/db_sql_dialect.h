@@ -10,7 +10,6 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
-#include "ruvia/db_sql_scan.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/utf8.h"
 

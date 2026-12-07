@@ -1018,6 +1018,7 @@ void http_client_pool::release_connection(connection_type& connection_value) noe
         std::terminate();
     }
     --connection_value.users_;
+    connection_value.on_idle_if_unused();
     if (connection_value.users_ == 0 && connection_value.idle()) {
         mark_idle(connection_value.idle_order_, is_multiplexed_connection(connection_value));
     }

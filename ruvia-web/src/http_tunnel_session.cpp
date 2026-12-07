@@ -48,13 +48,16 @@ void throw_if_tunnel_interrupted(void* raw) {
 
 }  // namespace
 
-const std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> tls_tunnel_output::bio_method_ = [] {
-    std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> method(BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "Ruvia TLS tunnel output"), &BIO_meth_free);
-    if (!method || BIO_meth_set_create(method.get(), &create_bio) != 1 || BIO_meth_set_destroy(method.get(), &destroy_bio) != 1 || BIO_meth_set_write_ex(method.get(), &write_bio) != 1 || BIO_meth_set_ctrl(method.get(), &control_bio) != 1) {
-        throw std::bad_alloc();
-    }
-    return method;
-}();
+BIO_METHOD* tls_tunnel_output::bio_method() {
+    static const std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> method = [] {
+        std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> value(BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "Ruvia TLS tunnel output"), &BIO_meth_free);
+        if (!value || BIO_meth_set_create(value.get(), &create_bio) != 1 || BIO_meth_set_destroy(value.get(), &destroy_bio) != 1 || BIO_meth_set_write_ex(value.get(), &write_bio) != 1 || BIO_meth_set_ctrl(value.get(), &control_bio) != 1) {
+            throw std::bad_alloc();
+        }
+        return value;
+    }();
+    return method.get();
+}
 
 tls_tunnel_output::tls_tunnel_output(SSL& ssl, asio::ip::tcp::socket& socket, const worker_ref& worker_value, connection_lifecycle* lifecycle) :
     ssl_(ssl),
@@ -73,7 +76,7 @@ tls_tunnel_output::tls_tunnel_output(SSL& ssl, asio::ip::tcp::socket& socket, co
     // Application writes are flushed in 4 KiB pieces. Space also covers TLS
     // control output generated from one buffered input record while a write waits.
     bytes_.resize(64 * 1024);
-    auto bio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(bio_method_.get()), &BIO_free);
+    auto bio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(bio_method()), &BIO_free);
     if (!bio) {
         throw std::bad_alloc();
     }

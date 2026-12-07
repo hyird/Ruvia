@@ -110,7 +110,7 @@ void append_response_trailer_snapshot(std::string& output, std::span<const http_
 
 namespace ruvia {
 
-tl::expected<void, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan) {
+tl::expected<void, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan, std::optional<std::time_t> generated_date) {
     const auto body_plan = plan.body_plan();
     const auto& framing = plan.framing();
     const auto content_length_plan = plan.content_source() == http1_response_content_source::buffered ? detail::http_framed_buffered_response_head_plan(body_plan, framing.content_length(), response) : detail::http_framed_streaming_response_head_plan(body_plan, response);
@@ -140,7 +140,8 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     const auto known_bits = detail::response_known_header_bits(response);
 
     const auto reason_phrase = http_reason_phrase(response_status);
-    const auto date_header = (known_bits & detail::response_header_date) == 0 ? detail::cached_date_header() : std::string_view{};
+    std::array<char, detail::http_date_header_line_size> date_storage{};
+    const auto date_header = (known_bits & detail::response_header_date) == 0 ? detail::format_http_date_header_line(date_storage, generated_date) : std::string_view{};
     // Reuse the formatted token for exact measurement and emission instead of
     // separately dividing the length to count its digits.
     // Buffered HEAD metadata retains the selected representation length.

@@ -3,14 +3,17 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <tl/expected.hpp>
 #include <type_traits>
 #include <utility>
 #include <variant>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -183,15 +186,15 @@ private:
 // Serialize a finalized HTTP/1 response head into caller-owned reusable scratch.
 // The plan must describe the same response representation.
 // Canonical Content-Length is measured and emitted from the same decimal token.
-// An explicit Date is preserved without consulting the clock; otherwise a
-// cached current Date is generated when a usable clock is available. Returns
+// An explicit Date is preserved; otherwise when `generated_date` is provided
+// a formatted IMF-fixdate header line is emitted. Returns
 // http_response_head_error::response_plan_mismatch when the plan disagrees with
 // the response, or http_response_head_error::invalid_message when a head breaks
 // a message rule or the head size bound, before touching `head`. The plan owns
 // framing: an application Transfer-Encoding is accepted only as exactly
 // `chunked` (OWS and ASCII case aside) and is replaced by the plan's framing;
 // any other value returns invalid_message.
-[[nodiscard]] tl::expected<void, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan);
+[[nodiscard]] tl::expected<void, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan, std::optional<std::time_t> generated_date = std::nullopt);
 
 // Append only field lines; chunk delimiters belong to the caller. Inputs may
 // alias output. Allocation failure leaves the existing output bytes unchanged.

@@ -1,9 +1,5 @@
 #include "ruvia/http_content_codec.h"
 
-#include <brotli/encode.h>
-#include <zlib.h>
-#include <zstd.h>
-
 #include <array>
 #include <cstddef>
 #include <initializer_list>
@@ -15,6 +11,10 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+
+#include <brotli/encode.h>
+#include <zlib.h>
+#include <zstd.h>
 
 #include "http_compression_codec.h"
 #include "http_field_text.h"

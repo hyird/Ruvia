@@ -266,22 +266,22 @@ struct file_validators final {
     // RFC 9110 §8.8.2.1: cap the advertised validator and the one used
     // for preconditions at the response's actual Date when supplied.
     std::optional<std::time_t> response_seconds;
+    const auto now = std::time(nullptr);
+    const std::optional<std::time_t> clock_reference = now != std::time_t{-1} ? std::optional<std::time_t>(now) : std::nullopt;
     if (const auto date = head.header("Date")) {
-        response_seconds = parse_http_date(*date);
+        response_seconds = parse_http_date(*date, clock_reference);
         // time_t maps a leap second to the following midnight. The previous
         // representable second is the latest Last-Modified not after it.
-        if (response_seconds && !http_date_not_modified(*date, *response_seconds)) {
+        if (response_seconds && !http_date_not_modified(*date, *response_seconds, clock_reference)) {
             --*response_seconds;
         }
     }
     if (!response_seconds) {
-        if (const auto now = std::time(nullptr); now != std::time_t{-1}) {
-            response_seconds = now;
-        }
+        response_seconds = clock_reference;
     }
     const auto supplied_last_modified = head.header("Last-Modified");
     if (supplied_last_modified) {
-        validators.modified_seconds_ = parse_http_date(*supplied_last_modified);
+        validators.modified_seconds_ = parse_http_date(*supplied_last_modified, response_seconds ? response_seconds : clock_reference);
         if (validators.modified_seconds_ && response_seconds && *validators.modified_seconds_ > *response_seconds) {
             if (const auto date = format_http_date(*response_seconds)) {
                 head.header("Last-Modified", std::string_view(date->data(), date->size()));
@@ -342,6 +342,10 @@ struct file_validators final {
         http_representation_response_options{
             .normal_status_ = head.status(),
             .range_policy_ = source_value.range_requests_ == static_range_request_policy::honor ? http_range_request_policy::honor_byte_ranges : http_range_request_policy::ignore,
+            .rfc850_date_reference_ = []() noexcept -> std::optional<std::time_t> {
+        const auto now = std::time(nullptr);
+        return now != std::time_t{-1} ? std::optional<std::time_t>(now) : std::nullopt;
+    }(),
         });
 }
 

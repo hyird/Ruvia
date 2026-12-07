@@ -1,9 +1,5 @@
 #include "mariadb_driver.h"
 
-#include <errmsg.h>
-#include <mysql.h>
-#include <mysqld_error.h>
-
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -27,6 +23,10 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <errmsg.h>
+#include <mysql.h>
+#include <mysqld_error.h>
 
 #include "db_pool.h"
 #include "ruvia/borrowed_text.h"
@@ -850,7 +850,7 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
             const bool step_use_tls = step_config.tls_.mode_ == client_tls_mode::verify_identity;
             const auto flags = step_use_tls ? static_cast<unsigned long>(CLIENT_SSL) : 0UL;
             MYSQL* step_connected = nullptr;
-            native_tls_context_scope tls_scope(step_use_tls ? step_config.host_ : std::string_view{}, step_config.tls_.max_outgoing_records_);
+            native_tls_context_scope tls_scope(step_use_tls ? std::string_view(step_config.host_) : std::string_view{}, step_config.tls_.max_outgoing_records_);
             const auto step_status = mysql_real_connect_start(&step_connected, connection.get(), resolved_hosts->c_str(), step_config.username_.c_str(), step_config.password_.c_str(), step_config.database_.empty() ? nullptr : step_config.database_.c_str(), step_config.port_, nullptr, flags);
             tls_scope.rethrow_failure();
             return std::tuple(std::move(connection), step_connected, step_status);

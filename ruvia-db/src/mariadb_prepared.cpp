@@ -1,7 +1,3 @@
-#include <errmsg.h>
-#include <mysql.h>
-#include <mysqld_error.h>
-
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -23,9 +19,12 @@
 #include <utility>
 #include <vector>
 
+#include <errmsg.h>
+#include <mysql.h>
+#include <mysqld_error.h>
+
 #include "mariadb_driver.h"
 #include "ruvia/db_executor.h"
-#include "ruvia/db_sql_scan.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 

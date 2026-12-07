@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <barrier>
@@ -41,6 +39,7 @@
 #include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 #include <openssl/evp.h>
 
 #include "backend_client_fixture.h"

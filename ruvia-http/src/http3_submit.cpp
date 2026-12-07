@@ -1,5 +1,3 @@
-#include <nghttp3/nghttp3.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -12,6 +10,8 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+
+#include <nghttp3/nghttp3.h>
 
 #include "http3_connection_impl.h"
 #include "http_binary_message.h"
@@ -167,9 +167,9 @@ std::uint64_t http3_connection::impl::outbound_field_limit() const noexcept {
     return (std::min)(max_field_section_size_, peer_limit);
 }
 
-std::optional<http_response_head_error> http3_connection::impl::submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, bool end_stream, std::optional<std::uint64_t> content_length) {
+std::optional<http_response_head_error> http3_connection::impl::submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, bool end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date) {
     field_release_guard guard{fields_};
-    if (!detail::append_http_binary_response_fields(fields_, response, plan, outbound_field_limit())) {
+    if (!detail::append_http_binary_response_fields(fields_, response, plan, outbound_field_limit(), generated_date)) {
         return http_response_head_error::invalid_message;
     }
     const auto nv = fields_.nv();
@@ -557,7 +557,7 @@ http_finish_status http3_connection::finish_request(http_stream_id stream_id, st
     return impl_->submit_trailer_nv(*native_id, *stream, nv.data(), nv.size());
 }
 
-tl::expected<http_buffered_response_write_plan, http_response_head_error> http3_connection::submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
+tl::expected<http_buffered_response_write_plan, http_response_head_error> http3_connection::submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date) {
     const auto native_id = detail::try_http3_stream_id(stream_id);
     if (!native_id) {
         return tl::unexpected(http_response_head_error::closed);
@@ -577,13 +577,13 @@ tl::expected<http_buffered_response_write_plan, http_response_head_error> http3_
         return tl::unexpected(error == detail::http_framed_response_head_plan_error::response_status_mismatch || error == detail::http_framed_response_head_plan_error::response_representation_mismatch ? http_response_head_error::response_plan_mismatch : http_response_head_error::invalid_message);
     }
     const bool send_body = write_plan.send_body();
-    if (const auto error = impl_->submit_final_response(*native_id, response, *head_plan_result, !send_body, send_body ? std::optional<std::uint64_t>(write_plan.content_length()) : std::nullopt)) {
+    if (const auto error = impl_->submit_final_response(*native_id, response, *head_plan_result, !send_body, send_body ? std::optional<std::uint64_t>(write_plan.content_length()) : std::nullopt, generated_date)) {
         return tl::unexpected(*error);
     }
     return write_plan;
 }
 
-tl::expected<http_response_stream_commit_plan, http_response_head_error> http3_connection::submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent) {
+tl::expected<http_response_stream_commit_plan, http_response_head_error> http3_connection::submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent, std::optional<std::time_t> generated_date) {
     const auto native_id = detail::try_http3_stream_id(stream_id);
     if (!native_id) {
         return tl::unexpected(http_response_head_error::closed);
@@ -604,7 +604,7 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http3_c
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const bool end_stream = commit_plan.head_disposition() == http_response_stream_head_disposition::message_ended;
-    if (const auto error = impl_->submit_final_response(*native_id, prepared_head->response(), *head_plan_result, end_stream, end_stream ? std::nullopt : head_plan_result->streaming_content_length())) {
+    if (const auto error = impl_->submit_final_response(*native_id, prepared_head->response(), *head_plan_result, end_stream, end_stream ? std::nullopt : head_plan_result->streaming_content_length(), generated_date)) {
         return tl::unexpected(*error);
     }
     return commit_plan;
@@ -663,7 +663,7 @@ http_finish_status http3_connection::finish_response(http_stream_id stream_id, c
     return impl_->submit_trailer_nv(*native_id, *stream, nv.data(), nv.size());
 }
 
-http_submit_status http3_connection::submit_connect_response_head(http_stream_id stream_id, const http_response& response) {
+http_submit_status http3_connection::submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date) {
     const auto native_id = detail::try_http3_stream_id(stream_id);
     if (!native_id) {
         return http_submit_status::closed;
@@ -682,7 +682,7 @@ http_submit_status http3_connection::submit_connect_response_head(http_stream_id
     if (!plan) {
         return http_submit_status::invalid_message;
     }
-    if (const auto error = impl_->submit_final_response(*native_id, response, *plan, false, std::nullopt)) {
+    if (const auto error = impl_->submit_final_response(*native_id, response, *plan, false, std::nullopt, generated_date)) {
         return *error == http_response_head_error::closed ? http_submit_status::closed : http_submit_status::invalid_message;
     }
     return http_submit_status::accepted;
@@ -700,7 +700,7 @@ websocket_handshake_validation_result http3_connection::validate_websocket_hands
     return detail::validate_extended_connect_websocket_headers(request, options);
 }
 
-tl::expected<websocket_extended_connect_negotiation, http_response_head_error> http3_connection::submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options) {
+tl::expected<websocket_extended_connect_negotiation, http_response_head_error> http3_connection::submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options, std::optional<std::time_t> generated_date) {
     const auto native_id = detail::try_http3_stream_id(stream_id);
     if (!native_id) {
         return tl::unexpected(http_response_head_error::closed);
@@ -717,7 +717,7 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
     const detail::websocket_compression_extension extensions(compression);
     detail::validate_websocket_response_headers(options.response_headers_, subprotocol, extensions.view());
     impl::field_release_guard guard{impl_->fields_};
-    if (!detail::append_http_binary_websocket_response_fields(impl_->fields_, subprotocol, extensions.view(), options.response_headers_, impl_->outbound_field_limit())) {
+    if (!detail::append_http_binary_websocket_response_fields(impl_->fields_, subprotocol, extensions.view(), options.response_headers_, impl_->outbound_field_limit(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     std::string owned_subprotocol(subprotocol);

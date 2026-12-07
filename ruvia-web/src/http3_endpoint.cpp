@@ -1,8 +1,5 @@
 #include "http3_endpoint.h"
 
-#include <ngtcp2/ngtcp2.h>
-#include <ngtcp2/ngtcp2_crypto.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -22,6 +19,9 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
 
 #if !defined(_WIN32)
 #include <fcntl.h>

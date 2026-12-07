@@ -18,9 +18,8 @@
 #include <unistd.h>
 #endif
 
-#include <gtest/gtest.h>
-
 #include <asio/io_context.hpp>
+#include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"

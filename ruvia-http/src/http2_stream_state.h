@@ -1,7 +1,5 @@
 #pragma once
 
-#include <nghttp2/nghttp2.h>
-
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -20,6 +18,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <nghttp2/nghttp2.h>
 
 #include "http_binary_message.h"
 #include "http_field_kind.h"

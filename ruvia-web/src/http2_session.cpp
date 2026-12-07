@@ -837,7 +837,7 @@ private:
     }
 
     [[nodiscard]] http_response_stream_commit_plan submit_streaming_head(http_response&& response, http_response_trailer_intent trailer_intent) {
-        const auto head_result = connection_.submit_streaming_response_head(stream_id_, std::move(response), trailer_intent);
+        const auto head_result = connection_.submit_streaming_response_head(stream_id_, std::move(response), trailer_intent, detail::current_http_date_seconds());
         if (head_result) {
             if (head_result->head_disposition() == http_response_stream_head_disposition::message_ended) {
                 stream_.mark_response_ended();
@@ -1480,7 +1480,7 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
                 return streaming_body_;
             }
             void submit_connect_head(const http_response& head_response) const {
-                if (engine_.connection_.submit_connect_response_head(stream_id_, head_response) != http_submit_status::accepted || !engine_.stream_runtimes_.mark_tunnel(stream_id_)) {
+                if (engine_.connection_.submit_connect_response_head(stream_id_, head_response, detail::current_http_date_seconds()) != http_submit_status::accepted || !engine_.stream_runtimes_.mark_tunnel(stream_id_)) {
                     throw std::invalid_argument("HTTP/2 CONNECT response head rejected");
                 }
             }
@@ -1488,7 +1488,7 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
                 return engine_.connection_.validate_websocket_handshake(stream_id_, req, opts);
             }
             [[nodiscard]] websocket_extended_connect_negotiation submit_websocket(const http_request& req, const websocket_handshake_validation_result& validation, websocket_server_handshake_options opts) const {
-                const auto result = engine_.connection_.submit_websocket_handshake(stream_id_, req, validation, opts);
+                const auto result = engine_.connection_.submit_websocket_handshake(stream_id_, req, validation, opts, detail::current_http_date_seconds());
                 if (!result || !engine_.stream_runtimes_.mark_tunnel(stream_id_)) {
                     throw std::invalid_argument("HTTP/2 WebSocket handshake rejected");
                 }
@@ -2185,7 +2185,7 @@ struct http2_buffered_response_writer::stream_adapter final {
         return status == http2_stream_data_write_status::completed;
     }
     [[nodiscard]] std::optional<multiplexed_committed_head> submit_head(const http_response& response, http_buffered_response_write_plan write_plan) const {
-        const auto head_result = writer_.connection_.submit_response_head(stream_id_, response, std::move(write_plan));
+        const auto head_result = writer_.connection_.submit_response_head(stream_id_, response, std::move(write_plan), detail::current_http_date_seconds());
         if (!head_result) {
             const auto error = head_result.error();
             if (error != http_response_head_error::closed) {

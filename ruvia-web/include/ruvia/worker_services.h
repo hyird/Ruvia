@@ -96,15 +96,16 @@ public:
         static_assert(std::is_constructible_v<t_type, std::invoke_result_t<stored_type&>>, "worker state factory must return a value that constructs T");
         worker_state_definition definition;
         definition.type_key_ = ruvia::type_key<t_type>();
-        definition.factory_ = new stored_type(std::forward<factory_type>(factory));
-        definition.destroy_factory_ = [](void* stored_factory) noexcept {
-            delete static_cast<stored_type*>(stored_factory);
+        auto stored_factory = std::make_unique<stored_type>(std::forward<factory_type>(factory));
+        definition.factory_ = stored_factory.release();
+        definition.destroy_factory_ = [](void* factory_value) noexcept {
+            std::default_delete<stored_type>{}(static_cast<stored_type*>(factory_value));
         };
-        definition.create_instance_ = [](void* stored_factory) -> void* {
-            return new t_type((*static_cast<stored_type*>(stored_factory))());
+        definition.create_instance_ = [](void* factory_value) -> void* {
+            return std::make_unique<t_type>((*static_cast<stored_type*>(factory_value))()).release();
         };
         definition.destroy_instance_ = [](void* instance) noexcept {
-            delete static_cast<t_type*>(instance);
+            std::default_delete<t_type>{}(static_cast<t_type*>(instance));
         };
         return definition;
     }

@@ -163,7 +163,7 @@ public:
     // it untouched in the result. An empty callable throws
     // std::invalid_argument before admission, whatever the worker's state.
     template <typename fn_type>
-        requires detail::move_only_function_target<void, fn_type>
+        requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && detail::move_only_function_target<void, fn_type>
     [[nodiscard]] post_result<> post(fn_type&& fn) const {
         if constexpr (detail::move_only_function_borrow_safe_input<void(), fn_type>) {
             return post_task(move_only_function<void()>(std::forward<fn_type>(fn)));

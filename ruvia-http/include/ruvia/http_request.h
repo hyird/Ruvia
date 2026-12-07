@@ -11,9 +11,10 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
-#include <tl/expected.hpp>
 #include <utility>
 #include <vector>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_section_budget.h"
@@ -140,25 +141,23 @@ public:
     http_request_header_block(const http_request_header_block&) = delete;
     http_request_header_block& operator=(const http_request_header_block&) = delete;
     http_request_header_block(http_request_header_block&& other) noexcept :
-        fields_(std::exchange(other.fields_, nullptr)),
-        kinds_(std::exchange(other.kinds_, nullptr)),
+        fields_(std::move(other.fields_)),
+        kinds_(std::move(other.kinds_)),
         size_(std::exchange(other.size_, std::uint16_t{0})),
         capacity_(std::exchange(other.capacity_, std::uint16_t{0})),
         repeated_known_bits_(std::exchange(other.repeated_known_bits_, std::uint32_t{0})) {}
     http_request_header_block& operator=(http_request_header_block&& other) noexcept {
         if (this != &other) {
             release();
-            fields_ = std::exchange(other.fields_, nullptr);
-            kinds_ = std::exchange(other.kinds_, nullptr);
+            fields_ = std::move(other.fields_);
+            kinds_ = std::move(other.kinds_);
             size_ = std::exchange(other.size_, std::uint16_t{0});
             capacity_ = std::exchange(other.capacity_, std::uint16_t{0});
             repeated_known_bits_ = std::exchange(other.repeated_known_bits_, std::uint32_t{0});
         }
         return *this;
     }
-    ~http_request_header_block() {
-        release();
-    }
+    ~http_request_header_block() = default;
 
     [[nodiscard]] std::size_t size() const noexcept {
         return size_;
@@ -174,7 +173,7 @@ public:
         return kinds_[index];
     }
     [[nodiscard]] std::span<const http_header_view> fields() const& noexcept RUVIA_LIFETIMEBOUND {
-        return {fields_, size_};
+        return {fields_.get(), size_};
     }
     std::span<const http_header_view> fields() const&& = delete;
     void mark_repeated_known_slot(std::size_t slot) noexcept {
@@ -193,21 +192,15 @@ public:
         if (count <= capacity_) {
             return;
         }
-        auto* memory = static_cast<std::byte*>(::operator new(bytes_for(count), std::align_val_t{alignof(http_header_view)}));
-        auto* replacement = reinterpret_cast<http_header_view*>(memory);
-        auto* replacement_kinds = reinterpret_cast<http_field_kind*>(replacement + count);
+        auto replacement = std::make_unique<http_header_view[]>(count);
+        auto replacement_kinds = std::make_unique<http_field_kind[]>(count);
         for (std::size_t i = 0; i < size_; ++i) {
-            std::construct_at(replacement + i, fields_[i]);
+            replacement[i] = fields_[i];
             replacement_kinds[i] = kinds_[i];
         }
-        const auto size = size_;
-        const auto repeated_known_bits = repeated_known_bits_;
-        release();
-        fields_ = replacement;
-        kinds_ = replacement_kinds;
-        size_ = size;
+        fields_ = std::move(replacement);
+        kinds_ = std::move(replacement_kinds);
         capacity_ = static_cast<std::uint16_t>(count);
-        repeated_known_bits_ = repeated_known_bits;
     }
 
     void append(http_header_view field, http_field_kind kind) {
@@ -217,7 +210,7 @@ public:
         if (size_ == capacity_) {
             reserve((std::min)(static_cast<std::size_t>((std::numeric_limits<std::uint16_t>::max)()), (std::max)(std::size_t{1}, std::size_t(capacity_) * 2)));
         }
-        std::construct_at(fields_ + size_, field);
+        fields_[size_] = field;
         kinds_[size_] = kind;
         ++size_;
     }
@@ -227,32 +220,21 @@ public:
             release();
             return;
         }
-        if (fields_ != nullptr) {
-            std::destroy_n(fields_, size_);
-        }
         size_ = 0;
         repeated_known_bits_ = 0;
     }
 
 private:
-    [[nodiscard]] static std::size_t bytes_for(std::size_t count) noexcept {
-        return count * sizeof(http_header_view) + count * sizeof(http_field_kind);
-    }
-
     void release() noexcept {
-        if (fields_ != nullptr) {
-            std::destroy_n(fields_, size_);
-            ::operator delete(fields_, bytes_for(capacity_), std::align_val_t{alignof(http_header_view)});
-        }
-        fields_ = nullptr;
-        kinds_ = nullptr;
+        fields_.reset();
+        kinds_.reset();
         size_ = 0;
         capacity_ = 0;
         repeated_known_bits_ = 0;
     }
 
-    http_header_view* fields_{nullptr};
-    http_field_kind* kinds_{nullptr};
+    std::unique_ptr<http_header_view[]> fields_;
+    std::unique_ptr<http_field_kind[]> kinds_;
     std::uint16_t size_{0};
     std::uint16_t capacity_{0};
     std::uint32_t repeated_known_bits_{0};

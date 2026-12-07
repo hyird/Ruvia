@@ -32,8 +32,9 @@ namespace ruvia::detail {
 namespace {
 
 [[nodiscard]] void* lookup_extension_slot(void* lookup_context, const void* key) noexcept {
-    const auto* const slots = static_cast<const std::vector<worker_capability_slot>*>(lookup_context);
-    for (const auto& slot : *slots) {
+    const auto* const slots = static_cast<const worker_capability_slot_list*>(lookup_context);
+    const std::span<const worker_capability_slot> view(slots->data(), slots->size());
+    for (const auto& slot : view) {
         if (slot.key_ == key) {
             return slot.registry_.raw();
         }
@@ -41,7 +42,7 @@ namespace {
     return nullptr;
 }
 
-[[nodiscard]] std::vector<worker_capability_slot> build_capability_extensions(asio::io_context& io_context, const worker_ref& worker_value, std::span<const worker_capability_extension> definitions) {
+[[nodiscard]] worker_capability_slot_list build_capability_extensions(asio::io_context& io_context, const worker_ref& worker_value, std::span<const worker_capability_extension> definitions) {
     if (definitions.empty()) {
         return {};
     }
@@ -56,23 +57,16 @@ namespace {
         return left->start_order_ < right->start_order_;
     });
 
-    std::vector<worker_capability_slot> slots;
+    worker_capability_slot_list slots;
     slots.reserve(ordered.size());
-    try {
-        for (const auto* def : ordered) {
-            void* const instance = def->create_(io_context, worker_value, def->app_config_.get(), &lookup_extension_slot, &slots);
-            if (instance != nullptr) {
-                slots.push_back(worker_capability_slot{
-                    .key_ = def->key_,
-                    .registry_ = erased_capability_registry(instance, &def->ops_),
-                });
-            }
+    for (const auto* def : ordered) {
+        void* const instance = def->create_(io_context, worker_value, def->app_config_.get(), &lookup_extension_slot, &slots);
+        if (instance != nullptr) {
+            slots.push_back(worker_capability_slot{
+                .key_ = def->key_,
+                .registry_ = erased_capability_registry(instance, &def->ops_),
+            });
         }
-    } catch (...) {
-        while (!slots.empty()) {
-            slots.pop_back();
-        }
-        throw;
     }
     return slots;
 }
@@ -116,11 +110,7 @@ worker_capabilities::worker_capabilities(asio::io_context& io_context, const wor
     } {
 }
 
-worker_capabilities::~worker_capabilities() {
-    while (!extensions_.empty()) {
-        extensions_.pop_back();
-    }
-}
+worker_capabilities::~worker_capabilities() = default;
 
 task<void> worker_capabilities::start() {
     worker_states_.initialize();

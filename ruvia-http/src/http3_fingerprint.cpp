@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <new>
+#include <stdexcept>
 #include <string_view>
 
 #include "ruvia/decimal_text.h"
@@ -10,7 +12,7 @@ namespace ruvia {
 
 http3_fingerprint_collector::http3_fingerprint_collector(http_fingerprint_options options) noexcept :
     max_frames_(options.max_frames_),
-    max_bytes_(options.max_bytes_) {}
+    max_bytes_((std::min)(options.max_bytes_, std::size_t{16} << 20)) {}
 
 void http3_fingerprint_collector::reset() noexcept {
     control_frames_.clear();
@@ -44,6 +46,8 @@ void http3_fingerprint_collector::observe_frame(const http3_frame_metadata& fram
             append_decimal(control_frames_, frame.payload_length_);
         }
     } catch (const std::bad_alloc&) {
+        phase_ = phase::failed;
+    } catch (const std::length_error&) {
         phase_ = phase::failed;
     }
 }
@@ -128,6 +132,8 @@ void http3_fingerprint_collector::observe_field(const http3_field_metadata& fiel
                 break;
         }
     } catch (const std::bad_alloc&) {
+        phase_ = phase::failed;
+    } catch (const std::length_error&) {
         phase_ = phase::failed;
     }
 }

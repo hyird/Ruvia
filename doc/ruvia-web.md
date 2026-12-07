@@ -1076,19 +1076,19 @@ ruvia::app().callbacks({
 
 | 声明 | 说明 |
 | --- | --- |
-| `constexpr std::string_view method() const noexcept` | 方法文本 |
+| `constexpr std::string_view method() const& noexcept RUVIA_LIFETIMEBOUND`（删除 `const&&`） | 方法文本；借用本记录 |
 | `constexpr http_known_method known_method() const noexcept` | 已知方法枚举（[`"ruvia/http_message.h"`](ruvia-http.md#api-http-message-h)） |
-| `constexpr std::string_view path() const noexcept` | 请求路径 |
+| `constexpr std::string_view path() const& noexcept RUVIA_LIFETIMEBOUND`（删除 `const&&`） | 请求路径；借用本记录 |
 | `constexpr ip_address client_address() const noexcept` | 经可信代理判定的客户端地址 |
 | `constexpr ip_address remote_address() const noexcept` | socket 对端地址 |
 | `constexpr http_status_code status() const noexcept` | 最终状态（[`"ruvia/http_status.h"`](ruvia-http.md#api-http-status-h)） |
 | `constexpr std::uint64_t duration_micros() const noexcept` | 耗时（微秒） |
-| `constexpr std::span<const outbound_io_metric> outbound_io() const noexcept` | 本请求记录的全部类别出站 I/O 累计指标（如 `"db"`、`"redis"` 及下游自定义类别；底层由零分配定长表 `request_io_metrics` 与 RAII `scoped_request_io_timer` 采集） |
+| `constexpr std::span<const outbound_io_metric> outbound_io() const& noexcept RUVIA_LIFETIMEBOUND`（删除 `const&&`） | 本请求记录的全部类别出站 I/O 累计指标（如 `"db"`、`"redis"` 及下游自定义类别；底层由零分配定长表 `request_io_metrics` 与 RAII `scoped_request_io_timer` 采集） |
 | `constexpr outbound_io_metric outbound_io(std::string_view category) const noexcept` | 按类别名查询单项出站 I/O 指标（`count_` 与 `duration_micros_`，未发生时计数与耗时为 0） |
 | `constexpr http_protocol_version protocol_version() const noexcept` | 协议版本 |
 | `constexpr std::uint64_t bytes_sent() const noexcept` | 本次响应已发送字节数 |
-| `constexpr std::string_view route_pattern() const noexcept` | 命中的路由模板（如 `"/users/:id"`）；未命中路由或绕过路由服务时为空 |
-| `constexpr std::span<const access_log_attribute> attributes() const noexcept` | 请求级自定义键值属性视图；仅在回调期间有效 |
+| `constexpr std::string_view route_pattern() const& noexcept RUVIA_LIFETIMEBOUND`（删除 `const&&`） | 命中的路由模板（如 `"/users/:id"`）；未命中路由或绕过路由服务时为空；借用本记录 |
+| `constexpr std::span<const access_log_attribute> attributes() const& noexcept RUVIA_LIFETIMEBOUND`（删除 `const&&`） | 请求级自定义键值属性视图；借用本记录且仅在回调期间有效 |
 
 #### 5.4.2 `class connection_failure_record final`
 
@@ -4250,7 +4250,7 @@ co_await client.shutdown();
 | 符号 / 声明 | 说明 |
 | --- | --- |
 | `validate_tls_record_limit`、`apply_tls_protocol_policy`、`tls_cipher_suites`、`count_tls_records` | TLS 1.2+ 套件、禁重协商与 RFC 9846 §5.5 单连接最大发出记录数约束 |
-| `class native_tls_context_scope final` | 线程局部作用域守卫：为同步创建 `SSL_CTX` 的原生 C 驱动（如 `libpq`、`libmariadb`）注入同一 TLS 协议基线与严格 SAN 校验 |
+| `class native_tls_context_scope final` | 线程局部作用域守卫（`native_tls_context_scope(borrowed_text host, std::uint64_t record_limit)`，拒绝临时 `host` 与无效记录上限）：为同步创建 `SSL_CTX` 的原生 C 驱动（如 `libpq`、`libmariadb`）注入同一 TLS 协议基线与严格 SAN 校验 |
 | `class tls_certificate final`、`class tls_trust_store final` | 启动期解析一次并跨连接共享的客户端证书链/私钥与 CA 信任库 |
 | `struct client_tls_config_storage final`、`prepare_client_tls_config(...)` | 校验路径并在阻塞池完成一次性文件/默认信任库加载，加载后擦除内存口令 |
 | `client_alpn`、`configure_client_tls_context`、`prepare_client_tls_stream` | 为 OpenSSL `SSL_CTX` / `SSL` 设置信任库、SNI、ALPN 与 SAN 主机名/IP 验证 |

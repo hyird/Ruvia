@@ -152,9 +152,10 @@ private:
     const auto modified_nanoseconds = status.st_mtim.tv_nsec;
     const auto changed_seconds = status.st_ctim.tv_sec;
     const auto changed_nanoseconds = status.st_ctim.tv_nsec;
+    const auto modified_token = static_cast<std::uint64_t>(modified_seconds) * UINT64_C(1000000000) + static_cast<std::uint64_t>(modified_nanoseconds);
     const std::array<std::uint64_t, 4> words{static_cast<std::uint64_t>(status.st_dev), static_cast<std::uint64_t>(status.st_ino), static_cast<std::uint64_t>(changed_seconds), static_cast<std::uint64_t>(changed_nanoseconds)};
     ec = {};
-    return response_file_snapshot{http_response_file_identity::checked(words), static_cast<std::uint64_t>(status.st_size), static_cast<std::uint64_t>(modified_seconds) * UINT64_C(1000000000) + static_cast<std::uint64_t>(modified_nanoseconds), static_cast<std::time_t>(modified_seconds)};
+    return response_file_snapshot{http_response_file_identity::checked(words, modified_token), static_cast<std::uint64_t>(status.st_size), modified_token, static_cast<std::time_t>(modified_seconds)};
 }
 
 // O_NONBLOCK keeps a FIFO (or another special file swapped in for a regular
@@ -459,9 +460,10 @@ private:
     static_assert(sizeof(id.FileId.Identifier) == 16);
     std::memcpy(&file_id_low, id.FileId.Identifier, sizeof(file_id_low));
     std::memcpy(&file_id_high, id.FileId.Identifier + sizeof(file_id_low), sizeof(file_id_high));
+    const auto modified_token = windows_file_time_token(basic.LastWriteTime);
     const std::array<std::uint64_t, 4> words{static_cast<std::uint64_t>(id.VolumeSerialNumber), file_id_low, file_id_high, windows_file_time_token(basic.ChangeTime)};
     ec = {};
-    return response_file_snapshot{http_response_file_identity::checked(words), static_cast<std::uint64_t>(standard.EndOfFile.QuadPart), windows_file_time_token(basic.LastWriteTime), windows_file_time_seconds(basic.LastWriteTime)};
+    return response_file_snapshot{http_response_file_identity::checked(words, modified_token), static_cast<std::uint64_t>(standard.EndOfFile.QuadPart), modified_token, windows_file_time_seconds(basic.LastWriteTime)};
 }
 
 // FILE_SHARE_DELETE lets a served file be renamed or replaced while a handle

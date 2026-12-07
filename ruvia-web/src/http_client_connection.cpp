@@ -240,6 +240,23 @@ void http_client_connection::begin_idle() noexcept {
     }
 }
 
+void http_client_connection::on_idle_if_unused() noexcept {
+    if (users_ != 0 || !connected_ || retired_) {
+        return;
+    }
+#ifdef RUVIA_ENABLE_HTTP2
+    if (protocol_ == protocol_type::http2) {
+        if (http2_.usable() && http2_streams_.empty()) {
+            begin_idle();
+        }
+        return;
+    }
+#endif
+    if (protocol_ == protocol_type::http1 && http1_operations_ == 0) {
+        begin_idle();
+    }
+}
+
 void http_client_connection::end_idle() noexcept {
     idle_order_ = 0;
     idle_timer_.cancel();

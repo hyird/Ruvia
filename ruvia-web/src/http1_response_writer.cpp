@@ -225,7 +225,7 @@ void http1_deferred_access_log::reset() noexcept {
 }
 
 http1_response_write_start start_response_write(http_response_head_buffer& output, const http_response& response, const http1_response_head_plan& response_plan, std::size_t hold_limit, bool coalesce_for_tls) {
-    if (const auto appended = append_http1_response_head(response, output, response_plan); !appended) {
+    if (const auto appended = append_http1_response_head(response, output, response_plan, detail::current_http_date_seconds()); !appended) {
         throw make_http1_response_head_exception(appended.error());
     }
     http1_response_write_start start;
@@ -576,7 +576,7 @@ task<void> response_stream_sink::commit_head(http_response_trailer_intent traile
         compression_.activate(stream_head.commit_plan().body_plan());
 
         head_.reset();
-        if (const auto appended = append_http1_response_head(stream_head.response(), head_, stream_head.response_head_plan()); !appended) {
+        if (const auto appended = append_http1_response_head(stream_head.response(), head_, stream_head.response_head_plan(), detail::current_http_date_seconds()); !appended) {
             throw make_http1_response_head_exception(appended.error());
         }
         connection_plan_ = stream_head.connection_plan();

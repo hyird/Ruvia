@@ -53,7 +53,7 @@ public:
 
     // One rebuild pass on the refresher. A changed tree is published; a
     // failed pass is counted and the last complete snapshot stays published.
-    [[nodiscard]] task<void> refresh(const worker_ref& worker, const http_server_worker_state& state, const stop_token& stop = {});
+    [[nodiscard]] task<void> refresh(const worker_ref& worker, const http_server_worker_state& state, stop_token stop = {});
 
 private:
     friend class static_root_runtime;
@@ -109,7 +109,7 @@ public:
     // Once per interval while the worker admits work: reclaim drained
     // generations, run the application's rebuild if this worker claimed it,
     // then adopt the published snapshot.
-    [[nodiscard]] task<void> refresh(const stop_token& stop = {});
+    [[nodiscard]] task<void> refresh(stop_token stop = {});
 
 private:
     using generation_owner = std::unique_ptr<document_root_generation>;

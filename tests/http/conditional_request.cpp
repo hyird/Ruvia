@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <cstdint>
 #include <ctime>
@@ -7,6 +5,8 @@
 #include <span>
 #include <utility>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 #include "ruvia/http_header.h"
 #include "ruvia/http_representation.h"
@@ -81,7 +81,8 @@ TEST(RuviaHttpPublicApi, conditional_dates_compare_all_http_date_formats) {
     using ruvia::http_header_view;
     namespace http_status = ruvia::http_status;
     constexpr std::time_t last_modified{784111777};
-    constexpr ruvia::http_representation_response_options options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
+    constexpr ruvia::http_representation_response_options date_options{.rfc850_date_reference_ = last_modified};
+    constexpr ruvia::http_representation_response_options options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges, .rfc850_date_reference_ = last_modified};
 
     for (const auto date : {"Sun, 06 Nov 1994 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "Sunday, 06-Nov-94 08:49:37 GMT"}) {
         const std::array modified_headers{http_header_view{"If-Modified-Since", date}};
@@ -94,8 +95,8 @@ TEST(RuviaHttpPublicApi, conditional_dates_compare_all_http_date_formats) {
         for (const auto offset : {-1, 0, 1}) {
             SCOPED_TRACE(::testing::Message() << date << ", modification offset: " << offset);
             ruvia::http_selected_representation_metadata representation{.length_ = 10, .last_modified_ = last_modified + offset};
-            EXPECT_EQ(ruvia::plan_http_representation_response(modified, representation).status(), offset <= 0 ? http_status::not_modified : http_status::ok);
-            EXPECT_EQ(ruvia::plan_http_representation_response(unmodified, representation).status(), offset <= 0 ? http_status::ok : http_status::precondition_failed);
+            EXPECT_EQ(ruvia::plan_http_representation_response(modified, representation, date_options).status(), offset <= 0 ? http_status::not_modified : http_status::ok);
+            EXPECT_EQ(ruvia::plan_http_representation_response(unmodified, representation, date_options).status(), offset <= 0 ? http_status::ok : http_status::precondition_failed);
 
             representation.strong_date_validator_ = true;
             const auto plan = ruvia::plan_http_representation_response(ranged, representation, options);

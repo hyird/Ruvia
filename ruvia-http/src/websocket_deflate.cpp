@@ -1,7 +1,5 @@
 #include "websocket_deflate.h"
 
-#include <zlib.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -10,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include <zlib.h>
 
 #include "http_compression_codec.h"
 #include "http_field_text.h"

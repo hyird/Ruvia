@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -14,8 +15,8 @@
 #include <asio/append.hpp>
 #include <asio/associator.hpp>
 #include <asio/buffer.hpp>
-#include <asio/detail/handler_cont_helpers.hpp>
 #include <asio/error.hpp>
+#include <asio/handler_continuation_hook.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
@@ -249,7 +250,8 @@ void client_tls_write_handler<handler_type>::operator()(const std::error_code& e
 
 template <typename handler_type>
 [[nodiscard]] bool asio_handler_is_continuation(client_tls_write_handler<handler_type>* handler) {
-    return asio_handler_cont_helpers::is_continuation(handler->handler_);
+    using asio::asio_handler_is_continuation;
+    return asio_handler_is_continuation(std::addressof(handler->handler_));
 }
 
 }  // namespace ruvia

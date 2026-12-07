@@ -32,14 +32,13 @@
 #include <sys/socket.h>
 #endif
 
-#include <gtest/gtest.h>
-#include <ngtcp2/ngtcp2.h>
-
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/udp.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/use_awaitable.hpp>
+#include <gtest/gtest.h>
+#include <ngtcp2/ngtcp2.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 
@@ -324,7 +323,7 @@ std::vector<std::optional<ruvia::http_stream_id>> goaway_ids(const std::list<ruv
 // body as DATA within the output budget, then the end of the stream.
 bool submit_buffered_response(ruvia::http3_connection& codec, ruvia::http_stream_id stream_id, ruvia::http_known_method method, const ruvia::http_response& response) {
     const auto plan = ruvia::plan_buffered_http_response_write(method, response);
-    const auto head = codec.submit_response_head(stream_id, response, plan);
+    const auto head = codec.submit_response_head(stream_id, response, plan, std::time_t{1'700'000'000});
     if (!head) {
         return false;
     }

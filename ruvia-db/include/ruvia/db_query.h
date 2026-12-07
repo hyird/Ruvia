@@ -407,7 +407,7 @@ public:
     [[nodiscard]] db_expression expression(db_query& query, std::string_view table = {}, std::string_view alias = {}) const {
         return owned_.empty() ? db_expression{} : owned_.import_into(query, table, alias);
     }
-    db_predicate& and_where(const db_predicate& other) {
+    db_predicate& and_where(const db_predicate& other) & RUVIA_LIFETIMEBOUND {
         if (other.empty()) {
             throw std::invalid_argument("cannot combine empty database conditions");
         }
@@ -418,7 +418,10 @@ public:
         }
         return *this;
     }
-    db_predicate& or_where(const db_predicate& other) {
+    db_predicate&& and_where(const db_predicate& other) && RUVIA_LIFETIMEBOUND {
+        return std::move(and_where(other));
+    }
+    db_predicate& or_where(const db_predicate& other) & RUVIA_LIFETIMEBOUND {
         if (other.empty()) {
             throw std::invalid_argument("cannot combine empty database conditions");
         }
@@ -428,6 +431,9 @@ public:
             owned_ = detail::db_owned_expression::make_binary(std::move(owned_), db_binary_operator::or_, other.owned_);
         }
         return *this;
+    }
+    db_predicate&& or_where(const db_predicate& other) && RUVIA_LIFETIMEBOUND {
+        return std::move(or_where(other));
     }
     friend db_predicate operator&&(db_predicate left, const db_predicate& right) {
         return combine(std::move(left), db_binary_operator::and_, right);

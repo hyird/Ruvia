@@ -3,15 +3,17 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <tl/expected.hpp>
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -624,12 +626,12 @@ public:
     // binds only the client). Unknown extension frame types on an established tunnel
     // are discarded (RFC 9113 section 5.5); ALTSVC and ORIGIN are ignored there too
     // (RFC 7838 section 4, RFC 8336 section 2.1).
-    [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response);
+    [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
     // Validates an RFC 8441 Extended CONNECT WebSocket bootstrap against the
     // decoded stream state and its semantic request, which must remain alive
     // for the duration of the call.
     [[nodiscard]] websocket_handshake_validation_result validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options = {}) const noexcept;
-    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {});
+    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {}, std::optional<std::time_t> generated_date = std::nullopt);
     // Submit only the final buffered-response head. The committed plan tells the
     // caller whether/how much representation remains for DATA or file output.
     // Both final-head submissions reject connection-specific fields as
@@ -638,12 +640,12 @@ public:
     // HTTP/1 also replaces, and the HTTP/2 writer omits it.
     // Repeated Priority fields form one Structured Field dictionary. Valid
     // response parameters override the corresponding request scheduling values.
-    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date = std::nullopt);
     // Submit a final generic response head and leave an eligible response body
     // open for subsequent submit_data() calls. Content-Length is not generated
     // automatically; an explicit value, when present, constrains the total
     // submitted DATA bytes.
-    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
+    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none, std::optional<std::time_t> generated_date = std::nullopt);
     // Call after all body bytes have been consumed. Encodes trailers before returning;
     // field storage may then be released. Incomplete Content-Length or a trailer
     // section over the HTTP/2 header list limit returns invalid_message without

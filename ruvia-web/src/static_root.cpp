@@ -563,8 +563,11 @@ std::unique_ptr<static_root> detail::static_root_access::make(const std::filesys
 
 std::unique_ptr<static_root> detail::static_root_access::make(const std::filesystem::path& root, static_root_config_storage&& config) {
     auto state = build_static_root_state(root, std::move(config));
-    return std::unique_ptr<static_root>(new static_root(std::unique_ptr<detail::static_root_state, static_root::state_deleter_type>(state.release())));
+    return std::make_unique<static_root>(static_root::internal_construct_token{}, std::unique_ptr<detail::static_root_state, static_root::state_deleter_type>(state.release()));
 }
+
+static_root::static_root(internal_construct_token, std::unique_ptr<detail::static_root_state, state_deleter_type> state) noexcept :
+    static_root(std::move(state)) {}
 
 static_root::static_root(std::unique_ptr<detail::static_root_state, state_deleter_type> state) noexcept :
     state_(std::move(state)) {}
@@ -581,7 +584,7 @@ static_root::static_root(const std::filesystem::path& root, static_root_options 
 static_root::~static_root() = default;
 
 void static_root::state_deleter_type::operator()(detail::static_root_state* state_value) const noexcept {
-    delete state_value;
+    std::default_delete<detail::static_root_state>{}(state_value);
 }
 
 std::filesystem::path static_root::path() const {

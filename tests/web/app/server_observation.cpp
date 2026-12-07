@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -22,10 +20,12 @@
 #include <asio/ssl/context.hpp>
 #include <asio/ssl/stream.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
 #include <openssl/ssl.h>
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/client_tls.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop.h"
@@ -652,6 +652,30 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_attributes) {
         (void)value;
     }
 }
+
+template <typename string_type>
+concept can_record_io_category = requires(ruvia::request_io_metrics& metrics, string_type&& category) {
+    metrics.record(std::forward<string_type>(category), 1);
+};
+template <typename record_type>
+concept can_call_rvalue_method = requires(record_type&& record) { std::move(record).method(); };
+template <typename record_type>
+concept can_call_rvalue_path = requires(record_type&& record) { std::move(record).path(); };
+template <typename record_type>
+concept can_call_rvalue_outbound_io = requires(record_type&& record) { std::move(record).outbound_io(); };
+template <typename record_type>
+concept can_call_rvalue_route_pattern = requires(record_type&& record) { std::move(record).route_pattern(); };
+template <typename record_type>
+concept can_call_rvalue_attributes = requires(record_type&& record) { std::move(record).attributes(); };
+
+static_assert(!std::is_constructible_v<ruvia::native_tls_context_scope, std::string&&, std::uint64_t>);
+static_assert(!std::is_constructible_v<ruvia::scoped_request_io_timer, ruvia::request_io_metrics*, std::string&&>);
+static_assert(!can_record_io_category<std::string&&>);
+static_assert(!can_call_rvalue_method<ruvia::access_log_record>);
+static_assert(!can_call_rvalue_path<ruvia::access_log_record>);
+static_assert(!can_call_rvalue_outbound_io<ruvia::access_log_record>);
+static_assert(!can_call_rvalue_route_pattern<ruvia::access_log_record>);
+static_assert(!can_call_rvalue_attributes<ruvia::access_log_record>);
 
 TEST(Ruvia, access_log_records_generalized_outbound_io_metrics_by_category) {
     ruvia::event_loop_pool pool({.loop_count_ = 1});

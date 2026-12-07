@@ -122,6 +122,43 @@ jobs:
     name: Musl
     needs: resolve_toolchain
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: ruvia
+          POSTGRES_USER: ruvia
+          POSTGRES_PASSWORD: ruvia
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ruvia -d ruvia"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_DATABASE: ruvia
+          MARIADB_USER: ruvia
+          MARIADB_PASSWORD: ruvia
+          MARIADB_ROOT_PASSWORD: ruvia
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     env:
       VCPKG_FORCE_SYSTEM_BINARIES: '1'
       VCPKG_TARGET_TRIPLET: x64-linux-musl
@@ -180,6 +217,20 @@ jobs:
           ccache --show-stats
 
       - name: Test
+        env:
+          RUVIA_PG_TRANSACTION_PORT: '5432'
+          RUVIA_PG_ARRAY_PORT: '5432'
+          RUVIA_PG_PREPARED_PORT: '5432'
+          RUVIA_PG_CURSOR_PORT: '5432'
+          MIGRATION_PG_PORT: '5432'
+          QUERY_PG_PORT: '5432'
+          REPO_PG_PORT: '5432'
+          RUVIA_MARIA_PREPARED_PORT: '3306'
+          MIGRATION_MARIA_PORT: '3306'
+          QUERY_MARIA_PORT: '3306'
+          REPO_MARIA_PORT: '3306'
+          RUVIA_REDIS_COMMANDS_PORT: '6379'
+          RUVIA_REDIS_REPOSITORY_PORT: '6379'
         run: ctest --test-dir build/ci --output-on-failure --no-tests=error --build-config "$BUILD_TYPE"
 
       - name: Save compiler cache

@@ -1,7 +1,5 @@
 #include "ruvia/stop_token.h"
 
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -29,6 +27,7 @@
 #include <asio/bind_executor.hpp>
 #include <asio/error.hpp>
 #include <asio/io_context.hpp>
+#include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"

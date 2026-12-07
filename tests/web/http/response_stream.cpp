@@ -1,6 +1,3 @@
-#include <gtest/gtest.h>
-#include <zlib.h>
-
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -32,6 +29,8 @@
 #include <asio/read_until.hpp>
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
+#include <gtest/gtest.h>
+#include <zlib.h>
 
 #include "content_decoding_fixture.h"
 #include "http_server_fixture.h"

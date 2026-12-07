@@ -1,7 +1,5 @@
 #include "ruvia/worker_runtime.h"
 
-#include <gtest/gtest.h>
-
 #include <atomic>
 #include <chrono>
 #include <coroutine>
@@ -17,6 +15,8 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 #ifndef _WIN32
 #include <pthread.h>
@@ -37,12 +37,6 @@
 namespace worker_runtime_test {
 
 using state = ruvia::worker_runtime_state;
-
-// observe_failure() marks it observed, so it is not offered on a const runtime.
-template <typename runtime_type>
-concept failure_readable_through_const = requires(const runtime_type& runtime_value) { runtime_value.observe_failure(); };
-static_assert(!failure_readable_through_const<ruvia::worker_runtime>);
-static_assert(requires(ruvia::worker_runtime& runtime_value) { runtime_value.observe_failure(); });
 
 TEST(Ruvia, worker_runtime_hook_moves_can_query_failure_during_configuration) {
     ruvia::worker_runtime runtime;

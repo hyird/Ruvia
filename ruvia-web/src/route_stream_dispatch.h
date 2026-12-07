@@ -11,7 +11,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <tl/expected.hpp>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -19,6 +18,7 @@
 
 #include <asio/buffer.hpp>
 #include <asio/write.hpp>
+#include <tl/expected.hpp>
 
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"

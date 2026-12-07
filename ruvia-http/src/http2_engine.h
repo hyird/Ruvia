@@ -1,7 +1,5 @@
 #pragma once
 
-#include <nghttp2/nghttp2.h>
-
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -20,6 +18,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <nghttp2/nghttp2.h>
 
 #include "http2_stream_state.h"
 #include "http_binary_fields.h"
@@ -981,12 +981,12 @@ public:
     // A stale/mismatched plan is rejected distinctly before any field or stream
     // mutation. Informational status codes and HTTP/2-unrepresentable control
     // semantics are rejected as well.
-    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
-    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(std::uint32_t stream_id, http_response head, http_response_trailer_intent trailer_intent);
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date);
+    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(std::uint32_t stream_id, http_response head, http_response_trailer_intent trailer_intent, std::optional<std::time_t> generated_date);
     [[nodiscard]] http_data_submit_result submit_data(std::uint32_t stream_id, std::string_view chunk, http2_end_stream end_stream, std::size_t max_payload_bytes);
     [[nodiscard]] http_submit_status submit_interim_response_head(std::uint32_t stream_id, const http_interim_response_head& response);
-    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(std::uint32_t stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options);
-    [[nodiscard]] http_submit_status submit_connect_response_head(std::uint32_t stream_id, const http_response& response);
+    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(std::uint32_t stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options, std::optional<std::time_t> generated_date);
+    [[nodiscard]] http_submit_status submit_connect_response_head(std::uint32_t stream_id, const http_response& response, std::optional<std::time_t> generated_date);
     [[nodiscard]] tl::expected<http2_request_head_event, http2_push_submit_error> submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request);
     [[nodiscard]] http_finish_status finish_request(std::uint32_t stream_id, std::span<const http_header_view> trailers = {});
     [[nodiscard]] http_finish_status finish_response(std::uint32_t stream_id, const http_response_trailer_section& trailers);
@@ -1185,7 +1185,7 @@ private:
     // Submits HEADERS for `stream` from the staged field list.
     void submit_header_frames(http2_stream_state& stream, http2_end_stream end_stream);
     [[nodiscard]] std::optional<http_response_head_error> response_head_admission_error(const http2_stream_state* stream, http_status_code status) const noexcept;
-    [[nodiscard]] bool commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_framed_response_head_plan& head_plan, http2_end_stream end_stream, std::optional<std::uint64_t> content_length);
+    [[nodiscard]] bool commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_framed_response_head_plan& head_plan, http2_end_stream end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date);
     void commit_connect_response_head(http2_stream_state& stream, bool terminal_remote_half);
     void apply_response_priority(http2_stream_state& stream, const http_response_headers& headers);
     // Sends `bytes` (already clamped to both send windows) as DATA within this

@@ -1,11 +1,11 @@
 #include "ruvia/tls_client_hello.h"
 
-#include <gtest/gtest.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 TEST(RuviaHttpPublicApi, tls_client_hello_yields_ja3_ja4_and_peetprint) {
     // Construct a synthetic TLS 1.3 ClientHello handshake message containing

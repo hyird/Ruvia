@@ -1,7 +1,5 @@
 #include "ruvia/http3_connection.h"
 
-#include <nghttp3/nghttp3.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -15,6 +13,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <nghttp3/nghttp3.h>
 
 #include "http3_connection_impl.h"
 #include "http_advertisement_payload.h"
@@ -33,18 +33,9 @@ std::size_t http3_stream_output::byte_size() const noexcept {
     return total;
 }
 
-http3_connection::impl::impl(http_connection_role role, const http3_connection_options& options, std::uint64_t initial_client_stream_limit) :
-    role_(role),
-    memory_table_(detail::make_c_library_mem_table<nghttp3_mem>(memory_)),
-    max_field_section_size_(options.max_field_section_size_),
-    max_stream_output_bytes_(options.max_stream_output_bytes_),
-    own_data_events_(options.own_data_events_),
-    enable_h3_datagram_(options.enable_h3_datagram_),
-    request_target_policy_(options.request_target_policy_),
-    frame_observer_(options.frame_observer_),
-    field_observer_(options.field_observer_),
-    observer_context_(options.observer_context_),
-    credit_ledger_(*new detail::http3_received_data_ledger(options.received_data_credit_sink_, options.received_data_credit_context_)) {
+namespace {
+
+[[nodiscard]] detail::http3_received_data_ledger& create_checked_credit_ledger(http_connection_role role, const http3_connection_options& options) {
     if (options.max_concurrent_streams_ == 0 || options.max_stream_output_bytes_ == 0 || options.qpack_max_dtable_capacity_ > (std::numeric_limits<std::size_t>::max)() || options.qpack_blocked_streams_ > (std::numeric_limits<std::size_t>::max)() || !detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
         throw std::invalid_argument("invalid HTTP/3 connection options");
     }
@@ -56,6 +47,26 @@ http3_connection::impl::impl(http_connection_role role, const http3_connection_o
         if (!payload_size) {
             throw std::invalid_argument("invalid HTTP/3 initial ORIGIN advertisement");
         }
+    }
+    return *detail::http_received_data_target::create<detail::http3_received_data_ledger>(options.received_data_credit_sink_, options.received_data_credit_context_);
+}
+
+}  // namespace
+
+http3_connection::impl::impl(http_connection_role role, const http3_connection_options& options, std::uint64_t initial_client_stream_limit) :
+    role_(role),
+    memory_table_(detail::make_c_library_mem_table<nghttp3_mem>(memory_)),
+    max_field_section_size_(options.max_field_section_size_),
+    max_stream_output_bytes_(options.max_stream_output_bytes_),
+    own_data_events_(options.own_data_events_),
+    enable_h3_datagram_(options.enable_h3_datagram_),
+    request_target_policy_(options.request_target_policy_),
+    frame_observer_(options.frame_observer_),
+    field_observer_(options.field_observer_),
+    observer_context_(options.observer_context_),
+    credit_ledger_(create_checked_credit_ledger(role, options)) {
+    if (!options.origins_.empty()) {
+        const auto payload_size = http_origin_payload_size(options.origins_, 16384);
         initial_origin_payload_.resize(*payload_size);
         (void)encode_http_origin_payload(as_writable_bytes(std::span<char>(initial_origin_payload_)), options.origins_);
         initial_origin_vec_ = {

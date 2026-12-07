@@ -114,7 +114,7 @@ constexpr std::size_t digest_text_bytes = 2 * sha256_digest_size;
 
 void release_cache_storage(void* storage) noexcept {
     auto* const bytes = static_cast<std::string*>(storage);
-    delete bytes;
+    std::default_delete<std::string>{}(bytes);
 }
 
 // SQL and parameters can be large, so their byte encoding streams into the
@@ -772,7 +772,7 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
     }
     // Waiters can read the result without waiting for the cache write.
     if (publish_waiters) {
-        filled.result_.reset(new shared_cache_bytes(write_to_store ? std::move(waiter_bytes) : std::move(encoded_bytes)));
+        filled.result_.reset(std::make_unique<shared_cache_bytes>(write_to_store ? std::move(waiter_bytes) : std::move(encoded_bytes)).release());
     }
     std::string().swap(waiter_bytes);
     std::string().swap(encoded_bytes);

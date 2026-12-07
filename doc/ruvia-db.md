@@ -4,7 +4,7 @@
 
 核心边界：`ruvia-web` 零数据库与零 Redis 依赖，也不导出任何 DB/Redis 条件宏；所有 SQL / Redis 驱动链接、配置、池化与宿主集成入口均收口于 `ruvia-db`，通过一等自由函数（`ruvia::use_db` / `ruvia::use_redis` / `ruvia::bind_db` / `ruvia::bind_redis` / `ruvia::db(host)` / `ruvia::redis(host)`）无缝接入 `application`、`router`、`test_app` 与 `worker_services_access`（`context` / `request_stream` / `web_worker_context`）。
 
-本文档覆盖 `ruvia-db/include/ruvia/` 下全部 16 个公开头（命名空间 `ruvia`，`detail` 内部实现符号除外）。其余三层参见 [`doc/README.md`](README.md)、[`ruvia-core.md`](ruvia-core.md)、[`ruvia-http.md`](ruvia-http.md) 与 [`ruvia-web.md`](ruvia-web.md)。
+本文档覆盖 `ruvia-db/include/ruvia/` 下全部 15 个公开头（命名空间 `ruvia`，`detail` 内部实现符号除外）。其余三层参见 [`doc/README.md`](README.md)、[`ruvia-core.md`](ruvia-core.md)、[`ruvia-http.md`](ruvia-http.md) 与 [`ruvia-web.md`](ruvia-web.md)。
 
 ---
 
@@ -13,7 +13,7 @@
 - [1. 模块定位、CMake 开关与公开头索引](#db-overview)
   - [1.1 架构分层与宿主集成边界](#db-architecture)
   - [1.2 CMake 编译开关与条件宏](#db-cmake-options)
-  - [1.3 公开头索引（16 个）](#db-header-index)
+  - [1.3 公开头索引（15 个）](#db-header-index)
 - [2. 宿主集成与最短接入](#db-host-integration)
   - [2.1 应用托管模式：`use_db` / `use_redis` / `db(host)` / `redis(host)`](#db-app-integration)
   - [2.2 独立客户端与借用挂载：`db_client` / `redis_client` / `bind_db` / `bind_redis`](#db-standalone-integration)
@@ -21,14 +21,13 @@
 - [3. 后端共享存储与实体序列化](#db-entity-storage)
   - [3.1 `"ruvia/entity_storage.h"` —— 错误码、排序方向、实体存储、实体集合、JSON 序列化与模型映射](#api-entity-storage-h)
 - [4. SQL 数据库、迁移、SQL 构建与 PostgreSQL 方言](#db-database)
-  - [4.1 `"ruvia/db_sql_scan.h"` —— SQL 词法跳读（内部依赖）](#api-db-sql-scan-h)
-  - [4.2 `"ruvia/db_executor.h"` —— 执行器、事务、流、客户端与宿主绑定](#api-db-executor-h)
-  - [4.3 `"ruvia/db_migration.h"` —— 启动期迁移](#api-db-migration-h)
-  - [4.4 `"ruvia/db_query.h"` —— 跨方言 SQL AST 构建器](#api-db-query-h)
-  - [4.5 `"ruvia/db_schema.h"` —— 跨方言 DDL 构建器](#api-db-schema-h)
-  - [4.6 `"ruvia/db_pg.h"` —— PostgreSQL 专有查询、DDL、PL/pgSQL 与 TimescaleDB](#api-db-pg-h)
-  - [4.7 `"ruvia/db_config.h"` —— 数据库与查询缓存配置叶子头](#api-db-config-h)
-  - [4.8 `"ruvia/db_query_cache_store.h"` —— 可插拔数据库查询缓存存储](#api-db-query-cache-store-h)
+  - [4.1 `"ruvia/db_executor.h"` —— 执行器、事务、流、客户端与宿主绑定](#api-db-executor-h)
+  - [4.2 `"ruvia/db_migration.h"` —— 启动期迁移](#api-db-migration-h)
+  - [4.3 `"ruvia/db_query.h"` —— 跨方言 SQL AST 构建器](#api-db-query-h)
+  - [4.4 `"ruvia/db_schema.h"` —— 跨方言 DDL 构建器](#api-db-schema-h)
+  - [4.5 `"ruvia/db_pg.h"` —— PostgreSQL 专有查询、DDL、PL/pgSQL 与 TimescaleDB](#api-db-pg-h)
+  - [4.6 `"ruvia/db_config.h"` —— 数据库与查询缓存配置叶子头](#api-db-config-h)
+  - [4.7 `"ruvia/db_query_cache_store.h"` —— 可插拔数据库查询缓存存储](#api-db-query-cache-store-h)
 - [5. 关系型 ORM](#db-orm)
   - [5.1 `"ruvia/db_entity.h"` —— 实体、列、关系、投影与字段引用](#api-db-entity-h)
   - [5.2 `"ruvia/db_entity_codec.h"` —— 独立字段与行映射](#api-db-entity-codec-h)
@@ -76,27 +75,26 @@ flowchart TB
 | CMake 选项 | 默认值 | 说明 |
 | :--- | :---: | :--- |
 | `RUVIA_BUILD_DB` | `OFF` | 构建并安装 `ruvia::db`；开启以下任一驱动时自动强制置为 `ON`；须同时启用 `RUVIA_BUILD_WEB=ON` 且至少启用一个驱动 |
-| `RUVIA_ENABLE_MARIADB` | `OFF` | 启用 MariaDB 驱动（`libmariadb`）并安装全部 11 个 SQL/ORM 公开头 |
-| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | 启用 PostgreSQL 驱动（`libpq`）并安装全部 11 个 SQL/ORM 公开头（含 `"ruvia/db_pg.h"`） |
+| `RUVIA_ENABLE_MARIADB` | `OFF` | 启用 MariaDB 驱动（`libmariadb`）并安装全部 10 个 SQL/ORM 公开头 |
+| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | 启用 PostgreSQL 驱动（`libpq`）并安装全部 10 个 SQL/ORM 公开头（含 `"ruvia/db_pg.h"`） |
 | `RUVIA_ENABLE_REDIS` | `OFF` | 启用 Redis 驱动（`hiredis`）并安装全部 4 个 Redis 公开头（含 `"ruvia/redis_session.h"`） |
 
 各选项导出的 PUBLIC 编译宏见 [公开编译定义与选项](README.md#21-cmake-选项与条件编译宏)。
 
 <a id="db-header-index"></a>
 
-### 1.3 公开头索引（16 个）
+### 1.3 公开头索引（15 个）
 
 | 公开头（`ruvia-db/include/ruvia/`） | 安装条件 | 职责摘要 | 对应章节 |
 | :--- | :--- | :--- | :--- |
 | [`"ruvia/entity_storage.h"`](../ruvia-db/include/ruvia/entity_storage.h) | `RUVIA_BUILD_DB` | 后端错误码、排序方向、`conversion_error`、`query_row_count`、实体值存储 `entity_value_storage` 与 CRTP 宿主 `entity_owner`、`entity_rows<T>`、实体 JSON 序列化与 `RUVIA_MODEL` 互转 | [3.1](#api-entity-storage-h) |
-| [`"ruvia/db_sql_scan.h"`](../ruvia-db/include/ruvia/db_sql_scan.h) | `RUVIA_ENABLE_DATABASE` | SQL 字面量/注释/标识符词法跳读 | [4.1](#api-db-sql-scan-h) |
-| [`"ruvia/db_executor.h"`](../ruvia-db/include/ruvia/db_executor.h) | `RUVIA_ENABLE_DATABASE` | `db_error`、`db_value`、`db_rows`、`db_stream_result`、`db_executor`、`db_transaction`、`db_query_result_cache`、`db_statement_runner`、`db_client` 与 `use_db` / `bind_db` / `db(host)` | [4.2](#api-db-executor-h) |
-| [`"ruvia/db_migration.h"`](../ruvia-db/include/ruvia/db_migration.h) | `RUVIA_ENABLE_DATABASE` | 启动期版本化单语句 SQL 迁移（`db_migration`、`db_migrator`） | [4.3](#api-db-migration-h) |
-| [`"ruvia/db_query.h"`](../ruvia-db/include/ruvia/db_query.h) | `RUVIA_ENABLE_DATABASE` | 跨方言可移植 SQL AST 构建器（`db_expr`、`db_predicate`、`db_tuple`、`db_query`、`db_statement`） | [4.4](#api-db-query-h) |
-| [`"ruvia/db_schema.h"`](../ruvia-db/include/ruvia/db_schema.h) | `RUVIA_ENABLE_DATABASE` | 跨方言可移植 DDL 构建器（`db_schema`） | [4.5](#api-db-schema-h) |
-| [`"ruvia/db_pg.h"`](../ruvia-db/include/ruvia/db_pg.h) | `RUVIA_ENABLE_DATABASE` | 编译期隔离的 PostgreSQL 专有表达式、查询、DDL、PL/pgSQL 与 TimescaleDB（`pg_expr`、`pg_query`、`pg_schema`、`pg_procedure`、`pg_timescale`） | [4.6](#api-db-pg-h) |
-| [`"ruvia/db_config.h"`](../ruvia-db/include/ruvia/db_config.h) | `RUVIA_ENABLE_DATABASE` | `db_config`、`db_registration_config`、`db_cache_config`、`db_query_cache_registration`、`db_cache_options` 配置叶子头 | [4.7](#api-db-config-h) |
-| [`"ruvia/db_query_cache_store.h"`](../ruvia-db/include/ruvia/db_query_cache_store.h) | `RUVIA_ENABLE_DATABASE` | 可插拔数据库查询结果缓存后端接口 `db_query_cache_store` | [4.8](#api-db-query-cache-store-h) |
+| [`"ruvia/db_executor.h"`](../ruvia-db/include/ruvia/db_executor.h) | `RUVIA_ENABLE_DATABASE` | `db_error`、`db_value`、`db_rows`、`db_stream_result`、`db_executor`、`db_transaction`、`db_query_result_cache`、`db_statement_runner`、`db_client` 与 `use_db` / `bind_db` / `db(host)` | [4.1](#api-db-executor-h) |
+| [`"ruvia/db_migration.h"`](../ruvia-db/include/ruvia/db_migration.h) | `RUVIA_ENABLE_DATABASE` | 启动期版本化单语句 SQL 迁移（`db_migration`、`db_migrator`） | [4.2](#api-db-migration-h) |
+| [`"ruvia/db_query.h"`](../ruvia-db/include/ruvia/db_query.h) | `RUVIA_ENABLE_DATABASE` | 跨方言可移植 SQL AST 构建器（`db_expr`、`db_predicate`、`db_tuple`、`db_query`、`db_statement`） | [4.3](#api-db-query-h) |
+| [`"ruvia/db_schema.h"`](../ruvia-db/include/ruvia/db_schema.h) | `RUVIA_ENABLE_DATABASE` | 跨方言可移植 DDL 构建器（`db_schema`） | [4.4](#api-db-schema-h) |
+| [`"ruvia/db_pg.h"`](../ruvia-db/include/ruvia/db_pg.h) | `RUVIA_ENABLE_DATABASE` | 编译期隔离的 PostgreSQL 专有表达式、查询、DDL、PL/pgSQL 与 TimescaleDB（`pg_expr`、`pg_query`、`pg_schema`、`pg_procedure`、`pg_timescale`） | [4.5](#api-db-pg-h) |
+| [`"ruvia/db_config.h"`](../ruvia-db/include/ruvia/db_config.h) | `RUVIA_ENABLE_DATABASE` | `db_config`、`db_registration_config`、`db_cache_config`、`db_query_cache_registration`、`db_cache_options` 配置叶子头 | [4.6](#api-db-config-h) |
+| [`"ruvia/db_query_cache_store.h"`](../ruvia-db/include/ruvia/db_query_cache_store.h) | `RUVIA_ENABLE_DATABASE` | 可插拔数据库查询结果缓存后端接口 `db_query_cache_store` | [4.7](#api-db-query-cache-store-h) |
 | [`"ruvia/db_entity.h"`](../ruvia-db/include/ruvia/db_entity.h) | `RUVIA_ENABLE_DATABASE` | 声明式关系型实体宏（`RUVIA_DB_ENTITY`）、实体存储 `db_entity_storage` 与 CRTP 宿主 `db_entity_base` / `db_projection_base`、列/关系描述符与类型安全字段引用 `db_field_reference` | [5.1](#api-db-entity-h) |
 | [`"ruvia/db_entity_codec.h"`](../ruvia-db/include/ruvia/db_entity_codec.h) | `RUVIA_ENABLE_DATABASE` | 独立字段编解码与 `db_row` / `db_rows` 到实体映射 | [5.2](#api-db-entity-codec-h) |
 | [`"ruvia/db_repository.h"`](../ruvia-db/include/ruvia/db_repository.h) | `RUVIA_ENABLE_DATABASE` | 关系型 ORM `db_repository<T>`、`db_query_builder<T>`、`db_write_query_builder<T>` 与关联加载 | [5.3](#api-db-repository-h) |
@@ -416,32 +414,19 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 
 ## 4. SQL 数据库、迁移与 SQL 构建
 
-本章覆盖 MariaDB / PostgreSQL 连接池、直接 SQL 命令面、事务与流式结果、启动期迁移、跨方言 SQL AST / DDL 构建器与编译期隔离的 PostgreSQL 专有方言 / PL/pgSQL / TimescaleDB 生成器。全部 11 个 SQL 头仅在 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 开启时安装（`ruvia::db` 随之 `PUBLIC` 定义 `RUVIA_ENABLE_DATABASE`）。应用注册与宿主绑定入口见 [`ruvia::use_db` / `bind_db` / `db(host)`](#api-db-executor-h)，共享错误码与行数类型见 [第 3 章](#api-entity-storage-h)，实体 ORM 见 [第 5 章](#db-orm)。
+本章覆盖 MariaDB / PostgreSQL 连接池、直接 SQL 命令面、事务与流式结果、启动期迁移、跨方言 SQL AST / DDL 构建器与编译期隔离的 PostgreSQL 专有方言 / PL/pgSQL / TimescaleDB 生成器。全部 10 个 SQL 头仅在 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 开启时安装（`ruvia::db` 随之 `PUBLIC` 定义 `RUVIA_ENABLE_DATABASE`）。应用注册与宿主绑定入口见 [`ruvia::use_db` / `bind_db` / `db(host)`](#api-db-executor-h)，共享错误码与行数类型见 [第 3 章](#api-entity-storage-h)，实体 ORM 见 [第 5 章](#db-orm)。
 
 示例：[../examples/database.cpp](../examples/database.cpp)、[../examples/event_loop_backends.cpp](../examples/event_loop_backends.cpp)、[../examples/sql_queries.cpp](../examples/sql_queries.cpp)。
 
-<a id="api-db-sql-scan-h"></a>
-
-### 4.1 `"ruvia/db_sql_scan.h"` —— SQL 词法跳读（内部依赖）
-
-源码：[../ruvia-db/include/ruvia/db_sql_scan.h](../ruvia-db/include/ruvia/db_sql_scan.h)
-
-编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`。
-
-- **无公开符号**：头内全部声明位于 `ruvia::detail`，作为 [`db_executor.h`](#api-db-executor-h) 的传递依赖安装；用户代码不应直接包含或调用。
-- **用户可见效果**：参数占位符计数与迁移单语句校验都按方言跳过字符串字面量、引号标识符与普通注释；其中的 `?`、`$1`、`;` 不算语法。MariaDB 迁移中的版本条件注释按可执行 SQL 判断。
-- **MariaDB 规则**：`'...'` / `"..."` 支持反斜杠转义与双写引号；`` `...` `` 标识符；`#` 行注释；`--` 后接空白、控制字节或位于末尾时才是注释（`balance--1`、`--?` 仍是 SQL）；`/* */` 不嵌套。连接报告 `NO_BACKSLASH_ESCAPES` 时绑定器按该模式扫描，无连接的检查按默认模式。
-- **PostgreSQL 规则**：普通字面量与引号标识符只认双写定界符；`E'...'` 支持反斜杠；`$$...$$` / `$tag$...$tag$` 美元引号（紧跟标识符字节的 `$` 属于标识符）；`--` 行注释以 CR 或 LF 结束；`/* */` 可嵌套；`#` 是运算符。
-
 <a id="api-db-executor-h"></a>
 
-### 4.2 `"ruvia/db_executor.h"` —— 执行器、事务、流、客户端与宿主绑定
+### 4.1 `"ruvia/db_executor.h"` —— 执行器、事务、流、客户端与宿主绑定
 
 源码：[../ruvia-db/include/ruvia/db_executor.h](../ruvia-db/include/ruvia/db_executor.h)
 
 编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`（`RUVIA_ENABLE_DATABASE` 随前者自动定义）；公开包含 [`"ruvia/db_config.h"`](#api-db-config-h) 与 [`"ruvia/db_query_cache_store.h"`](#api-db-query-cache-store-h)。`db_query_result_cache`、`db_executor::query_result_cache()` 与 `db_client` 接受自定义 `db_query_cache_store` 的构造重载随 `RUVIA_ENABLE_DATABASE` 始终可用；`db_client` 直接借用 `redis_executor` 的缓存构造重载需 `RUVIA_ENABLE_REDIS`。
 
-#### 4.2.1 定位与使用指引
+#### 4.1.1 定位与使用指引
 
 - **执行器来源**：请求内或 Worker 回调中用自由函数 `ruvia::db(host)` / `ruvia::db(host, "alias")`（`host` 为 [`context`](ruvia-web.md#api-context-h)、[`request_stream`](ruvia-web.md#api-request-stream-h) 或 [`web_worker_context`](ruvia-web.md#api-web-worker-h)），独立事件循环用 `db_client::db()`；应用侧通过 `ruvia::use_db(app, db_registration_config / db_config)` 注册，独立 [`router`](ruvia-web.md#api-router-h) 或 [`test_app`](ruvia-web.md#api-test-app-h) 通过 `ruvia::bind_db(target, alias, client)` 借用独立客户端。
 - **池模型**：每个 Worker 每个别名持有固定池，总连接数 = `worker_count * pool_size_per_worker_`；事务与流式结果在完成或释放前独占一条连接。
@@ -498,7 +483,9 @@ ruvia::task<void> handler(ruvia::db_executor db, std::int64_t id) {
 - **PostgreSQL 专属**：`db_executor::notify`、`db_transaction::notify`、全部 `advisory_lock` / `try_advisory_lock`（事务级 `pg_advisory_xact_lock`，字符串键经 `hashtextextended(key, seed)`）与游标操作在 MariaDB 连接上抛 `std::invalid_argument`。
 - **查询结果缓存**：注册时经 [`db_query_cache_registration`](#api-db-config-h) 指向已注册的 Redis 别名（需 `RUVIA_ENABLE_REDIS`）或提供自定义 [`db_query_cache_store`](#api-db-query-cache-store-h)（无需开启 Redis）；单条查询以 `db_query::cache(db_cache_options)` 或 ORM 选项开启。被存储拒绝（`accepts_entry_size()` 返回 `false`，如超出 Redis `max_reply_bytes_`）的条目照常返回但不写入；同一 Worker 上同键并发未命中只执行一次数据库查询，其余调用方在各自超时与停止令牌内等待。
 
-#### 4.2.2 枚举
+- **SQL 词法跳读（内部实现）**：参数占位符计数与迁移单语句校验共享方言词法跳读，跳过字符串字面量、引号标识符与普通注释（MariaDB 遵循 `NO_BACKSLASH_ESCAPES` 与 `--` 后接空白规则，PostgreSQL 支持双写定界符、`E'...'`、`$$...$$`/`$tag$` 美元引号及嵌套 `/* */` 注释），其中的 `?`、`$1`、`;` 不计为语法。
+
+#### 4.1.2 枚举
 
 `db_driver`、`db_transaction_isolation`、`db_transaction_access_mode` 定义于叶子头 [`"ruvia/db_config.h"`](#api-db-config-h)（本头仍包含之）。本头定义：
 
@@ -506,11 +493,11 @@ ruvia::task<void> handler(ruvia::db_executor db, std::int64_t id) {
 | --- | --- | --- |
 | `enum class db_value_type : std::uint8_t` | `null`, `string`, `signed_value`, `unsigned_value`, `double_`, `bool_`, `bytes` | `db_value::type()` 的判别结果 |
 
-#### 4.2.3 配置结构
+#### 4.1.3 配置结构
 
-`db_transaction_options`、`db_config`、`db_cache_config`、`db_query_cache_registration`、`db_cache_options`、`db_registration_config` 定义于叶子头 [`"ruvia/db_config.h"`](#api-db-config-h)（本头仍包含之），详细字段与契约见 [4.7](#api-db-config-h)；可插拔缓存存储接口 `db_query_cache_store` 见 [4.8 `"ruvia/db_query_cache_store.h"`](#api-db-query-cache-store-h)。
+`db_transaction_options`、`db_config`、`db_cache_config`、`db_query_cache_registration`、`db_cache_options`、`db_registration_config` 定义于叶子头 [`"ruvia/db_config.h"`](#api-db-config-h)（本头仍包含之），详细字段与契约见 [4.6](#api-db-config-h)；可插拔缓存存储接口 `db_query_cache_store` 见 [4.7 `"ruvia/db_query_cache_store.h"`](#api-db-query-cache-store-h)。
 
-#### 4.2.4 `db_error`
+#### 4.1.4 `db_error`
 
 `class db_error final : public std::system_error`，数据库操作失败的统一异常。
 
@@ -541,7 +528,7 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 });
 ```
 
-#### 4.2.5 参数值 `db_value` 与 `db_mapped_value`
+#### 4.1.5 参数值 `db_value` 与 `db_mapped_value`
 
 **`template <typename t_type> concept db_mapped_value`**：独立于 `db_rows` 拥有文本或字节的映射值类型——原生整数/浮点、`bool`、`std::string`、`ruvia::string`、`ruvia::bytes`、`uuid`、`decimal`、`civil_date`、`utc_seconds` / `utc_milliseconds` / `utc_microseconds`、`RUVIA_ENUM`，以及它们的一维 `std::vector`；`std::optional` 包装（含可空数组元素）保持成立；`std::string_view`、`byte_view`、引用与嵌套数组不满足。ORM 映射结果使用此约束。
 
@@ -565,7 +552,7 @@ co_await ruvia::retry_deadlock(worker, stop, [db, stop]() -> ruvia::task<void> {
 
 **参数包约束**（签名中的 `detail::db_parameter` / `detail::db_parameter_pack`）：一个实参可构造 `db_value`，或是任意拥有型字符字符串（`std::string`、`ruvia::string`）或拥有型字节容器（`ruvia::bytes`、`std::vector<std::byte>`）——命令入口在返回冷任务前同步克隆或零拷贝接管右值，因此参数包调用可直接传临时拥有容器；参数包要求至少一个实参。`std::span`、`std::array`、`std::vector<db_value>` 始终匹配 span 重载。
 
-#### 4.2.6 结果类型
+#### 4.1.6 结果类型
 
 **`class db_field final`**：结果集中的一个字段。
 
@@ -655,7 +642,7 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 | `task<void> close(operation_options operation = {}) &` | 关闭；可重复调用，使用独立期限 |
 | `task<void> close(operation_options = {}) && = delete` | 禁止在临时流上关闭 |
 
-#### 4.2.7 命令面 `db_command_set<surface_type>`
+#### 4.1.7 命令面 `db_command_set<surface_type>`
 
 `template <typename surface_type> class db_command_set`：`db_executor`、`db_transaction`、`db_transaction_operations` 的公共基类（构造函数为 `protected`，不可独立构造）。下表“可复制面”指 `db_executor` 与 `db_transaction_operations`（仅 `const&` 重载可用），“事务本体”指 `db_transaction`（仅 `&` 重载可用）。全部异步入口返回 [`task<T>`](ruvia-core.md#api-operation-scope-h)。
 
@@ -686,7 +673,7 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 
 - **查询契约**：上述构建器入口返回前完成编译与参数拥有化；池路径保留查询缓存，事务路径绕过共享缓存。
 
-#### 4.2.8 `db_executor`
+#### 4.1.8 `db_executor`
 
 `class db_executor final : public db_command_set<db_executor>`：池化执行器，可复制的命令能力。
 
@@ -709,7 +696,7 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 
 另继承 [4.2.7](#api-db-executor-h) 的全部 `const&` 形式 `query` / `execute`。
 
-#### 4.2.9 `db_transaction` 与 `db_transaction_operations`
+#### 4.1.9 `db_transaction` 与 `db_transaction_operations`
 
 `class db_transaction final : public db_command_set<db_transaction>`：拥有一条连接租约。所有操作接受尾参 `operation_options`（SQL 参数与选项不混入同一参数包）。提交或回滚失败、会令整个事务回滚的语句错误均使事务失效；可恢复的语句错误只有在保存点与事务仍有效时才保留租约。连接未被触及时拒绝已停止的操作，不改变事务状态。
 
@@ -773,7 +760,7 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 
 另继承 [4.2.7](#api-db-executor-h) 的全部 `const&` 形式 `query` / `execute`。
 
-#### 4.2.10 `db_query_result_cache`
+#### 4.1.10 `db_query_result_cache`
 
 `class db_query_result_cache final`：由 `db_executor::query_result_cache()` 取得的缓存控制器（作用于已配置的 Redis 或自定义 [`db_query_cache_store`](#api-db-query-cache-store-h)）。
 
@@ -787,7 +774,7 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 
 - **失效时机**：`remove()` 和 `clear()` 返回的任务在执行时才生效。成功返回前，本 Worker 已禁止旧查询向失效条目写入，并等待已开始的相关缓存写入结束后再删除；其他 Worker 或进程各自执行填充。
 
-#### 4.2.11 `db_statement_runner`
+#### 4.1.11 `db_statement_runner`
 
 `class db_statement_runner final`：轻量、非模板的语句执行句柄，由 ORM 单参 [`db_repository<entity_type>`](#api-db-repository-h) 及读写 Builder 跨池化执行器、事务与事务选项视图统一共享（消除对执行器类型的二次模板展开）。
 
@@ -802,7 +789,7 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 | `void require_streamable() const` / `task<db_stream_result> query_stream_prepared(std::string sql, std::vector<db_value> params) const` | 校验并执行池化流式查询；非池化 `db_executor` 目标抛 `std::logic_error` |
 | `template <typename result_type, typename mapper_type> task<result_type> query_mapped(const db_query& query, mapper_type mapper) const`<br>`template <typename result_type, typename mapper_type> task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(const db_query& query, const db_query& count, mapper_type mapper) const` | 执行查询并在宿主操作域内直接运行结果映射器 |
 
-#### 4.2.12 `db_client`（`RUVIA_ENABLE_DATABASE`）
+#### 4.1.12 `db_client`（`RUVIA_ENABLE_DATABASE`）
 
 `class db_client final`：绑定到一个 Ruvia 事件循环的单池独立客户端，是 Worker 资源 `db()` 的独立对应物。
 
@@ -837,7 +824,7 @@ auto rows = co_await db.query("SELECT 1");
 co_await client.shutdown();
 ```
 
-#### 4.2.13 宿主集成自由函数（`use_db` / `bind_db` / `db`）
+#### 4.1.13 宿主集成自由函数（`use_db` / `bind_db` / `db`）
 
 | 声明 | 说明 |
 | --- | --- |
@@ -847,13 +834,13 @@ co_await client.shutdown();
 
 <a id="api-db-migration-h"></a>
 
-### 4.3 `"ruvia/db_migration.h"` —— 启动期迁移
+### 4.2 `"ruvia/db_migration.h"` —— 启动期迁移
 
 源码：[../ruvia-db/include/ruvia/db_migration.h](../ruvia-db/include/ruvia/db_migration.h)
 
 编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`。
 
-#### 4.3.1 定位与使用指引
+#### 4.2.1 定位与使用指引
 
 - **有序迁移**：`db_migrator` 在调用方事件循环上开一条独立连接（不属于任何池，与 `pool_size_per_worker_` 无关），持后端锁（MariaDB `GET_LOCK`、PostgreSQL 会话级咨询锁）串行化并发部署者，按顺序执行未应用的迁移并记入迁移表（默认 `ruvia_schema_migrations`）。
 - **锁作用域**：PostgreSQL 以实际连接的数据库名确定锁键。同一数据库的迁移共用这把锁，即使历史表名不同。从使用表级锁的 1.2.2 升级时，先停止启动旧版迁移，待在途迁移结束后再启动新版迁移。
@@ -879,7 +866,7 @@ auto report = ruvia::db_migrator::run(config, migrations);
 // auto report = co_await migrator.migrate(migrations);
 ```
 
-#### 4.3.2 API 目录
+#### 4.2.2 API 目录
 
 **`enum class db_migration_atomicity : std::uint8_t`**
 
@@ -950,13 +937,13 @@ auto report = ruvia::db_migrator::run(config, migrations);
 
 <a id="api-db-query-h"></a>
 
-### 4.4 `"ruvia/db_query.h"` —— 跨方言 SQL AST 构建器
+### 4.3 `"ruvia/db_query.h"` —— 跨方言 SQL AST 构建器
 
 源码：[../ruvia-db/include/ruvia/db_query.h](../ruvia-db/include/ruvia/db_query.h)
 
 编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`。
 
-#### 4.4.1 定位与使用指引
+#### 4.3.1 定位与使用指引
 
 - **同步 AST**：`db_query` 不连接数据库；每个入口在返回前导入 `db_expr` 实参并复制值、标识符与嵌套查询，源对象之后可销毁。`compile(driver, mode)` 是唯一生成 SQL 与分配参数位置的地方。
 - **执行**：`auto stmt = query.compile(driver); co_await db.query(stmt.sql(), stmt.params());`。外部项目也可把 `db_statement` 交给自己的驱动，`params()` 元素按 `db_value::type()` 读取。
@@ -997,7 +984,7 @@ ins.insert_into("users", {"email", "name"})
     .returning({"id"});
 ```
 
-#### 4.4.2 枚举
+#### 4.3.2 枚举
 
 | 枚举 | 枚举值 |
 | --- | --- |
@@ -1016,7 +1003,7 @@ ins.insert_into("users", {"email", "name"})
 
 排序方向使用 [`order_direction`](#api-entity-storage-h)，行数使用 [`query_row_count`](#api-entity-storage-h)。
 
-#### 4.4.3 选项与值结构
+#### 4.3.3 选项与值结构
 
 | 结构 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -1072,7 +1059,7 @@ ins.insert_into("users", {"email", "name"})
 
 ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 PostgreSQL 目标默认主键、SET 列默认插入的非键列，见 [`db_repository.h`](#api-db-repository-h)。
 
-#### 4.4.4 `db_expression`
+#### 4.3.4 `db_expression`
 
 `class db_expression final`：一个 Query 地址稳定 AST 内的节点句柄，由 `db_expr::expression(query)` 等产生；任何操作在返回冷异步操作后不保留此视图。
 
@@ -1081,7 +1068,7 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 | `db_expression() noexcept = default` | 空句柄 |
 | `bool empty() const noexcept` | 是否为空 |
 
-#### 4.4.5 `db_predicate`
+#### 4.3.5 `db_predicate`
 
 `class db_predicate final`：拥有型条件；构造时复制字面量，可比构造它的字符串活得久。移动后源为空。
 
@@ -1104,7 +1091,7 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 | `friend db_predicate operator\|\|(db_predicate left, const db_predicate& right)` | `OR`；规则同上 |
 | `friend db_predicate operator!(db_predicate value)` | `NOT`；空条件抛 `std::invalid_argument` |
 
-#### 4.4.6 `db_expr`
+#### 4.3.6 `db_expr`
 
 `class db_expr final`：唯一的表达式工厂族。构造时复制字面量与嵌套查询；入口把它导入目标 Query。
 
@@ -1213,7 +1200,7 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 | `template <detail::db_parameter v_type> db_predicate operator>(const db_expr& lhs, v_type&& rhs)` | 同上 |
 | `template <detail::db_parameter v_type> db_predicate operator>=(const db_expr& lhs, v_type&& rhs)` | 同上 |
 
-#### 4.4.7 `db_selection`
+#### 4.3.7 `db_selection`
 
 `struct db_selection final`：`SELECT` / `RETURNING` 的一个投影项，db_query 与 ORM 共用。裸名选择该列；带名表达式渲染 `expression AS name`；db_query 也接受无名表达式（ORM 投影要求名称）。
 
@@ -1235,7 +1222,7 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 | `bool has_expression() const noexcept` | 是否带表达式 |
 | `db_expression expression(db_query& target, std::string_view table = {}, std::string_view alias = {}) const` | 导入表达式；无表达式时返回空句柄 |
 
-#### 4.4.8 `db_tuple`
+#### 4.3.8 `db_tuple`
 
 `class db_tuple final`：行值构造器 `(a, b, ...)`，用于多列比较与 `IN`。
 
@@ -1252,7 +1239,7 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 | `db_predicate is_distinct_from(const db_tuple& rhs) const` / `db_predicate is_not_distinct_from(const db_tuple& rhs) const` | 行值 `IS [NOT] DISTINCT FROM` |
 | `db_predicate in(argument_list<db_tuple> rows) const` / `db_predicate not_in(argument_list<db_tuple> rows) const` | 行值 `[NOT] IN` |
 
-#### 4.4.9 `db_statement`
+#### 4.3.9 `db_statement`
 
 `class db_statement final`：`compile()` 的结果，拥有 SQL 与参数文本。
 
@@ -1270,7 +1257,7 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 | `std::vector<db_value> take_params() && noexcept` | 移出参数列表，源置空 |
 | `bool returns_rows() const noexcept` | 是否返回行集 |
 
-#### 4.4.10 `db_query`
+#### 4.3.10 `db_query`
 
 `class db_query final : public db_query_clauses<db_query>`：同步关系查询 AST（可移植子句定义于零开销 CRTP 混入基类 `db_query_clauses<derived_type>`，与 [`pg_query`](#api-db-pg-h) 唯一共享，本头不含任何 `pg_*` 前置声明或友元）。
 
@@ -1325,13 +1312,13 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 
 <a id="api-db-schema-h"></a>
 
-### 4.5 `"ruvia/db_schema.h"` —— 跨方言 DDL 构建器
+### 4.4 `"ruvia/db_schema.h"` —— 跨方言 DDL 构建器
 
 源码：[../ruvia-db/include/ruvia/db_schema.h](../ruvia-db/include/ruvia/db_schema.h)
 
 编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`。
 
-#### 4.5.1 定位与使用指引
+#### 4.4.1 定位与使用指引
 
 - **显式、版本化、跨方言**：`db_schema` 仅承载 PostgreSQL 与 MariaDB 共同支持的显式 DDL，不连接数据库，也不同步运行中应用的 schema；每个操作同步消费表达式。`compile(id)` 产出 [`db_migration`](#api-db-migration-h) 列表交给 `db_migrator`。
 - **PostgreSQL 专有 DDL 隔离**：枚举、扩展、物化视图、`CONCURRENTLY` 索引、`DEFERRABLE` / `NOT VALID` 约束、`CASCADE` 删除、`UNLOGGED` 表、`ALTER COLUMN TYPE` / `SET NOT NULL`、PL/pgSQL 过程/函数/触发器、表/库选项、显式表锁及 TimescaleDB 扩展全部隔离于 [`"ruvia/db_pg.h"`](#api-db-pg-h)（`pg_schema` / `pg_procedure` / `pg_timescale`）。
@@ -1357,16 +1344,16 @@ auto migrations = schema.compile("0001_users");
 auto report = ruvia::db_migrator::run(config, migrations);
 ```
 
-#### 4.5.2 枚举
+#### 4.4.2 枚举
 
 | 枚举 | 枚举值 |
 | --- | --- |
 | `enum class db_referential_action : std::uint8_t` | `no_action`, `restrict`, `cascade`, `set_null`, `set_default` |
 | `enum class db_constraint_kind : std::uint8_t` | `primary_key`, `unique`, `foreign_key`, `check` |
 
-#### 4.5.3 定义结构
+#### 4.4.3 定义结构
 
-所有 `borrowed_text` / `std::vector<borrowed_text>` 字段借用文本，在入口同步消费；`db_type_definition` 见 [4.4](#api-db-query-h)，`order_direction` 见 [3.1](#api-entity-storage-h)，`db_generated_type`（`none`、`stored`、`virtual_`）见 [`db_entity.h`](#api-db-entity-h)。
+所有 `borrowed_text` / `std::vector<borrowed_text>` 字段借用文本，在入口同步消费；`db_type_definition` 见 [4.3](#api-db-query-h)，`order_direction` 见 [3.1](#api-entity-storage-h)，`db_generated_type`（`none`、`stored`、`virtual_`）见 [`db_entity.h`](#api-db-entity-h)。
 
 | 结构 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -1410,7 +1397,7 @@ auto report = ruvia::db_migrator::run(config, migrations);
 | | `if_not_exists_` | `bool` | `false` | `IF NOT EXISTS` |
 | | `temporary_` | `bool` | `false` | 临时表 |
 
-#### 4.5.4 `db_schema`
+#### 4.4.4 `db_schema`
 
 `class db_schema final : public db_schema_clauses<db_schema>`：跨方言可移植 DDL 批次（可移植 DDL 子句定义于零开销 CRTP 混入基类 `db_schema_clauses<derived_type>`，与 [`pg_schema`](#api-db-pg-h) 唯一共享，本头不含任何 `pg_*` 前置声明或友元）。
 
@@ -1442,13 +1429,13 @@ auto report = ruvia::db_migrator::run(config, migrations);
 
 <a id="api-db-pg-h"></a>
 
-### 4.6 `"ruvia/db_pg.h"` —— PostgreSQL 专有查询、DDL、PL/pgSQL 与 TimescaleDB
+### 4.5 `"ruvia/db_pg.h"` —— PostgreSQL 专有查询、DDL、PL/pgSQL 与 TimescaleDB
 
 源码：[../ruvia-db/include/ruvia/db_pg.h](../ruvia-db/include/ruvia/db_pg.h)
 
 编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`（纯 SQL/DDL 生成，无需运行时连接）。
 
-#### 4.6.1 定位与编译期方言隔离
+#### 4.5.1 定位与编译期方言隔离
 
 - **编译期隔离**：将 PostgreSQL 独占能力从跨方言核心（`db_expr` / `db_query` / `db_schema`）剥离，避免在 MariaDB 路径上误用 PostgreSQL 专有子句、类型或选项；例如 `pg_conflict_options` 在编译期即排除 MariaDB 的 `any_unique_key_`。
 - **自由组合**：`pg_expr` 产出标准 `db_expr` / `db_predicate`，可与可移植运算符及 `pg_query` 子句无缝组合；`pg_query` 包装 `db_query` 并固定编译至 `db_driver::postgresql`（经 `query()` / `take_query()` 交付给执行器或 `pg_schema`）；`pg_schema` 包装 `db_schema`，同时暴露可移植 DDL 与全部 PostgreSQL 独占 DDL；`pg_timescale` 以轻量借用视图组合于宿主 `pg_schema`（`schema.timescale()`，右值宿主 `= delete`）。
@@ -1484,7 +1471,7 @@ schema.timescale().create_hypertable({
 auto migrations = schema.compile("0002_metrics");
 ```
 
-#### 4.6.2 枚举与定义结构
+#### 4.5.2 枚举与定义结构
 
 | 枚举 | 枚举值 |
 | --- | --- |
@@ -1512,7 +1499,7 @@ auto migrations = schema.compile("0002_metrics");
 | `pg_hypertable_options` | `table_`, `time_column_`, `chunk_interval_`, `create_default_indexes_`, `if_not_exists_`, `migrate_data_` | TimescaleDB 超表选项 |
 | `pg_compression_order` / `pg_compression_options` | `enabled_`, `segment_by_`, `order_by_`（含 `column_` / `direction_` / `nulls_`） | TimescaleDB 压缩策略选项 |
 
-#### 4.6.3 `pg_expr`
+#### 4.5.3 `pg_expr`
 
 `class pg_expr final`（不可实例化，全部为静态工厂）：
 
@@ -1544,7 +1531,7 @@ PostgreSQL 16 起，可通过 `db_expr::aggregate` 调用 `any_value`、`json_ag
 
 PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑定整数；第四个实参为文本时，仍按原有 `flags` 重载处理。
 
-#### 4.6.4 `pg_query`
+#### 4.5.4 `pg_query`
 
 `class pg_query final : public db_query_clauses<pg_query>`：可移动、不可拷贝（用 `clone()` 显式复制），可由 `db_query` 构造并通过 `query()`（左值）或 `take_query() &&` 访问底层 `db_query`。
 
@@ -1557,7 +1544,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
   - `delete_using(table, alias = {})` / `delete_using(const db_query& \| const pg_query&, alias)`：`DELETE ... USING`；
   - `db_statement compile(db_parameter_mode mode = db_parameter_mode::bound) const`：固定编译至 `db_driver::postgresql`。
 
-#### 4.6.5 `pg_procedure`、`pg_timescale` 与 `pg_schema`
+#### 4.5.5 `pg_procedure`、`pg_timescale` 与 `pg_schema`
 
 - **`class pg_procedure final`**：结构化 PL/pgSQL 构建器（不可拷贝、可移动构造）。提供 `declare_variable` / `declare_row` / `declare_record`、`assign`、`select_into`（接受 `db_query` 或 `pg_query`）、`execute`、`perform`、`apply(const pg_schema&)`、`begin_if` / `else_if` / `otherwise` / `end_if`、`begin_block` / `catch_sql_state` / `end_block`、`begin_for_query` / `begin_foreach` / `end_loop`、`execute_dynamic`、`lock_table`、`return_value`、`raise_exception` 与 `body()`。
 - **`class pg_timescale final`**：由 `pg_schema::timescale() &` 构造的 TimescaleDB 视图（右值 `pg_schema&&` 均 `= delete`）。提供 `create_hypertable`、`set_chunk_time_interval`、`set_compression`、`add_compression_policy` / `remove_compression_policy`、`add_retention_policy` / `remove_retention_policy`。
@@ -1571,7 +1558,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 
 <a id="api-db-config-h"></a>
 
-### 4.7 `"ruvia/db_config.h"` —— 数据库与查询缓存配置叶子头
+### 4.6 `"ruvia/db_config.h"` —— 数据库与查询缓存配置叶子头
 
 源码：[../ruvia-db/include/ruvia/db_config.h](../ruvia-db/include/ruvia/db_config.h)
 
@@ -1646,7 +1633,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 
 <a id="api-db-query-cache-store-h"></a>
 
-### 4.8 `"ruvia/db_query_cache_store.h"` —— 可插拔数据库查询缓存存储
+### 4.7 `"ruvia/db_query_cache_store.h"` —— 可插拔数据库查询缓存存储
 
 源码：[../ruvia-db/include/ruvia/db_query_cache_store.h](../ruvia-db/include/ruvia/db_query_cache_store.h)
 

@@ -1,7 +1,5 @@
 #include "redis_pool.h"
 
-#include <hiredis/hiredis.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -22,6 +20,7 @@
 #include <vector>
 
 #include <asio/ssl/context.hpp>
+#include <hiredis/hiredis.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 
@@ -139,7 +138,6 @@ struct redis_pool::shared_member final {
         pool_(pool),
         wire_(std::move(wire)),
         operation_timeout_(operation_timeout_value),
-        command_deadline_(operation_timeout_value.constrained_by(pool.command_timeout_)),
         stop_token_(stop_token_value),
         cancellation_(pool.shared_cancellation_target_, cancellation_id_, pool.shared_cancellation_target_->next_operation_id()) {
         next_ = pool_.shared_members_;
@@ -165,6 +163,7 @@ struct redis_pool::shared_member final {
 
     void arm_command_timer() {
         timer_.cancel();
+        command_deadline_ = operation_timeout_.constrained_by(pool_.command_timeout_);
         if (const auto deadline_point = command_deadline_.deadline()) {
             if (*deadline_point <= std::chrono::steady_clock::now()) {
                 pool_.abandon_shared_member(*this, client_abort_reason::timeout);

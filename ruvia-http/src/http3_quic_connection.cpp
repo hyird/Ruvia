@@ -1,7 +1,5 @@
 #include "ruvia/http3_quic_connection.h"
 
-#include <ngtcp2/ngtcp2.h>
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -18,6 +16,8 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include <ngtcp2/ngtcp2.h>
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -703,6 +703,9 @@ http3_quic_status http3_quic_connection::reject_early_data() {
     }
     if (!ngtcp2_conn_get_tls_early_data_rejected2(impl_->connection_.get())) {
         const auto result = ngtcp2_conn_tls_early_data_rejected(impl_->connection_.get());
+        if (result == NGTCP2_ERR_INVALID_STATE) {
+            return http3_quic_status::invalid_state;
+        }
         if (result != 0) {
             impl_->rethrow_if_failed(result);
             return impl_->fail_transport(result).status_;
@@ -787,6 +790,7 @@ http3_quic_status http3_quic_connection::submit_datagram(http_stream_id stream_i
 }
 
 http3_quic_result http3_quic_connection::receive_datagram(const http3_quic_path& path, std::uint32_t ecn, byte_view bytes, quic_timestamp timestamp) {
+    impl_->rethrow_if_failed();
     if (const auto closed = impl_->check_open()) {
         return *closed;
     }
@@ -972,6 +976,7 @@ http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, qui
 }
 
 http3_quic_result http3_quic_connection::expire_timers(quic_timestamp timestamp) {
+    impl_->rethrow_if_failed();
     if (const auto closed = impl_->check_open()) {
         return *closed;
     }
@@ -998,16 +1003,16 @@ void http3_quic_connection::reset_stream(http_stream_id stream_id, http3_error_c
     if (!native_id) {
         return;
     }
+    const int result = ngtcp2_conn_shutdown_stream(impl_->connection_.get(), 0, *native_id, static_cast<std::uint64_t>(error));
+    if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
+        impl_->record_stream_shutdown_error(result);
+        return;
+    }
     try {
         (void)impl_->http3_.shutdown_stream_write(stream_id);
         (void)impl_->http3_.shutdown_stream_read(stream_id);
     } catch (...) {
         impl_->keep_current_failure();
-        return;
-    }
-    const int result = ngtcp2_conn_shutdown_stream(impl_->connection_.get(), 0, *native_id, static_cast<std::uint64_t>(error));
-    if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
-        impl_->record_stream_shutdown_error(result);
     }
 }
 
@@ -1019,15 +1024,15 @@ void http3_quic_connection::reset_send_stream(http_stream_id stream_id, http3_er
     if (!native_id) {
         return;
     }
+    const int result = ngtcp2_conn_shutdown_stream_write(impl_->connection_.get(), 0, *native_id, static_cast<std::uint64_t>(error));
+    if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
+        impl_->record_stream_shutdown_error(result);
+        return;
+    }
     try {
         (void)impl_->http3_.shutdown_stream_write(stream_id);
     } catch (...) {
         impl_->keep_current_failure();
-        return;
-    }
-    const int result = ngtcp2_conn_shutdown_stream_write(impl_->connection_.get(), 0, *native_id, static_cast<std::uint64_t>(error));
-    if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
-        impl_->record_stream_shutdown_error(result);
     }
 }
 

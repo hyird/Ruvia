@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -235,12 +236,12 @@ private:
 
 template <typename controller_type>
 [[nodiscard]] void* create_controller() {
-    return new controller_type();
+    return std::make_unique<controller_type>().release();
 }
 
 template <typename controller_type>
 void destroy_controller(void* controller_value) noexcept {
-    delete static_cast<controller_type*>(controller_value);
+    std::default_delete<controller_type>{}(static_cast<controller_type*>(controller_value));
 }
 
 // The one registrar a controller type contributes, shared by RUVIA_ROUTES_END

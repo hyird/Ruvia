@@ -12,10 +12,12 @@
 #include <utility>
 #include <vector>
 
-#include <asio/io_context.hpp>
-
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
+
+namespace asio {
+class io_context;
+}  // namespace asio
 
 namespace ruvia {
 

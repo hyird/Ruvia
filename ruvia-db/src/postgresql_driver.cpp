@@ -1,7 +1,5 @@
 #include "postgresql_driver.h"
 
-#include <libpq-fe.h>
-
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -20,6 +18,8 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <libpq-fe.h>
 
 #include "db_pool.h"
 #include "ruvia/binary_text_encoding.h"

@@ -2,8 +2,6 @@
 
 #if defined(RUVIA_ENABLE_HTTP3)
 
-#include <ngtcp2/ngtcp2.h>
-
 #include <algorithm>
 #include <chrono>
 #include <coroutine>
@@ -15,6 +13,7 @@
 
 #include <asio/error.hpp>
 #include <asio/ip/udp.hpp>
+#include <ngtcp2/ngtcp2.h>
 
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"

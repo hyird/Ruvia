@@ -348,7 +348,7 @@ enum class http_cache_validator_match : std::uint8_t { none,
 // (RFC 9110 section 8.8.2.2).
 // An explicitly supplied Content-Encoding must match the stored coding stack;
 // its absence in a 304 preserves the stored coding.
-[[nodiscard]] http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers) noexcept;
+[[nodiscard]] http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
 
 // Returns false without mutation when validators, encoding, or Connection
 // syntax do not match. Otherwise atomically replaces eligible stored fields.

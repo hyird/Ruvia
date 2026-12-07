@@ -5,12 +5,11 @@
 #include <system_error>
 
 #if !defined(_WIN32)
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
-
-#include <cerrno>
 #endif
 
 namespace ruvia::detail {

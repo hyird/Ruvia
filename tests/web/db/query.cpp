@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -19,6 +17,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 #include "backend_client_fixture.h"
 #include "ruvia/db_entity.h"

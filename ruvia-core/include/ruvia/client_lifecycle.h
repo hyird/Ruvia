@@ -212,6 +212,24 @@ private:
         if (!lifecycle.loop_.worker().is_current()) {
             throw std::logic_error("client shutdown must run on its bound event loop");
         }
+        struct caller_wait_guard final {
+            client_lifecycle& lifecycle_;
+            bool active_;
+
+            caller_wait_guard(client_lifecycle& lifecycle, bool active) noexcept :
+                lifecycle_(lifecycle),
+                active_(active) {
+                if (active_) {
+                    ++lifecycle_.caller_close_waiters_;
+                }
+            }
+
+            ~caller_wait_guard() {
+                if (active_) {
+                    --lifecycle_.caller_close_waiters_;
+                }
+            }
+        } waiter_guard(lifecycle, mode == shutdown_mode::caller);
         // The coroutine frame retains the client until its cleanup completes.
         lifecycle.start_close();
         while (!lifecycle.close_complete_) {
@@ -279,7 +297,7 @@ private:
         close_complete_ = true;
         phase_.store(client_phase::closed, std::memory_order_release);
         close_signal_.notify();
-        if (close_failure_) {
+        if (close_failure_ && caller_close_waiters_ == 0) {
             loop_.report_failure(close_failure_);
         }
     }
@@ -292,6 +310,7 @@ private:
     bool close_started_{};
     bool close_complete_{};
     std::exception_ptr close_failure_;
+    std::size_t caller_close_waiters_{0};
     std::atomic<client_phase> phase_;
     bool connecting_{};
     // Destroy stop registration first to unlink callbacks before invalidating

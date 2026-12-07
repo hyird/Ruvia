@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -8,6 +6,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include <gtest/gtest.h>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_authority.h"

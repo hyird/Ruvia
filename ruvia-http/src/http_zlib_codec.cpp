@@ -1,5 +1,3 @@
-#include <zlib.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -8,6 +6,8 @@
 #include <string>
 #include <string_view>
 #include <variant>
+
+#include <zlib.h>
 
 #include "http_c_library_memory.h"
 #include "http_compression_codec.h"

@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +14,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http_header.h"
@@ -1097,7 +1097,9 @@ TEST(Ruvia, response_file_setter_keeps_typed_identity_and_validates_before_repla
         EXPECT_TRUE(!file->identity().requires_validation());
     }
 
-    const auto checked = ruvia::http_response_file_identity::checked({11, 22, 33, 44});
+    const auto checked = ruvia::http_response_file_identity::checked({11, 22, 33, 44}, 55);
+    EXPECT_EQ(checked.modified_token(), std::uint64_t{55});
+    EXPECT_NE(checked, ruvia::http_response_file_identity::checked({11, 22, 33, 44}, 56));
     response.file_body(std::filesystem::path("checked-response.bin").native(), 16, 3, 7, checked);
     file = response.file_body();
     EXPECT_TRUE(file.has_value());

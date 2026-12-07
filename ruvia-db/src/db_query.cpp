@@ -1386,11 +1386,11 @@ std::string escape_like_pattern(std::string_view input) {
 }
 
 void db_query::storage_deleter_type::operator()(detail::db_query_storage* storage) const noexcept {
-    delete storage;
+    std::default_delete<detail::db_query_storage>{}(storage);
 }
 
 db_query::db_query() :
-    storage_(new detail::db_query_storage(), storage_deleter_type{}) {}
+    storage_(std::make_unique<detail::db_query_storage>().release(), storage_deleter_type{}) {}
 db_query::db_query(storage_owner_type storage) noexcept :
     storage_(std::move(storage)) {}
 db_query::db_query(db_query&&) noexcept = default;
@@ -1480,7 +1480,7 @@ detail::db_query_storage::db_query_storage(const db_query_storage& source) :
 }
 
 db_query::storage_owner_type db_query::copy_storage(const detail::db_query_storage& source) {
-    return storage_owner_type(new detail::db_query_storage(source), storage_deleter_type{});
+    return storage_owner_type(std::make_unique<detail::db_query_storage>(source).release(), storage_deleter_type{});
 }
 db_query db_query::clone() const {
     return db_query(copy_storage(storage()));

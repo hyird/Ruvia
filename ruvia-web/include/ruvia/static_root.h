@@ -146,6 +146,16 @@ private:
         void operator()(detail::static_root_state* state) const noexcept;
     };
 
+public:
+    struct internal_construct_token final {
+    private:
+        explicit internal_construct_token() = default;
+        friend class detail::static_root_access;
+    };
+
+    explicit static_root(internal_construct_token, std::unique_ptr<detail::static_root_state, state_deleter_type> state) noexcept;
+
+private:
     explicit static_root(std::unique_ptr<detail::static_root_state, state_deleter_type> state) noexcept;
     friend class detail::static_root_access;
 

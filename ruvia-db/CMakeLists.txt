@@ -81,7 +81,6 @@ if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
         include/ruvia/db_query_cache_store.h
         include/ruvia/db_repository.h
         include/ruvia/db_schema.h
-        include/ruvia/db_sql_scan.h
     )
 endif()
 if(RUVIA_ENABLE_REDIS)

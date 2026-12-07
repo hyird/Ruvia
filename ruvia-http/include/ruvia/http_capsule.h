@@ -9,9 +9,10 @@
 #include <memory>
 #include <optional>
 #include <string_view>
-#include <tl/expected.hpp>
 #include <type_traits>
 #include <utility>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"

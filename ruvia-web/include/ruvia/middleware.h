@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -529,22 +530,22 @@ template <middleware middleware_type>
 template <typename middleware_type, typename args_type>
 [[nodiscard]] void* create_middleware(const void* args) {
     if constexpr (std::tuple_size_v<args_type> == 0) {
-        return static_cast<void*>(new middleware_type());
+        return static_cast<void*>(std::make_unique<middleware_type>().release());
     } else {
         return std::apply([](const auto&... values) {
-            return static_cast<void*>(new middleware_type(values...));
+            return static_cast<void*>(std::make_unique<middleware_type>(values...).release());
         }, *static_cast<const args_type*>(args));
     }
 }
 
 template <typename middleware_type>
 void destroy_middleware(void* target) noexcept {
-    delete static_cast<middleware_type*>(target);
+    std::default_delete<middleware_type>{}(static_cast<middleware_type*>(target));
 }
 
 template <typename args_type>
 void release_middleware_args(const void* args) noexcept {
-    delete static_cast<const args_type*>(args);
+    std::default_delete<const args_type>{}(static_cast<const args_type*>(args));
 }
 
 template <typename middleware_type>
@@ -647,8 +648,8 @@ template <middleware middleware_type, typename... args_types>
         return owned_middleware_descriptor(make_middleware_descriptor<middleware_type>(), nullptr);
     } else {
         using args_tuple_type = std::tuple<std::decay_t<args_types>...>;
-        const auto* stored = new args_tuple_type(std::forward<args_types>(args)...);
-        return owned_middleware_descriptor(describe_middleware<middleware_type, args_tuple_type>(stored), &release_middleware_args<args_tuple_type>);
+        auto stored = std::make_unique<args_tuple_type>(std::forward<args_types>(args)...);
+        return owned_middleware_descriptor(describe_middleware<middleware_type, args_tuple_type>(stored.release()), &release_middleware_args<args_tuple_type>);
     }
 }
 

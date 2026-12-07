@@ -7,9 +7,10 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <tl/expected.hpp>
 #include <type_traits>
 #include <utility>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/byte_view.h"
 #include "ruvia/checked_integer.h"

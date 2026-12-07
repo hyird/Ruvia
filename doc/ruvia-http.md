@@ -3011,15 +3011,16 @@ inline void http_assign_native_path(http_native_path_string_type& output, const 
 class http_response_file_identity final {
 public:
     [[nodiscard]] static constexpr http_response_file_identity unchecked() noexcept;
-    [[nodiscard]] static constexpr http_response_file_identity checked(std::array<std::uint64_t, 4> words) noexcept;
+    [[nodiscard]] static constexpr http_response_file_identity checked(std::array<std::uint64_t, 4> words, std::uint64_t modified_token = 0) noexcept;
     [[nodiscard]] constexpr bool requires_validation() const noexcept;
     [[nodiscard]] constexpr const std::array<std::uint64_t, 4>& words() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] constexpr const std::array<std::uint64_t, 4>& words() const&& = delete;
+    [[nodiscard]] constexpr std::uint64_t modified_token() const noexcept;
     friend constexpr bool operator==(const http_response_file_identity&, const http_response_file_identity&) noexcept = default;
 };
 ```
 
-运行时提供的不透明文件身份令牌，表示分帧响应时所依据的文件元数据。本 target 只传递它，不解释；运行时在打开实际文件句柄后据此校验文件未被替换。`unchecked()` 不要求校验（`words()` 全零）；`checked(words)` 携带 4 个 64 位字并要求校验。`requires_validation()` 区分二者。`words() const&` 借用本对象，右值重载删除。`operator==` 逐成员比较。
+运行时提供的不透明文件身份令牌，表示分帧响应时所依据的文件元数据。本 target 只传递它，不解释；运行时在打开实际文件句柄后据此校验文件未被替换。`unchecked()` 不要求校验（`words()` 与 `modified_token()` 全零）；`checked(words, modified_token)` 携带 4 个 64 位字及可选修改时间令牌并要求校验。`requires_validation()` 区分二者。`words() const&` 借用本对象，右值重载删除；`modified_token()` 返回修改时间令牌。`operator==` 逐成员比较。
 
 #### 6.3.3 `class http_response_file_descriptor`
 
@@ -9308,7 +9309,7 @@ public:
 }  // namespace ruvia
 ```
 
-验证分两层：nghttp3 拒绝 RFC 9114 §4.1.2、§4.3.1 的帧层违规（大写名称，伪首部错位、重复或缺失，连接专属字段，TE 非 `trailers`，畸形 Content-Length）；连接再施加 ruvia-http 各 HTTP 版本共享的请求语义（目标语法、`:authority` 与 `Host` 一致、接收方字段规则、Expect、Cookie 合并）。无法表示为 `http_request` 的头是畸形请求，由连接自行以 `H3_MESSAGE_ERROR` 回应（§4.1.2），不会发布该头。构造函数私有，只由 `http3_connection` 创建。
+验证分两层：nghttp3 在应用回调前先行处理并拒绝/过滤 RFC 9114 §4.1.2、§4.3.1 的帧层与常规首部违规边界（大写名称，伪首部错位、重复或缺失，连接专属字段，TE 非 `trailers`，畸形 Content-Length 及无效常规首部字段）；连接再施加 ruvia-http 各 HTTP 版本共享的请求语义（目标语法、`:authority` 与 `Host` 一致、接收方字段规则、Expect、Cookie 合并）。无法表示为 `http_request` 的头是畸形请求，由连接自行以 `H3_MESSAGE_ERROR` 回应（§4.1.2），不会发布该头。构造函数私有，只由 `http3_connection` 创建。
 
 | 成员 | 说明 |
 | --- | --- |

@@ -121,17 +121,17 @@ struct tls_record_state final {
 };
 
 void free_context_policy(void*, void* value, CRYPTO_EX_DATA*, int, long, void*) noexcept {
-    delete static_cast<tls_context_policy*>(value);
+    const std::unique_ptr<tls_context_policy> owner(static_cast<tls_context_policy*>(value));
 }
 
 void free_record_state(void*, void* value, CRYPTO_EX_DATA*, int, long, void*) noexcept {
-    delete static_cast<tls_record_state*>(value);
+    const std::unique_ptr<tls_record_state> owner(static_cast<tls_record_state*>(value));
 }
 
 int copy_record_state(CRYPTO_EX_DATA*, const CRYPTO_EX_DATA*, void** value, int, long, void*) noexcept {
     try {
         if (*value) {
-            *value = new tls_record_state(*static_cast<tls_record_state*>(*value));
+            *value = std::make_unique<tls_record_state>(*static_cast<tls_record_state*>(*value)).release();
         }
         return 1;
     } catch (...) {
@@ -276,10 +276,11 @@ void register_tls_policy_indexes() {
 
 thread_local native_tls_context_scope* native_tls_context_scope::current_ = nullptr;
 
-native_tls_context_scope::native_tls_context_scope(std::string_view host, std::uint64_t record_limit) :
-    host_(host),
+native_tls_context_scope::native_tls_context_scope(borrowed_text host, std::uint64_t record_limit) :
+    host_(host.view()),
     record_limit_(record_limit),
     previous_(current_) {
+    validate_tls_record_limit(record_limit_);
     // 构造通知只安装回调和 ex_data；不查询未初始化的 context 参数或 SSL 状态。
     detail::register_tls_policy_indexes();
     current_ = host_.empty() ? nullptr : this;
@@ -330,8 +331,8 @@ void apply_tls_protocol_policy(SSL_CTX& context, std::uint64_t record_limit) {
     if (SSL_CTX_set_ex_data(&context, context_index, owner.get()) != 1) {
         throw std::bad_alloc();
     }
+    const std::unique_ptr<tls_context_policy> previous_owner(previous);
     auto* policy = owner.release();
-    delete previous;
     install_context_callbacks(context, policy);
     if (SSL_CTX_set_min_proto_version(&context, TLS1_2_VERSION) != 1 || SSL_CTX_set_max_proto_version(&context, 0) != 1) {
         throw std::runtime_error("failed to configure TLS versions");

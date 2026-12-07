@@ -748,11 +748,10 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
         const auto discarded_body = std::move(body_storage);
         const auto discarded_headers = std::move(headers);
     }
+    const auto response_status = response.status();
+    auto response_body = !plan_http_response_body(known_method, response_status).body_suppressed() ? std::move(response).take_body() : std::string{};
     dispatch_response result(std::move(response));
-    // As on the wire: HEAD and content-forbidden statuses carry no body.
-    if (!plan_http_response_body(known_method, response.status()).body_suppressed()) {
-        result.body_ = std::move(response).take_body();
-    }
+    result.body_ = std::move(response_body);
     co_return result;
 }
 

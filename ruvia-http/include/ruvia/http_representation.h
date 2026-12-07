@@ -90,13 +90,13 @@ struct http_etag_preconditions final {
 
 // If-Modified-Since / If-Unmodified-Since: the "<=" comparisons of RFC 9110
 // section 13.1.3 and 13.1.4. A malformed date is ignored.
-[[nodiscard]] bool http_date_not_modified(std::string_view header_value, std::time_t modified_seconds) noexcept;
+[[nodiscard]] bool http_date_not_modified(std::string_view header_value, std::time_t modified_seconds, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
 
-[[nodiscard]] bool http_date_unmodified(std::string_view header_value, std::time_t modified_seconds) noexcept;
+[[nodiscard]] bool http_date_unmodified(std::string_view header_value, std::time_t modified_seconds, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
 
 // Whether an If-Range still authorises a range response. A date validator here
 // must match EXACTLY, unlike If-Modified-Since.
-[[nodiscard]] bool http_if_range_allows(std::string_view header_value, std::string_view etag, std::optional<std::time_t> modified_seconds, bool date_validator_strong) noexcept;
+[[nodiscard]] bool http_if_range_allows(std::string_view header_value, std::string_view etag, std::optional<std::time_t> modified_seconds, bool date_validator_strong, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
 
 // Single-value RFC 9110 §8.8.2 entity-tag validation, comparison, and weakening.
 [[nodiscard]] bool is_valid_http_entity_tag(std::string_view value) noexcept;
@@ -135,6 +135,7 @@ struct http_representation_response_options final {
     // Origin response status before evaluating preconditions or Range.
     http_status_code normal_status_{http_status::ok};
     http_range_request_policy range_policy_{http_range_request_policy::ignore};
+    std::optional<std::time_t> rfc850_date_reference_{};
 };
 
 // An exclusive origin response selection. Owns only status/slicing values;

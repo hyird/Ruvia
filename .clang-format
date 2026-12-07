@@ -38,17 +38,17 @@ PointerAlignment: Left
 IncludeBlocks: Regroup
 SortIncludes: CaseSensitive
 IncludeCategories:
-  - Regex: '^<(asio|openssl)(/|\.hpp>|\.h>)'
-    Priority: 3
+  - Regex: '^<((asio|brotli|gtest|hiredis|nghttp2|nghttp3|ngtcp2|openssl|tl)/|(asio\.hpp|errmsg\.h|libpq-fe\.h|mimalloc\.h|mysql\.h|mysqld_error\.h|zlib\.h|zstd\.h|zstd_errors\.h)>)'
+    Priority: 2
     SortPriority: 3
-  - Regex: '^<.+\.h>'
+  - Regex: '^<[^.]*>'
     Priority: 1
     SortPriority: 1
-  - Regex: '^<'
-    Priority: 2
+  - Regex: '^<.+\.h>'
+    Priority: 1
     SortPriority: 2
   - Regex: '.*'
-    Priority: 4
+    Priority: 3
     SortPriority: 4
 FixNamespaceComments: true
 SpacesBeforeTrailingComments: 2

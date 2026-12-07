@@ -1,5 +1,6 @@
 #ifdef RUVIA_ENABLE_DATABASE
 
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -44,11 +45,11 @@ void* create_db_registry(asio::io_context& io_context, const worker_ref& worker_
         return nullptr;
     }
     void* const redis_raw = lookup_peer != nullptr ? lookup_peer(lookup_context, type_key<redis_registry>()) : nullptr;
-    return new db_registry(io_context, worker_value, std::span<const db_definition>(*definitions), static_cast<redis_registry*>(redis_raw));
+    return std::make_unique<db_registry>(io_context, worker_value, std::span<const db_definition>(*definitions), static_cast<redis_registry*>(redis_raw)).release();
 }
 
 void destroy_db_registry(void* instance) noexcept {
-    delete static_cast<db_registry*>(instance);
+    std::default_delete<db_registry>{}(static_cast<db_registry*>(instance));
 }
 
 bool db_registry_empty(const void* instance) noexcept {

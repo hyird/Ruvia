@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +7,8 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+
+#include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http1_client_response.h"

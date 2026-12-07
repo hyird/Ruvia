@@ -1,7 +1,5 @@
 #include "ruvia/http2_hpack.h"
 
-#include <nghttp2/nghttp2.h>
-
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -12,6 +10,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <nghttp2/nghttp2.h>
 
 #include "http_c_library_memory.h"
 #include "http_field_kind.h"

@@ -247,7 +247,7 @@ http2_connection::http2_connection(http_connection_role role, const http2_connec
     if (options.max_concurrent_streams_ == 0 || options.max_concurrent_streams_ > 65536 || options.initial_window_size_ > 0x7fffffffU || options.max_frame_size_ < http2_default_max_frame_size || options.max_frame_size_ > http2_max_frame_size || options.max_header_list_size_ == 0 || !detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
         throw std::invalid_argument("invalid HTTP/2 local SETTINGS options");
     }
-    impl_.reset(new detail::http2_connection_owner_endpoint(role, options));
+    impl_.reset(detail::http_received_data_target::create<detail::http2_connection_owner_endpoint>(role, options));
     impl_->connection_.begin_connection();
 }
 
@@ -279,12 +279,12 @@ websocket_handshake_validation_result http2_connection::validate_websocket_hands
     return detail::validate_extended_connect_websocket_headers(request, options);
 }
 
-tl::expected<websocket_extended_connect_negotiation, http_response_head_error> http2_connection::submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options) {
+tl::expected<websocket_extended_connect_negotiation, http_response_head_error> http2_connection::submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options, std::optional<std::time_t> generated_date) {
     const auto native_id = detail::try_http2_stream_id(stream_id);
     if (!native_id) {
         return tl::unexpected(http_response_head_error::closed);
     }
-    return impl_->connection_.submit_websocket_handshake(*native_id, request, validation, options);
+    return impl_->connection_.submit_websocket_handshake(*native_id, request, validation, options, generated_date);
 }
 
 http_connection_role http2_connection::role() const noexcept {
@@ -365,12 +365,12 @@ http_request_content_release_status http2_connection::release_request_content(ht
     return impl_->connection_.release_request_content(*native_id);
 }
 
-http_submit_status http2_connection::submit_connect_response_head(http_stream_id stream_id, const http_response& response) {
+http_submit_status http2_connection::submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date) {
     const auto native_id = detail::try_http2_stream_id(stream_id);
     if (!native_id) {
         return http_submit_status::closed;
     }
-    return impl_->connection_.submit_connect_response_head(*native_id, response);
+    return impl_->connection_.submit_connect_response_head(*native_id, response, generated_date);
 }
 
 http_submit_status http2_connection::submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response) {
@@ -381,20 +381,20 @@ http_submit_status http2_connection::submit_interim_response_head(http_stream_id
     return impl_->connection_.submit_interim_response_head(*native_id, response);
 }
 
-tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_connection::submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
+tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_connection::submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date) {
     const auto native_id = detail::try_http2_stream_id(stream_id);
     if (!native_id) {
         return tl::unexpected(http_response_head_error::closed);
     }
-    return impl_->connection_.submit_response_head(*native_id, response, std::move(write_plan));
+    return impl_->connection_.submit_response_head(*native_id, response, std::move(write_plan), generated_date);
 }
 
-tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_connection::submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent) {
+tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_connection::submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent, std::optional<std::time_t> generated_date) {
     const auto native_id = detail::try_http2_stream_id(stream_id);
     if (!native_id) {
         return tl::unexpected(http_response_head_error::closed);
     }
-    return impl_->connection_.submit_streaming_response_head(*native_id, std::move(response), trailer_intent);
+    return impl_->connection_.submit_streaming_response_head(*native_id, std::move(response), trailer_intent, generated_date);
 }
 
 http_finish_status http2_connection::finish_request(http_stream_id stream_id, std::span<const http_header_view> trailers) {

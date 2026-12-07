@@ -134,7 +134,7 @@ struct http1_tunnel_upgrade_commit final {
             throw make_http1_response_head_exception(plan.error());
         }
         http_response_head_buffer head;
-        if (const auto appended = append_http1_response_head(head_response, head, *plan); !appended) {
+        if (const auto appended = append_http1_response_head(head_response, head, *plan, detail::current_http_date_seconds()); !appended) {
             throw make_http1_response_head_exception(appended.error());
         }
         context_access::commit_upgrade(context_value);

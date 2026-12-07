@@ -1,13 +1,13 @@
 #include "http3_control_extension.h"
 
-#include <nghttp3/nghttp3.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string_view>
+
+#include <nghttp3/nghttp3.h>
 
 #include "http_advertisement_payload.h"
 #include "ruvia/byte_view.h"

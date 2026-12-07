@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -10,10 +8,11 @@
 #include <string>
 #include <thread>
 #include <utility>
-#if !defined(_WIN32)
-#include <fcntl.h>
 
+#include <gtest/gtest.h>
+#if !defined(_WIN32)
 #include <cerrno>
+#include <fcntl.h>
 #endif
 
 #include <asio/ip/tcp.hpp>

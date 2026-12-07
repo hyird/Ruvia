@@ -412,7 +412,10 @@ redis_subscription::redis_subscription(detail::redis_subscription_set& subscript
 redis_subscription::~redis_subscription() = default;
 
 void redis_subscription::expire_capability() noexcept {
-    connection_->abort(client_abort_reason::closing);
+    if (connection_) {
+        connection_->abort(client_abort_reason::closing);
+        connection_.reset();
+    }
 }
 
 task<void> redis_subscription::send(std::string_view command, std::span<const std::string_view> names, bool require_names) {
@@ -440,10 +443,14 @@ task<void> redis_subscription::punsubscribe(std::span<const std::string_view> pa
 }
 
 task<std::optional<redis_pubsub_event>> redis_subscription::read(operation_options operation) & {
+    registration_.require_active();
     return registration_.attach(connection_->read(std::move(operation)));
 }
 
 void redis_subscription::abort() noexcept {
+    if (!connection_) {
+        return;
+    }
     if (!connection_->worker().is_current()) {
         std::terminate();
     }

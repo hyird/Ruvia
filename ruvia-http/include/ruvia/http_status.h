@@ -3,6 +3,7 @@
 #include <concepts>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -171,6 +172,13 @@ public:
         return try_from_value(value);
     }
 
+    template <detail::standard_integer integer_type>
+    explicit constexpr http_received_status(integer_type value) :
+        http_received_status(checked_from_value(value)) {}
+
+    explicit constexpr http_received_status(std::string_view digits) :
+        http_received_status(checked_parse(digits)) {}
+
     constexpr http_received_status(http_status_code status) noexcept :
         status_(status),
         value_(status.value()) {}
@@ -188,6 +196,23 @@ public:
     friend constexpr bool operator==(http_received_status, http_received_status) = default;
 
 private:
+    template <detail::standard_integer integer_type>
+    [[nodiscard]] static constexpr http_received_status checked_from_value(integer_type value) {
+        const auto parsed = try_from_value(value);
+        if (!parsed) {
+            throw std::invalid_argument("received HTTP status code must be in 0..999");
+        }
+        return *parsed;
+    }
+
+    [[nodiscard]] static constexpr http_received_status checked_parse(std::string_view digits) {
+        const auto parsed = try_parse(digits);
+        if (!parsed) {
+            throw std::invalid_argument("received HTTP status code must be three ASCII digits");
+        }
+        return *parsed;
+    }
+
     constexpr http_received_status(http_status_code status, std::uint16_t value) noexcept :
         status_(status),
         value_(value) {}

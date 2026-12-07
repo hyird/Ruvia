@@ -882,7 +882,7 @@ std::uint64_t compute_http_cache_age(const http_header_range_view& response_head
     bool date_at_leap_second = false;
     for (const auto field : response_headers) {
         if (!date_value.has_value() && http_ascii_equals_ignore_case(field.name(), "Date")) {
-            date_value = detail::parse_http_cache_date(field.value());
+            date_value = detail::parse_http_cache_date(field.value(), response_time);
             date_at_leap_second = date_value && detail::http_date_uses_leap_second(field.value());
         } else if (!age_seen && http_ascii_equals_ignore_case(field.name(), "Age")) {
             age_seen = true;
@@ -1020,11 +1020,11 @@ struct cache_validator_fields final {
     }
 };
 
-[[nodiscard]] bool is_strong_cache_last_modified(const cache_validator_fields& fields, std::time_t modified, bool modified_at_leap_second) noexcept {
+[[nodiscard]] bool is_strong_cache_last_modified(const cache_validator_fields& fields, std::time_t modified, bool modified_at_leap_second, std::optional<std::time_t> rfc850_reference) noexcept {
     if (fields.date_.status_ != unique_lookup_status::found) {
         return false;
     }
-    const auto date = detail::parse_http_cache_date(fields.date_.value_);
+    const auto date = detail::parse_http_cache_date(fields.date_.value_, rfc850_reference);
     // The date parser represents :60 as the next midnight. The encoded
     // interval from that leap second to a later Date is one second short.
     const auto minimum_encoded_interval = modified_at_leap_second ? 59U : 60U;
@@ -1082,7 +1082,7 @@ void replace_stored_304_fields(editable_http_headers stored_headers, const line_
 
 }  // namespace
 
-http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers) noexcept {
+http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers, std::optional<std::time_t> rfc850_reference) noexcept {
     if (!cache_content_encodings_match(cached_headers, validating_headers)) {
         return http_cache_validator_match::none;
     }
@@ -1111,14 +1111,14 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
         return http_cache_validator_match::none;
     }
     if (validating.modified_.status_ == unique_lookup_status::found) {
-        const auto modified = detail::parse_http_cache_date(cached.modified_.value_);
-        const auto validated = detail::parse_http_cache_date(validating.modified_.value_);
+        const auto modified = detail::parse_http_cache_date(cached.modified_.value_, rfc850_reference);
+        const auto validated = detail::parse_http_cache_date(validating.modified_.value_, rfc850_reference);
         const bool modified_at_leap_second = detail::http_date_uses_leap_second(cached.modified_.value_);
         if (!modified || !validated || *modified != *validated || modified_at_leap_second != detail::http_date_uses_leap_second(validating.modified_.value_)) {
             return http_cache_validator_match::none;
         }
-        const bool strong = is_strong_cache_last_modified(cached, *modified, modified_at_leap_second);
-        if (introducing_etag && (!strong || !is_strong_cache_last_modified(validating, *validated, modified_at_leap_second))) {
+        const bool strong = is_strong_cache_last_modified(cached, *modified, modified_at_leap_second, rfc850_reference);
+        if (introducing_etag && (!strong || !is_strong_cache_last_modified(validating, *validated, modified_at_leap_second, rfc850_reference))) {
             return http_cache_validator_match::none;
         }
         return strong ? http_cache_validator_match::strong : http_cache_validator_match::weak;

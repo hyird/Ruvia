@@ -341,7 +341,7 @@ void client_request_policy::retain_response_cookies(std::string_view request_tar
     if (config_.received_cookies_ == http_client_received_cookie_policy::ignore) {
         return;
     }
-    jar_.apply_response_cookies(request_target, headers);
+    jar_.apply_response_cookies(request_target, headers, std::chrono::system_clock::now());
 }
 
 }  // namespace detail

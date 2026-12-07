@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -15,6 +13,8 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+
+#include <gtest/gtest.h>
 
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http1_client_response.h"
