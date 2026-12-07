@@ -55,6 +55,31 @@ std::optional<ruvia::static_root>& testing_facade_static_root() {
 }
 struct testing_facade_startup_failure_state final {};
 
+template <std::size_t index>
+class testing_facade_startup_state final {
+public:
+    testing_facade_startup_state(std::array<int, 2>& retirement_order, int& retired) noexcept :
+        retirement_order_(&retirement_order),
+        retired_(retired) {}
+
+    testing_facade_startup_state(testing_facade_startup_state&& other) noexcept :
+        retirement_order_(std::exchange(other.retirement_order_, nullptr)),
+        retired_(other.retired_) {}
+    testing_facade_startup_state(const testing_facade_startup_state&) = delete;
+    testing_facade_startup_state& operator=(const testing_facade_startup_state&) = delete;
+    testing_facade_startup_state& operator=(testing_facade_startup_state&&) = delete;
+
+    ~testing_facade_startup_state() {
+        if (retirement_order_ != nullptr) {
+            (*retirement_order_)[index] = ++retired_;
+        }
+    }
+
+private:
+    std::array<int, 2>* retirement_order_;
+    int& retired_;
+};
+
 class testing_facade_startup_error final : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -777,10 +802,18 @@ TEST(Ruvia, testing_facade_applies_app_level_configuration) {
 }
 
 TEST(Ruvia, testing_facade_retains_startup_failure_without_retrying) {
+    int factory_calls = 0;
+    int retired = 0;
+    std::array<int, 2> retirement_order{};
     ruvia::test_app app;
     app.controllers<testing_facade_controller>();
-    int factory_calls = 0;
-    app.use_worker_state<testing_facade_startup_failure_state>([&]() -> testing_facade_startup_failure_state {
+    app.use_worker_state<testing_facade_startup_state<0>>([&retirement_order, &retired] {
+        return testing_facade_startup_state<0>(retirement_order, retired);
+    });
+    app.use_worker_state<testing_facade_startup_state<1>>([&retirement_order, &retired] {
+        return testing_facade_startup_state<1>(retirement_order, retired);
+    });
+    app.use_worker_state<testing_facade_startup_failure_state>([&factory_calls]() -> testing_facade_startup_failure_state {
         if (++factory_calls == 1) {
             throw std::runtime_error("testing facade startup failed");
         }
@@ -798,6 +831,8 @@ TEST(Ruvia, testing_facade_retains_startup_failure_without_retrying) {
         EXPECT_TRUE(threw);
     }
     EXPECT_EQ(factory_calls, 1);
+    EXPECT_EQ(retired, 2);
+    EXPECT_EQ(retirement_order, (std::array{2, 1}));
 
     bool sealed = false;
     try {

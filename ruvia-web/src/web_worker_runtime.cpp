@@ -155,7 +155,7 @@ web_worker_dispatch::web_worker_dispatch(ruvia::worker_runtime& runtime, worker_
     worker_(runtime.worker()),
     runtime_(runtime),
     client_registries_(capabilities.client_registries()),
-    worker_states_(capabilities.worker_states()),
+    capabilities_(capabilities),
     env_(capabilities.app_env()),
     jobs_(jobs),
     stop_token_(stop_token_value) {}
@@ -246,7 +246,7 @@ void web_worker_dispatch::start(job_type job, completion_type completion) {
 ruvia::task<void> web_worker_dispatch::run(job_type job, completion_type completion) {
     std::exception_ptr failure;
     try {
-        web_worker_context context(worker_, client_registries_, &worker_states_, stop_token_, env_);
+        web_worker_context context(worker_, client_registries_, capabilities_.worker_states(), stop_token_, env_);
         co_await job(context);
     } catch (...) {
         failure = std::current_exception();

@@ -159,14 +159,6 @@ public:
     router_state(const router_state&) = delete;
     router_state& operator=(const router_state&) = delete;
 
-    // The last owner releases the state on the router's worker, which is where
-    // the lent worker states were adopted.
-    ~router_state() {
-        if (worker_states_) {
-            worker_states_->shutdown();
-        }
-    }
-
     void require_current() const {
         if (!worker_.is_current()) {
             throw std::logic_error("router operation must run on its owner worker");
@@ -272,12 +264,6 @@ public:
             }
             if (!configuration_.worker_states().empty()) {
                 worker_states_.emplace(configuration_.worker_states());
-                try {
-                    worker_states_->initialize();
-                } catch (...) {
-                    worker_states_.reset();
-                    throw;
-                }
             }
             controllers_ = std::move(controllers);
             plan_ = std::move(plan);
@@ -506,10 +492,11 @@ private:
     compiled_route_plan_ptr_type plan_;
     std::unique_ptr<route_table> table_;
     std::unique_ptr<rate_limiter> limiter_;
-    std::optional<worker_state_registry> worker_states_;
     std::uint64_t adopted_document_root_generation_{0};
     std::unique_ptr<document_root_generation> current_document_root_;
     std::vector<std::unique_ptr<document_root_generation>> retired_document_roots_;
+    // The last owner releases worker states first, on the router's worker.
+    std::optional<worker_state_registry> worker_states_;
 };
 
 }  // namespace ruvia::detail

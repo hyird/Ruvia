@@ -143,7 +143,7 @@ public:
     [[nodiscard]] context_services make_context_services(const stop_token& stop_token);
     context_services make_context_services(stop_token&&) = delete;
     [[nodiscard]] worker_client_registry_view client_registries() noexcept;
-    [[nodiscard]] const worker_state_registry& worker_states() const noexcept;
+    [[nodiscard]] const worker_state_registry* worker_states() const noexcept;
     [[nodiscard]] const env* app_env() const noexcept {
         return options_.env_;
     }
@@ -158,7 +158,8 @@ private:
     worker_capability_slot_list extensions_;
     http_client_worker_services http_client_services_;
     http_client_registry http_clients_;
-    worker_state_registry worker_states_;
+    std::span<const worker_state_definition> worker_state_definitions_;
+    std::optional<worker_state_registry> worker_states_;
     rate_limiter rate_limiter_;
     worker_capability_options options_;
     context_worker_services worker_services_;

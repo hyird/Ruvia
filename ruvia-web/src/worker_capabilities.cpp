@@ -92,7 +92,7 @@ worker_capabilities::worker_capabilities(asio::io_context& io_context, const wor
     extensions_(build_capability_extensions(io_context, worker_, definitions.extensions_)),
     http_client_services_(make_http_client_worker_services(options.http_client_worker_)),
     http_clients_(io_context, worker_, definitions.http_clients_, http_client_services_),
-    worker_states_(definitions.worker_states_),
+    worker_state_definitions_(definitions.worker_states_),
     rate_limiter_(options.default_rate_limit_, options.route_rate_limits_, options.rate_limit_capacity_),
     options_(require_worker_capability_options(std::move(options))),
     worker_services_{
@@ -102,7 +102,6 @@ worker_capabilities::worker_capabilities(asio::io_context& io_context, const wor
         .env_ = options_.env_,
         .max_decoded_body_bytes_ = options_.max_decoded_body_bytes_,
         .request_target_policy_ = options_.request_target_policy_,
-        .states_ = &worker_states_,
         .precompressed_static_files_ = options_.precompressed_static_files_,
         .file_io_timeout_ = options_.file_io_timeout_,
         .connection_failure_ = options_.connection_failure_,
@@ -110,10 +109,14 @@ worker_capabilities::worker_capabilities(asio::io_context& io_context, const wor
     } {
 }
 
-worker_capabilities::~worker_capabilities() = default;
+worker_capabilities::~worker_capabilities() {
+    if (worker_states_) {
+        std::terminate();
+    }
+}
 
 task<void> worker_capabilities::start() {
-    worker_states_.initialize();
+    worker_services_.states_ = &worker_states_.emplace(worker_state_definitions_);
     std::exception_ptr failure;
     try {
         for (auto& slot : extensions_) {
@@ -164,7 +167,8 @@ task<void> worker_capabilities::stop() {
             }
         }
     }
-    worker_states_.shutdown();
+    worker_services_.states_ = nullptr;
+    worker_states_.reset();
     if (failure != nullptr) {
         std::rethrow_exception(failure);
     }
@@ -178,8 +182,8 @@ worker_client_registry_view worker_capabilities::client_registries() noexcept {
     return worker_client_registry_view(http_clients_, extensions_.data(), extensions_.size());
 }
 
-const worker_state_registry& worker_capabilities::worker_states() const noexcept {
-    return worker_states_;
+const worker_state_registry* worker_capabilities::worker_states() const noexcept {
+    return worker_services_.states_;
 }
 
 namespace {

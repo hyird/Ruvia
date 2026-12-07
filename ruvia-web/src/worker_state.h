@@ -1,11 +1,9 @@
 #pragma once
 
 #include <algorithm>
-#include <cstddef>
-#include <exception>
 #include <functional>
+#include <memory>
 #include <span>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -13,16 +11,28 @@
 
 namespace ruvia::detail {
 
-// The per-worker instances. worker_capabilities::start()/stop() initialize and
-// destroy the registry on its worker; a throwing factory fails startup before
-// the worker dispatches callbacks or requests.
+// Factories run on the owning worker before dispatch. A failed factory
+// unwinds the instances already created, on that same worker.
 // Registration order remains the lifetime order (destruction is reversed),
 // while a separate immutable type index gives request-time lookup one
 // allocation-free binary search.
 class worker_state_registry final {
 public:
-    explicit worker_state_registry(std::span<const worker_state_definition> definitions) noexcept :
-        definitions_(definitions) {}
+    explicit worker_state_registry(std::span<const worker_state_definition> definitions) {
+        entries_.reserve(definitions.size());
+        type_index_.reserve(definitions.size());
+        try {
+            for (const auto& definition : definitions) {
+                instance_owner instance(definition.create_instance_(definition.factory_), definition.destroy_instance_);
+                type_index_.push_back({definition.type_key_, instance.get()});
+                entries_.push_back(std::move(instance));
+            }
+            std::ranges::sort(type_index_, std::less<const void*>{}, &type_index_entry_type::type_key_);
+        } catch (...) {
+            destroy_entries();
+            throw;
+        }
+    }
 
     worker_state_registry(const worker_state_registry&) = delete;
     worker_state_registry& operator=(const worker_state_registry&) = delete;
@@ -30,37 +40,7 @@ public:
     worker_state_registry& operator=(worker_state_registry&&) = delete;
 
     ~worker_state_registry() {
-        if (initialized_) {
-            std::terminate();
-        }
-    }
-
-    void initialize() {
-        if (initialized_) {
-            throw std::logic_error("worker state registry is already initialized");
-        }
-        entries_.reserve(definitions_.size());
-        type_index_.reserve(definitions_.size());
-        try {
-            for (const auto& definition : definitions_) {
-                auto* const instance_value = definition.create_instance_(definition.factory_);
-                entries_.push_back(instance_entry_type{instance_value, definition.destroy_instance_});
-                type_index_.push_back(type_index_entry_type{definition.type_key_, instance_value});
-            }
-            std::ranges::sort(type_index_, std::less<const void*>{}, &type_index_entry_type::type_key_);
-        } catch (...) {
-            destroy_entries();
-            throw;
-        }
-        initialized_ = true;
-    }
-
-    void shutdown() noexcept {
-        if (!initialized_) {
-            return;
-        }
         destroy_entries();
-        initialized_ = false;
     }
 
     [[nodiscard]] void* instance(const void* type_key) const noexcept {
@@ -72,10 +52,8 @@ public:
     }
 
 private:
-    struct instance_entry_type final {
-        void* instance_{nullptr};
-        worker_state_definition::destroy_instance_type destroy_{nullptr};
-    };
+    // Borrowed definitions supply a no-op deleter.
+    using instance_owner = std::unique_ptr<void, worker_state_definition::destroy_instance_type>;
 
     struct type_index_entry_type final {
         const void* type_key_{nullptr};
@@ -84,21 +62,13 @@ private:
 
     void destroy_entries() noexcept {
         type_index_.clear();
-        for (std::size_t i = entries_.size(); i > 0; --i) {
-            auto& entry_value = entries_[i - 1];
-            auto* const instance = std::exchange(entry_value.instance_, nullptr);
-            auto* const destroy = std::exchange(entry_value.destroy_, nullptr);
-            if (instance != nullptr && destroy != nullptr) {
-                destroy(instance);
-            }
+        while (!entries_.empty()) {
+            entries_.pop_back();
         }
-        entries_.clear();
     }
 
-    std::span<const worker_state_definition> definitions_;
-    std::vector<instance_entry_type> entries_;
+    std::vector<instance_owner> entries_;
     std::vector<type_index_entry_type> type_index_;
-    bool initialized_{false};
 };
 
 }  // namespace ruvia::detail

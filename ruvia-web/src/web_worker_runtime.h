@@ -42,8 +42,6 @@
 // One server worker's runtime and the endpoint behind its web_worker_ref.
 namespace ruvia::detail {
 
-class worker_state_registry;
-
 // The endpoint behind every web_worker_ref. Core owns admission: posts go
 // through worker_ref::post_payload and accepted jobs start only while that
 // worker accepts and its stop token is clear. Started jobs run in the worker's
@@ -83,7 +81,7 @@ private:
     worker_ref worker_;
     ruvia::worker_runtime& runtime_;
     worker_client_registry_view client_registries_;
-    const worker_state_registry& worker_states_;
+    const worker_capabilities& capabilities_;
     const env* env_;
     task_scope& jobs_;
     const stop_token& stop_token_;
