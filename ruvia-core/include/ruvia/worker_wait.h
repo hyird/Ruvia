@@ -131,15 +131,6 @@ private:
         return true;
     }
 
-    // A stop callback may outlive its wait's completion but never the awaiter
-    // itself (unregistration joins a running callback), so a waiter that is no
-    // longer attached has already completed.
-    void cancel(const awaiter_type* waiter) noexcept {
-        if (waiter_ == waiter) {
-            complete(wait_status::cancelled);
-        }
-    }
-
     awaiter_type* waiter_{nullptr};
 };
 
@@ -255,7 +246,11 @@ public:
         // cancelled receiver. The callback fits the inline storage of
         // move_only_function, so registration cannot fail.
         if (suspended && bounds_.token().stoppable()) {
-            register_cancellation();
+            // Unregistration keeps the waiter and its state alive through the
+            // callback. As with close(), do not request stop under the state lock.
+            bounds_.token().register_callback(stop_registration_, [this] {
+                on_end(wait_status::cancelled);
+            });
         }
         return suspended;
     }
@@ -309,18 +304,6 @@ private:
         if (slot.holds(this)) {
             slot.complete(status);
         }
-    }
-
-    // The callback borrows the awaiter's state_, which outlives the
-    // registration (its teardown waits for a running callback), and takes the
-    // state lock itself: a stop requested from inside that lock -- a payload
-    // move or destructor running under it -- would self-deadlock, exactly as
-    // closing the domain from there would.
-    void register_cancellation() noexcept {
-        bounds_.token().register_callback(stop_registration_, [state_ptr = state_.get(), waiter = this] {
-            auto lock = state_ptr->lock_state();
-            state_ptr->wait_slot().cancel(waiter);
-        });
     }
 
     std::shared_ptr<state_type> state_;

@@ -390,8 +390,9 @@ public:
         // Registered only once the wait really suspends; a stop already
         // requested runs the callback inline and completes the wait.
         if (suspended && bounds_.token().stoppable()) {
+            // Unregistration keeps the waiter alive through the callback.
             bounds_.token().register_callback(stop_registration_, [this] {
-                request_cancellation();
+                on_end(wait_status::cancelled);
             });
         }
         return suspended;
@@ -492,15 +493,6 @@ private:
         auto lock = state_->lock_state();
         if (state_->send_waiters_.remove(*this)) {
             complete_locked({send_status(status), nullptr});
-        }
-    }
-
-    // Unregistration waits for a running callback, so this operation and its
-    // state outlive it.
-    void request_cancellation() noexcept {
-        auto lock = state_->lock_state();
-        if (state_->send_waiters_.remove(*this)) {
-            complete_locked({channel_send_status::cancelled, nullptr});
         }
     }
 
