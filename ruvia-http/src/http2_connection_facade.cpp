@@ -157,7 +157,7 @@ http2_request_head_event http2_request_head_event::from_stream(const detail::htt
     event.has_authority_ = stream.has_authority();
     event.has_host_ = stream.has_host();
     event.has_path_ = stream.has_path();
-    event.has_cookie_ = stream.has_cookie();
+    event.has_cookie_ = !cookie.empty();
     const auto* pending = stream.tunnel().pending();
     event.standard_connect_ = pending != nullptr && pending->form() == detail::http2_connect_form::standard;
 

@@ -132,17 +132,15 @@ bool http3_request_head::validate(http_request_target_policy target_policy) {
                 host_ = index;
                 break;
             case detail::http_field_kind::cookie: {
-                if (value.empty()) {
-                    continue;
-                }
                 if (first_cookie_ == absent) {
+                    if (value.empty()) {
+                        continue;
+                    }
                     if (value.size() > max_http_header_bytes) {
                         return false;
                     }
                     first_cookie_ = index;
-                    continue;
-                }
-                if (!detail::append_binary_cookie_crumb(cookie_, value, true, field_value(first_cookie_))) {
+                } else if (!detail::append_binary_cookie_crumb(cookie_, value, field_value(first_cookie_))) {
                     return false;
                 }
                 continue;

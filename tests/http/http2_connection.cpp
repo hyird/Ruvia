@@ -293,7 +293,17 @@ TEST(Ruvia, http2_public_server_request_view_hides_stream_storage) {
 // empty value is not a cookie-pair and must not leave a leading or trailing
 // separator in the joined field value.
 TEST(Ruvia, http2_public_server_request_joins_cookie_crumbs_without_empty_members) {
-    for (const auto crumbs : {std::array<std::string_view, 3>{"", "a=b", "c=d"}, std::array<std::string_view, 3>{"a=b", "", "c=d"}, std::array<std::string_view, 3>{"a=b", "c=d", ""}}) {
+    struct cookie_case final {
+        std::array<std::string_view, 3> crumbs_;
+        std::optional<std::string_view> expected_;
+    };
+    const std::array cases{
+        cookie_case{{"", "", ""}, std::nullopt},
+        cookie_case{{"", "a=b", "c=d"}, "a=b; c=d"},
+        cookie_case{{"a=b", "", "c=d"}, "a=b; c=d"},
+        cookie_case{{"a=b", "c=d", ""}, "a=b; c=d"},
+    };
+    for (const auto& test_case : cases) {
         auto server = ruvia::http2_connection::server({});
         (void)ruvia::test::drain_output(server);
         std::string block;
@@ -301,7 +311,7 @@ TEST(Ruvia, http2_public_server_request_joins_cookie_crumbs_without_empty_member
         ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
         ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
         ruvia::hpack_encoder::encode_header(block, ":path", "/");
-        for (const auto crumb : crumbs) {
+        for (const auto crumb : test_case.crumbs_) {
             ruvia::hpack_encoder::encode_header(block, "cookie", crumb);
         }
         std::string wire(ruvia::http2_client_preface);
@@ -309,9 +319,9 @@ TEST(Ruvia, http2_public_server_request_joins_cookie_crumbs_without_empty_member
         append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
         EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
         auto head_event = server.next_event();
-        EXPECT_TRUE(head_event && head_event->request_head() != nullptr);
+        ASSERT_TRUE(head_event && head_event->request_head() != nullptr);
         auto request = head_event->request_head()->build_request({});
-        EXPECT_TRUE(request.header("cookie") == std::string_view("a=b; c=d"));
+        EXPECT_EQ(request.header("cookie"), test_case.expected_);
     }
 }
 

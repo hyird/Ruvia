@@ -795,7 +795,6 @@ class http2_stream_state final {
     bool has_authority_ : 1 {false};
     bool has_path_ : 1 {false};
     bool has_host_ : 1 {false};
-    bool has_cookie_ : 1 {false};
     bool regular_header_seen_ : 1 {false};
     bool has_informational_response_ : 1 {false};
     bool completion_counted_ : 1 {false};
@@ -1122,8 +1121,8 @@ public:
     }
     std::string_view request_cookie() const&& = delete;
 
-    [[nodiscard]] bool append_request_cookie_header_value(std::string_view value, bool has_existing_cookie) {
-        return append_binary_cookie_crumb(cookie_, value, has_existing_cookie);
+    [[nodiscard]] bool append_request_cookie_crumb(std::string_view value) {
+        return append_binary_cookie_crumb(cookie_, value);
     }
 
     [[nodiscard]] std::size_t remote_header_count() const noexcept {
@@ -1212,14 +1211,6 @@ public:
 
     [[nodiscard]] std::size_t host_header_index() const noexcept {
         return host_header_index_;
-    }
-
-    [[nodiscard]] bool has_cookie() const noexcept {
-        return has_cookie_;
-    }
-
-    void mark_cookie() noexcept {
-        has_cookie_ = true;
     }
 
     [[nodiscard]] bool regular_header_seen() const noexcept {

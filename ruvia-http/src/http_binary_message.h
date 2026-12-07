@@ -80,32 +80,26 @@ namespace ruvia::detail {
     return !has_authority || !has_host || authority_matches_host(authority, host, http_uri_scheme_default_port(scheme));
 }
 
-// Joins split binary (RFC 9113 §8.2.3, RFC 9114 §4.2.1) Cookie crumbs with "; "
-// within max_http_header_bytes. When `first_crumb` is non-empty and `joined` is
-// still empty, `first_crumb` is materialized before appending the second crumb.
-[[nodiscard]] inline bool append_binary_cookie_crumb(std::string& joined, std::string_view value, bool has_existing_cookie, std::string_view first_crumb = {}) {
+// Join nonempty Cookie crumbs with "; " (RFC 9113 §8.2.3, RFC 9114 §4.2.1).
+// The first crumb can remain borrowed until a second one needs owned storage.
+[[nodiscard]] inline bool append_binary_cookie_crumb(std::string& joined, std::string_view value, std::string_view first_crumb = {}) {
     if (value.empty()) {
         return true;
     }
-    if (value.size() > max_http_header_bytes) {
-        return false;
-    }
-    if (!has_existing_cookie) {
-        reserve_geometric(joined, value.size());
-        joined.append(value.data(), value.size());
-        return true;
-    }
-    constexpr std::string_view cookie_separator = "; ";
     const auto prefix_bytes = joined.empty() ? first_crumb.size() : joined.size();
-    if (prefix_bytes > max_http_header_bytes - cookie_separator.size() || value.size() > max_http_header_bytes - cookie_separator.size() - prefix_bytes) {
+    constexpr std::string_view cookie_separator = "; ";
+    const auto separator_size = prefix_bytes == 0 ? std::size_t{0} : cookie_separator.size();
+    if (prefix_bytes > max_http_header_bytes - separator_size || value.size() > max_http_header_bytes - separator_size - prefix_bytes) {
         return false;
     }
-    reserve_geometric(joined, prefix_bytes + cookie_separator.size() + value.size());
-    if (joined.empty() && !first_crumb.empty()) {
-        joined.append(first_crumb.data(), first_crumb.size());
+    reserve_geometric(joined, prefix_bytes + separator_size + value.size());
+    if (prefix_bytes != 0) {
+        if (joined.empty()) {
+            joined.append(first_crumb);
+        }
+        joined.append(cookie_separator);
     }
-    joined.append(cookie_separator.data(), cookie_separator.size());
-    joined.append(value.data(), value.size());
+    joined.append(value);
     return true;
 }
 

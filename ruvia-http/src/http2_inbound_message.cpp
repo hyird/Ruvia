@@ -486,13 +486,14 @@ void http2_engine::finish_push_promise(const nghttp2_frame& frame, header_block_
     request.scheme_ = scratch.request_scheme();
     request.authority_ = scratch.request_authority();
     request.target_ = scratch.request_path();
-    request.headers_.reserve(scratch.remote_header_count() + static_cast<std::size_t>(scratch.has_cookie()));
+    const auto cookie = scratch.request_cookie();
+    request.headers_.reserve(scratch.remote_header_count() + static_cast<std::size_t>(!cookie.empty()));
     for (std::size_t i = 0; i < scratch.remote_header_count(); ++i) {
         const auto field = scratch.remote_header_at(i);
         request.headers_.emplace_back(field.name_, field.value_);
     }
-    if (scratch.has_cookie()) {
-        request.headers_.emplace_back("cookie", scratch.request_cookie());
+    if (!cookie.empty()) {
+        request.headers_.emplace_back("cookie", cookie);
     }
     stream->take_request_target_from(scratch);
     stream->begin_local_content_forbidden();

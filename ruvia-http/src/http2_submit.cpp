@@ -653,7 +653,7 @@ tl::expected<http2_request_head_event, http2_push_submit_error> http2_engine::su
                 stream->mark_host(stream->remote_header_count());
             }
             if (kind == http_field_kind::cookie) {
-                if (!http2_append_cookie_header_value(*stream, header.value())) {
+                if (!stream->append_request_cookie_crumb(header.value())) {
                     throw std::length_error("HTTP/2 push request cookie is too large");
                 }
             } else {

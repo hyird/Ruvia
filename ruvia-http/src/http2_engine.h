@@ -87,20 +87,6 @@ struct http2_header_decode_context final {
     return is_valid_binary_request_authority(stream.request_scheme(), http2_request_host_field(stream));
 }
 
-[[nodiscard]] inline bool http2_append_cookie_header_value(http2_stream_state& stream, std::string_view value) {
-    // RFC 9113 section 8.2.3 joins cookie-pairs with "; ". An empty crumb is
-    // not a cookie-pair (RFC 6265 section 4.2.1) and would leave a leading or
-    // trailing separator in the joined value, so it contributes nothing.
-    if (value.empty()) {
-        return true;
-    }
-    if (!stream.append_request_cookie_header_value(value, stream.has_cookie())) {
-        return false;
-    }
-    stream.mark_cookie();
-    return true;
-}
-
 [[nodiscard]] inline bool http2_on_decoded_initial_header(http2_header_decode_context& context_value, std::string_view name, std::string_view value, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) {
     if (!context_value.decoded_header_list_size_.add(name, value)) {
         return false;
@@ -178,7 +164,7 @@ struct http2_header_decode_context final {
             stream.mark_host(stream.remote_header_count());
             break;
         case http_field_kind::cookie:
-            return http2_append_cookie_header_value(stream, value);
+            return stream.append_request_cookie_crumb(value);
         case http_field_kind::expect:
             // Expect is an extensible semantic list. Preserve unsupported but
             // syntactically valid members for the Web product's 417 policy.
