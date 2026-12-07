@@ -249,14 +249,12 @@ void validate_db_migrator_options(const db_migrator_options& options, db_driver 
 
 constexpr std::string_view migration_lock_prefix = "ruvia:migrations:";
 
-[[nodiscard]] std::string build_migration_lock_name(const detail::db_config_storage& config, std::string_view table) {
-    // PostgreSQL appends the connected database name on the server.
-    const std::string_view scope = config.driver_ == db_driver::postgresql ? table : std::string_view(config.database_);
+[[nodiscard]] std::string build_mariadb_migration_lock_name(const detail::db_config_storage& config) {
     std::string name;
-    name.reserve(migration_lock_prefix.size() + (!scope.empty() ? scope.size() : config.host_.size() + 1 + 10));
+    name.reserve(migration_lock_prefix.size() + (!config.database_.empty() ? config.database_.size() : config.host_.size() + 1 + 10));
     name.append(migration_lock_prefix);
-    if (!scope.empty()) {
-        name.append(scope);
+    if (!config.database_.empty()) {
+        name.append(config.database_);
     } else {
         name.append(config.host_);
         name.push_back(':');
@@ -385,7 +383,8 @@ public:
         }
         db_migration_report report;
 
-        const auto lock_name = build_migration_lock_name(config, options.table_);
+        const auto mariadb_lock_name = driver == db_driver::mariadb ? build_mariadb_migration_lock_name(config) : std::string{};
+        const auto lock_name = driver == db_driver::mariadb ? std::string_view(mariadb_lock_name) : migration_lock_prefix;
         const detail::db_definition databases[] = {detail::db_definition{std::string(default_capability_alias), std::move(config)}};
         detail::db_registry registry(asio_context(loop), loop.worker(), databases);
         // One bound for the whole run, connection included: its expiry or stop
@@ -421,9 +420,9 @@ public:
             // every case, since both lock flavours end with their session.
             if (failure == nullptr) {
                 if (driver == db_driver::mariadb) {
-                    (void)co_await executor.execute("DO RELEASE_LOCK(?)", std::string_view(lock_name));
+                    (void)co_await executor.execute("DO RELEASE_LOCK(?)", lock_name);
                 } else {
-                    (void)co_await executor.query("SELECT pg_advisory_unlock(hashtextextended($1 || ':' || current_database()::text, 0))", std::string_view(lock_name));
+                    (void)co_await executor.query("SELECT pg_advisory_unlock(hashtextextended($1 || current_database()::text, 0))", lock_name);
                 }
             }
         } catch (...) {
@@ -480,10 +479,9 @@ private:
             return executor.execute(timeout_sql);
         }();
         (void)co_await std::move(set_timeout);
-        // An omitted libpq database can resolve to the same database as an
-        // explicit name. Hash the connected name so both runs take one lock.
-        std::array<db_value, 1> lock_params{db_value{lock_name}};
-        (void)co_await executor.query("SELECT pg_advisory_lock(hashtextextended($1 || ':' || current_database()::text, 0))", std::span<const db_value>(lock_params));
+        // Explicit and default libpq configurations for the same database
+        // must take the same lock.
+        (void)co_await executor.query("SELECT pg_advisory_lock(hashtextextended($1 || current_database()::text, 0))", lock_name);
         (void)co_await executor.execute("RESET lock_timeout");
     }
 

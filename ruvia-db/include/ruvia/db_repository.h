@@ -757,7 +757,7 @@ struct db_map_exists final {
         if (rows.size() != 1) {
             throw conversion_error(conversion_error::code_type::unexpected_row_count, "database exists did not return exactly one row");
         }
-        const auto value = require_db_column(rows.front(), "exists").template as<bool>();
+        const auto value = rows.front()["exists"].template as<bool>();
         if (!value) {
             throw conversion_error(conversion_error::code_type::unexpected_null, "database exists column is NULL");
         }

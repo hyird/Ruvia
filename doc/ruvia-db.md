@@ -596,6 +596,8 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 | `std::size_t size() const noexcept` | 字段数 |
 | `const db_field& operator[](std::size_t index) const& noexcept` | 按下标 |
 | `const db_field& operator[](std::size_t index) const&& = delete` | 禁止临时行 |
+| `const db_field& operator[](std::string_view column) const&` | 按列名取唯一字段。缺列抛 `conversion_error(missing_column)`，重名抛 `conversion_error(invalid_format)` |
+| `const db_field& operator[](std::string_view column) const&& = delete` | 禁止临时行 |
 | `db_field_lookup find(std::string_view column) const& noexcept` | 按列名唯一查找，不抛异常：缺列 `absent`，重名 `repeated`（不择一），`found` 时 `value_` 指向字段 |
 | `db_field_lookup find(std::string_view column) const&& = delete` | 禁止临时行 |
 | `std::span<const std::string> column_names() const& noexcept` | 列名 |
@@ -854,7 +856,7 @@ co_await client.shutdown();
 #### 4.3.1 定位与使用指引
 
 - **有序迁移**：`db_migrator` 在调用方事件循环上开一条独立连接（不属于任何池，与 `pool_size_per_worker_` 无关），持后端锁（MariaDB `GET_LOCK`、PostgreSQL 会话级咨询锁）串行化并发部署者，按顺序执行未应用的迁移并记入迁移表（默认 `ruvia_schema_migrations`）。
-- **锁作用域**：PostgreSQL 以实际连接的数据库名和迁移表名确定锁键；连接同一数据库时，同表迁移串行，不同表的独立计划互不争用此锁。1.2.1 使用数据库级锁；升级时须等旧版迁移结束，再启动新版迁移。
+- **锁作用域**：PostgreSQL 以实际连接的数据库名确定锁键。同一数据库的迁移共用这把锁，即使历史表名不同。从使用表级锁的 1.2.2 升级时，先停止启动旧版迁移，待在途迁移结束后再启动新版迁移。
 - **单语句**：每个 `db_migration::sql()` 恰为一条语句（允许尾随 `;` 及方言空白）。预检不解析含内部分号的例程体；需要多条语句的变更拆成多个迁移。
 - **id**：在 schema 生命周期内标识一次已应用迁移；按迁移表排序规则比较，因此仅大小写不同的 id 直接拒绝。
 - **原子性**：PostgreSQL 默认把迁移与其记录行放在同一事务（`transactional`，受 `transaction_timeout_` 约束）；`CREATE INDEX CONCURRENTLY`、`VACUUM` 等不能在事务块中的语句用 `unwrapped`。MariaDB 的专用迁移会话启用自动提交；DDL 与记录是两条语句，中断可能留下“已应用未记录”，迁移须可重跑（如 `CREATE TABLE IF NOT EXISTS`）。

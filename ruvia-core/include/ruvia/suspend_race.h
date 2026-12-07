@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <coroutine>
 #include <exception>
 #include <optional>
@@ -65,7 +66,8 @@ public:
             return false;
         }
         if (auto* suspended = std::get_if<suspended_type>(&state_)) {
-            state_.template emplace<ready_after_suspend_type>(suspended->continuation_);
+            const auto continuation = suspended->continuation_;
+            state_.template emplace<ready_after_suspend_type>(continuation);
             return true;
         }
         std::terminate();
@@ -123,10 +125,26 @@ private:
     };
 
     struct ready_before_suspend_type final {
+        ready_before_suspend_type() noexcept
+            requires std::is_void_v<t_type>
+        = default;
+
+        explicit ready_before_suspend_type(storage_type&& value) noexcept(std::is_nothrow_move_constructible_v<storage_type>) :
+            value_(std::move(value)) {}
+
         [[no_unique_address]] storage_type value_{};
     };
 
     struct ready_after_suspend_type final {
+        explicit ready_after_suspend_type(std::coroutine_handle<> continuation) noexcept
+            requires std::is_void_v<t_type>
+            :
+            continuation_(continuation) {}
+
+        ready_after_suspend_type(std::coroutine_handle<> continuation, storage_type&& value) noexcept(std::is_nothrow_move_constructible_v<storage_type>) :
+            continuation_(continuation),
+            value_(std::move(value)) {}
+
         std::coroutine_handle<> continuation_;
         [[no_unique_address]] storage_type value_{};
     };
@@ -146,7 +164,7 @@ private:
             state_type& state_;
         } consumed{state_};
         if constexpr (!std::is_void_v<t_type>) {
-            return std::move(value);
+            return t_type(std::move(value));
         }
     }
 

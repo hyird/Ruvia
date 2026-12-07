@@ -303,6 +303,17 @@ db_field_lookup db_row::find(std::string_view column) const& noexcept {
     return result;
 }
 
+const db_field& db_row::operator[](std::string_view column) const& {
+    const auto lookup = find(column);
+    if (lookup.status_ == unique_lookup_status::repeated) {
+        throw conversion_error(conversion_error::code_type::invalid_format, "database result has ambiguous column names");
+    }
+    if (lookup.status_ == unique_lookup_status::absent) {
+        throw conversion_error(conversion_error::code_type::missing_column, "database result has no such column");
+    }
+    return *lookup.value_;
+}
+
 const db_field* db_row::begin() const& noexcept {
     return fields_.data();
 }

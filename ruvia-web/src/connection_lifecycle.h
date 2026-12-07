@@ -204,29 +204,18 @@ public:
             connection_count& count_;
             std::weak_ptr<wait_state> state_;
             ~subscription() {
-                std::vector<std::weak_ptr<wait_state>> retired;
-                for (;;) {
-                    std::size_t needed = 0;
-                    {
-                        std::lock_guard lock(count_.mutex_);
-                        if (retired.capacity() >= count_.waiters_.size()) {
-                            for (std::size_t i = 0; i < count_.waiters_.size();) {
-                                const auto& weak = count_.waiters_[i];
-                                if (weak.expired() || (!weak.owner_before(state_) && !state_.owner_before(weak))) {
-                                    retired.push_back(std::move(count_.waiters_[i]));
-                                    if (i + 1 != count_.waiters_.size()) {
-                                        count_.waiters_[i] = std::move(count_.waiters_.back());
-                                    }
-                                    count_.waiters_.pop_back();
-                                } else {
-                                    ++i;
-                                }
-                            }
+                std::weak_ptr<wait_state> retired;
+                {
+                    std::lock_guard lock(count_.mutex_);
+                    auto& waiters = count_.waiters_;
+                    for (auto& weak : waiters) {
+                        if (!weak.owner_before(state_) && !state_.owner_before(weak)) {
+                            retired.swap(weak);
+                            weak.swap(waiters.back());
+                            waiters.pop_back();
                             break;
                         }
-                        needed = count_.waiters_.size();
                     }
-                    retired.reserve(needed);
                 }
             }
         } registration{*count, state};

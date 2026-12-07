@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <limits>
 #include <optional>
 #include <ratio>
 #include <span>
@@ -57,28 +58,26 @@ namespace detail {
 
 template <typename duration_type>
 [[nodiscard]] constexpr std::optional<std::chrono::sys_time<std::chrono::microseconds>> try_rfc3339_microseconds(std::chrono::sys_time<duration_type> value) noexcept {
+    using microseconds = std::chrono::microseconds;
+    using comparison_rep = std::common_type_t<typename duration_type::rep, microseconds::rep, std::intmax_t>;
     constexpr auto first_day = std::chrono::sys_days{std::chrono::year{0} / std::chrono::January / 1};
     constexpr auto end_day = std::chrono::sys_days{std::chrono::year{10000} / std::chrono::January / 1};
-    if constexpr (std::ratio_less_equal_v<typename duration_type::period, std::chrono::days::period>) {
-        // Divide in the source domain rather than multiplying an extreme count.
-        const auto dp = std::chrono::floor<std::chrono::days>(value);
-        if (dp < first_day || dp >= end_day) {
-            return std::nullopt;
-        }
-    } else {
-        using rep = typename duration_type::rep;
-        constexpr auto min_bound = std::chrono::ceil<duration_type>(first_day);
-        constexpr auto max_bound = std::chrono::floor<duration_type>(end_day);
-        if constexpr (std::is_signed_v<rep>) {
-            const auto dp = std::chrono::duration_cast<std::chrono::duration<long double, std::chrono::days::period>>(value.time_since_epoch());
-            if (dp.count() < static_cast<long double>(first_day.time_since_epoch().count()) || dp.count() >= static_cast<long double>(end_day.time_since_epoch().count())) {
-                return std::nullopt;
-            }
-        } else if (value < min_bound || value >= max_bound) {
+    constexpr auto first_us = microseconds(first_day.time_since_epoch()).count();
+    constexpr auto last_us = microseconds(end_day.time_since_epoch()).count() - 1;
+    constexpr auto tick_us = std::ratio_divide<typename duration_type::period, microseconds::period>::num;
+    const auto ticks = static_cast<comparison_rep>(value.time_since_epoch().count());
+
+    // Accepted source ticks are whole microseconds. Truncating the negative
+    // lower bound rounds it up, and truncating the positive upper bound rounds it down.
+    if constexpr (!std::numeric_limits<comparison_rep>::is_specialized || std::numeric_limits<comparison_rep>::is_signed) {
+        if (ticks < static_cast<comparison_rep>(first_us / tick_us)) {
             return std::nullopt;
         }
     }
-    return std::chrono::floor<std::chrono::microseconds>(value);
+    if (ticks > static_cast<comparison_rep>(last_us / tick_us)) {
+        return std::nullopt;
+    }
+    return std::chrono::sys_time<microseconds>(value);
 }
 
 }  // namespace detail

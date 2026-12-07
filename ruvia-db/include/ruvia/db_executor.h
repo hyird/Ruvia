@@ -650,6 +650,8 @@ public:
     [[nodiscard]] std::size_t size() const noexcept;
     [[nodiscard]] const db_field& operator[](std::size_t index) const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] const db_field& operator[](std::size_t index) const&& = delete;
+    [[nodiscard]] const db_field& operator[](std::string_view column) const& RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] const db_field& operator[](std::string_view column) const&& = delete;
     [[nodiscard]] db_field_lookup find(std::string_view column) const& noexcept RUVIA_LIFETIMEBOUND;
     db_field_lookup find(std::string_view column) const&& = delete;
     [[nodiscard]] std::span<const std::string> column_names() const& noexcept RUVIA_LIFETIMEBOUND;
@@ -1270,24 +1272,11 @@ task<result_type> map_db_query(task<db_rows> query, mapper_type mapper) {
     co_return mapper(std::move(rows));
 }
 
-// The named column of a single-column mapper result; a missing or repeated
-// name is a result-shape error.
-[[nodiscard]] inline const db_field& require_db_column(const db_row& row RUVIA_LIFETIMEBOUND, std::string_view column) {
-    const auto lookup = row.find(column);
-    if (lookup.status_ == unique_lookup_status::repeated) {
-        throw conversion_error(conversion_error::code_type::invalid_format, "database result has ambiguous column names");
-    }
-    if (lookup.status_ == unique_lookup_status::absent) {
-        throw conversion_error(conversion_error::code_type::missing_column, "database result has no such column");
-    }
-    return *lookup.value_;
-}
-
 inline std::uint64_t db_count_value(const db_rows& rows) {
     if (rows.size() != 1) {
         throw conversion_error(conversion_error::code_type::unexpected_row_count, "database count did not return exactly one row");
     }
-    const auto count = require_db_column(rows.front(), "count").as<std::uint64_t>();
+    const auto count = rows.front()["count"].as<std::uint64_t>();
     if (!count) {
         throw conversion_error(conversion_error::code_type::unexpected_null, "database count column is NULL");
     }
