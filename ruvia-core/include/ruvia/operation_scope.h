@@ -112,11 +112,10 @@ private:
     void check_worker() const;
     [[nodiscard]] bool on_bound_worker() const noexcept;
     void close_scope(bool destroying) noexcept;
-    void retire_cold_operations() noexcept;
     void expire_for_join() noexcept;
     void expire_capabilities() noexcept;
     void finish_retirement_if_idle() noexcept;
-    void link(detail::task_frame_header& operation) noexcept;
+    void link(detail::task_frame_header& operation, detail::task_frame_header* previous = nullptr) noexcept;
     void unlink(detail::task_frame_header& operation) noexcept;
 
     detail::task_frame_header* head_{nullptr};

@@ -10,8 +10,8 @@
 
 namespace ruvia {
 
-// Keeps a reentrant join from publishing retirement during frame/capability
-// cleanup. Its stack header acts as a sentinel in the intrusive list.
+// The stack header blocks reentrant retirement and is a stable cursor while
+// cold-frame cleanup can unlink any of its neighbors.
 struct operation_scope::drain_guard final {
     explicit drain_guard(operation_scope& scope) noexcept {
         scope.link(sentinel_);
@@ -100,24 +100,25 @@ operation_scope::join_operation operation_scope::close_and_join() & noexcept {
     return join_operation(*this);
 }
 
-void operation_scope::retire_cold_operations() noexcept {
+void operation_scope::expire_for_join() noexcept {
+    drain_guard drain(*this);
+    active_ = false;
+    auto& cursor = drain.sentinel_;
     for (;;) {
-        auto* operation = head_;
+        auto* operation = cursor.next_;
         while (operation != nullptr && operation->phase_ != detail::task_frame_header::scope_phase::cold) {
             operation = operation->next_;
         }
         if (operation == nullptr) {
             return;
         }
+        if (auto* previous = operation->previous_; previous != &cursor) {
+            // A sealed scope cannot insert new cold frames ahead of the cursor.
+            unlink(cursor);
+            link(cursor, previous);
+        }
         operation->retire_from_scope();
-        // Cleanup may remove sibling cold frames; search the live chain again.
     }
-}
-
-void operation_scope::expire_for_join() noexcept {
-    drain_guard drain(*this);
-    active_ = false;
-    retire_cold_operations();
 }
 
 void operation_scope::expire_capabilities() noexcept {
@@ -271,13 +272,15 @@ void capability_link::expire() noexcept {
     }
 }
 
-void operation_scope::link(detail::task_frame_header& operation) noexcept {
+void operation_scope::link(detail::task_frame_header& operation, detail::task_frame_header* previous) noexcept {
+    auto& next = previous == nullptr ? head_ : previous->next_;
     operation.scope_ = this;
-    operation.next_ = head_;
-    if (head_ != nullptr) {
-        head_->previous_ = &operation;
+    operation.previous_ = previous;
+    operation.next_ = next;
+    if (next != nullptr) {
+        next->previous_ = &operation;
     }
-    head_ = &operation;
+    next = &operation;
 }
 
 void operation_scope::unlink(detail::task_frame_header& operation) noexcept {

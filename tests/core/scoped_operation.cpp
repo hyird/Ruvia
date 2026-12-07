@@ -842,15 +842,23 @@ TEST(Ruvia, scoped_operation_seal_retires_capabilities_when_last_operation_finis
         auto last_status = ruvia::sleep_status::elapsed;
         ruvia::task_scope first(worker);
         ruvia::task_scope last(worker);
+        payload_counter cold_resource;
+        auto oldest = scope.attach(cold_with_payload(tracked_payload(1024, 'o', &cold_resource)));
         first.spawn(scope.attach([](ruvia::worker_signal& completion) -> ruvia::task<void> {
             co_await completion.wait();
         }(signal)));
+        auto sibling = std::make_unique<ruvia::task<void>>(scope.attach(cold_with_payload(tracked_payload(1024, 's', &cold_resource))));
+        auto newest = scope.attach(cold_with_task_drop(task_drop_input(cold_resource, sibling)));
         last.spawn(scope.attach([](const ruvia::worker_ref& target, ruvia::stop_token token, frame_lease lease, ruvia::sleep_status& status) -> ruvia::task<void> {
             static_cast<void>(lease);
             status = co_await ruvia::sleep_for(target, std::chrono::hours(1), std::move(token));
         }(worker, stop.token(), frame_lease(lease_active), last_status)));
 
         scope.seal();
+        EXPECT_FALSE(oldest.valid());
+        EXPECT_FALSE(newest.valid());
+        EXPECT_EQ(sibling, nullptr);
+        EXPECT_EQ(cold_resource.live_bytes(), 0U);
         capability.use();
         signal.notify();
         co_await first.join();
@@ -1608,7 +1616,7 @@ TEST(Ruvia, scoped_operation_scope_drain_allows_reentrant_join_after_all_frames_
     loops.join();
 }
 
-TEST(Ruvia, scoped_operation_join_rescans_after_frame_cleanup_drops_a_sibling) {
+TEST(Ruvia, scoped_operation_join_retires_cold_frames_when_cleanup_drops_a_sibling) {
     using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     payload_counter resource;
