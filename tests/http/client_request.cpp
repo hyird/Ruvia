@@ -1641,6 +1641,27 @@ TEST(Ruvia, http1_streaming_request_rejects_forbidden_trailer_without_mutating_b
     EXPECT_TRUE(writer.plan_finish(finish_value).has_value());
 }
 
+TEST(Ruvia, http1_streaming_request_finishes_with_a_full_aliased_trailer_section) {
+    constexpr std::string_view name = "X-End";
+    constexpr std::string_view prefix = "0\r\nX-End: ";
+    constexpr std::string_view suffix = "\r\n\r\n";
+    constexpr auto value_size = ruvia::max_http_header_bytes - name.size() - std::string_view(": ").size() - suffix.size();
+    std::string buffer(prefix.size() + value_size + suffix.size(), 'v');
+    auto writer = chunked_request_writer();
+    const std::array too_large{ruvia::http_header_view{name, std::string_view(buffer).substr(0, value_size + 1)}};
+    const auto rejected = writer.plan_finish(buffer, too_large);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ruvia::http1_request_content_write_error::header_too_large);
+    EXPECT_EQ(buffer.find_first_not_of('v'), std::string::npos);
+
+    const std::array exact{ruvia::http_header_view{name, std::string_view(buffer).substr(0, value_size)}};
+    const auto planned = writer.plan_finish(buffer, exact);
+    ASSERT_TRUE(planned.has_value());
+    EXPECT_EQ(*planned, std::string(prefix) + std::string(value_size, 'v') + std::string(suffix));
+    writer.commit_finish();
+    EXPECT_TRUE(writer.finished());
+}
+
 TEST(Ruvia, http1_streaming_request_finish_accepts_trailers_borrowed_from_output) {
     enum class alias_kind : std::uint8_t { name,
         value,

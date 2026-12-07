@@ -36,6 +36,7 @@
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_content_codec.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_message.h"
@@ -797,20 +798,21 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                 upload.output_.acknowledge_chunk();
                 continue;
             }
-            auto section_budget = http_trailer_section_budget();
-            (void)section_budget.add(http1_last_chunk_prefix.size());
+            // finish() admitted these owned fields against the trailer section budget.
+            auto required_bytes = http1_last_chunk_prefix.size() + http1_trailer_section_terminator.size();
             for (const auto& field : upload.trailers_) {
-                (void)section_budget.add_field(field.name(), field.value());
+                required_bytes += field.name().size() + field.value().size() + http_field_line_overhead;
             }
-            const inline_http_header_views trailers(upload.trailers_);
             // Keep the last-chunk line and small trailer sections in this
             // operation; larger trailer sections allocate only their exact wire size.
             constexpr std::size_t inline_ending_bytes = 256;
             std::array<char, inline_ending_bytes> inline_ending;
             http_io_buffer scratch;
-            const auto required_bytes = section_budget.bytes();
             const auto finish_buffer = required_bytes <= inline_ending.size() ? std::span<char>(inline_ending.data(), required_bytes) : scratch.prepare(required_bytes);
-            const auto ending = writer.plan_finish(finish_buffer, trailers.view());
+            const auto ending = [&] {
+                const inline_http_header_views trailers(upload.trailers_);
+                return writer.plan_finish(finish_buffer, trailers.view());
+            }();
             if (!ending) {
                 throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP upload trailer or final length rejected");
             }

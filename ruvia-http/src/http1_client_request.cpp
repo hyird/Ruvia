@@ -551,9 +551,8 @@ bool analyze_http1_client_request_fields(std::span<const http_header_view> heade
 namespace ruvia {
 namespace {
 
-[[nodiscard]] char* write_chunked_trailers(char* output, std::span<const http_header_view> trailers) noexcept {
+[[nodiscard]] char* write_request_trailer_section(char* output, std::span<const http_header_view> trailers) noexcept {
     detail::http_raw_wire_sink sink(output);
-    sink.append(http1_last_chunk_prefix);
     for (const auto& field : trailers) {
         detail::emit_http1_field_line(sink, field.name(), field.value());
     }
@@ -633,24 +632,24 @@ tl::expected<std::string_view, error_type> http1_request_content_writer::plan_fi
     if (length_ && !trailers.empty()) {
         return tl::unexpected(error_type::trailers_require_chunked);
     }
-    // The last-chunk line shares the section budget, which keeps the whole
-    // encoded ending within the bounded wire snapshot.
     auto section = http_trailer_section_budget();
-    (void)section.add(http1_last_chunk_prefix.size());
     for (const auto& field : trailers) {
         if (const auto status = detail::charge_http_request_trailer_field(section, field.name(), field.value()); status != http_request_trailer_status::accepted) {
             return tl::unexpected(status == http_request_trailer_status::section_too_large ? error_type::header_too_large : error_type::invalid_trailer);
         }
     }
-    const auto required = length_ ? std::size_t{0} : section.bytes();
+    const auto required = length_ ? std::size_t{0} : http1_last_chunk_prefix.size() + section.bytes();
     if (buffer.size() < required) {
         return tl::unexpected(error_type::output_too_small);
     }
     if (!length_) {
         const auto output = buffer.first(required);
-        detail::write_http_wire(output, detail::http_wire_inputs_overlap(std::string_view(output.data(), output.size()), trailers), [trailers](char* destination) noexcept {
-            return write_chunked_trailers(destination, trailers);
+        const auto fields_output = output.subspan(http1_last_chunk_prefix.size());
+        detail::write_http_wire(fields_output, detail::http_wire_inputs_overlap(std::string_view(fields_output.data(), fields_output.size()), trailers), [trailers](char* destination) noexcept {
+            return write_request_trailer_section(destination, trailers);
         });
+        // Trailer inputs may borrow the last-chunk prefix's output bytes.
+        std::ranges::copy(http1_last_chunk_prefix, output.begin());
     }
     finishing_ = true;
     return required ? std::string_view(buffer.data(), required) : std::string_view{};

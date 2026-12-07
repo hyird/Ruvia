@@ -2566,6 +2566,8 @@ TEST(Ruvia, http_client_connect_failure_message_is_utf8) {
 }
 
 TEST(Ruvia, http_client_upload_exchange_owns_chunks_and_trailers_and_drives_continue) {
+    constexpr std::string_view trailer_name = "X-End";
+    constexpr auto max_trailer_value = ruvia::max_http_header_bytes - trailer_name.size() - std::string_view(": \r\n\r\n").size();
     for (const auto mode : {upload_peer::mode_type::chunked, upload_peer::mode_type::known_length, upload_peer::mode_type::continue_, upload_peer::mode_type::continue_timeout}) {
         decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
@@ -2597,7 +2599,10 @@ TEST(Ruvia, http_client_upload_exchange_owns_chunks_and_trailers_and_drives_cont
             auto second = exchange_value.body().write("def");
             input.assign("xxx");
             std::string trailer_value{"retained"};
-            const std::array<ruvia::http_header_view, 1> fields_value{{{"X-End", trailer_value}}};
+            if (mode == upload_peer::mode_type::chunked) {
+                trailer_value.resize(max_trailer_value, 'v');
+            }
+            const std::array fields_value{ruvia::http_header_view{trailer_name, trailer_value}};
             auto ending = exchange_value.body().finish(known ? std::span<const ruvia::http_header_view>{} : std::span<const ruvia::http_header_view>(fields_value));
             trailer_value.assign("changed");
             auto receiving = exchange_value.response();
@@ -2668,7 +2673,15 @@ TEST(Ruvia, http_client_upload_exchange_owns_chunks_and_trailers_and_drives_cont
             }
             co_await peer.wait();
             EXPECT_EQ(peer.body_, "abcdef");
-            EXPECT_TRUE(peer.trailers_.field("x-end") == (known ? std::nullopt : std::optional<std::string_view>("retained")));
+            const auto received_trailer = peer.trailers_.field(trailer_name);
+            if (mode == upload_peer::mode_type::chunked) {
+                const auto value = received_trailer.value_or("");
+                EXPECT_EQ(value.size(), max_trailer_value);
+                EXPECT_TRUE(value.starts_with("retained"));
+                EXPECT_EQ(value.find_first_not_of('v', std::string_view("retained").size()), std::string_view::npos);
+            } else {
+                EXPECT_EQ(received_trailer, known ? std::nullopt : std::optional<std::string_view>("retained"));
+            }
             EXPECT_TRUE((peer.head_.find("Expect: 100-continue") != std::string::npos) == expect_continue);
             co_await client.shutdown();
         };

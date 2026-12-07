@@ -7311,7 +7311,7 @@ public:
 | `plan_chunk(payload)` | 规划一个载荷分段。定长内容的 `prefix()` / `suffix()` 为空；chunked 且载荷非空时 `prefix()` 为十六进制 chunk-size 行、`suffix()` 为 CRLF；chunked 的空载荷不产生分帧（零长度 chunk 会结束正文）。载荷在 `commit_chunk()` 之前保持借用。 |
 | 删除的 `plan_chunk` 重载 | 拒绝右值临时拥有型连续范围（`std::string`、`std::vector<char>`、`std::array<char, N>` 等）与 `std::initializer_list<char>`：`payload()` 借用输入，临时对象会在写出前销毁。左值与借用范围（`std::span`、`std::string_view`）照常绑定。 |
 | `commit_chunk()` | 传输已消费规划的 chunk 后提交，累计载荷字节。没有待提交 chunk、已停止或已完成时抛 `std::logic_error`。 |
-| `plan_finish(buffer, trailers = {})` | 规划结束分段并返回指向 `buffer` 的视图：chunked 时为 `0\r\n`、Trailer 字段行与结束空行；定长内容返回空视图，仍须成功 `commit_finish()`。Trailer 名与值可以借用 `buffer`。失败时 `buffer` 不变。 |
+| `plan_finish(buffer, trailers = {})` | 规划结束分段并返回指向 `buffer` 的视图：chunked 时为 `0\r\n`、Trailer 字段行与结束空行；Trailer 预算不计 `0\r\n`。定长内容返回空视图，仍须成功 `commit_finish()`。Trailer 名与值可以借用 `buffer`。失败时 `buffer` 不变。 |
 | `commit_finish()` | 结束分段已发送后提交，写出器进入完成状态。没有待提交结束分段、已停止或已完成时抛 `std::logic_error`。 |
 | `finished()` | 是否已成功 `commit_finish()`。 |
 | `committed_payload_bytes()` | 已提交的载荷字节数。 |
