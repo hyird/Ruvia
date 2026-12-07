@@ -16,7 +16,6 @@
 // RFC 8441 / RFC 9220 Extended CONNECT path.
 namespace ruvia::detail {
 
-[[nodiscard]] bool append_websocket_extension_list(std::string_view value, bool& has_extension) noexcept;
 [[nodiscard]] std::string_view choose_websocket_subprotocol(const websocket_subprotocol_set& offered, std::span<const std::string_view> supported) noexcept;
 [[nodiscard]] std::string_view choose_websocket_subprotocol(const http_request& request, std::span<const std::string_view> supported) noexcept;
 void validate_websocket_response_header(const http_header_view& header);

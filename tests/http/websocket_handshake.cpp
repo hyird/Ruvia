@@ -588,7 +588,8 @@ TEST(Ruvia, ws_rfc7692_server_preserves_offer_order_across_extension_fields) {
         for (const std::string_view separator : {", ", "\r\nSec-WebSocket-Extensions: "}) {
             std::string wire_request(valid_handshake());
             wire_request.resize(wire_request.size() - 2);
-            wire_request.append("Sec-WebSocket-Extensions: ").append(preferred).append(separator).append(fallback).append("\r\n\r\n");
+            // A valid extension list may contain a deflate offer whose window is unsupported.
+            wire_request.append("Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=7, ").append(preferred).append(separator).append(fallback).append("\r\n\r\n");
             SCOPED_TRACE(wire_request);
             ASSERT_TRUE(accepts_request(wire_request));
             const auto request = parse_request(wire_request);

@@ -143,32 +143,28 @@ std::optional<permessage_deflate_params> parse_permessage_deflate_params(std::st
 namespace ruvia::detail {
 namespace {
 
-// Server role: an offered client_max_window_bits, with or without a value, is
-// accepted but never echoed in the response.
-[[nodiscard]] inline std::optional<websocket_compression> websocket_parse_deflate_offer(std::string_view offer, bool context_takeover) noexcept {
-    const auto params = parse_permessage_deflate_params(offer);
-    if (!params.has_value()) {
-        return std::nullopt;
-    }
-    websocket_compression accepted{.enabled_ = true, .server_max_window_bits_ = params->server_max_window_bits_};
-    if (context_takeover) {
-        accepted.server_no_context_takeover_ = params->server_no_context_takeover_;
-        accepted.client_no_context_takeover_ = params->client_no_context_takeover_;
-    }
-    return accepted;
-}
+struct websocket_deflate_offer_selection final {
+    bool context_takeover_;
+    websocket_compression compression_{};
 
-[[nodiscard]] inline websocket_compression websocket_scan_deflate_offers(std::string_view offers, bool context_takeover) noexcept {
-    std::optional<websocket_compression> accepted;
-    http_visit_comma_separated_quoted_field_items(offers, [&accepted, context_takeover](std::string_view offer) noexcept {
-        if (offer.empty()) {
-            return true;
+    void consider(std::string_view offer) noexcept {
+        if (compression_.enabled_) {
+            return;
         }
-        accepted = websocket_parse_deflate_offer(offer, context_takeover);
-        return !accepted.has_value();
-    });
-    return accepted.value_or((websocket_compression{}));
-}
+        const auto params = parse_permessage_deflate_params(offer);
+        if (!params) {
+            return;
+        }
+        // An offered client_max_window_bits is accepted but not echoed.
+        compression_ = {.enabled_ = true, .server_max_window_bits_ = params->server_max_window_bits_};
+        if (context_takeover_) {
+            compression_.server_no_context_takeover_ = params->server_no_context_takeover_;
+            compression_.client_no_context_takeover_ = params->client_no_context_takeover_;
+        }
+    }
+};
+
+[[nodiscard]] bool append_websocket_extension_list(std::string_view value, bool& has_extension, websocket_deflate_offer_selection* selection = nullptr) noexcept;
 
 }  // namespace
 
@@ -182,17 +178,11 @@ namespace {
     // one comma-joined list. Scan every line in order, validating the whole
     // extension list while honoring the first acceptable permessage-deflate offer.
     bool has_extension = false;
-    websocket_compression negotiated{};
-    const bool valid = http_request_access::visit_known_headers(request, http_field_kind::sec_websocket_extensions, [&has_extension, &negotiated, &config](std::string_view value) noexcept {
-        if (!append_websocket_extension_list(value, has_extension)) {
-            return false;
-        }
-        if (!negotiated.enabled_) {
-            negotiated = websocket_scan_deflate_offers(value, config.context_takeover_);
-        }
-        return true;
+    websocket_deflate_offer_selection selection{.context_takeover_ = config.context_takeover_};
+    const bool valid = http_request_access::visit_known_headers(request, http_field_kind::sec_websocket_extensions, [&has_extension, &selection](std::string_view value) noexcept {
+        return append_websocket_extension_list(value, has_extension, &selection);
     });
-    return valid && has_extension ? negotiated : (websocket_compression{});
+    return valid && has_extension ? selection.compression_ : websocket_compression{};
 }
 }  // namespace ruvia::detail
 
@@ -253,9 +243,7 @@ void skip_websocket_extension_ows(std::string_view value, std::size_t& cursor_va
     return decoded_any;
 }
 
-}  // namespace
-
-bool append_websocket_extension_list(std::string_view value, bool& has_extension) noexcept {
+bool append_websocket_extension_list(std::string_view value, bool& has_extension, websocket_deflate_offer_selection* selection) noexcept {
     std::size_t cursor_value = 0;
     while (true) {
         skip_websocket_extension_ows(value, cursor_value);
@@ -268,6 +256,7 @@ bool append_websocket_extension_list(std::string_view value, bool& has_extension
         if (cursor_value == value.size()) {
             return true;
         }
+        const auto start = cursor_value;
         if (!consume_websocket_extension_token(value, cursor_value)) {
             return false;
         }
@@ -275,10 +264,13 @@ bool append_websocket_extension_list(std::string_view value, bool& has_extension
 
         while (true) {
             skip_websocket_extension_ows(value, cursor_value);
-            if (cursor_value == value.size()) {
-                return true;
-            }
-            if (value[cursor_value] == ',') {
+            if (cursor_value == value.size() || value[cursor_value] == ',') {
+                if (selection != nullptr) {
+                    selection->consider(value.substr(start, cursor_value - start));
+                }
+                if (cursor_value == value.size()) {
+                    return true;
+                }
                 ++cursor_value;
                 break;
             }
@@ -309,6 +301,8 @@ bool append_websocket_extension_list(std::string_view value, bool& has_extension
         }
     }
 }
+
+}  // namespace
 
 std::string_view choose_websocket_subprotocol(const websocket_subprotocol_set& offered, std::span<const std::string_view> supported) noexcept {
     websocket_subprotocol_set configured;
