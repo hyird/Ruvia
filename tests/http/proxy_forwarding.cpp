@@ -168,11 +168,17 @@ TEST(RuviaHttpPublicApi, proxy_asterisk_form_applies_only_to_options_with_no_pat
 }
 
 TEST(RuviaHttpPublicApi, proxy_preserves_path_and_query_delimiters_when_forwarding_absolute_targets) {
-    constexpr std::array cases{
-        std::pair<std::string_view, std::string_view>{"http://example.test:8080?next=/status?brief", "/?next=/status?brief"},
-        std::pair<std::string_view, std::string_view>{"http://example.test:8080/report%3Ffinal?next=%2Fsummary", "/report%3Ffinal?next=%2Fsummary"},
+    struct target_case final {
+        std::string_view received_;
+        std::string_view expected_;
+        bool adds_path_;
     };
-    for (const auto& [received, expected] : cases) {
+    constexpr target_case cases[]{
+        {"http://example.test:8080?next=/status?brief", "/?next=/status?brief", true},
+        {"http://example.test:8080/report%3Ffinal?next=%2Fsummary", "/report%3Ffinal?next=%2Fsummary", false},
+        {"http://example.test:8080/report?", "/report?", false},
+    };
+    for (const auto& [received, expected, adds_path] : cases) {
         SCOPED_TRACE(received);
         std::string in_place(received);
         EXPECT_EQ(ruvia::normalize_http_proxy_request_target("GET", in_place, in_place), expected);
@@ -180,8 +186,14 @@ TEST(RuviaHttpPublicApi, proxy_preserves_path_and_query_delimiters_when_forwardi
         wire.append(received).append(" HTTP/1.1\r\nHost: example.test:8080\r\n\r\n");
         ruvia::http1_server_request_parser proxy;
         ASSERT_TRUE(proxy.parse(wire).holds<ruvia::decode_complete>());
-        std::string storage;
+        std::string storage = "unchanged";
         const auto target = ruvia::normalize_http_proxy_request_target(proxy.request(), storage);
+        if (adds_path) {
+            EXPECT_EQ(target.data(), storage.data());
+        } else {
+            EXPECT_EQ(target.data(), proxy.request().path().data());
+            EXPECT_EQ(storage, "unchanged");
+        }
         std::array<char, 512> output;
         const auto forwarded = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "example.test", .port_ = 8080}),
             {.method_ = proxy.request().method(), .target_ = target, .field_source_ = ruvia::http_request_field_source::forwarded}, output);

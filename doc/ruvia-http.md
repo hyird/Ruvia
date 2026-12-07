@@ -4137,6 +4137,7 @@ namespace ruvia {
 - 文本重载：absolute-form（`scheme://authority...`，scheme 合法且 authority 非空）转为 origin-form，路径为空时补 `/`；`OPTIONS` 且路径和查询都未指定时转为 `*`。空目标、`/` 开头、`*`、`CONNECT` 方法以及其他形式原样保留。字符串方法先经 `classify_http_method` 分类。
 - `http_request` 重载：authority-form 请求返回 `authority()`；否则返回 `path()` 并保留查询。两种重载均保留显式的空查询分隔符 `?`（RFC 3986 §6.2.3）。
 - 返回拥有型字符串；可能因分配抛出 `std::bad_alloc`。
+- 带 `storage` 参数的重载返回借用视图。路径和查询已相邻时直接借用输入，不修改 `storage`；需要补 `/` 或重新拼接时借用 `storage`。对应存储失效后不得继续使用视图。
 
 #### 8.3.2 `Max-Forwards`
 

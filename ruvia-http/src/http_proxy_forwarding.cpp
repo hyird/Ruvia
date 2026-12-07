@@ -78,12 +78,15 @@ std::string_view normalize_http_proxy_request_target(const http_request& request
     if (query.empty() && !target.ends_with('?')) {
         return path;
     }
-    if (request.target_form() == http_request_target_form::origin &&
-        target.size() == path.size() + 1U + query.size() &&
-        target.starts_with(path) &&
-        target[path.size()] == '?' &&
-        target.ends_with(query)) {
-        return target;
+    // Parsed targets normally store the path, '?' and query together. Check
+    // view provenance without comparing all the bytes. A synthesized "/" for
+    // an absolute target with no path is not part of that target's storage.
+    if (query.size() < target.size() && path.size() < target.size() - query.size()) {
+        const auto suffix = target.substr(target.size() - query.size() - path.size() - 1);
+        if (suffix.data() == path.data() && suffix[path.size()] == '?' &&
+            (query.empty() || query.data() == suffix.data() + path.size() + 1)) {
+            return suffix;
+        }
     }
     return compose_proxy_target_with_query(path, query, storage);
 }
