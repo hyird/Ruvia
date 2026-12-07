@@ -35,6 +35,7 @@
 #endif
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/http_content_codec.h"
+#include "ruvia/http_cookie.h"
 #include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_range.h"
@@ -425,6 +426,36 @@ TEST(Ruvia, connect_udp_rejects_an_oversized_encoded_port_without_allocating) {
     }();
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ruvia::http_connect_udp_error::invalid_target);
+}
+
+TEST(Ruvia, cookie_request_pair_with_one_short_aliased_input_needs_no_allocation) {
+    std::string header;
+    header.reserve(1024);
+    const std::string value(300, 'v');
+    {
+        const allocation_scope scope(0);
+        ruvia::append_cookie_request_pair(header, std::string_view(header.data(), 1), value);
+    }
+    EXPECT_EQ(header, std::string("\0=", 2) + value);
+}
+
+TEST(Ruvia, cookie_request_pair_preserves_both_long_aliased_inputs_on_failure_and_retry) {
+    const std::string name(300, 'n');
+    const std::string value(300, 'v');
+    std::string output = value + name;
+    output.resize(name.size() + 1 + value.size());
+    const auto before = output;
+    const std::string_view borrowed_name(output.data() + value.size(), name.size());
+    const std::string_view borrowed_value(output.data(), value.size());
+    const auto write_with_failure = [&] {
+        const allocation_scope scope(0);
+        (void)ruvia::write_cookie_request_pair(output.data(), borrowed_name, borrowed_value);
+    };
+    EXPECT_THROW(write_with_failure(), std::bad_alloc);
+    ASSERT_EQ(output, before);
+
+    (void)ruvia::write_cookie_request_pair(output.data(), borrowed_name, borrowed_value);
+    EXPECT_EQ(output, name + "=" + value);
 }
 
 TEST(Ruvia, multipart_range_slicer_can_retry_after_an_allocation_failure) {

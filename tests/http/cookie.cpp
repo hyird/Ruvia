@@ -7,7 +7,6 @@
 #include <exception>
 #include <initializer_list>
 #include <limits>
-#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -392,22 +391,6 @@ TEST(Ruvia, cookie_request_pair_preserves_aliased_inputs_and_terminators) {
     EXPECT_EQ(growing, expected);
 }
 
-TEST(Ruvia, cookie_request_pair_preserves_contents_when_allocations_are_rejected) {
-    {
-        std::string header;
-        header.reserve(1024);
-        const std::string value(300, 'v');
-        const auto expected = std::string("\0=", 2) + value;
-        try {
-            ruvia::append_cookie_request_pair(header, std::string_view(header.data(), 1), value);
-        } catch (const std::bad_alloc&) {
-            ASSERT_TRUE(header.empty());
-            ruvia::append_cookie_request_pair(header, std::string_view(header.data(), 1), value);
-        }
-        EXPECT_EQ(std::string_view(header), std::string_view(expected));
-    }
-}
-
 TEST(Ruvia, cookie_request_pair_snapshots_only_overlapping_inputs) {
     for (const bool alias_name : {false, true}) {
         for (const auto aliased_size : {3U, 300U}) {
@@ -425,25 +408,6 @@ TEST(Ruvia, cookie_request_pair_snapshots_only_overlapping_inputs) {
             EXPECT_EQ(output, expected);
         }
     }
-}
-
-TEST(Ruvia, cookie_request_pair_preserves_both_long_aliased_inputs_on_failure_and_retry) {
-    const std::string name(300, 'n');
-    const std::string value(300, 'v');
-    std::string output = value + name;
-    output.resize(name.size() + 1 + value.size());
-    const auto original = output;
-    const std::string_view borrowed_name(output.data() + value.size(), name.size());
-    const std::string_view borrowed_value(output.data(), value.size());
-
-    try {
-        (void)ruvia::write_cookie_request_pair(output.data(), borrowed_name, borrowed_value);
-    } catch (const std::bad_alloc&) {
-        ASSERT_EQ(output, original);
-        (void)ruvia::write_cookie_request_pair(output.data(), borrowed_name, borrowed_value);
-    }
-
-    EXPECT_EQ(output, name + "=" + value);
 }
 
 TEST(Ruvia, cookie_plan_serialization_emits_fields_without_attributes) {
