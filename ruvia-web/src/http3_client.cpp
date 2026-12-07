@@ -1229,8 +1229,11 @@ public:
         co_return true;
     }
     task<bool> finish_upload(stream& item, const http_client_request_storage& request) {
-        const inline_http_header_views trailers(request.upload() != nullptr ? std::span<const http_header>(request.upload()->trailers_) : std::span<const http_header>{});
-        require_accepted(quic_->http3().finish_request(*item.id_, trailers.view()));
+        {
+            const auto* upload = request.upload();
+            const inline_http_header_views trailers(upload != nullptr ? std::span<const http_header>(upload->trailers_) : std::span<const http_header>{});
+            require_accepted(quic_->http3().finish_request(*item.id_, trailers.view()));
+        }
         item.request_end_submitted_ = true;
         co_await flush_stream(item);
         co_return true;

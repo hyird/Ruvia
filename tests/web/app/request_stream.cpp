@@ -510,10 +510,12 @@ ruvia::task<void> exercise(ruvia::http_client_ref client, ruvia::http_protocol_v
         EXPECT_EQ(response.header("x-early-data").value_or(""), "no") << label;
     }
     {
-        auto exchange = co_await client.post("/upload-trailer").header("trailer", "x-upload-checksum").upload({});
+        auto exchange = co_await client.post("/upload-trailer").header("trailer", "x-upload-checksum, x-upload-extra").upload({});
         co_await exchange.body().write("uploaded:");
         co_await exchange.body().write("content");
-        const std::array fields{ruvia::http_header_view{"x-upload-checksum", "verified"}};
+        std::array<ruvia::http_header_view, 12> fields;
+        fields.fill({"x-upload-extra", "retained"});
+        fields.front() = {"x-upload-checksum", "verified"};
         co_await exchange.body().finish(fields);
         auto response = co_await exchange.response();
         EXPECT_EQ(response.status(), ruvia::http_status::ok) << label;
@@ -527,7 +529,7 @@ ruvia::task<void> exercise(ruvia::http_client_ref client, ruvia::http_protocol_v
             }
         }
         EXPECT_EQ(response.header("x-upload-checksum").value_or(""), "verified") << label;
-        EXPECT_EQ(response.header("x-upload-trailers").value_or(""), "1") << label;
+        EXPECT_EQ(response.header("x-upload-trailers").value_or(""), std::to_string(fields.size())) << label;
         const auto content = co_await response.collect_body();
         EXPECT_EQ(content.text(), "uploaded:content") << label;
     }

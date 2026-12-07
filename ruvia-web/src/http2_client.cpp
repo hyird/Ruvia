@@ -256,6 +256,14 @@ void http2_client_session::submit_reset(http_stream_id stream_id, http2_error_co
     }
 }
 
+http_finish_status http2_client_session::submit_request_finish(http_stream_id stream_id, std::span<const http_header> trailers) {
+    if (trailers.empty()) {
+        return connection_->finish_request(stream_id);
+    }
+    const inline_http_header_views views(trailers);
+    return connection_->finish_request(stream_id, views.view());
+}
+
 bool http2_client_session::output_flushed() const noexcept {
     return !writing_ && connection_.has_value() && !connection_->wants_write();
 }
@@ -1213,8 +1221,7 @@ task<bool> http_client_connection::finish_http2_upload(const http_client_request
     if (request.is_tunnel()) {
         finished = co_await http2_.send_data(stream.stream_id_, {}, http2_end_stream::end_stream, 0, stopped, &stream.tunnel_end_submitted_);
     } else {
-        const inline_http_header_views trailers(request.upload()->trailers_);
-        finished = co_await http2_.finish_request(stream.stream_id_, trailers.view(), stopped);
+        finished = co_await http2_.finish_request(stream.stream_id_, request.upload()->trailers_, stopped);
     }
     if (finished == http2_client_data_status::rejected) {
         stream.error_ = make_error_code(http_client_errc::invalid_request);
