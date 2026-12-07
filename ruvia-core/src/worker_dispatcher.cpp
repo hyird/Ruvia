@@ -651,7 +651,7 @@ void worker_dispatcher::detach_context() noexcept {
 
     // Worker timer activity is serialized with detachment. Destroy any
     // remaining closures outside the mutex without invoking them.
-    stop_timers(timer_stop_delivery::discard);
+    stop_timers(timer_cancel_delivery::discard);
     if (external_runner_.exchange(false, std::memory_order_acq_rel)) {
         unregister_external_runner(this);
     }

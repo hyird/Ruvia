@@ -30,7 +30,7 @@ namespace ruvia {
 // worker.
 void worker_timer_cancellation::cancel() const noexcept {
     if (dispatcher_ != nullptr && generation_ != 0) {
-        dispatcher_->request_timer_cancellation(slot_, generation_, true);
+        dispatcher_->request_timer_cancellation(slot_, generation_, detail::worker_dispatcher::timer_cancel_delivery::notify_cancelled);
     }
 }
 
@@ -60,7 +60,8 @@ void worker_timer_registration::unregister(bool notify) noexcept {
             return;
         }
     }
-    dispatcher->request_timer_cancellation(slot, generation, notify);
+    using delivery = detail::worker_dispatcher::timer_cancel_delivery;
+    dispatcher->request_timer_cancellation(slot, generation, notify ? delivery::notify_cancelled : delivery::discard);
 }
 
 bool worker_timer_registration::registered() const noexcept {
@@ -289,7 +290,7 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     return true;
 }
 
-void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64_t generation, bool notify) noexcept {
+void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64_t generation, timer_cancel_delivery delivery) noexcept {
     if (current_worker_dispatcher() != this) {
         bool post_remote = false;
         {
@@ -314,11 +315,8 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
                 // expires after that restart. The handler already runs fresh on
                 // the worker, exactly like fire_timers(), so it delivers the
                 // completion inline instead of posting a second hop.
-                asio::post(io_context_, [self = shared_from_this(), slot, generation, notify] {
-                    auto completion = self->take_timer(slot, generation);
-                    if (notify && completion) {
-                        completion(worker_timer_status::cancelled);
-                    }
+                asio::post(io_context_, [self = shared_from_this(), slot, generation, delivery] {
+                    self->complete_timer_cancellation(slot, generation, delivery);
                 });
             } catch (...) {
                 report_unhandled_failure("worker_timer_cancellation", std::current_exception());
@@ -329,8 +327,8 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
             return;
         }
     }
-    if (!notify) {
-        static_cast<void>(take_timer(slot, generation));
+    if (delivery == timer_cancel_delivery::discard) {
+        complete_timer_cancellation(slot, generation, delivery);
         return;
     }
     if (!has_occupied_timer(slot, generation)) {
@@ -347,11 +345,15 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
     // slot extraction lets a subsequent registration.cancel() or destruction on
     // this worker withdraw the callback before the posted turn runs.
     defer_or_terminate([self = shared_from_this(), slot, generation] {
-        auto completion = self->take_timer(slot, generation);
-        if (completion) {
-            completion(worker_timer_status::cancelled);
-        }
+        self->complete_timer_cancellation(slot, generation, timer_cancel_delivery::notify_cancelled);
     });
+}
+
+void worker_dispatcher::complete_timer_cancellation(std::size_t slot, std::uint64_t generation, timer_cancel_delivery delivery) {
+    auto completion = take_timer(slot, generation);
+    if (delivery == timer_cancel_delivery::notify_cancelled && completion) {
+        completion(worker_timer_status::cancelled);
+    }
 }
 
 void worker_dispatcher::place_timer_entry(std::size_t index, const timer_entry& entry) noexcept {
@@ -433,8 +435,8 @@ move_only_function<void(worker_timer_status)> worker_dispatcher::take_timer(std:
     return release_timer_slot(slot_index);
 }
 
-void worker_dispatcher::stop_timers(timer_stop_delivery delivery) noexcept {
-    const bool notify = delivery == timer_stop_delivery::notify_cancelled;
+void worker_dispatcher::stop_timers(timer_cancel_delivery delivery) noexcept {
+    const bool notify = delivery == timer_cancel_delivery::notify_cancelled;
     if (timers_stopping_.exchange(true, std::memory_order_acq_rel) && notify) {
         return;
     }

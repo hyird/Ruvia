@@ -120,16 +120,16 @@ public:
     // without running it, once the execution context is detached.
     [[nodiscard]] bool when_idle(move_only_function<void()> callback);
     [[nodiscard]] bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status)> completion);
-    // From any thread. A notified cancellation of a still-live timer delivers
-    // `cancelled` inline from the handler a foreign thread posts, or deferred
-    // when the caller is already running on this worker.
-    void request_timer_cancellation(std::size_t slot, std::uint64_t generation, bool notify) noexcept;
-    enum class timer_stop_delivery : std::uint8_t {
+    enum class timer_cancel_delivery : std::uint8_t {
         notify_cancelled,
         discard,
     };
+    // From any thread. A notified cancellation of a still-live timer delivers
+    // `cancelled` inline from the handler a foreign thread posts, or deferred
+    // when the caller is already running on this worker.
+    void request_timer_cancellation(std::size_t slot, std::uint64_t generation, timer_cancel_delivery delivery) noexcept;
     // On the worker, or after detachment has serialized its timer activity.
-    void stop_timers(timer_stop_delivery delivery = timer_stop_delivery::notify_cancelled) noexcept;
+    void stop_timers(timer_cancel_delivery delivery = timer_cancel_delivery::notify_cancelled) noexcept;
     // Runs the owned/attached io_context with a thread-local worker identity so
     // worker-affine hot paths do not lock merely to prove their current worker.
     // External owners that run an attached context directly retain the safe
@@ -233,6 +233,7 @@ private:
     // Removes a live timer from the queue and hands back its completion; empty
     // when the timer already expired or was cancelled.
     [[nodiscard]] move_only_function<void(worker_timer_status)> take_timer(std::size_t slot, std::uint64_t generation) noexcept;
+    void complete_timer_cancellation(std::size_t slot, std::uint64_t generation, timer_cancel_delivery delivery);
 
     asio::io_context& io_context_;
     std::optional<asio::steady_timer> timer_;
