@@ -294,6 +294,18 @@ TEST(RuviaHttpPublicApi, cors_policy_trims_origin_ows_normalizes_default_ports_a
         .allow_credentials_ = true,
     });
     EXPECT_TRUE(suffix_policy.allows_origin("https://api.example.com"));
+    EXPECT_FALSE(suffix_policy.allows_origin("https://api.example.com:443"));
+    EXPECT_FALSE(suffix_policy.allows_origin("https://api.example.com:0443"));
+    EXPECT_FALSE(suffix_policy.allows_origin("https://api.example.com:8443"));
+    EXPECT_FALSE(suffix_policy.allows_origin("https://a\".example.com"));
+
+    const ruvia::http_cors_policy exact_policy(ruvia::http_cors_policy_options{
+        .allowed_origins_ = {"null", "https://[::1]:8443", "https://a\".example.com"},
+    });
+    EXPECT_TRUE(exact_policy.allows_origin("null"));
+    EXPECT_TRUE(exact_policy.allows_origin("https://[::1]:8443"));
+    EXPECT_TRUE(exact_policy.allows_origin("https://a\".example.com"));
+    EXPECT_FALSE(exact_policy.allows_origin("https://[0::1]:8443"));
 
     ruvia::http_response matched_res;
     EXPECT_TRUE(suffix_policy.rewrite_response_headers(" \thttps://api.example.com\t ", matched_res));

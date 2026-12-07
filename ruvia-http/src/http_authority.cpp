@@ -223,63 +223,60 @@ using detail::parse_ipv4_address;
 
 }  // namespace
 
-bool is_valid_http_serialized_origin(std::string_view value) noexcept {
+std::optional<detail::http_serialized_origin> detail::parse_http_serialized_origin(std::string_view value) noexcept {
     const auto scheme_end = value.find("://");
     const auto scheme = value.substr(0, scheme_end);
     if (scheme_end == std::string_view::npos || !is_valid_serialized_origin_scheme(scheme)) {
-        return false;
+        return std::nullopt;
     }
 
     const auto authority = value.substr(scheme_end + 3);
     if (authority.empty()) {
-        return false;
+        return std::nullopt;
     }
 
-    std::string_view host;
+    std::string_view domain;
     std::string_view port;
     bool has_port = false;
     if (authority.front() == '[') {
         const auto close = authority.find(']');
-        if (close == std::string_view::npos || close == 1) {
-            return false;
+        if (close == std::string_view::npos || close == 1 || !is_valid_serialized_origin_ipv6(authority.substr(1, close - 1))) {
+            return std::nullopt;
         }
-        host = authority.substr(1, close - 1);
         const auto remainder = authority.substr(close + 1);
         if (!remainder.empty()) {
             if (remainder.front() != ':') {
-                return false;
+                return std::nullopt;
             }
             has_port = true;
             port = remainder.substr(1);
         }
-        if (!is_valid_serialized_origin_ipv6(host)) {
-            return false;
-        }
     } else {
         const auto port_separator = authority.find(':');
-        if (port_separator == std::string_view::npos) {
-            host = authority;
-        } else {
-            if (authority.find(':', port_separator + 1) != std::string_view::npos) {
-                return false;
+        const auto host = authority.substr(0, port_separator);
+        if (!parse_ipv4_address(host)) {
+            if (!is_valid_serialized_origin_domain(host)) {
+                return std::nullopt;
             }
-            host = authority.substr(0, port_separator);
+            domain = host;
+        }
+        if (port_separator != std::string_view::npos) {
             has_port = true;
             port = authority.substr(port_separator + 1);
         }
-        if (!parse_ipv4_address(host) && !is_valid_serialized_origin_domain(host)) {
-            return false;
+    }
+    std::optional<std::uint16_t> port_value;
+    if (has_port) {
+        port_value = parse_serialized_origin_port(port);
+        if (!port_value || port_value == serialized_origin_default_port(scheme)) {
+            return std::nullopt;
         }
     }
-    if (!has_port) {
-        return true;
-    }
-    const auto port_value = parse_serialized_origin_port(port);
-    if (!port_value) {
-        return false;
-    }
-    const auto default_port = serialized_origin_default_port(scheme);
-    return !default_port.has_value() || *port_value != *default_port;
+    return detail::http_serialized_origin{scheme, domain, port_value};
+}
+
+bool is_valid_http_serialized_origin(std::string_view value) noexcept {
+    return detail::parse_http_serialized_origin(value).has_value();
 }
 
 namespace detail {

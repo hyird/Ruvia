@@ -70,6 +70,16 @@ namespace ruvia::detail {
 [[nodiscard]] std::uint16_t http_uri_scheme_default_port(std::string_view scheme) noexcept;
 [[nodiscard]] bool is_valid_uri_authority(std::string_view value) noexcept;
 
+struct http_serialized_origin final {
+    std::string_view scheme_;
+    // Empty for IP literals. Suffix matching is only defined for domains.
+    std::string_view domain_;
+    std::optional<std::uint16_t> port_;
+};
+
+// The component views borrow the original serialized origin.
+[[nodiscard]] std::optional<http_serialized_origin> parse_http_serialized_origin(std::string_view value) noexcept;
+
 // Strict origin-form starts with '/'. Asterisk-form is a separate target form
 // and is exposed explicitly so callers cannot lose its OPTIONS-only contract.
 [[nodiscard]] bool split_origin_form_target(borrowed_text target, std::string_view& path, std::string_view& query, http_request_target_policy policy) noexcept;

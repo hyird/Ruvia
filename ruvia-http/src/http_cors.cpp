@@ -332,54 +332,37 @@ void http_cors_policy::initialize(config_type&& config) {
 }
 
 bool http_cors_policy::allows_origin(std::string_view origin) const noexcept {
-    if (!is_valid_cors_origin_value(origin)) {
+    // Exact entries were validated at construction and are already in
+    // canonical serialized form, including the special "null" value.
+    if (std::ranges::find(exact_origins_, origin) != exact_origins_.end()) {
+        return true;
+    }
+    if (origin == "null") {
+        return allow_any_origin_;
+    }
+    if (!allow_any_origin_ && suffix_rules_.empty()) {
+        return false;
+    }
+    const auto parsed = detail::parse_http_serialized_origin(origin);
+    if (!parsed) {
         return false;
     }
     if (allow_any_origin_) {
         return true;
     }
-    if (origin == "null") {
-        return std::ranges::any_of(exact_origins_, [](std::string_view configured) noexcept {
-            return configured == "null";
-        });
-    }
-
-    const auto scheme_sep = origin.find("://");
-    if (scheme_sep == std::string_view::npos) {
+    const auto host = parsed->domain_;
+    // Suffix rules use URI reg-names, a narrower grammar than WHATWG domains.
+    if (host.empty() || !detail::is_valid_reg_name(host)) {
         return false;
     }
-    const auto scheme = origin.substr(0, scheme_sep);
-    const auto authority_text = origin.substr(scheme_sep + 3U);
-
-    for (const auto& configured : exact_origins_) {
-        if (configured == "null" || configured.size() != origin.size()) {
-            continue;
-        }
-        const auto conf_sep = configured.find("://");
-        if (conf_sep != scheme_sep || !http_ascii_equals_ignore_case(scheme, std::string_view(configured).substr(0, conf_sep))) {
-            continue;
-        }
-        if (http_ascii_equals_ignore_case(authority_text, std::string_view(configured).substr(conf_sep + 3U))) {
-            return true;
-        }
-    }
-
-    if (suffix_rules_.empty()) {
-        return false;
-    }
-    const auto authority = parse_http_authority(authority_text);
-    if (!authority || authority->host().empty() || authority->host().starts_with('[') || is_valid_http_ipv4_literal(authority->host())) {
-        return false;
-    }
-    const auto host = authority->host();
-    const auto port = authority->port();
-    const auto effective_port = port.has_value() ? port : detail::http_uri_scheme_default_port(scheme);
+    const auto scheme = parsed->scheme_;
+    const auto effective_port = parsed->port_.value_or(detail::http_uri_scheme_default_port(scheme));
 
     for (const auto& rule : suffix_rules_) {
         if (!rule.scheme_.empty() && !http_ascii_equals_ignore_case(scheme, rule.scheme_)) {
             continue;
         }
-        if (rule.port_.has_value() && effective_port != rule.port_) {
+        if (rule.port_.has_value() && effective_port != rule.port_->value()) {
             continue;
         }
         const std::string_view suffix(rule.host_suffix_);
@@ -433,7 +416,7 @@ bool http_cors_policy::collect_requested_headers(const http_header_range_view& f
             }
             ++count;
             if (!name.empty()) {
-                if (!is_valid_http_header_name(name) || name == "*" || !allows_request_header(name)) {
+                if (name == "*" || !allows_request_header(name)) {
                     return false;
                 }
                 saw_name = true;
