@@ -2789,6 +2789,16 @@ TEST(Ruvia, ws_receive_storage_budget_bounds_inflated_messages) {
         EXPECT_EQ(failure->protocol_error()->close_code(), 1009);
         EXPECT_EQ(receiver.termination(), websocket_termination::message_too_large);
         EXPECT_LE(budget.held_, budget.limit_);
+
+        if (shared) {
+            // The budget failure must not leave the shared inflater mid-message.
+            constexpr std::string_view next = "next compressed message";
+            std::string compressed;
+            ASSERT_TRUE(codecs.deflate_message(next, compressed, 6, 15));
+            std::string decoded;
+            EXPECT_EQ(codecs.inflate_message(compressed, decoded, protocol_byte_limit::limited(next.size())), websocket_inflate_status::ok);
+            EXPECT_EQ(decoded, next);
+        }
     }
 }
 

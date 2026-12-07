@@ -48,14 +48,7 @@ enum class websocket_payload_storage : std::uint8_t {
     return websocket_termination::protocol_error;
 }
 
-// Where a data frame sits in its message (RFC 6455 section 5.4): only the
-// first frame carries the opcode, only the last one sets FIN.
-enum class websocket_fragment_position : std::uint8_t {
-    whole,
-    first,
-    middle,
-    last,
-};
+using detail::websocket_fragment_position;
 
 // UTF-8 of a text message submitted in fragments: a code point may straddle
 // fragments, so the bytes of one left incomplete wait for the next fragment.
@@ -353,24 +346,18 @@ public:
         try {
             if (compressed) {
                 outbound_deflated_.clear();
-                if (position == websocket_fragment_position::whole) {
-                    // A whole message is sent uncompressed unless deflate shrinks it.
-                    // RFC 1951 + RFC 7692 sync-flushed output is at least 4 bytes
-                    // for 1..4-byte inputs (2 bytes for empty), so <= 4 bytes can
-                    // never shrink; skipping avoids wiping a takeover dictionary.
-                    if (payload_value.size() > 4 && deflate_->compress(payload_value, outbound_deflated_) && outbound_deflated_.size() < payload_value.size()) {
-                        payload_value = outbound_deflated_;
-                    } else {
-                        if (payload_value.size() > 4) {
-                            deflate_->discard_compression();
-                        }
-                        compressed = false;
-                    }
-                } else if (deflate_->compress_fragment(payload_value, first, final, outbound_deflated_)) {
+                // A whole message is sent compressed only if it shrinks. The
+                // DEFLATE output for inputs of at most four bytes cannot shrink;
+                // skipping the trial preserves a takeover dictionary.
+                const bool whole = position == websocket_fragment_position::whole;
+                const bool try_deflate = !whole || uncompressed_size > 4;
+                if (try_deflate && deflate_->compress(payload_value, position, outbound_deflated_) && (!whole || outbound_deflated_.size() < uncompressed_size)) {
                     payload_value = outbound_deflated_;
                 } else if (first) {
-                    // Nothing went out yet: send this message uncompressed.
-                    deflate_->discard_compression();
+                    // Nothing went out yet: abandon the trial and send plain.
+                    if (try_deflate) {
+                        deflate_->discard_compression();
+                    }
                     compressed = false;
                 } else {
                     throw std::runtime_error("failed to compress a WebSocket message fragment");

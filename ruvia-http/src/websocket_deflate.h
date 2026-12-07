@@ -94,6 +94,15 @@ private:
     std::size_t charged_{0};
 };
 
+// Only the first data frame carries the opcode and only the last sets FIN.
+// RFC 6455 §5.4.
+enum class websocket_fragment_position : std::uint8_t {
+    whole,
+    first,
+    middle,
+    last,
+};
+
 // RFC 7692 codec state of one connection. A direction negotiated without
 // context takeover starts every message from an empty dictionary, so it uses
 // the borrowed shared codec set when the owner supplies one and then holds no
@@ -109,15 +118,10 @@ public:
     websocket_deflate(const websocket_deflate&) = delete;
     websocket_deflate& operator=(const websocket_deflate&) = delete;
 
-    // Appends the compressed message to `out`. false reports a codec failure;
-    // allocation exceptions propagate.
-    [[nodiscard]] bool compress(std::string_view input, std::string& out);
-
-    // Compresses one fragment of a message sent as several frames. The whole
-    // message is one DEFLATE stream, so it uses a private codec even where
-    // whole messages borrow the shared one, and starts from an empty
-    // dictionary at its first fragment unless context takeover applies.
-    [[nodiscard]] bool compress_fragment(std::string_view input, bool first, bool final, std::string& out);
+    // Appends compressed data to `out`. A fragmented message needs a
+    // private stream even when whole messages borrow the shared codec.
+    // Allocation failures propagate; false reports a codec failure.
+    [[nodiscard]] bool compress(std::string_view input, websocket_fragment_position position, std::string& out);
 
     [[nodiscard]] websocket_inflate_status decompress(std::string_view input, std::string& out, protocol_byte_limit message_limit, websocket_receive_storage& storage);
 
