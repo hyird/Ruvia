@@ -107,7 +107,7 @@ bool http3_request_head::validate(http_request_target_policy target_policy) {
             } else if (name == ":scheme") {
                 assigned = detail::is_valid_uri_scheme(value) && assign_pseudo(scheme_, index);
             } else if (name == ":authority") {
-                assigned = detail::is_valid_uri_authority(value) && assign_pseudo(authority_, index);
+                assigned = assign_pseudo(authority_, index);
             } else if (name == ":path") {
                 assigned = !value.empty() && assign_pseudo(path_, index);
             } else if (name == ":protocol") {
@@ -171,35 +171,39 @@ bool http3_request_head::validate(http_request_target_policy target_policy) {
     const bool connect_method = known_method == http_known_method::connect;
     const auto scheme_value = scheme();
     const auto path_value = path();
+    const auto authority_value = authority();
+    const bool has_authority = authority_ != absent;
 
     if (connect_method && protocol_ == absent) {
         // RFC 9114 §4.4: CONNECT names only its authority.
-        const auto target = authority();
-        const auto parsed = parse_http_authority(target);
-        if (scheme_ != absent || path_ != absent || authority_ == absent || !parsed || parsed->host().empty() || parsed->port_kind() != http_authority_port_kind::value) {
+        const auto parsed = parse_http_authority(authority_value);
+        if (scheme_ != absent || path_ != absent || !has_authority || !parsed || parsed->port_kind() != http_authority_port_kind::value) {
             return false;
         }
     } else {
-        if (scheme_ == absent || path_ == absent) {
+        if (scheme_ == absent || path_ == absent || (has_authority && !detail::is_valid_binary_request_authority(scheme_value, authority_value))) {
             return false;
         }
         if (protocol_ != absent) {
             // RFC 9220 §3: only an extended CONNECT carries :protocol.
-            if (!connect_method || authority_ == absent || !is_valid_http_origin_form_target(path_value, target_policy) || !detail::is_valid_extended_connect_scheme(protocol(), scheme_value)) {
+            if (!connect_method || !has_authority || !is_valid_http_origin_form_target(path_value, target_policy) || !detail::is_valid_extended_connect_scheme(protocol(), scheme_value)) {
                 return false;
             }
         } else if (!detail::is_valid_origin_or_asterisk_form_target(known_method, path_value, target_policy)) {
             return false;
         }
     }
-    if (!detail::validate_binary_request_authority_and_host(scheme_value, path_value, authority_ != absent, authority(), host_ != absent, field_value(host_))) {
+    // Field validation already checked Host syntax, including the empty field value.
+    const auto host_value = field_value(host_);
+    if (!detail::binary_request_has_required_authority(scheme_value, path_value, has_authority || !host_value.empty()) ||
+        (has_authority && host_ != absent && !detail::authority_matches_host(authority_value, host_value, detail::http_uri_scheme_default_port(scheme_value)))) {
         return false;
     }
     declared_content_length_ = content_length.value();
     if ((stream_ended_ || connect_method) && declared_content_length_.value_or(0) != 0) {
         return false;
     }
-    const bool synthesize_host = detail::binary_request_synthesizes_host(host_ != absent, authority_ != absent, scheme_value, authority());
+    const bool synthesize_host = detail::binary_request_synthesizes_host(host_ != absent, has_authority, scheme_value, authority_value);
     const bool has_cookie = first_cookie_ != absent;
     if (regular_.size() + static_cast<std::size_t>(synthesize_host) + static_cast<std::size_t>(has_cookie) > max_http_header_fields) {
         return false;

@@ -55,8 +55,8 @@ namespace ruvia::detail {
     return is_valid_uri_authority(authority);
 }
 
-[[nodiscard]] inline bool binary_regular_request_requires_authority(std::string_view scheme, std::string_view path) noexcept {
-    return path != "*" && is_http_request_scheme(scheme);
+[[nodiscard]] inline bool binary_request_has_required_authority(std::string_view scheme, std::string_view path, bool has_authority_or_host) noexcept {
+    return has_authority_or_host || path == "*" || !is_http_request_scheme(scheme);
 }
 
 // HTTP(S) already uses Host syntax; other schemes can contain URI userinfo.
@@ -68,16 +68,6 @@ namespace ruvia::detail {
 // scheme; other extended protocols retain the full RFC 3986 space.
 [[nodiscard]] inline bool is_valid_extended_connect_scheme(std::string_view protocol, std::string_view scheme) noexcept {
     return http_canonical_extended_connect_protocol(protocol) != "websocket" || is_http_request_scheme(scheme);
-}
-
-[[nodiscard]] inline bool validate_binary_request_authority_and_host(std::string_view scheme, std::string_view path, bool has_authority, std::string_view authority, bool has_host, std::string_view host) noexcept {
-    if (has_authority && !is_valid_binary_request_authority(scheme, authority)) {
-        return false;
-    }
-    if (!has_authority && binary_regular_request_requires_authority(scheme, path) && (!has_host || !is_valid_binary_request_authority(scheme, host))) {
-        return false;
-    }
-    return !has_authority || !has_host || authority_matches_host(authority, host, http_uri_scheme_default_port(scheme));
 }
 
 // Join nonempty Cookie crumbs with "; " (RFC 9113 §8.2.3, RFC 9114 §4.2.1).
@@ -553,7 +543,7 @@ private:
     const auto method = request.method_.view();
     const auto scheme = request.scheme_.view();
     const auto path = request.target_.view();
-    if (!http_binary_is_valid_outbound_method(method, known_method) || !is_valid_uri_scheme(scheme) || (authority.has_value() && !is_valid_binary_request_authority(scheme, *authority)) || !http_binary_is_valid_regular_request_path(known_method, scheme, path, target_policy) || (!authority.has_value() && binary_regular_request_requires_authority(scheme, path))) {
+    if (!http_binary_is_valid_outbound_method(method, known_method) || !is_valid_uri_scheme(scheme) || (authority.has_value() && !is_valid_binary_request_authority(scheme, *authority)) || !http_binary_is_valid_regular_request_path(known_method, scheme, path, target_policy) || !binary_request_has_required_authority(scheme, path, authority.has_value())) {
         return false;
     }
     // An asterisk-form target carries no authority information; binary senders

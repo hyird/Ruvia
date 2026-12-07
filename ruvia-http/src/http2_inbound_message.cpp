@@ -368,8 +368,12 @@ bool http2_engine::finish_request_head(http2_stream_state& stream) {
             return false;
         }
     } else {
-        const bool valid_path = is_http_request_scheme(stream.request_scheme()) ? is_valid_origin_or_asterisk_form_target(stream.request_known_method(), stream.request_path(), request_target_policy_) : http_binary_request_path_matches_method_and_scheme(stream.request_known_method(), stream.request_scheme(), stream.request_path());
-        if (!stream.has_scheme() || !stream.has_path() || (stream.has_authority() && !is_valid_binary_request_authority(stream.request_scheme(), stream.request_authority())) || !valid_path || !http2_has_required_request_authority(stream)) {
+        const auto scheme = stream.request_scheme();
+        const auto path = stream.request_path();
+        const bool valid_path = is_http_request_scheme(scheme) ? is_valid_origin_or_asterisk_form_target(stream.request_known_method(), path, request_target_policy_) : http_binary_request_path_matches_method_and_scheme(stream.request_known_method(), scheme, path);
+        // Host syntax was checked during field decoding; an empty Host cannot supply :authority.
+        const bool has_authority_or_host = stream.has_authority() || (stream.has_host() && !stream.remote_header_at(stream.host_header_index()).value_.empty());
+        if (!stream.has_scheme() || !stream.has_path() || (stream.has_authority() && !is_valid_binary_request_authority(scheme, stream.request_authority())) || !valid_path || !binary_request_has_required_authority(scheme, path, has_authority_or_host)) {
             return false;
         }
     }

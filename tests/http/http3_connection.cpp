@@ -2045,6 +2045,7 @@ TEST(Ruvia, http3_server_resets_only_the_stream_of_a_semantically_malformed_requ
 // RFC 9114 §4.3.1: an https request needs :authority or Host.
 TEST(Ruvia, http3_request_head_requires_authority_or_host_for_https) {
     EXPECT_TRUE(!parses({{":method", "GET"}, {":scheme", "https"}, {":path", "/"}}));
+    EXPECT_FALSE(parses({{":method", "GET"}, {":scheme", "https"}, {":path", "/"}, {"host", ""}}));
 
     http3_peers peers;
     ASSERT_TRUE(peers.bind());

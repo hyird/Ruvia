@@ -63,30 +63,6 @@ struct http2_header_decode_context final {
     request_field_state request_fields_{request_field_framing::binary};
 };
 
-[[nodiscard]] inline std::string_view http2_request_host_field(const http2_stream_state& stream) noexcept {
-    if (!stream.has_host()) {
-        return {};
-    }
-    const auto index = stream.host_header_index();
-    if (index < stream.remote_header_count()) {
-        const auto header_value = stream.remote_header_at(index);
-        if (header_value.kind_ == http_field_kind::host) {
-            return header_value.value_;
-        }
-    }
-    return {};
-}
-
-[[nodiscard]] inline bool http2_has_required_request_authority(const http2_stream_state& stream) noexcept {
-    if (!binary_regular_request_requires_authority(stream.request_scheme(), stream.request_path())) {
-        return true;
-    }
-    if (stream.has_authority()) {
-        return true;
-    }
-    return is_valid_binary_request_authority(stream.request_scheme(), http2_request_host_field(stream));
-}
-
 [[nodiscard]] inline bool http2_on_decoded_initial_header(http2_header_decode_context& context_value, std::string_view name, std::string_view value, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) {
     if (!context_value.decoded_header_list_size_.add(name, value)) {
         return false;
