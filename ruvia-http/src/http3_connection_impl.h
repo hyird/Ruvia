@@ -235,22 +235,16 @@ public:
     class stream_table final {
     public:
         [[nodiscard]] stream_state* find(std::int64_t stream_id) noexcept {
-            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
-                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
-                if (inline_ids_[idx] == stream_id) {
-                    return &*inline_[idx];
-                }
+            if (const auto idx = find_inline(stream_id); idx != inline_capacity) {
+                return &*inline_[idx];
             }
             const auto found = overflow_.find(stream_id);
             return found == overflow_.end() ? nullptr : &found->second;
         }
 
         [[nodiscard]] const stream_state* find(std::int64_t stream_id) const noexcept {
-            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
-                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
-                if (inline_ids_[idx] == stream_id) {
-                    return &*inline_[idx];
-                }
+            if (const auto idx = find_inline(stream_id); idx != inline_capacity) {
+                return &*inline_[idx];
             }
             const auto found = overflow_.find(stream_id);
             return found == overflow_.end() ? nullptr : &found->second;
@@ -261,34 +255,35 @@ public:
         }
 
         [[nodiscard]] std::pair<stream_state*, bool> try_emplace(std::int64_t stream_id) {
-            if (auto* existing = find(stream_id)) {
-                return {existing, false};
+            if (const auto idx = find_inline(stream_id); idx != inline_capacity) {
+                return {&*inline_[idx], false};
             }
-            if (inline_active_mask_ != 0xFFU) {
-                const auto idx = static_cast<std::size_t>(std::countr_one(inline_active_mask_));
-                inline_[idx].emplace();
-                inline_ids_[idx] = stream_id;
-                inline_active_mask_ |= static_cast<std::uint8_t>(1U << idx);
-                ++size_;
-                return {&*inline_[idx], true};
+            if (inline_active_mask_ == full_inline_mask) {
+                auto [position, inserted] = overflow_.try_emplace(stream_id);
+                if (inserted) {
+                    ++size_;
+                }
+                return {&position->second, inserted};
             }
-            auto [position, inserted] = overflow_.try_emplace(stream_id);
-            if (inserted) {
-                ++size_;
+            // An unoccupied inline slot does not displace an existing stream.
+            if (const auto found = overflow_.find(stream_id); found != overflow_.end()) {
+                return {&found->second, false};
             }
-            return {&position->second, inserted};
+            const auto idx = static_cast<std::size_t>(std::countr_one(inline_active_mask_));
+            inline_[idx].emplace();
+            inline_ids_[idx] = stream_id;
+            inline_active_mask_ |= static_cast<std::uint8_t>(1U << idx);
+            ++size_;
+            return {&*inline_[idx], true};
         }
 
         bool erase(std::int64_t stream_id) noexcept {
-            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
-                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
-                if (inline_ids_[idx] == stream_id) {
-                    inline_active_mask_ &= static_cast<std::uint8_t>(~(1U << idx));
-                    inline_ids_[idx] = 0;
-                    inline_[idx].reset();
-                    --size_;
-                    return true;
-                }
+            if (const auto idx = find_inline(stream_id); idx != inline_capacity) {
+                inline_active_mask_ &= static_cast<std::uint8_t>(~(1U << idx));
+                inline_ids_[idx] = 0;
+                inline_[idx].reset();
+                --size_;
+                return true;
             }
             if (overflow_.erase(stream_id) != 0) {
                 --size_;
@@ -318,7 +313,18 @@ public:
 
     private:
         static constexpr std::size_t inline_capacity = 8;
-        static_assert(inline_capacity == 8);
+        static constexpr auto full_inline_mask = (std::numeric_limits<std::uint8_t>::max)();
+        static_assert(inline_capacity == std::numeric_limits<std::uint8_t>::digits);
+
+        [[nodiscard]] std::size_t find_inline(std::int64_t stream_id) const noexcept {
+            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
+                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
+                if (inline_ids_[idx] == stream_id) {
+                    return idx;
+                }
+            }
+            return inline_capacity;
+        }
 
         std::array<std::int64_t, inline_capacity> inline_ids_{};
         std::uint8_t inline_active_mask_{0};
