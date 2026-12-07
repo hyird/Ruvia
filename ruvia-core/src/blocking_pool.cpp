@@ -10,7 +10,6 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
-#include <string>
 #include <string_view>
 #include <thread>
 #include <type_traits>
@@ -49,9 +48,8 @@ namespace {
 }
 
 thread_local const void* g_current_blocking_pool = nullptr;
-}  // namespace
 
-std::string_view describe_blocking_status(blocking_status status) noexcept {
+[[nodiscard]] const char* blocking_status_message(blocking_status status) noexcept {
     switch (status) {
         case blocking_status::completed:
             return "completed";
@@ -73,9 +71,15 @@ std::string_view describe_blocking_status(blocking_status status) noexcept {
     return "unknown";
 }
 
+}  // namespace
+
+std::string_view describe_blocking_status(blocking_status status) noexcept {
+    return blocking_status_message(status);
+}
+
 // Only blocking_result::value() constructs this, after ruling out completed.
 blocking_operation_rejected::blocking_operation_rejected(blocking_status status) :
-    std::runtime_error(std::string(describe_blocking_status(status))),
+    std::runtime_error(blocking_status_message(status)),
     status_(status) {}
 
 struct blocking_pool::impl_type final {
