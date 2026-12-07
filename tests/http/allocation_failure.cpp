@@ -227,7 +227,7 @@ void operator delete[](void* pointer, std::align_val_t, const std::nothrow_t&) n
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
-outbound_allocation_observation exercise_warmed_outbound_compression(std::size_t failure) {
+outbound_allocation_observation exercise_warmed_outbound_compression(std::size_t failure, std::optional<std::string_view> final_transfer_encoding = std::nullopt) {
     const auto initial_live = live_allocations.load();
     outbound_allocation_observation observed;
     {
@@ -255,6 +255,9 @@ outbound_allocation_observation exercise_warmed_outbound_compression(std::size_t
             ruvia::http_response response;
             response.header("x-fault", value);
             response.header("Date", "Wed, 21 Oct 2015 07:28:00 GMT");
+            if (round == 1 && final_transfer_encoding) {
+                response.header("Transfer-Encoding", *final_transfer_encoding);
+            }
             const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
             bool committed = false;
             if (round == 1) {
@@ -284,6 +287,7 @@ outbound_allocation_observation exercise_warmed_outbound_compression(std::size_t
                 auto received = client.next_event();
                 auto* received_head = received ? received->response_head() : nullptr;
                 require(received_head != nullptr, "peer lost response header after compression");
+                require(!received_head->head().header("transfer-encoding"), "HTTP/1 framing hint reached the peer");
                 bool matched = false;
                 for (const auto& field : received_head->head().headers()) {
                     if (field.name() == "x-fault") {
@@ -339,6 +343,14 @@ TEST(Ruvia, http2_outbound_hpack_allocation_failures_preserve_state_and_reclaim_
     EXPECT_NE(terminal, 0U);
     ::testing::Test::RecordProperty("allocation_failure_sites", std::to_string(baseline.allocations_));
     ::testing::Test::RecordProperty("terminal_failure_sites", std::to_string(terminal));
+}
+
+TEST(Ruvia, http2_omitted_framing_hint_does_not_grow_warmed_response_fields) {
+    const auto reference = exercise_warmed_outbound_compression((std::numeric_limits<std::size_t>::max)());
+    ASSERT_FALSE(reference.failed_);
+    const auto hinted = exercise_warmed_outbound_compression(reference.allocations_, "chunked");
+    EXPECT_FALSE(hinted.failed_);
+    EXPECT_FALSE(hinted.terminal_);
 }
 
 TEST(Ruvia, hpack_bulk_encoding_of_one_field_needs_no_extra_allocation) {

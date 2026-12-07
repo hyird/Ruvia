@@ -694,16 +694,19 @@ template <typename sink_type>
     if (!section_size.add(":status", status_value)) {
         return false;
     }
+    std::size_t field_count = 1;
+    const auto& headers = response.headers();
     // A replaceable chunked hint has no binary-protocol form; Content-Length
     // comes exclusively from the prepared plan used for content accounting.
     constexpr auto writer_framed_bits = response_header_content_length | response_header_transfer_encoding;
-    for (const auto& header : response.headers()) {
+    for (const auto& header : headers) {
         if ((http_response_header_access::known_bit(header) & writer_framed_bits) != 0) {
             continue;
         }
         if (!section_size.add(header.name(), header.value())) {
             return false;
         }
+        ++field_count;
     }
     std::optional<std::array<char, http_imf_fixdate_size>> formatted_date;
     std::string_view generated_date_value;
@@ -714,6 +717,7 @@ template <typename sink_type>
             if (!section_size.add("date", generated_date_value)) {
                 return false;
             }
+            ++field_count;
         }
     }
     std::array<char, max_decimal_size> content_length_bytes;
@@ -729,12 +733,13 @@ template <typename sink_type>
         if (!section_size.add("content-length", content_length_value)) {
             return false;
         }
+        ++field_count;
     }
 
     fields.clear();
-    fields.reserve(response.headers().size() + 3);
+    fields.reserve(field_count);
     fields.add(":status", status_value, false);
-    for (const auto& header : response.headers()) {
+    for (const auto& header : headers) {
         const auto known_bit = http_response_header_access::known_bit(header);
         if ((known_bit & writer_framed_bits) != 0) {
             continue;
