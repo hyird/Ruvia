@@ -17,6 +17,7 @@
 #include "content_decoding_fixture.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
@@ -189,6 +190,26 @@ TEST(RuviaHttpPublicApi, packed_header_range_and_cors_edit_preserve_unrelated_st
     independent.header("Vary", "Accept-Encoding");
     ruvia::merge_http_vary_token(independent, "Origin");
     EXPECT_EQ(independent.header("Vary"), "Accept-Encoding, Origin");
+}
+
+TEST(RuviaHttpPublicApi, packed_cache_field_stripping_keeps_unlisted_lines_in_order) {
+    packed_fields fields;
+    fields.append("Vary", "Origin");
+    fields.append("X-User", "alice");
+    fields.append("ETag", R"("v2")");
+    fields.append("x-user", "bob");
+    fields.append("X-Refresh", "stale");
+    fields.append("Content-Language", "en");
+    const auto control = ruvia::parse_cache_control(R"(private="X-User", no-cache="X-Refresh")");
+
+    ASSERT_TRUE(ruvia::strip_http_cache_private_headers(fields, control));
+    EXPECT_FALSE(ruvia::find_first_http_header(fields, "X-User").has_value());
+    EXPECT_EQ(ruvia::find_first_http_header(fields, "X-Refresh"), "stale");
+    ASSERT_TRUE(ruvia::strip_http_cache_no_cache_headers(fields, control));
+    ASSERT_EQ(fields.size(), 3U);
+    EXPECT_EQ(fields.at(0).name(), "Vary");
+    EXPECT_EQ(fields.at(1).value(), R"("v2")");
+    EXPECT_EQ(fields.at(2).name(), "Content-Language");
 }
 
 TEST(RuviaHttpPublicApi, preflight_scans_packed_field_lines_with_one_shared_budget) {

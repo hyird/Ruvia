@@ -198,7 +198,7 @@ private:
     [[nodiscard]] http_response_header& collapse_response_headers(http_response_header& retained, std::uint32_t known_bit) noexcept;
     bool remove_header_validated(std::string_view key, std::uint32_t known_bit) noexcept;
     bool remove_known_headers(std::uint32_t bits) noexcept;
-    void remove_headers_if(bool (*matches)(std::string_view name) noexcept) noexcept;
+    void remove_headers_if(const void* context, bool (*matches)(const void*, std::string_view) noexcept) noexcept;
     template <typename predicate_type>
     bool erase_headers_if(iterator first, predicate_type matches) noexcept;
     void upsert_set_cookie_header_validated(std::string_view value);

@@ -16,6 +16,7 @@
 #include "http_date_parts.h"
 #include "http_field_text.h"
 #include "http_field_validation.h"
+#include "http_message_access.h"
 #include "http_message_framing_fields.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_content_coding.h"
@@ -549,9 +550,10 @@ bool strip_http_cache_private_headers(editable_http_headers headers, const cache
             return false;
         }
     }
-    const auto count = control.private_field_count();
-    for (std::size_t i = 0; i < count; ++i) {
-        headers.remove(control.private_field(i));
+    if (control.private_field_count() != 0) {
+        detail::http_header_edit_access::remove_matching(headers, [&control](std::string_view name) noexcept {
+            return control.has_private_field(name);
+        });
     }
     return true;
 }
@@ -560,9 +562,10 @@ bool strip_http_cache_no_cache_headers(editable_http_headers headers, const cach
     if (control.no_store() || control.is_unqualified_no_cache()) {
         return false;
     }
-    const auto count = control.no_cache_field_count();
-    for (std::size_t i = 0; i < count; ++i) {
-        headers.remove(control.no_cache_field(i));
+    if (control.no_cache_field_count() != 0) {
+        detail::http_header_edit_access::remove_matching(headers, [&control](std::string_view name) noexcept {
+            return control.has_no_cache_field(name);
+        });
     }
     return true;
 }

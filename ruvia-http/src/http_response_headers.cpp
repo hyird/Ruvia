@@ -1099,9 +1099,9 @@ bool http_response_headers::remove_known_headers(std::uint32_t bits) noexcept {
     });
 }
 
-void http_response_headers::remove_headers_if(bool (*matches)(std::string_view name) noexcept) noexcept {
-    erase_headers_if(mutable_begin(), [matches](const http_response_header& header) noexcept {
-        return matches(header.name());
+void http_response_headers::remove_headers_if(const void* context, bool (*matches)(const void*, std::string_view) noexcept) noexcept {
+    erase_headers_if(mutable_begin(), [context, matches](const http_response_header& header) noexcept {
+        return matches(context, header.name());
     });
 }
 

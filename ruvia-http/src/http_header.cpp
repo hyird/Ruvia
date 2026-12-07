@@ -235,18 +235,22 @@ void editable_http_headers::remove(std::string_view name) noexcept {
 }
 
 void editable_http_headers::remove_if(bool (*matches)(std::string_view field_name) noexcept) noexcept {
+    detail::http_header_edit_access::remove_matching(*this, matches);
+}
+
+void editable_http_headers::remove_matching(const void* context, bool (*matches)(const void*, std::string_view) noexcept) noexcept {
     if (auto* const lines = std::get_if<std::vector<http_header>*>(&target_)) {
-        std::erase_if(**lines, [matches](const http_header& field) noexcept {
-            return matches(field.name());
+        std::erase_if(**lines, [context, matches](const http_header& field) noexcept {
+            return matches(context, field.name());
         });
         return;
     }
     if (auto* const block = std::get_if<http_response_headers*>(&target_)) {
-        (*block)->remove_headers_if(matches);
+        (*block)->remove_headers_if(context, matches);
         return;
     }
     if (auto* const response = std::get_if<http_response*>(&target_)) {
-        (*response)->headers_.remove_headers_if(matches);
+        (*response)->headers_.remove_headers_if(context, matches);
         return;
     }
     // A custom target only provides removal by name. Refresh its view after
@@ -254,7 +258,7 @@ void editable_http_headers::remove_if(bool (*matches)(std::string_view field_nam
     for (bool removed = true; removed;) {
         removed = false;
         for (const auto field : headers()) {
-            if (matches(field.name())) {
+            if (matches(context, field.name())) {
                 remove(field.name());
                 removed = true;
                 break;

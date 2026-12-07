@@ -1006,6 +1006,10 @@ template <detail::http_borrowed_header_source source_type>
     return std::nullopt;
 }
 
+namespace detail {
+struct http_header_edit_access;
+}  // namespace detail
+
 // The single mutable header parameter: a header container edited in place,
 // so a function rewriting fields is declared once and accepts an lvalue
 // std::vector<http_header>, http_response_headers or http_response. A
@@ -1080,6 +1084,9 @@ public:
     }
 
 private:
+    friend struct detail::http_header_edit_access;
+
+    void remove_matching(const void* context, bool (*matches)(const void*, std::string_view) noexcept) noexcept;
     void run_transaction(void (*edit)(void* callable, editable_http_headers candidate), void* callable, std::size_t additional_fields);
 
     struct custom_target final {

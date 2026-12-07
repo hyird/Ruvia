@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -191,6 +192,18 @@ struct http_request_access final {
     }
     return http_response_content_semantics::with_content;
 }
+
+struct http_header_edit_access final {
+    template <typename predicate_type>
+        requires requires(const predicate_type& matches, std::string_view name) {
+            { matches(name) } noexcept -> std::same_as<bool>;
+        }
+    static void remove_matching(editable_http_headers& headers, const predicate_type& matches) noexcept {
+        headers.remove_matching(&matches, [](const void* context, std::string_view name) noexcept {
+            return (*static_cast<const predicate_type*>(context))(name);
+        });
+    }
+};
 
 struct http_response_body_access final {
     [[nodiscard]] static const http_response_body& body(const http_response& response) noexcept {
