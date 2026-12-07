@@ -1059,13 +1059,17 @@ TEST(Ruvia, redis_search_compilation_owns_configuration_and_binary_predicates) {
     auto command = [&] {
         std::string column = "email";
         const ruvia::redis_repository_config config{
-            .indexes_ = {{.column_ = column, .kind_ = ruvia::redis_index_kind::tag, .sortable_ = true}},
+            .indexes_ = {
+                {.column_ = "age", .kind_ = ruvia::redis_index_kind::numeric},
+                {.column_ = column, .kind_ = ruvia::redis_index_kind::tag, .sortable_ = true},
+            },
         };
         const auto mapping = ruvia::redis_search_mapping::create<redis_query_user>(config);
         column.assign("age");
         std::string text("a|{ }\0", 6);
+        constexpr auto age = redis_query_user::column<"age">();
         ruvia::redis_find_options options{
-            .where_ = redis_query_user::column<"email">() == text,
+            .where_ = (redis_query_user::column<"email">() == text) && age.between(18, 65) && age.in({21, 42}),
             .order_ = redis_query_user::column<"email">().desc(),
             .offset_ = 2,
             .limit_ = 3,
@@ -1077,7 +1081,7 @@ TEST(Ruvia, redis_search_compilation_owns_configuration_and_binary_predicates) {
     ASSERT_EQ(args.size(), std::size_t{11});
     // The index name comes only from the RUVIA_REDIS_ENTITY prefix.
     EXPECT_EQ(args[1], "query-user:idx");
-    EXPECT_EQ(args[2], "@email:{x617c7b207d00}");
+    EXPECT_EQ(args[2], "((@email:{x617c7b207d00} @age:[18 65]) (@age:[21 21]|@age:[42 42]))");
     EXPECT_EQ(args[4], "2");
     EXPECT_EQ(args[5], "3");
     EXPECT_EQ(args[7], "__ruvia_sort_email");

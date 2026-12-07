@@ -347,8 +347,7 @@ using redis_numeric_bound_buffer = std::array<char, redis_scalar_scratch_size + 
     }
 }
 
-[[nodiscard]] redis_index_kind index_kind(const redis_mapping& mapping, std::string_view field) {
-    const auto kind = mapping.index_kind(field);
+[[nodiscard]] redis_index_kind require_index_kind(redis_index_kind kind) {
     if (kind == redis_index_kind::none) {
         throw std::invalid_argument("Redis query column is not indexed");
     }
@@ -360,6 +359,7 @@ using redis_numeric_bound_buffer = std::array<char, redis_scalar_scratch_size + 
 struct redis_column_comparison final {
     const redis_column_info& column_;
     const redis_predicate_node& operand_;
+    redis_index_kind index_kind_;
 };
 
 [[nodiscard]] redis_column_comparison column_comparison(const redis_mapping& mapping, std::span<const redis_predicate_node> nodes, const redis_predicate_node& node) {
@@ -368,7 +368,9 @@ struct redis_column_comparison final {
     }
     const auto& field = nodes[node.operands_[0]];
     validate_entity_prefix(mapping.prefix_, field.entity_prefix_);
-    return {find_column_info(mapping.columns_, field.field_), nodes[node.operands_[1]]};
+    const auto& column = find_column_info(mapping.columns_, field.field_);
+    const auto ordinal = static_cast<std::size_t>(&column - mapping.columns_.data());
+    return {column, nodes[node.operands_[1]], mapping.column_index_kinds_[ordinal]};
 }
 
 // `@shadow_field:{value}`
@@ -567,7 +569,7 @@ private:
         if (comparison.column_.primary_key_ && comparison.column_.kind_ == redis_column_kind::text && value.kind() == redis_literal_kind::string && value.text().empty()) {
             throw std::invalid_argument("Redis primary key cannot be empty");
         }
-        switch (index_kind(mapping_, field)) {
+        switch (require_index_kind(comparison.index_kind_)) {
             case redis_index_kind::tag:
                 append_tag_comparison(output, field, value, comparison.column_.kind_, node.binary_);
                 return;
@@ -590,7 +592,7 @@ private:
         const auto field = comparison.column_.name_;
         const auto& items = comparison.operand_.operands_;
         const bool negated = node.binary_ == redis_binary_operator::not_in;
-        const auto kind = index_kind(mapping_, field);
+        const auto kind = require_index_kind(comparison.index_kind_);
         if (kind == redis_index_kind::text) {
             throw std::invalid_argument("Redis TEXT predicates are not supported");
         }
@@ -641,7 +643,7 @@ private:
         const auto field = comparison.column_.name_;
         const auto& lower = comparison.operand_.literal_;
         const auto& upper = nodes[node.operands_[2]].literal_;
-        if (index_kind(mapping_, field) != redis_index_kind::numeric || lower.kind() == redis_literal_kind::null || upper.kind() == redis_literal_kind::null) {
+        if (require_index_kind(comparison.index_kind_) != redis_index_kind::numeric || lower.kind() == redis_literal_kind::null || upper.kind() == redis_literal_kind::null) {
             throw std::invalid_argument("Redis BETWEEN requires a NUMERIC indexed column");
         }
         redis_numeric_bound_buffer low_buffer;
