@@ -15,7 +15,6 @@
 
 #include "http_field_kind.h"
 #include "http_field_text.h"
-#include "http_field_validation.h"
 #include "http_message_access.h"
 #include "http_message_framing_fields.h"
 #include "ruvia/borrowed_text.h"
@@ -147,12 +146,12 @@ struct http_media_type_parameters final {
 
     // A quality output selects Accept semantics: q is parsed as a weight,
     // including an invalid weight's zero quality, rather than a media parameter.
-    [[nodiscard]] bool parse(std::string_view value, const http_media_type_parts& parts, int* quality = nullptr, bool reject_invalid_quality = false) noexcept {
+    [[nodiscard]] bool parse(std::string_view suffix, const http_media_type_parts& parts, int* quality = nullptr, bool reject_invalid_quality = false) noexcept {
         size_ = 0;
         if (quality != nullptr) {
             *quality = 1000;
         }
-        return http_all_parameters(value, [&](std::string_view part) noexcept {
+        return http_all_parameters(suffix, [&](std::string_view part) noexcept {
             if (part.empty()) {
                 return true;
             }
@@ -235,15 +234,14 @@ struct http_media_type_parameters final {
     }
 };
 
-[[nodiscard]] inline bool http_parse_media_type_parts(std::string_view value, bool allow_wildcard, http_media_type_parts& parts) noexcept {
-    value = http_header_token_before_parameters(value);
-    const auto slash = value.find('/');
+[[nodiscard]] inline bool http_parse_media_type_token(std::string_view token, bool allow_wildcard, http_media_type_parts& parts) noexcept {
+    const auto slash = token.find('/');
     if (slash == std::string_view::npos) {
         return false;
     }
 
-    parts.type_ = value.substr(0, slash);
-    parts.subtype_ = value.substr(slash + 1);
+    parts.type_ = token.substr(0, slash);
+    parts.subtype_ = token.substr(slash + 1);
     const bool type_wildcard = parts.type_ == "*";
     const bool subtype_wildcard = parts.subtype_ == "*";
     if ((type_wildcard || subtype_wildcard) && !allow_wildcard) {
@@ -256,10 +254,11 @@ struct http_media_type_parameters final {
 }
 
 template <http_temporary_owning_char_string value_type>
-bool http_parse_media_type_parts(value_type&&, bool, http_media_type_parts&) = delete;
+bool http_parse_media_type_token(value_type&&, bool, http_media_type_parts&) = delete;
 
 [[nodiscard]] inline bool http_parse_media_type(std::string_view value, http_media_type_parts& parts, http_media_type_parameters& parameters) noexcept {
-    return http_parse_media_type_parts(value, false, parts) && parameters.parse(value, parts);
+    const auto [token, suffix] = split_http_field_parameters(value);
+    return http_parse_media_type_token(token, false, parts) && parameters.parse(suffix, parts);
 }
 
 template <http_temporary_owning_char_string value_type>
@@ -352,16 +351,29 @@ constexpr auto http_max_charset_label_size = [] {
     return http_accept_token_match::none;
 }
 
+// Token-based Accept fields allow one optional weight, not media parameters.
+// An invalid weight is unacceptable; an absent one defaults to full quality.
+[[nodiscard]] int http_weight_parameter(std::string_view suffix) noexcept {
+    if (suffix.empty()) {
+        return 1000;
+    }
+    const auto weight = http_trim_ows(suffix.substr(1));
+    if (weight.size() < 3 || http_ascii_to_lower(static_cast<unsigned char>(weight[0])) != 'q' || weight[1] != '=') {
+        return 0;
+    }
+    return parse_http_quality_value(weight.substr(2)).value_or(0);
+}
+
 void http_accumulate_token_acceptance(std::string_view accept, std::string_view offered, http_accept_token_match_mode mode, int& best_specificity, int& best_quality) noexcept {
     std::optional<std::uint16_t> offered_charset;
     http_visit_comma_separated_quoted(accept, [&](std::string_view item) noexcept {
-        const auto range = http_header_token_before_parameters(item);
+        const auto [range, suffix] = split_http_field_parameters(item);
         const auto match = http_accept_token_matches(range, offered, mode, offered_charset);
         if (match == http_accept_token_match::none) {
             return true;
         }
         const auto specificity = mode == http_accept_token_match_mode::language_prefix && match != http_accept_token_match::wildcard ? static_cast<int>((std::min)(range.size(), static_cast<std::size_t>((std::numeric_limits<int>::max)()))) : static_cast<int>(match);
-        const auto quality = http_weight_parameter(item);
+        const auto quality = http_weight_parameter(suffix);
         if (specificity > best_specificity || (specificity == best_specificity && quality > best_quality)) {
             best_specificity = specificity;
             best_quality = quality;
@@ -372,7 +384,8 @@ void http_accumulate_token_acceptance(std::string_view accept, std::string_view 
 
 [[nodiscard]] int http_media_range_match_specificity(std::string_view range, const http_media_type_parts& offered_parts, const http_media_type_parameters& offered_parameters, std::size_t& parameter_count, int& quality) noexcept {
     http_media_type_parts range_parts;
-    if (!http_parse_media_type_parts(range, true, range_parts)) {
+    const auto [token, suffix] = split_http_field_parameters(range);
+    if (!http_parse_media_type_token(token, true, range_parts)) {
         return -1;
     }
     if (range_parts.type_ != "*" && !http_ascii_equals_ignore_case(range_parts.type_, offered_parts.type_)) {
@@ -382,7 +395,7 @@ void http_accumulate_token_acceptance(std::string_view accept, std::string_view 
         return -1;
     }
     http_media_type_parameters parameters;
-    if (!parameters.parse(range, offered_parts, &quality)) {
+    if (!parameters.parse(suffix, offered_parts, &quality)) {
         return -1;
     }
     parameter_count = 0;
@@ -449,7 +462,8 @@ std::optional<http_media_range> parse_http_media_range(borrowed_text value) noex
     detail::http_media_type_parts parts;
     detail::http_media_type_parameters parameters;
     int quality = 1000;
-    if (!detail::http_parse_media_type_parts(value.view(), true, parts) || !parameters.parse(value.view(), parts, &quality, true)) {
+    const auto [token, suffix] = detail::split_http_field_parameters(value.view());
+    if (!detail::http_parse_media_type_token(token, true, parts) || !parameters.parse(suffix, parts, &quality, true)) {
         return std::nullopt;
     }
     const bool has_quality = parameters.find("q") != parameters.size_;
@@ -457,7 +471,7 @@ std::optional<http_media_range> parse_http_media_range(borrowed_text value) noex
 }
 
 std::string_view http_media_type_only(borrowed_text value) noexcept {
-    return detail::http_header_token_before_parameters(value.view());
+    return detail::split_http_field_parameters(value.view()).token_;
 }
 
 bool is_valid_http_content_type_field_value(std::string_view value) noexcept {
@@ -497,7 +511,8 @@ namespace {
 template <typename visitor_type>
 void visit_accept_encoding_members(std::string_view accept_encoding, visitor_type&& visitor) noexcept {
     detail::http_visit_comma_separated_quoted(accept_encoding, [&visitor](std::string_view item) noexcept {
-        visitor(detail::http_header_token_before_parameters(item), detail::http_weight_parameter(item));
+        const auto [token, suffix] = detail::split_http_field_parameters(item);
+        visitor(token, detail::http_weight_parameter(suffix));
         return true;
     });
 }

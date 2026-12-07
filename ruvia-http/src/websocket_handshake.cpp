@@ -80,13 +80,13 @@ namespace {
 namespace ruvia {
 
 std::optional<permessage_deflate_params> parse_permessage_deflate_params(std::string_view element) noexcept {
-    const auto name = detail::http_header_token_before_parameters(element);
+    const auto [name, suffix] = detail::split_http_field_parameters(element);
     if (!http_ascii_equals_ignore_case(name, "permessage-deflate")) {
         return std::nullopt;
     }
 
     permessage_deflate_params params;
-    const bool valid = http_all_parameters(element, [&params](std::string_view parameter) noexcept {
+    const bool valid = http_all_parameters(suffix, [&params](std::string_view parameter) noexcept {
         const auto equals = parameter.find('=');
         const bool has_value = equals != std::string_view::npos;
         const auto parameter_name = http_trim_ows(parameter.substr(0, equals));

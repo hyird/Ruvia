@@ -403,7 +403,7 @@ TEST(Ruvia, http1_parse_expect_equals_whitespace_is_not_parameter_whitespace) {
         EXPECT_TRUE(is_failure(result, http_parse_error::invalid_header));
     }
 
-    constexpr std::string_view valid[]{"custom=value \t; \ta=b", "custom=\"a b\"; a=\" b \"", "custom=value; ; a=b;", "custom=\"a=b\"; a=\"x=y\""};
+    constexpr std::string_view valid[]{"custom=value \t; \ta=b", "custom=\"a b\"; a=\" b \"", "custom=value; ; a=b;", "custom=\"a=b\"; a=\"x=y\"", "custom=\"a;b\"; a=\"x;y\""};
     for (const auto field : valid) {
         const auto wire = std::string("POST / HTTP/1.1\r\nHost: example.test\r\nExpect: ") + std::string(field) + "\r\nContent-Length: 1\r\n\r\nx";
         const auto result = parse_http1_request_message(wire);

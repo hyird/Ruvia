@@ -8,32 +8,12 @@
 #include "http_field_kind.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_authority.h"
-#include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
 
 namespace ruvia::detail {
-
-// Token-based Accept fields allow one optional weight, not media parameters.
-// The list visitor has already trimmed surrounding OWS. Invalid weights are
-// unacceptable rather than inheriting the unweighted default quality.
-[[nodiscard]] inline int http_weight_parameter(std::string_view value) noexcept {
-    const auto semicolon = value.find(';');
-    if (semicolon == std::string_view::npos) {
-        return 1000;
-    }
-    auto weight = http_trim_ows(value.substr(semicolon + 1));
-    if (weight.size() < 3 || http_ascii_to_lower(static_cast<unsigned char>(weight[0])) != 'q' || weight[1] != '=') {
-        return 0;
-    }
-    const auto qvalue = weight.substr(2);
-    if (qvalue != http_trim_ows(qvalue)) {
-        return 0;
-    }
-    return parse_http_quality_value(qvalue).value_or(0);
-}
 
 enum class response_field_status : std::uint8_t {
     ok,

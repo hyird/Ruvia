@@ -280,13 +280,20 @@ inline void http_visit_comma_separated_tokens(std::string_view value, visitor_ty
     }
 }
 
-[[nodiscard]] inline std::string_view http_header_token_before_parameters(std::string_view value RUVIA_LIFETIMEBOUND) noexcept {
+struct http_field_parameter_split final {
+    std::string_view token_;
+    std::string_view suffix_;
+};
+
+// For fields whose leading token cannot contain quoted strings. Keep the
+// first ';' so an absent parameter list is distinct from an empty slot.
+[[nodiscard]] inline http_field_parameter_split split_http_field_parameters(std::string_view value RUVIA_LIFETIMEBOUND) noexcept {
     const auto semicolon = value.find(';');
-    return http_trim_ows(semicolon == std::string_view::npos ? value : value.substr(0, semicolon));
+    return {http_trim_ows(value.substr(0, semicolon)), semicolon == std::string_view::npos ? std::string_view{} : value.substr(semicolon)};
 }
 
 template <http_temporary_owning_char_string value_type>
-std::string_view http_header_token_before_parameters(value_type&&) = delete;
+http_field_parameter_split split_http_field_parameters(value_type&&) = delete;
 
 // The three status-code digits shared by the HTTP/1 status-line and the
 // HTTP/2 and HTTP/3 `:status` pseudo-field.

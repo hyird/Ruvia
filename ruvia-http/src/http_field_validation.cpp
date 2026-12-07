@@ -72,7 +72,7 @@ template <typename forbidden_name_type>
         return parameters_start == item.size() && is_valid_http_header_name(leading);
     }
     // RFC 9110 section 5.6.6: parameters = *( OWS ";" OWS [ parameter ] ).
-    return is_exact_http_parameter(leading) && http_all_parameters(item, [](std::string_view parameter) noexcept {
+    return is_exact_http_parameter(leading) && http_all_parameters(item.substr(parameters_start), [](std::string_view parameter) noexcept {
         return parameter.empty() || is_exact_http_parameter(parameter);
     });
 }

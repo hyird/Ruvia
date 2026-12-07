@@ -562,13 +562,14 @@ http_protocol_error make_http_protocol_error(multipart_boundary_error error) noe
 }
 
 tl::expected<multipart_boundary, multipart_boundary_error> parse_multipart_boundary(std::string_view content_type_value) noexcept {
-    if (!http_ascii_equals_ignore_case(detail::http_header_token_before_parameters(content_type_value), "multipart/form-data")) {
+    const auto [type, suffix] = detail::split_http_field_parameters(content_type_value);
+    if (!http_ascii_equals_ignore_case(type, "multipart/form-data")) {
         return tl::unexpected(multipart_boundary_error::not_form_data);
     }
     std::optional<multipart_boundary> boundary;
     std::array<char, 70> decoded{};
     detail::http_mime_parameter_names parameter_names;
-    const bool valid = http_all_parameters(content_type_value, [&](std::string_view parameter) noexcept {
+    const bool valid = http_all_parameters(suffix, [&](std::string_view parameter) noexcept {
         if (parameter.empty()) {
             return true;
         }
