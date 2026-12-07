@@ -557,7 +557,7 @@ bool test_destruction_does_not_join_running_callable() {
     std::promise<void> destroyed_promise;
     auto destroyed = destroyed_promise.get_future();
 
-    auto pool = std::make_unique<blocking_pool>(blocking_pool_options{.thread_count_ = 1});
+    auto pool = std::make_unique<blocking_pool>(blocking_pool_options{.thread_count_ = 2});
     if (pool->post([started = std::move(started_promise), finished = std::move(finished_promise), release] {
         started->set_value();
         release.wait();

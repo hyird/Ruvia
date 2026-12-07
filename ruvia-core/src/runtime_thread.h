@@ -33,13 +33,19 @@ public:
         requires(!std::same_as<std::remove_cvref_t<function_type>, runtime_thread>) && std::is_nothrow_invocable_v<function_type&>
     explicit runtime_thread(function_type&& function) {
         using callable_type = std::decay_t<function_type>;
-        auto callable = std::make_unique<callable_type>(std::forward<function_type>(function));
-        start([](void* state) noexcept -> void* {
-            const std::unique_ptr<callable_type> running(static_cast<callable_type*>(state));
-            (*running)();
-            return nullptr;
-        }, callable.get());
-        (void)callable.release();
+        auto* const launch = std::make_unique<callable_type>(std::forward<function_type>(function)).release();
+        // The new thread may finish before pthread_create returns. Only
+        // the failure path may reclaim the launch state on this thread.
+        try {
+            start([](void* state) noexcept -> void* {
+                const std::unique_ptr<callable_type> running(static_cast<callable_type*>(state));
+                (*running)();
+                return nullptr;
+            }, launch);
+        } catch (...) {
+            const std::unique_ptr<callable_type> unstarted(launch);
+            throw;
+        }
     }
 
     runtime_thread(const runtime_thread&) = delete;
@@ -88,6 +94,7 @@ private:
         }
     }
 
+    // If an exception escapes, ownership has not crossed into entry.
     void start(entry_type entry, void* state) {
         // Request the stack on this thread only, independent of libc or executable defaults.
         constexpr std::size_t stack_size = 8 * 1024 * 1024;

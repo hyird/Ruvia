@@ -93,7 +93,6 @@ struct blocking_pool::impl_type final {
         // each thread may also hold one node while moving its callable out.
         nodes_.resize(queue_capacity_ + thread_count_);
         busy_.resize(thread_count_);
-        busy_at_retirement_.resize(thread_count_);
         for (auto& node : nodes_) {
             node.next_ = free_head_;
             free_head_ = &node;
@@ -290,15 +289,19 @@ struct blocking_pool::impl_type final {
                 return stop_drain_thread_ == std::thread::id{} || stop_drain_thread_ == std::this_thread::get_id();
             });
             retiring_threads.swap(threads_);
-            busy_at_retirement_ = busy_;
         }
         for (std::size_t index = 0; index < retiring_threads.size(); ++index) {
             auto& thread = retiring_threads[index];
             if (!thread.joinable()) {
                 continue;
             }
+            // Once admission stops, a busy slot can only become idle.
+            const bool busy = [this, index] {
+                const std::lock_guard lock(mutex_);
+                return busy_[index] != 0;
+            }();
             try {
-                if (busy_at_retirement_[index] != 0) {
+                if (busy) {
                     thread.detach();
                 } else {
                     thread.join();
@@ -341,8 +344,6 @@ struct blocking_pool::impl_type final {
     std::vector<detail::runtime_thread> threads_;
     // Indexed like threads_; set while that thread holds a claimed callable.
     std::vector<unsigned char> busy_;
-    // Same capacity as busy_, so the destructor's snapshot never allocates.
-    std::vector<unsigned char> busy_at_retirement_;
     node_type* free_head_{nullptr};
     std::size_t queued_{0};
     std::size_t reserved_{0};
