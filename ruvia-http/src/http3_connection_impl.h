@@ -451,7 +451,8 @@ public:
     [[nodiscard]] tl::expected<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
     [[nodiscard]] http_finish_status finish_status_from(int result) noexcept;
     [[nodiscard]] int resume_body_stream(std::int64_t stream_id, const stream_state& stream) noexcept;
-    [[nodiscard]] http_finish_status submit_trailer_nv(std::int64_t stream_id, stream_state& stream, const nghttp3_nv* nv, std::size_t count);
+    template <typename trailers_type>
+    [[nodiscard]] http_finish_status submit_trailers(http_stream_id stream_id, const trailers_type& trailers);
 
     struct field_release_guard final {
         detail::http3_field_list& fields_;

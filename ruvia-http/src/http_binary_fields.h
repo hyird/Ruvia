@@ -8,10 +8,13 @@
 #include <string_view>
 #include <vector>
 
+#include "http_binary_message.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_message_framing_fields.h"
+#include "ruvia/http_io_buffer.h"
 #include "ruvia/http_request_head_view.h"
+#include "ruvia/http_response_stream.h"
 
 namespace ruvia::detail {
 
@@ -91,25 +94,6 @@ public:
         entries_.push_back(entry_type{.name_ = entry_name, .value_ = text_type::borrowed(value), .sensitive_ = http_field_never_indexed(lower)});
     }
 
-    void add_lowercase(std::string_view name, std::string_view value, bool sensitive) {
-        reserve_geometric(entries_, entries_.size() + 1);
-        const auto offset = owned_.size();
-        const auto lower = http_lower_header_name(name, [this, offset](std::size_t size) {
-            reserve_geometric(owned_, offset + size);
-            owned_.resize(offset + size);
-            return owned_.data() + offset;
-        });
-        const auto entry_name = lower.data() == name.data() ? text_type::borrowed(name) : text_type{.data_ = nullptr, .offset_ = offset, .size_ = lower.size()};
-        entries_.push_back(entry_type{.name_ = entry_name, .value_ = text_type::borrowed(value), .sensitive_ = sensitive});
-    }
-
-    template <typename field_range_type>
-    void add_lowercase_fields(const field_range_type& fields) {
-        for (const auto& field : fields) {
-            add_lowercase(field.name(), field.value());
-        }
-    }
-
     // Request validation is complete. The request and formatted length remain
     // borrowed until the native submit call copies the section.
     void prepare_regular_request(const http_request_head_view& request, std::optional<std::string_view> authority, std::string_view content_length) {
@@ -150,6 +134,20 @@ public:
         add_lowercase_fields(request.headers_);
     }
 
+    // Raw request trailers still need syntax and permission checks (RFC 9110
+    // §6.5.1). The response section type already proves both.
+    [[nodiscard]] bool prepare_trailers(std::span<const http_header_view> trailers, std::uint64_t limit) {
+        return prepare_trailer_fields(trailers, limit, [](const http_header_view& field) noexcept {
+            return http_binary_is_valid_outbound_regular_header(field.name(), field.value()) && !is_forbidden_http_request_trailer_field_name(field.name());
+        });
+    }
+
+    [[nodiscard]] bool prepare_trailers(const http_response_trailer_section& trailers, std::uint64_t limit) {
+        return prepare_trailer_fields(trailers.fields(), limit, [](const http_header_view&) noexcept {
+            return true;
+        });
+    }
+
     // Resolves owned offsets once every entry is final.
     [[nodiscard]] std::span<const nv_type> nv() {
         nv_.clear();
@@ -169,6 +167,26 @@ public:
     }
 
 private:
+    void add_lowercase_fields(std::span<const http_header_view> fields) {
+        for (const auto& field : fields) {
+            add_lowercase(field.name(), field.value());
+        }
+    }
+
+    template <typename validator_type>
+    [[nodiscard]] bool prepare_trailer_fields(std::span<const http_header_view> trailers, std::uint64_t limit, const validator_type& valid) {
+        binary_field_section_size section_size(limit);
+        for (const auto& field : trailers) {
+            if (!valid(field) || !section_size.add(field.name(), field.value())) {
+                return false;
+            }
+        }
+        clear();
+        reserve(trailers.size());
+        add_lowercase_fields(trailers);
+        return true;
+    }
+
     struct text_type final {
         const char* data_{nullptr};
         std::size_t offset_{0};

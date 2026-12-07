@@ -241,14 +241,29 @@ int http3_connection::impl::resume_body_stream(std::int64_t stream_id, const str
     return result;
 }
 
-http_finish_status http3_connection::impl::submit_trailer_nv(std::int64_t stream_id, stream_state& stream, const nghttp3_nv* nv, std::size_t count) {
-    const int result = nghttp3_conn_submit_trailers(connection_.get(), stream_id, nv, count);
+template <typename trailers_type>
+http_finish_status http3_connection::impl::submit_trailers(http_stream_id stream_id, const trailers_type& trailers) {
+    const auto native_id = detail::try_http3_stream_id(stream_id);
+    if (!native_id) {
+        return http_finish_status::closed;
+    }
+    const auto validated = finishable_stream(*native_id);
+    if (!validated) {
+        return validated.error();
+    }
+    auto& stream = **validated;
+    field_release_guard guard{fields_};
+    if (!fields_.prepare_trailers(trailers, outbound_field_limit())) {
+        return http_finish_status::invalid_message;
+    }
+    const auto nv = fields_.nv();
+    const int result = nghttp3_conn_submit_trailers(connection_.get(), *native_id, nv.data(), nv.size());
     throw_if_no_memory(result);
     if (result != 0) {
         return finish_status_from(result);
     }
     stream.send_phase_ = send_phase::trailers_ended;
-    const int resume_result = resume_body_stream(stream_id, stream);
+    const int resume_result = resume_body_stream(*native_id, stream);
     throw_if_no_memory(resume_result);
     if (resume_result != 0) {
         return finish_status_from(resume_result);
@@ -510,24 +525,7 @@ http_finish_status http3_connection::finish_request(http_stream_id stream_id, st
     if (trailers.empty()) {
         return finish_stream(stream_id);
     }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (!native_id) {
-        return http_finish_status::closed;
-    }
-    const auto validated = impl_->finishable_stream(*native_id);
-    if (!validated) {
-        return validated.error();
-    }
-    auto* stream = *validated;
-    if (!detail::http_binary_are_valid_outbound_request_trailers(trailers, impl_->outbound_field_limit())) {
-        return http_finish_status::invalid_message;
-    }
-    impl::field_release_guard guard{impl_->fields_};
-    impl_->fields_.clear();
-    impl_->fields_.reserve(trailers.size());
-    impl_->fields_.add_lowercase_fields(trailers);
-    const auto nv = impl_->fields_.nv();
-    return impl_->submit_trailer_nv(*native_id, *stream, nv.data(), nv.size());
+    return impl_->submit_trailers(stream_id, trailers);
 }
 
 tl::expected<http_buffered_response_write_plan, http_response_head_error> http3_connection::submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date) {
@@ -615,25 +613,7 @@ http_finish_status http3_connection::finish_response(http_stream_id stream_id, c
     if (trailers.empty()) {
         return finish_stream(stream_id);
     }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (!native_id) {
-        return http_finish_status::closed;
-    }
-    const auto validated = impl_->finishable_stream(*native_id);
-    if (!validated) {
-        return validated.error();
-    }
-    auto* stream = *validated;
-    const auto fields = trailers.fields();
-    if (!detail::http_binary_fields_fit(fields, impl_->outbound_field_limit())) {
-        return http_finish_status::invalid_message;
-    }
-    impl::field_release_guard guard{impl_->fields_};
-    impl_->fields_.clear();
-    impl_->fields_.reserve(fields.size());
-    impl_->fields_.add_lowercase_fields(fields);
-    const auto nv = impl_->fields_.nv();
-    return impl_->submit_trailer_nv(*native_id, *stream, nv.data(), nv.size());
+    return impl_->submit_trailers(stream_id, trailers);
 }
 
 http_submit_status http3_connection::submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date) {

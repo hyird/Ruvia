@@ -366,25 +366,6 @@ private:
     return is_valid_http_header_name(name) && is_valid_http_header_value(value) && !is_forbidden_http_binary_connection_field(name);
 }
 
-// The one outbound request trailer section check for HTTP/2 and HTTP/3:
-// regular field syntax, request trailer permission (RFC 9110 section 6.5.1)
-// and the section size against `limit`.
-[[nodiscard]] inline bool http_binary_are_valid_outbound_request_trailers(std::span<const http_header_view> trailers, std::uint64_t limit) noexcept {
-    binary_field_section_size section_size(limit);
-    return std::ranges::all_of(trailers, [&section_size](const http_header_view& field) noexcept {
-        return http_binary_is_valid_outbound_regular_header(field.name(), field.value()) && !is_forbidden_http_request_trailer_field_name(field.name()) && section_size.add(field.name(), field.value());
-    });
-}
-
-// Fields already validated by their section type only need the binary
-// section size check against `limit`.
-[[nodiscard]] inline bool http_binary_fields_fit(std::span<const http_header_view> fields, std::uint64_t limit) noexcept {
-    binary_field_section_size section_size(limit);
-    return std::ranges::all_of(fields, [&section_size](const http_header_view& field) noexcept {
-        return section_size.add(field.name(), field.value());
-    });
-}
-
 // Cross-field constraints only. Decoded :path syntax is already checked;
 // senders combine this predicate with the origin-form grammar below.
 [[nodiscard]] inline bool http_binary_request_path_matches_method_and_scheme(http_known_method method, std::string_view scheme, std::string_view path) noexcept {

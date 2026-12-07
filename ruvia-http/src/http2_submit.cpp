@@ -350,13 +350,8 @@ http_finish_status http2_engine::finish_request(std::uint32_t stream_id, std::sp
         if (!can_send_empty_end_stream(stream_id)) {
             return http_finish_status::backpressured;
         }
-    } else {
-        if (!http_binary_are_valid_outbound_request_trailers(trailers, max_http_header_bytes)) {
-            return http_finish_status::invalid_message;
-        }
-        fields_.clear();
-        fields_.reserve(trailers.size());
-        fields_.add_lowercase_fields(trailers);
+    } else if (!fields_.prepare_trailers(trailers, max_http_header_bytes)) {
+        return http_finish_status::invalid_message;
     }
     end_local_stream(*stream, trailers.empty());
     return http_finish_status::accepted;
@@ -377,14 +372,8 @@ http_finish_status http2_engine::finish_response(std::uint32_t stream_id, const 
         if (!can_send_empty_end_stream(stream_id)) {
             return http_finish_status::backpressured;
         }
-    } else {
-        const auto trailer_fields = trailers.fields();
-        if (!http_binary_fields_fit(trailer_fields, max_http_header_bytes)) {
-            return http_finish_status::invalid_message;
-        }
-        fields_.clear();
-        fields_.reserve(trailer_fields.size());
-        fields_.add_lowercase_fields(trailer_fields);
+    } else if (!fields_.prepare_trailers(trailers, max_http_header_bytes)) {
+        return http_finish_status::invalid_message;
     }
     end_local_stream(*stream, trailers.empty());
     return http_finish_status::accepted;
