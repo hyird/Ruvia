@@ -42,6 +42,7 @@ flowchart TB
 - **RAII 与守卫作用域**：优先 Rule of Zero（自定义/删除其一时核对其余）；在下一次可能失败操作前将资源交标准容器、`unique_ptr` 或守卫（可移动独占句柄移后置空，保多步构造中途抛错逆序回滚）；在途 I/O 宿主禁拷移，可移动句柄绑稳定状态块；`commit`/`flush`/`join` 显式执行，不藏析构；**线程互斥锁在可能挂起的 `co_await` 前释放**，跨挂起租约由执行协程持有至完成/取消清理。
 - **指针、引用与对象生存期**：禁裸 `new`/`delete`（侵入计数、无锁交接、协程帧前缀与 SBO 原语除外）；`shared_ptr` 限跨异步共享状态块、`shared_ptr<const T>` 快照与可插拔存储，**禁非拥有观察指针改 `shared_ptr`/`weak_ptr`**；不可空不重绑用引用，仅可空、置空、解绑、值句柄、侵入链表或 C 边界用裸指针（禁 `optional<reference_wrapper<T>>`）。大小对齐!=开始生存，C 数组用 `vector`/`array`，SBO 存构造返回指针不强转首字节；联合体访问前须在生存期，原位替换禁先析构再抛错留计入 `size()` 空槽。
 - **借用期限与协程寿命**：返回/保存 `span`/`string_view`/迭代器须明示拥有者与失效操作（`borrowed_range` 不保活，扩容/擦除后重取）；可留存 `borrowed_text`/`borrowed_span` 拒临时容器与 `initializer_list`（同步消费可），宿主借用访问器限左值删右值，临时等待物删一元 `operator&`（`RUVIA_LIFETIMEBOUND` 与删拷移不阻纯右值直构返回成员）。**成员协程不延 `*this` 寿命且引用参数不变拥有者**，可留存冷任务返回前须拥有化或绑 `operation_scope`；挂起协程 lambda 禁读短命闭包捕获（即使按值，优先按值接参具名协程）。
+- **范围循环先绑定拥有者**：在 C++20 中，若 `view()` 返回借用，`for (auto x : make_owner().view())` 不会因遍历该视图而延长宿主寿命。用初始化语句 `for (auto owner = make_owner(); auto x : owner.view())`；若工厂直接返回拥有元素的容器，则可直接遍历返回值。见 [stmt.ranged](https://timsong-cpp.github.io/cppwp/n4861/stmt.ranged)。
 - **防重入、自别名与求值顺序**：重置包装先 `std::exchange` 置空再析构；终结回调前栈上快照，调用后禁访 `this`，成员按析构逆序声明（取消解链放末位）；输入借用目标存储先构独立缓冲再替换，嵌套移动测自包含，同数组用索引/偏移（跨对象 `uintptr_t` 作差非可移植保证）；转发才用 `std::forward` 不重复消费，NRVO 写 `return value;`，禁同调用既移走又读移前状态；有界投递先快照句柄取准入槽位再调同步工厂，被拒退回完整负载。
 
 ```mermaid
@@ -58,6 +59,7 @@ flowchart LR
 ```
 
 - **Share-Nothing 与锁外执行**：`core` 独占循环与线程，跨线程/`blocking_pool` 仅传独立所有权或不可变快照；共享非原子须明示 happens-before（`relaxed` 限纯计数，原子标志交接须配对同步）；锁内仅换指针/摘链，**回调、移动与析构严禁持锁**，同线程唤醒延至下轮循环防栈递归。
+- **条件变量等待状态，不等待通知**：阻塞池等候工作时，用同一把互斥锁修改和读取队列及停机谓词，调用 `cv.wait(lock, pred)`。通知不保存，唤醒也不等于已有工作。若多次等待共用一个超时预算，先算截止点，再用 `wait_until`；不要让每次虚假唤醒都重置整段预算。见 [thread.condition.condvar](https://timsong-cpp.github.io/cppwp/n4861/thread.condition.condvar)。
 - **结构化协程与异步收尾**：`ruvia::task<T>` 固定 `sizeof(void*)` 仅右值 `co_await`（移至宿主标运行态，`suspend_race_state` 裁决，交付前回收帧，弃 `root_task` 未消费异常入 failure sink，挂防重入与析构守卫）；并发子任务用 `task_scope` 退出前 `co_await join()`；可留存操作经 `operation_scope::attach()` 跟踪（先清冷任务，在途退清再失效句柄；不依赖帧分配器调用；不逃逸可省）；共用收尾（停准入按需取消 $\rightarrow$ `close_and_join()` $\rightarrow$ 释资源，**禁析构内阻塞 Worker**）；`stop_group` 经带 `operation_id/generation` 代理跨线程取消，等待槽锁内转移结果、清零代际解链并唤醒。
 - **连接池与启停机**：预分配槽位，共享流水线遇更早独占/`stalled` 停并防饥饿，无进展超时跨读者连续计量，非读者取消由后继读者吸收孤儿结果；**超时、取消、I/O 异常、半关闭或未捕获退出须在还租前立即关断淘汰连接**。两阶段启动：`start()` 绑端拒重 $\rightarrow$ barrier 后 `serve()` accept；直接断连停机（无排空等待）：`停接入` $\rightarrow$ `断全连接` $\rightarrow$ `停 I/O 后 join()`（`join()` 前校验非目标 Worker 防自锁，清理钩子禁抛）。
 - **零额外池层与防 DoS**：静态 `mimalloc` 全局接管（关 Asio 小块与帧缓存，禁 `pmr`/Arena/`mi_heap_t`/Worker/空闲块池及隐式 `thread_local` 池）；挂起前释临时源容器，空消息零分配；短数据与回调用 SBO，长连接缓冲按水位线 `trim`、`consume()` 摊销前移；留存入站首部与正文入单连接 + Worker 两级 `inbound_buffer_account`/`inbound_buffer_budget`（超限抛 `bad_alloc` $\rightarrow$ `503`）。超时分无活动与绝对完成截止期，流式 EOF 唯一 `nullopt` 且单次操作独立计截止期；外部声明长度受上界与底线（如 64 KiB）约束按到达几何扩容（禁一次预分配）；嵌套配额只紧不松，多级限流独立叠加。
@@ -65,6 +67,7 @@ flowchart LR
 ### 回调注册与异步结果
 
 - 新增回调入口时写清三件事：由谁持有、在哪个执行上下文调用、调用一次还是持续订阅。一次性回调在调用用户代码前从槽位摘下；持久订阅则明确解除注册后，已排队的回调是否仍会交付。取消请求不等于回调已退出，观察对象须活到最后一次可能访问结束。
+- **`await_suspend` 的最后一次访问**：进入 `await_suspend` 时协程已挂起。一旦把句柄交给可能立即恢复它的一方，等待物就可能在 `await_suspend` 返回前析构。先准备好投递所需状态；成功交接后不再访问等待物、不抛异常，也不再返回 `false` 触发第二次恢复。同步完成与稍后完成复用既有 `suspend_race_state` 裁决；它不替代跨线程同步。见 [expr.await](https://timsong-cpp.github.io/cppwp/n4861/expr.await#5.1)。
 - 判断借用能否跨边界时，看数据的拥有者，而不是包装类型。在[阻塞卸载示例](examples/workers_blocking.cpp)中，投递前把请求参数复制为 `std::string`，工作项不再依赖请求缓冲；同步消费同一参数时则不需要这次复制。
 - 交付异步结果时，区分「工作已完成」与「业务成功」。例如 `run_blocking` 返回后，若调用方要区分拒绝与执行失败，就按结果分支处理；若契约要求失败上抛，直接 `take_value()`。不要先无条件判错，再捕获并重新抛出同一错误。
 
@@ -91,6 +94,8 @@ flowchart LR
 | **显式禁用** | 用 `variant`/静态分派、手写单遍状态机、`using`、`static_cast`/`bit_cast` | 禁 C++20 Modules、编译器扩展、业务 `dynamic_cast`（`typeid` 限异常归并）、`<regex>`、库内 `<iostream>`、`typedef`、C 强转、VLA/`alloca` |
 
 - **数值、时钟与流式解析**：整数窄化/转无符号前原始域校验（`in_range` 限标准整数），浮点窄化前比原值上下界（不用 `isfinite` 代）保字面量精度，掩码单项验 2 的幂；时长容量用饱和算术或 `limit - used < delta`，正延迟低精度转换向上取整 ceil，超时限流用 `steady_clock`。外部格式按字段宽度/字节序/编码序列化且禁写填充（`trivially_copyable` 不可直写，`bit_cast` 不转格式，`memcmp` 不代比较）。复杂流提具名函数/协程，单遍词法转义扫描（禁二次遍历/格式再解析），跨行流式折叠，`need_input` 存偏移防 $O(N^2)$，未转义零拷贝、按需 Copy-on-Unescape。
+- **区分数值前缀与完整字段**：`std::from_chars` 解析 `"12x"` 可以成功并停在 `x`。要求整字段为数字时，同时检查 `ptr == last` 和 `ec`；有分隔符的组合语法则从 `ptr` 继续。`result_out_of_range` 不更新目标值：是拒绝还是像 `Max-Forwards` 那样饱和，由字段契约决定。见 [charconv.from.chars](https://timsong-cpp.github.io/cppwp/n4861/charconv.from.chars)。
+- **哈希必须服从键的相等语义**：凡 `equal(a, b)` 为真，两个键的哈希必须相同，异构查找也一样。例如按 ASCII 忽略大小写比较，就不能按原字节区分大小写来哈希。用 `string_view` 作驻留键时，底层字节在键留在表内期间不仅要存活，还不能被改写；否则指针仍有效，查找却可能落入错误的桶。见 [unord.req](https://timsong-cpp.github.io/cppwp/n4861/unord.req#5)。
 - **错误与异常边界**（四级分流与形状见 `STYLE.md`）：外部输入错误返回值禁吞 `bad_alloc`；异常禁作控制流，仅能恢复/补上下文/履行契约层捕获（禁逐层重抛或转空值）；DLL 与 C 回调禁穿透 C++ 异常，`catch (...)` 仅顶层/`exception_ptr`/C 边界兜底并 `report_unhandled_failure` 上报（禁吞取消/停机）。至少基本异常保证，关键变更两阶段强保证，不可回滚状态机（`nghttp2`/`nghttp3`/HPACK）失败置毒至 `reset()`/断连；析构/释放/停止回调禁外抛（清理错误内部消化/上报，防成员传染 `noexcept(false)`）；底层不抛的移动构造/移动赋值标（条件）`noexcept` 保容器扩容与两阶段提交强保证；可能分配或外抛的函数禁盲标 `noexcept`（逸出即 `std::terminate()` 且不保证栈展开，见 [except.terminate](https://timsong-cpp.github.io/cppwp/n4861/except.terminate)；禁旧 `throw(...)`）。
 
 ### 从调用方审查公开 API
@@ -104,6 +109,7 @@ flowchart LR
 - **头文件与编译防火墙**：统一 `#pragma once`；公开头单层放 `include/ruvia/*.h`（非 `detail` 与 `src/` 隔离，跨库私有放根 `internal/` 属 `ruvia::detail` 不导出）；公开头无 PCH 独立自包含并最小 `#include`，指针/引用与 `detail::*_state` 前置声明，第三方 C 头（`nghttp2`/`ngtcp2`/`nghttp3`/`libpq`/`mysql`/`hiredis`）下沉 `src/`；`src/pch.h` 仅加速库内 `.cpp`，`.inl` 自包含，头文件与全局禁 `using namespace`。
 - **ODR、宏卫生与静态链接**：头内非模板函数/变量标 `inline`/`constexpr`，`.cpp` 私有入匿名命名空间（协程夹具例外见 `STYLE.md`）；影响公开布局、模板或 `inline` 定义的宏须由 CMake `PUBLIC` 导出防 ODR 违约（[basic.def.odr](https://timsong-cpp.github.io/cppwp/n4861/basic.def.odr)）；公开宏统一 `RUVIA_`、`__VA_OPT__` 与 `::ruvia::`。CMake 禁 `GLOB`，源码/头与开关同源裁剪，`ruvia_find_package` 与 `ruviaConfig.cmake` 同源生成；静态库控制器经 `ruvia_link_controllers`（`WHOLE_ARCHIVE`/`OBJECT_LIBRARY`）防剥离；非 Windows `ruvia-core` 默认 `WHOLE_ARCHIVE` 链 `mimalloc-static`（Sanitizer 退回普通链接），Windows 用 MSVC 静态 CRT。
 - **跨平台、零警告与原生边界**：锁定 C++20（`CMAKE_CXX_EXTENSIONS=OFF`），兼容 Linux（GCC/Clang，glibc/musl）与 Windows x64（MSVC `/utf-8` `/Zc:preprocessor` `/permissive-`），`(std::max)` 加括号防宏污染，ASCII 转换先转 `unsigned char`；`-Wall -Wextra -Wpedantic`（GCC `-Wshadow=local`）与 MSVC `/W4` 在 `-Werror` 及 CI Release LTO/LTCG 零警告，禁大范围 `#pragma` 压制告警。`memcpy`/`memcmp`/`string_view(const char*)` 零长须非空指针，C 句柄立即 RAII 接管，系统调用失败紧邻读 `errno`/`WSAGetLastError()`/`GetLastError()` 转 `error_code`。
+- **文本切片不是 C 字符串**：`string_view::data()` 不保证视图末尾有 `'\0'`，即使底层来自 `std::string`，子串也可能在原串中间结束。C API 支持长度时传指针和长度；只收零结尾字符串时，复用满足契约的 `c_str()`，否则在边界构造拥有副本。若嵌入 NUL 会改变字段含义，在首次接收外部文本时拒绝；复制不会消除截断。见 [string.view.access](https://timsong-cpp.github.io/cppwp/n4861/string.view.access#14)。
 - **模块组织与文件演进**：一文件一内聚职责，四库同尺度不设行数阈值（巨文件与碎片壳文件同罪）；名实冲突先改名，拆分须同时命中信号、可独立验证且消真实依赖传染/无关扩散，否则保原状；仅当承载多套独立角色/状态机/依赖集、跨两子模块复用传染依赖或常规改必跨无关区时，按端/策略/编解码拆完整类型族（零散常量/单辅助并入宿主，头与 `.cpp` 不强制配对）；总共同改零散文件合并，共享声明两 `.cpp` 复用才下沉内部头；未经允许不改公开契约（迁公开符号须确认），拆合改名须一次迁全部符号、调用方、测试、文档与构建清单并删净旧入口。
 
 ### 实现隔离与下游影响
