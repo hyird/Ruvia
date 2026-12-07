@@ -354,18 +354,21 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
     });
 }
 
+void worker_dispatcher::place_timer_entry(std::size_t index, const timer_entry& entry) noexcept {
+    timers_[index] = entry;
+    timer_slots_[entry.slot_].heap_index_ = index;
+}
+
 void worker_dispatcher::sift_timer_up(std::size_t index, timer_entry entry_value) noexcept {
     while (index > 0) {
         const auto parent = (index - 1) / 2;
         if (!timer_entry_earlier(entry_value, timers_[parent])) {
             break;
         }
-        timers_[index] = timers_[parent];
-        timer_slots_[timers_[index].slot_].heap_index_ = index;
+        place_timer_entry(index, timers_[parent]);
         index = parent;
     }
-    timers_[index] = entry_value;
-    timer_slots_[entry_value.slot_].heap_index_ = index;
+    place_timer_entry(index, entry_value);
 }
 
 void worker_dispatcher::sift_timer_down(std::size_t index, timer_entry entry_value) noexcept {
@@ -380,12 +383,10 @@ void worker_dispatcher::sift_timer_down(std::size_t index, timer_entry entry_val
         if (!timer_entry_earlier(timers_[child], entry_value)) {
             break;
         }
-        timers_[index] = timers_[child];
-        timer_slots_[timers_[index].slot_].heap_index_ = index;
+        place_timer_entry(index, timers_[child]);
         index = child;
     }
-    timers_[index] = entry_value;
-    timer_slots_[entry_value.slot_].heap_index_ = index;
+    place_timer_entry(index, entry_value);
 }
 
 void worker_dispatcher::erase_timer_heap_entry(std::size_t slot_index) noexcept {
@@ -396,7 +397,7 @@ void worker_dispatcher::erase_timer_heap_entry(std::size_t slot_index) noexcept 
     const auto last = timers_.size() - 1;
     if (index != last) {
         const auto moved = timers_.back();
-        const bool move_up = timer_entry_earlier(moved, timers_[index]);
+        const bool move_up = index != 0 && timer_entry_earlier(moved, timers_[index]);
         timers_.pop_back();
         if (move_up) {
             sift_timer_up(index, moved);
@@ -560,7 +561,6 @@ move_only_function<void(worker_timer_status)> worker_dispatcher::release_timer_s
     auto& slot = timer_slots_[slot_index];
     slot.occupied_ = false;
     slot.cancel_requested_ = false;
-    slot.heap_index_ = no_timer_slot;
     // A callback move can rearm its registration, but cannot reuse this slot
     // until the move has finished.
     const bool claimed = slot.active_generation_.exchange(0, std::memory_order_acq_rel) != 0;

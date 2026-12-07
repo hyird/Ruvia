@@ -213,14 +213,15 @@ private:
     [[nodiscard]] bool has_occupied_timer(std::size_t slot, std::uint64_t generation) const noexcept;
     [[nodiscard]] bool timer_due_this_round(const timer_entry& entry) const noexcept;
     [[nodiscard]] bool timer_entry_earlier(const timer_entry& left, const timer_entry& right) const noexcept;
+    void place_timer_entry(std::size_t index, const timer_entry& entry) noexcept;
     void sift_timer_up(std::size_t index, timer_entry entry_value) noexcept;
     void sift_timer_down(std::size_t index, timer_entry entry_value) noexcept;
     void erase_timer_heap_entry(std::size_t slot_index) noexcept;
     // Gives an empty heap's storage back when it outgrew the startup
     // reservation, so a timer burst is not retained for the worker's lifetime.
     void release_drained_timer_heap() noexcept;
-    // Deactivates an active slot, returns it to the free list, and hands back
-    // its completion for the caller to invoke or destroy.
+    // Deactivates a slot with no heap entry, returns it to the free list, and
+    // hands back its completion for the caller to invoke or destroy.
     [[nodiscard]] move_only_function<void(worker_timer_status)> release_timer_slot(std::size_t slot) noexcept;
     // Removes a live timer from the queue and hands back its completion; empty
     // when the timer already expired or was cancelled.

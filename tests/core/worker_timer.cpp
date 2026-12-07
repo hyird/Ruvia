@@ -1156,7 +1156,7 @@ TEST(Ruvia, timer_expiration_follows_distinct_deadlines) {
 
 TEST(Ruvia, timer_cancelling_non_root_preserves_remaining_deadline_order) {
     using clock_type = std::chrono::steady_clock;
-    for (const char cancelled : {'B', 'F'}) {
+    for (const std::string_view cancelled : {"B", "F", "BC", "FE"}) {
         SCOPED_TRACE(cancelled);
         decltype(auto) context = ruvia::test::new_test_io_context();
         ruvia::event_loop_attachment attachment(context);
@@ -1173,13 +1173,18 @@ TEST(Ruvia, timer_cancelling_non_root_preserves_remaining_deadline_order) {
                     order += label;
                 }));
             }
-            // Removing B promotes C; removing F moves D ahead of E.
-            timers[static_cast<std::size_t>(cancelled - 'A')].cancel();
+            for (const char label : cancelled) {
+                timers[static_cast<std::size_t>(label - 'A')].cancel();
+            }
+        });
+        std::string expected = "ABCDEFG";
+        std::erase_if(expected, [cancelled](char label) {
+            return cancelled.find(label) != std::string_view::npos;
         });
         const auto watchdog = clock_type::now() + std::chrono::seconds(1);
-        while (order.size() < timers.size() - 1 && context.run_one_until(watchdog) != 0) {
+        while (order.size() < expected.size() && context.run_one_until(watchdog) != 0) {
         }
-        EXPECT_EQ(order, cancelled == 'B' ? "ACDEFG" : "ABCDEG");
+        EXPECT_EQ(order, expected);
         attachment.request_stop();
         context.restart();
         attachment.run();
