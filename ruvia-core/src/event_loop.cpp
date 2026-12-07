@@ -38,13 +38,18 @@ std::size_t default_loop_count() noexcept {
     return (std::max)(std::size_t{1}, static_cast<std::size_t>(std::thread::hardware_concurrency()));
 }
 
-// A pointer borrows (as a non-owning alias), options build an owned pool,
-// nullptr leaves the loop without one.
-std::shared_ptr<blocking_pool> resolve_blocking_pool(const std::variant<blocking_pool_options, blocking_pool*>& choice) {
+[[nodiscard]] detail::event_loop_blocking_pool resolve_blocking_pool(const std::variant<blocking_pool_options, blocking_pool*>& choice) {
     if (const auto* const borrowed = std::get_if<blocking_pool*>(&choice)) {
-        return std::shared_ptr<blocking_pool>(std::shared_ptr<void>{}, *borrowed);
+        return *borrowed;
     }
     return std::make_shared<blocking_pool>(std::get<blocking_pool_options>(choice));
+}
+
+[[nodiscard]] blocking_pool* observe_blocking_pool(const detail::event_loop_blocking_pool& pool) noexcept {
+    if (const auto* const owner = std::get_if<std::shared_ptr<blocking_pool>>(&pool)) {
+        return owner->get();
+    }
+    return std::get<blocking_pool*>(pool);
 }
 
 }  // namespace
@@ -78,8 +83,8 @@ event_loop_pool::impl_type::impl_type(event_loop_pool_options options) {
         throw std::invalid_argument("event loop queue capacity must be greater than zero");
     }
     const auto pool = resolve_blocking_pool(options.blocking_pool_);
-    if (std::holds_alternative<blocking_pool_options>(options.blocking_pool_)) {
-        owned_blocking_pool_ = pool;
+    if (const auto* const owner = std::get_if<std::shared_ptr<blocking_pool>>(&pool)) {
+        owned_blocking_pool_ = *owner;
     }
     loops_.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
@@ -445,9 +450,9 @@ private:
     std::shared_ptr<event_loop_state> active_loop_;
 };
 
-event_loop_state::event_loop_state(std::size_t queue_capacity, std::shared_ptr<blocking_pool> pool) :
+event_loop_state::event_loop_state(std::size_t queue_capacity, event_loop_blocking_pool pool) :
     blocking_pool_(std::move(pool)),
-    context_ownership_(std::in_place_type<worker_runtime>, worker_runtime_options{.queue_capacity_ = queue_capacity, .blocking_pool_ = blocking_pool_.get()}),
+    context_ownership_(std::in_place_type<worker_runtime>, worker_runtime_options{.queue_capacity_ = queue_capacity, .blocking_pool_ = observe_blocking_pool(blocking_pool_)}),
     io_context_(asio_context(owned_runtime())),
     executor_(io_context_.get_executor()),
     dispatcher_(owned_runtime().dispatcher()),
@@ -460,9 +465,9 @@ event_loop_state::event_loop_state(worker_runtime& runtime) :
     dispatcher_(runtime.dispatcher()),
     worker_(runtime.worker()) {}
 
-event_loop_state::event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, std::shared_ptr<blocking_pool> pool, move_only_function<void(std::exception_ptr)> failure) :
+event_loop_state::event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr)> failure) :
     blocking_pool_(std::move(pool)),
-    context_ownership_(std::in_place_type<attached_context>, external_context, queue_capacity, blocking_pool_.get(), std::move(failure)),
+    context_ownership_(std::in_place_type<attached_context>, external_context, queue_capacity, observe_blocking_pool(blocking_pool_), std::move(failure)),
     io_context_(external_context),
     executor_(external_context.get_executor()),
     dispatcher_(*std::get_if<attached_context>(&context_ownership_)->dispatcher_),

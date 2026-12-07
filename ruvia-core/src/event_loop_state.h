@@ -208,6 +208,8 @@ struct borrowed_runtime final {
     worker_runtime& runtime_;
 };
 
+using event_loop_blocking_pool = std::variant<blocking_pool*, std::shared_ptr<blocking_pool>>;
+
 // One loop's runtime and retirement. A pool loop owns a worker_runtime; an
 // attached loop owns the same worker stop chain over a caller-owned context;
 // a borrowed loop gates the stop admission of a standalone worker_runtime.
@@ -217,10 +219,9 @@ struct borrowed_runtime final {
 struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
     using context_ownership_type = std::variant<worker_runtime, attached_context, borrowed_runtime>;
 
-    // `pool` is null, owning, or a non-owning alias of a borrowed pool.
-    event_loop_state(std::size_t queue_capacity, std::shared_ptr<blocking_pool> pool);
+    event_loop_state(std::size_t queue_capacity, event_loop_blocking_pool pool);
     explicit event_loop_state(worker_runtime& runtime);
-    event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, std::shared_ptr<blocking_pool> pool, move_only_function<void(std::exception_ptr)> failure);
+    event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr)> failure);
 
     [[nodiscard]] worker_runtime& owned_runtime() noexcept {
         return *std::get_if<worker_runtime>(&context_ownership_);
@@ -253,8 +254,8 @@ struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
 
     // First member: unlinks from the worker registry after every other member is gone.
     worker_shutdown_registration shutdown_registration_;
-    // Declared before the runtime so the pool outlives the worker that uses it.
-    std::shared_ptr<blocking_pool> blocking_pool_;
+    // Declared before the runtime so an owned pool outlives its worker.
+    event_loop_blocking_pool blocking_pool_{};
     context_ownership_type context_ownership_;
     asio::io_context& io_context_;
     asio::io_context::executor_type executor_;
