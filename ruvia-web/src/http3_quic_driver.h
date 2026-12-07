@@ -7,8 +7,6 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
-#include <optional>
 #include <system_error>
 
 #include <asio/error.hpp>
@@ -69,26 +67,20 @@ struct worker_turn final {
 }
 
 [[nodiscard]] inline ngtcp2_duration http3_ngtcp2_duration(timeout_duration value) noexcept {
-    const auto milliseconds = static_cast<std::uint64_t>((std::max)(value.value().count(), std::int64_t{0}));
-    return milliseconds > UINT64_MAX / NGTCP2_MILLISECONDS ? UINT64_MAX : milliseconds * NGTCP2_MILLISECONDS;
+    using native_duration = std::chrono::duration<ngtcp2_duration, std::nano>;
+    return saturating_tick_cast<native_duration>(value.value()).count();
 }
 
 [[nodiscard]] inline std::chrono::nanoseconds http3_quic_duration(timeout_duration value) noexcept {
-    const auto milliseconds = (std::max)(value.value().count(), std::int64_t{0});
-    constexpr auto max_ms = (std::chrono::nanoseconds::max)().count() / 1'000'000;
-    return milliseconds >= max_ms ? (std::chrono::nanoseconds::max)() : std::chrono::nanoseconds(milliseconds * 1'000'000);
-}
-
-[[nodiscard]] inline std::chrono::nanoseconds http3_quic_duration(const std::optional<timeout_duration>& value) noexcept {
-    return value.has_value() ? http3_quic_duration(*value) : std::chrono::nanoseconds{0};
+    return saturating_duration_cast<std::chrono::nanoseconds>((std::max)(value.value(), std::chrono::milliseconds::zero()));
 }
 
 [[nodiscard]] inline std::chrono::steady_clock::time_point http3_quic_steady_time(quic_timestamp timestamp) noexcept {
     using nanoseconds = std::chrono::nanoseconds;
-    if (timestamp >= static_cast<quic_timestamp>((std::numeric_limits<nanoseconds::rep>::max)())) {
+    if (timestamp >= static_cast<quic_timestamp>((nanoseconds::max)().count())) {
         return (std::chrono::steady_clock::time_point::max)();
     }
-    return std::chrono::steady_clock::time_point(std::chrono::ceil<std::chrono::steady_clock::duration>(nanoseconds(static_cast<nanoseconds::rep>(timestamp))));
+    return std::chrono::steady_clock::time_point(saturating_duration_cast(nanoseconds(static_cast<nanoseconds::rep>(timestamp))));
 }
 
 [[nodiscard]] inline quic_cid to_quic_cid(const ngtcp2_cid& cid) noexcept {
