@@ -118,12 +118,12 @@ TEST(RuviaHttpPublicApi, tls_client_hello_yields_ja3_ja4_and_peetprint) {
     EXPECT_EQ(parsed->version(), 0x0304U);
     EXPECT_EQ(parsed->server_name(), "example.com");
     EXPECT_EQ(parsed->ja3_raw(), "771,4865-49199,0-10-11-13-16-43,29-23,0");
-    EXPECT_EQ(parsed->ja3().size(), 32U);
+    EXPECT_EQ(parsed->ja3(), "97737df38853b88c4324af06e211c4a1");
 
     const auto tcp_ja4 = parsed->ja4(false);
     const auto quic_ja4 = parsed->ja4(true);
-    EXPECT_TRUE(tcp_ja4.starts_with("t13d0206h2_"));
-    EXPECT_TRUE(quic_ja4.starts_with("q13d0206h2_"));
-    EXPECT_EQ(tcp_ja4.substr(1), quic_ja4.substr(1));
+    EXPECT_EQ(tcp_ja4, "t13d0206h2_c1929292aa6b_fb71836bce29");
+    EXPECT_EQ(quic_ja4, "q13d0206h2_c1929292aa6b_fb71836bce29");
     EXPECT_EQ(parsed->peetprint(), "772-771|4865-49199|0-10-11-13-16-43|29-23|0|h2-http/1.1|1027-2052");
+    EXPECT_EQ(parsed->peetprint_hash(), "b308f5858ccef86e46e03d24b7489aaa");
 }

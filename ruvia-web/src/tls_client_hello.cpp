@@ -111,14 +111,9 @@ void sink_append(md5_hasher& out, std::string_view sv) {
 }
 
 template <typename sink_type>
-void sink_decimal(sink_type& out, std::uint64_t value) {
-    std::array<char, 20> buf{};
-    std::size_t pos = buf.size();
-    do {
-        buf[--pos] = static_cast<char>('0' + (value % 10U));
-        value /= 10U;
-    } while (value != 0U);
-    sink_append(out, std::string_view(buf.data() + pos, buf.size() - pos));
+void sink_decimal(sink_type& out, std::uint16_t value) {
+    std::array<char, max_decimal_size> digits;
+    sink_append(out, format_decimal(digits, value));
 }
 
 template <typename sink_type, typename int_type>
@@ -127,7 +122,7 @@ void emit_decimal_list(sink_type& out, std::span<const int_type> items) {
         if (index != 0) {
             sink_push(out, '-');
         }
-        sink_decimal(out, static_cast<std::uint64_t>(items[index]));
+        sink_decimal(out, items[index]);
     }
 }
 
@@ -190,9 +185,11 @@ void append_sorted_u16_hex_list(sha256& hasher, std::span<const std::uint16_t> i
 }
 
 void append_sha256_hex_prefix_12(std::string& out, sha256& hasher) {
-    std::array<char, sha256_digest_size * 2U> hex{};
-    (void)encode_lower_hex(hex, hasher.finish());
-    out.append(hex.data(), 12U);
+    constexpr std::size_t prefix_bytes = 6;
+    const auto digest = hasher.finish();
+    std::array<char, prefix_bytes * 2> hex;
+    (void)encode_lower_hex(hex, byte_view(digest).first<prefix_bytes>());
+    out.append(hex.data(), hex.size());
 }
 
 [[nodiscard]] std::string_view ja4_version_code(std::uint16_t version) noexcept {
