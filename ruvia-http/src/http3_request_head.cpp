@@ -84,7 +84,6 @@ bool http3_request_head::validate(http_request_target_policy target_policy) {
     }
     detail::request_field_state request_fields{detail::request_field_framing::binary};
     detail::http_content_length_state content_length;
-    bool content_length_seen = false;
     bool regular_seen = false;
     const auto assign_pseudo = [](std::uint32_t& slot, std::uint32_t index) noexcept {
         if (slot != absent) {
@@ -154,7 +153,6 @@ bool http3_request_head::validate(http_request_target_policy target_policy) {
                 if (content_length.parse_field(value) != detail::http_content_length_parse_status::ok) {
                     return false;
                 }
-                content_length_seen = true;
                 break;
             default:
                 break;
@@ -197,11 +195,9 @@ bool http3_request_head::validate(http_request_target_policy target_policy) {
     if (!detail::validate_binary_request_authority_and_host(scheme_value, path_value, authority_ != absent, authority(), host_ != absent, field_value(host_))) {
         return false;
     }
-    if (content_length_seen) {
-        declared_content_length_ = content_length.value();
-        if ((stream_ended_ || connect_method) && declared_content_length_ != std::uint64_t{0}) {
-            return false;
-        }
+    declared_content_length_ = content_length.value();
+    if ((stream_ended_ || connect_method) && declared_content_length_.value_or(0) != 0) {
+        return false;
     }
     const bool synthesize_host = detail::binary_request_synthesizes_host(host_ != absent, authority_ != absent, scheme_value, authority());
     const bool has_cookie = first_cookie_ != absent;

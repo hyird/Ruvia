@@ -487,7 +487,7 @@ TEST(Ruvia, http1_parse_content_length_combined_equal_values) {
 TEST(Ruvia, http1_parse_invalid_content_length_forms_rejected) {
     // Signs, non-decimal notation, trailing junk, and empty combined members are
     // invalid; none can degrade into prefix parsing.
-    for (const auto* value : {"+5", "-5", "0x10", "5abc", "5,", ",5"}) {
+    for (const auto* value : {"+5", "-5", "0x10", "5abc", "5,", ",5", "5, ,5", "5, 6x"}) {
         const std::string raw = std::string("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ") + value + "\r\n\r\n";
         const auto result_value = parse_http1_request_message(raw);
         EXPECT_TRUE(is_failure(result_value, http_parse_error::invalid_content_length));

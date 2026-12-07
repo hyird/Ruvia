@@ -136,21 +136,23 @@ bool http3_connection::impl::validate_received_request_trailers(stream_state& st
 }
 
 bool http3_connection::impl::publish_received_response_head(std::int64_t stream_id, stream_state& stream, std::vector<http_header>& fields, std::optional<http_received_status> status, bool status_invalid, bool stream_ended) {
-    if (stream.received_head_ || status_invalid || !status || status->status() == http_status::switching_protocols || (status->status().is_informational() && stream_ended) || fields.size() > max_http_header_fields) {
+    if (stream.received_head_ || status_invalid || !status || fields.size() > max_http_header_fields) {
         return false;
     }
-    const auto plan = plan_http_response_body(stream.request_method_, status->status());
+    const auto response_status = status->status();
+    const bool informational = response_status.is_informational();
+    if (response_status == http_status::switching_protocols || (informational && stream_ended)) {
+        return false;
+    }
+    const auto plan = plan_http_response_body(stream.request_method_, response_status);
+    const bool parse_length = !informational && plan.content_semantics() != http_response_content_semantics::connect_tunnel;
     detail::http_content_length_state length;
-    bool has_length = false;
     for (const auto& field : fields) {
         if (!detail::is_valid_binary_field_name(field.name()) || !is_valid_http_header_value(field.value()) || detail::is_forbidden_http_binary_response_field(field.name())) {
             return false;
         }
-        if (field.name() == "content-length" && !status->status().is_informational() && plan.content_semantics() != http_response_content_semantics::connect_tunnel) {
-            if (length.parse_field(field.value()) != detail::http_content_length_parse_status::ok) {
-                return false;
-            }
-            has_length = true;
+        if (parse_length && field.name() == "content-length" && length.parse_field(field.value()) != detail::http_content_length_parse_status::ok) {
+            return false;
         }
     }
     auto head = detail::http_client_response_head_access::make(*status, http_protocol_version::http3);
@@ -159,27 +161,28 @@ bool http3_connection::impl::publish_received_response_head(std::int64_t stream_
     }
     // Commit the gate only after its event is queued successfully.
     auto request_continue_gate = stream.request_continue_gate_;
-    if (status->status().is_informational()) {
-        const auto signal = request_continue_gate.on_informational(status->status());
+    if (informational) {
+        const auto signal = request_continue_gate.on_informational(response_status);
         publish(detail::http_stream_event_access::make<http_stream_informational_head_event>(static_cast<http_stream_id>(stream_id), std::move(head), signal));
         stream.request_continue_gate_ = request_continue_gate;
         return true;
     }
+    const auto declared_length = length.value();
     auto content = stream.remote_content_;
     if (plan.content_semantics() == http_response_content_semantics::connect_tunnel) {
         content.begin_unbounded();
     } else if (plan.content_semantics() == http_response_content_semantics::without_content) {
         content.begin_forbidden();
-    } else if (has_length) {
-        content.begin_known_length(*length.value());
+    } else if (declared_length) {
+        content.begin_known_length(*declared_length);
     } else {
         content.begin_unbounded();
     }
     if (stream_ended && !content.length_complete()) {
         return false;
     }
-    if (has_length) {
-        detail::http_client_response_head_access::content_length(head, length.value());
+    if (declared_length) {
+        detail::http_client_response_head_access::content_length(head, declared_length);
     }
     const auto signal = request_continue_gate.on_final();
     publish(detail::http_stream_event_access::make<http_stream_response_head_event>(static_cast<http_stream_id>(stream_id), std::move(head), signal, stream_ended));
@@ -187,7 +190,7 @@ bool http3_connection::impl::publish_received_response_head(std::int64_t stream_
     stream.remote_content_ = content;
     stream.received_head_ = true;
     stream.metadata_only_ = plan.content_semantics() == http_response_content_semantics::without_content;
-    stream.discard_content_ = status->status() == http_status::reset_content && plan.content_semantics() == http_response_content_semantics::with_content;
+    stream.discard_content_ = response_status == http_status::reset_content && plan.content_semantics() == http_response_content_semantics::with_content;
     if (plan.content_semantics() == http_response_content_semantics::connect_tunnel) {
         stream.tunnel_active_ = true;
         stream.local_content_.begin_unbounded();

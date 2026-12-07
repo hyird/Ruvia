@@ -1,8 +1,10 @@
 #pragma once
 
+#include <charconv>
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -10,7 +12,6 @@
 #include "http_field_text.h"
 #include "http_field_validation.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/decimal_text.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_transfer_coding.h"
@@ -77,21 +78,38 @@ enum class http_content_length_parse_status : std::uint8_t { ok,
 class http_content_length_state final {
 public:
     [[nodiscard]] http_content_length_parse_status parse_field(std::string_view field_value) noexcept {
-        auto status = http_content_length_parse_status::ok;
-        bool saw_value = false;
-        auto parsed_value = value_;
-        http_visit_comma_separated_quoted_field_items(field_value, [&parsed_value, &status, &saw_value](std::string_view item) noexcept {
-            status = accumulate(item, parsed_value);
-            saw_value = true;
-            return status == http_content_length_parse_status::ok;
-        });
-        if (status == http_content_length_parse_status::ok && !saw_value) {
+        if (field_value.empty()) {
             return http_content_length_parse_status::invalid;
         }
-        if (status == http_content_length_parse_status::ok) {
-            value_ = parsed_value;
+        const auto* const end = field_value.data() + field_value.size();
+        const auto skip_ows = [end](const char* cursor) noexcept {
+            while (cursor != end && is_http_ows_char(*cursor)) {
+                ++cursor;
+            }
+            return cursor;
+        };
+        auto parsed_value = value_;
+        auto* cursor = skip_ows(field_value.data());
+        for (;;) {
+            std::uint64_t member{};
+            const auto [digits_end, error] = std::from_chars(cursor, end, member);
+            if (error != std::errc{}) {
+                return http_content_length_parse_status::invalid;
+            }
+            const auto* const next = skip_ows(digits_end);
+            if (next != end && *next != ',') {
+                return http_content_length_parse_status::invalid;
+            }
+            if (parsed_value && *parsed_value != member) {
+                return http_content_length_parse_status::conflicting;
+            }
+            if (next == end) {
+                value_ = member;
+                return http_content_length_parse_status::ok;
+            }
+            parsed_value = member;
+            cursor = skip_ows(next + 1);
         }
-        return status;
     }
 
     [[nodiscard]] std::optional<std::uint64_t> value() const noexcept {
@@ -99,18 +117,6 @@ public:
     }
 
 private:
-    [[nodiscard]] static http_content_length_parse_status accumulate(std::string_view item, std::optional<std::uint64_t>& value) noexcept {
-        const auto parsed_value = parse_integer<std::uint64_t>(item);
-        if (!parsed_value) {
-            return http_content_length_parse_status::invalid;
-        }
-        if (value.has_value() && *value != *parsed_value) {
-            return http_content_length_parse_status::conflicting;
-        }
-        value = parsed_value;
-        return http_content_length_parse_status::ok;
-    }
-
     std::optional<std::uint64_t> value_;
 };
 

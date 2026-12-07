@@ -21,6 +21,7 @@
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_connection_advertisement.h"
+#include "ruvia/http_content_length.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_priority.h"
@@ -227,6 +228,14 @@ TEST(RuviaHttpPrimitives, websocket_frame_codec_and_accept_key) {
     const auto close_ok = ruvia::encode_websocket_close_payload(ruvia::websocket_close_code{1000}, "normal");
     ASSERT_NE(close_ok.encoded(), nullptr);
     EXPECT_FALSE(ruvia::websocket_close_payload_failure(close_ok.encoded()->bytes()).has_value());
+}
+
+TEST(RuviaHttpPrimitives, content_length_combined_members_preserve_uint64_boundaries) {
+    constexpr auto maximum = (std::numeric_limits<std::uint64_t>::max)();
+    EXPECT_EQ(ruvia::parse_http_content_length("18446744073709551615 \t, \t018446744073709551615"), maximum);
+    EXPECT_EQ(ruvia::parse_http_content_length("18446744073709551615, 18446744073709551616"), std::nullopt);
+    EXPECT_EQ(ruvia::parse_http_content_length("5, \"5\""), std::nullopt);
+    EXPECT_EQ(ruvia::parse_http_content_length(std::string_view{}), std::nullopt);
 }
 
 TEST(RuviaHttpPrimitives, http1_chunk_sse_and_trailer_primitives) {
