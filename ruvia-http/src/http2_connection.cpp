@@ -803,13 +803,14 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     peer_goaway_ = goaway;
     publish_event(http2_queued_event(goaway));
     for (const auto stream_id : unprocessed_stream_ids) {
+        auto* stream = streams_.find(stream_id);
         if (role_ == http_connection_role::server) {
-            (void)close_stream(stream_id, http_stream_close_source::peer_goaway, goaway.error());
+            (void)close_stream(stream, http_stream_close_source::peer_goaway, goaway.error());
             continue;
         }
         // Higher locally initiated streams were never processed and can be
         // replayed on a new connection (RFC 9113 §8.7).
-        if (close_stream_impl(stream_id, http_stream_close_source::peer_goaway, goaway.error(), close_notification_type::owner_already_knows)) {
+        if (close_stream(stream, http_stream_close_source::peer_goaway, goaway.error(), close_notification_type::owner_already_knows)) {
             publish_event(http2_queued_event(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id)));
         }
     }
@@ -903,13 +904,13 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     // server did no processing; the owner may replay the request. A refusal
     // after a response head contradicts that and stays a reset.
     const bool refused_request = role_ == http_connection_role::client && error == http2_error_code::refused_stream && (stream_id & 1U) != 0 && stream != nullptr && stream->response_status() == nullptr && !stream->has_informational_response();
-    if (stream != nullptr && !stream->is_aborted() && !http2_stream_is_closed(*stream)) {
+    if (stream != nullptr && !http2_stream_is_closed(*stream)) {
         if (refused_request) {
-            if (close_stream_impl(stream_id, http_stream_close_source::peer, error, close_notification_type::owner_already_knows)) {
+            if (close_stream(stream, http_stream_close_source::peer, error, close_notification_type::owner_already_knows)) {
                 publish_event(http2_queued_event(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id)));
             }
         } else {
-            (void)close_stream(stream_id, http_stream_close_source::peer, error);
+            (void)close_stream(stream, http_stream_close_source::peer, error);
         }
     }
     // Rapid reset (CVE-2023-44487): a peer that keeps resetting streams far ahead
@@ -932,12 +933,12 @@ int http2_engine::on_stream_close(std::uint32_t stream_id, std::uint32_t error_c
     // After a connection error the owner learns of every stream's end from
     // connection_error(); nghttp2 closing streams while tearing down (for
     // example on the GOAWAY that caused the error) is not a stream event.
-    if (stream == nullptr || stream->is_aborted() || http2_stream_is_closed(*stream) || local_connection_state_.fatal_failure() != nullptr) {
+    if (stream == nullptr || http2_stream_is_closed(*stream) || local_connection_state_.fatal_failure() != nullptr) {
         return 0;
     }
     // nghttp2 ended a stream Ruvia still considers open: a stream error it
     // detected itself (flow control, frame on a closed half, refused stream).
-    (void)close_stream(stream_id, http_stream_close_source::local, static_cast<http2_error_code>(error_code));
+    (void)close_stream(stream, http_stream_close_source::local, static_cast<http2_error_code>(error_code));
     return 0;
 }
 
@@ -984,7 +985,7 @@ int http2_engine::on_frame_send(const nghttp2_frame& frame) {
         const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
         if (auto* stream = streams_.find(stream_id); stream != nullptr && stream->tunnel().rejected() != nullptr && stream->local_send().connect_pending() != nullptr) {
             (void)stream->reject_local_connect();
-            retire_stream_if_complete(stream_id);
+            retire_stream_if_complete(stream);
         }
     }
     return 0;
@@ -1194,7 +1195,7 @@ void http2_engine::return_received_data(std::uint32_t stream_id, std::uint32_t b
             fail_connection(http2_error_code::internal_error);
         }
     }
-    retire_stream_if_complete(stream_id);
+    retire_stream_if_complete(streams_.find(stream_id));
     flush_output();
 }
 
@@ -1208,8 +1209,7 @@ void http2_engine::flush_output() noexcept {
 
 // --- stream records & lifecycle -----------------------------------------------
 
-void http2_engine::retire_stream_if_complete(std::uint32_t stream_id) noexcept {
-    auto* stream = streams_.find(stream_id);
+void http2_engine::retire_stream_if_complete(http2_stream_state* stream) noexcept {
     if (stream == nullptr || !http2_stream_is_closed(*stream)) {
         return;
     }
@@ -1218,6 +1218,7 @@ void http2_engine::retire_stream_if_complete(std::uint32_t stream_id) noexcept {
         ++completed_responses_;
     }
     release_local_request_stream(*stream);
+    const auto stream_id = stream->id();
     std::erase_if(priorities_, [stream_id](const auto& entry_value) noexcept {
         return entry_value.stream_id_ == stream_id;
     });
@@ -1227,28 +1228,22 @@ void http2_engine::retire_stream_if_complete(std::uint32_t stream_id) noexcept {
     streams_.remove(stream_id);
 }
 
-bool http2_engine::close_stream_impl(std::uint32_t stream_id, http_stream_close_source source_value, http2_error_code error, close_notification_type notification) {
-    auto* stream = streams_.find(stream_id);
+bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_source source_value, http2_error_code error, close_notification_type notification) {
     if (stream == nullptr || stream->is_aborted()) {
         return false;
     }
     if (header_block_.has_value() && &header_block_->context_.stream_ == stream) {
         header_block_.reset();
     }
-    release_local_request_stream(*stream);
-    std::erase_if(priorities_, [stream_id](const auto& entry_value) noexcept {
-        return entry_value.stream_id_ == stream_id;
-    });
+    const auto stream_id = stream->id();
     (void)stream->abort(source_value);
+    // Release the concurrency slot now; outstanding DATA credit keeps the
+    // aborted record alive until its debt is returned.
+    retire_stream_if_complete(stream);
     if (notification == close_notification_type::emit_event) {
         publish_event(http2_queued_event(http_stream_event_access::make<http_stream_closed_event>(stream_id, static_cast<std::uint64_t>(error), source_value)));
     }
-    retire_stream_if_complete(stream_id);
     return true;
-}
-
-bool http2_engine::close_stream(std::uint32_t stream_id, http_stream_close_source source_value, http2_error_code error) {
-    return close_stream_impl(stream_id, source_value, error, close_notification_type::emit_event);
 }
 
 void http2_engine::submit_owner_reset(std::uint32_t stream_id, http2_error_code error) {
@@ -1262,7 +1257,7 @@ void http2_engine::submit_owner_reset(std::uint32_t stream_id, http2_error_code 
 
 void http2_engine::reset_stream_for_peer_error(std::uint32_t stream_id, http2_error_code error) {
     check_nghttp2(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(stream_id), static_cast<std::uint32_t>(error)));
-    (void)close_stream(stream_id, http_stream_close_source::local, error);
+    (void)close_stream(streams_.find(stream_id), http_stream_close_source::local, error);
 }
 
 http2_stream_state* http2_engine::find_outbound_stream(std::uint32_t stream_id) noexcept {

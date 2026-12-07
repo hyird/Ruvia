@@ -154,7 +154,7 @@ bool http2_engine::commit_final_response_head(http2_stream_state& stream, const 
     const auto stream_id = stream.id();
     release_local_request_stream_if_closed(stream);
     flush_session();
-    retire_stream_if_complete(stream_id);
+    retire_stream_if_complete(streams_.find(stream_id));
     return true;
 }
 
@@ -260,7 +260,7 @@ http_data_submit_result http2_engine::submit_data(std::uint32_t stream_id, std::
             release_local_request_stream_if_closed(*stream);
         }
         (void)send_data(stream_id, chunk.substr(0, consumed), terminal);
-        retire_stream_if_complete(stream_id);
+        retire_stream_if_complete(streams_.find(stream_id));
     }
     return {consumed, complete ? http_data_submit_status::complete : http_data_submit_status::backpressured};
 }
@@ -384,14 +384,14 @@ void http2_engine::end_local_stream(http2_stream_state& stream, bool empty_data)
         (void)stream.commit_local_end_stream();
         release_local_request_stream_if_closed(stream);
         send_data(stream_id, {}, http2_end_stream::end_stream);
-        retire_stream_if_complete(stream_id);
+        retire_stream_if_complete(streams_.find(stream_id));
         return;
     }
     submit_header_frames(stream, http2_end_stream::end_stream);
     (void)stream.commit_local_end_stream();
     release_local_request_stream_if_closed(stream);
     flush_session();
-    retire_stream_if_complete(stream_id);
+    retire_stream_if_complete(streams_.find(stream_id));
 }
 
 http_submit_status http2_engine::submit_reset(std::uint32_t stream_id, http2_error_code error) {
@@ -412,7 +412,7 @@ http_submit_status http2_engine::submit_reset(std::uint32_t stream_id, http2_err
     if (local_connection_state_.fatal_failure() != nullptr) {
         // Owner release still retires the stream and its leases after failure;
         // only the wire reset is suppressed on the terminal connection.
-        return close_stream_impl(stream_id, http_stream_close_source::local, http2_error_code::no_error, close_notification_type::owner_already_knows) ? http_submit_status::accepted : http_submit_status::closed;
+        return close_stream(stream, http_stream_close_source::local, http2_error_code::no_error, close_notification_type::owner_already_knows) ? http_submit_status::accepted : http_submit_status::closed;
     }
     // A server owner does not own a peer stream until its initial header block
     // has decoded. A stream whose halves both ended is closed on the wire (RFC
@@ -425,7 +425,7 @@ http_submit_status http2_engine::submit_reset(std::uint32_t stream_id, http2_err
         submit_owner_reset(stream_id, error);
     }
     cancel_push_promise_on(stream_id);
-    (void)close_stream_impl(stream_id, http_stream_close_source::local, error, close_notification_type::owner_already_knows);
+    (void)close_stream(stream, http_stream_close_source::local, error, close_notification_type::owner_already_knows);
     flush_session();
     return http_submit_status::accepted;
 }

@@ -1138,7 +1138,7 @@ private:
     [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_extended_connect_request_head(const http_request_head_view& request, std::string_view authority);
     void release_local_request_stream_if_closed(http2_stream_state& stream) noexcept;
     void release_local_request_stream(http2_stream_state& stream) noexcept;
-    void retire_stream_if_complete(std::uint32_t stream_id) noexcept;
+    void retire_stream_if_complete(http2_stream_state* stream) noexcept;
     [[nodiscard]] bool release_received_data(std::uint32_t stream_id, std::uint32_t bytes);
     // Return consumed receive credit to nghttp2's WINDOW_UPDATE accounting.
     void consume_received(std::uint32_t stream_id, std::size_t bytes);
@@ -1195,8 +1195,7 @@ private:
 
     enum class close_notification_type : std::uint8_t { emit_event,
         owner_already_knows };
-    bool close_stream_impl(std::uint32_t stream_id, http_stream_close_source source, http2_error_code error, close_notification_type notification);
-    bool close_stream(std::uint32_t stream_id, http_stream_close_source source, http2_error_code error);
+    bool close_stream(http2_stream_state* stream, http_stream_close_source source, http2_error_code error, close_notification_type notification = close_notification_type::emit_event);
     void finish_drain_round_trip();
     void begin_final_drain();
     void submit_goaway(std::uint32_t last_stream_id);

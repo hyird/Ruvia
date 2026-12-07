@@ -457,7 +457,7 @@ bool http2_engine::finish_trailers(http2_stream_state& stream) {
     }
     const auto stream_id = stream.id();
     publish_event(http2_queued_event(http_stream_event_access::make<http_stream_message_end_event>(stream_id, stream.take_remote_trailers(), message_content_semantics(stream))));
-    retire_stream_if_complete(stream_id);
+    retire_stream_if_complete(&stream);
     return true;
 }
 
@@ -563,14 +563,14 @@ void http2_engine::emit_request_headers(http2_stream_state& stream) {
             if (remote_closed) {
                 publish_event(http2_queued_event(http2_tunnel_end_event(stream_id)));
             }
-            retire_stream_if_complete(stream_id);
+            retire_stream_if_complete(&stream);
             return;
         }
     }
     if (remote_closed) {
         publish_event(http2_queued_event(http_stream_event_access::make<http_stream_message_end_event>(stream_id, stream.take_remote_trailers(), message_content_semantics(stream))));
     }
-    retire_stream_if_complete(stream_id);
+    retire_stream_if_complete(&stream);
 }
 
 // --- DATA ----------------------------------------------------------------------
@@ -667,7 +667,7 @@ void http2_engine::finish_data_frame(http2_stream_state& stream) {
         reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
         return;
     }
-    retire_stream_if_complete(stream_id);
+    retire_stream_if_complete(&stream);
 }
 
 }  // namespace ruvia::detail
