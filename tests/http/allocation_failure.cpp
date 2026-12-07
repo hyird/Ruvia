@@ -48,6 +48,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/http_transfer_coding.h"
+#include "ruvia/json_value.h"
 #include "ruvia/proxy_protocol.h"
 
 // Replacement operators belong only to this isolated test executable.
@@ -765,6 +766,43 @@ TEST(Ruvia, sse_append_with_aliased_fields_uses_available_capacity) {
         ruvia::append_sse_message(output, {.data_ = original, .event_ = original.substr(1026), .id_ = original.substr(0, 3)});
     }
     EXPECT_EQ(output, expected);
+}
+
+TEST(Ruvia, json_append_of_borrowed_tokens_reuses_capacity_and_survives_failed_growth) {
+    const auto check = [](auto parse) {
+        constexpr std::string_view prefix = "unrelated prefix: ";
+        for (const bool reserve_spare : {false, true}) {
+            SCOPED_TRACE(reserve_spare);
+            std::string output(prefix);
+            output.append("{\"payload\":\"").append(512, 'x').append("\"}");
+            output.resize(output.capacity(), ' ');
+            const std::string before = output;
+            const auto expected = before + before.substr(prefix.size());
+            if (reserve_spare) {
+                output.reserve(expected.size());
+            }
+            const auto token = parse(std::string_view(output).substr(prefix.size()));
+            ASSERT_TRUE(token.has_value());
+            const auto append_without_allocating = [&] {
+                const allocation_scope scope(0);
+                ruvia::append_json(output, token.value());
+            };
+            if (reserve_spare) {
+                append_without_allocating();
+            } else {
+                EXPECT_THROW(append_without_allocating(), std::bad_alloc);
+                ASSERT_EQ(output, before);
+                ruvia::append_json(output, token.value());
+            }
+            EXPECT_EQ(output, expected);
+        }
+    };
+    check([](std::string_view input) {
+        return ruvia::json_value::parse(input);
+    });
+    check([](std::string_view input) {
+        return ruvia::json_object::parse(input);
+    });
 }
 
 TEST(Ruvia, sse_parser_releases_large_discarded_field_storage_before_the_next_event) {
