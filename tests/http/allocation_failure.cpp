@@ -34,6 +34,7 @@
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_quic_connection.h"
 #endif
+#include "ruvia/http_authority.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_cookie.h"
@@ -460,6 +461,31 @@ TEST(Ruvia, http1_connect_udp_rejects_excess_fields_before_allocating) {
     EXPECT_TRUE(std::ranges::all_of(output, [](char byte) {
         return byte == 'z';
     }));
+}
+
+TEST(Ruvia, http_origin_short_port_needs_no_extra_allocation) {
+    constexpr std::string_view suffix = ":81";
+    const auto inline_capacity = std::string().capacity();
+    if (inline_capacity <= suffix.size()) {
+        GTEST_SKIP() << "The string implementation has no room for an inline authority";
+    }
+    const auto host_size = inline_capacity - suffix.size();
+    std::string expected(host_size, 'h');
+    expected.append(suffix);
+    const auto origin = ruvia::http_origin_view::http({.host_ = std::string_view(expected).substr(0, host_size), .port_ = 81});
+
+    std::size_t allocation_budget = 0;
+    const auto reference = [&] {
+        const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
+        std::string authority{std::string_view(expected)};
+        allocation_budget = allocation_index;
+        return authority;
+    }();
+    const auto formatted = [&] {
+        const allocation_scope scope(allocation_budget);
+        return ruvia::format_http_origin_authority(origin);
+    }();
+    EXPECT_EQ(formatted, reference);
 }
 
 TEST(Ruvia, connect_udp_rejects_an_oversized_encoded_port_without_allocating) {

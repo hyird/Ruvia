@@ -468,14 +468,18 @@ http_origin_view::http_origin_view(http_scheme scheme, http_origin_options optio
 
 std::string format_http_origin_authority(const http_origin_view& origin) {
     const auto host = origin.host();
-    const bool include_port = origin.port() != detail::http_scheme_default_port(origin.scheme());
-    std::string authority;
-    authority.reserve(host.size() + (include_port ? 6 : 0));
-    authority.append(host);
-    if (include_port) {
-        authority.push_back(':');
-        append_decimal(authority, origin.port().value());
+    const auto port = origin.port().value();
+    if (port == detail::http_scheme_default_port(origin.scheme())) {
+        return std::string(host);
     }
+
+    std::array<char, max_decimal_size> port_buffer;
+    const auto digits = format_decimal(port_buffer, port);
+    std::string authority;
+    authority.reserve(host.size() + 1 + digits.size());
+    authority.append(host);
+    authority.push_back(':');
+    authority.append(digits);
     return authority;
 }
 
