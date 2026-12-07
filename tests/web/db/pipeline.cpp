@@ -1879,6 +1879,19 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_
         "FROM prepared_documents WHERE id >= $1 ORDER BY id";
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
         const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        constexpr fixed_string mixed_bindings =
+            "SELECT ARRAY[$1::bigint, $2::bigint, $3::bigint, $4::bigint, $5::bigint, $6::bigint, $7::bigint, $8::bigint, $9::bigint] AS numbers, "
+            "$10::bytea AS binary_value, $11::double precision AS non_integral";
+        const auto check_mixed = [&payload](const db_rows& mixed) {
+            ASSERT_EQ(mixed.size(), 1U);
+            EXPECT_EQ(mixed.front().find("numbers").value_->value(), "{-1,2,3,4,5,6,7,8,-9}");
+            const auto binary_value = mixed.front().find("binary_value").value_->bytes();
+            ASSERT_TRUE(binary_value.has_value());
+            EXPECT_TRUE(std::ranges::equal(*binary_value, payload));
+            EXPECT_EQ(mixed.front().find("non_integral").value_->as<double>(), 10.25);
+        };
+        check_mixed(co_await db.query<mixed_bindings>(-1, 2U, 3, 4U, 5, 6U, 7, 8U, -9, byte_view(payload), 10.25));
+
         (void)co_await db.execute("CREATE TEMP TABLE prepared_documents (id integer PRIMARY KEY, plain text, original json, normalized jsonb, payload bytea)");
         constexpr fixed_string insert = "INSERT INTO prepared_documents VALUES ($1, $2, $3, $4, $5)";
         EXPECT_EQ((co_await db.execute<insert>(2, std::string_view{}, empty_json, empty_json, byte_view{})).affected_rows(), 1U);

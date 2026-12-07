@@ -616,12 +616,7 @@ db_error postgresql_error(const pg_conn& connection, std::string_view operation,
 }
 
 postgresql_params::postgresql_params(std::span<const db_value> params) :
-    count_(params.size()),
-    heap_encoded_(),
-    heap_values_(),
-    heap_types_(),
-    heap_lengths_(),
-    heap_formats_() {
+    count_(params.size()) {
     // libpq counts parameters in an int.
     if (!std::in_range<int>(params.size())) {
         throw std::invalid_argument("too many PostgreSQL query parameters");
@@ -630,29 +625,11 @@ postgresql_params::postgresql_params(std::span<const db_value> params) :
         return;
     }
     const bool inline_params = params.size() <= inline_capacity;
-    std::size_t numeric_count = 0;
-    for (const auto& param : params) {
-        const auto type = param.type();
-        if (type == db_value_type::string) {
-            validate_postgresql_string_param(db_value_access::owned_text(param));
-        } else if (type == db_value_type::bytes) {
-            validate_postgresql_bytes_param(db_value_access::owned_byte_span(param));
-        } else if (type == db_value_type::signed_value || type == db_value_type::unsigned_value || type == db_value_type::double_) {
-            if (type == db_value_type::double_) {
-                validate_postgresql_double_param(param.double_value());
-            }
-            ++numeric_count;
-        }
-    }
     if (!inline_params) {
         heap_values_.reserve(params.size());
         heap_types_.reserve(params.size());
         heap_lengths_.reserve(params.size());
         heap_formats_.reserve(params.size());
-    }
-    const bool inline_numerics = inline_params || numeric_count <= inline_capacity;
-    if (!inline_numerics) {
-        heap_encoded_.resize(numeric_count);
     }
 
     std::size_t numeric_index = 0;
@@ -660,22 +637,22 @@ postgresql_params::postgresql_params(std::span<const db_value> params) :
         const auto& param = params[i];
         const auto type = param.type();
         unsigned int oid = 0U;
-        if (type == db_value_type::double_) {
-            oid = postgresql_float8_oid;
-        } else if (type == db_value_type::bytes) {
-            oid = postgresql_bytea_oid;
-        }
         const char* text = nullptr;
         int length = 0;
         int format = 0;
         switch (type) {
             case db_value_type::null:
                 break;
-            case db_value_type::string:
-                text = db_value_access::owned_text(param).c_str();
+            case db_value_type::string: {
+                const auto& value = db_value_access::owned_text(param);
+                validate_postgresql_string_param(value);
+                text = value.c_str();
                 break;
+            }
             case db_value_type::bytes: {
                 const auto raw = db_value_access::owned_byte_span(param);
+                validate_postgresql_bytes_param(raw);
+                oid = postgresql_bytea_oid;
                 text = raw.empty() ? "" : reinterpret_cast<const char*>(raw.data());
                 length = static_cast<int>(raw.size());
                 format = 1;
@@ -687,7 +664,21 @@ postgresql_params::postgresql_params(std::span<const db_value> params) :
             case db_value_type::signed_value:
             case db_value_type::unsigned_value:
             case db_value_type::double_: {
-                char* const slot = inline_numerics ? inline_encoded_.data() + numeric_index * numeric_slot_size : heap_encoded_[numeric_index].data();
+                char* slot = nullptr;
+                if (numeric_index < inline_capacity) {
+                    slot = inline_encoded_.data() + numeric_index * numeric_slot_size;
+                } else {
+                    // Size the spill once: pointers already handed out must
+                    // remain valid until libpq has copied the parameter arrays.
+                    if (numeric_index == inline_capacity) {
+                        const auto remaining_numeric = std::ranges::count_if(params.subspan(i), [](const db_value& value) noexcept {
+                            const auto kind = value.type();
+                            return kind == db_value_type::signed_value || kind == db_value_type::unsigned_value || kind == db_value_type::double_;
+                        });
+                        heap_encoded_.resize(static_cast<std::size_t>(remaining_numeric));
+                    }
+                    slot = heap_encoded_[numeric_index - inline_capacity].data();
+                }
                 ++numeric_index;
                 std::to_chars_result formatted{};
                 if (type == db_value_type::signed_value) {
@@ -695,7 +686,10 @@ postgresql_params::postgresql_params(std::span<const db_value> params) :
                 } else if (type == db_value_type::unsigned_value) {
                     formatted = std::to_chars(slot, slot + numeric_slot_size - 1, param.unsigned_value());
                 } else {
-                    formatted = std::to_chars(slot, slot + numeric_slot_size - 1, param.double_value());
+                    const auto value = param.double_value();
+                    validate_postgresql_double_param(value);
+                    oid = postgresql_float8_oid;
+                    formatted = std::to_chars(slot, slot + numeric_slot_size - 1, value);
                 }
                 if (formatted.ec != std::errc{}) {
                     throw std::logic_error("failed to format PostgreSQL numeric parameter");
