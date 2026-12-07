@@ -153,40 +153,23 @@ private:
 
 // Address-stable lane leases and capability scope shared by both endpoint roles.
 // The client also retains its transport owner; server transports remain borrowed.
-class websocket_state final : public std::enable_shared_from_this<websocket_state> {
+class websocket_state final {
 public:
-    using read_type = task<std::optional<websocket_message>> (*)(void*, operation_options);
-    using write_type = task<void> (*)(void*, websocket_opcode, std::string_view, bool, websocket_write_extent, operation_options);
-    using close_type = task<void> (*)(void*, websocket_close_options, operation_options);
-    using abort_type = void (*)(void*) noexcept;
-    using peer_close_code_type = std::optional<std::uint16_t> (*)(void*) noexcept;
-    using peer_close_reason_type = std::string_view (*)(void*) noexcept;
-    using protocol_type = const websocket_connection& (*)(void*) noexcept;
-
-    websocket_state(const worker_ref& worker, void* target, std::string_view subprotocol, read_type read, write_type write, close_type close, abort_type abort, peer_close_code_type peer_close_code, peer_close_reason_type peer_close_reason, protocol_type protocol) :
-        worker_storage_(worker),
-        worker_(&worker_storage_),
-        target_(target),
-        subprotocol_(subprotocol),
-        read_(read),
-        write_(write),
-        close_(close),
-        abort_(abort),
-        peer_close_code_(peer_close_code),
-        peer_close_reason_(peer_close_reason),
-        protocol_(protocol) {
-        operation_scope_.bind_worker(worker_storage_);
+    websocket_state(const worker_ref& worker, websocket_session_core& core) :
+        worker_(worker),
+        core_(core) {
+        operation_scope_.bind_worker(worker_);
     }
     websocket_state(const websocket_state&) = delete;
     websocket_state& operator=(const websocket_state&) = delete;
     ~websocket_state() {
-        if (operation_scope_.has_pending_operations() && !worker_->is_current()) {
+        if (operation_scope_.has_pending_operations() && !worker_.is_current()) {
             std::terminate();
         }
     }
 
     void require_active() const {
-        if (!worker_->is_current()) {
+        if (!worker_.is_current()) {
             std::terminate();
         }
         if (!operation_scope_.active()) {
@@ -202,29 +185,16 @@ public:
     websocket_message_writer begin_message(websocket_opcode, bool);
     task<void> write(websocket_opcode, outbound_bytes, bool, operation_options, websocket_write_extent = websocket_write_extent::message);
 
-    [[nodiscard]] std::string_view subprotocol() const noexcept {
-        if (!worker_->is_current()) {
-            std::terminate();
-        }
-        return operation_scope_.active() ? subprotocol_ : std::string_view{};
-    }
+    [[nodiscard]] std::string_view subprotocol() const noexcept;
     [[nodiscard]] std::optional<std::uint16_t> peer_close_code() const noexcept;
     [[nodiscard]] std::string_view peer_close_reason() const& noexcept;
     [[nodiscard]] websocket_termination termination() const noexcept;
     [[nodiscard]] std::uint64_t bytes_received() const noexcept;
     [[nodiscard]] std::uint64_t bytes_sent() const noexcept;
 
-    worker_ref worker_storage_;
-    const worker_ref* worker_;
-    void* target_;
-    std::string_view subprotocol_;
-    read_type read_;
-    write_type write_;
-    close_type close_;
-    abort_type abort_;
-    peer_close_code_type peer_close_code_;
-    peer_close_reason_type peer_close_reason_;
-    protocol_type protocol_;
+    const worker_ref worker_;
+    // The session retires the scope before it destroys the core.
+    websocket_session_core& core_;
     bool read_active_{false};
     bool write_active_{false};
     bool message_send_active_{false};
@@ -269,7 +239,7 @@ public:
     [[nodiscard]] task<void> write(websocket_opcode opcode, std::string_view payload, bool compress, websocket_write_extent extent, operation_options options);
     // Claims only the write lane. A read already pending observes the peer
     // Close and returns nullopt; otherwise close() reads until it arrives.
-    [[nodiscard]] task<void> close(::ruvia::websocket_close_options options = {}, operation_options operation = {});
+    [[nodiscard]] task<void> close(websocket_close_code code, std::string reason, operation_options operation = {});
 
     // Delivered on this worker by an operation's stop token.
     void cancel_operation_by_id(std::uint64_t id) noexcept;
@@ -362,7 +332,6 @@ private:
     void pause_message_clock() noexcept;
     [[nodiscard]] task<std::optional<websocket_message>> read_owned(read_guard_type read_guard, operation_options options);
     [[nodiscard]] task<void> write_owned(websocket_opcode opcode, std::string_view payload, write_operation_lease_type write_lease, bool compress, websocket_write_extent extent, operation_options options);
-    [[nodiscard]] task<void> close_owned(::ruvia::websocket_close_options options, operation_options operation, write_operation_lease_type write_lease);
     [[nodiscard]] task<void> write_heartbeat_ping();
     bool accept_submitted_frame(websocket_frame_submit_status status);
     [[nodiscard]] task<void> flush_protocol_output_now();

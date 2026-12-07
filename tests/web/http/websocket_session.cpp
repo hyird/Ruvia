@@ -4,6 +4,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <asio/ip/tcp.hpp>
@@ -31,7 +32,8 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
     std::optional<std::string> echoed;
     ruvia::websocket_termination server_end{};
     ruvia::websocket_termination client_end{};
-    auto serve = [&]() -> ruvia::task<void> {
+    const std::string_view close_reason = "independent close reason";
+    auto serve = [&server_socket, &server_end, close_reason]() -> ruvia::task<void> {
         ruvia::native_duplex_byte_transport<asio::ip::tcp::socket> transport(server_socket);
         ruvia::websocket_session session(transport, ruvia::worker_ref::current(), {});
         auto websocket = session.open();
@@ -43,6 +45,7 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
             }
             co_await websocket.send(std::move(*message));
             EXPECT_FALSE(co_await websocket.read());
+            EXPECT_EQ(websocket.peer_close_reason(), close_reason);
             server_end = websocket.termination();
         } catch (...) {
             failure = std::current_exception();
@@ -55,17 +58,21 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
             std::rethrow_exception(failure);
         }
     };
-    auto connect = [&]() -> ruvia::task<void> {
+    auto connect = [&client_socket, &echoed, &client_end, close_reason]() -> ruvia::task<void> {
         ruvia::native_duplex_byte_transport<asio::ip::tcp::socket> transport(client_socket);
         ruvia::websocket_session session(transport, ruvia::worker_ref::current(), {.protocol_ = {.role_ = ruvia::websocket_connection_role::client}});
         auto websocket = session.open();
         std::exception_ptr failure;
         try {
+            auto close = [&session, close_reason] {
+                const std::string reason(close_reason);
+                return session.close({.reason_ = reason});
+            }();
             co_await websocket.text("composed");
             if (auto reply = co_await websocket.read()) {
                 echoed.emplace(reply->payload());
             }
-            co_await websocket.close();
+            co_await std::move(close);
             client_end = websocket.termination();
         } catch (...) {
             failure = std::current_exception();

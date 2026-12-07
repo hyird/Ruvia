@@ -177,34 +177,6 @@ private:
     suspend_race_state<asio_completion<std::size_t>> state_;
 };
 
-[[nodiscard]] task<std::optional<websocket_message>> websocket_core_read_thunk(void* target, operation_options options) {
-    return static_cast<websocket_session_core*>(target)->read(std::move(options));
-}
-
-[[nodiscard]] task<void> websocket_core_write_thunk(void* target, websocket_opcode opcode, std::string_view payload_value, bool compress, websocket_write_extent extent, operation_options options) {
-    return static_cast<websocket_session_core*>(target)->write(opcode, payload_value, compress, extent, std::move(options));
-}
-
-[[nodiscard]] task<void> websocket_core_close_thunk(void* target, ::ruvia::websocket_close_options options, operation_options operation) {
-    return static_cast<websocket_session_core*>(target)->close(options, std::move(operation));
-}
-
-void websocket_core_abort_thunk(void* target) noexcept {
-    static_cast<websocket_session_core*>(target)->abort();
-}
-
-[[nodiscard]] std::optional<std::uint16_t> websocket_core_peer_close_code_thunk(void* target) noexcept {
-    return static_cast<websocket_session_core*>(target)->peer_close_code();
-}
-
-[[nodiscard]] std::string_view websocket_core_peer_close_reason_thunk(void* target) noexcept {
-    return static_cast<websocket_session_core*>(target)->peer_close_reason();
-}
-
-[[nodiscard]] const websocket_connection& websocket_core_protocol_thunk(void* target) noexcept {
-    return static_cast<websocket_session_core*>(target)->protocol();
-}
-
 // Half of the shortest configured timeout, at most one second: a session
 // without a scanner ticks this often, and not at all without a timeout.
 [[nodiscard]] std::optional<std::chrono::milliseconds> websocket_liveness_interval(const websocket_lifecycle_options& lifecycle) noexcept {
@@ -222,11 +194,6 @@ void websocket_core_abort_thunk(void* target) noexcept {
     tighten(lifecycle.idle_timeout_);
     tighten(lifecycle.message_completion_timeout_);
     return any ? std::optional(interval) : std::nullopt;
-}
-
-// Owns the close reason before the operation starts, like websocket::close().
-task<void> close_websocket_session(websocket_session_core& core, websocket_close_code code, std::string reason) {
-    co_await core.close({.code_ = code, .reason_ = reason});
 }
 
 task<void> join_websocket_session(websocket_session_core& core) {
@@ -524,7 +491,7 @@ std::shared_ptr<websocket_state> websocket_session_core::open() {
     if (facade_ != nullptr || liveness_stopped_) {
         throw std::logic_error("websocket session was already opened");
     }
-    auto state = std::make_shared<websocket_state>(worker_, this, subprotocol_, &websocket_core_read_thunk, &websocket_core_write_thunk, &websocket_core_close_thunk, &websocket_core_abort_thunk, &websocket_core_peer_close_code_thunk, &websocket_core_peer_close_reason_thunk, &websocket_core_protocol_thunk);
+    auto state = std::make_shared<websocket_state>(worker_, *this);
     facade_ = state;
     arm_liveness_timer();
     return state;
@@ -1011,17 +978,12 @@ task<void> websocket_session_core::write_owned(websocket_opcode opcode, std::str
     }
 }
 
-task<void> websocket_session_core::close(::ruvia::websocket_close_options options, operation_options operation) {
-    require_current_worker();
-    return close_owned(options, std::move(operation), write_operation_lease_type(*this));
-}
-
-task<void> websocket_session_core::close_owned(::ruvia::websocket_close_options options, operation_options operation, write_operation_lease_type write_lease) {
+task<void> websocket_session_core::close(websocket_close_code code, std::string reason, operation_options operation) {
     require_current_worker();
     std::optional<operation_interrupt> interrupted;
     bool handshake_timed_out = false;
     {
-        write_operation_lease_type active_write(std::move(write_lease));
+        const write_operation_lease_type active_write(*this);
         static_cast<void>(active_write);
         if (operation.stop_token_.stop_requested()) {
             throw_interrupted(operation_interrupt::cancelled, "websocket close");
@@ -1032,11 +994,10 @@ task<void> websocket_session_core::close_owned(::ruvia::websocket_close_options 
             if (write_lane_.blocked_for_writer()) {
                 co_await write_lane_.wait_for_idle(false, duplex_read_check{this, &throw_if_write_interrupted_thunk});
             }
-            const auto reason = options.reason_.view();
             bool flush_output = false;
             {
                 write_guard_type write_guard(*this);
-                switch (protocol_.submit_close(options.code_, reason)) {
+                switch (protocol_.submit_close(code, reason)) {
                     case websocket_close_submit_status::accepted:
                         // The deadline covers the Close write too: a peer that stops
                         // reading must not hold the flush below open past the timeout.
@@ -1292,7 +1253,7 @@ websocket websocket_session::open() & {
 
 task<void> websocket_session::close(websocket_close_options options) & {
     core_->require_current_worker();
-    return detail::close_websocket_session(*core_, options.code_, std::string(options.reason_.view()));
+    return core_->close(options.code_, std::string(options.reason_.view()));
 }
 
 task<void> websocket_session::join() & {
