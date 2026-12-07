@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include "content_decoding_fixture.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http1_connection_plan.h"
@@ -38,6 +39,7 @@
 #include "ruvia/http_cache.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/http_content_codec.h"
+#include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_io_buffer.h"
@@ -552,6 +554,22 @@ TEST(Ruvia, response_coding_reuses_header_room_freed_by_identity_metadata) {
     for (const auto name : other_fields) {
         EXPECT_EQ(response.header(name), "preserved");
     }
+}
+
+TEST(Ruvia, response_coding_does_not_allocate_for_extensions_after_a_known_refusal) {
+    const auto parsed = ruvia::test::parse_http1_request_message("GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: *, br;q=0\r\n\r\n");
+    ASSERT_TRUE(parsed.complete());
+    const auto& request = parsed.state_.request();
+    const auto selection = ruvia::http_response_coding_selection_for(request);
+    ruvia::http_response response;
+    response.header("Content-Encoding", "br, first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth");
+    response.header("Content-Encoding", "eleventh", {.mode_ = ruvia::http_response_header_mode::append});
+
+    const auto status = [&] {
+        const allocation_scope scope(0);
+        return ruvia::evaluate_http_response_content_coding(selection, response, &request);
+    }();
+    EXPECT_EQ(status, ruvia::http_response_content_coding_status::not_acceptable);
 }
 
 TEST(Ruvia, io_buffer_compacts_without_allocating_when_a_consumed_slice_avoids_the_relocated_window) {

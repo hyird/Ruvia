@@ -631,7 +631,6 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
         return overflow.empty() ? std::span(local.data(), local_size) : std::span(overflow);
     };
     bool accepted = true;
-    bool invalid = false;
     const auto remember_extension = [&](std::string_view token) {
         token = canonical_extension_coding(token);
         for (const auto& extension : extensions()) {
@@ -656,15 +655,15 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
         const auto status = detail::visit_http_content_coding_field(header.value(), http_field_list_role::recipient, [&](std::string_view token, std::optional<http_content_coding> coding) {
             if (coding.has_value()) {
                 accepted = accepted && selection.accepts(*coding);
-            } else if (evaluate_extensions) {
+            } else if (accepted && evaluate_extensions) {
                 remember_extension(token);
             }
             return true;
         });
-        invalid = invalid || status != http_field_list_parse_status::ok;
-    }
-    if (invalid) {
-        return http_response_content_coding_status::invalid;
+        // Grammar errors take precedence over the negotiated refusal.
+        if (status != http_field_list_parse_status::ok) {
+            return http_response_content_coding_status::invalid;
+        }
     }
     if (!accepted) {
         return http_response_content_coding_status::not_acceptable;
