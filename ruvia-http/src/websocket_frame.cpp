@@ -90,14 +90,7 @@ websocket_inbound_result websocket_inbound_assembler::accept(const websocket_fra
         const auto opcode = fragmented->opcode();
         const auto encoding = fragmented->encoding();
         state_.template emplace<websocket_inbound_idle>();
-        const auto message = websocket_message::borrow(opcode, std::string_view(message_));
-        if (encoding == websocket_inbound_content_encoding::per_message_deflate) {
-            return websocket_inbound_result::make_message(message, websocket_inbound_content_encoding::per_message_deflate);
-        }
-        if (opcode == websocket_opcode::text && !is_valid_utf8(message_)) {
-            return websocket_inbound_result::make_failure(websocket_protocol_failure::invalid_payload_data);
-        }
-        return websocket_inbound_result::make_message(message, websocket_inbound_content_encoding::identity);
+        return websocket_inbound_result::make_message(websocket_message::borrow(opcode, std::string_view(message_)), encoding);
     }
     if (frame.kind() == websocket_frame_kind::text || frame.kind() == websocket_frame_kind::binary) {
         if (std::get_if<websocket_inbound_fragmented>(&state_) != nullptr) {
@@ -105,21 +98,15 @@ websocket_inbound_result websocket_inbound_assembler::accept(const websocket_fra
         }
         // websocket_try_read_frame already bounded this first frame by the message limit.
         const auto opcode = static_cast<websocket_opcode>(frame.kind());
+        const auto encoding = frame.compressed() ? websocket_inbound_content_encoding::per_message_deflate : websocket_inbound_content_encoding::identity;
         if (frame.final()) {
-            const auto message = websocket_message::borrow(opcode, frame.payload());
-            if (frame.compressed()) {
-                return websocket_inbound_result::make_message(message, websocket_inbound_content_encoding::per_message_deflate);
-            }
-            if (opcode == websocket_opcode::text && !is_valid_utf8(frame.payload())) {
-                return websocket_inbound_result::make_failure(websocket_protocol_failure::invalid_payload_data);
-            }
-            return websocket_inbound_result::make_message(message, websocket_inbound_content_encoding::identity);
+            return websocket_inbound_result::make_message(websocket_message::borrow(opcode, frame.payload()), encoding);
         }
         if (!storage.reserve(websocket_receive_storage::slot::reassembly, message_, frame.payload().size())) {
             return websocket_inbound_result::make_failure(websocket_protocol_failure::message_too_large);
         }
         message_.assign(frame.payload().data(), frame.payload().size());
-        state_.template emplace<websocket_inbound_fragmented>(opcode, frame.compressed() ? websocket_inbound_content_encoding::per_message_deflate : websocket_inbound_content_encoding::identity);
+        state_.template emplace<websocket_inbound_fragmented>(opcode, encoding);
     }
     return websocket_inbound_result::make_continue();
 }

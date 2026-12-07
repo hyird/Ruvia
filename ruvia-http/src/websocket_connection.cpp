@@ -572,39 +572,34 @@ std::optional<websocket_event> websocket_connection::next_event() & {
 
             const auto& inbound_message = *inbound.message();
             const auto& message = inbound_message.message();
-            if (inbound_message.content_encoding() == detail::websocket_inbound_content_encoding::identity) {
-                if (impl_->close_phase_ != close_phase_type::open) {
-                    impl_->assembler_.release_completed(impl_->receive_storage_);
-                    continue;
+            auto payload = message.payload();
+            const bool compressed = inbound_message.content_encoding() == detail::websocket_inbound_content_encoding::per_message_deflate;
+            if (compressed) {
+                // The decoder appends; start each message with an empty output
+                // buffer even when next_event() drains multiple messages.
+                impl_->inbound_inflated_.clear();
+                // The frame reader accepts RSV1 only after deflate negotiation.
+                const auto inflate_result = impl_->deflate_->decompress(payload, impl_->inbound_inflated_, impl_->receive_message_limit_, impl_->receive_storage_);
+                if (inflate_result == websocket_inflate_status::too_large) {
+                    return protocol_failure_event(websocket_protocol_failure::message_too_large);
                 }
-                return websocket_event::message(message.opcode(), message.payload());
+                if (inflate_result != websocket_inflate_status::ok) {
+                    return protocol_failure_event(websocket_protocol_failure::protocol_error);
+                }
+                payload = impl_->inbound_inflated_;
             }
-
-            // decompress() only appends, so the buffer must be emptied per MESSAGE, not
-            // per next_event(): one next_event() drains several frames, and a message suppressed
-            // during the closing handshake (below) returns via `continue` with its bytes
-            // still here. Inheriting them would make the next message's UTF-8 check read
-            // the concatenation, and would charge its decompression-bomb limit for both.
-            impl_->inbound_inflated_.clear();
-            // Only a negotiated deflate admits RSV1, so a compressed message implies deflate_.
-            const auto inflate_result = impl_->deflate_->decompress(message.payload(), impl_->inbound_inflated_, impl_->receive_message_limit_, impl_->receive_storage_);
-            if (inflate_result == websocket_inflate_status::too_large) {
-                return protocol_failure_event(websocket_protocol_failure::message_too_large);
-            }
-            if (inflate_result != websocket_inflate_status::ok) {
-                return protocol_failure_event(websocket_protocol_failure::protocol_error);
-            }
-            const std::string_view view = impl_->inbound_inflated_;
-            if (message.opcode() == websocket_opcode::text && !is_valid_utf8(view)) {
+            if (message.opcode() == websocket_opcode::text && !is_valid_utf8(payload)) {
                 return protocol_failure_event(websocket_protocol_failure::invalid_payload_data);
             }
             if (impl_->close_phase_ != close_phase_type::open) {
                 impl_->assembler_.release_completed(impl_->receive_storage_);
-                http_clear_string_retaining_small(impl_->inbound_inflated_, websocket_retained_buffer_bytes);
-                impl_->receive_storage_.settle(detail::websocket_receive_storage::slot::inflate, impl_->inbound_inflated_);
+                if (compressed) {
+                    http_clear_string_retaining_small(impl_->inbound_inflated_, websocket_retained_buffer_bytes);
+                    impl_->receive_storage_.settle(detail::websocket_receive_storage::slot::inflate, impl_->inbound_inflated_);
+                }
                 continue;
             }
-            return websocket_event::message(message.opcode(), view);
+            return websocket_event::message(message.opcode(), payload);
         }
     } catch (...) {
         // Frame reading unmasks in place and advances the input cursor. If any

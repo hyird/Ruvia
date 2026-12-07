@@ -141,8 +141,8 @@ private:
 };
 
 // Single owner of the websocket inbound message-reassembly state machine (RFC
-// 6455 §5.4): control-frame dispatch, fragmentation across continuation frames,
-// per-message size limits and UTF-8 validation.
+// 6455 §5.4): control-frame dispatch, fragmentation across continuation frames
+// and per-message size limits. The connection validates text after decoding.
 struct websocket_inbound_idle final {};
 
 class websocket_inbound_fragmented final {

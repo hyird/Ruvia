@@ -2284,6 +2284,32 @@ TEST(Ruvia, ws_public_termination_reports_the_first_failure_cause) {
     }
 }
 
+TEST(Ruvia, ws_deflated_payload_must_be_utf8_only_for_text) {
+    const websocket_compression compression{.enabled_ = true};
+    websocket_connection sender({.compression_ = compression});
+    const std::string payload(128, '\xff');
+    ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, payload), websocket_frame_submit_status::accepted);
+    auto wire = drain(sender);
+    ASSERT_FALSE(wire.empty());
+    ASSERT_EQ(static_cast<unsigned char>(wire.front()), 0xC2U);
+
+    websocket_connection binary({.compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &zero_mask});
+    ASSERT_EQ(binary.feed(wire), websocket_feed_status::accepted);
+    const auto event = binary.next_event();
+    ASSERT_TRUE(event && event->message());
+    EXPECT_EQ(event->message()->opcode(), websocket_opcode::binary);
+    EXPECT_EQ(event->message()->payload(), payload);
+
+    // Use the same deflate stream with a text frame's opcode.
+    wire.front() = static_cast<char>(0xC1U);
+    websocket_connection text({.compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &zero_mask});
+    ASSERT_EQ(text.feed(wire), websocket_feed_status::accepted);
+    const auto failure = text.next_event();
+    ASSERT_TRUE(failure && failure->protocol_error());
+    EXPECT_EQ(failure->protocol_error()->close_code(), 1007U);
+    EXPECT_EQ(text.termination(), websocket_termination::invalid_payload_data);
+}
+
 TEST(Ruvia, ws_public_wire_bytes_count_deflated_payloads) {
     mask_source source;
     const websocket_compression compression{.enabled_ = true};
