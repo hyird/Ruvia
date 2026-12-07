@@ -164,10 +164,10 @@ TEST(Ruvia, db_postgresql_live_prepared_results_keep_timestamps_and_native_bytes
     const utc_microseconds first_ad = sys_days(year{1} / 1 / 1) + microseconds{123456};
     const utc_microseconds last_four_digit = sys_days(year{9999} / 12 / 31) + days{1} - microseconds{1};
     constexpr std::string_view text = "\\x00805cff \xc3\xa9";
-    std::vector<std::byte> binary(130, std::byte{0xff});
-    binary[0] = std::byte{0};
-    binary[1] = std::byte{0x80};
-    binary[2] = std::byte{0x5c};
+    std::array<std::byte, 256> binary;
+    for (std::size_t i = 0; i < binary.size(); ++i) {
+        binary[i] = static_cast<std::byte>(i);
+    }
     constexpr auto big = std::numeric_limits<std::uint64_t>::max();
     const decimal exact("-1234567890.123456789");
     constexpr std::string_view sql = "SELECT $1::timestamp AS plain, $2::timestamptz AS zoned, $3::date AS day, $4::numeric AS big, $5::float8 AS real, $6::text AS text, $7 AS binary, NULL::bytea AS missing, ''::bytea AS empty, $8::numeric AS exact";

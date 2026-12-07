@@ -1025,6 +1025,8 @@ private:
 
 namespace detail {
 
+[[nodiscard]] bytes unescape_postgresql_bytea(std::string_view text);
+
 // The public result objects stay backend-neutral. Concrete drivers populate
 // them through this single internal access point instead of accumulating one
 // friend declaration per driver.

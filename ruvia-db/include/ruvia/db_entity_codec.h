@@ -40,8 +40,6 @@ void for_each_postgresql_array_element(std::string_view source, visitor_type&& v
     for_each_postgresql_array_element_raw(source, visit_fn, reserve_fn);
 }
 
-[[nodiscard]] bytes unescape_postgresql_bytea(std::string_view text);
-
 template <db_mapped_value t_type>
 [[nodiscard]] t_type decode_array_element(std::string_view text) {
     if constexpr (is_optional<t_type>::value) {

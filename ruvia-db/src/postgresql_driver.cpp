@@ -22,7 +22,6 @@
 #include <libpq-fe.h>
 
 #include "db_pool.h"
-#include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/crypto.h"
@@ -58,22 +57,11 @@ void validate_postgresql_bytes_param(byte_view value) {
 }
 
 [[nodiscard]] bytes decode_postgresql_bytea_field(std::string_view raw) {
-    if (raw.starts_with("\\x")) {
-        const auto hex = raw.substr(2);
-        if (hex.size() % 2 == 0) {
-            std::vector<std::byte> decoded(hex.size() / 2);
-            if (decode_hex(hex, decoded).has_value()) {
-                return bytes(std::move(decoded));
-            }
-        }
+    try {
+        return unescape_postgresql_bytea(raw);
+    } catch (const conversion_error& error) {
+        throw db_error(backend_error_code::protocol_error, db_driver::postgresql, error.what());
     }
-    std::size_t unescaped_length = 0;
-    std::unique_ptr<unsigned char, decltype(&PQfreemem)> unescaped(
-        PQunescapeBytea(reinterpret_cast<const unsigned char*>(raw.data()), &unescaped_length), &PQfreemem);
-    if (!unescaped) {
-        throw std::bad_alloc();
-    }
-    return bytes(byte_view(reinterpret_cast<const std::byte*>(unescaped.get()), unescaped_length));
 }
 
 void validate_postgresql_double_param(double value) {

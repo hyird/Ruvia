@@ -586,18 +586,22 @@ bytes unescape_postgresql_bytea(std::string_view text) {
         }
         std::vector<std::byte> decoded;
         decoded.reserve((text.size() - digit) / 2);
-        do {
+        for (; digit < text.size();) {
+            const auto high = decode_hex_nibble(text[digit]);
+            if (high < 0 && whitespace.find(text[digit]) != std::string_view::npos) {
+                ++digit;
+                continue;
+            }
             if (text.size() - digit < 2) {
                 throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea hex literal");
             }
-            const auto high = decode_hex_nibble(text[digit]);
             const auto low = decode_hex_nibble(text[digit + 1]);
             if ((high | low) < 0) {
                 throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea hex literal");
             }
             decoded.push_back(static_cast<std::byte>((high << 4) | low));
-            digit = text.find_first_not_of(whitespace, digit + 2);
-        } while (digit != std::string_view::npos);
+            digit += 2;
+        }
         return bytes(std::move(decoded));
     }
     std::vector<std::byte> decoded;
