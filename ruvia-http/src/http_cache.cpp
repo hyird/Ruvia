@@ -1057,8 +1057,7 @@ struct cache_validator_fields final {
 
 // Every name the replacement lines carry is retired from the stored block, then
 // the lines are written back in order.
-template <typename line_range_type>
-void replace_stored_304_fields(editable_http_headers stored_headers, const line_range_type& replacements) {
+void replace_stored_304_fields(editable_http_headers stored_headers, std::span<const planned_304_line> replacements) {
     // Age measures time since the most recent origin validation, so the
     // previously stored value cannot survive an Age-less 304.
     stored_headers.remove("Age");
@@ -1203,37 +1202,21 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
             append_line(field.name(), field.value());
         }
     }
-    const auto planned = overflow_lines.empty() ? std::span<const planned_304_line>(inline_lines.data(), inline_count) : std::span<const planned_304_line>(overflow_lines);
+    const auto planned = overflow_lines.empty() ? std::span<planned_304_line>(inline_lines.data(), inline_count) : std::span<planned_304_line>(overflow_lines);
     if (planned.empty()) {
         replace_stored_304_fields(cached_headers, planned);
         return true;
     }
+    std::vector<http_header> owned_lines;
     if (header_range_overlaps(cached_headers.headers(), planned)) {
-        // The 304 views the cached block itself: own the source text before
-        // the transaction mutates or frees any line of cached_headers.
-        struct owned_304_line final {
-            http_header header_;
-            bool repeated_{false};
-        };
-        std::vector<owned_304_line> owned_lines;
+        // Retarget the plan before editing the aliased block. Reserve once so
+        // the owned text remains stable until all replacements are applied.
         owned_lines.reserve(planned.size());
-        for (const auto& line : planned) {
-            owned_lines.push_back({http_header(line.name_, line.value_), line.repeated_});
+        for (auto& line : planned) {
+            const auto& owned = owned_lines.emplace_back(line.name_, line.value_);
+            line.name_ = owned.name();
+            line.value_ = owned.value();
         }
-        struct owned_adapter final {
-            std::string_view name_;
-            std::string_view value_;
-            bool repeated_;
-        };
-        std::vector<owned_adapter> owned_views;
-        owned_views.reserve(owned_lines.size());
-        for (const auto& entry : owned_lines) {
-            owned_views.push_back({entry.header_.name(), entry.header_.value(), entry.repeated_});
-        }
-        cached_headers.transact([&owned_views](editable_http_headers candidate) {
-            replace_stored_304_fields(candidate, owned_views);
-        }, owned_lines.size());
-        return true;
     }
     // Several lines are rewritten: an http_response takes all of them or none.
     cached_headers.transact([planned](editable_http_headers candidate) {

@@ -594,13 +594,21 @@ TEST(RuviaHttpPublicApi, merge_http_304_response_headers_reads_fields_that_view_
     cached.emplace_back("X-First", "1");
     cached.emplace_back("ETag", "\"v1\"");
     cached.emplace_back("Cache-Control", "max-age=60");
+    cached.emplace_back("X-Refresh", "old-value-borrowed-from-the-cached-header");
 
-    // The 304 fields are the last two cached lines themselves.
-    EXPECT_TRUE(ruvia::merge_http_304_response_headers(cached, std::span<const ruvia::http_header>(cached).subspan(1)));
-    ASSERT_EQ(cached.size(), 3U);
+    const std::array validation{
+        ruvia::http_header_view{cached[1].name(), cached[1].value()},
+        ruvia::http_header_view{cached[2].name(), cached[2].value()},
+        ruvia::http_header_view{"x-refresh", cached[3].value().substr(4)},
+        ruvia::http_header_view{"X-Refresh", "external-value"},
+    };
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, validation));
+    ASSERT_EQ(cached.size(), 5U);
     EXPECT_EQ(ruvia::find_unique_http_header(cached, "X-First").value_, "1");
     EXPECT_EQ(ruvia::find_unique_http_header(cached, "ETag").value_, "\"v1\"");
     EXPECT_EQ(ruvia::find_unique_http_header(cached, "Cache-Control").value_, "max-age=60");
+    EXPECT_EQ(cached[3].value(), "value-borrowed-from-the-cached-header");
+    EXPECT_EQ(cached[4].value(), "external-value");
 }
 
 TEST(RuviaHttpPublicApi, multi_write_header_edit_leaves_an_http_response_unchanged_when_a_write_fails) {
