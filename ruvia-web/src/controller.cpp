@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "rate_limit.h"
-#include "route_path_segment.h"
 #include "route_table.h"
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
@@ -25,6 +24,7 @@
 #include "ruvia/rate_limiting.h"
 #include "ruvia/router.h"
 #include "ruvia/test_app.h"
+#include "ruvia/url_encoding.h"
 #include "ruvia/websocket.h"
 #include "worker_state.h"
 
@@ -295,7 +295,7 @@ void append_prefix_handler(handlers_type& handlers, std::string_view prefix, han
     }
     const auto normalized = normalize_fallback_prefix(prefix);
     for (const auto& existing : handlers) {
-        if (fallback_prefixes_equivalent(existing.first, normalized)) {
+        if (uri_paths_equivalent(existing.first, normalized)) {
             throw std::invalid_argument("duplicate fallback prefix");
         }
     }

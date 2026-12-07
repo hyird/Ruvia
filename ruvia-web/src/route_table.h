@@ -471,7 +471,7 @@ private:
         dynamic_node_type root_;
     };
 
-    // Normalized prefix, deepest first: selection is a first-match scan.
+    // Normalized prefixes with descendants before their ancestors.
     template <typename handler_type>
     struct prefix_handler_type final {
         prefix_handler_type(std::string_view prefix_value, handler_type handler_value) :

@@ -65,13 +65,12 @@ void replace_prefix_handlers(std::vector<stored_type>& stored, std::span<const r
     ordered.reserve(handlers.size());
     for (const auto& registration : handlers) {
         using ref_type = decltype(stored_type::handler_);
-        ordered.emplace_back(std::string_view(registration.first), registration.second ? ref_type(*registration.second) : ref_type{});
+        ordered.emplace_back(registration.first, ref_type(*registration.second));
     }
-    // Deepest prefix first: selection is a first-match scan. A nested scope
-    // always has more segments; distinct scopes of equal depth cannot nest, so
-    // their relative order is irrelevant; keep it stable.
-    std::ranges::stable_sort(ordered, [](const stored_type& left, const stored_type& right) noexcept {
-        return detail::fallback_prefix_depth(left.prefix_) > detail::fallback_prefix_depth(right.prefix_);
+    // An ancestor is a proper prefix in canonical path order. Descendants
+    // sort before it in reverse order; unrelated scopes cannot both match.
+    std::ranges::sort(ordered, [](const stored_type& left, const stored_type& right) noexcept {
+        return compare_uri_paths(left.prefix_, right.prefix_) > 0;
     });
     stored = std::move(ordered);
 }

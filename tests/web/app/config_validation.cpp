@@ -857,9 +857,21 @@ TEST(Ruvia, route_shapes_fallback_prefixes_compare_percent_decoded) {
     }
     EXPECT_TRUE(rejected);
 
+    app.on_not_found({.prefix_ = "/%61pi/private", .handler_ = [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        co_return c.body("private-miss", {.status_ = ruvia::http_status::not_found});
+    }});
+    app.on_not_found({.prefix_ = "/api%2Fprivate", .handler_ = [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        co_return c.body("encoded-slash-miss", {.status_ = ruvia::http_status::not_found});
+    }});
+
     const auto escaped = app.dispatch(ruvia::test_request::get("/%61pi/missing"));
     EXPECT_EQ(escaped.status(), ruvia::http_status::not_found);
     EXPECT_EQ(escaped.body(), std::string_view("api-miss"));
+
+    const auto nested = app.dispatch(ruvia::test_request::get("/api/private/missing"));
+    EXPECT_EQ(nested.body(), std::string_view("private-miss"));
+    const auto encoded_slash = app.dispatch(ruvia::test_request::get("/api%2fprivate/missing"));
+    EXPECT_EQ(encoded_slash.body(), std::string_view("encoded-slash-miss"));
 }
 
 TEST(Ruvia, route_shapes_encoded_spellings_select_the_literal_route_and_its_middleware) {

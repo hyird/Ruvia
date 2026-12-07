@@ -107,20 +107,4 @@ enum class route_segment_kind : std::uint8_t { literal,
     }
 }
 
-// Two normalized prefixes that scope the same request paths, such as "/api"
-// and "/%61pi", are one registration.
-[[nodiscard]] inline bool fallback_prefixes_equivalent(std::string_view left, std::string_view right) noexcept {
-    return path_is_under_prefix(left, right) && path_is_under_prefix(right, left);
-}
-
-// Segment count of a normalized prefix. A scope nested inside another always
-// has more segments, whatever either one's escaping.
-[[nodiscard]] inline std::size_t fallback_prefix_depth(std::string_view prefix) noexcept {
-    std::size_t depth = 0;
-    for (const auto c : prefix) {
-        depth += c == '/' ? 1U : 0U;
-    }
-    return depth;
-}
-
 }  // namespace ruvia::detail

@@ -1069,9 +1069,8 @@ task<http_response> detail::route_table::respond_exception(context& context_valu
 
 namespace {
 
-// Deepest-first stored order: the first hit is the tightest scope. Matching
-// follows path_is_under_prefix: whole, percent-decoded path segments, so "/api"
-// scopes "/api" and "/api/x" but never "/apix".
+// Descendants precede ancestors, so the first hit is the tightest scope.
+// Matching uses whole segments; "/api" scopes "/api/x" but not "/apix".
 template <typename stored_type>
 [[nodiscard]] auto select_prefix_handler(const std::vector<stored_type>& stored, std::string_view path) noexcept {
     for (const auto& candidate : stored) {
