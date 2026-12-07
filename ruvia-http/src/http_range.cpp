@@ -103,11 +103,11 @@ struct multipart_range_size final {
 
 struct range_decimal final {
     std::uint64_t value_{0};
-    std::string_view digits_;
-    bool overflow_{false};
+    std::string_view overflow_digits_;
+    bool has_digits_{false};
 
     [[nodiscard]] bool exact() const noexcept {
-        return !digits_.empty() && !overflow_;
+        return has_digits_ && overflow_digits_.empty();
     }
 };
 
@@ -115,26 +115,29 @@ struct range_decimal final {
     if (input.empty()) {
         return {};
     }
+    const char* const begin = input.data();
+    const char* const limit = begin + input.size();
+    const char* significant = begin;
+    while (significant != limit && *significant == '0') {
+        ++significant;
+    }
     std::uint64_t value = 0;
-    const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), value);
-    const auto size = static_cast<std::size_t>(end - input.data());
-    const auto digits = input.substr(0, size);
-    input.remove_prefix(size);
-    const bool overflow = error == std::errc::result_out_of_range;
-    return {overflow ? (std::numeric_limits<std::uint64_t>::max)() : value, digits, overflow};
+    const auto [end, error] = std::from_chars(significant, limit, value);
+    input.remove_prefix(static_cast<std::size_t>(end - begin));
+    if (error == std::errc::result_out_of_range) {
+        return {(std::numeric_limits<std::uint64_t>::max)(), std::string_view(significant, end), true};
+    }
+    return {value, {}, end != begin};
 }
 
 [[nodiscard]] bool range_bound_greater(const range_decimal& first, const range_decimal& last) noexcept {
     if (first.value_ != last.value_) {
         return first.value_ > last.value_;
     }
-    if (!first.overflow_ || !last.overflow_) {
-        return first.overflow_;
-    }
-    // Saturation cannot hide an inverted interval. Both digit strings have
-    // a nonzero digit, so compare their significant lengths and digits.
-    const auto left = first.digits_.substr(first.digits_.find_first_not_of('0'));
-    const auto right = last.digits_.substr(last.digits_.find_first_not_of('0'));
+    // At the saturated value, an exact bound sorts before any overflowing
+    // bound; overflowing bounds sort by significant width, then by digits.
+    const auto left = first.overflow_digits_;
+    const auto right = last.overflow_digits_;
     return left.size() > right.size() || (left.size() == right.size() && left > right);
 }
 
@@ -302,8 +305,8 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
             }
 
             saw_range_spec = true;
-            if (first.digits_.empty()) {
-                if (last.digits_.empty()) {
+            if (!first.has_digits_) {
+                if (!last.has_digits_) {
                     return {};
                 }
                 if (last.value_ != 0) {
@@ -317,12 +320,12 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
                     }
                 }
             } else {
-                if (!last.digits_.empty() && range_bound_greater(first, last)) {
+                if (last.has_digits_ && range_bound_greater(first, last)) {
                     return {};
                 }
                 if (first.value_ < representation_length) {
                     const auto limit = representation_length - 1;
-                    const auto end = last.digits_.empty() ? limit : (std::min)(last.value_, limit);
+                    const auto end = last.has_digits_ ? (std::min)(last.value_, limit) : limit;
                     if (!add_range(first.value_, end - first.value_ + 1)) {
                         return {};
                     }
