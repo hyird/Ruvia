@@ -100,20 +100,21 @@ template <typename literal_width_type>
     std::string staged;
     std::string* encoded = nullptr;
     try {
-        for (std::size_t i = 0; i < input.size(); ++i) {
-            const auto width = literal_width(i);
-            if (width != 0) {
-                if (encoded != nullptr) {
-                    if (width > encoded->max_size() - encoded->size()) {
-                        throw std::length_error("percent-encoded text exceeds string capacity");
-                    }
-                    detail::reserve_geometric(*encoded, encoded->size() + width);
-                    encoded->append(input.substr(i, width));
+        for (std::size_t cursor = 0; cursor < input.size();) {
+            const auto start = cursor;
+            while (cursor < input.size()) {
+                const auto width = literal_width(cursor);
+                if (width == 0) {
+                    break;
                 }
-                i += width - 1;
-                continue;
+                cursor += width;
             }
+            const auto literal_bytes = cursor - start;
+            const bool escaped = cursor != input.size();
             if (encoded == nullptr) {
+                if (!escaped) {
+                    return input;
+                }
                 // Preserve nonempty storage through every throwing path.
                 // Aliased input always needs independent storage.
                 const bool can_reuse = (initially_empty || input.size() <= storage.capacity() / 3) && !detail::http_text_aliases_string(input, storage);
@@ -123,13 +124,20 @@ template <typename literal_width_type>
                 }
                 detail::reserve_geometric(*encoded, input.size() + 2);
                 encoded->clear();
-                encoded->append(input.substr(0, i));
+            } else {
+                const std::size_t escape_bytes = escaped ? 3U : 0U;
+                const auto remaining = encoded->max_size() - encoded->size();
+                if (literal_bytes > remaining || escape_bytes > remaining - literal_bytes) {
+                    throw std::length_error("percent-encoded text exceeds string capacity");
+                }
+                detail::reserve_geometric(*encoded, encoded->size() + literal_bytes + escape_bytes);
             }
-            if (encoded->size() > encoded->max_size() - 3) {
-                throw std::length_error("percent-encoded text exceeds string capacity");
+            if (literal_bytes != 0) {
+                encoded->append(input.substr(start, literal_bytes));
             }
-            detail::reserve_geometric(*encoded, encoded->size() + 3);
-            append_percent_byte(*encoded, static_cast<unsigned char>(input[i]));
+            if (escaped) {
+                append_percent_byte(*encoded, static_cast<unsigned char>(input[cursor++]));
+            }
         }
     } catch (...) {
         if (initially_empty && encoded == &storage) {

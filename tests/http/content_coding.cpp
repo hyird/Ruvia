@@ -1765,6 +1765,10 @@ TEST(Ruvia, uri_reference_encoding_borrows_or_writes_storage) {
     storage.assign("/c d");
     EXPECT_EQ(ruvia::percent_encode_uri_reference(storage, storage), std::string_view("/c%20d"));
     EXPECT_EQ(std::string_view(storage), std::string_view("/c%20d"));
+
+    const std::string segment(256, 'a');
+    storage = "/a " + segment + "%2b#frag#" + segment + "%zz";
+    EXPECT_EQ(ruvia::percent_encode_uri_reference(storage, storage), "/a%20" + segment + "%2b#frag%23" + segment + "%25zz");
 }
 
 TEST(Ruvia, url_decode_form_keeps_lone_percent_literally) {
