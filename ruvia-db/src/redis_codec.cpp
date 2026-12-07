@@ -482,7 +482,6 @@ void throw_if_redis_transaction_reply_error(const redis_value& value, std::size_
 }
 
 std::optional<std::string> decode_redis_optional_string(redis_value&& value) {
-    throw_if_redis_error(value);
     if (value.is_null()) {
         return std::nullopt;
     }
@@ -530,7 +529,6 @@ std::vector<std::optional<std::string>> decode_redis_optional_string_array(redis
 }
 
 std::optional<double> decode_redis_optional_double(redis_value&& value, std::string_view context_value) {
-    throw_if_redis_error(value);
     if (value.is_null()) {
         return std::nullopt;
     }
@@ -538,7 +536,6 @@ std::optional<double> decode_redis_optional_double(redis_value&& value, std::str
 }
 
 redis_set_result decode_redis_set_reply(redis_value&& value, const redis_set_options& options) {
-    throw_if_redis_error(value);
     const auto returns_previous = redis_set_returns_previous(options.previous_value_);
     if (value.is_null()) {
         const bool applied = returns_previous && (!options.condition_.has_value() || *options.condition_ == redis_set_condition::if_absent);
@@ -670,7 +667,6 @@ redis_zscan_result decode_redis_zscan_result(redis_value&& value) {
 }
 
 std::optional<redis_key_value> decode_redis_blocking_pop_reply(redis_value&& value) {
-    throw_if_redis_error(value);
     if (value.is_null()) {
         return std::nullopt;
     }
@@ -682,7 +678,6 @@ std::optional<redis_key_value> decode_redis_blocking_pop_reply(redis_value&& val
 }
 
 std::optional<std::vector<redis_stream_read_result>> decode_redis_stream_read_reply(redis_value&& value) {
-    throw_if_redis_error(value);
     if (value.is_null()) {
         return std::nullopt;
     }

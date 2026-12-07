@@ -282,6 +282,34 @@ void with_live_redis_commands(exercise_type exercise) {
     }
 }
 
+TEST(Ruvia, redis_nullable_commands_distinguish_wrong_type_from_missing_replies) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        const auto key = ruvia::test::isolated_name("ruvia:nullable:wrong-type");
+        EXPECT_EQ(co_await redis.hset(key, "field", "preserved"), 1);
+
+        const auto expect_wrong_type = [](auto operation) -> ruvia::task<void> {
+            try {
+                (void)co_await std::move(operation);
+                ADD_FAILURE() << "expected a Redis wrong-type error, not a nullable result";
+            } catch (const ruvia::redis_error& error) {
+                EXPECT_EQ(error.code(), ruvia::backend_error_code::command_failed);
+                EXPECT_NE(std::string_view(error.what()).find("WRONGTYPE"), std::string_view::npos);
+            }
+        };
+        const std::array keys{std::string_view(key)};
+        const std::array streams{ruvia::redis_stream_read_view{.stream_ = key, .id_ = "0-0"}};
+        co_await expect_wrong_type(redis.get(key));
+        co_await expect_wrong_type(redis.set(key, "replacement", {.previous_value_ = ruvia::redis_set_previous_value_policy::return_}));
+        co_await expect_wrong_type(redis.zscore(key, "member"));
+        co_await expect_wrong_type(redis.blpop(keys, ruvia::redis_block_wait::for_duration(std::chrono::milliseconds(50))));
+        co_await expect_wrong_type(redis.xread(streams));
+
+        EXPECT_EQ(co_await redis.hget(key, "field"), "preserved");
+        EXPECT_EQ(co_await redis.del(key), 1);
+    });
+}
+
 std::chrono::milliseconds redis_time_milliseconds(const ruvia::redis_value& reply) {
     const auto parts = reply.array();
     if (parts.size() != 2) {
