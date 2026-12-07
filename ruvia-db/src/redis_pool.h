@@ -201,8 +201,7 @@ private:
     client_tcp_transport transport_;
     std::string write_buffer_;
     std::array<char, redis_read_buffer_bytes> read_buffer_;
-    // Created on first connect; the reader's object functions address the
-    // builder, so it outlives every reader.
+    // The reader borrows the builder and callback table, including at destruction.
     std::optional<redis_reply_builder> reply_builder_;
     std::unique_ptr<redisReader, redis_reader_deleter> reader_;
     std::size_t reply_bytes_{0};

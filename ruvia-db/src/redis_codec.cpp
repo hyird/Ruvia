@@ -225,16 +225,6 @@ const char* hiredis_reader_error(const redisReader& reader_value) noexcept {
     return reader_value.errstr[0] == '\0' ? "redis protocol error" : reader_value.errstr;
 }
 
-redisReplyObjectFunctions redis_reply_builder::functions_{
-    &redis_reply_builder::create_string,
-    &redis_reply_builder::create_array,
-    &redis_reply_builder::create_integer,
-    &redis_reply_builder::create_double,
-    &redis_reply_builder::create_nil,
-    &redis_reply_builder::create_bool,
-    &redis_reply_builder::free_object,
-};
-
 redis_reply_builder::redis_reply_builder(std::optional<std::size_t> max_reply_bytes, std::size_t max_depth) noexcept :
     max_reply_bytes_(max_reply_bytes),
     maximum_elements_(max_reply_bytes.has_value() ? *max_reply_bytes / 3 : (std::numeric_limits<std::size_t>::max)()),

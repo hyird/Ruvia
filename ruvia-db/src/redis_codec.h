@@ -18,9 +18,7 @@
 #include <utility>
 #include <vector>
 
-struct redisReader;
-struct redisReadTask;
-struct redisReplyObjectFunctions;
+#include <hiredis/read.h>
 
 #include "ruvia/decimal_text.h"
 #include "ruvia/redis_executor.h"
@@ -80,8 +78,8 @@ public:
     redis_reply_builder(const redis_reply_builder&) = delete;
     redis_reply_builder& operator=(const redis_reply_builder&) = delete;
 
-    // Creates a reader whose replies this builder constructs; the builder must
-    // outlive it. Throws redis_error when hiredis cannot allocate the reader.
+    // Creates a reader that borrows this builder and its callback table for
+    // its lifetime. Throws std::bad_alloc when hiredis cannot allocate it.
     [[nodiscard]] redisReader* create_reader();
 
     // Starts reading one reply: restores the per-reply budget.
@@ -120,7 +118,15 @@ private:
     static void* create_bool(const redisReadTask* task_value, int value) noexcept;
     static void free_object(void* reply) noexcept;
 
-    static redisReplyObjectFunctions functions_;
+    redisReplyObjectFunctions functions_{
+        .createString = &redis_reply_builder::create_string,
+        .createArray = &redis_reply_builder::create_array,
+        .createInteger = &redis_reply_builder::create_integer,
+        .createDouble = &redis_reply_builder::create_double,
+        .createNil = &redis_reply_builder::create_nil,
+        .createBool = &redis_reply_builder::create_bool,
+        .freeObject = &redis_reply_builder::free_object,
+    };
 
     // One root may be under construction until hiredis completes or rejects it.
     std::optional<root_slot> root_;
