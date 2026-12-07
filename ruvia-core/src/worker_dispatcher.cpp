@@ -458,61 +458,50 @@ void worker_dispatcher::unlink_shutdown(worker_shutdown_registration& hook) noex
     hook.linked_ = false;
 }
 
+template <typename probe_type>
+bool worker_dispatcher::register_waiter_or_run(waiter_list_type& waiters, move_only_function<void()>& callback, const probe_type& probe_locked) {
+    auto readiness = [this, &probe_locked] {
+        const std::lock_guard lock(mutex_);
+        return probe_locked();
+    }();
+    std::unique_ptr<waiter_node_type> node;
+    if (readiness == waiter_readiness::pending) {
+        // A callable move can reenter the dispatcher. Recheck readiness
+        // after constructing the node outside the lock.
+        node = std::make_unique<waiter_node_type>(std::move(callback));
+        const std::lock_guard lock(mutex_);
+        readiness = probe_locked();
+        if (readiness == waiter_readiness::pending) {
+            waiters.push_back(*node.release());
+            return true;
+        }
+    }
+    if (readiness == waiter_readiness::detached) {
+        return false;
+    }
+    (node ? node->callback_ : callback)();
+    return true;
+}
+
 void worker_dispatcher::when_shutdown_notifications_complete(move_only_function<void()> callback_value) {
     if (!callback_value) {
         throw std::invalid_argument("shutdown notification callback requires a callable");
     }
-    bool ready_now = false;
-    {
-        std::lock_guard lock(mutex_);
-        ready_now = shutdown_notification_thread_ == std::thread::id{};
-    }
-    if (!ready_now) {
-        auto node = std::make_unique<waiter_node_type>(std::move(callback_value));
-        {
-            std::lock_guard lock(mutex_);
-            if (shutdown_notification_thread_ != std::thread::id{}) {
-                shutdown_notification_waiters_.push_back(*node.release());
-                return;
-            }
-        }
-        callback_value = std::move(node->callback_);
-    }
-    callback_value();
+    (void)register_waiter_or_run(shutdown_notification_waiters_, callback_value, [this] {
+        return shutdown_notification_thread_ == std::thread::id{} ? waiter_readiness::ready : waiter_readiness::pending;
+    });
 }
 
 bool worker_dispatcher::when_idle(move_only_function<void()> callback_value) {
     if (!callback_value) {
         throw std::invalid_argument("worker idle callback requires a callable");
     }
-    bool detached = false;
-    bool need_wait = false;
-    {
-        std::lock_guard lock(mutex_);
+    return register_waiter_or_run(idle_waiters_, callback_value, [this] {
         if (!context_attached_) {
-            detached = true;
-        } else if (pending_count_ != 0 || active_count_ != 0) {
-            need_wait = true;
+            return waiter_readiness::detached;
         }
-    }
-    if (need_wait) {
-        auto node = std::make_unique<waiter_node_type>(std::move(callback_value));
-        {
-            std::lock_guard lock(mutex_);
-            if (!context_attached_) {
-                detached = true;
-            } else if (pending_count_ != 0 || active_count_ != 0) {
-                idle_waiters_.push_back(*node.release());
-                return true;
-            }
-        }
-        callback_value = std::move(node->callback_);
-    }
-    if (detached) {
-        return false;
-    }
-    callback_value();
-    return true;
+        return pending_count_ == 0 && active_count_ == 0 ? waiter_readiness::ready : waiter_readiness::pending;
+    });
 }
 
 worker_dispatcher::waiter_node_type* worker_dispatcher::take_idle_callbacks_locked() noexcept {

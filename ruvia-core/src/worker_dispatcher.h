@@ -66,7 +66,7 @@ struct timer_slot final {
 inline constexpr std::size_t no_dispatcher_node = static_cast<std::size_t>(-1);
 
 struct dispatcher_waiter_node final {
-    explicit dispatcher_waiter_node(move_only_function<void()> callback_value) noexcept :
+    explicit dispatcher_waiter_node(move_only_function<void()>&& callback_value) noexcept :
         callback_(std::move(callback_value)) {}
 
     move_only_function<void()> callback_;
@@ -177,6 +177,14 @@ private:
     // True only inside this worker's run_context(), where the io_context is
     // alive and detach_context() cannot run concurrently (see its contract).
     [[nodiscard]] bool running_on_worker() const noexcept;
+    enum class waiter_readiness : std::uint8_t {
+        ready,
+        pending,
+        detached,
+    };
+    template <typename probe_type>
+    [[nodiscard]] bool register_waiter_or_run(waiter_list_type& waiters, move_only_function<void()>& callback, const probe_type& probe_locked);
+
     [[nodiscard]] waiter_node_type* take_idle_callbacks_locked() noexcept;
     static void notify_waiters(waiter_node_type* head, bool invoke = true) noexcept;
     // Returns whether this call opened the (single) stopping batch.
