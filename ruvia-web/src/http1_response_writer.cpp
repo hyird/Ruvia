@@ -605,9 +605,9 @@ task<void> response_stream_sink::commit_head(http_response_trailer_intent traile
     }
 }
 
-task<sleep_status> response_stream_sink::sleep(timeout_duration duration, const stop_token& stop_token_value) {
+task<sleep_status> response_stream_sink::sleep(timeout_duration duration, stop_token stop_token_value) {
     state_.ensure_body_allowed();
-    co_return co_await sleep_for(worker_, duration, stop_token_value);
+    co_return co_await sleep_for(worker_, duration, std::move(stop_token_value));
 }
 
 task<void> response_stream_sink::write(std::string_view chunk) {

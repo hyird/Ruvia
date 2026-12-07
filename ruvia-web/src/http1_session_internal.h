@@ -864,7 +864,7 @@ private:
     void coalesce_tls_frame(std::array<asio::const_buffer, 3>& buffers, std::string_view first, std::string_view second, std::string_view third) noexcept;
     static void arm_peer_monitor_on_body_completion(void* target);
     task<void> commit_head(http_response_trailer_intent trailer_intent);
-    task<sleep_status> sleep(timeout_duration duration, const stop_token& stop_token_value);
+    task<sleep_status> sleep(timeout_duration duration, stop_token stop_token_value);
     task<void> write(std::string_view chunk);
     task<void> write_encoded(std::string_view chunk);
     task<void> end(std::vector<http_header> trailers);

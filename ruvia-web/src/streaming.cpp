@@ -131,11 +131,6 @@ task<std::optional<view_type>> read_body(function_ref<task<std::optional<std::sp
     }
 }
 
-task<sleep_status> sleep_stopped_by_either(void* target, task<sleep_status> (*sleep)(void*, timeout_duration, const stop_token&), timeout_duration duration, stop_token context_stop, stop_token stop) {
-    const stop_group either{context_stop, stop};
-    co_return co_await sleep(target, duration, either.token());
-}
-
 }  // namespace
 
 task<std::optional<std::span<const std::byte>>> body_reader::read(operation_options operation) & {
@@ -195,10 +190,10 @@ task<void> response_stream_writer::writeln(outbound_bytes chunk, operation_optio
 
 task<sleep_status> response_stream_writer::sleep(timeout_duration duration, stop_token stop) & {
     require_active();
-    if (!stop.stoppable() || stop == stop_token_) {
-        return operation_scope_.attach(sleep_(target_, duration, stop_token_));
-    }
-    return operation_scope_.attach(sleep_stopped_by_either(target_, sleep_, duration, stop_token_, std::move(stop)));
+    return operation_scope_.attach(start_linked_operation({.stop_token_ = std::move(stop)}, stop_token_, [target = target_, start_sleep = sleep_, duration](const operation_options& linked) {
+        // The sink takes its own token before returning the cold task.
+        return start_sleep(target, duration, linked.stop_token_);
+    }));
 }
 
 task<void> response_stream_writer::finish(argument_list<http_header_view> trailers, operation_options operation) & {

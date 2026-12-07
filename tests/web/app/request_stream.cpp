@@ -1559,6 +1559,8 @@ TEST(Ruvia, request_stream_operation_options_bound_each_wait) {
                 prestopped += expect_interrupted(failure, std::errc::operation_canceled);
                 EXPECT_EQ((co_await response.commit()), ruvia::stream_commit_result::body);
                 EXPECT_EQ((co_await response.sleep(10s, stop.token())), ruvia::sleep_status::stop_requested);
+                auto cold_sleep = response.sleep(1ms);
+                EXPECT_EQ((co_await std::move(cold_sleep)), ruvia::sleep_status::elapsed);
                 try {
                     co_await response.write(std::string_view("must-not-be-sent"), stopped);
                 } catch (...) {
