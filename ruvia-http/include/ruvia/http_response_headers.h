@@ -205,7 +205,6 @@ private:
     [[nodiscard]] http_response_header make_owned_header(std::string_view name, std::string_view value, std::uint32_t known_bit);
     [[nodiscard]] http_response_header make_uninitialized_header(std::string_view name, std::size_t value_size, std::uint32_t known_bit);
     [[nodiscard]] static std::optional<http_response_header> make_static_header(std::string_view name, std::string_view value, std::uint32_t known_bit) noexcept;
-    [[nodiscard]] bool try_assign_owned_in_place(http_response_header& header, std::string_view name, std::string_view value, std::uint32_t known_bit) noexcept;
     http_response_header& append_header(http_response_header header);
     http_response_header& add_uninitialized_value(std::string_view name, std::size_t value_size, std::uint32_t known_bit);
     http_response_header& add(std::string_view name, std::string_view value, std::uint32_t known_bit);

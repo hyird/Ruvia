@@ -373,9 +373,8 @@ http_response_header& http_response_headers::add_uninitialized_value(std::string
 }
 
 http_response_header& http_response_headers::assign_uninitialized_value(http_response_header& header_value, std::string_view name, std::size_t value_size, std::uint32_t known_bit) {
-    detail::validate_response_header_storage_size(name.size(), value_size);
-    const auto total = name.size() + value_size;
-    if (header_value.owned_ && header_value.bytes_ != nullptr && !detail::response_header_storage_overlaps(header_value, name) && total == static_cast<std::size_t>(header_value.name_size_) + header_value.value_size_) {
+    const auto stored_size = static_cast<std::size_t>(header_value.name_size_) + header_value.value_size_;
+    if (header_value.owned_ && header_value.bytes_ != nullptr && name.size() <= stored_size && value_size == stored_size - name.size() && !detail::response_header_storage_overlaps(header_value, name)) {
         auto* const bytes_value = const_cast<char*>(header_value.bytes_);
         std::memcpy(bytes_value, name.data(), name.size());
         header_value.name_size_ = static_cast<std::uint32_t>(name.size());
@@ -391,38 +390,22 @@ http_response_header& http_response_headers::assign_uninitialized_value(http_res
     return header_value;
 }
 
-bool http_response_headers::try_assign_owned_in_place(http_response_header& header_value, std::string_view name, std::string_view value, std::uint32_t known_bit) noexcept {
-    if (!detail::response_header_storage_size_fits(name.size(), value.size())) {
-        return false;
-    }
-    const auto total = name.size() + value.size();
-    if (!header_value.owned_ || header_value.bytes_ == nullptr || detail::response_header_storage_overlaps(header_value, name) || detail::response_header_storage_overlaps(header_value, value) || total != static_cast<std::size_t>(header_value.name_size_) + header_value.value_size_) {
-        return false;
-    }
-    auto* const bytes_value = const_cast<char*>(header_value.bytes_);
-    std::memcpy(bytes_value, name.data(), name.size());
-    if (!value.empty()) {
-        std::memcpy(bytes_value + name.size(), value.data(), value.size());
-    }
-    header_value.name_size_ = static_cast<std::uint32_t>(name.size());
-    header_value.value_size_ = static_cast<std::uint32_t>(value.size());
-    header_value.known_bit_ = known_bit;
-    header_value.append_ = false;
-    return true;
-}
-
 void http_response_headers::assign(http_response_header& header_value, std::string_view name, std::string_view value, std::uint32_t known_bit) {
     if (const auto static_header = make_static_header(name, value, known_bit)) {
         release_header(header_value);
         header_value = *static_header;
         return;
     }
-    if (try_assign_owned_in_place(header_value, name, value, known_bit)) {
+    if (header_value.owned_ && detail::response_header_storage_overlaps(header_value, value)) {
+        const auto replacement = make_owned_header(name, value, known_bit);
+        release_header(header_value);
+        header_value = replacement;
         return;
     }
-    const auto replacement = make_owned_header(name, value, known_bit);
-    release_header(header_value);
-    header_value = replacement;
+    assign_uninitialized_value(header_value, name, value.size(), known_bit);
+    if (!value.empty()) {
+        std::memcpy(detail::http_response_header_access::value_begin(header_value), value.data(), value.size());
+    }
 }
 
 namespace {
@@ -1046,10 +1029,7 @@ void http_response_headers::append_header_validated(std::string_view key, std::s
 }
 
 http_response_header& http_response_headers::append_header_uninitialized_value(std::string_view key, std::size_t value_size, std::uint32_t known_bit) {
-    detail::validate_response_header_storage_size(key.size(), value_size);
-    if (detail::response_header_append_forbidden(known_bit)) {
-        throw std::invalid_argument("HTTP response header cannot be appended");
-    }
+    // Callers admit append mode, emit Set-Cookie, or transfer a stored appended field.
     // The index cache intentionally points at the first occurrence. Mark that
     // retained slot as plural too, so a later plain set can detect multiplicity
     // in O(1) and collapse the field without scanning every normal update. Do

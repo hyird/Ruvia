@@ -1324,6 +1324,10 @@ TEST(Ruvia, response_header_and_allow_methods_handle_self_aliasing) {
     response.header(existing.substr(0, 6), existing.substr(6));
     response.header("X-Owned", "replaced-with-longer-owned-header-value");
     EXPECT_EQ(response.header("X-Copy").value_or(""), "Value");
+    const auto owned = response.header("X-Owned");
+    ASSERT_TRUE(owned.has_value());
+    response.header("X-Owned", owned->substr(std::string_view("replaced-with-").size()));
+    EXPECT_EQ(response.header("X-Owned"), "longer-owned-header-value");
 
     response.header("Allow", "GET, WEBDAX");
     const auto current_allow = response.header("Allow").value_or("");
