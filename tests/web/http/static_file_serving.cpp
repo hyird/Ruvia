@@ -364,6 +364,32 @@ TEST(Ruvia, static_file_responses_share_resident_bytes_beyond_root_lifetime) {
     });
 }
 
+TEST(Ruvia, resident_static_file_serializes_disjoint_ranges) {
+    const ruvia::test::scoped_temp_directory directory("ruvia_static_resident_ranges");
+    constexpr std::string_view contents = "0123456789";
+    std::ofstream(directory.path() / "digits.txt", std::ios::binary) << contents;
+    const ruvia::static_root root(directory.path(), {.resident_max_bytes_ = contents.size(), .resident_budget_bytes_ = contents.size()});
+
+    static_file_test_request request;
+    request.add_header({"Range", "bytes=1-2,6-8"});
+    const auto response = with_static_context(request, [&root](ruvia::context& context_value) {
+        return context_value.static_file(root, {.relative_path_ = "digits.txt", .content_type_ = "text/plain"});
+    });
+    EXPECT_EQ(response.status(), ruvia::http_status::partial_content);
+    EXPECT_TRUE(response.has_file_representation());
+    EXPECT_FALSE(response.has_multipart_file_body());
+    EXPECT_FALSE(response.header("Content-Range").has_value());
+    constexpr std::string_view type_prefix = "multipart/byteranges; boundary=";
+    const auto type = response.header("Content-Type");
+    ASSERT_TRUE(type && type->starts_with(type_prefix));
+    const auto boundary = "--" + std::string(type->substr(type_prefix.size()));
+    std::string expected;
+    expected.append(boundary).append("\r\nContent-Type: text/plain\r\nContent-Range: bytes 1-2/10\r\n\r\n12\r\n");
+    expected.append(boundary).append("\r\nContent-Type: text/plain\r\nContent-Range: bytes 6-8/10\r\n\r\n678\r\n");
+    expected.append(boundary).append("--\r\n");
+    EXPECT_EQ(response.body(), expected);
+}
+
 TEST(Ruvia, static_file_type_policy_has_closed_exact_alternatives) {
     namespace fs = std::filesystem;
     const ruvia::test::scoped_temp_directory directory("ruvia_static_file_type_policy");

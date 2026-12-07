@@ -203,17 +203,18 @@ public:
             return;
         }
         const std::string_view source_value(**std::get<const std::shared_ptr<const std::string>*>(value_));
-        std::size_t total_size = 0;
-        for (const auto& segment : plan.segments()) {
-            total_size += segment.kind_ == http_multipart_byte_range_plan::segment_kind::file ? static_cast<std::size_t>(segment.file_length_) : segment.metadata_length_;
-        }
+        const auto total_size = plan.content_length();
         std::string body;
-        body.reserve(total_size);
+        if (total_size > body.max_size()) {
+            throw std::length_error("multipart static file response exceeds string capacity");
+        }
+        body.reserve(static_cast<std::size_t>(total_size));
+        const auto metadata = plan.metadata();
         for (const auto& segment : plan.segments()) {
             if (segment.kind_ == http_multipart_byte_range_plan::segment_kind::file) {
                 body.append(source_value.substr(static_cast<std::size_t>(segment.file_offset_), static_cast<std::size_t>(segment.file_length_)));
             } else {
-                body.append(plan.metadata().substr(segment.metadata_offset_, segment.metadata_length_));
+                body.append(metadata.substr(segment.metadata_offset_, segment.metadata_length_));
             }
         }
         response.file_representation_body(std::move(body));
