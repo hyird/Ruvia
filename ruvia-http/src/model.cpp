@@ -101,28 +101,42 @@ void model_path::render(std::string& output) const {
     output.resize(render_to(output).size());
 }
 
+validation_issue model_path::make_issue(std::string_view code, std::string_view message) const {
+    if (const auto field = single_field()) {
+        return validation_issue({.field_ = *field, .code_ = code, .message_ = message});
+    }
+    // validation_issue stores only a UTF-8 prefix, so do not materialize bytes
+    // beyond its limit. The constructor discards a partial final code point.
+    std::array<char, max_validation_text_bytes> buffer;
+    return validation_issue({.field_ = render_to(buffer), .code_ = code, .message_ = message});
+}
+
 void model_path::append_to_buffer(std::span<char> buffer, std::size_t& length) const noexcept {
     if (parent_ == nullptr) {
         return;
     }
     parent_->append_to_buffer(buffer, length);
+    if (length == buffer.size()) {
+        return;
+    }
+    const auto append = [&](std::string_view text) noexcept {
+        const auto count = (std::min)(text.size(), buffer.size() - length);
+        if (count != 0) {
+            std::memcpy(buffer.data() + length, text.data(), count);
+            length += count;
+        }
+    };
     if (indexed_) {
-        buffer[length++] = '[';
+        append("[");
         std::array<char, max_decimal_size> digits;
-        const auto formatted = format_decimal(digits, index_);
-        std::memcpy(buffer.data() + length, formatted.data(), formatted.size());
-        length += formatted.size();
-        buffer[length++] = ']';
-        return;
+        append(format_decimal(digits, index_));
+        append("]");
+    } else if (!field_.empty()) {
+        if (length != 0) {
+            append(".");
+        }
+        append(field_);
     }
-    if (field_.empty()) {
-        return;
-    }
-    if (length != 0) {
-        buffer[length++] = '.';
-    }
-    std::memcpy(buffer.data() + length, field_.data(), field_.size());
-    length += field_.size();
 }
 
 }  // namespace detail::model
@@ -173,9 +187,7 @@ json_parse_budget::json_parse_budget(model_parse_options options, std::vector<va
 void json_parse_budget::add_issue(const model::model_path& target, std::string_view code, std::string_view message) {
     has_recorded_issues_ = true;
     if (issues_ != nullptr) {
-        std::string rendered;
-        target.render(rendered);
-        issues_->push_back(validation_issue({.field_ = rendered, .code_ = code, .message_ = message}));
+        issues_->push_back(target.make_issue(code, message));
     }
 }
 

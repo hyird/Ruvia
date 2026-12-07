@@ -152,9 +152,7 @@ private:
                 const model::model_path root;
                 const model::model_path field_p(root, slot.wire_name());
                 const model::model_path item_p(field_p, elem_index);
-                std::string rendered;
-                item_p.render(rendered);
-                issues->push_back(validation_issue({.field_ = rendered, .code_ = "invalid_type", .message_ = model::expected_type_name<elem_type>()}));
+                issues->push_back(item_p.make_issue("invalid_type", model::expected_type_name<elem_type>()));
                 slot.mark_element_invalid();
             } else {
                 slot.mark_invalid_type();

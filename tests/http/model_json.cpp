@@ -1870,6 +1870,20 @@ TEST(Ruvia, validator_model_paths_are_built_only_for_emitted_issues) {
     }
 }
 
+TEST(Ruvia, model_parse_diagnostic_truncates_a_nested_path_at_a_utf8_boundary) {
+    constexpr std::string_view prefix = "items[0].";
+    const std::string field_prefix(ruvia::max_validation_text_bytes - prefix.size() - 1, 'x');
+    std::string body = R"({"field_name_longer_than_small_string_storage":"ok","items":[{")";
+    body.append(field_prefix).append("\xE9\x9B\xAA").append(R"(":1}]})");
+
+    const auto result = ruvia::parse_json<lazy_path_envelope>(body, {.reject_unknown_fields_ = true});
+    ASSERT_FALSE(result.has_value());
+    const auto issues = result.error().issues();
+    ASSERT_EQ(issues.size(), 1U);
+    EXPECT_EQ(issues[0].field(), std::string(prefix).append(field_prefix));
+    EXPECT_EQ(issues[0].code(), "unknown_field");
+}
+
 TEST(Ruvia, validator_retains_all_model_validation_issues_beyond_64) {
     lazy_path_envelope model;
     model.set<"label">("ok");

@@ -280,8 +280,10 @@ public:
         return parent_size + (parent_size == 0 ? 0U : 1U) + field_.size();
     }
 
+    // Renders at most buffer.size() bytes; the last code point may be partial.
     [[nodiscard]] std::string_view render_to(std::span<char> buffer RUVIA_LIFETIMEBOUND) const noexcept;
     void render(std::string& output) const;
+    [[nodiscard]] validation_issue make_issue(std::string_view code, std::string_view message) const;
 
 private:
     void append_to_buffer(std::span<char> buffer, std::size_t& length) const noexcept;

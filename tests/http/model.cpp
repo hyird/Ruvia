@@ -401,6 +401,12 @@ TEST(RuviaHttpModel, tagged_variant_discriminated_union_and_bugfix_regressions) 
     ASSERT_EQ(form.value().get<"tag">()->size(), std::size_t{2});
     EXPECT_EQ((*form.value().get<"tag">())[0].view(), "alpha");
     EXPECT_EQ((*form.value().get<"tag">())[1].view(), "beta");
+
+    const auto wrong_item = ruvia::parse_form<form_array_model>("id=10&id=invalid");
+    ASSERT_FALSE(wrong_item.has_value());
+    ASSERT_EQ(wrong_item.error().issues().size(), 1U);
+    EXPECT_EQ(wrong_item.error().issues()[0].field(), "id[1]");
+    EXPECT_EQ(wrong_item.error().issues()[0].code(), "invalid_type");
 }
 
 namespace {
