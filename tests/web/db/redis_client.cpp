@@ -303,6 +303,28 @@ TEST(Ruvia, redis_shared_batches_preserve_binary_commands_across_large_and_small
     });
 }
 
+TEST(Ruvia, redis_single_command_pipeline_preserves_binary_payloads_on_a_reused_connection) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        const auto key = ruvia::test::isolated_name("ruvia:pipeline:single");
+        constexpr std::string_view small("small\0payload", 13);
+        std::string large(96 * 1024, 'x');
+        large[4096] = '\0';
+        for (const auto payload : {std::string_view(large), small, std::string_view(large)}) {
+            auto batch = redis.pipeline();
+            batch.command("SET", key, payload, "EX", "60");
+            const auto replies = co_await std::move(batch).exec();
+            [&replies] {
+                ASSERT_EQ(replies.size(), 1U);
+                EXPECT_EQ(replies.front().string(), "OK");
+            }();
+            const auto stored = co_await redis.get(key);
+            EXPECT_EQ(stored, std::optional<std::string_view>(payload));
+        }
+        EXPECT_EQ(co_await redis.del(key), 1);
+    });
+}
+
 TEST(Ruvia, redis_nullable_commands_distinguish_wrong_type_from_missing_replies) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

@@ -54,7 +54,13 @@ void release_redis_source_storage(container_type& source) noexcept {
     source.swap(empty);
 }
 
-void encode_and_release_redis_source(std::string& write_buffer, std::vector<redis_owned_command>& source, bool wrap_transaction) {
+void gather_redis_pipeline(std::string& write_buffer, std::vector<redis_owned_command>& source, bool wrap_transaction) {
+    if (!wrap_transaction && source.size() == 1) {
+        redis_pool::prepare_write_buffer(write_buffer, source.front());
+        release_redis_source_storage(source);
+        return;
+    }
+
     constexpr std::string_view exec_command = "*1\r\n$4\r\nEXEC\r\n";
     std::size_t serialized_bytes = wrap_transaction ? exec_command.size() : 0U;
     for (const auto& command : source) {
@@ -67,6 +73,7 @@ void encode_and_release_redis_source(std::string& write_buffer, std::vector<redi
         }
         serialized_bytes += wire.size();
     }
+    write_buffer.clear();
     write_buffer.reserve(serialized_bytes);
     for (const auto& command : source) {
         write_buffer.append(command.view());
@@ -1065,9 +1072,7 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_ow
             }
         }
 
-        auto& write_buffer = connection.write_buffer();
-        write_buffer.clear();
-        encode_and_release_redis_source(write_buffer, commands, wrap_transaction);
+        gather_redis_pipeline(connection.write_buffer(), commands, wrap_transaction);
 
         co_await connection.write_request(deadline_value);
         while (result.size() < reply_count) {
