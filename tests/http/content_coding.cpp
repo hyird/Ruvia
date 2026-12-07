@@ -1380,7 +1380,7 @@ TEST(Ruvia, response_custom_coding_explicit_quality_overrides_wildcard_across_li
     const auto parsed = ruvia::test::parse_http1_request_message(
         "GET / HTTP/1.1\r\nHost: x\r\n"
         "Accept-Encoding: *;q=0.8, custom;q=0, gzip\r\n"
-        "Accept-Encoding: CUSTOM;q=0.4, x-compress;q=0, *;q=0\r\n\r\n");
+        "Accept-Encoding: CUSTOM;q=0.4, unrelated;note=\"a, compress;q=1, tail\", x-compress;q=0, *;q=0\r\n\r\n");
     ASSERT_TRUE(parsed.complete());
     const auto selection = ruvia::http_response_coding_selection_for(parsed.state_.request());
     EXPECT_TRUE(selection.accepts("CuStOm", parsed.state_.request()));

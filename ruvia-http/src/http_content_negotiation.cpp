@@ -506,15 +506,19 @@ namespace {
     return qualities.identity_.explicit_quality_;
 }
 
-// Hands every nonempty Accept-Encoding member's coding token and weight to
-// `visitor`. A repeated coding keeps its highest weight.
+// Keep the shared quote-aware list walk, but let each consumer decide
+// whether the member's weight is relevant before parsing it.
 template <typename visitor_type>
 void visit_accept_encoding_members(std::string_view accept_encoding, visitor_type&& visitor) noexcept {
     detail::http_visit_comma_separated_quoted(accept_encoding, [&visitor](std::string_view item) noexcept {
         const auto [token, suffix] = detail::split_http_field_parameters(item);
-        visitor(token, detail::http_weight_parameter(suffix));
+        visitor(token, suffix);
         return true;
     });
+}
+
+void merge_encoding_weight(int& quality, std::string_view suffix) noexcept {
+    quality = (std::max)(quality, detail::http_weight_parameter(suffix));
 }
 
 [[nodiscard]] std::string_view canonical_extension_coding(std::string_view token) noexcept {
@@ -526,12 +530,12 @@ void visit_accept_encoding_members(std::string_view accept_encoding, visitor_typ
 void http_accepted_encoding_quality::update(std::string_view accept_encoding, std::string_view coding) noexcept {
     const bool gzip_coding = is_http_gzip_coding_token(coding);
     const bool compress_coding = detail::is_http_compress_coding_token(coding);
-    visit_accept_encoding_members(accept_encoding, [coding, gzip_coding, compress_coding, this](std::string_view token, int weight) noexcept {
+    visit_accept_encoding_members(accept_encoding, [coding, gzip_coding, compress_coding, this](std::string_view token, std::string_view suffix) noexcept {
         const bool explicit_match = gzip_coding ? is_http_gzip_coding_token(token) : (compress_coding ? detail::is_http_compress_coding_token(token) : http_ascii_equals_ignore_case(token, coding));
         if (explicit_match) {
-            explicit_quality_ = (std::max)(explicit_quality_, weight);
+            merge_encoding_weight(explicit_quality_, suffix);
         } else if (token == "*") {
-            wildcard_quality_ = (std::max)(wildcard_quality_, weight);
+            merge_encoding_weight(wildcard_quality_, suffix);
         }
     });
 }
@@ -581,15 +585,13 @@ void http_response_coding_qualities::update(std::string_view accept_encoding) no
             }
             return;
         }
-    } else {
-        field_present_ = true;
     }
-    visit_accept_encoding_members(accept_encoding, [this](std::string_view token, int weight) noexcept {
+    visit_accept_encoding_members(accept_encoding, [this](std::string_view token, std::string_view suffix) noexcept {
         has_non_empty_item_ = true;
         if (const auto coding = parse_http_content_coding_token(token)) {
-            auto& quality = explicit_quality(*this, *coding);
-            quality = (std::max)(quality, weight);
+            merge_encoding_weight(explicit_quality(*this, *coding), suffix);
         } else if (token == "*") {
+            const int weight = detail::http_weight_parameter(suffix);
             for (auto* coding_quality : {&gzip_, &deflate_, &brotli_, &zstd_, &identity_}) {
                 coding_quality->wildcard_quality_ = (std::max)(coding_quality->wildcard_quality_, weight);
             }
@@ -673,15 +675,15 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
         // need one value per coding.
         int wildcard_quality = -1;
         (void)detail::http_request_access::visit_known_headers(*request, detail::http_field_kind::accept_encoding, [values, &wildcard_quality](std::string_view value) noexcept {
-            visit_accept_encoding_members(value, [values, &wildcard_quality](std::string_view token, int weight) noexcept {
+            visit_accept_encoding_members(value, [values, &wildcard_quality](std::string_view token, std::string_view suffix) noexcept {
                 if (token == "*") {
-                    wildcard_quality = (std::max)(wildcard_quality, weight);
+                    merge_encoding_weight(wildcard_quality, suffix);
                     return;
                 }
                 token = canonical_extension_coding(token);
                 for (auto& extension : values) {
                     if (http_ascii_equals_ignore_case(extension.token_, token)) {
-                        extension.explicit_quality_ = (std::max)(extension.explicit_quality_, weight);
+                        merge_encoding_weight(extension.explicit_quality_, suffix);
                         break;
                     }
                 }
