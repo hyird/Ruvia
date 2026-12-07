@@ -1642,21 +1642,25 @@ TEST(Ruvia, http_client_passes_encoded_partial_content_through) {
 // RFC 9110 §8.4.1 / §12.5.3: content codings are an open registry and a request
 // without Accept-Encoding accepts any of them. A stack the client cannot fully
 // decode is delivered as received, with Content-Encoding kept.
-TEST(Ruvia, http_client_passes_unsupported_content_codings_through) {
+TEST(Ruvia, http_client_passes_identity_and_unsupported_content_codings_through) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const std::string opaque("\x01opaque\xff", 8);
-    scripted_head_peer peer(io, worker.worker_, {std::string("HTTP/1.1 200 OK\r\nContent-Encoding: x-custom\r\nContent-Length: 8\r\nConnection: close\r\n\r\n") + opaque, std::string("HTTP/1.1 200 OK\r\nContent-Encoding: gzip, compress\r\nContent-Length: 8\r\nConnection: close\r\n\r\n") + opaque});
+    scripted_head_peer peer(io, worker.worker_,
+        {"HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: 8\r\nConnection: close\r\n\r\n" + opaque,
+            "HTTP/1.1 200 OK\r\nContent-Encoding: x-custom\r\nContent-Length: 8\r\nConnection: close\r\n\r\n" + opaque,
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, compress\r\nContent-Length: 8\r\nConnection: close\r\n\r\n" + opaque});
     const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
     auto config = local_http_client_config(config_url);
     config.request_timeout_ = std::chrono::seconds(3);
     ruvia::http_client client(worker.attachment_.loop(), config);
     peer.start();
     auto operation = [&]() -> ruvia::task<void> {
-        for (const std::string_view coding : {std::string_view("x-custom"), std::string_view("gzip, compress")}) {
+        for (const std::string_view coding : {"identity", "x-custom", "gzip, compress"}) {
             auto response = co_await client.ref().get("/coded").send();
             EXPECT_EQ(response.status().value(), std::uint16_t{200});
             EXPECT_TRUE(response.header("Content-Encoding") == std::optional<std::string_view>(coding));
+            EXPECT_EQ(response.header("Content-Length"), "8");
             const auto bytes_value = co_await response.collect_body();
             EXPECT_EQ(bytes_value.text(), std::string_view(opaque));
         }

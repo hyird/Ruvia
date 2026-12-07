@@ -281,7 +281,7 @@ task<void> http_client_response_state::consume_body<void>(operation_options oper
         // Reclaim a returned borrow only at the next consumption step. A pipe
         // commits its cursor only after the downstream write succeeds.
         state_value.release_consumed_body_prefix();
-        while ((state_value.body_decode_required_ && !state_value.receive_complete()) || (state_value.buffered_.empty() && state_value.pending_.empty() && !state_value.receive_complete())) {
+        while (state_value.awaiting_body_delivery()) {
             state_value.throw_if_read_interrupted();
             co_await state_value.body_signal_.wait();
         }

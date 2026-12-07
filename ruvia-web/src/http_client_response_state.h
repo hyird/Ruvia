@@ -767,6 +767,9 @@ public:
     [[nodiscard]] bool collecting_body() const noexcept {
         return body_decode_required_ || (collection_limit_ && !exceeds_body_limit(*collection_limit_));
     }
+    [[nodiscard]] bool awaiting_body_delivery() const noexcept {
+        return !receive_complete() && (body_decode_required_ || (buffered_.empty() && pending_.empty()));
+    }
     [[nodiscard]] bool append_received_body(std::string_view bytes_value, std::size_t max_response_bytes) {
         const auto retained = buffered_.size() - offset_ + pending_.size();
         if (collecting_body() && bytes_value.size() > max_response_bytes - (std::min)(retained, max_response_bytes)) {

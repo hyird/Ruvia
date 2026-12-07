@@ -336,16 +336,14 @@ void configure_http_client_response_decoding(http_client_response_state& state_v
     // request without Accept-Encoding accepts every coding (§12.5.3). A
     // syntactically valid stack this client cannot fully decode is therefore
     // exposed as received, with Content-Encoding kept, like a 206 body.
-    if (const auto* unsupported = parsed_coding.unsupported()) {
-        if (!unsupported->depth_exceeded()) {
-            state_value.content_coding_.reset();
-            return;
-        }
+    const auto* unsupported = parsed_coding.unsupported();
+    if (unsupported != nullptr && !unsupported->depth_exceeded()) {
+        state_value.content_coding_.reset();
+        return;
     }
-    const bool transforms_body = std::ranges::any_of(parsed_coding.codings(), [](http_content_coding coding) {
-        return coding != http_content_coding::identity;
-    });
-    state_value.body_decode_required_ = parsed_coding.invalid() != nullptr || parsed_coding.unsupported() != nullptr || transforms_body;
+    // The parser omits identity from the returned decoding stack.
+    const bool transforms_body = !parsed_coding.codings().empty();
+    state_value.body_decode_required_ = transforms_body || unsupported != nullptr || parsed_coding.invalid() != nullptr;
     // Decode for an endpoint consumer as configured, but remember the wire
     // directive even if application code takes the headers before forwarding.
     state_value.body_decode_blocks_forwarding_ = transforms_body && has_http_cache_no_transform(std::span<const http_header>(state_value.headers_));
@@ -964,7 +962,7 @@ task<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>> detail
     for (;;) {
         // Reclaim a returned borrow only at the next consumption step.
         state_value.release_consumed_body_prefix();
-        while ((state_value.body_decode_required_ && !state_value.receive_complete()) || (state_value.buffered_.empty() && state_value.pending_.empty() && !state_value.receive_complete())) {
+        while (state_value.awaiting_body_delivery()) {
             state_value.throw_if_read_interrupted();
             co_await state_value.body_signal_.wait();
         }
