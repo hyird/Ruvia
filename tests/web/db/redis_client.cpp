@@ -282,6 +282,27 @@ void with_live_redis_commands(exercise_type exercise) {
     }
 }
 
+TEST(Ruvia, redis_shared_batches_preserve_binary_commands_across_large_and_small_writes) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.redis();
+        constexpr std::string_view small("small\0payload", 13);
+        std::string large(96 * 1024, 'x');
+        large[4096] = '\0';
+        const auto expect_echo = [](ruvia::redis_executor executor, std::string_view payload) -> ruvia::task<void> {
+            const auto reply = co_await executor.command("ECHO", payload);
+            EXPECT_EQ(reply.string(), payload);
+        };
+        for (const bool large_first : {false, true}) {
+            const std::string_view large_view(large);
+            ruvia::task_scope wave(connected.worker());
+            wave.spawn(expect_echo(redis, large_first ? large_view : small));
+            wave.spawn(expect_echo(redis, large_first ? small : large_view));
+            co_await wave.join();
+            co_await expect_echo(redis, small);
+        }
+    });
+}
+
 TEST(Ruvia, redis_nullable_commands_distinguish_wrong_type_from_missing_replies) {
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.redis();

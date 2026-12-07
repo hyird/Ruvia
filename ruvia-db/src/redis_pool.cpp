@@ -114,7 +114,6 @@ struct redis_pool::shared_slot_group final {
     std::size_t sent_{0};
     std::size_t live_members_{0};
     std::string staging_buffer_{};
-    std::string write_chunk_{};
     std::exception_ptr failure_{};
     worker_signal state_changed_;
     worker_signal writer_idle_;
@@ -802,17 +801,12 @@ task<void> redis_pool::write_shared_batches(std::size_t slot) {
     auto& group = *shared_groups_[slot];
     auto& connection = *connections_[slot];
     while (!group.closing_ && !slots_.closing() && group.staged_count_ != 0) {
-        group.write_chunk_.clear();
-        group.staging_buffer_.swap(group.write_chunk_);
+        auto& write_buffer = connection.write_buffer();
+        // The transport borrows the sent batch until completion. New commands
+        // stage in the buffer returned by the connection, not in that batch.
+        write_buffer.swap(group.staging_buffer_);
         http_clear_string_retaining_small(group.staging_buffer_, redis_retained_write_buffer_bytes);
         const auto batch_count = std::exchange(group.staged_count_, 0);
-        auto& write_buffer = connection.write_buffer();
-        if (group.write_chunk_.capacity() > write_buffer.capacity()) {
-            write_buffer.swap(group.write_chunk_);
-        } else {
-            write_buffer.assign(group.write_chunk_.data(), group.write_chunk_.size());
-        }
-        http_clear_string_retaining_small(group.write_chunk_, redis_retained_write_buffer_bytes);
         group.sent_ += batch_count;
         group.state_changed_.notify();
 
@@ -958,7 +952,6 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
     group.closing_ = false;
     group.active_ = false;
     http_clear_string_retaining_small(group.staging_buffer_, redis_retained_write_buffer_bytes);
-    http_clear_string_retaining_small(group.write_chunk_, redis_retained_write_buffer_bytes);
     release_slot(slot);
 }
 
