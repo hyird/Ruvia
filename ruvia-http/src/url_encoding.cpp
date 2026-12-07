@@ -1,6 +1,7 @@
 #include "ruvia/url_encoding.h"
 
 #include <cstddef>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -211,14 +212,27 @@ std::optional<std::string_view> decode_url_component(borrowed_text text, std::st
         }
     }
     // A rejecting mode can reuse empty storage only if it need not grow.
-    const bool can_write_in_place = (mode == url_decode_mode::form || (storage.empty() && input.size() <= storage.capacity())) && !detail::http_text_aliases_string(input, storage);
+    bool reuse_storage = mode == url_decode_mode::form || (storage.empty() && input.size() <= storage.capacity());
+    if (reuse_storage && detail::http_text_aliases_string(input, storage)) {
+        if (mode == url_decode_mode::form && input.size() <= storage.size() && detail::address_within_closed_range(input.data(), storage.data(), storage.size())) {
+            // Form mode cannot reject. The prefix and decoded suffix can
+            // compact leftward without overwriting any unread source bytes.
+            if (first != 0 && input.data() != storage.data()) {
+                std::memmove(storage.data(), input.data(), first);
+            }
+            const auto size = *detail::decode_url_bytes_forward(input.substr(first), storage.data() + first, mode);
+            storage.resize(first + size);
+            return std::string_view(storage);
+        }
+        reuse_storage = false;
+    }
     std::string staged;
-    auto& target = can_write_in_place ? storage : staged;
+    auto& target = reuse_storage ? storage : staged;
     target.resize(input.size());
     input.copy(target.data(), first);
     const auto size = decode_url_bytes(input.substr(first), target.data() + first, mode);
     if (!size) {
-        if (can_write_in_place) {
+        if (reuse_storage) {
             storage.clear();
         }
         return std::nullopt;

@@ -132,12 +132,11 @@ template <typename visitor_type>
     return true;
 }
 
-// The single URL decode loop: decodes `input` under `mode` in one pass into
-// `output`, which holds at least input.size() bytes and does not overlap
-// `input`, and returns the decoded size, or no value when `mode` rejects the
-// input. Callers that pack several decoded values into one buffer use this
-// directly.
-[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes(std::string_view input, char* output, url_decode_mode mode) noexcept {
+namespace detail {
+
+// The cursor never writes ahead of what it has read. An overlapping
+// destination can start at or before the beginning of the source.
+[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes_forward(std::string_view input, char* output, url_decode_mode mode) noexcept {
     std::size_t size = 0;
     for (std::size_t i = 0; i < input.size(); ++i) {
         char c = input[i];
@@ -157,6 +156,14 @@ template <typename visitor_type>
         output[size++] = c;
     }
     return size;
+}
+
+}  // namespace detail
+
+// Decodes into a disjoint buffer of at least input.size() bytes. Returns the
+// decoded size, or no value when the mode rejects the input.
+[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes(std::string_view input, char* output, url_decode_mode mode) noexcept {
+    return detail::decode_url_bytes_forward(input, output, mode);
 }
 
 // Decodes one URL component under `mode`. Returns `input` itself, without

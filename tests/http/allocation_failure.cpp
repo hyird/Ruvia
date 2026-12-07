@@ -50,6 +50,7 @@
 #include "ruvia/http_transfer_coding.h"
 #include "ruvia/json_value.h"
 #include "ruvia/proxy_protocol.h"
+#include "ruvia/url_encoding.h"
 
 // Replacement operators belong only to this isolated test executable.
 // The thread-local arm confines each fault to one public operation.
@@ -803,6 +804,28 @@ TEST(Ruvia, json_append_of_borrowed_tokens_reuses_capacity_and_survives_failed_g
     check([](std::string_view input) {
         return ruvia::json_object::parse(input);
     });
+}
+
+TEST(Ruvia, url_decode_form_compacts_borrowed_storage_without_allocating) {
+    for (const std::string_view discarded_prefix : {std::string_view{}, std::string_view("discard/")}) {
+        std::string storage(discarded_prefix);
+        storage.append(512, 'x').append("+%00%zz%2B");
+        const bool include_terminator = !discarded_prefix.empty();
+        const std::string_view input(storage.data() + discarded_prefix.size(), storage.size() - discarded_prefix.size() + (include_terminator ? 1U : 0U));
+        std::string expected(512, 'x');
+        expected.append(" \0%zz+", 6);
+        if (include_terminator) {
+            expected.push_back('\0');
+        }
+
+        const auto decoded = [&] {
+            const allocation_scope scope(0);
+            return ruvia::decode_url_component(input, storage, ruvia::url_decode_mode::form);
+        }();
+        ASSERT_TRUE(decoded.has_value());
+        EXPECT_EQ(*decoded, expected);
+        EXPECT_EQ(storage, expected);
+    }
 }
 
 TEST(Ruvia, sse_parser_releases_large_discarded_field_storage_before_the_next_event) {
