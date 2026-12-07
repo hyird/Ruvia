@@ -29,21 +29,17 @@ void stop_state::request_stop() noexcept {
     flags_.fetch_or(requested_flag, std::memory_order_release);
     requester_ = std::this_thread::get_id();
     while (head_ != nullptr) {
-        auto* const node = head_;
-        head_ = node->next_;
-        if (head_ != nullptr) {
-            head_->previous_ = nullptr;
-        }
-        node->next_ = nullptr;
-        running_ = node;
+        auto& node = *head_;
+        detach_linked(node);
+        running_ = &node;
         // Publish the claim before moving or invoking user code. A concurrent
         // reset that already owns teardown keeps its resetting phase.
         auto expected = stop_registration_phase::registered;
-        (void)node->phase_.compare_exchange_strong(expected, stop_registration_phase::claimed, std::memory_order_acq_rel, std::memory_order_acquire);
+        (void)node.phase_.compare_exchange_strong(expected, stop_registration_phase::claimed, std::memory_order_acq_rel, std::memory_order_acquire);
         lock.unlock();
         // The callback may destroy the node, and an unlink waiting on another
         // thread frees it once running_ moves on: the node is not touched again.
-        node->invoke();
+        node.invoke();
         lock.lock();
         running_ = nullptr;
         if (std::exchange(run_awaited_, false)) {
@@ -76,19 +72,23 @@ bool stop_state::link(stop_callback_node& node) noexcept {
     return true;
 }
 
+void stop_state::detach_linked(stop_callback_node& node) noexcept {
+    if (node.previous_ != nullptr) {
+        node.previous_->next_ = node.next_;
+    } else {
+        head_ = node.next_;
+    }
+    if (node.next_ != nullptr) {
+        node.next_->previous_ = node.previous_;
+    }
+    node.previous_ = nullptr;
+    node.next_ = nullptr;
+}
+
 void stop_state::unlink(stop_callback_node& node) noexcept {
     std::unique_lock lock(mutex_);
     if (head_ == &node || node.previous_ != nullptr) {
-        if (node.previous_ != nullptr) {
-            node.previous_->next_ = node.next_;
-        } else {
-            head_ = node.next_;
-        }
-        if (node.next_ != nullptr) {
-            node.next_->previous_ = node.previous_;
-        }
-        node.previous_ = nullptr;
-        node.next_ = nullptr;
+        detach_linked(node);
         return;
     }
     // Never linked, or its run already returned.

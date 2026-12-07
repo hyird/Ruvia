@@ -118,6 +118,8 @@ private:
     // or registration was reset before linking.
     [[nodiscard]] bool link(stop_callback_node& node) noexcept;
     void unlink(stop_callback_node& node) noexcept;
+    // Requires mutex_ and a node still in the list.
+    void detach_linked(stop_callback_node& node) noexcept;
 
     std::atomic<std::uint8_t> flags_{source_flag};
     std::atomic<std::size_t> references_{1};
