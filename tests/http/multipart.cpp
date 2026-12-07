@@ -1511,7 +1511,11 @@ TEST(Ruvia, http_connect_udp_default_template_decodes_port_digits_before_validat
     EXPECT_EQ(target->host_, "2001:db8::42");
     EXPECT_EQ(target->port_, 443);
 
-    for (const auto path : {"/.well-known/masque/udp/example.test/%30/", "/.well-known/masque/udp/example.test/6553%36/"}) {
+    const auto maximum = ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/example.test/%306%35%35%33%35/");
+    ASSERT_TRUE(maximum.has_value());
+    EXPECT_EQ(maximum->port_, 65535);
+
+    for (const auto path : {"/.well-known/masque/udp/example.test/%30/", "/.well-known/masque/udp/example.test/6553%36/", "/.well-known/masque/udp/example.test/%2b443/", "/.well-known/masque/udp/example.test/44%/", "/.well-known/masque/udp/example.test/44%00/"}) {
         const auto rejected = ruvia::parse_http_connect_udp_path(path);
         ASSERT_FALSE(rejected.has_value());
         EXPECT_EQ(rejected.error(), ruvia::http_connect_udp_error::invalid_target);

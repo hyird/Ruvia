@@ -33,6 +33,7 @@
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_quic_connection.h"
 #endif
+#include "ruvia/http_connect_udp.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_multipart.h"
@@ -375,6 +376,21 @@ TEST(Ruvia, http1_connect_udp_rejects_excess_fields_before_allocating) {
     EXPECT_TRUE(std::ranges::all_of(output, [](char byte) {
         return byte == 'z';
     }));
+}
+
+TEST(Ruvia, connect_udp_rejects_an_oversized_encoded_port_without_allocating) {
+    std::string path = "/.well-known/masque/udp/example.test/";
+    for (unsigned digit = 0; digit != 80; ++digit) {
+        path.append("%30");
+    }
+    path.append("%36553%36/");
+
+    const auto result = [&path] {
+        const allocation_scope scope(0);
+        return ruvia::parse_http_connect_udp_path(path);
+    }();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ruvia::http_connect_udp_error::invalid_target);
 }
 
 TEST(Ruvia, multipart_range_slicer_can_retry_after_an_allocation_failure) {

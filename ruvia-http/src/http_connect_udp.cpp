@@ -40,6 +40,35 @@ constexpr std::string_view masque_udp_prefix{"/.well-known/masque/udp/"};
 bool valid_host(std::string_view host) {
     return !host.empty() && host.find('%') == std::string_view::npos && (host.find(':') != std::string_view::npos ? detail::parse_ipv6_address(host).has_value() : detail::is_valid_reg_name(host));
 }
+
+[[nodiscard]] std::optional<port_number> parse_connect_udp_port(std::string_view encoded) noexcept {
+    constexpr auto max_port = (std::numeric_limits<std::uint16_t>::max)();
+    std::uint32_t port = 0;
+    for (std::size_t index = 0; index < encoded.size(); ++index) {
+        char digit = encoded[index];
+        if (digit == '%') {
+            const auto decoded = decode_percent_byte(encoded, index);
+            if (!decoded) {
+                return std::nullopt;
+            }
+            digit = static_cast<char>(*decoded);
+            index += 2;
+        }
+        if (!detail::is_decimal_digit(digit)) {
+            return std::nullopt;
+        }
+        // The previous value fit in 16 bits, so one more digit fits in uint32_t.
+        port = port * 10 + static_cast<std::uint32_t>(digit - '0');
+        if (port > max_port) {
+            return std::nullopt;
+        }
+    }
+    if (port == 0) {
+        return std::nullopt;
+    }
+    return port_number(static_cast<std::uint16_t>(port));
+}
+
 // RFC 9297 section 3.2: these statuses cannot start the Capsule Protocol.
 constexpr bool forbids_capsule_protocol(http_status_code status) noexcept {
     return status == http_status::no_content || status == http_status::reset_content || status == http_status::partial_content;
@@ -177,10 +206,8 @@ tl::expected<http_connect_udp_target, http_connect_udp_error> parse_http_connect
         return tl::unexpected(http_connect_udp_error::invalid_target);
     }
     // RFC 9298 section 3.1: decode both extracted URI-template variables.
-    std::string decoded_port_storage;
-    const auto decoded_port = decode_url_component(path.substr(slash + 1), decoded_port_storage);
-    const auto port = decoded_port ? parse_integer<std::uint16_t>(*decoded_port) : std::nullopt;
-    if (!port || *port == 0) {
+    const auto port = parse_connect_udp_port(path.substr(slash + 1));
+    if (!port) {
         return tl::unexpected(http_connect_udp_error::invalid_target);
     }
     std::string host;
