@@ -563,10 +563,8 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_request_hea
         return tl::unexpected(*error);
     }
     const auto kind = request.kind();
-    const auto headers = static_cast<std::span<const http_header_view>>(request.headers_);
     if (kind == http_request_head_kind::regular) {
-        const auto authority = request.authority_.has_value() ? std::optional<std::string_view>(request.authority_->view()) : std::nullopt;
-        return submit_regular_request_head(request.method_, request.scheme_, authority, request.target_, headers, request.content_, request.expectation_, request.field_source_);
+        return submit_regular_request_head(request);
     }
     // A CONNECT request carries no content of its own; its DATA is the tunnel.
     if (request.content_.without_content() == nullptr || request.expectation_ != http_client_request_expectation::none) {
@@ -574,15 +572,20 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_request_hea
     }
     const auto authority = request.authority_.has_value() ? request.authority_->view() : std::string_view{};
     if (kind == http_request_head_kind::connect) {
-        return submit_connect_request_head(authority, headers, request.field_source_);
+        return submit_connect_request_head(authority, request.headers_, request.field_source_);
     }
     if (kind == http_request_head_kind::extended_connect) {
-        return submit_extended_connect_request_head(*request.protocol_, request.scheme_, authority, request.target_, headers, request.field_source_);
+        return submit_extended_connect_request_head(request, authority);
     }
     return tl::unexpected(http_submit_status::invalid_message);
 }
 
-tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_regular_request_head(std::string_view method, std::string_view scheme, std::optional<std::string_view> authority, std::string_view path, std::span<const http_header_view> headers, http_request_content_plan content, http_client_request_expectation expectation, http_request_field_source source) {
+tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_regular_request_head(const http_request_head_view& request) {
+    const auto& content = request.content_;
+    const auto method = request.method_.view();
+    const auto scheme = request.scheme_.view();
+    const auto authority = request.authority_.has_value() ? std::optional<std::string_view>(request.authority_->view()) : std::nullopt;
+    const auto expectation = request.expectation_;
     const bool without_content = content.without_content() != nullptr;
     const auto* known_length_content = content.known_length_content();
     const bool streaming_content = content.streaming_content() != nullptr;
@@ -600,31 +603,16 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_regular_req
     }
     const auto known_method = classify_http_method(method);
     const auto default_port = http_uri_scheme_default_port(scheme);
-    const bool emit_length = expected_length && method != "TRACE";
-    const auto content_length_value = emit_length ? format_decimal(length_buffer, *expected_length) : std::string_view{};
+    const auto content_length_value = expected_length && method != "TRACE" ? format_decimal(length_buffer, *expected_length) : std::string_view{};
     // Validate the entire semantic head and decoded-size budget before touching
     // the session, stream metadata, or lifecycle state.
-    if (!http_binary_is_valid_outbound_regular_request_head(method, known_method, scheme, default_port, authority, path, headers, content_indication, content_length_value, expectation, source, max_http_header_bytes, request_target_policy_)) {
+    if (!http_binary_is_valid_outbound_regular_request_head(method, known_method, scheme, default_port, authority, request.target_, request.headers_, content_indication, content_length_value, expectation, request.field_source_, max_http_header_bytes, request_target_policy_)) {
         return tl::unexpected(http_submit_status::invalid_message);
     }
     return submit_local_request_head(end_stream, [&](http2_stream_state& stream) {
         stream.assign_request_method(method);
         stream.assign_request_scheme(scheme);
-        fields_.clear();
-        fields_.reserve(headers.size() + 6);
-        fields_.add(":method", method);
-        fields_.add(":scheme", scheme);
-        if (authority.has_value()) {
-            fields_.add(":authority", *authority);
-        }
-        fields_.add(":path", path);
-        fields_.add_lowercase_fields(headers);
-        if (expectation == http_client_request_expectation::continue_) {
-            fields_.add("expect", http_continue_expectation_token);
-        }
-        if (emit_length) {
-            fields_.add_owned_value("content-length", content_length_value);
-        }
+        fields_.prepare_regular_request(request, authority, content_length_value);
         if (without_content) {
             stream.begin_local_content_forbidden();
         } else if (expected_length) {
@@ -653,20 +641,16 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_connect_req
         stream.assign_request_method("CONNECT");
         stream.begin_local_content_forbidden();
         (void)stream.begin_local_connect_request();
-        fields_.clear();
-        fields_.reserve(headers.size() + 2);
-        fields_.add(":method", "CONNECT");
-        fields_.add(":authority", authority);
-        fields_.add_lowercase_fields(headers);
+        fields_.prepare_connect_request(authority, headers);
     });
 }
 
-tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_extended_connect_request_head(std::string_view protocol, std::string_view scheme, std::string_view authority, std::string_view path, std::span<const http_header_view> headers, http_request_field_source source) {
+tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_extended_connect_request_head(const http_request_head_view& request, std::string_view authority) {
     if (peer_setting(NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) != 1) {
         return tl::unexpected(http_submit_status::peer_capability_unavailable);
     }
 
-    const auto encoded_protocol = http_binary_validate_extended_connect_request(protocol, scheme, authority, path, headers, source, max_http_header_bytes, request_target_policy_);
+    const auto encoded_protocol = http_binary_validate_extended_connect_request(*request.protocol_, request.scheme_, authority, request.target_, request.headers_, request.field_source_, max_http_header_bytes, request_target_policy_);
     if (!encoded_protocol) {
         return tl::unexpected(http_submit_status::invalid_message);
     }
@@ -674,18 +658,11 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_extended_co
     return submit_local_request_head(http2_end_stream::keep_open, [&](http2_stream_state& stream) {
         (void)stream.begin_extended_connect();
         stream.assign_request_method("CONNECT");
-        stream.assign_request_scheme(scheme);
+        stream.assign_request_scheme(request.scheme_);
         stream.set_protocol(*encoded_protocol);
         stream.begin_local_content_forbidden();
         (void)stream.begin_local_connect_request();
-        fields_.clear();
-        fields_.reserve(headers.size() + 5);
-        fields_.add(":method", "CONNECT");
-        fields_.add(":protocol", *encoded_protocol);
-        fields_.add(":scheme", scheme);
-        fields_.add(":authority", authority);
-        fields_.add(":path", path);
-        fields_.add_lowercase_fields(headers);
+        fields_.prepare_extended_connect_request(request, authority, *encoded_protocol);
     });
 }
 
@@ -748,13 +725,7 @@ tl::expected<http2_request_head_event, http2_push_submit_error> http2_engine::su
         (void)stream->finalize_remote_content_head();
         stream->reserve_push(http2_push_reservation::local);
         head_event.emplace(http2_request_head_event::from_stream(*stream, http2_server_request_snapshot{}));
-        fields_.clear();
-        fields_.reserve(request.headers_.size() + 4);
-        fields_.add(":method", request.method_.view());
-        fields_.add(":scheme", request.scheme_.view());
-        fields_.add(":authority", authority);
-        fields_.add(":path", request.target_.view());
-        fields_.add_lowercase_fields(request.headers_);
+        fields_.prepare_regular_request(request, authority, {});
         const auto fields = fields_.nv();
         const auto submitted = nghttp2_submit_push_promise(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(associated_stream_id), fields.data(), fields.size(), nullptr);
         check_nghttp2(submitted);

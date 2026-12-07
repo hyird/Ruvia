@@ -1172,9 +1172,9 @@ private:
     // A failure consumes neither a stream identifier nor a concurrency slot.
     template <typename prepare_type>
     [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_local_request_head(http2_end_stream end_stream, const prepare_type& prepare);
-    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_regular_request_head(std::string_view method, std::string_view scheme, std::optional<std::string_view> authority, std::string_view path, std::span<const http_header_view> headers, http_request_content_plan content, http_client_request_expectation expectation, http_request_field_source source);
+    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_regular_request_head(const http_request_head_view& request);
     [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_connect_request_head(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source);
-    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_extended_connect_request_head(std::string_view protocol, std::string_view scheme, std::string_view authority, std::string_view path, std::span<const http_header_view> headers, http_request_field_source source);
+    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_extended_connect_request_head(const http_request_head_view& request, std::string_view authority);
     void release_local_request_stream_if_closed(http2_stream_state& stream) noexcept;
     void release_local_request_stream(http2_stream_state& stream) noexcept;
     void retire_stream_if_complete(std::uint32_t stream_id) noexcept;

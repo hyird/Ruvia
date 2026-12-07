@@ -267,26 +267,11 @@ http_submit_status http3_connection::impl::submit_regular_request(std::int64_t s
     const std::optional<std::string_view> authority = request.authority_ ? std::optional<std::string_view>(*request.authority_) : std::nullopt;
     std::array<char, max_decimal_size> length_bytes;
     const auto length = declared_length && request.method_ != "TRACE" ? format_decimal(length_bytes, declared_length->value()) : std::string_view{};
-    const auto headers = static_cast<std::span<const http_header_view>>(request.headers_);
-    if (!detail::http_binary_is_valid_outbound_regular_request_head(request.method_, method, request.scheme_, detail::http_uri_scheme_default_port(request.scheme_), authority, request.target_, headers, content_indication, length, request.expectation_, request.field_source_, outbound_field_limit(), request_target_policy_)) {
+    if (!detail::http_binary_is_valid_outbound_regular_request_head(request.method_, method, request.scheme_, detail::http_uri_scheme_default_port(request.scheme_), authority, request.target_, request.headers_, content_indication, length, request.expectation_, request.field_source_, outbound_field_limit(), request_target_policy_)) {
         return http_submit_status::invalid_message;
     }
     field_release_guard guard{fields_};
-    fields_.clear();
-    fields_.reserve(headers.size() + 6);
-    fields_.add(":method", request.method_);
-    fields_.add(":scheme", request.scheme_);
-    if (authority) {
-        fields_.add(":authority", *authority);
-    }
-    fields_.add(":path", request.target_);
-    fields_.add_lowercase_fields(headers);
-    if (request.expectation_ == http_client_request_expectation::continue_) {
-        fields_.add("expect", detail::http_continue_expectation_token);
-    }
-    if (!length.empty()) {
-        fields_.add("content-length", length);
-    }
+    fields_.prepare_regular_request(request, authority, length);
     const auto nv = fields_.nv();
     const auto status = submit_head(stream_id, nv.data(), nv.size(), end_stream, true, declared_length ? std::optional<std::uint64_t>(declared_length->value()) : std::nullopt);
     if (status == http_submit_status::accepted) {
@@ -302,11 +287,7 @@ http_submit_status http3_connection::impl::submit_connect_request(std::int64_t s
         return http_submit_status::invalid_message;
     }
     field_release_guard guard{fields_};
-    fields_.clear();
-    fields_.reserve(headers.size() + 2);
-    fields_.add(":method", "CONNECT");
-    fields_.add(":authority", authority);
-    fields_.add_lowercase_fields(headers);
+    fields_.prepare_connect_request(authority, headers);
     const auto nv = fields_.nv();
     const auto status = submit_head(stream_id, nv.data(), nv.size(), false, true);
     if (status == http_submit_status::accepted) {
@@ -318,7 +299,7 @@ http_submit_status http3_connection::impl::submit_connect_request(std::int64_t s
     return status;
 }
 
-http_submit_status http3_connection::impl::submit_extended_connect_request(std::int64_t stream_id, std::string_view requested_protocol, std::string_view scheme, std::string_view authority, std::string_view target, std::span<const http_header_view> headers, http_request_field_source source) {
+http_submit_status http3_connection::impl::submit_extended_connect_request(std::int64_t stream_id, const http_request_head_view& request, std::string_view authority) {
     const auto settings = peer_settings_ ? peer_settings_ : remembered_settings_;
     if (!settings) {
         return http_submit_status::peer_settings_pending;
@@ -326,19 +307,12 @@ http_submit_status http3_connection::impl::submit_extended_connect_request(std::
     if (!settings->enable_connect_protocol_) {
         return http_submit_status::peer_capability_unavailable;
     }
-    const auto protocol = detail::http_binary_validate_extended_connect_request(requested_protocol, scheme, authority, target, headers, source, outbound_field_limit(), request_target_policy_);
+    const auto protocol = detail::http_binary_validate_extended_connect_request(*request.protocol_, request.scheme_, authority, request.target_, request.headers_, request.field_source_, outbound_field_limit(), request_target_policy_);
     if (!protocol) {
         return http_submit_status::invalid_message;
     }
     field_release_guard guard{fields_};
-    fields_.clear();
-    fields_.reserve(headers.size() + 5);
-    fields_.add(":method", "CONNECT");
-    fields_.add(":protocol", *protocol);
-    fields_.add(":scheme", scheme);
-    fields_.add(":authority", authority);
-    fields_.add(":path", target);
-    fields_.add_lowercase_fields(headers);
+    fields_.prepare_extended_connect_request(request, authority, *protocol);
     const auto nv = fields_.nv();
     const auto status = submit_head(stream_id, nv.data(), nv.size(), false, true);
     if (status == http_submit_status::accepted) {
@@ -370,13 +344,12 @@ http_submit_status http3_connection::submit_request_head(http_stream_id stream_i
     if (request.content_.without_content() == nullptr || request.expectation_ != http_client_request_expectation::none) {
         return http_submit_status::invalid_message;
     }
-    const auto headers = static_cast<std::span<const http_header_view>>(request.headers_);
     const auto authority = request.authority_.has_value() ? request.authority_->view() : std::string_view{};
     if (kind == http_request_head_kind::connect) {
-        return impl_->submit_connect_request(*native_id, authority, headers, request.field_source_);
+        return impl_->submit_connect_request(*native_id, authority, request.headers_, request.field_source_);
     }
     if (kind == http_request_head_kind::extended_connect) {
-        return impl_->submit_extended_connect_request(*native_id, *request.protocol_, request.scheme_, authority, request.target_, headers, request.field_source_);
+        return impl_->submit_extended_connect_request(*native_id, request, authority);
     }
     return http_submit_status::invalid_message;
 }

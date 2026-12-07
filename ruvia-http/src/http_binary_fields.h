@@ -2,13 +2,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "http_binary_message.h"
+#include "http_field_kind.h"
 #include "http_field_text.h"
+#include "http_message_framing_fields.h"
+#include "ruvia/http_request_head_view.h"
 
 namespace ruvia::detail {
 
@@ -105,6 +108,46 @@ public:
         for (const auto& field : fields) {
             add_lowercase(field.name(), field.value());
         }
+    }
+
+    // Request validation is complete. The request and formatted length remain
+    // borrowed until the native submit call copies the section.
+    void prepare_regular_request(const http_request_head_view& request, std::optional<std::string_view> authority, std::string_view content_length) {
+        clear();
+        const bool expect_continue = request.expectation_ == http_client_request_expectation::continue_;
+        reserve(request.headers_.size() + 3U + static_cast<std::size_t>(authority.has_value()) + static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!content_length.empty()));
+        add(":method", request.method_);
+        add(":scheme", request.scheme_);
+        if (authority.has_value()) {
+            add(":authority", *authority);
+        }
+        add(":path", request.target_);
+        add_lowercase_fields(request.headers_);
+        if (expect_continue) {
+            add("expect", http_continue_expectation_token);
+        }
+        if (!content_length.empty()) {
+            add("content-length", content_length);
+        }
+    }
+
+    void prepare_connect_request(std::string_view authority, std::span<const http_header_view> headers) {
+        clear();
+        reserve(headers.size() + 2);
+        add(":method", "CONNECT");
+        add(":authority", authority);
+        add_lowercase_fields(headers);
+    }
+
+    void prepare_extended_connect_request(const http_request_head_view& request, std::string_view authority, std::string_view protocol) {
+        clear();
+        reserve(request.headers_.size() + 5);
+        add(":method", "CONNECT");
+        add(":protocol", protocol);
+        add(":scheme", request.scheme_);
+        add(":authority", authority);
+        add(":path", request.target_);
+        add_lowercase_fields(request.headers_);
     }
 
     // Resolves owned offsets once every entry is final.
