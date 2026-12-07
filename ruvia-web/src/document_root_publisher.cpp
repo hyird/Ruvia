@@ -28,46 +28,32 @@ namespace ruvia::detail {
 
 namespace {
 
-using snapshot_owner = std::unique_ptr<static_root>;
-
 [[nodiscard]] std::filesystem::path anchor_refresh_root(const std::filesystem::path& root) {
     // Keep resolving the configured symlink on each refresh, but resolve
     // relative paths from the same working directory as the initial scan.
     return root.empty() || root.is_absolute() ? root : std::filesystem::absolute(root);
 }
 
-// Snapshots are released by whichever thread drops the last reference, so the
-// control block and the root both come from the process resource.
-[[nodiscard]] document_root_snapshot share_snapshot(snapshot_owner owner) {
-    return document_root_snapshot(std::move(owner));
+void prepare_snapshot_bodies(static_root& root, const static_root* previous, const static_root_precompression_options& precompression, const static_root_resident_options& resident) {
+    static_root_access::install_resident_bodies(root, previous, resident);
+    static_root_access::install_precompressed_variants(root, previous, precompression);
 }
 
 [[nodiscard]] document_root_snapshot build_initial_snapshot(const std::filesystem::path& root, const static_root_config_storage& config, const static_root_precompression_options& precompression, const static_root_resident_options& resident) {
     auto initial = static_root_access::make(root, config);
-    static_root_access::install_resident_bodies(*initial, nullptr, resident);
-    static_root_access::install_precompressed_variants(*initial, nullptr, precompression);
-    return share_snapshot(std::move(initial));
+    prepare_snapshot_bodies(*initial, nullptr, precompression, resident);
+    return document_root_snapshot(std::move(initial));
 }
 
-[[nodiscard]] snapshot_owner rebuild_candidate_if_changed(const std::filesystem::path& root, const document_root_snapshot& previous) {
-    auto built = static_root_access::make(root, static_root_access::copy_config(*previous));
-    if (static_root_access::fingerprint(*built) == static_root_access::fingerprint(*previous) && static_root_access::same_snapshot(*built, *previous)) {
-        built.reset();
+[[nodiscard]] std::unique_ptr<static_root> rebuild_snapshot(const std::filesystem::path& root, const static_root& previous, const static_root_precompression_options& precompression, const static_root_resident_options& resident, const stop_token& stop = {}) {
+    auto candidate = static_root_access::make(root, static_root_access::copy_config(previous));
+    if (static_root_access::fingerprint(*candidate) == static_root_access::fingerprint(previous) && static_root_access::same_snapshot(*candidate, previous)) {
+        return {};
     }
-    return built;
-}
-
-[[nodiscard]] snapshot_owner install_snapshot_variants(snapshot_owner candidate, const document_root_snapshot& previous, const static_root_precompression_options& precompression, const static_root_resident_options& resident) {
-    static_root_access::install_resident_bodies(*candidate, previous.get(), resident);
-    static_root_access::install_precompressed_variants(*candidate, previous.get(), precompression);
-    return candidate;
-}
-
-[[nodiscard]] snapshot_owner rebuild_snapshot(const std::filesystem::path& root, const document_root_snapshot& previous, const static_root_precompression_options& precompression, const static_root_resident_options& resident) {
-    auto candidate = rebuild_candidate_if_changed(root, previous);
-    if (candidate != nullptr) {
-        candidate = install_snapshot_variants(std::move(candidate), previous, precompression, resident);
+    if (stop.stop_requested()) {
+        return {};
     }
+    prepare_snapshot_bodies(*candidate, &previous, precompression, resident);
     return candidate;
 }
 
@@ -134,62 +120,22 @@ void document_root_publisher::commit_publication(document_root_snapshot snapshot
 }
 
 task<void> document_root_publisher::refresh(const worker_ref& worker, const http_server_worker_state& state, stop_token stop) {
-    // Shared ownership lets the blocking jobs read the previous snapshot while
-    // workers keep serving it, and lets resident bytes and precompression
-    // reuse its unchanged file versions.
-    const auto previous = current_;
-    snapshot_owner candidate(nullptr);
     try {
-        // The unchanged-snapshot comparison walks every entry, so it runs on
-        // the pool with the rebuild; an unchanged root yields no candidate.
-        auto rebuilt = co_await ruvia::run_blocking(worker, [previous, root = root_] {
-            return rebuild_candidate_if_changed(root, previous);
+        // The blocking job owns its inputs so it can finish safely even if
+        // cancellation retires the worker before preparation returns.
+        auto rebuilt = co_await ruvia::run_blocking(worker, [previous = current_, root = root_, precompression = precompression_, resident = resident_, stop] {
+            return rebuild_snapshot(root, *previous, precompression, resident, stop);
         }, {.stop_token_ = stop});
-        if (!rebuilt.completed()) {
-            // A refresh is transactional: keep serving the last complete
-            // index, but expose filesystem/permission failures to metrics
-            // instead of silently turning them into stale content. A rejected
-            // offload (pool stopping) is not a refresh failure.
-            if (rebuilt.failed()) {
-                record_failure(rebuilt.error());
-            }
+        if (rebuilt.failed()) {
+            record_failure(rebuilt.error());
             co_return;
         }
-        candidate = std::move(rebuilt).take_value();
-    } catch (...) {
-        // The offload wrapper reports pool shutdown as a status, but creating
-        // its one-shot channel or transporting a result can still throw.
-        record_failure(std::current_exception());
-        co_return;
-    }
-
-    if (candidate == nullptr || !http_server_worker_running(state)) {
-        co_return;
-    }
-
-    if (precompression_.enabled() || resident_.enabled()) {
-        try {
-            auto prepared = co_await ruvia::run_blocking(worker, [candidate = std::move(candidate), previous, precompression = precompression_, resident = resident_]() mutable {
-                return install_snapshot_variants(std::move(candidate), previous, precompression, resident);
-            }, {.stop_token_ = stop});
-            if (!prepared.completed()) {
-                if (prepared.failed()) {
-                    record_failure(prepared.error());
-                }
-                co_return;
-            }
-            candidate = std::move(prepared).take_value();
-        } catch (...) {
-            record_failure(std::current_exception());
+        if (!rebuilt.completed() || stop.stop_requested() || !http_server_worker_running(state)) {
             co_return;
         }
-        if (!http_server_worker_running(state)) {
-            co_return;
+        if (auto candidate = std::move(rebuilt).take_value()) {
+            publish(document_root_snapshot(std::move(candidate)));
         }
-    }
-
-    try {
-        publish(share_snapshot(std::move(candidate)));
     } catch (...) {
         record_failure(std::current_exception());
     }
@@ -317,7 +263,7 @@ bool standalone_document_root_publisher_state::refresh_sync() {
     try {
         for (;;) {
             const auto previous = snapshot();
-            auto next = share_snapshot(rebuild_snapshot(root_, previous, precompression_, resident_));
+            document_root_snapshot next(rebuild_snapshot(root_, *previous, precompression_, resident_));
             const bool changed = next != nullptr;
             if (try_publish(previous, std::move(next))) {
                 return changed;
@@ -333,8 +279,8 @@ task<bool> standalone_document_root_publisher_state::refresh_async(std::shared_p
     try {
         while (!stop.stop_requested() && worker.accepting()) {
             const auto previous = self->snapshot();
-            auto rebuilt = co_await ruvia::run_blocking(worker, [self, previous] {
-                return rebuild_snapshot(self->root_, previous, self->precompression_, self->resident_);
+            auto rebuilt = co_await ruvia::run_blocking(worker, [self, previous, stop] {
+                return rebuild_snapshot(self->root_, *previous, self->precompression_, self->resident_, stop);
             }, {.stop_token_ = stop});
             if (!rebuilt.completed()) {
                 if (rebuilt.failed()) {
@@ -345,7 +291,7 @@ task<bool> standalone_document_root_publisher_state::refresh_async(std::shared_p
             if (stop.stop_requested()) {
                 co_return false;
             }
-            auto next = share_snapshot(std::move(rebuilt).take_value());
+            document_root_snapshot next(std::move(rebuilt).take_value());
             const bool changed = next != nullptr;
             if (self->try_publish(previous, std::move(next))) {
                 co_return changed;

@@ -29,6 +29,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/router.h"
 #include "ruvia/static_root.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
 // A multi-worker application serves a document root that changes while it
@@ -383,6 +384,12 @@ TEST(Ruvia, document_root_publisher_zero_interval_disables_polling_and_refreshes
         std::ofstream output(file, std::ios::binary | std::ios::trunc);
         output << "version-three-async";
     }
+    ruvia::stop_source cancelled;
+    cancelled.request_stop();
+    EXPECT_FALSE(loop.submit(publisher.refresh_now(loop.worker(), cancelled.token())).take_value().take_value());
+    EXPECT_EQ(publisher.generation(), 2U);
+    EXPECT_EQ(publisher.refresh_failures(), 0U);
+
     const bool async_changed = loop.submit(publisher.refresh_now(loop.worker())).take_value().take_value();
     EXPECT_TRUE(async_changed);
     EXPECT_EQ(publisher.generation(), 3U);
