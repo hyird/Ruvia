@@ -241,9 +241,18 @@ TEST(Ruvia, http_priority_http2_frame_roundtrips_and_output_bounds) {
     ASSERT_TRUE(h2.has_value());
     auto decoded = ruvia::decode_http2_priority_update(std::span(bytes_value).subspan(9, *h2 - 9));
     EXPECT_TRUE(decoded && decoded->element_id_ == 5 && !decoded->push_ && decoded->fields_.urgency_ == 1);
-    std::array<char, 64> text_buf{};
-    EXPECT_FALSE(ruvia::encode_http_priority(std::span(text_buf).first(1), {.urgency_ = 2}).has_value());
+    const auto written = bytes_value;
+    const auto frame_too_small = ruvia::encode_http2_priority_update(std::span(bytes_value).first(*h2 - 1), 7, {.urgency_ = 6, .incremental_ = true});
+    ASSERT_FALSE(frame_too_small.has_value());
+    EXPECT_EQ(frame_too_small.error(), ruvia::http_priority_error::output_too_small);
+    EXPECT_EQ(bytes_value, written);
     EXPECT_FALSE(ruvia::encode_http2_priority_update(bytes_value, 0, {}).has_value());
+
+    std::array text_buf{'X', 'X', 'X'};
+    const auto field_too_small = ruvia::encode_http_priority(text_buf, {.urgency_ = 2, .incremental_ = false});
+    ASSERT_FALSE(field_too_small.has_value());
+    EXPECT_EQ(field_too_small.error(), ruvia::http_priority_error::output_too_small);
+    EXPECT_EQ(text_buf, (std::array{'X', 'X', 'X'}));
 }
 
 TEST(Ruvia, http_priority_http2_updates_preserve_target_and_reset_omitted_parameters) {

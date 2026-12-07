@@ -18,6 +18,8 @@ namespace ruvia {
 
 namespace {
 using item_type = http_structured_item;
+constexpr std::size_t max_priority_text_bytes = std::string_view("u=0,i=?0").size();
+constexpr std::size_t http2_priority_target_bytes = 4;
 
 template <typename input_type>
 tl::expected<void, http_priority_error> parse_priority_members(http_structured_parser<input_type> parser, http_priority_fields& fields_value) noexcept {
@@ -72,51 +74,53 @@ tl::expected<http_priority_fields, http_priority_error> parse_http_priority(cons
     }
     return fields;
 }
-tl::expected<std::size_t, http_priority_error> encode_http_priority(std::span<char> output, http_priority_fields fields_value) noexcept {
-    std::array<char, 12> bytes_value{};
-    std::size_t count = 0;
-    if (fields_value.urgency_) {
-        bytes_value[count++] = 'u';
-        bytes_value[count++] = '=';
-        bytes_value[count++] = static_cast<char>('0' + fields_value.urgency_->value());
-    }
-    if (fields_value.incremental_) {
-        if (*fields_value.incremental_) {
-            if (count) {
-                bytes_value[count++] = ',';
-                bytes_value[count++] = ' ';
-            }
-            bytes_value[count++] = 'i';
+namespace {
+
+[[nodiscard]] tl::expected<std::size_t, http_priority_error> encode_priority_field(mutable_byte_view output, const http_priority_fields& fields) noexcept {
+    const std::size_t urgency_bytes = fields.urgency_ ? 3U : 0U;
+    std::string_view incremental;
+    if (fields.incremental_) {
+        if (*fields.incremental_) {
+            incremental = urgency_bytes != 0 ? ", i" : "i";
         } else {
-            if (count) {
-                bytes_value[count++] = ',';
-            }
-            bytes_value[count++] = 'i';
-            bytes_value[count++] = '=';
-            bytes_value[count++] = '?';
-            bytes_value[count++] = '0';
+            incremental = urgency_bytes != 0 ? ",i=?0" : "i=?0";
         }
     }
-    if (output.size() < count) {
+    const auto size = urgency_bytes + incremental.size();
+    if (output.size() < size) {
         return tl::unexpected(http_priority_error::output_too_small);
     }
-    std::copy_n(bytes_value.begin(), count, output.begin());
-    return count;
+    if (fields.urgency_) {
+        output[0] = std::byte{'u'};
+        output[1] = std::byte{'='};
+        output[2] = static_cast<std::byte>('0' + fields.urgency_->value());
+    }
+    if (!incremental.empty()) {
+        const auto bytes = as_bytes(incremental);
+        std::copy(bytes.begin(), bytes.end(), output.subspan(urgency_bytes).begin());
+    }
+    return size;
+}
+
+}  // namespace
+
+tl::expected<std::size_t, http_priority_error> encode_http_priority(std::span<char> output, http_priority_fields fields_value) noexcept {
+    return encode_priority_field(as_mutable_bytes(output), fields_value);
 }
 std::string format_http_priority(http_priority_fields fields_value) {
-    std::array<char, 12> buffer{};
-    const auto count = *encode_http_priority(buffer, fields_value);
-    return count == 0 ? std::string{} : std::string(buffer.data(), count);
+    std::array<char, max_priority_text_bytes> buffer;
+    const auto count = *encode_priority_field(as_mutable_bytes(buffer), fields_value);
+    return std::string(buffer.data(), count);
 }
 tl::expected<http_priority_update, http_priority_error> decode_http2_priority_update(byte_view payload_value) noexcept {
-    if (payload_value.size() < 4) {
+    if (payload_value.size() < http2_priority_target_bytes) {
         return tl::unexpected(http_priority_error::invalid_frame);
     }
     const auto id = ((std::to_integer<std::uint32_t>(payload_value[0]) & 0x7fU) << 24) | (std::to_integer<std::uint32_t>(payload_value[1]) << 16) | (std::to_integer<std::uint32_t>(payload_value[2]) << 8) | std::to_integer<std::uint32_t>(payload_value[3]);
     if (!id) {
         return tl::unexpected(http_priority_error::invalid_value);
     }
-    auto fields_value = parse_http_priority(as_chars(payload_value.subspan(4)));
+    auto fields_value = parse_http_priority(as_chars(payload_value.subspan(http2_priority_target_bytes)));
     if (!fields_value) {
         return tl::unexpected(fields_value.error());
     }
@@ -126,22 +130,18 @@ tl::expected<std::size_t, http_priority_error> encode_http2_priority_update(muta
     if (!id || id > 0x7fffffffU) {
         return tl::unexpected(http_priority_error::invalid_value);
     }
-    std::array<char, 12> value{};
-    const auto length = encode_http_priority(value, fields_value);
+    constexpr auto prefix_bytes = http2_frame_header_bytes + http2_priority_target_bytes;
+    if (output.size() < prefix_bytes) {
+        return tl::unexpected(http_priority_error::output_too_small);
+    }
+    const auto length = encode_priority_field(output.subspan(prefix_bytes), fields_value);
     if (!length) {
         return tl::unexpected(length.error());
     }
-    const auto field_bytes = *length;
-    if (output.size() < 13 + field_bytes) {
-        return tl::unexpected(http_priority_error::output_too_small);
-    }
-    (void)encode_http2_frame_header(output.first(http2_frame_header_bytes), static_cast<std::uint32_t>(4 + field_bytes), http2_frame_type::priority_update, 0, 0);
-    for (std::size_t index = 0; index < 4; ++index) {
+    (void)encode_http2_frame_header(output.first(http2_frame_header_bytes), static_cast<std::uint32_t>(http2_priority_target_bytes + *length), http2_frame_type::priority_update, 0, 0);
+    for (std::size_t index = 0; index < http2_priority_target_bytes; ++index) {
         output[http2_frame_header_bytes + index] = static_cast<std::byte>((id >> (24 - 8 * index)) & 0xffU);
     }
-    for (std::size_t index = 0; index < field_bytes; ++index) {
-        output[13 + index] = static_cast<std::byte>(static_cast<unsigned char>(value[index]));
-    }
-    return 13 + field_bytes;
+    return prefix_bytes + *length;
 }
 }  // namespace ruvia
