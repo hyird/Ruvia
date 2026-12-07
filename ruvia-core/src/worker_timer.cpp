@@ -48,15 +48,15 @@ void worker_timer_registration::cancel_and_notify() noexcept {
 
 void worker_timer_registration::unregister(bool notify) noexcept {
     auto* dispatcher = std::exchange(dispatcher_, nullptr);
-    const auto* slot_state = std::exchange(slot_state_, nullptr);
+    auto* active_generation = std::exchange(active_generation_, nullptr);
     const auto slot = std::exchange(slot_, 0);
     const auto generation = std::exchange(generation_, 0);
-    if (dispatcher == nullptr || slot_state == nullptr || slot_state->active_generation_.load(std::memory_order_acquire) != generation) {
+    if (active_generation == nullptr || active_generation->load(std::memory_order_acquire) != generation) {
         return;
     }
     if (!notify && detail::current_worker_dispatcher() != dispatcher) {
         auto expected = generation;
-        if (!const_cast<detail::timer_slot*>(slot_state)->active_generation_.compare_exchange_strong(expected, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (!active_generation->compare_exchange_strong(expected, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
             return;
         }
     }
@@ -74,16 +74,16 @@ worker_timer_cancellation worker_timer_registration::cancellation() const& {
     return worker_timer_cancellation(*dispatcher_, slot_, generation_);
 }
 
-void worker_timer_registration::bind(detail::worker_dispatcher& dispatcher, std::size_t slot, std::uint64_t generation, const detail::timer_slot& slot_state) noexcept {
+void worker_timer_registration::bind(detail::worker_dispatcher& dispatcher, std::size_t slot, detail::timer_slot& slot_state) noexcept {
     dispatcher_ = &dispatcher;
-    slot_state_ = &slot_state;
+    active_generation_ = &slot_state.active_generation_;
     slot_ = slot;
-    generation_ = generation;
+    generation_ = slot_state.generation_;
 }
 
 void worker_timer_registration::release() noexcept {
     dispatcher_ = nullptr;
-    slot_state_ = nullptr;
+    active_generation_ = nullptr;
     slot_ = 0;
     generation_ = 0;
 }
@@ -91,7 +91,7 @@ void worker_timer_registration::release() noexcept {
 bool worker_timer_registration::pending() const noexcept {
     // Pairs with the release store that deactivates the slot on its own worker
     // before expiry or cancellation delivers a completion.
-    return slot_state_ != nullptr && generation_ != 0 && slot_state_->active_generation_.load(std::memory_order_acquire) == generation_;
+    return active_generation_ != nullptr && active_generation_->load(std::memory_order_acquire) == generation_;
 }
 
 wait_bounds::wait_bounds(wait_bounds&& other) noexcept :
@@ -268,7 +268,7 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     slot.heap_index_ = heap_index;
     sift_timer_up(heap_index);
     const auto generation = slot.generation_;
-    registration.bind(*this, slot_index, generation, slot);
+    registration.bind(*this, slot_index, slot);
     // The armed wait already covers every deadline at or after it.
     if (!dispatching_timers_ && (!timer_armed_ || deadline_value < armed_deadline_)) {
         try {

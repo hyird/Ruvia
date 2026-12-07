@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
@@ -103,7 +104,7 @@ public:
 
 private:
     void unregister(bool notify) noexcept;
-    void bind(detail::worker_dispatcher& dispatcher, std::size_t slot, std::uint64_t generation, const detail::timer_slot& slot_state) noexcept;
+    void bind(detail::worker_dispatcher& dispatcher, std::size_t slot, detail::timer_slot& slot_state) noexcept;
     void release() noexcept;
     [[nodiscard]] bool pending() const noexcept;
 
@@ -111,8 +112,8 @@ private:
     // Destruction only removes it; it never queues a callback referencing the
     // destroyed owner.
     detail::worker_dispatcher* dispatcher_{nullptr};
-    // Owned by that dispatcher; its activity is readable from any thread.
-    const detail::timer_slot* slot_state_{nullptr};
+    // Borrows only the slot's atomic activity marker, not its worker-local state.
+    std::atomic<std::uint64_t>* active_generation_{nullptr};
     std::size_t slot_{0};
     std::uint64_t generation_{0};
     bool scheduling_{false};
