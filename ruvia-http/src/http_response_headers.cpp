@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "http_connection_fields.h"
+#include "http_content_range_wire.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_field_validation.h"
@@ -434,28 +435,6 @@ namespace {
 
 inline constexpr std::size_t allow_header_method_slots = static_cast<std::size_t>(http_known_method::unknown);
 
-void write_content_range_header_value(http_response_header& header_value, std::uint64_t offset, std::uint64_t length, std::uint64_t size) {
-    detail::http_raw_wire_sink sink(detail::http_response_header_access::value_begin(header_value));
-    sink.append("bytes ");
-    sink.append_unsigned(offset);
-    sink.append('-');
-    sink.append_unsigned(offset + length - 1);
-    sink.append('/');
-    sink.append_unsigned(size);
-    if (sink.position() != detail::http_response_header_access::value_end(header_value)) {
-        throw std::logic_error("failed to format HTTP Content-Range header");
-    }
-}
-
-void write_content_range_unsatisfied_header_value(http_response_header& header_value, std::uint64_t size) {
-    detail::http_raw_wire_sink sink(detail::http_response_header_access::value_begin(header_value));
-    sink.append("bytes */");
-    sink.append_unsigned(size);
-    if (sink.position() != detail::http_response_header_access::value_end(header_value)) {
-        throw std::logic_error("failed to format HTTP Content-Range header");
-    }
-}
-
 [[nodiscard]] std::size_t allow_header_value_size(std::uint32_t method_mask, std::span<const std::string_view> extension_methods) {
     std::size_t size = 0;
     std::size_t count = 0;
@@ -576,17 +555,23 @@ void http_response_headers::content_range(http_content_length offset_value, http
     if (offset > size || length > size - offset) {
         throw std::logic_error("file response byte range is outside the representation");
     }
-    const auto end_offset = offset + length - 1;
-    const auto value_size = std::string_view("bytes ").size() + decimal_size(offset) + 1 + decimal_size(end_offset) + 1 + decimal_size(size);
+    const http_byte_range range{.offset_ = offset, .length_ = length};
+    const auto value_size = detail::http_content_range_fixed_size(size) + detail::http_content_range_bounds_size(range);
     auto& header_value = prepare_header_value_storage("Content-Range", value_size, detail::response_header_content_range);
-    write_content_range_header_value(header_value, offset, length, size);
+    detail::http_raw_wire_sink sink(detail::http_response_header_access::value_begin(header_value));
+    detail::emit_http_content_range(sink, range, size);
+    detail::check_http_wire_end(sink.position(), detail::http_response_header_access::value_end(header_value));
 }
 
 void http_response_headers::content_range_unsatisfied(http_content_length size_value) {
     const auto size = size_value.value();
-    const auto value_size = std::string_view("bytes */").size() + decimal_size(size);
+    constexpr std::string_view prefix = "bytes */";
+    const auto value_size = prefix.size() + decimal_size(size);
     auto& header_value = prepare_header_value_storage("Content-Range", value_size, detail::response_header_content_range);
-    write_content_range_unsatisfied_header_value(header_value, size);
+    detail::http_raw_wire_sink sink(detail::http_response_header_access::value_begin(header_value));
+    sink.append(prefix);
+    sink.append_unsigned(size);
+    detail::check_http_wire_end(sink.position(), detail::http_response_header_access::value_end(header_value));
 }
 
 void http_response_headers::set_cookie(const set_cookie_plan& plan) {

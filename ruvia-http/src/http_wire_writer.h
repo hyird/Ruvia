@@ -71,6 +71,14 @@ public:
         out_.append(value);
     }
 
+    void append(char value) {
+        out_.push_back(value);
+    }
+
+    void append_unsigned(std::uint64_t value) {
+        append_decimal(out_, value);
+    }
+
 private:
     std::string& out_;
 };

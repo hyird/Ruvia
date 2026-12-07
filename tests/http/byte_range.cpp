@@ -455,6 +455,26 @@ TEST(Ruvia, multipart_ranges_preserve_framing_without_a_representation_content_t
     EXPECT_EQ(slicer.content_length(), expected.size());
 }
 
+TEST(Ruvia, multipart_range_writes_full_width_decimal_bounds_and_measures_the_same_bytes) {
+    constexpr auto length = (std::numeric_limits<std::uint64_t>::max)();
+    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-0,18446744073709551614-", length);
+    ASSERT_EQ(ranges.size(), 2U);
+    constexpr std::string_view expected =
+        "--parts\r\nContent-Range: bytes 0-0/18446744073709551615\r\n\r\na\r\n"
+        "--parts\r\nContent-Range: bytes 18446744073709551614-18446744073709551614/18446744073709551615\r\n\r\nz\r\n"
+        "--parts--\r\n";
+    ruvia::http_byte_range_slicer slicer(ranges, length, {}, "parts");
+    std::string body;
+    slicer.write(0, "a", body);
+    slicer.write(length - 1, "z", body);
+    slicer.finish(body);
+    EXPECT_EQ(body, expected);
+    EXPECT_EQ(slicer.content_length(), expected.size());
+
+    const auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, length, {}, "parts");
+    EXPECT_EQ(plan.content_length(), expected.size());
+}
+
 TEST(Ruvia, multipart_range_plan_preserves_all_ranges_across_metadata_growth) {
     std::string field = "bytes=";
     std::string expected;

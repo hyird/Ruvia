@@ -4,7 +4,6 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
@@ -15,8 +14,9 @@
 #include <utility>
 #include <vector>
 
+#include "http_content_range_wire.h"
 #include "http_field_text.h"
-#include "ruvia/decimal_text.h"
+#include "http_wire_writer.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_multipart.h"
@@ -26,7 +26,7 @@ namespace {
 
 constexpr std::string_view boundary_prefix = "--";
 constexpr std::string_view part_type_prefix = "\r\nContent-Type: ";
-constexpr std::string_view part_range_prefix = "\r\nContent-Range: bytes ";
+constexpr std::string_view part_range_prefix = "\r\nContent-Range: ";
 constexpr std::string_view part_head_end = "\r\n\r\n";
 constexpr std::string_view part_end = "\r\n";
 constexpr std::string_view multipart_end = "--\r\n";
@@ -55,11 +55,8 @@ void append_range_part_head(std::string& output, std::string_view boundary, std:
         output.append(part_type_prefix).append(media_type);
     }
     output.append(part_range_prefix);
-    append_decimal(output, range.offset_);
-    output.push_back('-');
-    append_decimal(output, range.offset_ + range.length_ - 1);
-    output.push_back('/');
-    append_decimal(output, representation_length);
+    detail::http_string_wire_sink sink(output);
+    detail::emit_http_content_range(sink, range, representation_length);
     output.append(part_head_end);
 }
 
@@ -71,12 +68,12 @@ struct multipart_range_size final {
     multipart_range_size(std::size_t boundary_bytes, std::uint64_t representation_length, std::size_t media_type_bytes) noexcept :
         metadata_(boundary_prefix.size() + boundary_bytes + multipart_end.size()),
         total_(metadata_),
-        fixed_part_bytes_(boundary_prefix.size() + boundary_bytes + (media_type_bytes == 0 ? 0 : part_type_prefix.size()) + part_range_prefix.size() + 2U + decimal_size(representation_length) + part_head_end.size() + part_end.size()),
+        fixed_part_bytes_(boundary_prefix.size() + boundary_bytes + (media_type_bytes == 0 ? 0 : part_type_prefix.size()) + part_range_prefix.size() + detail::http_content_range_fixed_size(representation_length) + part_head_end.size() + part_end.size()),
         media_type_bytes_(media_type_bytes) {}
 
     [[nodiscard]] bool add(http_byte_range range) noexcept {
         constexpr auto max_bytes = (std::numeric_limits<std::uint64_t>::max)();
-        const auto overhead = fixed_part_bytes_ + decimal_size(range.offset_) + decimal_size(range.offset_ + range.length_ - 1);
+        const auto overhead = fixed_part_bytes_ + detail::http_content_range_bounds_size(range);
         if (media_type_bytes_ > max_bytes - overhead) {
             return false;
         }
@@ -463,22 +460,9 @@ http_byte_range_slicer::http_byte_range_slicer(std::span<const http_byte_range> 
         if (!media_type.empty()) {
             content_type_.assign(media_type);
         }
-        std::size_t pos = 0;
-        const auto append_sv = [&](std::string_view sv) noexcept {
-            std::memcpy(content_range_.data() + pos, sv.data(), sv.size());
-            pos += sv.size();
-        };
-        const auto append_u64 = [&](std::uint64_t val) noexcept {
-            std::array<char, max_decimal_size> dec{};
-            append_sv(format_decimal(dec, val));
-        };
-        append_sv("bytes ");
-        append_u64(single_range_.offset_);
-        content_range_[pos++] = '-';
-        append_u64(single_range_.offset_ + single_range_.length_ - 1);
-        content_range_[pos++] = '/';
-        append_u64(representation_length_);
-        content_range_size_ = static_cast<std::uint8_t>(pos);
+        detail::http_raw_wire_sink sink(content_range_.data());
+        detail::emit_http_content_range(sink, single_range_, representation_length_);
+        content_range_size_ = static_cast<std::uint8_t>(sink.position() - content_range_.data());
         content_length_ = single_range_.length_;
         return;
     }
