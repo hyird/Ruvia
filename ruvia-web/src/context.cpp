@@ -1129,6 +1129,22 @@ void require_request_body_read(const operation_deadline& deadline, const stop_to
     }
 }
 
+using request_decode_result = tl::expected<std::string, http_content_decode_error>;
+
+// An absent result leaves decoding to the blocking pool.
+[[nodiscard]] std::optional<request_decode_result> try_decode_request_body_inline(std::span<const http_content_coding> codings, std::string_view raw, const detail::context_services& services) {
+    const auto limit = services.max_decoded_request_body_bytes();
+    const bool can_offload = services.worker().blocking_pool() != nullptr && limit > inline_request_decode_bytes;
+    if (can_offload && raw.size() > inline_request_decode_bytes) {
+        return std::nullopt;
+    }
+    auto decoded = decode_http_content(codings, raw, {.max_decoded_bytes_ = can_offload ? inline_request_decode_bytes : limit});
+    if (can_offload && !decoded && decoded.error() == http_content_decode_error::decoded_size_exceeded) {
+        return std::nullopt;
+    }
+    return decoded;
+}
+
 [[nodiscard]] std::optional<std::string_view> try_read_buffered_request_body_sync(const context& context_value, const operation_deadline& deadline, const stop_token& stop) {
     require_request_body_read(deadline, stop);
     if (const auto decoded = detail::context_access::decoded_body(context_value)) {
@@ -1156,20 +1172,15 @@ void require_request_body_read(const operation_deadline& deadline, const stop_to
         detail::context_access::mark_body_identity(context_value);
         return raw;
     }
-    const auto max_decoded_bytes = services.max_decoded_request_body_bytes();
-    const bool offload = services.worker().blocking_pool() != nullptr && max_decoded_bytes > inline_request_decode_bytes;
-    if (offload && raw.size() > inline_request_decode_bytes) {
-        return std::nullopt;
-    }
-    auto decode_result = decode_http_content(codings, raw, {.max_decoded_bytes_ = offload ? inline_request_decode_bytes : max_decoded_bytes});
-    if (offload && !decode_result && decode_result.error() == http_content_decode_error::decoded_size_exceeded) {
+    auto decoded = try_decode_request_body_inline(codings, raw, services);
+    if (!decoded) {
         return std::nullopt;
     }
     require_request_body_read(deadline, stop);
-    if (!decode_result) {
-        throw make_http_protocol_error(decode_result.error(), http_coding_field::content_encoding);
+    if (!*decoded) {
+        throw make_http_protocol_error(decoded->error(), http_coding_field::content_encoding);
     }
-    return detail::context_access::store_decoded_body(context_value, std::move(*decode_result));
+    return detail::context_access::store_decoded_body(context_value, std::move(**decoded));
 }
 
 template <typename result_type>
@@ -1182,8 +1193,9 @@ task<result_type> read_request_body(const context& context_value, operation_opti
         }
     };
     const operation_deadline deadline(operation.timeout_);
-    if (const auto sync = try_read_buffered_request_body_sync(context_value, deadline, operation.stop_token_)) {
-        co_return as_result(*sync);
+    require_request_body_read(deadline, operation.stop_token_);
+    if (const auto decoded = detail::context_access::decoded_body(context_value)) {
+        co_return as_result(*decoded);
     }
     const auto lane = detail::context_access::claim_buffered_body(context_value);
 
@@ -1191,8 +1203,13 @@ task<result_type> read_request_body(const context& context_value, operation_opti
     const auto& request = detail::context_access::request(context_value);
     std::string_view raw;
     if (const auto* lazy = body_source.lazy()) {
-        raw = co_await lazy->loader().read_all({.timeout_ = deadline.timeout(), .stop_token_ = operation.stop_token_});
-        require_request_body_read(deadline, operation.stop_token_);
+        auto& loader = lazy->loader();
+        if (loader.can_read_sync()) {
+            raw = loader.read_sync();
+        } else {
+            raw = co_await loader.read_all({.timeout_ = deadline.timeout(), .stop_token_ = operation.stop_token_});
+            require_request_body_read(deadline, operation.stop_token_);
+        }
     } else if (body_source.streaming() != nullptr) {
         throw std::logic_error("streaming request body cannot be buffered");
     } else {
@@ -1211,24 +1228,15 @@ task<result_type> read_request_body(const context& context_value, operation_opti
         detail::context_access::mark_body_identity(context_value);
         co_return as_result(raw);
     }
-    const auto max_decoded_bytes = services.max_decoded_request_body_bytes();
-    bool offload = services.worker().blocking_pool() != nullptr && max_decoded_bytes > inline_request_decode_bytes;
-    tl::expected<std::string, http_content_decode_error> decode_result;
-    if (!offload || raw.size() <= inline_request_decode_bytes) {
-        decode_result = decode_http_content(codings, raw, {.max_decoded_bytes_ = offload ? inline_request_decode_bytes : max_decoded_bytes});
-        offload = offload && !decode_result && decode_result.error() == http_content_decode_error::decoded_size_exceeded;
-    }
-    if (offload) {
-        // The job owns every input; cancellation may retire this request while
-        // the blocking operation still runs.
-        std::array<http_content_coding, max_content_codings> owned_codings{};
-        const auto coding_count = (std::min)(codings.size(), max_content_codings);
-        std::copy_n(codings.data(), coding_count, owned_codings.data());
+    auto decode_result = try_decode_request_body_inline(codings, raw, services);
+    if (!decode_result) {
+        // The job owns the parsed stack and the bytes; cancellation may retire
+        // the request while decoding is still running.
         require_request_body_read(deadline, operation.stop_token_);
         const linked_operation_options linked({.timeout_ = deadline.timeout(), .stop_token_ = operation.stop_token_}, context_value.stop_token());
         std::string owned_raw(raw);
-        auto decoded = co_await run_blocking(services.worker(), [owned_codings, coding_count, owned_raw = std::move(owned_raw), limit = max_decoded_bytes]() {
-            return decode_http_content(std::span<const http_content_coding>(owned_codings.data(), coding_count), owned_raw, {.max_decoded_bytes_ = limit});
+        auto decoded = co_await run_blocking(services.worker(), [parsed_coding, owned_raw = std::move(owned_raw), limit = services.max_decoded_request_body_bytes()] {
+            return decode_http_content(parsed_coding.codings(), owned_raw, {.max_decoded_bytes_ = limit});
         }, linked.options());
         if (decoded.status() == blocking_status::timed_out) {
             ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body read");
@@ -1237,14 +1245,14 @@ task<result_type> read_request_body(const context& context_value, operation_opti
             ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::cancelled, "request body read");
         }
         require_request_body_read(deadline, linked.options().stop_token_);
-        decode_result = std::move(decoded).take_value();
+        decode_result.emplace(std::move(decoded).take_value());
     } else {
         require_request_body_read(deadline, operation.stop_token_);
     }
-    if (!decode_result) {
-        throw make_http_protocol_error(decode_result.error(), http_coding_field::content_encoding);
+    if (!*decode_result) {
+        throw make_http_protocol_error(decode_result->error(), http_coding_field::content_encoding);
     }
-    co_return as_result(detail::context_access::store_decoded_body(context_value, std::move(*decode_result)));
+    co_return as_result(detail::context_access::store_decoded_body(context_value, std::move(**decode_result)));
 }
 
 task<std::vector<multipart_part>> read_request_multipart(const context& context_value, operation_options operation) {
