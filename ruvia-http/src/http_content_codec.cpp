@@ -179,7 +179,7 @@ void http_content_encoder::write(std::string_view input, std::string& output, bo
     phase_ = phase::streaming;
     try {
         if (impl_ == nullptr) {
-            detail::append_http_text(output, input);
+            detail::http_append_text_source(input, output).append(output);
         } else {
             // An unlimited cap cannot be exceeded.
             if (detail::http_text_aliases_string(input, output)) {

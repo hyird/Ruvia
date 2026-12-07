@@ -236,18 +236,10 @@ void append_http1_chunk(std::string& output, std::string_view payload) {
     if (payload_size > output.max_size() - overhead || overhead + payload_size > output.max_size() - start) {
         throw std::length_error("HTTP/1 chunk exceeds string capacity");
     }
-    const bool aliases_output = detail::address_within_closed_range(payload.data(), output.data(), start);
-    const auto offset = aliases_output ? static_cast<std::size_t>(payload.data() - output.data()) : 0;
+    const detail::http_append_text_source source(payload, output);
     detail::reserve_geometric(output, start + overhead + payload_size);
-    if (aliases_output) {
-        // Leave the old terminator as a NUL until the payload has been copied.
-        output.resize(start + prefix.size());
-        output.append(output, offset, payload_size);
-        std::memcpy(output.data() + start, prefix.data(), prefix.size());
-    } else {
-        output.append(prefix);
-        output.append(payload);
-    }
+    output.append(prefix);
+    source.append(output);
     output.append(http1_chunk_data_terminator);
 }
 
@@ -589,7 +581,7 @@ void http_response_head_buffer::append(std::string_view value) {
     if (value.size() > heap_.max_size() - heap_.size()) {
         throw std::length_error("HTTP response head is too large");
     }
-    detail::append_http_text(heap_, value);
+    detail::http_append_text_source(value, heap_).append(heap_);
 }
 
 void http_response_head_buffer::append(char value) {

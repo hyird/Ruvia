@@ -65,26 +65,59 @@ void reserve_geometric(container_type& container, std::size_t required) {
     container.reserve((std::max)(required, doubled));
 }
 
-// A borrowed suffix can include the old terminator, which overlaps the
-// append destination. Reserve first, then append the suffix and NUL separately.
-inline void append_http_text(std::string& output, std::string_view text) {
-    if (text.empty()) {
-        return;
-    }
-    if (address_within_closed_range(text.data(), output.data(), output.size())) {
-        const auto offset = static_cast<std::size_t>(text.data() - output.data());
-        if (text.size() - 1 == output.size() - offset) {
-            if (text.size() > output.max_size() - output.size()) {
-                throw std::length_error("HTTP text capacity overflow");
-            }
-            reserve_geometric(output, output.size() + text.size());
-            output.append(output, offset, text.size() - 1);
-            output.push_back('\0');
+// A source can borrow a slice of the destination as it grows by appending.
+// Store an offset into its original prefix and remember the old NUL separately.
+class http_append_text_source final {
+public:
+    http_append_text_source(std::string_view text, const std::string& output) noexcept :
+        prefix_size_(text.size()) {
+        if (text.empty()) {
             return;
         }
+        if (address_within_closed_range(text.data(), output.data(), output.size())) {
+            offset_ = static_cast<std::size_t>(text.data() - output.data());
+            if (text.size() - 1 == output.size() - *offset_) {
+                --prefix_size_;
+                trailing_nul_ = true;
+            }
+        } else {
+            external_ = text.data();
+        }
     }
-    output.append(text);
-}
+
+    // Excludes the saved terminator. Reacquire this view after appending.
+    [[nodiscard]] std::string_view prefix(const std::string& output) const noexcept {
+        if (prefix_size_ == 0) {
+            return {};
+        }
+        return {offset_ ? output.data() + *offset_ : external_, prefix_size_};
+    }
+
+    // `begin` is at most the prefix size. A slice reaching the original
+    // terminator includes it even after appends have replaced that byte.
+    void append(std::string& output, std::size_t begin = 0, std::size_t count = std::string_view::npos) const {
+        const auto bytes = (std::min)(count, prefix_size_ - begin);
+        const bool include_nul = trailing_nul_ && bytes < count;
+        if (include_nul) {
+            if (bytes >= output.max_size() - output.size()) {
+                throw std::length_error("HTTP text capacity overflow");
+            }
+            reserve_geometric(output, output.size() + bytes + 1);
+        }
+        if (bytes != 0) {
+            output.append(prefix(output).data() + begin, bytes);
+        }
+        if (include_nul) {
+            output.push_back('\0');
+        }
+    }
+
+private:
+    const char* external_{nullptr};
+    std::size_t prefix_size_;
+    std::optional<std::size_t> offset_;
+    bool trailing_nul_{false};
+};
 
 [[nodiscard]] inline bool http_text_overlaps(std::string_view left, std::string_view right) noexcept {
     if (left.empty() || right.empty()) {

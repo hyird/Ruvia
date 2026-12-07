@@ -72,41 +72,10 @@ struct sse_data_size final {
     return size;
 }
 
-class sse_output_text final {
-public:
-    sse_output_text(std::string_view text, const std::string& output) noexcept :
-        text_(text) {
-        if (!text.empty() && detail::address_within_closed_range(text.data(), output.data(), output.size())) {
-            offset_ = static_cast<std::size_t>(text.data() - output.data());
-            // The original terminator becomes the first byte of the frame.
-            if (text.size() - 1 == output.size() - *offset_) {
-                text_.remove_suffix(1);
-                trailing_nul_ = true;
-            }
-        }
-    }
-
-    [[nodiscard]] std::string_view view(const std::string& output) const noexcept {
-        return offset_ ? std::string_view(output.data() + *offset_, text_.size()) : text_;
-    }
-
-    void append(std::string& output, std::size_t begin = 0, std::size_t count = std::string_view::npos) const {
-        output.append(view(output).substr(begin, count));
-        if (trailing_nul_ && count == std::string_view::npos) {
-            output.push_back('\0');
-        }
-    }
-
-private:
-    std::string_view text_;
-    std::optional<std::size_t> offset_;
-    bool trailing_nul_{false};
-};
-
-void append_sse_data_lines(const sse_output_text& data, std::string& frame) {
+void append_sse_data_lines(const detail::http_append_text_source& data, std::string& frame) {
     std::size_t begin = 0;
     for (;;) {
-        const auto bytes = data.view(frame);
+        const auto bytes = data.prefix(frame);
         const auto newline = bytes.find_first_of("\r\n", begin);
         if (newline == std::string_view::npos) {
             break;
@@ -512,9 +481,9 @@ void append_sse_message(std::string& output, const sse_message& message) {
         throw std::length_error("SSE frame exceeds string capacity");
     }
 
-    const sse_output_text event(message.event_.view(), output);
-    const sse_output_text id(message.id_ ? message.id_->view() : std::string_view{}, output);
-    const sse_output_text data(message.data_ ? message.data_->view() : std::string_view{}, output);
+    const detail::http_append_text_source event(message.event_.view(), output);
+    const detail::http_append_text_source id(message.id_ ? message.id_->view() : std::string_view{}, output);
+    const detail::http_append_text_source data(message.data_ ? message.data_->view() : std::string_view{}, output);
     const auto original_size = output.size();
     if (original_size == 0) {
         output.reserve(total_size);

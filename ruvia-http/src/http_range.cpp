@@ -501,11 +501,7 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
 
     const bool is_multipart = total_ranges > 1;
     const auto output_size = output.size();
-    // Appending can move the original prefix or replace its terminator.
-    // Keep an offset into that prefix and emit its original NUL separately.
-    const auto source_offset = is_multipart && detail::address_within_closed_range(chunk.data(), output.data(), output_size)
-        ? std::optional(static_cast<std::size_t>(chunk.data() - output.data()))
-        : std::nullopt;
+    const detail::http_append_text_source source(chunk, output);
     auto index = range_index_;
     auto progress = range_progress_;
     try {
@@ -520,18 +516,7 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
             }
             const auto slice_start = static_cast<std::size_t>(next_needed - chunk_offset);
             const auto copy_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(range.length_ - progress, chunk_size - slice_start));
-            if (source_offset) {
-                const auto start = *source_offset + slice_start;
-                const auto prefix_bytes = (std::min)(copy_bytes, output_size - start);
-                output.append(output, start, prefix_bytes);
-                if (prefix_bytes != copy_bytes) {
-                    output.push_back('\0');
-                }
-            } else if (is_multipart) {
-                output.append(chunk.substr(slice_start, copy_bytes));
-            } else {
-                detail::append_http_text(output, chunk.substr(slice_start, copy_bytes));
-            }
+            source.append(output, slice_start, copy_bytes);
             progress += copy_bytes;
             if (progress != range.length_) {
                 break;
