@@ -413,7 +413,7 @@ TEST(Ruvia, multipart_range_plan_serializes_owned_inputs_and_every_segment_exact
     const auto ranges = ruvia::resolve_http_byte_range_set("bytes=8-9,0-1", 10);
     std::string media_type = "text/plain; charset=utf-8";
     std::string boundary = "range boundary";
-    auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, 10, media_type, boundary);
+    const auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, 10, media_type, boundary).clone();
     media_type.assign(media_type.size(), 'x');
     boundary.assign(boundary.size(), 'x');
     const std::string_view expected =

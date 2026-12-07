@@ -165,33 +165,25 @@ http_multipart_byte_range_plan make_http_multipart_byte_range_plan(const http_by
     auto& metadata = storage.metadata_;
     write_multipart_range_type(storage.content_type_, boundary);
     metadata.reserve(static_cast<std::size_t>(size.metadata_));
-    const auto record_metadata = [&storage](std::size_t offset) noexcept {
-        const auto length = storage.metadata_.size() - offset;
-        if (storage.segment_count_ != 0) {
-            auto& previous = storage.segments_[storage.segment_count_ - 1];
-            if (previous.kind_ == http_multipart_byte_range_plan::segment_kind::metadata && previous.metadata_offset_ + previous.metadata_length_ == offset) {
-                previous.metadata_length_ = storage.metadata_.size() - previous.metadata_offset_;
-                return;
-            }
-        }
-        storage.segments_[storage.segment_count_++] = {http_multipart_byte_range_plan::segment_kind::metadata, offset, length, 0, 0};
+    std::size_t metadata_offset = 0;
+    const auto record_metadata = [&storage, &metadata, &metadata_offset]() noexcept {
+        const auto end = metadata.size();
+        storage.segments_[storage.segment_count_++] = {http_multipart_byte_range_plan::segment_kind::metadata, metadata_offset, end - metadata_offset, 0, 0};
+        metadata_offset = end;
     };
 
     for (std::size_t index = 0; index < ranges.size(); ++index) {
         const auto range = ranges[index];
-        const auto part_offset = metadata.size();
         append_range_part_head(metadata, boundary, media_type, range, representation_length);
-        record_metadata(part_offset);
+        record_metadata();
 
         storage.segments_[storage.segment_count_++] = {http_multipart_byte_range_plan::segment_kind::file, 0, 0, range.offset_, range.length_};
-        const auto separator_offset = metadata.size();
+        // The trailing CRLF begins the next metadata fragment.
         metadata.append(part_end);
-        record_metadata(separator_offset);
     }
 
-    const auto closing_offset = metadata.size();
     append_multipart_range_end(metadata, boundary);
-    record_metadata(closing_offset);
+    record_metadata();
     storage.content_length_ = size.total_;
     return plan;
 }
@@ -203,7 +195,7 @@ http_multipart_byte_range_plan http_multipart_byte_range_plan::clone() const {
     http_multipart_byte_range_plan copy;
     copy.state_->content_type_.assign(state_->content_type_);
     copy.state_->metadata_.assign(state_->metadata_);
-    copy.state_->segments_ = state_->segments_;
+    std::ranges::copy(segments(), copy.state_->segments_.begin());
     copy.state_->segment_count_ = state_->segment_count_;
     copy.state_->content_length_ = state_->content_length_;
     return copy;
