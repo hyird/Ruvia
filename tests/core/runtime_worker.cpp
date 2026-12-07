@@ -3364,10 +3364,13 @@ private:
 }  // namespace ruvia::test::runtime_worker_lifecycle_tests
 
 TEST(Ruvia, worker_attachment_concurrent_retirement_and_current_lookup) {
+    asio::io_context idle_io;
+    ruvia::event_loop_attachment idle_attachment(idle_io, {.queue_capacity_ = 4, .blocking_pool_ = nullptr});
     asio::io_context reader_io;
     ruvia::event_loop_attachment reader_attachment(reader_io, {.queue_capacity_ = 8});
     const auto reader_loop = reader_attachment.loop();
     const auto reader_id = reader_loop.worker().id();
+    EXPECT_FALSE(ruvia::worker_ref::current().valid());
     std::atomic<bool> churn_done{false};
     std::atomic<bool> lookup_ok{true};
 
@@ -3404,6 +3407,8 @@ TEST(Ruvia, worker_attachment_concurrent_retirement_and_current_lookup) {
     reader_attachment.request_stop();
     reader_attachment.run();
     EXPECT_TRUE(lookup_ok.load(std::memory_order_acquire));
+    idle_attachment.request_stop();
+    idle_attachment.run();
 }
 
 TEST(Ruvia, client_lifecycle_connect_failure_concurrently_with_request_close) {

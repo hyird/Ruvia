@@ -1,10 +1,12 @@
 #include "worker_dispatcher.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -61,12 +63,18 @@ std::uint64_t g_next_external_runner_seq{0};
 
 void register_external_runner(const std::shared_ptr<worker_dispatcher>& dispatcher) {
     const std::lock_guard lock(external_runner_mutex());
+    if (g_next_external_runner_seq == (std::numeric_limits<std::uint64_t>::max)()) {
+        throw std::length_error("external worker registration sequence exhausted");
+    }
     auto& runners = external_runners();
     const auto* const raw = dispatcher.get();
     std::erase_if(runners, [raw](const external_runner_entry& entry) noexcept {
         return entry.weak_.expired() || entry.raw_ == raw;
     });
-    runners.push_back(external_runner_entry{.weak_ = dispatcher, .raw_ = raw, .seq_ = ++g_next_external_runner_seq});
+    // Erasure preserves order and registration only appends.
+    const auto sequence = g_next_external_runner_seq + 1;
+    runners.push_back(external_runner_entry{.weak_ = dispatcher, .raw_ = raw, .seq_ = sequence});
+    g_next_external_runner_seq = sequence;
     g_external_runner_count.store(runners.size(), std::memory_order_release);
 }
 
@@ -91,13 +99,15 @@ void unregister_external_runner(const worker_dispatcher* dispatcher) noexcept {
         std::shared_ptr<worker_dispatcher> candidate;
         {
             const std::lock_guard lock(external_runner_mutex());
-            for (const auto& entry : external_runners()) {
-                if (entry.seq_ > after_seq) {
-                    after_seq = entry.seq_;
-                    candidate = entry.weak_.lock();
-                    if (candidate) {
-                        break;
-                    }
+            const auto& runners = external_runners();
+            // Concurrent detach can shift indices. Resume by sequence instead
+            // of rescanning previously rejected entries under the lock.
+            auto entry = std::ranges::upper_bound(runners, after_seq, {}, &external_runner_entry::seq_);
+            for (; entry != runners.end(); ++entry) {
+                candidate = entry->weak_.lock();
+                if (candidate) {
+                    after_seq = entry->seq_;
+                    break;
                 }
             }
         }
