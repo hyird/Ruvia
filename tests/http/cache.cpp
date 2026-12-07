@@ -724,6 +724,15 @@ TEST(Ruvia, parse_cache_control_no_transform_is_bare_and_quote_aware) {
 
     const auto qualified = ruvia::parse_cache_control("no-transform=ignored");
     EXPECT_TRUE(!qualified.has(ruvia::cache_control_directive::no_transform));
+
+    const std::array headers{
+        ruvia::http_header_view{"Cache-Control", R"(extension="a, no-transform, b")"},
+        ruvia::http_header_view{"X-Test", "no-transform"},
+        ruvia::http_header_view{"cache-control", "no-transform=ignored"},
+        ruvia::http_header_view{"CACHE-CONTROL", "max-age=60, No-Transform"},
+    };
+    EXPECT_FALSE(ruvia::has_http_cache_no_transform(std::span(headers).first(3)));
+    EXPECT_TRUE(ruvia::has_http_cache_no_transform(headers));
 }
 
 TEST(Ruvia, parse_cache_control_decodes_quoted_pairs_in_delta_seconds) {

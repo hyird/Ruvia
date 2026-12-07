@@ -55,8 +55,6 @@ namespace {
     if (!content_type.has_value() || !is_http_media_type_compressible(*content_type) || response.header("Content-Range").has_value()) {
         return true;
     }
-    bool has_cache_control = false;
-    cache_control_field_parser cache_parser;
     for (const auto& header : response.headers()) {
         const auto name = header.name();
         switch (name.size()) {
@@ -66,9 +64,8 @@ namespace {
                 }
                 break;
             case 13U:
-                if (http_ascii_equals_ignore_case(name, "Cache-Control")) {
-                    has_cache_control = true;
-                    cache_parser.update(header.value());
+                if (http_ascii_equals_ignore_case(name, "Cache-Control") && has_http_cache_no_transform(header.value())) {
+                    return true;
                 }
                 break;
             case 14U:
@@ -80,7 +77,7 @@ namespace {
                 break;
         }
     }
-    return has_cache_control && cache_parser.control().has(cache_control_directive::no_transform);
+    return false;
 }
 
 }  // namespace

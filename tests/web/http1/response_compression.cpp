@@ -84,6 +84,7 @@ class response_compression_routes final {
     RUVIA_GET("/compression-offloaded", offloaded);
     RUVIA_GET("/compression-tiny", tiny);
     RUVIA_GET("/compression-digest", digest);
+    RUVIA_GET("/compression-no-transform", no_transform);
     RUVIA_GET("/compression-file", file);
     RUVIA_GET("/compression-static", static_file);
     RUVIA_GET("/compression-coded-static", coded_static_file);
@@ -125,6 +126,13 @@ class response_compression_routes final {
 
     ruvia::task<ruvia::http_response> small(ruvia::context& context_value) {
         co_return context_value.text(std::string_view(small_body));
+    }
+
+    ruvia::task<ruvia::http_response> no_transform(ruvia::context& context_value) {
+        auto response = context_value.text(std::string_view(small_body));
+        response.header("Cache-Control", "public, max-age=60");
+        response.header("Cache-Control", "no-transform", {.mode_ = ruvia::http_response_header_mode::append});
+        co_return response;
     }
 
     ruvia::task<ruvia::http_response> large(ruvia::context& context_value) {
@@ -717,6 +725,18 @@ TEST(Ruvia, http1_compression_keeps_responses_with_integrity_fields_identity) {
         EXPECT_TRUE(has_field(fields, "content-length: " + std::string(std::to_string(small_body.size()))));
         EXPECT_TRUE(response_body(text) == small_body);
     }
+    server.finish();
+}
+
+TEST(Ruvia, http1_compression_keeps_no_transform_body_or_rejects_when_identity_is_refused) {
+    ruvia::test::http_server_fixture server(compressing_server());
+    const auto identity = fetch_response(server.endpoint(), get_request("/compression-no-transform", "Accept-Encoding: gzip\r\n")).value_or(std::string{});
+    EXPECT_TRUE(identity.starts_with("HTTP/1.1 200 "));
+    EXPECT_FALSE(has_field(head_fields(identity), "content-encoding:"));
+    EXPECT_EQ(response_body(identity), small_body);
+
+    const auto refused = fetch_response(server.endpoint(), get_request("/compression-no-transform", "Accept-Encoding: gzip, identity;q=0\r\n")).value_or(std::string{});
+    EXPECT_TRUE(refused.starts_with("HTTP/1.1 406 "));
     server.finish();
 }
 

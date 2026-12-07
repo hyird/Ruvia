@@ -103,6 +103,10 @@ namespace {
         }
     }
 }
+
+[[nodiscard]] bool is_bare_no_transform(std::string_view directive) noexcept {
+    return http_ascii_equals_ignore_case(directive, "no-transform");
+}
 }  // namespace
 void cache_control_field_parser::update(std::string_view value) noexcept {
     detail::http_visit_comma_separated_quoted(value, [this](std::string_view token) noexcept {
@@ -188,7 +192,7 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
                 }
                 break;
             case 12U:
-                if (!has_argument && http_ascii_equals_ignore_case(name, "no-transform")) {
+                if (is_bare_no_transform(token)) {
                     value_.set(cache_control_directive::no_transform);
                 }
                 break;
@@ -264,11 +268,21 @@ cache_control parse_cache_control(const http_header_range_view& headers) noexcep
 }
 
 bool has_http_cache_no_transform(std::string_view field_value) noexcept {
-    return parse_cache_control(field_value).no_transform();
+    bool found = false;
+    detail::http_visit_comma_separated_quoted(field_value, [&found](std::string_view directive) noexcept {
+        found = is_bare_no_transform(directive);
+        return !found;
+    });
+    return found;
 }
 
 bool has_http_cache_no_transform(const http_header_range_view& headers) noexcept {
-    return parse_cache_control(headers).no_transform();
+    for (const auto field : headers) {
+        if (is_cache_control_line(field) && has_http_cache_no_transform(field.value())) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool cache_control::nominated_field_set::contains(std::string_view field_name) const noexcept {
