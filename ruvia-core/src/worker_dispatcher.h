@@ -199,6 +199,9 @@ private:
     [[nodiscard]] post_status reserve(std::size_t& index) noexcept;
     void push_ready_locked(std::size_t index) noexcept;
     [[nodiscard]] bool remove_ready_node_locked(std::size_t target) noexcept;
+    // Detaches the first count ready nodes; count is zero only for an empty
+    // chain. The caller accounts for the detached nodes as active or pending.
+    [[nodiscard]] std::size_t take_ready_prefix_locked(std::size_t count) noexcept;
     void publish(std::size_t index);
     void release_abandoned_node(std::size_t index) noexcept;
     void release_abandoned_chain(std::size_t index) noexcept;

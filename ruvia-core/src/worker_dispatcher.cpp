@@ -265,6 +265,23 @@ bool worker_dispatcher::remove_ready_node_locked(std::size_t target) noexcept {
     return false;
 }
 
+std::size_t worker_dispatcher::take_ready_prefix_locked(std::size_t count) noexcept {
+    const auto head = ready_head_;
+    if (count == ready_count_) {
+        ready_head_ = no_node;
+        ready_tail_ = no_node;
+    } else {
+        auto tail = head;
+        for (std::size_t taken = 1; taken < count; ++taken) {
+            tail = nodes_[tail].next_;
+        }
+        ready_head_ = nodes_[tail].next_;
+        nodes_[tail].next_ = no_node;
+    }
+    ready_count_ -= count;
+    return head;
+}
+
 post_status worker_dispatcher::reserve(std::size_t& index) noexcept {
     std::lock_guard lock(mutex_);
     if (!context_attached_ || !accepting_) {
@@ -743,9 +760,7 @@ void worker_dispatcher::abandon_queued() noexcept {
     std::size_t index = no_node;
     {
         std::lock_guard lock(mutex_);
-        index = std::exchange(ready_head_, no_node);
-        ready_tail_ = no_node;
-        ready_count_ = 0;
+        index = take_ready_prefix_locked(ready_count_);
     }
     release_abandoned_chain(index);
 }
@@ -790,21 +805,8 @@ void worker_dispatcher::drain() {
         } else if (ready_count_ == 0) {
             drain_scheduled_ = false;
         } else {
-            if (ready_count_ <= max_drain_batch) {
-                batch_head = std::exchange(ready_head_, no_node);
-                batch_count = std::exchange(ready_count_, 0);
-                ready_tail_ = no_node;
-            } else {
-                batch_head = ready_head_;
-                std::size_t split_tail = batch_head;
-                for (std::size_t count = 1; count < max_drain_batch; ++count) {
-                    split_tail = nodes_[split_tail].next_;
-                }
-                ready_head_ = nodes_[split_tail].next_;
-                nodes_[split_tail].next_ = no_node;
-                batch_count = max_drain_batch;
-                ready_count_ -= max_drain_batch;
-            }
+            batch_count = (std::min)(ready_count_, max_drain_batch);
+            batch_head = take_ready_prefix_locked(batch_count);
             pending_count_ -= batch_count;
             active_count_ += batch_count;
         }
