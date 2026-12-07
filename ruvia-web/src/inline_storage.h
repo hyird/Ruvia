@@ -18,8 +18,8 @@
 // stay inline up to a compile-time capacity and spill into one heap block.
 namespace ruvia::detail {
 
-// Field views held inline up to `inline_capacity`, otherwise in one vector
-// sized up front; the chosen storage never changes after construction.
+// Field views stay inline up to `inline_capacity`. A known larger count can
+// reserve immediately; otherwise the first excess field moves the views.
 template <std::size_t inline_capacity = 8>
 class inline_http_header_views final {
 public:
@@ -32,8 +32,7 @@ public:
         }
     }
 
-    // Reserves room for `count` views; at most `count` push_back calls follow.
-    explicit inline_http_header_views(std::size_t count) {
+    explicit inline_http_header_views(std::size_t count = 0) {
         if (count > inline_.size()) {
             overflow_.reserve(count);
         }
@@ -45,11 +44,20 @@ public:
     inline_http_header_views& operator=(inline_http_header_views&&) = delete;
 
     void push_back(http_header_view field) {
-        if (overflow_.capacity() != 0) {
-            overflow_.push_back(field);
-        } else {
-            inline_[size_++] = field;
+        if (overflow_.capacity() == 0) {
+            if (size_ < inline_.size()) {
+                inline_[size_++] = field;
+                return;
+            }
+            overflow_.reserve(2 * inline_.size());
+            overflow_.assign(inline_.begin(), inline_.end());
         }
+        overflow_.push_back(field);
+    }
+
+    void clear() noexcept {
+        size_ = 0;
+        overflow_.clear();
     }
 
     [[nodiscard]] std::span<const http_header_view> view() const& noexcept RUVIA_LIFETIMEBOUND {

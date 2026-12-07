@@ -12,6 +12,7 @@
 #include <variant>
 #include <vector>
 
+#include "inline_storage.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_cookie_jar.h"
@@ -214,13 +215,11 @@ private:
 };
 
 struct client_prepared_request_scratch final {
-    static constexpr std::size_t inline_header_capacity = 16;
     static constexpr std::size_t inline_cookie_capacity = 256;
 
     client_prepared_request_scratch() = default;
 
-    std::array<http_header_view, inline_header_capacity> inline_headers_;
-    std::vector<http_header_view> overflow_headers_;
+    inline_http_header_views<16> headers_;
     std::array<char, inline_cookie_capacity> inline_cookie_header_;
     std::string overflow_cookie_header_;
 };

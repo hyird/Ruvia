@@ -1021,6 +1021,57 @@ TEST(Ruvia, http_client_scopes_cookies_to_the_origin_authority_for_tunnels) {
     run_operation(worker, io, operation);
 }
 
+TEST(Ruvia, http_client_preserves_headers_when_cookie_merging_changes_the_wire_count) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    constexpr std::string_view reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    scripted_head_peer peer(io, worker.worker_, {reply, reply});
+    const auto url = "http://127.0.0.1:" + std::to_string(peer.port());
+    auto config = local_http_client_config(url);
+    config.user_agent_ = "automatic-agent";
+    ruvia::http_client client(worker.attachment_.loop(), config);
+    std::array<ruvia::http_header_view, 20> cookie_fields;
+    cookie_fields.fill({"Cookie", "client=1"});
+    std::array<ruvia::http_header_view, 20> ordered_fields;
+    ordered_fields.fill({"X-Order", "middle"});
+    ordered_fields.front() = {"X-Order", "first"};
+    ordered_fields.back() = {"X-Order", "last"};
+    peer.start();
+    const auto operation = [&]() -> ruvia::task<void> {
+        for (const bool wide : {false, true}) {
+            auto request = client.ref().get("/");
+            request.headers(cookie_fields).header("User-Agent", "caller-agent");
+            if (wide) {
+                request.headers(ordered_fields);
+            }
+            auto response = co_await std::move(request).send();
+            EXPECT_TRUE(response.ok());
+            EXPECT_TRUE((co_await response.collect_body()).empty());
+        }
+        co_await peer.wait();
+        co_await client.shutdown();
+    };
+    run_operation(worker, io, operation);
+
+    ASSERT_EQ(peer.requests_.size(), 2U);
+    std::string cookies = "\r\ncookie: client=1";
+    for (std::size_t i = 1; i < cookie_fields.size(); ++i) {
+        cookies.append("; client=1");
+    }
+    cookies.append("\r\n");
+    for (const auto& request : peer.requests_) {
+        EXPECT_NE(request.find(cookies), std::string::npos);
+        EXPECT_NE(request.find("\r\nUser-Agent: caller-agent\r\n"), std::string::npos);
+        EXPECT_EQ(request.find("automatic-agent"), std::string::npos);
+    }
+    std::string expected_order;
+    for (const auto& field : ordered_fields) {
+        expected_order.append("\r\nX-Order: ").append(field.value());
+    }
+    expected_order.append("\r\n");
+    EXPECT_NE(peer.requests_.back().find(expected_order), std::string::npos);
+}
+
 // read_timeout_ bounds each response read rather than the exchange: a peer
 // that stops sending the head, or the body after its head, fails the response
 // with timeout long before request_timeout_ and loses the connection.

@@ -248,13 +248,8 @@ bool client_request_policy::addresses_origin(const http_client_request_storage& 
 
 http_request_head_view client_request_policy::prepare_request(const http_client_request_storage& request, client_prepared_request_scratch& scratch, std::string_view alt_used) {
     const auto& input_headers = request.headers();
-    const auto max_prepared_headers = input_headers.size() + 2 + !alt_used.empty();
-    http_header_view* prepared_begin = scratch.inline_headers_.data();
-    if (max_prepared_headers > scratch.inline_headers_.size()) {
-        scratch.overflow_headers_.resize(max_prepared_headers);
-        prepared_begin = scratch.overflow_headers_.data();
-    }
-    std::size_t index = 0;
+    auto& prepared = scratch.headers_;
+    prepared.clear();
     bool add_user_agent = !config_.user_agent_.empty();
     scratch.overflow_cookie_header_.clear();
     std::size_t inline_cookie_size = 0;
@@ -304,7 +299,7 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
             std::ranges::copy(value, ensure_cookie_space(value.size()));
             continue;
         }
-        prepared_begin[index++] = http_header_view{name, field.value()};
+        prepared.push_back(http_header_view{name, field.value()});
     }
 
     // RFC 9110 §9.3.8: TRACE reflects the request, so stored credentials stay
@@ -321,18 +316,18 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
     }
     const auto cookie_header_view = cookie_overflowed ? std::string_view(scratch.overflow_cookie_header_) : std::string_view(scratch.inline_cookie_header_.data(), inline_cookie_size);
     if (add_user_agent) {
-        prepared_begin[index++] = http_header_view{"user-agent", config_.user_agent_};
+        prepared.push_back(http_header_view{"user-agent", config_.user_agent_});
     }
     if (!cookie_header_view.empty()) {
-        prepared_begin[index++] = http_header_view{"cookie", cookie_header_view};
+        prepared.push_back(http_header_view{"cookie", cookie_header_view});
     }
     if (!alt_used.empty()) {
-        prepared_begin[index++] = http_header_view{"alt-used", alt_used};
+        prepared.push_back(http_header_view{"alt-used", alt_used});
     }
     http_request_head_view result;
     result.method_ = request.method();
     result.target_ = request.target();
-    result.headers_ = std::span<const http_header_view>(prepared_begin, index);
+    result.headers_ = prepared.view();
     result.content_ = request.content();
     return result;
 }
