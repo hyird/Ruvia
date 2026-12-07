@@ -105,30 +105,32 @@ inline constexpr db_dialect_policy mariadb_dialect_policy{
     return driver == db_driver::postgresql ? 63U : 64U;
 }
 
-// MariaDB limits identifiers to 64 characters and PostgreSQL to 63 bytes
-// (NAMEDATALEN - 1). Counting characters requires well-formed UTF-8, so an
-// ill-formed MariaDB name is rejected rather than measured by guesswork.
+// Return the longest well-formed prefix that fits the dialect's unit budget.
+// Generated names never cut a UTF-8 sequence, even in the byte-counted dialect.
+[[nodiscard]] inline std::size_t db_identifier_prefix_bytes(std::string_view name, db_driver driver, std::size_t remaining) noexcept {
+    const bool counts_bytes = driver == db_driver::postgresql;
+    std::size_t prefix_size = 0;
+    while (prefix_size < name.size() && remaining != 0) {
+        const auto sequence = ::ruvia::scan_utf8_sequence(name, prefix_size);
+        const auto units = counts_bytes ? sequence.length_ : std::size_t{1};
+        if (!sequence.well_formed_ || units > remaining) {
+            break;
+        }
+        prefix_size += sequence.length_;
+        remaining -= units;
+    }
+    return prefix_size;
+}
+
+// PostgreSQL measures identifier bytes (NAMEDATALEN - 1). MariaDB measures
+// characters, so malformed UTF-8 cannot satisfy its length limit.
 [[nodiscard]] inline bool fits_db_identifier_limit(std::string_view name, db_driver driver) noexcept {
-    if (driver == db_driver::postgresql) {
-        return name.size() <= db_identifier_length_limit(driver);
-    }
-    std::size_t characters = 0;
-    for (std::size_t i = 0; i < name.size(); ++characters) {
-        if (static_cast<unsigned char>(name[i]) < 0x80) {
-            ++i;
-            continue;
-        }
-        const auto sequence = ::ruvia::scan_utf8_sequence(name, i);
-        if (!sequence.well_formed_) {
-            return false;
-        }
-        i += sequence.length_;
-    }
-    return characters <= db_identifier_length_limit(driver);
+    const auto limit = db_identifier_length_limit(driver);
+    return driver == db_driver::postgresql ? name.size() <= limit : db_identifier_prefix_bytes(name, driver, limit) == name.size();
 }
 
 inline void validate_db_identifier(std::string_view name, const db_dialect_policy& policy) {
-    if (name.empty() || name.find('\0') != std::string_view::npos || !fits_db_identifier_limit(name, policy.driver_)) {
+    if (name.empty() || !fits_db_identifier_limit(name, policy.driver_) || name.find('\0') != std::string_view::npos) {
         throw std::invalid_argument("invalid or overlong database identifier");
     }
 }

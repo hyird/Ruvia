@@ -22,7 +22,6 @@
 #include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/utf8.h"
 
 namespace ruvia {
 
@@ -47,18 +46,8 @@ std::string db_constraint_name(std::string_view table, std::string_view relation
         const auto hash = fnv1a_accumulate(fnv1a_accumulate_integer(fnv1a_offset_basis, local.size()), name);
         std::array<char, 16> digits;
         const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), hash, 16).ptr;
-        auto remaining = db_identifier_length_limit(driver) - digits.size() - suffix.size() - 2U;
-        std::size_t prefix_size = 0;
-        while (prefix_size < name.size() && remaining != 0) {
-            const auto sequence = scan_utf8_sequence(name, prefix_size);
-            const auto units = driver == db_driver::postgresql ? sequence.length_ : 1U;
-            if (!sequence.well_formed_ || units > remaining) {
-                break;
-            }
-            prefix_size += sequence.length_;
-            remaining -= units;
-        }
-        name.resize(prefix_size);
+        const auto prefix_budget = db_identifier_length_limit(driver) - digits.size() - suffix.size() - 2U;
+        name.resize(db_identifier_prefix_bytes(name, driver, prefix_budget));
         name.push_back('_');
         name.append(digits.data(), end);
         name.push_back('_');
