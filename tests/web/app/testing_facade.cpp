@@ -291,6 +291,7 @@ public:
     RUVIA_GET("/sub-checks", sub_checks);
     RUVIA_GET("/sub-refused-file", sub_refused_file);
     RUVIA_GET("/typed/:id/:active", typed_inputs);
+    RUVIA_GET("/captures/:literal/:escaped/:tail", captures);
     RUVIA_POST("/json-array", json_array);
     RUVIA_GET("/const-handler", const_handler, testing_facade_const_middleware);
     RUVIA_GET("/conn-info", conn_info_handler);
@@ -346,6 +347,19 @@ private:
 
     ruvia::task<ruvia::http_response> user(ruvia::context& c) {
         co_return c.body(c.request().param("id").value_or("?"));
+    }
+
+    ruvia::task<ruvia::http_response> captures(ruvia::context& c) {
+        const auto request = c.request();
+        if (request.query("order") == "scalar") {
+            EXPECT_EQ(request.param("literal"), "plain");
+        }
+        std::string body;
+        for (const auto& field : request.param_fields()) {
+            body.append(field.name()).append("=").append(field.value()).append(";");
+        }
+        body.append(request.param("escaped").value_or("?"));
+        co_return c.text(std::move(body));
     }
 
     ruvia::task<ruvia::http_response> head_metadata(ruvia::context& c) {
@@ -1515,6 +1529,22 @@ TEST(Ruvia, testing_facade_wildcard_capture_rejects_encoded_separators) {
     const auto named = app.dispatch(ruvia::test_request::get("/t/users/a%2Fb"));
     EXPECT_EQ(named.status(), ruvia::http_status::ok);
     EXPECT_EQ(named.body(), "a/b");
+}
+
+TEST(Ruvia, testing_facade_decodes_mixed_captures_regardless_of_lookup_order) {
+    ruvia::test_app app;
+    app.controllers<testing_facade_controller>();
+
+    for (const std::string_view order : {"?order=scalar", "?order=fields"}) {
+        for (const std::string_view capture : {"a-b", "a%2Fb"}) {
+            SCOPED_TRACE(order);
+            SCOPED_TRACE(capture);
+            const auto target = std::string("/t/captures/plain/").append(capture).append("/end").append(order);
+            const auto response = app.dispatch(ruvia::test_request::get(target));
+            EXPECT_EQ(response.status(), ruvia::http_status::ok);
+            EXPECT_EQ(response.body(), capture == "a-b" ? "literal=plain;escaped=a-b;tail=end;a-b" : "literal=plain;escaped=a/b;tail=end;a/b");
+        }
+    }
 }
 
 TEST(Ruvia, testing_facade_subrequest_rejects_non_buffered_routes_protocol_fields_and_enforces_406) {

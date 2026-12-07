@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1019,36 +1020,36 @@ template <typename visitor_type>
     return unencoded;
 }
 
-// Counts encoded captures only; decoding validates them once, in ensure_route_params.
-[[nodiscard]] std::size_t count_encoded_route_params(const std::string_view* param_values, std::size_t param_count, detail::context_request_storage& request_storage) {
-    if (request_storage.route_params_unencoded_) {
-        return 0;
-    }
-    std::size_t encoded_count = 0;
-    for (std::size_t i = 0; i < param_count; ++i) {
-        encoded_count += has_url_encoding(param_values[i], url_decode_mode::percent);
-    }
-    if (encoded_count == 0) {
-        request_storage.route_params_unencoded_ = true;
-    }
-    return encoded_count;
-}
+enum class route_param_cache_mode {
+    decoded_only,
+    field_list,
+};
 
-// Route names and unencoded captures borrow stable route/request storage; a
-// "*" capture rejects escapes revealing a path separator, as static paths do.
-void ensure_route_params(const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, detail::context_request_storage& request_storage) {
+// A scalar lookup can borrow directly when no capture needs decoding.
+// Otherwise, record encoded captures while sizing their shared storage.
+[[nodiscard]] const request_name_value_list* ensure_route_params(const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, detail::context_request_storage& request_storage, route_param_cache_mode mode) {
     auto& cache = request_storage.route_params_;
     if (cache) {
-        return;
+        return &*cache;
     }
-    // A capture that failed to decode keeps failing without another decode.
     if (request_storage.route_params_invalid_) {
         detail::throw_invalid_param();
     }
+    if (request_storage.route_params_unencoded_ && mode == route_param_cache_mode::decoded_only) {
+        return nullptr;
+    }
     std::size_t decoded_capacity = 0;
-    for (std::size_t i = 0; i < param_count; ++i) {
-        if (has_url_encoding(param_values[i], url_decode_mode::percent)) {
-            decoded_capacity += param_values[i].size();
+    std::bitset<detail::max_route_params> encoded;
+    if (!request_storage.route_params_unencoded_) {
+        for (std::size_t i = 0; i < param_count; ++i) {
+            if (has_url_encoding(param_values[i], url_decode_mode::percent)) {
+                encoded[i] = true;
+                decoded_capacity += param_values[i].size();
+            }
+        }
+        request_storage.route_params_unencoded_ = decoded_capacity == 0;
+        if (request_storage.route_params_unencoded_ && mode == route_param_cache_mode::decoded_only) {
+            return nullptr;
         }
     }
     auto& decoded_bytes = request_storage.decoded_route_params_;
@@ -1059,7 +1060,7 @@ void ensure_route_params(const std::string_view* param_names, const std::string_
     detail::request_name_value_list_access::reserve(params, param_count);
     for (std::size_t i = 0; i < param_count; ++i) {
         std::string_view decoded_value = param_values[i];
-        if (has_url_encoding(decoded_value, url_decode_mode::percent)) {
+        if (encoded[i]) {
             char* const out = decoded_bytes.data() + cursor;
             const auto size = decode_url_bytes(decoded_value, out, param_names[i] == "*" ? url_decode_mode::path : url_decode_mode::percent);
             if (!size) {
@@ -1072,7 +1073,7 @@ void ensure_route_params(const std::string_view* param_names, const std::string_
         }
         detail::request_name_value_list_access::push_back(params, http_header_view{param_names[i], decoded_value});
     }
-    cache.emplace(std::move(params));
+    return &cache.emplace(std::move(params));
 }
 
 [[nodiscard]] std::string_view negotiation_header_name(context_request::negotiable_field field) noexcept {
@@ -1500,29 +1501,22 @@ const request_name_value_list& context_request::param_fields() const {
     if (context_->param_count_ == 0) {
         return empty_request_fields();
     }
-    auto& storage = context_->request_storage();
-    ensure_route_params(context_->param_names_, context_->param_values_, context_->param_count_, storage);
-    return *storage.route_params_;
+    return *ensure_route_params(context_->param_names_, context_->param_values_, context_->param_count_, context_->request_storage(), route_param_cache_mode::field_list);
 }
 
 std::optional<std::string_view> context_request::param(std::string_view name) const {
     if (context_->param_count_ == 0) {
         return std::nullopt;
     }
-    auto& storage = context_->request_storage();
-    if (storage.route_params_) {
-        return storage.route_params_->get(name);
+    if (const auto* fields = ensure_route_params(context_->param_names_, context_->param_values_, context_->param_count_, context_->request_storage(), route_param_cache_mode::decoded_only)) {
+        return fields->get(name);
     }
-    if (count_encoded_route_params(context_->param_values_, context_->param_count_, storage) == 0) {
-        for (std::size_t i = context_->param_count_; i > 0; --i) {
-            if (context_->param_names_[i - 1] == name) {
-                return context_->param_values_[i - 1];
-            }
+    for (std::size_t i = context_->param_count_; i > 0; --i) {
+        if (context_->param_names_[i - 1] == name) {
+            return context_->param_values_[i - 1];
         }
-        return std::nullopt;
     }
-    ensure_route_params(context_->param_names_, context_->param_values_, context_->param_count_, storage);
-    return storage.route_params_->get(name);
+    return std::nullopt;
 }
 
 namespace {
