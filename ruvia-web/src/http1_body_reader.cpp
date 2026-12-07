@@ -393,17 +393,9 @@ task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_b
         if (continue_pending_) {
             co_await send_continue();
         }
-        const bool transfer_coded = !body_plan_.framing().transfer_codings().empty();
+        // The decoder bounds both chunk payloads and transfer-decoded output.
         while (auto chunk = co_await read_chunked()) {
-            if (transfer_coded) {
-                // The decoder already bounds decoded content by the limit.
-                inbound_append(body, body_reservation, ::ruvia::as_chars(*chunk));
-            } else {
-                if (body_limit_.addition_exceeds(body.size(), chunk->size())) {
-                    throw_request_body_too_large();
-                }
-                inbound_append(body, body_reservation, ::ruvia::as_chars(*chunk));
-            }
+            inbound_append(body, body_reservation, ::ruvia::as_chars(*chunk));
         }
         mark_finished();
         co_return std::string_view(body);

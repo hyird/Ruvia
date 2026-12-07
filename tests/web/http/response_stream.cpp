@@ -1257,6 +1257,7 @@ class body_lane_routes final {
     RUVIA_POST("/server-small-chunk-body", read_small_chunks, ruvia::stream_body);
     RUVIA_GET("/server-small-chunk-next", small_chunk_next);
     RUVIA_POST("/server-pipelined-echo", pipelined_echo);
+    RUVIA_POST("/server-bounded-chunked-body", pipelined_echo, ruvia::body_limit<16>);
     RUVIA_POST("/server-buffered-body/:operation", consume_buffered);
     RUVIA_POST("/server-buffered-body-failure/:operation", fail_buffered);
     RUVIA_ROUTES_END
@@ -1835,6 +1836,20 @@ TEST(Ruvia, streamed_chunked_body_of_small_chunks_keeps_trailers_and_pipeline) {
     const auto second = response.find("HTTP/1.1 200 ", first_end);
     EXPECT_TRUE(second != std::string::npos);
     EXPECT_TRUE(response.ends_with("next"));
+}
+
+TEST(Ruvia, buffered_chunked_request_enforces_the_cumulative_route_body_limit) {
+    constexpr std::string_view head =
+        "POST /server-bounded-chunked-body HTTP/1.1\r\nHost: localhost\r\n"
+        "Transfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n";
+    const auto at_limit = exchange_raw_request(head, "8\r\n01234567\r\n8\r\n89abcdef\r\n0\r\n\r\n", true, false);
+    EXPECT_TRUE(at_limit.starts_with("HTTP/1.1 200 "));
+    EXPECT_TRUE(at_limit.ends_with("\r\n\r\n0123456789abcdef"));
+
+    // The second chunk's size alone puts the total over the limit.
+    const auto over_limit = exchange_raw_request(head, "8\r\n01234567\r\n9\r\n", true, false);
+    EXPECT_TRUE(over_limit.starts_with("HTTP/1.1 413 "));
+    EXPECT_NE(over_limit.find("request_body_too_large"), std::string::npos);
 }
 
 TEST(Ruvia, streamed_known_length_body_preserves_the_pipelined_request_after_continue) {
