@@ -35,6 +35,7 @@
 #include "ruvia/http3_quic_connection.h"
 #endif
 #include "ruvia/http_authority.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_cookie.h"
@@ -501,6 +502,32 @@ TEST(Ruvia, connect_udp_rejects_an_oversized_encoded_port_without_allocating) {
     }();
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ruvia::http_connect_udp_error::invalid_target);
+}
+
+TEST(Ruvia, cache_control_removed_max_age_does_not_allocate_output_storage) {
+    constexpr std::string_view age = "max-age=18446744073709551615";
+    ruvia::http_response response;
+    response.header("Cache-Control", age);
+    response.header("Age", "30");
+    response.header("cache-control", "Max-Age=1", {.mode_ = ruvia::http_response_header_mode::append});
+
+    std::size_t allocation_budget = 0;
+    const auto empty = [&] {
+        const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
+        std::string text;
+        allocation_budget = allocation_index;
+        return text;
+    }();
+    const auto field = [&] {
+        const allocation_scope scope(allocation_budget);
+        return ruvia::rewrite_http_cache_control_max_age(age, std::nullopt);
+    }();
+    const auto fields = [&] {
+        const allocation_scope scope(allocation_budget);
+        return ruvia::rewrite_http_cache_control_max_age(response.headers(), std::nullopt);
+    }();
+    EXPECT_EQ(field, empty);
+    EXPECT_EQ(fields, empty);
 }
 
 TEST(Ruvia, response_coding_reuses_header_room_freed_by_identity_metadata) {

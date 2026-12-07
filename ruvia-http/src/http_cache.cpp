@@ -8,6 +8,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -572,69 +573,73 @@ bool strip_http_cache_no_cache_headers(editable_http_headers headers, const cach
 
 namespace {
 
-template <std::size_t inline_capacity>
-struct small_cache_text_sink final {
-    std::array<char, inline_capacity> buffer_{};
-    std::size_t size_{0};
-    std::string overflow_;
-    std::size_t reserve_hint_{0};
-
-    void append(std::string_view text) {
-        if (!overflow_.empty()) {
-            overflow_.append(text);
-            return;
-        }
-        if (text.size() <= buffer_.size() - size_) {
-            std::copy(text.begin(), text.end(), buffer_.data() + size_);
-            size_ += text.size();
-            return;
-        }
-        overflow_.reserve((std::max)(reserve_hint_, size_ + text.size() + 32));
-        overflow_.append(buffer_.data(), size_);
-        overflow_.append(text);
+class cache_control_rewrite final {
+public:
+    void preserve_directives(std::string_view field_value) {
+        detail::http_visit_comma_separated_quoted(field_value, [this](std::string_view token) {
+            const auto eq = token.find('=');
+            const auto name = http_trim_ows(eq == std::string_view::npos ? token : token.substr(0, eq));
+            if (!name.empty() && !http_ascii_equals_ignore_case(name, "max-age")) {
+                append_separator();
+                append(token);
+            }
+            return true;
+        });
     }
 
-    void push_back(char ch) {
-        append(std::string_view(&ch, 1));
+    void preserve_directives(const http_header_range_view& headers) {
+        for (const auto field : headers) {
+            if (http_ascii_equals_ignore_case(field.name(), "Cache-Control")) {
+                preserve_directives(field.value());
+            }
+        }
     }
 
-    [[nodiscard]] bool empty() const noexcept {
-        return size_ == 0 && overflow_.empty();
+    void append_max_age(std::optional<std::uint64_t> client_max_age) {
+        if (client_max_age) {
+            append_separator();
+            append("max-age=");
+            std::array<char, max_decimal_size> digits;
+            append(format_decimal(digits, *client_max_age));
+        }
     }
 
     [[nodiscard]] std::string_view view() const noexcept {
-        return !overflow_.empty() ? std::string_view(overflow_) : std::string_view(buffer_.data(), size_);
+        return overflow_ ? std::string_view(*overflow_) : std::string_view(buffer_.data(), size_);
     }
+
+    [[nodiscard]] std::string take() && {
+        return overflow_ ? std::move(*overflow_) : std::string(buffer_.data(), size_);
+    }
+
+private:
+    void append_separator() {
+        if (size_ != 0 || overflow_) {
+            append(", ");
+        }
+    }
+
+    void append(std::string_view text) {
+        if (!overflow_) {
+            if (text.size() <= buffer_.size() - size_) {
+                std::copy(text.begin(), text.end(), buffer_.data() + size_);
+                size_ += text.size();
+                return;
+            }
+            auto& overflow = overflow_.emplace();
+            if (text.size() > overflow.max_size() - size_) {
+                throw std::length_error("rewritten Cache-Control exceeds string capacity");
+            }
+            overflow.reserve((std::max)(2 * buffer_.size(), size_ + text.size()));
+            overflow.append(buffer_.data(), size_);
+        }
+        overflow_->append(text);
+    }
+
+    std::array<char, 256> buffer_;
+    std::size_t size_{0};
+    std::optional<std::string> overflow_;
 };
-
-template <typename sink_type>
-void append_preserved_cache_control_directives(std::string_view field_value, sink_type& output) {
-    detail::http_visit_comma_separated_quoted(field_value, [&](std::string_view token) {
-        const auto eq = token.find('=');
-        const auto name = http_trim_ows(eq == std::string_view::npos ? token : token.substr(0, eq));
-        if (name.empty() || http_ascii_equals_ignore_case(name, "max-age")) {
-            return true;
-        }
-        if (!output.empty()) {
-            output.append(", ");
-        }
-        output.append(token);
-        return true;
-    });
-}
-
-template <typename sink_type>
-void finish_rewritten_cache_control_max_age(sink_type& output, std::optional<std::uint64_t> client_max_age) {
-    if (!client_max_age) {
-        return;
-    }
-    if (!output.empty()) {
-        output.append(", ");
-    }
-    output.append("max-age=");
-    std::array<char, max_decimal_size> buffer{};
-    output.append(format_decimal(buffer, *client_max_age));
-}
 
 class vary_header_value_cursor final {
 public:
@@ -757,49 +762,29 @@ struct planned_304_line final {
 }  // namespace
 
 std::string rewrite_http_cache_control_max_age(std::string_view field_value, std::optional<std::uint64_t> client_max_age) {
-    std::string output;
-    output.reserve(field_value.size() + 28U);
-    append_preserved_cache_control_directives(field_value, output);
-    finish_rewritten_cache_control_max_age(output, client_max_age);
-    return output;
+    cache_control_rewrite rewritten;
+    rewritten.preserve_directives(field_value);
+    rewritten.append_max_age(client_max_age);
+    return std::move(rewritten).take();
 }
 
 std::string rewrite_http_cache_control_max_age(const http_header_range_view& headers, std::optional<std::uint64_t> client_max_age) {
-    std::string output;
-    std::size_t total_size = 28U;
-    for (const auto field : headers) {
-        if (http_ascii_equals_ignore_case(field.name(), "Cache-Control")) {
-            total_size += field.value().size() + 2U;
-        }
-    }
-    output.reserve(total_size);
-    for (const auto field : headers) {
-        if (http_ascii_equals_ignore_case(field.name(), "Cache-Control")) {
-            append_preserved_cache_control_directives(field.value(), output);
-        }
-    }
-    finish_rewritten_cache_control_max_age(output, client_max_age);
-    return output;
+    cache_control_rewrite rewritten;
+    rewritten.preserve_directives(headers);
+    rewritten.append_max_age(client_max_age);
+    return std::move(rewritten).take();
 }
 
 void rewrite_http_response_cache_max_age(editable_http_headers response_headers, std::optional<std::uint64_t> client_max_age) {
-    small_cache_text_sink<256> rewritten;
-    for (const auto field : response_headers.headers()) {
-        if (http_ascii_equals_ignore_case(field.name(), "Cache-Control")) {
-            rewritten.reserve_hint_ += field.value().size() + 2U;
-        }
-    }
-    for (const auto field : response_headers.headers()) {
-        if (http_ascii_equals_ignore_case(field.name(), "Cache-Control")) {
-            append_preserved_cache_control_directives(field.value(), rewritten);
-        }
-    }
-    finish_rewritten_cache_control_max_age(rewritten, client_max_age);
-    response_headers.transact([&rewritten, client_max_age](editable_http_headers candidate) {
-        if (rewritten.empty()) {
+    cache_control_rewrite rewritten;
+    rewritten.preserve_directives(response_headers.headers());
+    rewritten.append_max_age(client_max_age);
+    const auto text = rewritten.view();
+    response_headers.transact([text, client_max_age](editable_http_headers candidate) {
+        if (text.empty()) {
             candidate.remove("Cache-Control");
         } else {
-            candidate.set("Cache-Control", rewritten.view());
+            candidate.set("Cache-Control", text);
         }
         if (client_max_age) {
             candidate.remove("Expires");

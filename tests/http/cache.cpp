@@ -938,6 +938,22 @@ TEST(RuviaHttpPublicApi, browser_ttl_rewrite_preserves_multiline_shared_policy_a
     EXPECT_TRUE(control.immutable());
 }
 
+TEST(RuviaHttpPublicApi, browser_ttl_rewrite_keeps_directive_order_when_output_spills) {
+    std::string extension = "extension=\"";
+    extension.append(512, 'x');
+    extension.append(", max-age=9\"");
+    const auto field = "public, max-age=60, " + extension;
+    const auto expected = "public, " + extension + ", immutable, max-age=18446744073709551615";
+    const auto lifetime = (std::numeric_limits<std::uint64_t>::max)();
+    ruvia::http_response response;
+    response.header("Cache-Control", field);
+    response.header("cache-control", "immutable", {.mode_ = ruvia::http_response_header_mode::append});
+
+    EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(response.headers(), lifetime), expected);
+    ruvia::rewrite_http_response_cache_max_age(response, lifetime);
+    EXPECT_EQ(response.header("Cache-Control"), expected);
+}
+
 TEST(RuviaHttpPublicApi, browser_ttl_rewrite_keeps_private_immutable_and_must_revalidate_metadata) {
     ruvia::http_response response;
     response.header("Cache-Control", "private, max-age=300, Immutable");
