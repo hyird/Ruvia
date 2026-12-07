@@ -401,7 +401,7 @@ http_response make_auto_https_redirect_response(const http_request& request, std
         co_return co_await complete_failed_http_route(dispatch.scanner_entry_, body_setup_exception, dispatch.parsed_, dispatch.routes_, dispatch.base_route_services_, dispatch.response_);
     }
     const auto route_services = body_state.with_loader(dispatch.base_route_services_);
-    (void)co_await dispatch_resolved_buffered_route(dispatch.routes_, dispatch.parsed_.request(), resolved, route_services, nullptr, dispatch.response_);
+    (void)co_await dispatch.routes_.dispatch_resolved_route(dispatch.parsed_.request(), resolved, route_services, nullptr, dispatch.response_);
     co_return complete_successful_http_body_route(dispatch.scanner_entry_, dispatch.response_, dispatch.parsed_.connection_plan(), dispatch.request_sequence_, request_bytes, pipeline_stash, body_state.body().reader());
 }
 
@@ -884,7 +884,7 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                             preread_services.emplace(services);
                         }
                         const auto& route_services = preread_services ? *preread_services : admission->services();
-                        (void)co_await dispatch_resolved_buffered_route(routes_value, parsed_value.request(), *resolved, route_services, nullptr, response);
+                        (void)co_await routes_value.dispatch_resolved_route(parsed_value.request(), *resolved, route_services, nullptr, response);
                         const auto plan = preread_known_body ? apply_request_body_consumption(parsed_value.connection_plan(), http1_request_body_consumption::complete) : parsed_value.connection_plan();
                         request_completion.emplace(finalize_buffered_route_response(response, plan, request_sequence, request_head_bytes + preread_body_bytes));
                         break;

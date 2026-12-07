@@ -1,6 +1,5 @@
 #pragma once
 
-#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -13,23 +12,14 @@
 #include "ruvia/http_cors.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_request.h"
-#include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket_handshake.h"
 
-// Request dispatch and streaming response commit/compression pipelines shared
-// across HTTP/1, HTTP/2, and HTTP/3 server sessions.
+// Shared streaming response and WebSocket rejection paths for HTTP/1, HTTP/2,
+// and HTTP/3 server sessions.
 namespace ruvia::detail {
-
-// Dispatches a resolved buffered or stream-body route through the single
-// route_table::dispatch_resolved_route() implementation, returning whether the
-// produced response already accounts for `*body_failure`. Plain forwarding
-// avoids adding an extra coroutine frame.
-[[nodiscard]] inline task<bool> dispatch_resolved_buffered_route(const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& services, const std::optional<http_request_body_failure>* body_failure, http_response& response) {
-    return routes.dispatch_resolved_route(request, resolved, services, body_failure, response);
-}
 
 // Builds the error response for a failed WebSocket handshake across HTTP/1,
 // HTTP/2, and HTTP/3. A generated rejection does not inherit the negotiated
@@ -86,14 +76,10 @@ template <typename check_live_type, typename submit_head_type>
     }
 }
 
-// Finishes active streaming compression, delivers the final encoded bytes
-// through `write_encoded`, and releases the codec scratch buffer. Marks
-// `state` aborted if codec finalization throws.
+// Requires active compression. Delivers the final encoded bytes through
+// `write_encoded`, releases codec scratch, and aborts `state` on codec failure.
 template <typename write_encoded_type>
 [[nodiscard]] task<void> finish_streaming_response_compression(http_streaming_response_compression& compression, response_stream_state& state, write_encoded_type&& write_encoded) {
-    if (!compression.active()) {
-        co_return;
-    }
     try {
         compression.finish();
     } catch (...) {

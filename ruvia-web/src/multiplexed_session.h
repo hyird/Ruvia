@@ -1665,7 +1665,7 @@ template <typename adapter_type>
                 }
                 [[fallthrough]];
             case http_request_endpoint::stream_body:
-                body_failure_handled = co_await dispatch_resolved_buffered_route(routes, request, *resolved, dispatch_services, &stream.body_failure(), response);
+                body_failure_handled = co_await routes.dispatch_resolved_route(request, *resolved, dispatch_services, &stream.body_failure(), response);
                 break;
         }
     }
