@@ -814,7 +814,7 @@ TEST(Ruvia, blocking_pool_preserves_fifo_and_recovers_queue_capacity) {
             next = 0;
             gate.occupy(pool);
             for (std::size_t index = 0; index != capacity; ++index) {
-                EXPECT_EQ(pool.post([&, index, round] {
+                EXPECT_EQ(pool.post([&next, &observed, &completed, index, round, capacity] {
                     observed[next++] = round * capacity + index;
                     if (index + 1 == capacity) {
                         completed.release();

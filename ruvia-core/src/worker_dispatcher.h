@@ -22,6 +22,7 @@
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
+#include "intrusive_fifo.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
@@ -70,26 +71,6 @@ struct dispatcher_waiter_node final {
 
     move_only_function<void()> callback_;
     dispatcher_waiter_node* next_{nullptr};
-};
-
-struct dispatcher_waiter_list final {
-    dispatcher_waiter_node* head_{nullptr};
-    dispatcher_waiter_node* tail_{nullptr};
-
-    void push_back(dispatcher_waiter_node* node) noexcept {
-        node->next_ = nullptr;
-        if (tail_ == nullptr) {
-            head_ = node;
-        } else {
-            tail_->next_ = node;
-        }
-        tail_ = node;
-    }
-
-    [[nodiscard]] dispatcher_waiter_node* take_all() noexcept {
-        tail_ = nullptr;
-        return std::exchange(head_, nullptr);
-    }
 };
 
 struct dispatcher_node final {
@@ -183,7 +164,7 @@ private:
     friend class ::ruvia::worker_shutdown_registration;
     static constexpr std::size_t no_node = no_dispatcher_node;
     using waiter_node_type = dispatcher_waiter_node;
-    using waiter_list_type = dispatcher_waiter_list;
+    using waiter_list_type = intrusive_fifo<waiter_node_type>;
     using node_type = dispatcher_node;
 
     [[nodiscard]] static std::size_t checked_queue_capacity(std::size_t capacity);

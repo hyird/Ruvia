@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "intrusive_fifo.h"
 #include "join_dependency.h"
 #include "runtime_thread.h"
 #include "ruvia/failure_report.h"
@@ -25,46 +26,6 @@
 namespace ruvia {
 
 namespace {
-
-// Bounded single-thread pointer FIFO ring allocated once at pool startup.
-template <typename pointer_type>
-class local_ring_queue final {
-public:
-    // The pool resolves a nonzero queue capacity.
-    explicit local_ring_queue(std::size_t capacity) :
-        slots_(capacity) {}
-
-    local_ring_queue(const local_ring_queue&) = delete;
-    local_ring_queue& operator=(const local_ring_queue&) = delete;
-    local_ring_queue(local_ring_queue&&) = delete;
-    local_ring_queue& operator=(local_ring_queue&&) = delete;
-
-    [[nodiscard]] bool try_push(pointer_type value) noexcept {
-        if (size_ == slots_.size()) {
-            return false;
-        }
-        const auto remaining = slots_.size() - head_;
-        const auto index = size_ >= remaining ? size_ - remaining : head_ + size_;
-        slots_[index] = value;
-        ++size_;
-        return true;
-    }
-
-    [[nodiscard]] bool try_pop(pointer_type& value) noexcept {
-        if (size_ == 0) {
-            return false;
-        }
-        value = slots_[head_];
-        head_ = head_ + 1 == slots_.size() ? 0 : head_ + 1;
-        --size_;
-        return true;
-    }
-
-private:
-    std::vector<pointer_type> slots_;
-    std::size_t head_{0};
-    std::size_t size_{0};
-};
 
 [[nodiscard]] std::size_t resolve_thread_count(std::size_t requested) noexcept {
     if (requested != 0) {
@@ -127,8 +88,7 @@ struct blocking_pool::impl_type final {
 
     explicit impl_type(const blocking_pool_options& options) :
         thread_count_(resolve_thread_count(options.thread_count_)),
-        queue_capacity_(resolve_queue_capacity(options.queue_capacity_, thread_count_)),
-        queue_(queue_capacity_) {
+        queue_capacity_(resolve_queue_capacity(options.queue_capacity_, thread_count_)) {
         // Reserved/queued posts occupy at most queue_capacity_ nodes;
         // each thread may also hold one node while moving its callable out.
         nodes_.resize(queue_capacity_ + thread_count_);
@@ -180,17 +140,14 @@ struct blocking_pool::impl_type final {
                 // the stop request becomes visible.
                 return;
             }
-            node_type* node = nullptr;
-            if (!queue_.try_pop(node)) {
-                std::terminate();
-            }
+            auto& node = queue_.pop_front();
             --queued_;
             ++running_;
             busy_[index] = 1;
             lock.unlock();
 
             try {
-                node->task_();
+                node.task_();
             } catch (...) {
                 // The blocking wrapper catches the callable's exceptions and
                 // hands them back to the waiter, so reaching this is a raw
@@ -199,11 +156,11 @@ struct blocking_pool::impl_type final {
             }
             // The claimed node stays exclusive until recycling. Retire its
             // completion outside the lock without first relocating the task.
-            node->task_ = nullptr;
+            node.task_ = nullptr;
 
             lock.lock();
-            node->next_ = free_head_;
-            free_head_ = node;
+            node.next_ = free_head_;
+            free_head_ = &node;
             --running_;
             busy_[index] = 0;
             ++completed_;
@@ -214,34 +171,29 @@ struct blocking_pool::impl_type final {
         // Only the first stop caller owns the drain. In particular, a queued
         // task's destructor may call request_stop() again; letting that call recurse
         // into the drain would grow the stack once per queued task.
-        std::size_t dropped = 0;
+        node_type* discarded = nullptr;
         {
             std::lock_guard lock(mutex_);
             if (stopping_) {
                 return;
             }
             stopping_ = true;
-            discarded_ += queued_;
-            dropped = std::exchange(queued_, 0);
-            if (dropped != 0) {
+            discarded_ += std::exchange(queued_, 0);
+            discarded = queue_.take_all();
+            if (discarded != nullptr) {
                 stop_drain_thread_ = std::this_thread::get_id();
             }
         }
         condition_.notify_all();
-        if (dropped == 0) {
+        if (discarded == nullptr) {
             return;
         }
 
-        // Once stopping is published no thread pops or pushes the ring again,
-        // so the first stop caller owns the remaining slots. Destroy them
-        // outside the mutex so callable destructors may reenter stats(),
-        // request_stop(), or post() safely without recursion.
-        // Stopping permanently closes admission, so drained nodes need no recycling.
-        node_type* node = nullptr;
-        while (dropped-- != 0) {
-            if (!queue_.try_pop(node)) {
-                std::terminate();
-            }
+        // The first caller owns the detached chain. Destroy its callables
+        // outside the mutex: they may reenter stats(), request_stop(), or post().
+        while (discarded != nullptr) {
+            auto* const node = discarded;
+            discarded = node->next_;
             node->task_ = nullptr;
         }
         {
@@ -384,7 +336,7 @@ struct blocking_pool::impl_type final {
     std::condition_variable condition_;
     // Queue operations move only pointers under mutex_. A claimed node stays
     // exclusive while user callable moves/destruction run outside the lock.
-    local_ring_queue<node_type*> queue_;
+    detail::intrusive_fifo<node_type> queue_;
     std::vector<node_type> nodes_;
     std::vector<detail::runtime_thread> threads_;
     // Indexed like threads_; set while that thread holds a claimed callable.
@@ -471,9 +423,7 @@ auto blocking_pool::impl_type::post(prepare_type prepare, settle_type settle) {
             ++discarded_;
         } else {
             --reserved_;
-            if (!queue_.try_push(node)) {
-                std::terminate();
-            }
+            queue_.push_back(*node);
             ++queued_;
         }
     }

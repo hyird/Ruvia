@@ -472,7 +472,7 @@ void worker_dispatcher::when_shutdown_notifications_complete(move_only_function<
         {
             std::lock_guard lock(mutex_);
             if (shutdown_notification_thread_ != std::thread::id{}) {
-                shutdown_notification_waiters_.push_back(node.release());
+                shutdown_notification_waiters_.push_back(*node.release());
                 return;
             }
         }
@@ -502,7 +502,7 @@ bool worker_dispatcher::when_idle(move_only_function<void()> callback_value) {
             if (!context_attached_) {
                 detached = true;
             } else if (pending_count_ != 0 || active_count_ != 0) {
-                idle_waiters_.push_back(node.release());
+                idle_waiters_.push_back(*node.release());
                 return true;
             }
         }
