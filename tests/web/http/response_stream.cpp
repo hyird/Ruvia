@@ -1830,6 +1830,17 @@ TEST(Ruvia, streamed_chunked_body_of_small_chunks_keeps_trailers_and_pipeline) {
     EXPECT_TRUE(response.ends_with("next"));
 }
 
+TEST(Ruvia, streamed_known_length_body_preserves_the_pipelined_request_after_continue) {
+    const auto response = exchange_raw_request(
+        "POST /server-small-chunk-body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\nprefix",
+        "tailGET /server-small-chunk-next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", true, false);
+    ASSERT_TRUE(response.starts_with("HTTP/1.1 200 "));
+    const auto body_at = response.find("\r\n\r\n");
+    ASSERT_NE(body_at, std::string::npos);
+    EXPECT_TRUE(std::string_view(response).substr(body_at + 4).starts_with("prefixtail;missingHTTP/1.1 200 "));
+    EXPECT_TRUE(response.ends_with("\r\n\r\nnext"));
+}
+
 TEST(Ruvia, buffered_routes_answer_a_pipelined_burst_in_order) {
     // One write carries every request, so each buffered-route response is
     // prepared while the next requests still sit behind it in the read buffer,
