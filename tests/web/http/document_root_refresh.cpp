@@ -25,6 +25,7 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/http_content_codec.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/router.h"
@@ -561,11 +562,11 @@ ruvia::task<void> setup_router_on_worker(const ruvia::worker_ref& worker, std::u
 }
 
 ruvia::task<void> start_router_server(ruvia::event_loop loop, std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router, std::uint16_t port) {
-    server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
-                                                            .request_stream_ = [&](ruvia::request_stream& stream) {
+    ruvia::http_server_callbacks callbacks;
+    callbacks.request_stream_ = [&standalone_router](ruvia::request_stream& stream) {
         return standalone_router->dispatch(stream);
-    },
-                                                        });
+    };
+    server = std::make_unique<ruvia::http_server>(loop, std::move(callbacks), ruvia::server_config{.compression_ = ruvia::compression_config{}});
     server->listen({.address_ = "127.0.0.1", .http_ = port});
     co_await server->start();
 }
@@ -582,15 +583,18 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
     const ruvia::test::scoped_temp_directory directory("ruvia-router-document-root");
     const auto root = directory.path() / "www";
     const auto asset = root / "asset.txt";
+    const std::string initial_body(4096, 'a');
+    const std::string updated_body(initial_body.size(), 'b');
     fs::create_directories(root);
     {
         std::ofstream output(asset, std::ios::binary | std::ios::trunc);
-        output << "initial-router-doc";
+        output << initial_body;
     }
 
     ruvia::document_root_publisher_options options;
     options.refresh_interval_ = std::chrono::milliseconds{0};
     options.static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}};
+    options.precompress_gzip_ = true;
     ruvia::document_root_publisher publisher(root, std::move(options));
 
     ruvia::event_loop_pool pool({.loop_count_ = 1});
@@ -607,13 +611,30 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
     std::unique_ptr<ruvia::http_server> server;
     loop.submit(document_root_refresh_test::start_router_server(loop, server, standalone_router, endpoint.port())).take_value().take_value();
 
+    const auto exchange_asset = [&](std::string_view encoding) {
+        std::string request = "GET /asset.txt HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAccept-Encoding: ";
+        request.append(encoding).append("\r\n\r\n");
+        return ruvia::test::exchange(io, endpoint, request);
+    };
+    const auto expect_gzip = [&](std::string_view expected) {
+        const auto response = exchange_asset("gzip, identity;q=0");
+        ASSERT_TRUE(response.starts_with("HTTP/1.1 200")) << response.substr(0, response.find("\r\n"));
+        ASSERT_NE(response.find("\r\nContent-Encoding: gzip\r\n"), std::string::npos);
+        const auto header_end = response.find("\r\n\r\n");
+        ASSERT_NE(header_end, std::string::npos);
+        const auto decoded = ruvia::decode_http_content(ruvia::http_content_coding::gzip, std::string_view(response).substr(header_end + 4), {.max_decoded_bytes_ = expected.size()});
+        ASSERT_TRUE(decoded);
+        EXPECT_EQ(*decoded, expected);
+    };
+
     const auto ping = exchange(io, endpoint, "/api/ping");
     EXPECT_TRUE(ping.starts_with("HTTP/1.1 200"));
     EXPECT_TRUE(ping.ends_with("pong"));
 
-    const auto initial_resp = exchange(io, endpoint, "/asset.txt");
+    const auto initial_resp = exchange_asset("identity");
     EXPECT_TRUE(initial_resp.starts_with("HTTP/1.1 200"));
-    EXPECT_TRUE(initial_resp.ends_with("initial-router-doc"));
+    EXPECT_TRUE(initial_resp.ends_with(initial_body));
+    expect_gzip(initial_body);
 
     const auto missing = exchange(io, endpoint, "/missing.txt");
     EXPECT_TRUE(missing.starts_with("HTTP/1.1 404"));
@@ -622,18 +643,20 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
     {
         const auto staged = root / ".asset.txt.next";
         std::ofstream output(staged, std::ios::binary | std::ios::trunc);
-        output << "updated-on-demand-router-doc";
+        output << updated_body;
         output.close();
         fs::rename(staged, asset);
     }
-    const auto before_refresh = exchange(io, endpoint, "/asset.txt");
+    const auto before_refresh = exchange_asset("identity");
     EXPECT_TRUE(before_refresh.starts_with("HTTP/1.1 200"));
-    EXPECT_TRUE(before_refresh.ends_with("initial-router-doc"));
+    EXPECT_TRUE(before_refresh.ends_with(initial_body));
+    expect_gzip(initial_body);
 
     EXPECT_TRUE(publisher.refresh_now());
-    const auto after_refresh = exchange(io, endpoint, "/asset.txt");
+    const auto after_refresh = exchange_asset("identity");
     EXPECT_TRUE(after_refresh.starts_with("HTTP/1.1 200"));
-    EXPECT_TRUE(after_refresh.ends_with("updated-on-demand-router-doc"));
+    EXPECT_TRUE(after_refresh.ends_with(updated_body));
+    expect_gzip(updated_body);
 
     loop.submit(document_root_refresh_test::shutdown_router_server(server, standalone_router)).take_value().take_value();
     pool.request_stop();

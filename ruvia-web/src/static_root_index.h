@@ -443,11 +443,9 @@ public:
     [[nodiscard]] static lookup_result resolve(const static_root& root, std::string_view& relative, std::string& storage);
     [[nodiscard]] static std::uint64_t fingerprint(const static_root& root) noexcept;
     [[nodiscard]] static bool same_snapshot(const static_root& left, const static_root& right) noexcept;
-    static void install_precompressed_variants(static_root& root, const static_root* previous, const static_root_precompression_options& options);
-    // Reads eligible files into the snapshot, reusing `previous`'s bytes for
-    // entries whose indexed metadata is unchanged. A file that cannot be read
-    // as indexed stays file-backed and keeps its identity check.
-    static void install_resident_bodies(static_root& root, const static_root* previous, const static_root_resident_options& options);
+    // Prepare both representations before publication. Reuse previous bytes
+    // only for matching metadata; failed identity checks leave the file backed.
+    static void prepare_bodies(static_root& root, const static_root* previous, const static_root_resident_options& resident, const static_root_precompression_options& precompression);
     // The open of the entry's file for one response, run by the caller on the
     // blocking pool. `checked` also verifies the opened handle against the
     // indexed identity and size, for a response that sends none of its bytes

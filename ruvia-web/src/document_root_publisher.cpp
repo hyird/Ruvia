@@ -34,14 +34,9 @@ namespace {
     return root.empty() || root.is_absolute() ? root : std::filesystem::absolute(root);
 }
 
-void prepare_snapshot_bodies(static_root& root, const static_root* previous, const static_root_precompression_options& precompression, const static_root_resident_options& resident) {
-    static_root_access::install_resident_bodies(root, previous, resident);
-    static_root_access::install_precompressed_variants(root, previous, precompression);
-}
-
 [[nodiscard]] document_root_snapshot build_initial_snapshot(const std::filesystem::path& root, const static_root_config_storage& config, const static_root_precompression_options& precompression, const static_root_resident_options& resident) {
     auto initial = static_root_access::make(root, config);
-    prepare_snapshot_bodies(*initial, nullptr, precompression, resident);
+    static_root_access::prepare_bodies(*initial, nullptr, resident, precompression);
     return document_root_snapshot(std::move(initial));
 }
 
@@ -53,7 +48,7 @@ void prepare_snapshot_bodies(static_root& root, const static_root* previous, con
     if (stop.stop_requested()) {
         return {};
     }
-    prepare_snapshot_bodies(*candidate, &previous, precompression, resident);
+    static_root_access::prepare_bodies(*candidate, &previous, resident, precompression);
     return candidate;
 }
 

@@ -282,89 +282,75 @@ std::uint64_t detail::static_root_access::fingerprint(const static_root& root) n
     return root.state_->fingerprint_;
 }
 
-void detail::static_root_access::install_precompressed_variants(static_root& root, const static_root* previous, const static_root_precompression_options& options) {
-    if (!options.enabled()) {
-        return;
-    }
-    if (options.min_bytes_ == 0 || options.max_bytes_ < options.min_bytes_) {
-        throw std::invalid_argument("invalid static root precompression options");
-    }
+namespace {
 
-    auto& state_value = *root.state_;
-    const auto* previous_state = previous == nullptr ? nullptr : previous->state_.get();
-    const bool emit_response_validators = state_value.config_.response_validators_ == static_response_validator_policy::emit;
-
-    for (auto& entry : state_value.entries_) {
-        if (!entry.directly_servable_ || entry.size_ < options.min_bytes_ || entry.size_ > options.max_bytes_ || !is_http_media_type_compressible(entry.content_type_)) {
+void install_entry_variants(const detail::static_root_state& state, detail::static_root_entry& entry, const detail::static_root_entry* previous, const detail::static_root_precompression_options& options, bool emit_response_validators) {
+    std::optional<std::string> plain;
+    const std::string* plain_bytes = entry.resident_bytes_.get();
+    for (const auto& sidecar : detail::static_precompression_sidecars) {
+        const auto coding = sidecar.content_coding_;
+        if (!options.enabled(coding) || find_fresh_sidecar_entry(state, entry, sidecar.suffix_) != nullptr) {
             continue;
         }
-
-        const detail::static_root_entry* previous_entry = nullptr;
-        if (previous_state != nullptr) {
-            previous_entry = find_static_root_entry(previous_state->entries_, entry.relative_path_);
-            if (previous_entry != nullptr && !same_static_root_entry_metadata(entry, *previous_entry)) {
-                previous_entry = nullptr;
+        if (previous != nullptr) {
+            if (const auto* variant = find_memory_variant(*previous, coding)) {
+                share_memory_variant(entry, *variant);
+                continue;
             }
         }
-
-        std::optional<std::string> plain;
-        const std::string* plain_bytes = entry.resident_bytes_.get();
-        for (const auto& sidecar : detail::static_precompression_sidecars) {
-            const auto coding = sidecar.content_coding_;
-            if (!options.enabled(coding) || find_fresh_sidecar_entry(state_value, entry, sidecar.suffix_) != nullptr) {
-                continue;
+        if (plain_bytes == nullptr) {
+            plain = read_static_root_entry_bytes(state, entry);
+            if (!plain) {
+                entry.memory_variants_.clear();
+                return;
             }
-            if (previous_entry != nullptr) {
-                if (const auto* previous_variant = find_memory_variant(*previous_entry, coding); previous_variant != nullptr) {
-                    share_memory_variant(entry, *previous_variant);
-                    continue;
-                }
-            }
-            if (plain_bytes == nullptr) {
-                plain = read_static_root_entry_bytes(state_value, entry);
-                if (!plain.has_value()) {
-                    entry.memory_variants_.clear();
-                    break;
-                }
-                plain_bytes = &*plain;
-            }
-            if (plain_bytes->empty()) {
-                continue;
-            }
-            auto encoded = encode_http_content(coding, *plain_bytes, {.max_encoded_bytes_ = plain_bytes->size() - 1});
-            if (encoded.has_value()) {
-                store_precompressed_variant(entry, coding, std::move(*encoded), emit_response_validators);
-            }
+            plain_bytes = &*plain;
+        }
+        if (plain_bytes->empty()) {
+            continue;
+        }
+        auto encoded = encode_http_content(coding, *plain_bytes, {.max_encoded_bytes_ = plain_bytes->size() - 1});
+        if (encoded) {
+            store_precompressed_variant(entry, coding, std::move(*encoded), emit_response_validators);
         }
     }
 }
 
-void detail::static_root_access::install_resident_bodies(static_root& root, const static_root* previous, const static_root_resident_options& options) {
-    if (!options.enabled()) {
+}  // namespace
+
+void detail::static_root_access::prepare_bodies(static_root& root, const static_root* previous, const static_root_resident_options& resident, const static_root_precompression_options& precompression) {
+    const bool keep_resident = resident.enabled();
+    const bool prepare_compressed = precompression.enabled();
+    if (!keep_resident && !prepare_compressed) {
         return;
     }
-    auto& state_value = *root.state_;
+    auto& state = *root.state_;
     const auto* previous_state = previous == nullptr ? nullptr : previous->state_.get();
-    std::size_t used = 0;
-    for (auto& entry : state_value.entries_) {
-        if (entry.size_ > options.max_file_bytes_ || entry.size_ > options.budget_bytes_ - used) {
+    const bool emit_response_validators = state.config_.response_validators_ == static_response_validator_policy::emit;
+    auto remaining = resident.budget_bytes_;
+    for (auto& entry : state.entries_) {
+        const bool retain = keep_resident && entry.size_ <= resident.max_file_bytes_ && entry.size_ <= remaining;
+        const bool compress = prepare_compressed && entry.directly_servable_ && entry.size_ >= precompression.min_bytes_ && entry.size_ <= precompression.max_bytes_ && is_http_media_type_compressible(entry.content_type_);
+        if (!retain && !compress) {
             continue;
         }
-        const auto size = static_cast<std::size_t>(entry.size_);
-        if (previous_state != nullptr) {
-            const auto* previous_entry = find_static_root_entry(previous_state->entries_, entry.relative_path_);
-            if (previous_entry != nullptr && previous_entry->resident_bytes_ != nullptr && same_static_root_entry_metadata(entry, *previous_entry)) {
-                entry.resident_bytes_ = previous_entry->resident_bytes_;
-                used += size;
-                continue;
+
+        const auto* prior = previous_state != nullptr ? find_static_root_entry(previous_state->entries_, entry.relative_path_) : nullptr;
+        const auto* reusable = prior != nullptr && (compress || prior->resident_bytes_) && same_static_root_entry_metadata(entry, *prior) ? prior : nullptr;
+
+        if (retain) {
+            if (reusable != nullptr && reusable->resident_bytes_) {
+                entry.resident_bytes_ = reusable->resident_bytes_;
+            } else if (auto bytes = read_static_root_entry_bytes(state, entry)) {
+                entry.resident_bytes_ = std::make_shared<const std::string>(std::move(*bytes));
+            }
+            if (entry.resident_bytes_) {
+                remaining -= static_cast<std::size_t>(entry.size_);
             }
         }
-        auto bytes = read_static_root_entry_bytes(state_value, entry);
-        if (!bytes.has_value()) {
-            continue;
+        if (compress) {
+            install_entry_variants(state, entry, reusable, precompression, emit_response_validators);
         }
-        entry.resident_bytes_ = std::make_shared<const std::string>(std::move(*bytes));
-        used += size;
     }
 }
 
@@ -575,7 +561,7 @@ static_root::static_root(const std::filesystem::path& root, static_root_options 
         auto built = build_static_root_state(root, detail::store_validated_static_root_config(options));
         return std::unique_ptr<detail::static_root_state, state_deleter_type>(built.release());
     }()) {
-    detail::static_root_access::install_resident_bodies(*this, nullptr, {.max_file_bytes_ = options.resident_max_bytes_.value_or(0), .budget_bytes_ = options.resident_budget_bytes_.value_or(0)});
+    detail::static_root_access::prepare_bodies(*this, nullptr, {.max_file_bytes_ = options.resident_max_bytes_.value_or(0), .budget_bytes_ = options.resident_budget_bytes_.value_or(0)}, {});
 }
 
 static_root::~static_root() = default;
