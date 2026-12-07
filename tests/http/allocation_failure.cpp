@@ -711,6 +711,27 @@ TEST(Ruvia, multipart_range_slicer_can_retry_after_an_allocation_failure) {
     EXPECT_EQ(output, before + "b\r\n--parts\r\nContent-Type: text/plain\r\nContent-Range: bytes 4-5/6\r\n\r\nef\r\n--parts--\r\n");
 }
 
+TEST(Ruvia, multipart_range_slicer_reads_aliased_ranges_without_copying_the_chunk) {
+    std::string output(1024, 'x');
+    output[1] = 'a';
+    output[2] = 'b';
+    const auto length = output.size() + 1;
+    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=1-2,1023-1024", length);
+    ruvia::http_byte_range_slicer slicer(ranges, length, "", "parts");
+    std::string expected = output;
+    expected.append("--parts\r\nContent-Range: bytes 1-2/1025\r\n\r\nab\r\n--parts\r\nContent-Range: bytes 1023-1024/1025\r\n\r\nx");
+    expected.push_back('\0');
+    expected.append("\r\n--parts--\r\n");
+    output.reserve(expected.size());
+    const std::string_view chunk(output.data(), length);
+    {
+        const allocation_scope scope(0);
+        slicer.write(chunk, output);
+    }
+    EXPECT_EQ(output, expected);
+    EXPECT_TRUE(slicer.complete());
+}
+
 TEST(Ruvia, sse_append_reuses_storage_that_fits_the_normalized_data_lines) {
     constexpr std::string_view data_line = "data: \n";
     std::string output = ": prior block\n\n";

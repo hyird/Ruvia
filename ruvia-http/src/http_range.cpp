@@ -492,20 +492,20 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
     if (chunk_offset > needed_offset) {
         throw std::invalid_argument("HTTP byte-range slicer chunk skipped over required range bytes");
     }
-    const std::uint64_t chunk_end = chunk_offset + chunk.size();
+    const auto chunk_size = chunk.size();
+    const std::uint64_t chunk_end = chunk_offset + chunk_size;
     if (chunk_end <= needed_offset) {
         current_offset_ = chunk_end;
         return;
     }
 
     const bool is_multipart = total_ranges > 1;
-    // Multipart framing can overwrite the terminator or invalidate the source
-    // before its next slice. The single-range append handles overlap directly.
-    std::optional<std::string> chunk_copy;
-    if (is_multipart && detail::http_text_aliases_string(chunk, output)) {
-        chunk = chunk_copy.emplace(chunk);
-    }
     const auto output_size = output.size();
+    // Appending can move the original prefix or replace its terminator.
+    // Keep an offset into that prefix and emit its original NUL separately.
+    const auto source_offset = is_multipart && detail::address_within_closed_range(chunk.data(), output.data(), output_size)
+        ? std::optional(static_cast<std::size_t>(chunk.data() - output.data()))
+        : std::nullopt;
     auto index = range_index_;
     auto progress = range_progress_;
     try {
@@ -519,12 +519,18 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
                 append_range_part_head(output, boundary_, media_type_, range, representation_length_);
             }
             const auto slice_start = static_cast<std::size_t>(next_needed - chunk_offset);
-            const auto copy_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(range.length_ - progress, chunk.size() - slice_start));
-            const auto slice = chunk.substr(slice_start, copy_bytes);
-            if (is_multipart) {
-                output.append(slice);
+            const auto copy_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(range.length_ - progress, chunk_size - slice_start));
+            if (source_offset) {
+                const auto start = *source_offset + slice_start;
+                const auto prefix_bytes = (std::min)(copy_bytes, output_size - start);
+                output.append(output, start, prefix_bytes);
+                if (prefix_bytes != copy_bytes) {
+                    output.push_back('\0');
+                }
+            } else if (is_multipart) {
+                output.append(chunk.substr(slice_start, copy_bytes));
             } else {
-                detail::append_http_text(output, slice);
+                detail::append_http_text(output, chunk.substr(slice_start, copy_bytes));
             }
             progress += copy_bytes;
             if (progress != range.length_) {
