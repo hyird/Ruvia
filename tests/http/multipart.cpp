@@ -204,11 +204,14 @@ TEST(Ruvia, multipart_disposition_decodes_quoted_pairs_across_chunks) {
         "--form\r\n"
         R"(Content-Disposition: form-data; name="note\\\";\;label")"
         "\r\n\r\n\r\n"
+        "--form\r\n"
+        R"(Content-Disposition: form-data; name=" plain ;name "; filename=" annual report.txt ")"
+        "\r\n\r\nlast\r\n"
         "--form--\r\n";
-    constexpr std::array<std::string_view, 3> names{R"(upload";set)", R"(empty\upload)", R"(note\";;label)"};
-    constexpr std::array<std::string_view, 3> filenames{R"(draft\";v;2.txt)", "", ""};
-    constexpr std::array<std::string_view, 3> bodies{"sample contents for the uploaded file", "", ""};
-    constexpr std::array has_filename{true, true, false};
+    constexpr std::array<std::string_view, 4> names{R"(upload";set)", R"(empty\upload)", R"(note\";;label)", " plain ;name "};
+    constexpr std::array<std::string_view, 4> filenames{R"(draft\";v;2.txt)", "", "", " annual report.txt "};
+    constexpr std::array<std::string_view, 4> bodies{"sample contents for the uploaded file", "", "", "last"};
+    constexpr std::array has_filename{true, true, false, true};
     const auto check_metadata = [&](const auto& part, std::size_t index) {
         EXPECT_EQ(part.name(), names[index]);
         EXPECT_EQ(part.filename(), filenames[index]);
