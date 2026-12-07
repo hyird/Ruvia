@@ -13,7 +13,6 @@
 #include "http_field_validation.h"
 #include "http_message_access.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/http_date.h"
 #include "ruvia/http_request.h"
 
 namespace ruvia {
@@ -92,11 +91,11 @@ http_etag_preconditions get_http_etag_preconditions(const http_header_range_view
 namespace {
 
 std::optional<bool> modified_at_or_before(std::string_view header_value, std::time_t modified_seconds, std::optional<std::time_t> rfc850_reference) noexcept {
-    const auto date = parse_http_date(header_value, rfc850_reference);
+    const auto date = detail::parse_http_date_fields(header_value, rfc850_reference);
     if (!date) {
         return std::nullopt;
     }
-    return modified_seconds < *date || (modified_seconds == *date && !detail::http_date_uses_leap_second(header_value));
+    return modified_seconds < date->seconds_ || (modified_seconds == date->seconds_ && !date->leap_second_);
 }
 
 }  // namespace
@@ -120,8 +119,8 @@ bool http_if_range_allows(std::string_view header_value, std::string_view etag, 
     if (!date_validator_strong || !modified_seconds) {
         return false;
     }
-    const auto date = parse_http_date(value, rfc850_reference);
-    return date.has_value() && *modified_seconds == *date && !detail::http_date_uses_leap_second(value);
+    const auto date = detail::parse_http_date_fields(value, rfc850_reference);
+    return date && *modified_seconds == date->seconds_ && !date->leap_second_;
 }
 
 bool is_valid_http_entity_tag(std::string_view value) noexcept {

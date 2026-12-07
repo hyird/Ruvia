@@ -124,7 +124,14 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     });
 }
 
-[[nodiscard]] std::optional<std::time_t> parse_imf_fixdate(std::string_view value, bool ignore_case) noexcept {
+[[nodiscard]] std::optional<detail::parsed_http_date> make_parsed_http_date(int year, int month, int day, int hour, int minute, int second) noexcept {
+    if (const auto seconds = detail::http_civil_to_time_t(year, month, day, hour, minute, second)) {
+        return detail::parsed_http_date{.seconds_ = *seconds, .leap_second_ = second == 60};
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<detail::parsed_http_date> parse_imf_fixdate(std::string_view value, bool ignore_case) noexcept {
     if (!is_short_weekday(value.substr(0, 3), ignore_case) || value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' || !http_date_text_equals(value.substr(26, 3), "GMT", ignore_case)) {
         return std::nullopt;
     }
@@ -137,10 +144,10 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (!detail::parse_fixed_digits(value, 5, 2, day) || month == 0 || !detail::parse_fixed_digits(value, 12, 4, year) || !detail::parse_fixed_digits(value, 17, 2, hour) || !detail::parse_fixed_digits(value, 20, 2, minute) || !detail::parse_fixed_digits(value, 23, 2, second)) {
         return std::nullopt;
     }
-    return detail::http_civil_to_time_t(year, month, day, hour, minute, second);
+    return make_parsed_http_date(year, month, day, hour, minute, second);
 }
 
-[[nodiscard]] std::optional<std::time_t> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
+[[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
     if (value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[13] != ':' || value[16] != ':' || value[19] != ' ' || !is_short_weekday(value.substr(0, 3), ignore_case)) {
         return std::nullopt;
     }
@@ -155,10 +162,10 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (month == 0 || !detail::parse_fixed_digits(value, padded_day ? 9 : 8, padded_day ? 1 : 2, day) || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second) || !detail::parse_fixed_digits(value, 20, 4, year)) {
         return std::nullopt;
     }
-    return detail::http_civil_to_time_t(year, month, day, hour, minute, second);
+    return make_parsed_http_date(year, month, day, hour, minute, second);
 }
 
-[[nodiscard]] std::optional<std::time_t> parse_rfc850_date(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
+[[nodiscard]] std::optional<detail::parsed_http_date> parse_rfc850_date(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
     constexpr std::string_view separator = ", ";
     constexpr std::size_t tail_size = separator.size() + 22;  // ", DD-Mon-YY HH:MM:SS GMT"
     if (!rfc850_reference || value.size() <= tail_size) {
@@ -203,21 +210,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (short_year == 0 && month == 2 && day == 29) {
         year -= year % 400;
     }
-    return detail::http_civil_to_time_t(year, month, day, hour, minute, second);
-}
-
-[[nodiscard]] std::optional<std::time_t> parse_http_date_impl(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
-    value = http_trim_ows(value);
-    // RFC 9110 §5.6.7: the full weekday makes RFC 850 dates longer
-    // than either fixed-width format.
-    switch (value.size()) {
-        case http_imf_fixdate_size:
-            return parse_imf_fixdate(value, ignore_case);
-        case 24:  // asctime-date, including its day padding.
-            return parse_asctime_date(value, ignore_case);
-        default:
-            return parse_rfc850_date(value, ignore_case, rfc850_reference);
-    }
+    return make_parsed_http_date(year, month, day, hour, minute, second);
 }
 
 // Allocation-free wire value; an unrepresentable date must not be truncated or
@@ -277,12 +270,26 @@ std::optional<std::array<char, http_imf_fixdate_size>> detail::format_cookie_exp
     return format_utc_wire_date(value, detail::utc_year_start(1601));
 }
 
-std::optional<std::time_t> parse_http_date(std::string_view value, std::optional<std::time_t> rfc850_reference) noexcept {
-    return parse_http_date_impl(value, false, rfc850_reference);
+std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing) noexcept {
+    const bool ignore_case = casing == http_date_case::ascii_insensitive;
+    value = http_trim_ows(value);
+    // RFC 9110 §5.6.7: the full weekday makes RFC 850 dates longer
+    // than either fixed-width format.
+    switch (value.size()) {
+        case http_imf_fixdate_size:
+            return parse_imf_fixdate(value, ignore_case);
+        case 24:  // asctime-date, including its day padding.
+            return parse_asctime_date(value, ignore_case);
+        default:
+            return parse_rfc850_date(value, ignore_case, rfc850_reference);
+    }
 }
 
-std::optional<std::time_t> detail::parse_http_cache_date(std::string_view value, std::optional<std::time_t> rfc850_reference) noexcept {
-    return parse_http_date_impl(value, true, rfc850_reference);
+std::optional<std::time_t> parse_http_date(std::string_view value, std::optional<std::time_t> rfc850_reference) noexcept {
+    if (const auto date = detail::parse_http_date_fields(value, rfc850_reference)) {
+        return date->seconds_;
+    }
+    return std::nullopt;
 }
 
 std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_utc(std::string_view value) noexcept {

@@ -21,14 +21,21 @@ inline constexpr std::array<std::string_view, 12> http_month_names{"Jan", "Feb",
 // section 5.1.1 allows years as early as 1601.
 [[nodiscard]] std::optional<std::array<char, http_imf_fixdate_size>> format_cookie_expires(std::time_t value) noexcept;
 
-// The three accepted HTTP-date grammars delimit the second with a space.
-// Compare this bit only after validation: time_t normalizes :60 into :00.
-[[nodiscard]] constexpr bool http_date_uses_leap_second(std::string_view parsed_date) noexcept {
-    return parsed_date.find(":60 ") != std::string_view::npos;
-}
+struct parsed_http_date final {
+    // time_t normalizes :60 into the following minute; keep its wire identity.
+    std::time_t seconds_;
+    bool leap_second_;
+
+    friend bool operator==(const parsed_http_date&, const parsed_http_date&) = default;
+};
+
+enum class http_date_case : bool {
+    exact,
+    ascii_insensitive,
+};
 
 // Cache freshness accepts ASCII case variations (RFC 9111 section 4.2).
-[[nodiscard]] std::optional<std::time_t> parse_http_cache_date(std::string_view value, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
+[[nodiscard]] std::optional<parsed_http_date> parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing = http_date_case::exact) noexcept;
 
 // Wire width of a generated "Date: <IMF-fixdate>\r\n" header field line.
 inline constexpr std::size_t http_date_header_line_size = 6 + http_imf_fixdate_size + 2;

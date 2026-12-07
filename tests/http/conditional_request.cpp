@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include "ruvia/http_date.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
@@ -204,6 +205,12 @@ TEST(RuviaHttpPublicApi, conditional_dates_distinguish_leap_second_from_midnight
         const auto request = ruvia::make_http_request("GET", "/", headers, {}).value();
         const auto plan = ruvia::plan_http_representation_response(request, representation, options);
         EXPECT_EQ(plan.status(), status);
+    }
+
+    for (const auto date : {"Saturday, 31-Dec-16 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"}) {
+        SCOPED_TRACE(date);
+        ASSERT_EQ(ruvia::parse_http_date(date, representation.last_modified_), representation.last_modified_);
+        EXPECT_FALSE(ruvia::http_if_range_allows(date, {}, representation.last_modified_, true, representation.last_modified_));
     }
 }
 

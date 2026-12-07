@@ -899,27 +899,25 @@ std::optional<std::uint64_t> parse_http_age(std::string_view field_value) noexce
 }
 
 std::uint64_t compute_http_cache_age(const http_header_range_view& response_headers, std::time_t request_time, std::time_t response_time, std::time_t now) noexcept {
-    std::optional<std::time_t> date_value;
+    std::optional<detail::parsed_http_date> date;
     std::optional<std::uint64_t> age_value;
     bool age_seen = false;
-    bool date_at_leap_second = false;
     for (const auto field : response_headers) {
-        if (!date_value.has_value() && http_ascii_equals_ignore_case(field.name(), "Date")) {
-            date_value = detail::parse_http_cache_date(field.value(), response_time);
-            date_at_leap_second = date_value && detail::http_date_uses_leap_second(field.value());
+        if (!date && http_ascii_equals_ignore_case(field.name(), "Date")) {
+            date = detail::parse_http_date_fields(field.value(), response_time, detail::http_date_case::ascii_insensitive);
         } else if (!age_seen && http_ascii_equals_ignore_case(field.name(), "Age")) {
             age_seen = true;
             age_value = parse_http_age(field.value());
         }
     }
-    if (date_at_leap_second && response_time >= *date_value) {
+    if (date && date->leap_second_ && response_time >= date->seconds_) {
         // An explicit :60 is one second before its normalized time_t.
         // Apply that second only to the age inferred from Date (RFC 9111 §4.2.3).
-        const auto date_age = compute_http_cache_age(date_value, std::nullopt, response_time, response_time, now);
+        const auto date_age = compute_http_cache_age(date->seconds_, std::nullopt, response_time, response_time, now);
         const auto corrected_age = compute_http_cache_age(std::nullopt, age_value, request_time, response_time, now);
         return (std::max)(saturating_add(date_age, std::uint64_t{1}), corrected_age);
     }
-    return compute_http_cache_age(date_value, age_value, request_time, response_time, now);
+    return compute_http_cache_age(date ? std::optional(date->seconds_) : std::nullopt, age_value, request_time, response_time, now);
 }
 
 namespace {
@@ -1043,16 +1041,16 @@ struct cache_validator_fields final {
     }
 };
 
-[[nodiscard]] bool is_strong_cache_last_modified(const cache_validator_fields& fields, std::time_t modified, bool modified_at_leap_second, std::optional<std::time_t> rfc850_reference) noexcept {
+[[nodiscard]] bool is_strong_cache_last_modified(const cache_validator_fields& fields, const detail::parsed_http_date& modified, std::optional<std::time_t> rfc850_reference) noexcept {
     if (fields.date_.status_ != unique_lookup_status::found) {
         return false;
     }
-    const auto date = detail::parse_http_cache_date(fields.date_.value_, rfc850_reference);
+    const auto date = detail::parse_http_date_fields(fields.date_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
     // The date parser represents :60 as the next midnight. The encoded
     // interval from that leap second to a later Date is one second short.
-    const auto minimum_encoded_interval = modified_at_leap_second ? 59U : 60U;
-    return date && *date >= modified &&
-        static_cast<std::uint64_t>(*date) - static_cast<std::uint64_t>(modified) >= minimum_encoded_interval;
+    const auto minimum_encoded_interval = modified.leap_second_ ? 59U : 60U;
+    return date && date->seconds_ >= modified.seconds_ &&
+        static_cast<std::uint64_t>(date->seconds_) - static_cast<std::uint64_t>(modified.seconds_) >= minimum_encoded_interval;
 }
 
 // Every name the replacement lines carry is retired from the stored block, then
@@ -1116,14 +1114,13 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
         return http_cache_validator_match::none;
     }
     if (validating.modified_.status_ == unique_lookup_status::found) {
-        const auto modified = detail::parse_http_cache_date(cached.modified_.value_, rfc850_reference);
-        const auto validated = detail::parse_http_cache_date(validating.modified_.value_, rfc850_reference);
-        const bool modified_at_leap_second = detail::http_date_uses_leap_second(cached.modified_.value_);
-        if (!modified || !validated || *modified != *validated || modified_at_leap_second != detail::http_date_uses_leap_second(validating.modified_.value_)) {
+        const auto modified = detail::parse_http_date_fields(cached.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
+        const auto validated = detail::parse_http_date_fields(validating.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
+        if (!modified || !validated || *modified != *validated) {
             return http_cache_validator_match::none;
         }
-        const bool strong = is_strong_cache_last_modified(cached, *modified, modified_at_leap_second, rfc850_reference);
-        if (introducing_etag && (!strong || !is_strong_cache_last_modified(validating, *validated, modified_at_leap_second, rfc850_reference))) {
+        const bool strong = is_strong_cache_last_modified(cached, *modified, rfc850_reference);
+        if (introducing_etag && (!strong || !is_strong_cache_last_modified(validating, *validated, rfc850_reference))) {
             return http_cache_validator_match::none;
         }
         return strong ? http_cache_validator_match::strong : http_cache_validator_match::weak;
