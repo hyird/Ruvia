@@ -181,28 +181,30 @@ task<bool> response_file_source::fill_offloaded(std::size_t bytes, bool complete
     co_return settle_read();
 }
 
-task<bool> response_file_source::open_first() {
+std::variant<bool, task<bool>> response_file_source::open_first() {
     if (first_file_opened_) {
-        co_return !failure_;
+        return !failure_;
     }
     first_file_opened_ = true;
     for (auto index = next_segment_; index < segment_count_; ++index) {
         if (const auto segment = response_.body_segment(index); segment.file_) {
             select_file(*segment.file_);
-            auto filled = fill(0, segment.file_->length() == 0);
-            const auto* ready = std::get_if<bool>(&filled);
-            co_return ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(filled));
+            return fill(0, segment.file_->length() == 0);
         }
     }
-    co_return true;
+    return true;
 }
 
 task<response_body_chunk> response_file_source::next(std::size_t max_bytes) {
     // A body that opens with in-memory bytes (a multipart boundary) still has
     // its first file range validated before anything is yielded. A body that
     // opens with a file validates it on the read that yields its first chunk.
-    if (!first_file_opened_ && next_segment_ < segment_count_ && !response_.body_segment(next_segment_).file_ && !(co_await open_first())) {
-        co_return response_body_chunk::failed();
+    if (!first_file_opened_ && next_segment_ < segment_count_ && !response_.body_segment(next_segment_).file_) {
+        auto opened = open_first();
+        const auto* ready = std::get_if<bool>(&opened);
+        if (!(ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(opened)))) {
+            co_return response_body_chunk::failed();
+        }
     }
     first_file_opened_ = true;
     for (;;) {

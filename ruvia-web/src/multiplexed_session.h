@@ -16,6 +16,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <asio/cancellation_signal.hpp>
@@ -842,7 +843,9 @@ public:
             if (!held) {
                 co_return multiplexed_buffered_response_write_result{};
             }
-            opened = co_await source->open_first();
+            auto first = source->open_first();
+            const auto* ready = std::get_if<bool>(&first);
+            opened = ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(first));
         }
         if (stream_ended()) {
             co_return multiplexed_buffered_response_write_result{};

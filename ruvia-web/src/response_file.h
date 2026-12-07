@@ -682,10 +682,10 @@ public:
     response_file_source(response_file_source&&) = delete;
     response_file_source& operator=(response_file_source&&) = delete;
 
-    // Opens and validates the first file range without reading it or
-    // allocating a read buffer: one pool round trip that lets a transport
-    // commit its head before any flow-control credit exists. Idempotent.
-    [[nodiscard]] task<bool> open_first();
+    // Validates the first file range without reading any payload bytes, so a
+    // transport can commit its head before acquiring flow-control credit.
+    // Starts once; an unsettled result must be awaited before using the source.
+    [[nodiscard]] std::variant<bool, task<bool>> open_first();
 
     // Yields the body in order: in-memory segments as borrowed views, file
     // ranges as read-ahead buffers of at most `max_bytes` (nonzero). `failed`
