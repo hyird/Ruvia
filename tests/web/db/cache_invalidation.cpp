@@ -1057,7 +1057,9 @@ TEST(Ruvia, db_query_result_cache_supports_custom_query_cache_store) {
         EXPECT_EQ(co_await read_many(executor), std::vector<std::string>({std::string("after-clear")}));
         EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{2});
 
-        // Concurrent misses coalesce into one database query through the map-backed fills_ table.
+        // Concurrent misses still share a database result when the store cannot retain it.
+        store->set_max_entry_bytes(std::size_t{0});
+        const auto sets_before_coalescing = store->set_count_;
         const auto gets_before = store->get_count_;
         std::array<query_cache_test::read_outcome, 3> outcomes;
         ruvia::task_scope readers(connected.worker());
@@ -1074,6 +1076,7 @@ TEST(Ruvia, db_query_result_cache_supports_custom_query_cache_store) {
             EXPECT_EQ(outcome.value_, "coalesced");
         }
         EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{3});
+        EXPECT_EQ(store->set_count_, sets_before_coalescing);
 
         // accepts_entry_size() returning false skips storing the oversized entry.
         // Second read_sql_cached prepares the statement (parse #4); third reuses it.

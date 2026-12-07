@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "db_config_storage.h"
@@ -121,10 +122,10 @@ private:
     // its encoded result, or for its end without one, and then look again.
     // Shared, so a waiter still reads it after the leader's frame is gone.
     struct fill final {
-        explicit fill(std::string_view key) :
-            key_(key) {}
+        explicit fill(std::string key) :
+            key_(std::move(key)) {}
 
-        std::string key_;
+        const std::string key_;
         // Signals the published result, or completion without one.
         stop_source done_;
         shared_cache_bytes_ptr result_;

@@ -734,7 +734,7 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         }
     }
 
-    auto listed = std::make_shared<fill>(key);
+    auto listed = std::make_shared<fill>(std::move(key));
     fills_.emplace(std::string_view(listed->key_), listed);
     fill_lead lead(*this, std::move(listed));
     if (deadline.expired()) {
@@ -762,29 +762,28 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
     if (!write_to_store && !publish_waiters) {
         co_return rows;
     }
-    std::string encoded_bytes;
-    encoded_bytes.reserve(entry_size.size_);
-    encode_db_cache_rows(rows, encoded_bytes);
-    std::string waiter_bytes;
-    if (publish_waiters && write_to_store) {
-        waiter_bytes = encoded_bytes;
-    }
     std::optional<task<void>> write;
-    if (write_to_store) {
-        try {
-            // The store task owns key and value before returning the cold operation.
-            write.emplace(store_->set(std::move(key), std::move(encoded_bytes), duration - elapsed, remaining_cache_options(options, deadline)));
-        } catch (...) {
-            rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
+    {
+        std::string encoded_bytes;
+        encoded_bytes.reserve(entry_size.size_);
+        encode_db_cache_rows(rows, encoded_bytes);
+        std::string waiter_bytes;
+        if (publish_waiters && write_to_store) {
+            waiter_bytes = encoded_bytes;
+        }
+        if (write_to_store) {
+            try {
+                // Only a queued store write needs its own copy of the key.
+                write.emplace(store_->set(filled.key_, std::move(encoded_bytes), duration - elapsed, remaining_cache_options(options, deadline)));
+            } catch (...) {
+                rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
+            }
+        }
+        // Waiters can read the result without waiting for the cache write.
+        if (publish_waiters) {
+            filled.result_.reset(std::make_unique<shared_cache_bytes>(write_to_store ? std::move(waiter_bytes) : std::move(encoded_bytes)).release());
         }
     }
-    // Waiters can read the result without waiting for the cache write.
-    if (publish_waiters) {
-        filled.result_.reset(std::make_unique<shared_cache_bytes>(write_to_store ? std::move(waiter_bytes) : std::move(encoded_bytes)).release());
-    }
-    std::string().swap(waiter_bytes);
-    std::string().swap(encoded_bytes);
-    std::string().swap(key);
     if (write.has_value()) {
         filled.writing_ = true;
         if (filled.result_) {
