@@ -73,24 +73,7 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     }
     // The server's script cache was flushed or never loaded this script:
     // EVAL runs the body and caches it under the same digest for later calls.
-    const auto header_end = call.evalsha_wire_.find('\n');
-    if (header_end == std::string::npos || call.args_tail_offset_ > call.evalsha_wire_.size()) {
-        throw std::invalid_argument("invalid encoded Redis script call");
-    }
-    const auto header = std::string_view(call.evalsha_wire_).substr(0, header_end + 1);
-    const auto tail = std::string_view(call.evalsha_wire_).substr(call.args_tail_offset_);
-    const auto body = script.body();
-    std::size_t wire_size = header.size();
-    add_resp_serialized_size(wire_size, resp_bulk_serialized_size(4));
-    add_resp_serialized_size(wire_size, resp_bulk_serialized_size(body.size()));
-    add_resp_serialized_size(wire_size, tail.size());
-
-    std::string eval_wire;
-    eval_wire.reserve(wire_size);
-    eval_wire.append(header);
-    append_resp_bulk(eval_wire, "EVAL");
-    append_resp_bulk(eval_wire, body);
-    eval_wire.append(tail);
+    auto eval_wire = encode_redis_eval_fallback(call, script);
     std::string{}.swap(call.evalsha_wire_);
     co_return co_await pool.execute_wire(std::move(eval_wire), deadline, std::move(options.stop_token_));
 }

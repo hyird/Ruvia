@@ -456,7 +456,7 @@ TEST(Ruvia, redis_cached_script_owns_source_keys_and_arguments_before_starting) 
                 const std::string owned_key(key);
                 const std::string owned_argument(argument);
                 const std::array<std::string_view, 1> keys{owned_key};
-                const std::array<std::string_view, 1> args{owned_argument};
+                const std::array<std::string_view, 6> args{owned_argument, "", "c\r\nd", "3", "4", "5"};
                 return connected.redis().eval_script(script, keys, args);
             }();
             const auto result = co_await std::move(operation);
@@ -464,9 +464,9 @@ TEST(Ruvia, redis_cached_script_owns_source_keys_and_arguments_before_starting) 
         });
         const auto& commands = server.commands();
         ASSERT_EQ(commands.size(), cached ? 1U : 2U);
-        EXPECT_EQ(commands[0], (std::vector<std::string>{"EVALSHA", sha1_hex(source), "1", key, argument}));
+        EXPECT_EQ(commands[0], (std::vector<std::string>{"EVALSHA", sha1_hex(source), "1", key, argument, "", "c\r\nd", "3", "4", "5"}));
         if (!cached) {
-            EXPECT_EQ(commands[1], (std::vector<std::string>{"EVAL", source, "1", key, argument}));
+            EXPECT_EQ(commands[1], (std::vector<std::string>{"EVAL", source, "1", key, argument, "", "c\r\nd", "3", "4", "5"}));
         }
     }
 }

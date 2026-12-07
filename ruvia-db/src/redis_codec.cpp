@@ -29,6 +29,14 @@ namespace ruvia::detail {
 
 namespace {
 
+constexpr std::string_view evalsha_command = "EVALSHA";
+
+[[nodiscard]] std::size_t evalsha_fields_size(std::size_t digest_bytes) {
+    auto size = resp_bulk_serialized_size(evalsha_command.size());
+    add_resp_serialized_size(size, resp_bulk_serialized_size(digest_bytes));
+    return size;
+}
+
 [[nodiscard]] std::size_t resp_decimal_size(std::size_t value) {
     if (value > (std::numeric_limits<std::uint64_t>::max)()) {
         throw std::length_error("redis RESP length is too large");
@@ -140,19 +148,37 @@ void append_resp_bulk(std::string& output, std::string_view arg) {
 }
 
 redis_encoded_script_call begin_redis_evalsha(std::string_view sha1, redis_evalsha_layout layout) {
-    constexpr std::string_view command = "EVALSHA";
     auto size = resp_header_serialized_size(layout.argument_count_);
-    add_resp_serialized_size(size, resp_bulk_serialized_size(command.size()));
-    add_resp_serialized_size(size, resp_bulk_serialized_size(sha1.size()));
+    add_resp_serialized_size(size, evalsha_fields_size(sha1.size()));
     add_resp_serialized_size(size, layout.tail_capacity_);
 
     redis_encoded_script_call call;
     call.evalsha_wire_.reserve(size);
     append_resp_header(call.evalsha_wire_, layout.argument_count_);
-    append_resp_bulk(call.evalsha_wire_, command);
+    append_resp_bulk(call.evalsha_wire_, evalsha_command);
     append_resp_bulk(call.evalsha_wire_, sha1);
     call.args_tail_offset_ = call.evalsha_wire_.size();
     return call;
+}
+
+std::string encode_redis_eval_fallback(const redis_encoded_script_call& call, const redis_script& script) {
+    constexpr std::string_view command = "EVAL";
+    const std::string_view wire = call.evalsha_wire_;
+    const auto header = wire.substr(0, call.args_tail_offset_ - evalsha_fields_size(script.sha1().size()));
+    const auto tail = wire.substr(call.args_tail_offset_);
+    const auto body = script.body();
+    auto size = header.size();
+    add_resp_serialized_size(size, resp_bulk_serialized_size(command.size()));
+    add_resp_serialized_size(size, resp_bulk_serialized_size(body.size()));
+    add_resp_serialized_size(size, tail.size());
+
+    std::string output;
+    output.reserve(size);
+    output.append(header);
+    append_resp_bulk(output, command);
+    append_resp_bulk(output, body);
+    output.append(tail);
+    return output;
 }
 
 void serialize_resp_command(std::string& output, std::span<const std::string_view> args) {
