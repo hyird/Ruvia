@@ -341,21 +341,6 @@ void append_migration_id(std::vector<std::string>& ids, std::string_view id) {
     return std::runtime_error(message.c_str());
 }
 
-// A migration is identified by its id for the rest of a schema's life, so
-// editing one that has already run changes nothing: the id is on record and the
-// new text is skipped, silently, on every machine that already migrated. The
-// digest of the text is recorded alongside the id so that edit is reported
-// instead.
-//
-// SHA-256, lowercase hex. This is drift detection, not a security boundary --
-// nobody is choosing migration text to collide with -- but a digest with no
-// known collisions costs nothing here and leaves no judgement call.
-[[nodiscard]] std::string migration_checksum(std::string_view sql) {
-    std::string hex;
-    append_lower_hex(hex, sha256_of(sql));
-    return hex;
-}
-
 }  // namespace
 
 class detail::db_migration_runner final {
@@ -501,23 +486,25 @@ private:
         }
 
         const auto find_sql = build_find_migration_sql(options.table_, driver);
-        std::vector<std::string> pending_checksums;
+        // Keep raw digests until comparison or insert into the existing hex history.
+        std::vector<sha256_digest> pending_digests;
+        std::array<char, 2 * sha256_digest_size> checksum_text;
         for (const auto& migration : migrations) {
-            auto checksum = migration_checksum(migration.sql());
+            const auto digest = sha256_of(migration.sql());
             std::array<db_value, 1> find_params{db_value{migration.id()}};
             const auto existing = co_await executor.query(find_sql, std::span<const db_value>(find_params));
             if (existing.empty()) {
-                if (pending_checksums.empty()) {
-                    pending_checksums.reserve(migrations.size() - report.skipped_.size());
+                if (pending_digests.empty()) {
+                    pending_digests.reserve(migrations.size() - report.skipped_.size());
                 }
-                pending_checksums.push_back(std::move(checksum));
+                pending_digests.push_back(digest);
                 continue;
             }
             const auto value = db_result_access::single_field(existing).value();
-            if (!value || *value != std::string_view(checksum)) {
+            if (!value || *value != encode_lower_hex(checksum_text, digest)) {
                 throw migration_drift(migration.id());
             }
-            if (!pending_checksums.empty()) {
+            if (!pending_digests.empty()) {
                 std::string message("database migration '");
                 message.append(migrations[report.skipped_.size()].id());
                 message.append("' precedes already-applied migration '");
@@ -534,7 +521,7 @@ private:
         if (db_result_access::single_field(history_count).as<std::uint64_t>() != report.skipped_.size()) {
             throw std::runtime_error("database migration plan omits already-applied migrations; migrations are append-only");
         }
-        if (pending_checksums.empty()) {
+        if (pending_digests.empty()) {
             co_return;
         }
 
@@ -542,7 +529,7 @@ private:
         const auto pending = migrations.subspan(report.skipped_.size());
         for (std::size_t index = 0; index < pending.size(); ++index) {
             const auto& migration = pending[index];
-            std::array<db_value, 2> insert_params{db_value{migration.id()}, db_value{std::string_view(pending_checksums[index])}};
+            std::array<db_value, 2> insert_params{db_value{migration.id()}, db_value{encode_lower_hex(checksum_text, pending_digests[index])}};
             // On PostgreSQL the statement and the row recording it commit
             // together, so an interruption between them cannot leave the schema
             // changed and unrecorded. MariaDB commits DDL implicitly, so there
