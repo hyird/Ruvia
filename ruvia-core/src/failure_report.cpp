@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <mutex>
@@ -104,21 +105,41 @@ constexpr auto window = std::chrono::seconds(1);
 
 std::atomic<unhandled_failure_sink> g_unhandled_failure_sink{nullptr};
 
+using occurrence_suffix_buffer = std::array<char, 32>;
+
+[[nodiscard]] std::string_view format_occurrence_suffix(occurrence_suffix_buffer& buffer, std::size_t occurrences) noexcept {
+    if (occurrences <= 1) {
+        return {};
+    }
+    const int length = std::snprintf(buffer.data(), buffer.size(), " (x%zu)", occurrences);
+    if (length <= 0 || static_cast<std::size_t>(length) >= buffer.size()) {
+        return {};
+    }
+    return {buffer.data(), static_cast<std::size_t>(length)};
+}
+
 void invoke_sink(unhandled_failure_sink sink, std::string_view context_value, std::string_view detail, std::size_t occurrences) noexcept {
-    if (occurrences > 1) {
-        std::array<char, 32> suffix{};
-        const int length = std::snprintf(suffix.data(), suffix.size(), " (x%zu)", occurrences);
-        if (length > 0 && static_cast<std::size_t>(length) < suffix.size()) {
-            try {
-                std::string combined;
-                combined.reserve(detail.size() + static_cast<std::size_t>(length));
-                combined.append(detail);
-                combined.append(suffix.data(), static_cast<std::size_t>(length));
-                sink(context_value, combined);
-                return;
-            } catch (...) {
-                // Allocation failed; still deliver the unannotated detail.
+    occurrence_suffix_buffer suffix_buffer;
+    const auto suffix = format_occurrence_suffix(suffix_buffer, occurrences);
+    if (!suffix.empty()) {
+        // Short diagnostics need no heap allocation even during memory pressure.
+        std::array<char, 256> local;
+        if (detail.size() <= local.size() - suffix.size()) {
+            if (!detail.empty()) {
+                std::memcpy(local.data(), detail.data(), detail.size());
             }
+            std::memcpy(local.data() + detail.size(), suffix.data(), suffix.size());
+            sink(context_value, {local.data(), detail.size() + suffix.size()});
+            return;
+        }
+        try {
+            std::string combined;
+            combined.reserve(detail.size() + suffix.size());
+            combined.append(detail).append(suffix);
+            sink(context_value, combined);
+            return;
+        } catch (...) {
+            // Allocation failed; still deliver the unannotated detail.
         }
     }
     sink(context_value, detail);
@@ -213,7 +234,9 @@ public:
 };
 
 void write_text(std::string_view text) noexcept {
-    std::fwrite(text.data(), 1, text.size(), stderr);
+    if (!text.empty()) {
+        std::fwrite(text.data(), 1, text.size(), stderr);
+    }
 }
 
 void write_diagnostic_field(std::string_view text) noexcept {
@@ -237,10 +260,8 @@ void write_diagnostic_field(std::string_view text) noexcept {
 }
 
 void write_line(std::string_view context_value, std::string_view what, std::size_t occurrences, std::size_t suppressed) noexcept {
-    std::array<char, 32> occurrences_text{};
-    if (occurrences > 1) {
-        std::snprintf(occurrences_text.data(), occurrences_text.size(), " (x%zu)", occurrences);
-    }
+    occurrence_suffix_buffer occurrences_buffer;
+    const auto occurrences_text = format_occurrence_suffix(occurrences_buffer, occurrences);
     std::array<char, 48> suppressed_text{};
     if (suppressed != 0) {
         std::snprintf(suppressed_text.data(), suppressed_text.size(), " (+%zu suppressed)", suppressed);
@@ -252,7 +273,7 @@ void write_line(std::string_view context_value, std::string_view what, std::size
     write_diagnostic_field(context_value);
     write_text(" failed: ");
     write_diagnostic_field(what);
-    write_text(occurrences_text.data());
+    write_text(occurrences_text);
     write_text(suppressed_text.data());
     write_text("\n");
 }

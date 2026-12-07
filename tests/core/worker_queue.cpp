@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <exception>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1053,6 +1054,10 @@ TEST(Ruvia, unhandled_failure_sink_installs_delivers_all_and_restores_default) {
         const std::system_error native(std::error_code(1, std::system_category()), "native system error");
         ruvia::report_unhandled_failure("ctx-portable", std::make_exception_ptr(portable));
         ruvia::report_unhandled_failure("ctx-native", std::make_exception_ptr(native));
+        const std::string long_detail(512, 'd');
+        constexpr auto max_occurrences = (std::numeric_limits<std::size_t>::max)();
+        ruvia::report_unhandled_failure("ctx-long", std::make_exception_ptr(std::runtime_error(long_detail)), 3);
+        ruvia::report_unhandled_failure("ctx-empty", std::make_exception_ptr(std::runtime_error("")), max_occurrences);
 
         // Custom sink bypasses the built-in stderr rate limiter (burst = 20).
         for (int index = 0; index < 25; ++index) {
@@ -1060,7 +1065,7 @@ TEST(Ruvia, unhandled_failure_sink_installs_delivers_all_and_restores_default) {
         }
 
         const std::lock_guard lock(captured_failures_mutex());
-        ASSERT_EQ(captured_failures().size(), 30U);
+        ASSERT_EQ(captured_failures().size(), 32U);
         EXPECT_EQ(captured_failures()[0].context_, "ctx-std");
         EXPECT_EQ(captured_failures()[0].detail_, "boom");
         EXPECT_EQ(captured_failures()[1].context_, "ctx-multi");
@@ -1071,6 +1076,10 @@ TEST(Ruvia, unhandled_failure_sink_installs_delivers_all_and_restores_default) {
         EXPECT_EQ(captured_failures()[3].detail_, portable.what());
         EXPECT_EQ(captured_failures()[4].context_, "ctx-native");
         EXPECT_EQ(captured_failures()[4].detail_, ruvia::system_error_text(native));
+        EXPECT_EQ(captured_failures()[5].context_, "ctx-long");
+        EXPECT_EQ(captured_failures()[5].detail_, long_detail + " (x3)");
+        EXPECT_EQ(captured_failures()[6].context_, "ctx-empty");
+        EXPECT_EQ(captured_failures()[6].detail_, " (x" + std::to_string(max_occurrences) + ")");
         EXPECT_EQ(captured_failures().back().context_, "ctx-burst");
         EXPECT_EQ(captured_failures().back().detail_, "burst");
     }
