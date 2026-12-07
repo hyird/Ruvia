@@ -240,10 +240,16 @@ public:
 private:
     friend class worker_runtime;
     friend class event_loop_pool;
+    enum class startup_phase : std::uint8_t {
+        ready,
+        serving,
+    };
+
     [[nodiscard]] const char* join_rejection() const noexcept;
     [[nodiscard]] std::exception_ptr join_members(std::exception_ptr primary) noexcept;
     [[nodiscard]] bool launch(worker_runtime& member);
-    [[nodiscard]] bool settle(bool reached, const char* phase);
+    [[nodiscard]] bool wait_for_members(startup_phase phase);
+    [[nodiscard]] bool settle(bool reached, startup_phase phase);
     void member_failed(worker_runtime& member, std::exception_ptr failure) noexcept;
     void member_stopping() noexcept;
     void wait_for_stop_dispatch() noexcept;

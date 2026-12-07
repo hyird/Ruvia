@@ -2,7 +2,6 @@
 #include <exception>
 #include <mutex>
 #include <stdexcept>
-#include <string>
 #include <thread>
 #include <utility>
 
@@ -65,20 +64,15 @@ bool worker_group::start() {
     try {
         for (auto* member : members_) {
             if (!launch(*member)) {
-                return settle(false, "ready");
+                return settle(false, startup_phase::ready);
             }
         }
-        for (auto* member : members_) {
-            if (!settle(member->wait_until_ready(), "ready")) {
-                return false;
-            }
+        if (!wait_for_members(startup_phase::ready)) {
+            return false;
         }
-        const bool reached = settle(true, "ready");
-        if (reached) {
-            const std::lock_guard lock(mutex_);
-            ready_ = true;
-        }
-        return reached;
+        const std::lock_guard lock(mutex_);
+        ready_ = true;
+        return true;
     } catch (...) {
         rethrow_phase_failure(std::current_exception());
     }
@@ -98,16 +92,11 @@ bool worker_group::serve() {
     try {
         for (auto* member : members_) {
             if (stop_requested()) {
-                return settle(false, "serving");
+                return settle(false, startup_phase::serving);
             }
             member->request_serve();
         }
-        for (auto* member : members_) {
-            if (!settle(member->wait_until_serving(), "serving")) {
-                return false;
-            }
-        }
-        return settle(true, "serving");
+        return wait_for_members(startup_phase::serving);
     } catch (...) {
         rethrow_phase_failure(std::current_exception());
     }
@@ -305,7 +294,17 @@ std::exception_ptr worker_group::observe_phase_failure() noexcept {
     return failure;
 }
 
-bool worker_group::settle(bool reached, const char* phase) {
+bool worker_group::wait_for_members(startup_phase phase) {
+    const auto wait = phase == startup_phase::ready ? &worker_runtime::wait_until_ready : &worker_runtime::wait_until_serving;
+    for (auto* member : members_) {
+        if (!settle((member->*wait)(), phase)) {
+            return false;
+        }
+    }
+    return settle(true, phase);
+}
+
+bool worker_group::settle(bool reached, startup_phase phase) {
     bool was_stopping = false;
     {
         const std::lock_guard lock(mutex_);
@@ -326,7 +325,7 @@ bool worker_group::settle(bool reached, const char* phase) {
         std::rethrow_exception(failure);
     }
     if (member_stopped || (!reached && !was_stopping)) {
-        throw std::runtime_error(std::string("worker stopped before the group was ") + phase);
+        throw std::runtime_error(phase == startup_phase::ready ? "worker stopped before the group was ready" : "worker stopped before the group was serving");
     }
     return false;
 }
