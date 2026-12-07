@@ -9,6 +9,11 @@
 #include "ruvia/http_message.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_uri.h"
+#include "ruvia/ip_address.h"
+
+namespace ruvia {
+class http_authority_view;
+}  // namespace ruvia
 
 // RFC 3986 syntax and the HTTP rules built directly on it: URI components,
 // IPv4 / IPv6 / IPvFuture literals, reg-names, schemes, authorities, the four
@@ -98,6 +103,7 @@ struct http_serialized_origin final {
 [[nodiscard]] bool is_valid_http_host(std::string_view value) noexcept;
 [[nodiscard]] bool http_uri_host_equals(std::string_view left, std::string_view right) noexcept;
 [[nodiscard]] bool parse_request_target(http_known_method method, borrowed_text target, http_request_target_view& output, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
+[[nodiscard]] bool parsed_http_authorities_equal(const http_authority_view& left, const http_authority_view& right, std::optional<port_number> default_port) noexcept;
 [[nodiscard]] bool authority_matches_host(std::string_view authority, std::string_view host, std::uint16_t default_port) noexcept;
 
 }  // namespace ruvia::detail

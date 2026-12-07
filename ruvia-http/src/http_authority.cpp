@@ -357,28 +357,22 @@ bool is_valid_host_header(std::string_view value) noexcept {
     return value.empty() || parse_http_authority(value).has_value();
 }
 
-namespace {
-
 // Without a scheme default an omitted/empty port has no numeric value: it
 // equals only another omitted/empty port, never an explicit one.
-[[nodiscard]] bool authorities_equal(std::string_view left, std::string_view right, std::optional<std::uint16_t> default_port) noexcept {
-    const auto left_parts = parse_http_authority(left);
-    const auto right_parts = parse_http_authority(right);
-    if (!left_parts || !right_parts || !http_uri_host_equals(left_parts->host(), right_parts->host())) {
+bool parsed_http_authorities_equal(const http_authority_view& left, const http_authority_view& right, std::optional<port_number> default_port) noexcept {
+    if (!http_uri_host_equals(left.host(), right.host())) {
         return false;
     }
     if (!default_port) {
-        return left_parts->port() == right_parts->port();
+        return left.port() == right.port();
     }
-    return left_parts->effective_port(*default_port) == right_parts->effective_port(*default_port);
+    return left.effective_port(*default_port) == right.effective_port(*default_port);
 }
-
-}  // namespace
 
 // The binary-message engine carries the default port of an unknown scheme as
 // zero (http_uri_scheme_default_port).
 bool authority_matches_host(std::string_view authority, std::string_view host, std::uint16_t default_port) noexcept {
-    return authorities_equal(authority, host, default_port == 0 ? std::nullopt : std::optional<std::uint16_t>(default_port));
+    return http_authorities_equal(authority, host, default_port == 0 ? std::nullopt : std::optional<port_number>(default_port));
 }
 
 }  // namespace detail
@@ -451,7 +445,9 @@ std::optional<std::string_view> parse_http_authority_host(borrowed_text value) n
 }
 
 bool http_authorities_equal(borrowed_text left, borrowed_text right, std::optional<port_number> default_port) noexcept {
-    return detail::authorities_equal(left.view(), right.view(), default_port ? std::optional<std::uint16_t>(default_port->value()) : std::nullopt);
+    const auto left_parts = parse_http_authority(left);
+    const auto right_parts = parse_http_authority(right);
+    return left_parts && right_parts && detail::parsed_http_authorities_equal(*left_parts, *right_parts, default_port);
 }
 
 http_origin_view::http_origin_view(http_scheme scheme, http_origin_options options) :

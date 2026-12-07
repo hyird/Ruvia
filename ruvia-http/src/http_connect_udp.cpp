@@ -90,8 +90,8 @@ enum class capsule_protocol_state : std::uint8_t {
 struct handshake_fields final {
     capsule_protocol_state capsule_protocol_{capsule_protocol_state::absent};
     bool upgrade_{false}, upgrade_field_{false}, connection_{false}, connection_field_{false};
-    bool host_{false}, forbidden_{false}, http2_forbidden_{false};
-    std::string_view host_value_{};
+    bool forbidden_{false}, http2_forbidden_{false};
+    std::optional<http_authority_view> host_;
 };
 tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(const http_header_range_view& headers, handshake_message_role role, http_connect_udp_error syntax_error) noexcept {
     const auto connection_role = role == handshake_message_role::request_recipient ? detail::http_connection_field_role::request_recipient : (role == handshake_message_role::response_recipient ? detail::http_connection_field_role::response_recipient : detail::http_connection_field_role::sender);
@@ -144,12 +144,13 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             }
             found.connection_ = connection_options.contains(detail::http_connection_option::upgrade);
         } else if (http_ascii_equals_ignore_case(field.name(), "host")) {
-            const auto trimmed_host = http_trim_ows(field.value());
-            if (found.host_ || !parse_http_authority(trimmed_host).has_value()) {
+            if (found.host_) {
                 return tl::unexpected(syntax_error);
             }
-            found.host_ = true;
-            found.host_value_ = trimmed_host;
+            found.host_ = parse_http_authority(field.value());
+            if (!found.host_) {
+                return tl::unexpected(syntax_error);
+            }
         } else if (detail::http_field_name_in(field.name(), detail::http_connect_forbidden_fields)) {
             // RFC 9297 Section 3.2: the Capsule Protocol MUST NOT be used with
             // messages carrying Content-Length, Content-Type, or Transfer-Encoding
@@ -240,9 +241,8 @@ http_connect_udp_status validate_request(http_protocol_version version, const ht
     if (!detail::is_valid_http_request_target_policy(target_policy)) {
         return http_connect_udp_status::invalid_request;
     }
-    const auto authority_text = request.authority_.has_value() ? request.authority_->view() : std::string_view{};
-    const auto authority = parse_http_authority(authority_text);
-    if (!authority || authority->host().empty() || !is_valid_http_origin_form_target(request.target_, target_policy)) {
+    const auto authority = parse_http_authority(request.authority_.value_or(borrowed_text{}));
+    if (!authority || !is_valid_http_origin_form_target(request.target_, target_policy)) {
         return http_connect_udp_status::invalid_request;
     }
     const auto parsed_value = scan_handshake_fields(request.headers_.view(), sending ? handshake_message_role::request_sender : handshake_message_role::request_recipient, http_connect_udp_error::invalid_request);
@@ -253,15 +253,16 @@ http_connect_udp_status validate_request(http_protocol_version version, const ht
     if (sending && found.capsule_protocol_ != capsule_protocol_state::valid_true) {
         return http_connect_udp_status::invalid_capsule_protocol;
     }
-    if (found.forbidden_ || authority_text.empty() || request.target_.empty()) {
+    if (found.forbidden_) {
         return http_connect_udp_status::invalid_request;
     }
     if (version == http_protocol_version::http10) {
         return http_connect_udp_status::invalid_request;
     }
     if (found.host_) {
-        const auto default_port = detail::http_uri_scheme_default_port(request.scheme_);
-        if (!detail::authority_matches_host(authority_text, found.host_value_, default_port)) {
+        const auto port = detail::http_uri_scheme_default_port(request.scheme_);
+        const auto default_port = port == 0 ? std::nullopt : std::optional<port_number>(port);
+        if (!detail::parsed_http_authorities_equal(*authority, *found.host_, default_port)) {
             return http_connect_udp_status::invalid_request;
         }
     }

@@ -1558,6 +1558,26 @@ TEST(Ruvia, http_connect_udp_upgrade_handshake_requires_capsule_negotiation) {
     const auto abs_query_req = ruvia::make_http_request("GET", "https://example.test/.well-known/masque/udp/192.0.2.1/443/?target=1", fields, {}).value();
     EXPECT_EQ(ruvia::validate_http_connect_udp_request(abs_query_req), ruvia::http_connect_udp_status::valid);
 }
+
+TEST(Ruvia, http_connect_udp_authority_agreement_preserves_scheme_port_rules) {
+    using enum ruvia::http_connect_udp_status;
+    std::array fields{ruvia::http_header_view{"Host", ""}, ruvia::http_header_view{"Connection", "Upgrade"}, ruvia::http_header_view{"Upgrade", "connect-udp"}};
+    const auto validate = [&](std::string_view scheme, std::string_view host) {
+        fields[0] = {"Host", host};
+        return ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.scheme_ = scheme, .authority_ = "[::1]:", .target_ = "/proxy", .headers_ = fields});
+    };
+    EXPECT_EQ(validate("https", "[0:0:0:0:0:0:0:1]:00443"), valid);
+    EXPECT_EQ(validate("https", " [::1]:443\t"), invalid_request);
+    EXPECT_EQ(validate("https", "[::1]:80"), invalid_request);
+    EXPECT_EQ(validate("", "[::1]"), valid);
+    EXPECT_EQ(validate("", "[::1]:0"), invalid_request);
+    EXPECT_EQ(validate("https", "[::2]:443"), invalid_request);
+    EXPECT_EQ(validate("https", ""), invalid_request);
+
+    const std::array duplicate{ruvia::http_header_view{"Host", "[::1]"}, fields[1], fields[2], ruvia::http_header_view{"host", "[::1]"}};
+    EXPECT_EQ(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.authority_ = "[::1]", .target_ = "/proxy", .headers_ = duplicate}), invalid_request);
+}
+
 TEST(Ruvia, http_udp_capsule_session_checks_context_size_and_half_close) {
     ruvia::http_datagram_session session;
     const std::string payload = "udp";
