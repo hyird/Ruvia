@@ -625,6 +625,44 @@ TEST(Ruvia, cookie_request_pair_with_one_short_aliased_input_needs_no_allocation
     EXPECT_EQ(header, std::string("\0=", 2) + value);
 }
 
+TEST(Ruvia, cookie_request_pair_orders_overlapping_writes_without_allocating) {
+    constexpr std::size_t input_size = 300;
+    constexpr std::size_t pair_size = 2 * input_size + 1;
+    for (const std::size_t value_start : {std::size_t{0}, input_size}) {
+        SCOPED_TRACE(value_start);
+        std::string output(pair_size, 'x');
+        output[0] = 'a';
+        output[input_size] = 'b';
+        output.back() = 'c';
+        const std::string_view name(output.data() + value_start + 1, input_size);
+        const std::string_view value(output.data() + value_start, input_size);
+        const auto expected = std::string(name) + "=" + std::string(value);
+        {
+            const allocation_scope scope(0);
+            (void)ruvia::write_cookie_request_pair(output.data(), name, value);
+        }
+        EXPECT_EQ(output, expected);
+    }
+}
+
+TEST(Ruvia, cookie_request_pair_with_crossed_inputs_can_save_either_shorter_input) {
+    for (const bool short_name : {false, true}) {
+        SCOPED_TRACE(short_name);
+        const std::string name(short_name ? 2U : 300U, 'n');
+        const std::string value(short_name ? 300U : 2U, 'v');
+        const auto expected = name + "=" + value;
+        std::string output = value + name;
+        output.resize(expected.size());
+        const std::string_view borrowed_name(output.data() + value.size(), name.size());
+        const std::string_view borrowed_value(output.data(), value.size());
+        {
+            const allocation_scope scope(0);
+            (void)ruvia::write_cookie_request_pair(output.data(), borrowed_name, borrowed_value);
+        }
+        EXPECT_EQ(output, expected);
+    }
+}
+
 TEST(Ruvia, cookie_request_pair_preserves_both_long_aliased_inputs_on_failure_and_retry) {
     const std::string name(300, 'n');
     const std::string value(300, 'v');

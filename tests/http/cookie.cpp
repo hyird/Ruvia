@@ -391,7 +391,7 @@ TEST(Ruvia, cookie_request_pair_preserves_aliased_inputs_and_terminators) {
     EXPECT_EQ(growing, expected);
 }
 
-TEST(Ruvia, cookie_request_pair_snapshots_only_overlapping_inputs) {
+TEST(Ruvia, cookie_request_pair_accepts_one_aliased_input_and_one_independent_input) {
     for (const bool alias_name : {false, true}) {
         for (const auto aliased_size : {3U, 300U}) {
             SCOPED_TRACE(alias_name);

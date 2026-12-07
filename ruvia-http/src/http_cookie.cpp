@@ -233,44 +233,43 @@ set_cookie_plan::set_cookie_plan(std::string_view name, std::string_view value, 
 }
 
 char* write_cookie_request_pair(char* out, std::string_view name, std::string_view value) {
-    const auto write_disjoint_pair = [out](std::string_view pair_name, std::string_view pair_value) noexcept {
-        detail::http_raw_wire_sink sink(out);
-        sink.append(pair_name);
-        sink.append('=');
-        sink.append(pair_value);
-        return sink.position();
+    char* const separator = out + name.size();
+    char* const value_out = separator + 1;
+    const auto copy = [](char* destination, std::string_view source) noexcept {
+        if (!source.empty() && source.data() != destination) {
+            std::memmove(destination, source.data(), source.size());
+        }
     };
-    const std::string_view written(out, cookie_request_pair_size(name, value));
-    const bool name_overlaps = detail::http_text_overlaps(name, written);
-    const bool value_overlaps = detail::http_text_overlaps(value, written);
-    if (!name_overlaps && !value_overlaps) {
-        return write_disjoint_pair(name, value);
+    const auto write_pair = [&](bool value_first) noexcept {
+        if (value_first) {
+            copy(value_out, value);
+            copy(out, name);
+        } else {
+            copy(out, name);
+            copy(value_out, value);
+        }
+        *separator = '=';
+        return value_out + value.size();
+    };
+
+    const bool value_first = detail::http_text_overlaps(value, {out, name.size()});
+    if (!value_first || !detail::http_text_overlaps(name, {value_out, value.size()})) {
+        return write_pair(value_first);
     }
 
-    const auto name_bytes = name_overlaps ? name.size() : 0;
-    const auto value_bytes = value_overlaps ? value.size() : 0;
-    std::array<char, 256> stack_snapshot;
-    if (value_bytes <= stack_snapshot.size() && name_bytes <= stack_snapshot.size() - value_bytes) {
-        if (name_overlaps) {
-            std::memcpy(stack_snapshot.data(), name.data(), name_bytes);
-            name = std::string_view(stack_snapshot.data(), name_bytes);
-        }
-        if (value_overlaps) {
-            std::memcpy(stack_snapshot.data() + name_bytes, value.data(), value_bytes);
-            value = std::string_view(stack_snapshot.data() + name_bytes, value_bytes);
-        }
-        return write_disjoint_pair(name, value);
+    // Each write would clobber the other's source. Save the shorter input
+    // before writing anything, then consume the unsaved input first.
+    const bool save_name = name.size() <= value.size();
+    auto& saved = save_name ? name : value;
+    std::array<char, 256> snapshot;
+    if (saved.size() <= snapshot.size()) {
+        std::memcpy(snapshot.data(), saved.data(), saved.size());
+        saved = {snapshot.data(), saved.size()};
+        return write_pair(save_name);
     }
-
-    std::string snapshot;
-    snapshot.reserve(name_bytes + value_bytes);
-    if (name_overlaps) {
-        snapshot.append(name);
-    }
-    if (value_overlaps) {
-        snapshot.append(value);
-    }
-    return write_disjoint_pair(name_overlaps ? std::string_view(snapshot.data(), name_bytes) : name, value_overlaps ? std::string_view(snapshot.data() + name_bytes, value_bytes) : value);
+    const std::string owned(saved);
+    saved = owned;
+    return write_pair(save_name);
 }
 
 void set_cookie_plan::write(char* cursor_value) const noexcept {

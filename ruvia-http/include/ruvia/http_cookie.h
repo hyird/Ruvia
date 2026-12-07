@@ -55,9 +55,9 @@ inline constexpr std::int64_t max_cookie_age_seconds = 34560000;
 }
 
 // Writes cookie_request_pair_size(name, value) bytes at out and returns the
-// end of the written pair. Only inputs overlapping the written bytes need a
-// snapshot: short snapshots use the stack, otherwise heap storage.
-// Allocation failure leaves the output untouched.
+// end of the pair. Inputs may overlap the output. A snapshot is needed only
+// when both writes would overwrite the other's unread input. If allocation
+// for that snapshot fails, the output is untouched.
 char* write_cookie_request_pair(char* out, std::string_view name, std::string_view value);
 
 // Cookie request pairs always include '=', including for an empty name.
