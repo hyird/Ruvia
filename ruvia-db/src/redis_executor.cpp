@@ -41,23 +41,15 @@ redis_encoded_script_call make_redis_encoded_script_call(std::string_view sha1, 
     std::array<char, max_decimal_size> key_count_scratch{};
     const auto key_count = format_decimal(key_count_scratch, keys.size());
 
-    std::size_t total_bytes = resp_header_serialized_size(arg_count);
-    add_resp_serialized_size(total_bytes, resp_bulk_serialized_size(7));
-    add_resp_serialized_size(total_bytes, resp_bulk_serialized_size(sha1.size()));
-    add_resp_serialized_size(total_bytes, resp_bulk_serialized_size(key_count.size()));
+    auto tail_bytes = resp_bulk_serialized_size(key_count.size());
     for (const auto key : keys) {
-        add_resp_serialized_size(total_bytes, resp_bulk_serialized_size(key.size()));
+        add_resp_serialized_size(tail_bytes, resp_bulk_serialized_size(key.size()));
     }
     for (const auto arg : args) {
-        add_resp_serialized_size(total_bytes, resp_bulk_serialized_size(arg.size()));
+        add_resp_serialized_size(tail_bytes, resp_bulk_serialized_size(arg.size()));
     }
 
-    redis_encoded_script_call call;
-    call.evalsha_wire_.reserve(total_bytes);
-    append_resp_header(call.evalsha_wire_, arg_count);
-    append_resp_bulk(call.evalsha_wire_, "EVALSHA");
-    append_resp_bulk(call.evalsha_wire_, sha1);
-    call.args_tail_offset_ = call.evalsha_wire_.size();
+    auto call = begin_redis_evalsha(sha1, {.argument_count_ = arg_count, .tail_capacity_ = tail_bytes});
     append_resp_bulk(call.evalsha_wire_, key_count);
     for (const auto key : keys) {
         append_resp_bulk(call.evalsha_wire_, key);
@@ -438,7 +430,6 @@ task<redis_value> redis_executor::command_owned(detail::redis_owned_command&& co
 }
 
 task<redis_value> redis_executor::execute_script(redis_script script, detail::redis_encoded_script_call&& call) const {
-    registration_.require_active();
     return start_linked_operation(operation_options_, request_stop_, [pool = &pool(), script = std::move(script), call = std::move(call), io_metrics = io_metrics_](const operation_options& options) mutable {
         return detail::execute_redis_script(*pool, std::move(script), std::move(call), io_metrics, options);
     });

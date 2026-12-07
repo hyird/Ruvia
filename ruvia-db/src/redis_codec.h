@@ -39,6 +39,16 @@ namespace ruvia::detail {
 void add_resp_serialized_size(std::size_t& current, std::size_t amount);
 void append_resp_header(std::string& output, std::size_t arg_count);
 void append_resp_bulk(std::string& output, std::string_view arg);
+
+struct redis_evalsha_layout final {
+    std::size_t argument_count_;
+    std::size_t tail_capacity_;
+};
+
+// The array count includes EVALSHA and the digest. The caller appends the
+// key count, keys and arguments after the recorded fallback boundary.
+[[nodiscard]] redis_encoded_script_call begin_redis_evalsha(std::string_view sha1, redis_evalsha_layout layout);
+
 void serialize_resp_command(std::string& output, std::span<const std::string_view> args);
 void serialize_resp_command(std::string& output, std::span<const std::string> args);
 void serialize_resp_command(std::string& output, std::string_view first, std::span<const std::string_view> rest);

@@ -139,6 +139,22 @@ void append_resp_bulk(std::string& output, std::string_view arg) {
     output.append("\r\n", 2);
 }
 
+redis_encoded_script_call begin_redis_evalsha(std::string_view sha1, redis_evalsha_layout layout) {
+    constexpr std::string_view command = "EVALSHA";
+    auto size = resp_header_serialized_size(layout.argument_count_);
+    add_resp_serialized_size(size, resp_bulk_serialized_size(command.size()));
+    add_resp_serialized_size(size, resp_bulk_serialized_size(sha1.size()));
+    add_resp_serialized_size(size, layout.tail_capacity_);
+
+    redis_encoded_script_call call;
+    call.evalsha_wire_.reserve(size);
+    append_resp_header(call.evalsha_wire_, layout.argument_count_);
+    append_resp_bulk(call.evalsha_wire_, command);
+    append_resp_bulk(call.evalsha_wire_, sha1);
+    call.args_tail_offset_ = call.evalsha_wire_.size();
+    return call;
+}
+
 void serialize_resp_command(std::string& output, std::span<const std::string_view> args) {
     serialize_resp_command_impl(output, args);
 }

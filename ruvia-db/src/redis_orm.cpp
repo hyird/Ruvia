@@ -107,18 +107,9 @@ redis_encoded_script_call make_redis_orm_delete_call(std::string_view storage_pr
         throw std::length_error("redis RESP command is too large");
     }
     const std::size_t key_size = storage_prefix.size() + id.size();
-    std::size_t total_bytes = resp_header_serialized_size(4);
-    add_resp_serialized_size(total_bytes, resp_bulk_serialized_size(7));
-    add_resp_serialized_size(total_bytes, resp_bulk_serialized_size(sha1.size()));
-    add_resp_serialized_size(total_bytes, resp_bulk_serialized_size(1));
-    add_resp_serialized_size(total_bytes, resp_bulk_serialized_size(key_size));
-
-    redis_encoded_script_call call;
-    call.evalsha_wire_.reserve(total_bytes);
-    append_resp_header(call.evalsha_wire_, 4);
-    append_resp_bulk(call.evalsha_wire_, "EVALSHA");
-    append_resp_bulk(call.evalsha_wire_, sha1);
-    call.args_tail_offset_ = call.evalsha_wire_.size();
+    auto tail_bytes = resp_bulk_serialized_size(1);
+    add_resp_serialized_size(tail_bytes, resp_bulk_serialized_size(key_size));
+    auto call = begin_redis_evalsha(sha1, {.argument_count_ = 4, .tail_capacity_ = tail_bytes});
     append_resp_bulk(call.evalsha_wire_, "1");
     append_prefixed_resp_bulk(call.evalsha_wire_, storage_prefix, id);
     return call;
@@ -965,17 +956,10 @@ redis_orm_write_builder::redis_orm_write_builder(std::string_view storage_prefix
     std::size_t total_args = 8;
     add_resp_serialized_size(total_args, required_count);
     add_resp_serialized_size(total_args, mutation_arguments);
-    remaining_args_ = total_args;
+    remaining_args_ = total_args - 2;
 
-    const auto sha1 = redis_orm_write_script().sha1();
-    const std::size_t estimated_bytes = 128U + storage_prefix.size() + id.size() + required_count * 24U + mutation_arguments * 24U;
-    call_.evalsha_wire_.reserve(estimated_bytes);
-
-    append_resp_header(call_.evalsha_wire_, total_args);
-    append_resp_bulk(call_.evalsha_wire_, "EVALSHA");
-    append_resp_bulk(call_.evalsha_wire_, sha1);
-    remaining_args_ -= 2;
-    call_.args_tail_offset_ = call_.evalsha_wire_.size();
+    const std::size_t estimated_tail_bytes = 64U + storage_prefix.size() + id.size() + required_count * 24U + mutation_arguments * 24U;
+    call_ = begin_redis_evalsha(redis_orm_write_script().sha1(), {.argument_count_ = total_args, .tail_capacity_ = estimated_tail_bytes});
 
     append_arg("1");
     consume_write_arg(remaining_args_);
