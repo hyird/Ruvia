@@ -58,6 +58,8 @@ namespace response_stream_test {
 // Exceeds socket queues while the peer withholds reads: the first write
 // really remains in flight, regardless of inline-completion policy.
 constexpr std::size_t pending_stream_bytes = 8 * 1024 * 1024;
+constexpr std::size_t retained_trailer_count = 12;
+constexpr std::string_view retained_trailer_value = "retained after the trailer source was destroyed";
 
 struct stream_lane_observation final {
     std::atomic<bool> write_overlap_rejected_{};
@@ -304,8 +306,8 @@ class stream_lane_routes final {
         }
         EXPECT_FALSE(writer.committed());
         auto finish = [&writer] {
-            const std::string value{"retained"};
-            const std::array trailers{ruvia::http_header_view{"X-Trailer", value}};
+            const std::string value(retained_trailer_value);
+            const std::vector<ruvia::http_header_view> trailers(retained_trailer_count, {"X-Trailer", value});
             return writer.finish(trailers);
         }();
         co_await std::move(finish);
@@ -677,7 +679,12 @@ TEST(Ruvia, response_stream_rejects_oversized_trailers_before_retaining_them) {
     server.finish();
     ASSERT_TRUE(response.has_value());
     EXPECT_TRUE(response->starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(response->ends_with("0\r\nX-Trailer: retained\r\n\r\n"));
+    std::string expected_tail{"0\r\n"};
+    for (std::size_t index = 0; index < response_stream_test::retained_trailer_count; ++index) {
+        expected_tail.append("X-Trailer: ").append(response_stream_test::retained_trailer_value).append("\r\n");
+    }
+    expected_tail.append("\r\n");
+    EXPECT_TRUE(response->ends_with(expected_tail));
 }
 
 TEST(Ruvia, stream_text_keeps_an_application_content_type) {

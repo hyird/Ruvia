@@ -16,6 +16,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <asio/cancellation_signal.hpp>
 
@@ -24,6 +25,7 @@
 #include "http_exchange_dispatch.h"
 #include "http_request_admission.h"
 #include "inbound_buffer_ops.h"
+#include "inline_storage.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
 #include "response_stream_state.h"
@@ -937,7 +939,7 @@ public:
         co_return result;
     }
 
-    task<void> end(std::span<const http_header_view> trailers) {
+    task<void> end(std::vector<http_header> trailers) {
         // An empty terminal call is idempotent once the content ended.
         if (state_.ended()) {
             if (!trailers.empty()) {
@@ -948,7 +950,8 @@ public:
         throw_if_terminated();
         throw_if_body_failed();
 
-        const auto trailer_section = validate_http_response_trailers(trailers);
+        const inline_http_header_views views(trailers);
+        const auto trailer_section = validate_http_response_trailers(views.view());
         const auto trailer_intent = response_trailer_intent(trailer_section);
         if (!state_.committed()) {
             co_await commit_head(trailer_intent);

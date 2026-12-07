@@ -79,8 +79,8 @@ task<void> response_stream_write_thunk(void* target, std::string_view chunk) {
 }
 
 template <typename sink>
-task<void> response_stream_end_thunk(void* target, std::span<const http_header_view> trailers) {
-    return static_cast<sink*>(target)->end(trailers);
+task<void> response_stream_end_thunk(void* target, std::vector<http_header>&& trailers) {
+    return static_cast<sink*>(target)->end(std::move(trailers));
 }
 
 template <typename sink>

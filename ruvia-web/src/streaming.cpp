@@ -15,7 +15,6 @@
 
 #include "connection_lifecycle.h"
 #include "context_access.h"
-#include "inline_storage.h"
 #include "route_table.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -49,15 +48,15 @@ struct response_stream_output final {
 };
 
 template <typename operation_type>
-auto run_response_stream_output(response_stream_output output, ruvia::operation_options operation, const char* operation_name, operation_type start) -> decltype(start()) {
+auto run_response_stream_output(response_stream_output output, ruvia::operation_options operation, const char* operation_name, operation_type start) -> decltype(start(output.target_)) {
     auto lease = ruvia::claim_operation_lane(output.active_, response_stream_lane_in_progress);
     ruvia::operation_interrupt interrupt(output.interrupts_, output.worker_, operation, output.context_, &ruvia::detail::context_access::reset_interrupted_request, operation_name);
     try {
-        if constexpr (std::is_void_v<typename decltype(start())::value_type>) {
-            co_await start();
+        if constexpr (std::is_void_v<typename decltype(start(output.target_))::value_type>) {
+            co_await start(output.target_);
             interrupt.throw_if_interrupted();
         } else {
-            auto result = co_await start();
+            auto result = co_await start(output.target_);
             interrupt.throw_if_interrupted();
             co_return result;
         }
@@ -132,13 +131,6 @@ task<std::optional<view_type>> read_body(function_ref<task<std::optional<std::sp
     }
 }
 
-task<void> end_owned(response_stream_output output, task<void> (*end)(void*, std::span<const http_header_view>), std::vector<http_header> fields, operation_options operation) {
-    const detail::inline_http_header_views views(fields);
-    co_await run_response_stream_output(output, std::move(operation), "response stream end", [&] {
-        return end(output.target_, views.view());
-    });
-}
-
 task<sleep_status> sleep_stopped_by_either(void* target, task<sleep_status> (*sleep)(void*, timeout_duration, const stop_token&), timeout_duration duration, stop_token context_stop, stop_token stop) {
     const stop_group either{context_stop, stop};
     co_return co_await sleep(target, duration, either.token());
@@ -163,14 +155,14 @@ void response_stream_writer::require_output() const {
 
 task<stream_commit_result> response_stream_writer::commit(operation_options operation) & {
     require_output();
-    return operation_scope_.attach(run_response_stream_output({target_, output_active_, *interrupts_, *worker_, context_}, std::move(operation), "response stream commit", [target = target_, commit = commit_] {
+    return operation_scope_.attach(run_response_stream_output({target_, output_active_, *interrupts_, *worker_, context_}, std::move(operation), "response stream commit", [commit = commit_](void* target) {
         return commit(target);
     }));
 }
 
 task<stream_commit_result> detail::streaming_access::commit_prepared(response_stream_writer& writer, function_ref<void()> prepare, operation_options operation) {
     writer.require_output();
-    return writer.operation_scope_.attach(run_response_stream_output({writer.target_, writer.output_active_, *writer.interrupts_, *writer.worker_, writer.context_}, std::move(operation), "response stream commit", [target = writer.target_, commit = writer.commit_, prepare] {
+    return writer.operation_scope_.attach(run_response_stream_output({writer.target_, writer.output_active_, *writer.interrupts_, *writer.worker_, writer.context_}, std::move(operation), "response stream commit", [commit = writer.commit_, prepare](void* target) {
         prepare();
         return commit(target);
     }));
@@ -181,16 +173,15 @@ task<stream_commit_result> sse_writer::commit(operation_options operation) & {
 }
 
 task<void> response_stream_writer::write(outbound_bytes chunk, operation_options operation) & {
-    require_active();
     require_output();
-    return operation_scope_.attach(run_response_stream_output({target_, output_active_, *interrupts_, *worker_, context_}, std::move(operation), "response stream write", [target = target_, write = write_, chunk = std::move(chunk).take_string()] {
+    return operation_scope_.attach(run_response_stream_output({target_, output_active_, *interrupts_, *worker_, context_}, std::move(operation), "response stream write", [write = write_, chunk = std::move(chunk).take_string()](void* target) {
         return write(target, chunk);
     }));
 }
 
 task<void> detail::streaming_access::write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation) {
     writer.require_output();
-    return writer.operation_scope_.attach(run_response_stream_output({writer.target_, writer.output_active_, *writer.interrupts_, *writer.worker_, writer.context_}, std::move(operation), "response stream write", [target = writer.target_, write = writer.write_, chunk] {
+    return writer.operation_scope_.attach(run_response_stream_output({writer.target_, writer.output_active_, *writer.interrupts_, *writer.worker_, writer.context_}, std::move(operation), "response stream write", [write = writer.write_, chunk](void* target) {
         return write(target, chunk.view());
     }));
 }
@@ -224,7 +215,9 @@ task<void> response_stream_writer::finish(argument_list<http_header_view> traile
     for (const auto& header : trailer_span) {
         owned_trailers_value.emplace_back(header.name(), header.value());
     }
-    return operation_scope_.attach(end_owned({target_, output_active_, *interrupts_, *worker_, context_}, end_, std::move(owned_trailers_value), std::move(operation)));
+    return operation_scope_.attach(run_response_stream_output({target_, output_active_, *interrupts_, *worker_, context_}, std::move(operation), "response stream end", [end = end_, fields = std::move(owned_trailers_value)](void* target) mutable {
+        return end(target, std::move(fields));
+    }));
 }
 
 task<sleep_status> sse_writer::sleep(timeout_duration duration, stop_token stop) & {

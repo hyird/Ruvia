@@ -13,6 +13,7 @@
 #include <system_error>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <asio/buffer.hpp>
 #include <asio/cancellation_signal.hpp>
@@ -844,7 +845,7 @@ public:
     template <typename sink>
     friend task<void> response_stream_write_thunk(void*, std::string_view);
     template <typename sink>
-    friend task<void> response_stream_end_thunk(void*, std::span<const http_header_view>);
+    friend task<void> response_stream_end_thunk(void*, std::vector<http_header>&&);
     template <typename sink>
     friend task<sleep_status> response_stream_sleep_thunk(void*, timeout_duration, const stop_token&);
     template <typename sink>
@@ -866,7 +867,7 @@ private:
     task<sleep_status> sleep(timeout_duration duration, const stop_token& stop_token_value);
     task<void> write(std::string_view chunk);
     task<void> write_encoded(std::string_view chunk);
-    task<void> end(std::span<const http_header_view> trailers);
+    task<void> end(std::vector<http_header> trailers);
 
     server_byte_stream& stream_;
     http_response_head_buffer& head_;

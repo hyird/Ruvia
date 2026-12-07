@@ -25,6 +25,7 @@
 #include "http1_session_internal.h"
 #include "http1_session_state.h"
 #include "http_exchange_dispatch.h"
+#include "inline_storage.h"
 #include "response_file.h"
 #include "response_stream_state.h"
 #include "route_stream_dispatch.h"
@@ -674,7 +675,7 @@ task<void> response_stream_sink::write_encoded(std::string_view chunk) {
     }
 }
 
-task<void> response_stream_sink::end(std::span<const http_header_view> trailers) {
+task<void> response_stream_sink::end(std::vector<http_header> trailers) {
     if (state_.ended()) {
         if (!trailers.empty()) {
             throw std::logic_error("response stream is already ended");
@@ -683,11 +684,16 @@ task<void> response_stream_sink::end(std::span<const http_header_view> trailers)
     }
     ensure_peer_writable();
 
-    const auto trailer_section = validate_http_response_trailers(trailers);
-    const auto trailer_intent = response_trailer_intent(trailer_section);
-    http_clear_string_retaining_small(trailers_);
-    if (!trailer_section.empty()) {
-        append_http1_response_trailers(trailers_, trailer_section);
+    http_response_trailer_intent trailer_intent = http_response_trailer_intent::none;
+    {
+        const auto fields = std::move(trailers);
+        const inline_http_header_views views(fields);
+        const auto trailer_section = validate_http_response_trailers(views.view());
+        trailer_intent = response_trailer_intent(trailer_section);
+        http_clear_string_retaining_small(trailers_);
+        if (!trailer_section.empty()) {
+            append_http1_response_trailers(trailers_, trailer_section);
+        }
     }
 
     co_await commit_head(trailer_intent);
