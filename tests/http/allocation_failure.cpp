@@ -753,6 +753,20 @@ TEST(Ruvia, sse_append_reuses_storage_that_fits_the_normalized_data_lines) {
     EXPECT_EQ(output, expected);
 }
 
+TEST(Ruvia, sse_append_with_aliased_fields_uses_available_capacity) {
+    std::string output(1024, 'x');
+    output.append("\r\ntail");
+    std::string expected = output;
+    expected.append("event: tail\nid: xxx\ndata: ").append(1024, 'x').append("\ndata: tail\n\n");
+    output.reserve(expected.size());
+    const std::string_view original = output;
+    {
+        const allocation_scope scope(0);
+        ruvia::append_sse_message(output, {.data_ = original, .event_ = original.substr(1026), .id_ = original.substr(0, 3)});
+    }
+    EXPECT_EQ(output, expected);
+}
+
 TEST(Ruvia, sse_parser_releases_large_discarded_field_storage_before_the_next_event) {
     auto ignored_id = std::string("id: ") + std::string(128 * 1024, 'x');
     ignored_id.append("\0\n", 2);

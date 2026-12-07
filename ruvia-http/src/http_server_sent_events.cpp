@@ -72,23 +72,56 @@ struct sse_data_size final {
     return size;
 }
 
-void append_sse_data_lines(std::string_view data, std::string& frame) {
+class sse_output_text final {
+public:
+    sse_output_text(std::string_view text, const std::string& output) noexcept :
+        text_(text) {
+        if (!text.empty() && detail::address_within_closed_range(text.data(), output.data(), output.size())) {
+            offset_ = static_cast<std::size_t>(text.data() - output.data());
+            // The original terminator becomes the first byte of the frame.
+            if (text.size() - 1 == output.size() - *offset_) {
+                text_.remove_suffix(1);
+                trailing_nul_ = true;
+            }
+        }
+    }
+
+    [[nodiscard]] std::string_view view(const std::string& output) const noexcept {
+        return offset_ ? std::string_view(output.data() + *offset_, text_.size()) : text_;
+    }
+
+    void append(std::string& output, std::size_t begin = 0, std::size_t count = std::string_view::npos) const {
+        output.append(view(output).substr(begin, count));
+        if (trailing_nul_ && count == std::string_view::npos) {
+            output.push_back('\0');
+        }
+    }
+
+private:
+    std::string_view text_;
+    std::optional<std::size_t> offset_;
+    bool trailing_nul_{false};
+};
+
+void append_sse_data_lines(const sse_output_text& data, std::string& frame) {
     std::size_t begin = 0;
     for (;;) {
-        const auto newline = data.find_first_of("\r\n", begin);
+        const auto bytes = data.view(frame);
+        const auto newline = bytes.find_first_of("\r\n", begin);
         if (newline == std::string_view::npos) {
             break;
         }
-        frame.append("data: ");
-        frame.append(data.substr(begin, newline - begin));
-        frame.push_back('\n');
-        begin = newline + 1;
-        if (data[newline] == '\r' && begin < data.size() && data[begin] == '\n') {
-            ++begin;
+        auto next = newline + 1;
+        if (bytes[newline] == '\r' && next < bytes.size() && bytes[next] == '\n') {
+            ++next;
         }
+        frame.append("data: ");
+        data.append(frame, begin, newline - begin);
+        frame.push_back('\n');
+        begin = next;
     }
     frame.append("data: ");
-    frame.append(data.substr(begin));
+    data.append(frame, begin);
     frame.push_back('\n');
 }
 
@@ -479,44 +512,38 @@ void append_sse_message(std::string& output, const sse_message& message) {
         throw std::length_error("SSE frame exceeds string capacity");
     }
 
-    const bool aliases_output = detail::http_text_aliases_string(message.event_.view(), output) || (message.id_.has_value() && detail::http_text_aliases_string(message.id_->view(), output)) || (message.data_.has_value() && detail::http_text_aliases_string(message.data_->view(), output));
-    std::string staged;
-    auto& target = aliases_output ? staged : output;
+    const sse_output_text event(message.event_.view(), output);
+    const sse_output_text id(message.id_ ? message.id_->view() : std::string_view{}, output);
+    const sse_output_text data(message.data_ ? message.data_->view() : std::string_view{}, output);
     const auto original_size = output.size();
-    if (aliases_output) {
-        staged.reserve(total_size);
-    } else if (original_size == 0) {
+    if (original_size == 0) {
         output.reserve(total_size);
     } else {
         detail::reserve_geometric(output, original_size + total_size);
     }
     try {
         if (!message.event_.empty()) {
-            target.append("event: ");
-            target.append(message.event_.data(), message.event_.size());
-            target.push_back('\n');
+            output.append("event: ");
+            event.append(output);
+            output.push_back('\n');
         }
-        if (message.id_.has_value()) {
-            target.append("id:");
+        if (message.id_) {
+            output.append("id:");
             if (!message.id_->empty()) {
-                target.push_back(' ');
-                target.append(message.id_->data(), message.id_->size());
+                output.push_back(' ');
+                id.append(output);
             }
-            target.push_back('\n');
+            output.push_back('\n');
         }
-        if (message.retry_.has_value()) {
-            target.append("retry: ");
-            target.append(retry_digits);
-            target.push_back('\n');
+        if (message.retry_) {
+            output.append("retry: ");
+            output.append(retry_digits);
+            output.push_back('\n');
         }
-        if (message.data_.has_value()) {
-            append_sse_data_lines(message.data_->view(), target);
+        if (message.data_) {
+            append_sse_data_lines(data, output);
         }
-        target.push_back('\n');
-        if (aliases_output) {
-            detail::reserve_geometric(output, original_size + staged.size());
-            output.append(staged);
-        }
+        output.push_back('\n');
     } catch (...) {
         output.resize(original_size);
         throw;

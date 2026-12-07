@@ -2503,6 +2503,20 @@ TEST(Ruvia, sse_splits_data_on_cr_crlf_and_lf_never_emitting_raw_cr) {
     EXPECT_EQ(render({.data_ = "caf\xc3\xa9\r\n\xf0\x9f\x98\x80\r\n"}), "data: caf\xc3\xa9\ndata: \xf0\x9f\x98\x80\ndata: \n\n");
 }
 
+TEST(Ruvia, sse_append_preserves_borrowed_terminators_when_output_grows) {
+    std::string output = "x";
+    output.resize(output.capacity(), 'x');
+    output.back() = '\r';
+    std::string expected = output;
+    expected.append("event: ").push_back('\0');
+    expected.append("\ndata: ").append(output.size() - 1, 'x').append("\ndata: ").push_back('\0');
+    expected.append("\n\n");
+
+    const std::string_view original_with_nul(output.data(), output.size() + 1);
+    ruvia::append_sse_message(output, {.data_ = original_with_nul, .event_ = original_with_nul.substr(output.size())});
+    EXPECT_EQ(output, expected);
+}
+
 TEST(Ruvia, sse_round_trips_utf8_and_preserves_field_spaces_and_empty_data_lines) {
     using namespace std::string_view_literals;
     const auto frame = ruvia::format_sse_message({
