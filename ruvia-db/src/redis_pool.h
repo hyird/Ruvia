@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 struct redisReader;
@@ -20,6 +21,7 @@ struct redisReader;
 
 #include "config_validation.h"
 #include "redis_codec.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
@@ -208,6 +210,8 @@ private:
     bool connected_{false};
 };
 
+using redis_request_wire = std::variant<std::string, borrowed_text>;
+
 class redis_pool final {
 public:
     static constexpr std::size_t pipeline_depth = 32;
@@ -234,7 +238,9 @@ public:
     [[nodiscard]] task<result_type> execute_decoded(source_type source, decoder_type decoder, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr);
     task<redis_value> execute(redis_owned_command command, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr);
     task<redis_value> execute(std::vector<std::string> args, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr);
-    task<redis_value> execute_wire(std::string wire, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt);
+    // A borrowed command must stay alive and unchanged until this task
+    // completes. Only pool-owned buffers are passed to transport writes.
+    task<redis_value> execute_wire(redis_request_wire wire, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt);
     task<std::vector<redis_value>> execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, bool wrap_transaction = false);
     static void prepare_write_buffer(std::string& write_buffer, redis_owned_command& source);
 
@@ -266,8 +272,8 @@ private:
     [[nodiscard]] static std::string take_command_wire(redis_owned_command& source);
     [[nodiscard]] static std::string take_command_wire(std::vector<std::string>& source);
 
-    task<redis_value> execute_exclusive_wire(std::string wire, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
-    task<redis_value> execute_shared_wire(std::string wire, operation_deadline operation_timeout_value, stop_token stop_token_value);
+    task<redis_value> execute_exclusive_wire(redis_request_wire wire, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
+    task<redis_value> execute_shared_wire(redis_request_wire wire, operation_deadline operation_timeout_value, stop_token stop_token_value);
 
     [[nodiscard]] std::uint64_t next_arrival() noexcept {
         return ++arrivals_;

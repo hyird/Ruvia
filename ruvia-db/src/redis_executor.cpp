@@ -64,7 +64,7 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline deadline(options.timeout_);
     {
-        auto reply = co_await pool.execute_wire(call.evalsha_wire_, deadline, options.stop_token_);
+        auto reply = co_await pool.execute_wire(borrowed_text(call.evalsha_wire_), deadline, options.stop_token_);
         if (reply.kind() != redis_value::kind_type::error || (reply.error() != "NOSCRIPT" && !reply.error().starts_with("NOSCRIPT "))) {
             co_return reply;
         }

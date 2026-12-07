@@ -873,8 +873,7 @@ TEST(Ruvia, redis_repository_inflight_operation_observes_cancellation) {
         auto exercise = [&](ruvia::redis_client& connected) -> ruvia::task<void> {
             const auto repository = connected.redis().with_options({.stop_token_ = cancellation.token()}).repository<test_redis_user>(test_redis_user_mapping());
             try {
-                auto operation = repository.exists({.where_ = test_redis_user::column<"name">() == "Alice"});
-                (void)co_await std::move(operation);
+                (void)co_await repository.delete_by_id("u-1");
             } catch (const ruvia::redis_error& error) {
                 observed_error = error.code();
             }
