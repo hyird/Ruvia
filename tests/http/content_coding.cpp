@@ -1380,16 +1380,16 @@ TEST(Ruvia, response_custom_coding_explicit_quality_overrides_wildcard_across_li
     const auto parsed = ruvia::test::parse_http1_request_message(
         "GET / HTTP/1.1\r\nHost: x\r\n"
         "Accept-Encoding: *;q=0.8, custom;q=0, gzip\r\n"
-        "Accept-Encoding: CUSTOM;q=0.4, x-compress;q=0\r\n\r\n");
+        "Accept-Encoding: CUSTOM;q=0.4, x-compress;q=0, *;q=0\r\n\r\n");
     ASSERT_TRUE(parsed.complete());
     const auto selection = ruvia::http_response_coding_selection_for(parsed.state_.request());
     EXPECT_TRUE(selection.accepts("CuStOm", parsed.state_.request()));
     EXPECT_TRUE(selection.accepts("another", parsed.state_.request()));
     EXPECT_FALSE(selection.accepts("compress", parsed.state_.request()));
     ruvia::http_response response;
-    response.header("Content-Encoding", "gzip, CUSTOM");
+    response.header("Content-Encoding", "gzip, CUSTOM, another");
     EXPECT_EQ(ruvia::evaluate_http_response_content_coding(selection, response, &parsed.state_.request()), ruvia::http_response_content_coding_status::accepted);
-    response.header("Content-Encoding", "compress", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("Content-Encoding", "compress, X-COMPRESS", {.mode_ = ruvia::http_response_header_mode::append});
     EXPECT_EQ(ruvia::evaluate_http_response_content_coding(selection, response, &parsed.state_.request()), ruvia::http_response_content_coding_status::not_acceptable);
 }
 

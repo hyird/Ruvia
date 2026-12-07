@@ -502,6 +502,10 @@ void visit_accept_encoding_members(std::string_view accept_encoding, visitor_typ
     });
 }
 
+[[nodiscard]] std::string_view canonical_extension_coding(std::string_view token) noexcept {
+    return detail::is_http_compress_coding_token(token) ? std::string_view("compress") : token;
+}
+
 }  // namespace
 
 void http_accepted_encoding_quality::update(std::string_view accept_encoding, std::string_view coding) noexcept {
@@ -603,7 +607,7 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
     const bool evaluate_extensions = request != nullptr && detail::http_request_access::has_known_header(*request, detail::http_field_kind::accept_encoding);
     struct extension_quality final {
         std::string_view token_;
-        http_accepted_encoding_quality quality_;
+        int explicit_quality_{-1};
     };
     std::array<extension_quality, 8> local{};
     std::size_t local_size = 0;
@@ -614,19 +618,20 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
     bool accepted = true;
     bool invalid = false;
     const auto remember_extension = [&](std::string_view token) {
+        token = canonical_extension_coding(token);
         for (const auto& extension : extensions()) {
-            if (http_ascii_equals_ignore_case(extension.token_, token) || (detail::is_http_compress_coding_token(extension.token_) && detail::is_http_compress_coding_token(token))) {
+            if (http_ascii_equals_ignore_case(extension.token_, token)) {
                 return;
             }
         }
         if (overflow.empty() && local_size < local.size()) {
-            local[local_size++] = {token, {}};
+            local[local_size++] = {token};
         } else {
             if (overflow.empty()) {
                 overflow.reserve(local.size() * 2);
                 overflow.insert(overflow.end(), local.begin(), local.end());
             }
-            overflow.push_back({token, {}});
+            overflow.push_back({token});
         }
     };
     for (const auto& header : response.headers()) {
@@ -649,27 +654,30 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
     if (!accepted) {
         return http_response_content_coding_status::not_acceptable;
     }
-    if (!extensions().empty()) {
-        bool field_present = false;
-        (void)detail::http_request_access::visit_known_headers(*request, detail::http_field_kind::accept_encoding, [&](std::string_view value) noexcept {
-            field_present = true;
-            visit_accept_encoding_members(value, [&](std::string_view token, int weight) noexcept {
-                for (auto& extension : extensions()) {
-                    const bool matches = http_ascii_equals_ignore_case(extension.token_, token) || (detail::is_http_compress_coding_token(extension.token_) && detail::is_http_compress_coding_token(token));
-                    if (matches) {
-                        extension.quality_.explicit_quality_ = (std::max)(extension.quality_.explicit_quality_, weight);
-                    } else if (token == "*") {
-                        extension.quality_.wildcard_quality_ = (std::max)(extension.quality_.wildcard_quality_, weight);
+    if (const auto values = extensions(); !values.empty()) {
+        // All extensions share the same wildcard. Only explicit preferences
+        // need one value per coding.
+        int wildcard_quality = -1;
+        (void)detail::http_request_access::visit_known_headers(*request, detail::http_field_kind::accept_encoding, [values, &wildcard_quality](std::string_view value) noexcept {
+            visit_accept_encoding_members(value, [values, &wildcard_quality](std::string_view token, int weight) noexcept {
+                if (token == "*") {
+                    wildcard_quality = (std::max)(wildcard_quality, weight);
+                    return;
+                }
+                token = canonical_extension_coding(token);
+                for (auto& extension : values) {
+                    if (http_ascii_equals_ignore_case(extension.token_, token)) {
+                        extension.explicit_quality_ = (std::max)(extension.explicit_quality_, weight);
+                        break;
                     }
                 }
             });
             return true;
         });
-        if (field_present) {
-            for (const auto& extension : extensions()) {
-                if (!extension.quality_.accepts()) {
-                    return http_response_content_coding_status::not_acceptable;
-                }
+        for (const auto& extension : values) {
+            const http_accepted_encoding_quality quality{.explicit_quality_ = extension.explicit_quality_, .wildcard_quality_ = wildcard_quality};
+            if (!quality.accepts()) {
+                return http_response_content_coding_status::not_acceptable;
             }
         }
     }
