@@ -118,31 +118,26 @@ struct listener_candidate final {
     std::vector<sessions> sessions_;
 };
 
-listener_candidate load_candidate(const std::vector<std::shared_ptr<owned_listen_configs>>& inputs, bool external, server_config config, const std::shared_ptr<http_server_callbacks>& callbacks, std::size_t count, std::chrono::steady_clock::time_point origin) {
-    listener_candidate result;
-    const auto options = standalone_options(config, *callbacks, count);
-    for (const auto& input : inputs) {
-        for (auto& entry : input->configs_) {
-            if (!entry.dispatch_) {
-                if (static_cast<bool>(callbacks->connection_) == static_cast<bool>(callbacks->request_stream_)) {
-                    throw std::invalid_argument("standalone listener requires an unambiguous callback or explicit dispatch");
-                }
-                entry.dispatch_ = callbacks->connection_ ? listener_dispatch::connection : listener_dispatch::request_stream;
+void append_listener_definitions(definitions& result, owned_listen_configs& input, bool external, const http_server_options& options, std::chrono::steady_clock::time_point origin) {
+    for (auto& entry : input.configs_) {
+        if (!entry.dispatch_) {
+            if (static_cast<bool>(options.connection_) == static_cast<bool>(options.request_stream_)) {
+                throw std::invalid_argument("standalone listener requires an unambiguous callback or explicit dispatch");
             }
-        }
-        auto loaded = input->load();
-        for (const auto& definition : loaded) {
-            if (!definition.connection_ && !definition.request_stream_ && !std::holds_alternative<http_server_listener_definition::redirect_http_to_https>(definition.transport_)) {
-                throw std::invalid_argument("HTTP server requires request_stream or connection dispatch");
-            }
-            if (external && (definition.http3_ || definition.inherited_sockets_ || std::holds_alternative<http_server_listener_definition::redirect_http_to_https>(definition.transport_))) {
-                throw std::invalid_argument("an externally accepted service cannot own a listener or redirect");
-            }
-            ensure_new_listener_endpoints(result.definitions_, std::span<const http_server_listener_definition>(&definition, 1));
-            result.definitions_.push_back(validate_run_listener(definition, options, origin));
+            entry.dispatch_ = options.connection_ ? listener_dispatch::connection : listener_dispatch::request_stream;
         }
     }
-    return result;
+    auto loaded = input.load();
+    for (const auto& definition : loaded) {
+        if (!definition.connection_ && !definition.request_stream_ && !std::holds_alternative<http_server_listener_definition::redirect_http_to_https>(definition.transport_)) {
+            throw std::invalid_argument("HTTP server requires request_stream or connection dispatch");
+        }
+        if (external && (definition.http3_ || definition.inherited_sockets_ || std::holds_alternative<http_server_listener_definition::redirect_http_to_https>(definition.transport_))) {
+            throw std::invalid_argument("an externally accepted service cannot own a listener or redirect");
+        }
+        ensure_new_listener_endpoints(result, std::span<const http_server_listener_definition>(&definition, 1));
+        result.push_back(validate_run_listener(definition, options, origin));
+    }
 }
 
 bool needs_tls_preparation(const std::vector<std::shared_ptr<owned_listen_configs>>& inputs, const definitions& existing = {}) {
@@ -969,11 +964,12 @@ private:
 #endif
 
     [[nodiscard]] task<listener_candidate> prepare_addition_candidate(empty_pin, worker_ref caller, owned_listen_configs input, bool external) {
-        auto owned = std::make_shared<owned_listen_configs>(std::move(input));
         const auto& source = workers_.front();
-        const bool blocking = owned->needs_tls_preparation();
-        auto prepare_fn = [owned = std::move(owned), external, config = source->options_.server_, callbacks = source->callbacks_, count = workers_.size(), origin = source->key_origin_]() mutable {
-            auto candidate = load_candidate({owned}, external, config, callbacks, count, origin);
+        const bool blocking = input.needs_tls_preparation();
+        auto prepare_fn = [input = std::move(input), external, config = source->options_.server_, callbacks = source->callbacks_, count = workers_.size(), origin = source->key_origin_]() mutable {
+            const auto options = standalone_options(config, *callbacks, count);
+            listener_candidate candidate;
+            append_listener_definitions(candidate.definitions_, input, external, options, origin);
             candidate.sessions_ = prepare_listener_sessions(candidate.definitions_, count, static_cast<bool>(callbacks->tls_client_hello_));
             return candidate;
         };
@@ -1237,9 +1233,13 @@ private:
             const auto& source = self->workers_.front();
             const bool blocking = needs_tls_preparation(inputs, existing->definitions_);
             auto prepare_fn = [inputs = std::move(inputs), existing, config = source->options_.server_, callbacks = source->callbacks_, count = self->workers_.size(), origin = source->key_origin_]() mutable {
-                auto loaded = load_candidate(inputs, false, config, callbacks, count, origin);
-                ensure_new_listener_endpoints(existing->definitions_, loaded.definitions_);
-                for (auto& definition : loaded.definitions_) {
+                const auto options = standalone_options(config, *callbacks, count);
+                definitions loaded;
+                for (const auto& input : inputs) {
+                    append_listener_definitions(loaded, *input, false, options, origin);
+                }
+                ensure_new_listener_endpoints(existing->definitions_, loaded);
+                for (auto& definition : loaded) {
                     existing->definitions_.push_back(std::move(definition));
                 }
                 existing->sessions_ = prepare_listener_sessions(existing->definitions_, count, static_cast<bool>(callbacks->tls_client_hello_));
@@ -1310,11 +1310,13 @@ private:
             co_return;
         }
         co_await self->build_callbacks(caller);
-        auto owned = std::make_shared<owned_listen_configs>(std::move(input));
         const auto& source = self->workers_.front();
-        const bool blocking = owned->needs_tls_preparation();
-        auto prepare_fn = [owned = std::move(owned), config = source->options_.server_, callbacks = source->callbacks_, count = self->workers_.size(), origin = source->key_origin_] {
-            return load_candidate({owned}, true, config, callbacks, count, origin);
+        const bool blocking = input.needs_tls_preparation();
+        auto prepare_fn = [input = std::move(input), config = source->options_.server_, callbacks = source->callbacks_, count = self->workers_.size(), origin = source->key_origin_]() mutable {
+            const auto options = standalone_options(config, *callbacks, count);
+            listener_candidate candidate;
+            append_listener_definitions(candidate.definitions_, input, true, options, origin);
+            return candidate;
         };
         require_caller_accepting(caller);
         auto candidate = blocking ? co_await run_listener_control_blocking(caller, std::move(prepare_fn)) : prepare_fn();
