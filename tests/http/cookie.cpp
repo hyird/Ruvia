@@ -1127,6 +1127,14 @@ TEST(RuviaHttpPublicApi, cookie_jar_sorts_by_original_receipt_time_and_keeps_equ
 
     ASSERT_TRUE(jar.apply_set_cookie("/shop/item", "earlier=fresh", start + seconds{5}));
     EXPECT_EQ(jar.format_cookie_header("/shop/item", true, start + seconds{5}), "peer=2; single=3; later=1; earlier=fresh");
+
+    ASSERT_TRUE(jar.apply_set_cookie("/", "region=received", start));
+    jar.set_cookie("region", "configured");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "other=late", start + seconds{2}));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "peer=between", start + seconds{1}));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "region=updated", start + seconds{3}));
+    EXPECT_EQ(jar.format_cookie_header("/", true, start + seconds{5}), "region=updated; region=configured; peer=between; other=late");
+    EXPECT_EQ(jar.format_cookie_header("/", false, start + seconds{5}), "region=configured");
 }
 
 TEST(RuviaHttpPublicApi, cookie_jar_selects_case_sensitive_paths_and_replaces_only_the_matching_key) {

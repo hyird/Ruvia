@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <optional>
 #include <span>
@@ -243,9 +244,28 @@ bool http_cookie_jar::store_received_cookie(const received_cookie& cookie, std::
         return domain.empty() ? std::string_view(host_) : domain;
     };
     const auto cookie_domain = identity_domain(cookie.domain_);
-    const auto match = std::ranges::find_if(cookies_, [&](const stored_cookie& stored) {
-        return !stored.configured_ && stored.name_ == cookie.name_ && stored.path_ == cookie.path_ && stored.partitioned_ == cookie.partitioned_ && http_ascii_equals_ignore_case(identity_domain(stored.domain_), cookie_domain);
+    // Paths are ordered longest first; configured cookies append at "/" length.
+    // Within one length, resolve the identity and the receipt-order position
+    // together. Configured entries never participate in either comparison.
+    const auto path_size = cookie.path_.size();
+    const auto end = cookies_.end();
+    auto current = std::ranges::lower_bound(cookies_, path_size, std::ranges::greater{}, [](const stored_cookie& stored) noexcept {
+        return stored.path_.size();
     });
+    auto match = end;
+    auto insertion = end;
+    for (; current != end && current->path_.size() == path_size; ++current) {
+        if (current->configured_) {
+            continue;
+        }
+        if (current->name_ == cookie.name_ && current->path_ == cookie.path_ && current->partitioned_ == cookie.partitioned_ && http_ascii_equals_ignore_case(identity_domain(current->domain_), cookie_domain)) {
+            match = current;
+            break;
+        }
+        if (insertion == end && now < current->creation_time_) {
+            insertion = current;
+        }
+    }
     const auto replaced_bytes = match == cookies_.end() ? 0 : entry_storage_bytes(match->name_, match->value_, match->path_, match->domain_);
     // A saturated future deadline can already be due at the clock maximum.
     if (cookie.expired_ || (cookie.expires_.has_value() && *cookie.expires_ <= now)) {
@@ -271,14 +291,7 @@ bool http_cookie_jar::store_received_cookie(const received_cookie& cookie, std::
         replacement.secure_ = cookie.secure_;
         replacement.partitioned_ = cookie.partitioned_;
         replacement.configured_ = false;
-        const auto path_size = cookie.path_.size();
-        const auto insertion = std::ranges::find_if(cookies_, [path_size, now](const stored_cookie& stored) {
-            const auto stored_path_size = stored.path_.size();
-            // Configured cookies have no receipt time; ties keep receipt order.
-            return stored_path_size < path_size ||
-                (stored_path_size == path_size && !stored.configured_ && now < stored.creation_time_);
-        });
-        const auto insertion_index = insertion - cookies_.begin();
+        const auto insertion_index = (insertion == end ? current : insertion) - cookies_.begin();
         reserve_cookie_slot();
         cookies_.emplace(cookies_.begin() + insertion_index, std::move(replacement));
         if (cookie.expires_.has_value() && (!next_expiry_.has_value() || *cookie.expires_ < *next_expiry_)) {
