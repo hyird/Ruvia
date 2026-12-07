@@ -46,9 +46,9 @@ struct redis_evalsha_layout final {
 // The array count includes EVALSHA and the digest. The caller appends the
 // key count, keys and arguments after the recorded fallback boundary.
 [[nodiscard]] redis_encoded_script_call begin_redis_evalsha(std::string_view sha1, redis_evalsha_layout layout);
-// `call` was encoded with `script.sha1()`. The array header and argument tail
-// are unchanged; only the command and digest bulks are replaced.
-[[nodiscard]] std::string encode_redis_eval_fallback(const redis_encoded_script_call& call, const redis_script& script);
+// Consumes the encoded EVALSHA call. Only the command and digest bulks change;
+// reuse the wire allocation if it can hold the replacement.
+[[nodiscard]] std::string encode_redis_eval_fallback(redis_encoded_script_call call, const redis_script& script);
 
 void serialize_resp_command(std::string& output, std::span<const std::string_view> args);
 void serialize_resp_command(std::string& output, std::span<const std::string> args);

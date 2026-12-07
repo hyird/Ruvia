@@ -73,8 +73,7 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     }
     // The server's script cache was flushed or never loaded this script:
     // EVAL runs the body and caches it under the same digest for later calls.
-    auto eval_wire = encode_redis_eval_fallback(call, script);
-    std::string{}.swap(call.evalsha_wire_);
+    auto eval_wire = encode_redis_eval_fallback(std::move(call), script);
     co_return co_await pool.execute_wire(std::move(eval_wire), deadline, std::move(options.stop_token_));
 }
 

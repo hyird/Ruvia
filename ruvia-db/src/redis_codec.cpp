@@ -161,24 +161,38 @@ redis_encoded_script_call begin_redis_evalsha(std::string_view sha1, redis_evals
     return call;
 }
 
-std::string encode_redis_eval_fallback(const redis_encoded_script_call& call, const redis_script& script) {
+std::string encode_redis_eval_fallback(redis_encoded_script_call call, const redis_script& script) {
     constexpr std::string_view command = "EVAL";
-    const std::string_view wire = call.evalsha_wire_;
-    const auto header = wire.substr(0, call.args_tail_offset_ - evalsha_fields_size(script.sha1().size()));
-    const auto tail = wire.substr(call.args_tail_offset_);
+    auto& wire = call.evalsha_wire_;
+    const auto header_size = call.args_tail_offset_ - evalsha_fields_size(script.sha1().size());
+    const auto tail_size = wire.size() - call.args_tail_offset_;
     const auto body = script.body();
-    auto size = header.size();
-    add_resp_serialized_size(size, resp_bulk_serialized_size(command.size()));
-    add_resp_serialized_size(size, resp_bulk_serialized_size(body.size()));
-    add_resp_serialized_size(size, tail.size());
+    auto tail_offset = header_size;
+    add_resp_serialized_size(tail_offset, resp_bulk_serialized_size(command.size()));
+    add_resp_serialized_size(tail_offset, resp_bulk_serialized_size(body.size()));
+    auto size = tail_offset;
+    add_resp_serialized_size(size, tail_size);
 
-    std::string output;
-    output.reserve(size);
-    output.append(header);
-    append_resp_bulk(output, command);
-    append_resp_bulk(output, body);
-    output.append(tail);
-    return output;
+    if (size > wire.capacity()) {
+        // Growth would copy the old command and then shift the arguments.
+        std::string output;
+        output.reserve(size);
+        output.append(wire.data(), header_size);
+        append_resp_bulk(output, command);
+        append_resp_bulk(output, body);
+        output.append(wire.data() + call.args_tail_offset_, tail_size);
+        return output;
+    }
+
+    // Shift the encoded arguments once before overwriting either bulk.
+    if (tail_offset < call.args_tail_offset_) {
+        wire.erase(tail_offset, call.args_tail_offset_ - tail_offset);
+    } else if (tail_offset > call.args_tail_offset_) {
+        wire.insert(call.args_tail_offset_, tail_offset - call.args_tail_offset_, '\0');
+    }
+    auto* const body_start = write_resp_bulk_to(wire.data() + header_size, command);
+    (void)write_resp_bulk_to(body_start, body);
+    return std::move(wire);
 }
 
 void serialize_resp_command(std::string& output, std::span<const std::string_view> args) {

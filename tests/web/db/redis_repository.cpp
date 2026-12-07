@@ -440,10 +440,15 @@ TEST(Ruvia, redis_repository_insert_owns_input_through_async_handoff) {
 }
 
 TEST(Ruvia, redis_cached_script_owns_source_keys_and_arguments_before_starting) {
-    const std::string source = "--" + std::string(32 * 1024, 's') + "\nreturn {KEYS[1], ARGV[1]}";
     const std::string key(160, 'k');
     const std::string argument("a\0b", 3);
-    for (const bool cached : {true, false}) {
+    constexpr std::string_view body_text = "return {KEYS[1], ARGV[1]}";
+    for (const auto& [cached, padding] : {std::pair{true, 32U * 1024U}, std::pair{false, 32U * 1024U}, std::pair{false, 0U}}) {
+        std::string source;
+        if (padding != 0) {
+            source.append("--").append(padding, 's').push_back('\n');
+        }
+        source.append(body_text);
         redis_command_server server(cached ? std::vector<std::string>{":7\r\n"} : std::vector<std::string>{"-NOSCRIPT No matching script.\r\n", ":7\r\n"});
         decltype(auto) io = ruvia::test::new_test_io_context();
         redis_test_worker worker(io);
