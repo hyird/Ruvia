@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -14,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -38,22 +40,46 @@ task<db_rows> db_cache_query::operator()(operation_options options) && {
 }
 
 namespace {
-void number(std::string& out, std::uint64_t value) {
-    std::array<char, 8> encoded;
-    for (unsigned index = 0; index < encoded.size(); ++index) {
-        encoded[index] = static_cast<char>((value >> (index * 8)) & 255);
+struct cache_entry_size final {
+    void add(std::size_t bytes) {
+        if (bytes > (std::numeric_limits<std::size_t>::max)() - size_) {
+            throw std::length_error("database query cache entry is too large");
+        }
+        size_ += bytes;
     }
-    out.append(encoded.data(), encoded.size());
-}
-void number32(std::string& out, std::uint32_t value) {
-    std::array<char, 4> encoded;
-    for (unsigned index = 0; index < encoded.size(); ++index) {
-        encoded[index] = static_cast<char>((value >> (index * 8)) & 255);
+
+    void append(std::string_view bytes) {
+        add(bytes.size());
     }
-    out.append(encoded.data(), encoded.size());
+
+    void push_back(char) {
+        add(1);
+    }
+
+    std::size_t size_{0};
+};
+
+// Measure fixed-width scalars without reading or converting their values.
+template <typename output_type, typename read_type>
+void cache_integer(output_type& out, read_type read) {
+    using integer_type = std::invoke_result_t<read_type>;
+    if constexpr (std::is_same_v<output_type, cache_entry_size>) {
+        out.add(sizeof(integer_type));
+    } else {
+        const auto value = read();
+        std::array<char, sizeof(integer_type)> encoded;
+        for (std::size_t index = 0; index < encoded.size(); ++index) {
+            encoded[index] = static_cast<char>((value >> (index * 8)) & 255);
+        }
+        out.append(encoded.data(), encoded.size());
+    }
 }
-void text(std::string& out, std::string_view value) {
-    number(out, value.size());
+
+template <typename output_type>
+void cache_text(output_type& out, std::string_view value) {
+    cache_integer(out, [value] {
+        return static_cast<std::uint64_t>(value.size());
+    });
     out.append(value);
 }
 // A cache entry comes from an external store, so a truncated or malformed
@@ -137,54 +163,25 @@ void digest_bytes(sha256& digest, byte_view value) {
 // entry size before it allocates.
 constexpr char db_cache_row_marker = '\2';
 
-[[nodiscard]] std::size_t encoded_db_cache_rows_size(const db_rows& rows) {
+template <typename output_type>
+void encode_db_cache_rows(const db_rows& rows, output_type& out) {
     const auto names = rows.column_names();
-    std::size_t total_bytes = db_cache_entry_magic.size() + 8U + 8U;
+    out.append(db_cache_entry_magic);
+    cache_integer(out, [&rows] {
+        return static_cast<std::uint64_t>(rows.size());
+    });
+    cache_integer(out, [names] {
+        return static_cast<std::uint64_t>(names.size());
+    });
     for (const auto& name : names) {
-        total_bytes += 8U + name.size();
+        cache_text(out, name);
     }
     for (const auto& row : rows) {
-        if (row.size() != names.size()) {
-            throw conversion_error(conversion_error::code_type::invalid_format, "invalid database query cache entry");
-        }
-        total_bytes += 1U + row.size();
-        for (std::size_t index = 0; index < row.size(); ++index) {
-            const auto& field = row[index];
-            switch (field.type()) {
-                case db_value_type::null:
-                    break;
-                case db_value_type::string:
-                    total_bytes += 8U + field.value()->size();
-                    break;
-                case db_value_type::signed_value:
-                case db_value_type::unsigned_value:
-                    total_bytes += 8U;
-                    break;
-                case db_value_type::double_:
-                    total_bytes += db_result_access::is_single_precision_double(field) ? 4U : 8U;
-                    break;
-                case db_value_type::bool_:
-                    total_bytes += 1U;
-                    break;
-                case db_value_type::bytes:
-                    total_bytes += 8U + field.bytes()->size();
-                    break;
+        if constexpr (std::is_same_v<output_type, cache_entry_size>) {
+            if (row.size() != names.size()) {
+                throw conversion_error(conversion_error::code_type::invalid_format, "invalid database query cache entry");
             }
         }
-    }
-    return total_bytes;
-}
-
-void write_encoded_db_cache_rows(const db_rows& rows, std::size_t total_bytes, std::string& out) {
-    const auto names = rows.column_names();
-    out.reserve(total_bytes);
-    out.append(db_cache_entry_magic);
-    number(out, rows.size());
-    number(out, names.size());
-    for (const auto& name : names) {
-        text(out, name);
-    }
-    for (const auto& row : rows) {
         out.push_back(db_cache_row_marker);
         for (std::size_t index = 0; index < row.size(); ++index) {
             const auto& field = row[index];
@@ -194,33 +191,42 @@ void write_encoded_db_cache_rows(const db_rows& rows, std::size_t total_bytes, s
                     break;
                 case db_value_type::string:
                     out.push_back('\1');
-                    text(out, *field.value());
+                    cache_text(out, *field.value());
                     break;
                 case db_value_type::signed_value:
                     out.push_back('\2');
-                    number(out, static_cast<std::uint64_t>(db_result_access::signed_value(field)));
+                    cache_integer(out, [&field] {
+                        return static_cast<std::uint64_t>(db_result_access::signed_value(field));
+                    });
                     break;
                 case db_value_type::unsigned_value:
                     out.push_back('\3');
-                    number(out, db_result_access::unsigned_value(field));
+                    cache_integer(out, [&field] {
+                        return db_result_access::unsigned_value(field);
+                    });
                     break;
                 case db_value_type::double_:
                     if (db_result_access::is_single_precision_double(field)) {
                         out.push_back('\5');
-                        const auto single = static_cast<float>(db_result_access::double_value(field));
-                        number32(out, std::bit_cast<std::uint32_t>(single));
+                        cache_integer(out, [&field] {
+                            return std::bit_cast<std::uint32_t>(static_cast<float>(db_result_access::double_value(field)));
+                        });
                     } else {
                         out.push_back('\4');
-                        number(out, std::bit_cast<std::uint64_t>(db_result_access::double_value(field)));
+                        cache_integer(out, [&field] {
+                            return std::bit_cast<std::uint64_t>(db_result_access::double_value(field));
+                        });
                     }
                     break;
                 case db_value_type::bool_:
                     out.push_back('\6');
-                    out.push_back(db_result_access::bool_value(field) ? '\1' : '\0');
+                    cache_integer(out, [&field] {
+                        return static_cast<std::uint8_t>(db_result_access::bool_value(field));
+                    });
                     break;
                 case db_value_type::bytes:
                     out.push_back('\7');
-                    text(out, as_chars(*field.bytes()));
+                    cache_text(out, as_chars(*field.bytes()));
                     break;
             }
         }
@@ -748,15 +754,17 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
     if (!store && !publish_waiters) {
         co_return rows;
     }
-    const auto total_bytes = encoded_db_cache_rows_size(rows);
+    cache_entry_size entry_size;
+    encode_db_cache_rows(rows, entry_size);
     // An entry whose reply would exceed the store's limit would fail every hit;
     // like Pingora's ResponseTooLarge, the result stays valid but is not cached.
-    const bool write_to_store = store && store_->accepts_entry_size(total_bytes);
+    const bool write_to_store = store && store_->accepts_entry_size(entry_size.size_);
     if (!write_to_store && !publish_waiters) {
         co_return rows;
     }
     std::string encoded_bytes;
-    write_encoded_db_cache_rows(rows, total_bytes, encoded_bytes);
+    encoded_bytes.reserve(entry_size.size_);
+    encode_db_cache_rows(rows, encoded_bytes);
     std::string waiter_bytes;
     if (publish_waiters && write_to_store) {
         waiter_bytes = encoded_bytes;

@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <future>
@@ -1081,6 +1083,59 @@ TEST(Ruvia, db_query_result_cache_supports_custom_query_cache_store) {
         EXPECT_EQ(store->set_count_, sets_before);
         EXPECT_EQ(co_await read_sql_cached(executor, "oversized"), "uncached-again");
         EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{4});
+    });
+}
+
+TEST(Ruvia, db_query_result_cache_mixed_rows_honor_the_exact_store_limit) {
+    using namespace ruvia;
+    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
+    if (port_text == nullptr) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    const auto store = std::make_shared<memory_query_cache_store>();
+    db_client database(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1}, store, db_cache_config{});
+    test::drive_backend_client(attachment, database, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("CREATE TEMP TABLE cached_mixed AS SELECT 'warm'::text AS label, decode('00ff', 'hex') AS payload, NULL::text AS missing");
+        db_query query;
+        query.select(db_selection::star()).from("cached_mixed").cache({.duration_ = cache_lifetime});
+        const auto check_row = [](const db_rows& rows, std::string_view expected) {
+            ASSERT_EQ(rows.size(), 1U);
+            ASSERT_EQ(rows[0].size(), 3U);
+            EXPECT_EQ(rows[0][0].value(), expected);
+            const auto payload = rows[0][1].bytes();
+            ASSERT_TRUE(payload.has_value());
+            EXPECT_EQ(as_chars(*payload), std::string_view("\x00\xff", 2));
+            EXPECT_TRUE(rows[0][2].is_null());
+        };
+
+        check_row(co_await db.query(query), "warm");
+        if (store->entries_.empty()) {
+            ADD_FAILURE() << "The initial result was not cached";
+            co_return;
+        }
+        const auto entry_size = store->entries_.begin()->second.size();
+        co_await db.query_result_cache().clear();
+        store->set_max_entry_bytes(entry_size);
+        (void)co_await db.execute("UPDATE cached_mixed SET label = 'fits'");
+        check_row(co_await db.query(query), "fits");
+        (void)co_await db.execute("UPDATE cached_mixed SET label = 'miss'");
+        check_row(co_await db.query(query), "fits");
+
+        co_await db.query_result_cache().clear();
+        store->set_max_entry_bytes(entry_size - 1);
+        check_row(co_await db.query(query), "miss");
+        (void)co_await db.execute("UPDATE cached_mixed SET label = 'live'");
+        check_row(co_await db.query(query), "live");
     });
 }
 
