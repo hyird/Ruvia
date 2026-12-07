@@ -68,28 +68,6 @@ std::optional<std::time_t> http_civil_to_time_t(int year, int month, int day, in
     return static_cast<std::time_t>(total);
 }
 
-namespace {
-
-inline constexpr std::string_view date_header_prefix = "Date: ";
-inline constexpr std::string_view date_header_suffix = "\r\n";
-
-}  // namespace
-
-std::string_view format_http_date_header_line(std::array<char, http_date_header_line_size>& storage, std::optional<std::time_t> generated_date) noexcept {
-    if (!generated_date) {
-        return {};
-    }
-    const auto date = format_http_date(*generated_date);
-    if (!date) {
-        return {};
-    }
-    std::memcpy(storage.data(), date_header_prefix.data(), date_header_prefix.size());
-    std::memcpy(storage.data() + date_header_prefix.size(), date->data(), date->size());
-    storage[date_header_prefix.size() + date->size()] = date_header_suffix[0];
-    storage[date_header_prefix.size() + date->size() + 1] = date_header_suffix[1];
-    return std::string_view(storage.data(), storage.size());
-}
-
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -213,15 +191,16 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return make_parsed_http_date(year, month, day, hour, minute, second);
 }
 
-// Allocation-free wire value; an unrepresentable date must not be truncated or
-// substituted with a different timestamp. Fixed English names are independent
-// of the process locale, as required by RFC 9110 section 5.6.7.
-[[nodiscard]] std::optional<std::array<char, http_imf_fixdate_size>> format_utc_wire_date(std::time_t value, std::chrono::seconds::rep first) noexcept {
+// RFC 9110 §5.6.7 imports RFC 5322's minimum year for HTTP dates.
+constexpr auto http_date_first_second = detail::utc_year_start(1900);
+
+// An out-of-range date leaves the output untouched. Use fixed English names
+// independently of the process locale (RFC 9110 §5.6.7).
+[[nodiscard]] bool write_utc_wire_date(std::span<char, http_imf_fixdate_size> output, std::time_t value, std::chrono::seconds::rep first) noexcept {
     const auto utc = detail::http_utc_tm(value, first, detail::utc_year_start(10000));
     if (!utc) {
-        return std::nullopt;
+        return false;
     }
-    std::array<char, http_imf_fixdate_size> output{};
     auto* out = output.data();
     const long year = static_cast<long>(utc->tm_year) + 1900;
 
@@ -255,19 +234,37 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     out[i++] = 'G';
     out[i++] = 'M';
     out[i++] = 'T';
+    return true;
+}
+
+[[nodiscard]] std::optional<std::array<char, http_imf_fixdate_size>> format_utc_wire_date(std::time_t value, std::chrono::seconds::rep first) noexcept {
+    std::optional<std::array<char, http_imf_fixdate_size>> output(std::in_place);
+    if (!write_utc_wire_date(*output, value, first)) {
+        return std::nullopt;
+    }
     return output;
 }
 
 }  // namespace
 
 std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
-    // RFC 9110 section 5.6.7 imports the year semantics of RFC 5322
-    // section 3.3, which restricts years to 1900 or later.
-    return format_utc_wire_date(value, detail::utc_year_start(1900));
+    return format_utc_wire_date(value, http_date_first_second);
 }
 
 std::optional<std::array<char, http_imf_fixdate_size>> detail::format_cookie_expires(std::time_t value) noexcept {
     return format_utc_wire_date(value, detail::utc_year_start(1601));
+}
+
+std::string_view detail::format_http_date_header_line(std::array<char, http_date_header_line_size>& storage, std::optional<std::time_t> generated_date) noexcept {
+    constexpr std::string_view prefix = "Date: ";
+    constexpr std::string_view suffix = "\r\n";
+    const auto date_bytes = std::span(storage).subspan<prefix.size(), http_imf_fixdate_size>();
+    if (!generated_date || !write_utc_wire_date(date_bytes, *generated_date, http_date_first_second)) {
+        return {};
+    }
+    std::memcpy(storage.data(), prefix.data(), prefix.size());
+    std::memcpy(storage.data() + prefix.size() + date_bytes.size(), suffix.data(), suffix.size());
+    return {storage.data(), storage.size()};
 }
 
 std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing) noexcept {

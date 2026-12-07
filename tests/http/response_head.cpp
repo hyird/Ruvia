@@ -492,6 +492,13 @@ TEST(Ruvia, response_head_emits_well_formed_normal) {
     EXPECT_TRUE((head.find("Date: Tue, 14 Nov 2023 22:13:20 GMT\r\n") != std::string_view::npos));
     EXPECT_TRUE((head.find("Content-Length: 5\r\n") != std::string_view::npos));  // auto, body size
     EXPECT_TRUE(head.ends_with("\r\n\r\n"));                                      // blank-line terminator
+
+    // Out-of-range timestamps must omit the whole field line, including its CRLF.
+    for (const auto timestamp : {std::int64_t{-2'208'988'801}, std::int64_t{253'402'300'800}}) {
+        if (std::in_range<std::time_t>(timestamp)) {
+            EXPECT_EQ(emit_buffered_head(response, http_known_method::get, ruvia::http_protocol_version::http11, static_cast<std::time_t>(timestamp)), clockless_head);
+        }
+    }
 }
 
 TEST(Ruvia, response_head_extension_status_uses_an_empty_reason_phrase) {
@@ -510,10 +517,11 @@ TEST(Ruvia, response_head_preserves_explicit_server_and_does_not_duplicate_date)
     response.header("Server", "custom");
     response.header("Date", "Wed, 21 Oct 2015 07:28:00 GMT");
     response.body("x");
-    const auto head = emit_buffered_head(response);
+    const auto head = emit_buffered_head(response, http_known_method::get, ruvia::http_protocol_version::http11, std::time_t{1'700'000'000});
 
     EXPECT_TRUE((head.find("Server: custom\r\n") != std::string_view::npos));
     EXPECT_EQ(count_occurrences(head, "Server: "), std::size_t{1});
+    EXPECT_NE(head.find("Date: Wed, 21 Oct 2015 07:28:00 GMT\r\n"), std::string_view::npos);
     EXPECT_EQ(count_occurrences(head, "Date: "), std::size_t{1});  // exactly one Date
 }
 
