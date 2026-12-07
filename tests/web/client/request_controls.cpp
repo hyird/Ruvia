@@ -586,6 +586,28 @@ TEST(Ruvia, http_client_dial_and_dns_ports_reject_invalid_original_integer_domai
         ruvia::http_client client(attachment.loop(), {.base_url_ = "http://127.0.0.1:8001"});
         const std::array addresses{ruvia::http_client_endpoint_address("127.0.0.1", 0)};
         EXPECT_THROW(client.ref().update_dns(addresses), std::invalid_argument);
+
+        const ruvia::http_client_endpoint_address preferred("127.0.0.2", 8002);
+        const ruvia::http_client_endpoint_address fallback("127.0.0.1", 8001);
+        const auto origin = client.ref();
+        origin.update_dns({preferred, preferred});
+        const auto single = origin.dns_snapshot();
+        EXPECT_EQ(single.size(), 1U);
+        if (!single.empty()) {
+            EXPECT_EQ(single.front().ip_, preferred.ip_);
+            EXPECT_EQ(single.front().port_, preferred.port_);
+        }
+
+        origin.update_dns({preferred, preferred, fallback, preferred, fallback});
+        EXPECT_THROW(origin.update_dns({fallback, preferred, addresses.front()}), std::invalid_argument);
+        const auto ordered = origin.dns_snapshot();
+        EXPECT_EQ(ordered.size(), 2U);
+        if (ordered.size() == 2) {
+            EXPECT_EQ(ordered[0].ip_, preferred.ip_);
+            EXPECT_EQ(ordered[0].port_, preferred.port_);
+            EXPECT_EQ(ordered[1].ip_, fallback.ip_);
+            EXPECT_EQ(ordered[1].port_, fallback.port_);
+        }
         co_await client.shutdown();
         attachment.request_stop();
     };

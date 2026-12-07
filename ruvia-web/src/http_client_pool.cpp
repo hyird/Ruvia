@@ -397,20 +397,31 @@ void http_client_pool::update_dns(std::span<const http_client_endpoint_address> 
     if (addresses.empty()) {
         throw std::invalid_argument("HTTP DNS snapshot must not be empty");
     }
-    std::vector<asio::ip::tcp::endpoint> endpoints;
-    endpoints.reserve(addresses.size());
-    for (const auto& value : addresses) {
-        if (value.port_.value() == 0) {
+    const auto endpoint_from_address = [](const http_client_endpoint_address& value) {
+        const auto port = value.port_.value();
+        if (port == 0) {
             throw std::invalid_argument("HTTP DNS snapshot requires numeric addresses and positive ports");
         }
-        const asio::ip::tcp::endpoint endpoint(to_asio_address(value.ip_), value.port_.value());
-        if (std::ranges::find(endpoints, endpoint) == endpoints.end()) {
-            endpoints.push_back(endpoint);
+        return asio::ip::tcp::endpoint(to_asio_address(value.ip_), port);
+    };
+    const auto first = endpoint_from_address(addresses.front());
+    std::vector<asio::ip::tcp::endpoint> endpoints;
+    for (const auto& value : addresses.subspan(1)) {
+        const auto endpoint = endpoint_from_address(value);
+        if (endpoints.empty()) {
+            if (endpoint == first) {
+                continue;
+            }
+            endpoints.reserve(addresses.size());
+            endpoints.push_back(first);
+        } else if (std::ranges::find(endpoints, endpoint) != endpoints.end()) {
+            continue;
         }
+        endpoints.push_back(endpoint);
     }
     dns_resolve_result result;
-    if (endpoints.size() == 1) {
-        result.literal_ = endpoints.front();
+    if (endpoints.empty()) {
+        result.literal_ = first;
     } else {
         result.addresses_ = asio::ip::tcp::resolver::results_type::create(endpoints.begin(), endpoints.end(), "", "");
     }
