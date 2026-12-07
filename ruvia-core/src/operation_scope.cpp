@@ -191,26 +191,14 @@ capability_link::capability_link(capability_link&& other, void* target) noexcept
     target_(target),
     cleanup_(other.cleanup_),
     active_(other.active_) {
-    if (scope_ != nullptr) {
-        if (previous_ != nullptr) {
-            previous_->next_ = this;
-        } else {
-            scope_->capability_head_ = this;
-        }
-        if (next_ != nullptr) {
-            next_->previous_ = this;
-        }
-    }
-    other.scope_ = nullptr;
-    other.previous_ = nullptr;
-    other.next_ = nullptr;
+    other.replace_in_list(this);
     other.target_ = nullptr;
     other.cleanup_ = nullptr;
     other.active_ = false;
 }
 
 capability_link::~capability_link() {
-    unlink();
+    replace_in_list(nullptr);
 }
 
 void capability_link::require_active() const {
@@ -245,17 +233,14 @@ void capability_link::link(operation_scope& scope) noexcept {
     scope.capability_head_ = this;
 }
 
-void capability_link::unlink() noexcept {
+void capability_link::replace_in_list(capability_link* replacement) noexcept {
     if (scope_ == nullptr) {
         return;
     }
-    if (previous_ != nullptr) {
-        previous_->next_ = next_;
-    } else {
-        scope_->capability_head_ = next_;
-    }
+    auto& incoming = previous_ != nullptr ? previous_->next_ : scope_->capability_head_;
+    incoming = replacement != nullptr ? replacement : next_;
     if (next_ != nullptr) {
-        next_->previous_ = previous_;
+        next_->previous_ = replacement != nullptr ? replacement : previous_;
     }
     scope_ = nullptr;
     previous_ = nullptr;
@@ -266,7 +251,7 @@ void capability_link::expire() noexcept {
     const auto cleanup = cleanup_;
     auto* target = target_;
     active_ = false;
-    unlink();
+    replace_in_list(nullptr);
     if (cleanup != nullptr) {
         cleanup(target);
     }

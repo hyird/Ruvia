@@ -1647,18 +1647,21 @@ TEST(Ruvia, scoped_capabilities_copy_move_and_unregister_without_expiring_other_
     using namespace ruvia::test::scoped_operation_tests;
     ruvia::operation_scope scope;
     int expired_count = 0;
+    int discarded_count = 0;
+    test_scoped_capability tail(scope, expired_count);
     test_scoped_capability source(scope, expired_count);
+    std::optional<test_scoped_capability> discarded(std::in_place, scope, discarded_count);
     test_scoped_capability moved(std::move(source));
-    {
-        test_scoped_capability discarded(moved);
-    }
+    EXPECT_THROW(source.use(), std::logic_error);
     test_scoped_capability copied(moved);
+    discarded.reset();
     EXPECT_EQ(expired_count, 0);
     scope.close();
-    EXPECT_EQ(expired_count, 2);
+    EXPECT_EQ(expired_count, 3);
+    EXPECT_EQ(discarded_count, 0);
 
     test_scoped_capability expired_copy(copied);
-    for (const auto* capability : {&source, &moved, &copied, &expired_copy}) {
+    for (const auto* capability : {&source, &moved, &copied, &tail, &expired_copy}) {
         bool rejected = false;
         try {
             capability->use();
@@ -1668,7 +1671,7 @@ TEST(Ruvia, scoped_capabilities_copy_move_and_unregister_without_expiring_other_
         EXPECT_TRUE(rejected);
     }
     scope.close();
-    EXPECT_EQ(expired_count, 2);
+    EXPECT_EQ(expired_count, 3);
 }
 
 TEST(Ruvia, scoped_capability_cleanup_can_destroy_its_owner_and_a_sibling) {

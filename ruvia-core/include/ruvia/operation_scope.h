@@ -149,7 +149,8 @@ public:
 private:
     friend class operation_scope;
     void link(operation_scope& scope) noexcept;
-    void unlink() noexcept;
+    // A replacement already holds this node's links; nullptr just removes it.
+    void replace_in_list(capability_link* replacement) noexcept;
     void expire() noexcept;
 
     operation_scope* scope_{nullptr};
