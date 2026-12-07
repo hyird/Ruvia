@@ -2051,6 +2051,10 @@ TEST(Ruvia, byte_range_set_ignores_invalid_and_unknown_values) {
     EXPECT_TRUE(is_ignored_range("bytes=0-x", 1000));
     EXPECT_TRUE(is_ignored_range("bytes=-x", 1000));
     EXPECT_TRUE(is_ignored_range("bytes=-", 1000));
+    EXPECT_TRUE(is_ignored_range("bytes=0--1", 1000));
+    EXPECT_TRUE(is_ignored_range("bytes=0 -1", 1000));
+    EXPECT_TRUE(is_ignored_range("bytes=0- 1", 1000));
+    EXPECT_TRUE(is_ignored_range("bytes=0-1 \t 2-3", 1000));
     EXPECT_TRUE(is_ignored_range("bytes=", 1000));
 }
 
@@ -2098,6 +2102,9 @@ TEST(Ruvia, byte_range_set_huge_decimal_numerals_preserve_semantics) {
 
     EXPECT_TRUE(is_ignored_range("bytes=184467440737095516160x-", 1000));
     EXPECT_TRUE(is_ignored_range("bytes=184467440737095516160-184467440737095516159", 1000));
+    EXPECT_TRUE(is_unsatisfiable_range("bytes=00018446744073709551616-18446744073709551617", 1000));
+    EXPECT_TRUE(is_ignored_range("bytes=18446744073709551616-18446744073709551615", 1000));
+    EXPECT_TRUE(is_unsatisfiable_range("bytes=18446744073709551615-18446744073709551616", 1000));
 }
 
 TEST(Ruvia, byte_range_set_preserves_disjoint_order_and_coalesces_touching_ranges) {

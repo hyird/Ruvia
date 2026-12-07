@@ -57,9 +57,12 @@ TEST(RuviaHttpPublicApi, strict_byte_ranges_content_range_and_streaming_slicer) 
     EXPECT_FALSE(ruvia::parse_http_content_range("bytes 20-10/100").has_value());
     EXPECT_FALSE(ruvia::parse_http_content_range("bytes 0-100/100").has_value());
     EXPECT_FALSE(ruvia::parse_http_content_range("bytes */100").has_value());
-    for (const auto invalid : {"bytes\t0-1/2", "bytes  0-1/2", " bytes 0-1/2", "bytes 0-1/2 ", "bytes 0-1/2\t"}) {
+    for (const auto invalid : {"bytes\t0-1/2", "bytes  0-1/2", " bytes 0-1/2", "bytes 0-1/2 ", "bytes 0-1/2\t", "bytes 0--1/2", "bytes 0-1/2/3", "bytes 0-1/18446744073709551616"}) {
         EXPECT_FALSE(ruvia::parse_http_content_range(invalid).has_value()) << invalid;
     }
+    const auto largest_total = ruvia::parse_http_content_range("BYTES 0000-18446744073709551614/18446744073709551615");
+    ASSERT_TRUE(largest_total.has_value());
+    EXPECT_EQ(largest_total->length(), (std::numeric_limits<std::uint64_t>::max)());
 
     // Streaming slicer for multipart/byteranges (including offset-based feeding).
     constexpr std::string_view payload = "0123456789abcdefghijklmnopqrstuvwxyz";

@@ -1,6 +1,7 @@
 #include "ruvia/http_range.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -98,6 +100,43 @@ struct multipart_range_size final {
     std::uint64_t fixed_part_bytes_;
     std::size_t media_type_bytes_;
 };
+
+struct range_decimal final {
+    std::uint64_t value_{0};
+    std::string_view digits_;
+    bool overflow_{false};
+
+    [[nodiscard]] bool exact() const noexcept {
+        return !digits_.empty() && !overflow_;
+    }
+};
+
+[[nodiscard]] range_decimal consume_range_decimal(std::string_view& input) noexcept {
+    if (input.empty()) {
+        return {};
+    }
+    std::uint64_t value = 0;
+    const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), value);
+    const auto size = static_cast<std::size_t>(end - input.data());
+    const auto digits = input.substr(0, size);
+    input.remove_prefix(size);
+    const bool overflow = error == std::errc::result_out_of_range;
+    return {overflow ? (std::numeric_limits<std::uint64_t>::max)() : value, digits, overflow};
+}
+
+[[nodiscard]] bool range_bound_greater(const range_decimal& first, const range_decimal& last) noexcept {
+    if (first.value_ != last.value_) {
+        return first.value_ > last.value_;
+    }
+    if (!first.overflow_ || !last.overflow_) {
+        return first.overflow_;
+    }
+    // Saturation cannot hide an inverted interval. Both digit strings have
+    // a nonzero digit, so compare their significant lengths and digits.
+    const auto left = first.digits_.substr(first.digits_.find_first_not_of('0'));
+    const auto right = last.digits_.substr(last.digits_.find_first_not_of('0'));
+    return left.size() > right.size() || (left.size() == right.size() && left > right);
+}
 
 }  // namespace
 
@@ -240,85 +279,63 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
         return true;
     };
 
-    auto specs = http_trim_ows(field_value.substr(unit_prefix.size()));
-    if (specs.empty()) {
-        return result;
-    }
+    auto specs = field_value.substr(unit_prefix.size());
     result.ignored_ = false;
     std::size_t empty_members = 0;
     bool saw_range_spec = false;
-    bool has_more = false;
-    do {
-        const auto comma = specs.find(',');
-        auto spec = http_trim_ows(specs.substr(0, comma));
-        has_more = comma != std::string_view::npos;
-        specs = has_more ? specs.substr(comma + 1) : std::string_view{};
-        if (spec.empty()) {
+    for (;;) {
+        specs = http_trim_ows(specs);
+        if (specs.empty() || specs.front() == ',') {
             if (++empty_members > 32) {
-                return http_byte_range_set{};
+                return {};
             }
-            continue;
-        }
-        saw_range_spec = true;
-        const auto dash = spec.find('-');
-        if (dash == std::string_view::npos || spec.find('-', dash + 1) != std::string_view::npos) {
-            return http_byte_range_set{};
-        }
-        const auto first = spec.substr(0, dash);
-        const auto last = spec.substr(dash + 1);
-        if (first.empty()) {
-            const auto suffix = parse_saturating_decimal(last);
-            if (!suffix) {
-                return http_byte_range_set{};
+        } else {
+            const auto first = consume_range_decimal(specs);
+            if (!specs.starts_with('-')) {
+                return {};
             }
-            if (*suffix == 0) {
-                continue;
+            specs.remove_prefix(1);
+            const auto last = consume_range_decimal(specs);
+            specs = http_trim_ows(specs);
+            if (!specs.empty() && specs.front() != ',') {
+                return {};
             }
-            if (representation_length == 0) {
-                // RFC 9110 §14.1.2: the suffix is satisfiable, but has no octets to send as a range.
-                return http_byte_range_set{};
-            }
-            const auto length = (std::min)(*suffix, representation_length);
-            if (!add_range(representation_length - length, length)) {
-                return http_byte_range_set{};
-            }
-            continue;
-        }
-        const auto parsed_start = parse_saturating_decimal(first);
-        const auto parsed_end = parse_saturating_decimal(last);
-        if (!parsed_start || (!last.empty() && !parsed_end)) {
-            return http_byte_range_set{};
-        }
-        const auto start = *parsed_start;
-        const auto end = parsed_end.value_or(0);
-        if (!last.empty()) {
-            if (start > end) {
-                return http_byte_range_set{};
-            }
-            if (start == (std::numeric_limits<std::uint64_t>::max)() && end == start) {
-                auto normalized_first = first;
-                auto normalized_last = last;
-                while (normalized_first.size() > 1 && normalized_first.front() == '0') {
-                    normalized_first.remove_prefix(1);
+
+            saw_range_spec = true;
+            if (first.digits_.empty()) {
+                if (last.digits_.empty()) {
+                    return {};
                 }
-                while (normalized_last.size() > 1 && normalized_last.front() == '0') {
-                    normalized_last.remove_prefix(1);
+                if (last.value_ != 0) {
+                    // RFC 9110 §14.1.2: an empty representation has no octets to send.
+                    if (representation_length == 0) {
+                        return {};
+                    }
+                    const auto length = (std::min)(last.value_, representation_length);
+                    if (!add_range(representation_length - length, length)) {
+                        return {};
+                    }
                 }
-                if (normalized_first.size() > normalized_last.size() || (normalized_first.size() == normalized_last.size() && normalized_first > normalized_last)) {
-                    return http_byte_range_set{};
+            } else {
+                if (!last.digits_.empty() && range_bound_greater(first, last)) {
+                    return {};
+                }
+                if (first.value_ < representation_length) {
+                    const auto limit = representation_length - 1;
+                    const auto end = last.digits_.empty() ? limit : (std::min)(last.value_, limit);
+                    if (!add_range(first.value_, end - first.value_ + 1)) {
+                        return {};
+                    }
                 }
             }
         }
-        if (start >= representation_length) {
-            continue;
+        if (specs.empty()) {
+            break;
         }
-        const auto clamped_end = last.empty() ? representation_length - 1 : (std::min)(end, representation_length - 1);
-        if (!add_range(start, clamped_end - start + 1)) {
-            return http_byte_range_set{};
-        }
-    } while (has_more);
-    if (result.count_ == 0 && !saw_range_spec) {
-        return http_byte_range_set{};
+        specs.remove_prefix(1);
+    }
+    if (!saw_range_spec) {
+        return {};
     }
     return result;
 }
@@ -328,28 +345,25 @@ std::optional<http_content_range> parse_http_content_range(std::string_view fiel
     if (!http_ascii_starts_with_ignore_case(field_value, unit) || field_value.size() == unit.size() || field_value[unit.size()] != ' ') {
         return std::nullopt;
     }
-    const auto spec = field_value.substr(unit.size() + 1);
-    const auto dash = spec.find('-');
-    if (dash == std::string_view::npos) {
+    auto spec = field_value.substr(unit.size() + 1);
+    const auto first = consume_range_decimal(spec);
+    if (!first.exact() || !spec.starts_with('-')) {
         return std::nullopt;
     }
-    const auto slash = spec.find('/', dash + 1);
-    if (slash == std::string_view::npos || spec.find('/', slash + 1) != std::string_view::npos || spec.find('-', dash + 1) != std::string_view::npos) {
+    spec.remove_prefix(1);
+    const auto last = consume_range_decimal(spec);
+    if (!last.exact() || !spec.starts_with('/')) {
         return std::nullopt;
     }
-    const auto first = parse_integer<std::uint64_t>(spec.substr(0, dash));
-    const auto last = parse_integer<std::uint64_t>(spec.substr(dash + 1, slash - dash - 1));
-    const auto total = parse_integer<std::uint64_t>(spec.substr(slash + 1));
-    if (!first || !last || !total) {
-        return std::nullopt;
-    }
-    if (*first > *last || *last >= *total) {
+    spec.remove_prefix(1);
+    const auto total = consume_range_decimal(spec);
+    if (!total.exact() || !spec.empty() || first.value_ > last.value_ || last.value_ >= total.value_) {
         return std::nullopt;
     }
     return http_content_range{
-        .first_ = *first,
-        .last_ = *last,
-        .total_ = *total,
+        .first_ = first.value_,
+        .last_ = last.value_,
+        .total_ = total.value_,
     };
 }
 
