@@ -1281,6 +1281,8 @@ TEST(Ruvia, http_client_redirect_validates_path_before_dot_segment_removal) {
     for (const std::string_view valid : {"/bad%20space/../next", "/%25/../next", "/%5Bbad%5D/../next", "http://example.com/%25/../next", "//example.com/%25/../next"}) {
         check_resolved_target(origin, "/base/page", valid, "/next");
     }
+    check_resolved_target(origin, "/base/page", "/%00/../next?value=%00", "/next?value=%00");
+    check_redirect_target_failure(origin, "/base/page", "/next/%00/.", http_client_redirect_resolution_error::invalid_location);
 }
 
 TEST(Ruvia, http_client_redirect_empty_reference_path_preserves_base_path) {
