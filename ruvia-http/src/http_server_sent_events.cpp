@@ -4,7 +4,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -100,35 +102,40 @@ constexpr std::string_view sse_default_event_type = "message";
 // matches decoding the stream first.
 [[nodiscard]] bool replace_ill_formed_utf8(std::string& value, std::size_t max_bytes) {
     const std::string_view bytes(value);
-    std::string repaired;
+    // The buffered field already fits. Only a replacement wider than its
+    // maximal subpart consumes additional budget.
+    std::size_t growth_left = max_bytes - bytes.size();
+    std::optional<std::string> repaired;
     std::size_t copy_start = 0;
     for (std::size_t index = 0; index < bytes.size();) {
-        if (static_cast<unsigned char>(bytes[index]) < 0x80) {
-            ++index;
-            continue;
+        index = detail::advance_ascii_utf8(bytes, index, bytes.size());
+        if (index == bytes.size()) {
+            break;
         }
         const auto sequence = scan_utf8_sequence(bytes, index);
         if (!sequence.well_formed_) {
-            const auto valid_bytes = index - copy_start;
-            const auto available = max_bytes - repaired.size();
-            if (valid_bytes > available || sse_replacement_character.size() > available - valid_bytes) {
+            const auto growth = sse_replacement_character.size() - sequence.length_;
+            if (growth > growth_left) {
                 return false;
             }
-            if (copy_start == 0) {
-                repaired.reserve(bytes.size());
+            growth_left -= growth;
+            if (growth == 0 && !repaired) {
+                std::memcpy(value.data() + index, sse_replacement_character.data(), sse_replacement_character.size());
+            } else {
+                if (!repaired) {
+                    repaired.emplace();
+                    repaired->reserve(bytes.size() + growth);
+                }
+                repaired->append(bytes.substr(copy_start, index - copy_start));
+                repaired->append(sse_replacement_character);
+                copy_start = index + sequence.length_;
             }
-            repaired.append(bytes.substr(copy_start, valid_bytes));
-            repaired.append(sse_replacement_character);
-            copy_start = index + sequence.length_;
         }
         index += sequence.length_;
     }
-    if (copy_start != 0) {
-        if (bytes.size() - copy_start > max_bytes - repaired.size()) {
-            return false;
-        }
-        repaired.append(bytes.substr(copy_start));
-        value.swap(repaired);
+    if (repaired) {
+        repaired->append(bytes.substr(copy_start));
+        value.swap(*repaired);
     }
     return true;
 }

@@ -640,6 +640,21 @@ TEST(Ruvia, sse_parser_releases_large_discarded_field_storage_before_the_next_ev
     }
 }
 
+TEST(Ruvia, sse_parser_repairs_equal_width_invalid_utf8_without_allocating) {
+    const std::string prefix(512, 'x');
+    const auto line = "data: " + prefix + "\xF0\x9F\x92\n";
+    ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(prefix.size() + 4)});
+    ASSERT_TRUE(parser.parse(line).holds<ruvia::decode_need_input>());
+
+    const auto dispatched = [&] {
+        const allocation_scope scope(0);
+        return parser.parse("\n");
+    }();
+    const auto* event = dispatched.get_if<ruvia::sse_event>();
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(event->data(), prefix + "\xEF\xBF\xBD");
+}
+
 TEST(Ruvia, sse_parser_transfers_large_ids_and_discards_unpublished_updates) {
     const std::string large_id(128 * 1024, 'x');
     const auto field = "id: " + large_id + '\n';

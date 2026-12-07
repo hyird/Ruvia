@@ -2651,6 +2651,7 @@ TEST(Ruvia, sse_parser_replaces_ill_formed_utf8_and_ignores_ids_with_nul) {
     EXPECT_EQ(parse_stream({input}), (std::vector<parsed_event>{{"\xEF\xBF\xBD", "\xEF\xBF\xBD\xEF\xBF\xBD\ncaf\xC3\xA9", ""}}));
     // A truncated sequence at a line end is replaced; the LF stays a separator.
     EXPECT_EQ(parse_stream({"data: \xE2\x82\ndata: \xAC\n\n"}), (std::vector<parsed_event>{{"message", "\xEF\xBF\xBD\n\xEF\xBF\xBD", ""}}));
+    EXPECT_EQ(parse_stream({"data: \xF0\x9F\x92-\xFF-\xF1\x80\x80\n\n"}), (std::vector<parsed_event>{{"message", "\xEF\xBF\xBD-\xEF\xBF\xBD-\xEF\xBF\xBD", ""}}));
 }
 
 TEST(Ruvia, sse_parser_stops_buffering_an_id_at_nul_regardless_of_input_split) {
