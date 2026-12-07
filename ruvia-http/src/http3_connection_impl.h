@@ -306,12 +306,12 @@ public:
         }
 
         template <typename fn_type>
-        void for_each(fn_type&& fn) const {
+        void for_each(fn_type&& fn) {
             for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
                 const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
                 fn(inline_ids_[idx], *inline_[idx]);
             }
-            for (const auto& [stream_id, stream] : overflow_) {
+            for (auto& [stream_id, stream] : overflow_) {
                 fn(stream_id, stream);
             }
         }

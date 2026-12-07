@@ -472,28 +472,34 @@ int http3_connection::impl::end_stream_callback(nghttp3_conn*, std::int64_t stre
 }
 
 void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
-    std::array<std::int64_t, 32> inline_ids{};
+    struct candidate final {
+        std::int64_t id_;
+        stream_state* state_;
+    };
+    std::array<candidate, 32> inline_candidates{};
     std::size_t inline_count = 0;
-    std::vector<std::int64_t> overflow_ids;
-    streams_.for_each([&](std::int64_t stream_id, const stream_state& stream) {
+    std::vector<candidate> overflow;
+    streams_.for_each([&](std::int64_t stream_id, stream_state& stream) {
         if ((stream_id & 3) != 0 || stream_id < goaway_id || !stream.head_submitted() || stream.unprocessed_) {
             return;
         }
-        if (!overflow_ids.empty()) {
-            overflow_ids.push_back(stream_id);
-        } else if (inline_count < inline_ids.size()) {
-            inline_ids[inline_count++] = stream_id;
+        const candidate entry{stream_id, &stream};
+        if (!overflow.empty()) {
+            overflow.push_back(entry);
+        } else if (inline_count < inline_candidates.size()) {
+            inline_candidates[inline_count++] = entry;
         } else {
-            overflow_ids.reserve(streams_.size());
-            overflow_ids.assign(inline_ids.begin(), inline_ids.end());
-            overflow_ids.push_back(stream_id);
+            overflow.reserve(2 * inline_candidates.size());
+            overflow.assign(inline_candidates.begin(), inline_candidates.end());
+            overflow.push_back(entry);
         }
     });
-    const std::span<std::int64_t> ids = overflow_ids.empty() ? std::span<std::int64_t>(inline_ids.data(), inline_count) : std::span<std::int64_t>(overflow_ids);
-    std::sort(ids.begin(), ids.end());
-    for (const auto stream_id : ids) {
-        auto& stream = *streams_.find(stream_id);
-        report_unprocessed(stream_id, stream, !stream.read_aborted_, !stream.write_aborted_);
+    const auto candidates = overflow.empty() ? std::span(inline_candidates).first(inline_count) : std::span(overflow);
+    std::ranges::sort(candidates, {}, &candidate::id_);
+    // Reporting queues events without erasing any stream.
+    for (const auto& entry : candidates) {
+        auto& stream = *entry.state_;
+        report_unprocessed(entry.id_, stream, !stream.read_aborted_, !stream.write_aborted_);
     }
 }
 

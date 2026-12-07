@@ -1056,8 +1056,15 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_as_unprocessed) {
 
     // Streams 8 and up never reach the server before it drains.
     constexpr auto notice = (ruvia::http_stream_id{1} << 62) - 4;
-    ASSERT_EQ(peers.client_.submit_request_head(8, get_request_head), ruvia::http_submit_status::accepted);
-    ASSERT_EQ(peers.client_.submit_request_head(12, get_request_head), ruvia::http_submit_status::accepted);
+    constexpr std::size_t queued_requests = 40;
+    std::vector<ruvia::http_stream_id> queued_ids;
+    std::string final_sequence = "G";
+    for (std::size_t index = 0; index < queued_requests; ++index) {
+        const auto stream_id = ruvia::http_stream_id{8} + 4 * static_cast<ruvia::http_stream_id>(index);
+        ASSERT_EQ(peers.client_.submit_request_head(stream_id, get_request_head), ruvia::http_submit_status::accepted);
+        queued_ids.push_back(stream_id);
+        final_sequence.append("UTT");
+    }
     ASSERT_EQ(peers.client_.submit_request_head(notice, get_request_head), ruvia::http_submit_status::accepted);
     ASSERT_EQ(peers.server_.begin_drain(), ruvia::http_submit_status::accepted);
     client.clear();
@@ -1072,9 +1079,9 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_as_unprocessed) {
     ASSERT_TRUE(peers.to_client(client));
     ASSERT_EQ(client.goaways_.size(), std::size_t{1});
     EXPECT_EQ(client.goaways_[0], std::optional<ruvia::http_stream_id>(8));
-    EXPECT_EQ(client.unprocessed_, (std::vector<ruvia::http_stream_id>{8, 12}));
-    EXPECT_EQ(client.sequence_, std::string("GUTTUTT"));
-    for (const ruvia::http_stream_id stream_id : {8U, 12U}) {
+    EXPECT_EQ(client.unprocessed_, queued_ids);
+    EXPECT_EQ(client.sequence_, final_sequence);
+    for (const auto stream_id : queued_ids) {
         SCOPED_TRACE(stream_id);
         EXPECT_TRUE(has_local_cancel(client, stream_id, ruvia::http3_transport_action::stop_sending));
         EXPECT_TRUE(has_local_cancel(client, stream_id, ruvia::http3_transport_action::reset_stream));
@@ -1089,7 +1096,8 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_as_unprocessed) {
 
     // QUIC retires the cancelled streams without another event naming them;
     // the two completed streams close cleanly without stream_closed events.
-    for (const auto stream_id : {ruvia::http_stream_id{8}, ruvia::http_stream_id{12}, notice}) {
+    EXPECT_EQ(peers.client_.close_stream(notice, std::nullopt, ruvia::http3_error_code::request_cancelled), ruvia::http3_transport_status::accepted);
+    for (const auto stream_id : queued_ids) {
         EXPECT_EQ(peers.client_.close_stream(stream_id, std::nullopt, ruvia::http3_error_code::request_cancelled), ruvia::http3_transport_status::accepted);
     }
     EXPECT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
