@@ -806,6 +806,28 @@ TEST(Ruvia, json_append_of_borrowed_tokens_reuses_capacity_and_survives_failed_g
     });
 }
 
+TEST(Ruvia, json_pointer_compares_long_escaped_segments_without_allocating) {
+    const std::string prefix(512, 'a');
+    const auto source = "{\"" + prefix + "/~2\":0,\"" + prefix + "/~1\":[7]}";
+    const auto root = ruvia::json_value::parse(source).take_value();
+    const auto pointer = "/" + prefix + "~1~01/0";
+    const auto invalid = "/" + prefix + "~1~2";
+    std::string_view selected;
+    bool found = false;
+    bool rejected = false;
+    const auto visit = [&selected](const ruvia::json_value& value) {
+        selected = value.view();
+    };
+    {
+        const allocation_scope scope(0);
+        found = root.visit_pointer(pointer, visit);
+        rejected = !root.visit_pointer(invalid, visit);
+    }
+    EXPECT_TRUE(found);
+    EXPECT_TRUE(rejected);
+    EXPECT_EQ(selected, "7");
+}
+
 TEST(Ruvia, url_decode_form_compacts_borrowed_storage_without_allocating) {
     for (const std::string_view discarded_prefix : {std::string_view{}, std::string_view("discard/")}) {
         std::string storage(discarded_prefix);

@@ -236,10 +236,13 @@ bool json_parse_budget::skip_value(std::string_view& input, std::size_t depth) n
     return skip_json_value(input, depth, consume);
 }
 
-unique_lookup<std::string_view> find_json_member(std::string_view object, std::string_view field) {
+namespace {
+
+template <typename matches_type>
+[[nodiscard]] unique_lookup<std::string_view> find_json_member_if(std::string_view object, const matches_type& matches) {
     unique_lookup<std::string_view> match;
-    const auto visited = visit_json_object_fields(object, [&match, field](std::string_view key, std::string_view value) {
-        if (key == field) {
+    const auto visited = visit_json_object_fields(object, [&match, &matches](std::string_view key, std::string_view value) {
+        if (matches(key)) {
             skip_json_whitespace(value);
             match.add_occurrence(value);
         }
@@ -249,6 +252,47 @@ unique_lookup<std::string_view> find_json_member(std::string_view object, std::s
         throw std::logic_error("json_object token is not a complete JSON object");
     }
     return match;
+}
+
+[[nodiscard]] unique_lookup<std::string_view> find_json_pointer_member(std::string_view object, std::string_view segment) {
+    const auto first_escape = segment.find('~');
+    if (first_escape == std::string_view::npos) {
+        return find_json_member(object, segment);
+    }
+
+    // RFC 6901 §4: validate escapes before comparing any decoded member name.
+    auto decoded_size = segment.size();
+    for (auto escape = first_escape; escape != std::string_view::npos; escape = segment.find('~', escape + 2)) {
+        if (escape + 1 == segment.size() || (segment[escape + 1] != '0' && segment[escape + 1] != '1')) {
+            return {};
+        }
+        --decoded_size;
+    }
+    const auto prefix = segment.substr(0, first_escape);
+    return find_json_member_if(object, [segment, prefix, decoded_size](std::string_view key) noexcept {
+        if (key.size() != decoded_size || !key.starts_with(prefix)) {
+            return false;
+        }
+        auto offset = prefix.size();
+        for (auto i = prefix.size(); i < segment.size(); ++i) {
+            auto byte = segment[i];
+            if (byte == '~') {
+                byte = segment[++i] == '0' ? '~' : '/';
+            }
+            if (key[offset++] != byte) {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
+}  // namespace
+
+unique_lookup<std::string_view> find_json_member(std::string_view object, std::string_view field) {
+    return find_json_member_if(object, [field](std::string_view key) noexcept {
+        return key == field;
+    });
 }
 
 std::optional<decimal> parse_json_fixed_decimal(std::string_view number, bool nonzero_significand) noexcept {
@@ -377,32 +421,17 @@ std::optional<std::string_view> json_value::find_pointer(std::string_view pointe
         return selected;
     }
     skip_json_whitespace(selected);
-    std::string decoded;
     while (!pointer.empty()) {
         if (pointer.front() != '/') {
             return std::nullopt;
         }
         pointer.remove_prefix(1);
         const auto separator = pointer.find('/');
-        auto key = pointer.substr(0, separator);
+        const auto key = pointer.substr(0, separator);
         pointer = separator == std::string_view::npos ? std::string_view{} : pointer.substr(separator);
 
         if (selected.front() == '{') {
-            if (const auto escape = key.find('~'); escape != std::string_view::npos) {
-                decoded.assign(key.substr(0, escape));
-                for (auto i = escape; i < key.size(); ++i) {
-                    auto byte = key[i];
-                    if (byte == '~') {
-                        if (++i == key.size() || (key[i] != '0' && key[i] != '1')) {
-                            return std::nullopt;
-                        }
-                        byte = key[i] == '0' ? '~' : '/';
-                    }
-                    decoded.push_back(byte);
-                }
-                key = decoded;
-            }
-            const auto match = detail::find_json_member(selected, key);
+            const auto match = detail::find_json_pointer_member(selected, key);
             if (match.status_ != unique_lookup_status::found) {
                 return std::nullopt;
             }
