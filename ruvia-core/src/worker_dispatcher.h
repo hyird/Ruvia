@@ -210,8 +210,8 @@ private:
     [[nodiscard]] bool has_occupied_timer(std::size_t slot, std::uint64_t generation) const noexcept;
     [[nodiscard]] bool timer_due_this_round(const timer_entry& entry) const noexcept;
     [[nodiscard]] bool timer_entry_earlier(const timer_entry& left, const timer_entry& right) const noexcept;
-    void sift_timer_up(std::size_t index) noexcept;
-    void sift_timer_down(std::size_t index) noexcept;
+    void sift_timer_up(std::size_t index, timer_entry entry_value) noexcept;
+    void sift_timer_down(std::size_t index, timer_entry entry_value) noexcept;
     void erase_timer_heap_entry(std::size_t slot_index) noexcept;
     // Gives an empty heap's storage back when it outgrew the startup
     // reservation, so a timer burst is not retained for the worker's lifetime.

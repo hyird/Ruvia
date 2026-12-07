@@ -265,8 +265,7 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
         static_cast<void>(release_timer_slot(slot_index));
         throw;
     }
-    slot.heap_index_ = heap_index;
-    sift_timer_up(heap_index);
+    sift_timer_up(heap_index, timers_.back());
     const auto generation = slot.generation_;
     registration.bind(*this, slot_index, slot);
     // The armed wait already covers every deadline at or after it.
@@ -355,8 +354,7 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
     });
 }
 
-void worker_dispatcher::sift_timer_up(std::size_t index) noexcept {
-    const auto entry_value = timers_[index];
+void worker_dispatcher::sift_timer_up(std::size_t index, timer_entry entry_value) noexcept {
     while (index > 0) {
         const auto parent = (index - 1) / 2;
         if (!timer_entry_earlier(entry_value, timers_[parent])) {
@@ -370,9 +368,8 @@ void worker_dispatcher::sift_timer_up(std::size_t index) noexcept {
     timer_slots_[entry_value.slot_].heap_index_ = index;
 }
 
-void worker_dispatcher::sift_timer_down(std::size_t index) noexcept {
+void worker_dispatcher::sift_timer_down(std::size_t index, timer_entry entry_value) noexcept {
     const auto size = timers_.size();
-    const auto entry_value = timers_[index];
     for (;;) {
         const auto left = index * 2 + 1;
         if (left >= size) {
@@ -398,15 +395,13 @@ void worker_dispatcher::erase_timer_heap_entry(std::size_t slot_index) noexcept 
     }
     const auto last = timers_.size() - 1;
     if (index != last) {
-        const auto replaced = timers_[index];
-        const auto moved = timers_[last];
+        const auto moved = timers_.back();
+        const bool move_up = timer_entry_earlier(moved, timers_[index]);
         timers_.pop_back();
-        timers_[index] = moved;
-        timer_slots_[moved.slot_].heap_index_ = index;
-        if (timer_entry_earlier(moved, replaced)) {
-            sift_timer_up(index);
+        if (move_up) {
+            sift_timer_up(index, moved);
         } else {
-            sift_timer_down(index);
+            sift_timer_down(index, moved);
         }
     } else {
         timers_.pop_back();
@@ -531,7 +526,8 @@ void worker_dispatcher::fire_timers() {
         // A callback exception can leave both the old and new due entries
         // in the heap. Restore deadline order now that the round ended.
         for (auto parent = timers_.size() / 2; parent != 0;) {
-            sift_timer_down(--parent);
+            --parent;
+            sift_timer_down(parent, timers_[parent]);
         }
     }
     try {

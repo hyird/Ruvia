@@ -1,5 +1,6 @@
 #include "ruvia/worker_timer.h"
 
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <chrono>
@@ -1151,6 +1152,38 @@ TEST(Ruvia, timer_expiration_follows_distinct_deadlines) {
     attachment.request_stop();
     context.restart();
     attachment.run();
+}
+
+TEST(Ruvia, timer_cancelling_non_root_preserves_remaining_deadline_order) {
+    using clock_type = std::chrono::steady_clock;
+    for (const char cancelled : {'B', 'F'}) {
+        SCOPED_TRACE(cancelled);
+        decltype(auto) context = ruvia::test::new_test_io_context();
+        ruvia::event_loop_attachment attachment(context);
+        const auto loop = attachment.loop();
+        const auto& worker = loop.worker();
+        std::array<ruvia::worker_timer_registration, 7> timers;
+        std::string order;
+        asio::post(context, [&worker, &timers, &order, cancelled] {
+            const auto base = clock_type::now() - std::chrono::seconds(1);
+            for (const char label : std::string_view("AEBFGCD")) {
+                const auto deadline = base + std::chrono::milliseconds(label - 'A');
+                ASSERT_TRUE(timers[static_cast<std::size_t>(label - 'A')].schedule(worker, deadline, [&order, label](ruvia::worker_timer_status status) {
+                    EXPECT_EQ(status, ruvia::worker_timer_status::expired);
+                    order += label;
+                }));
+            }
+            // Removing B promotes C; removing F moves D ahead of E.
+            timers[static_cast<std::size_t>(cancelled - 'A')].cancel();
+        });
+        const auto watchdog = clock_type::now() + std::chrono::seconds(1);
+        while (order.size() < timers.size() - 1 && context.run_one_until(watchdog) != 0) {
+        }
+        EXPECT_EQ(order, cancelled == 'B' ? "ACDEFG" : "ABCDEG");
+        attachment.request_stop();
+        context.restart();
+        attachment.run();
+    }
 }
 
 TEST(Ruvia, timer_earlier_deadline_replaces_an_active_wait) {
