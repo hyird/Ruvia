@@ -227,8 +227,8 @@ private:
     // Gives an empty heap's storage back when it outgrew the startup
     // reservation, so a timer burst is not retained for the worker's lifetime.
     void release_drained_timer_heap() noexcept;
-    // Deactivates a slot with no heap entry, returns it to the free list, and
-    // hands back its completion for the caller to invoke or destroy.
+    // Unlinks and deactivates the slot before moving its callback, then recycles
+    // the slot and hands the completion back to the caller.
     [[nodiscard]] move_only_function<void(worker_timer_status)> release_timer_slot(std::size_t slot) noexcept;
     // Removes a live timer from the queue and hands back its completion; empty
     // when the timer already expired or was cancelled.

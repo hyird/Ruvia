@@ -430,10 +430,6 @@ move_only_function<void(worker_timer_status)> worker_dispatcher::take_timer(std:
     if (!has_occupied_timer(slot_index, generation)) {
         return {};
     }
-    // Remove the heap entry before moving the completion: its target
-    // may cancel another timer reentrantly.
-    timer_slots_[slot_index].cancel_requested_ = true;
-    erase_timer_heap_entry(slot_index);
     return release_timer_slot(slot_index);
 }
 
@@ -510,9 +506,7 @@ void worker_dispatcher::fire_timers() {
     timer_round_sequence_limit_ = next_timer_sequence_;
     try {
         while (!timers_.empty() && timer_due_this_round(timers_.front())) {
-            const auto slot_index = timers_.front().slot_;
-            erase_timer_heap_entry(slot_index);
-            auto completion = release_timer_slot(slot_index);
+            auto completion = release_timer_slot(timers_.front().slot_);
             if (completion) {
                 completion(worker_timer_status::expired);
             }
@@ -558,6 +552,8 @@ bool worker_dispatcher::has_occupied_timer(std::size_t slot, std::uint64_t gener
 }
 
 move_only_function<void(worker_timer_status)> worker_dispatcher::release_timer_slot(std::size_t slot_index) noexcept {
+    // Unlink before moving the callback; its move can cancel a peer.
+    erase_timer_heap_entry(slot_index);
     auto& slot = timer_slots_[slot_index];
     slot.occupied_ = false;
     slot.cancel_requested_ = false;
