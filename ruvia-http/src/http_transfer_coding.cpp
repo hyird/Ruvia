@@ -40,6 +40,9 @@ struct http_transfer_coding_stack_decoder::impl_type final {
         for (auto coding = codings.rbegin(); coding != codings.rend(); ++coding) {
             stages_[index++].emplace(checked_transfer_coding(*coding), http_content_decode_options{.max_decoded_bytes_ = decoded_limit.read_ceiling(), .memory_ = memory});
         }
+        if (stage_count_ > 1) {
+            edges_ = std::make_unique_for_overwrite<transfer_coding_edge[]>(stage_count_ - 1);
+        }
     }
 
     [[nodiscard]] bool finished() const noexcept {
@@ -53,9 +56,9 @@ struct http_transfer_coding_stack_decoder::impl_type final {
 
     std::array<std::optional<detail::http_content_decoder_stream>, max_content_codings> stages_{};
     std::size_t stage_count_{0};
-    // Only inter-stage edges own scratch. The final stage writes directly to
-    // the caller's buffer, so a one-coding sequence uses no internal scratch.
-    std::array<transfer_coding_edge, max_content_codings - 1> edges_;
+    // Each inter-stage edge owns one buffer; the last stage writes directly
+    // to the caller. Neither the edges nor their views move after construction.
+    std::unique_ptr<transfer_coding_edge[]> edges_;
     std::optional<http_content_decode_error> failure_;
 };
 

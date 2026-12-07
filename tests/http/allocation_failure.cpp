@@ -47,6 +47,7 @@
 #include "ruvia/http_range.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server_sent_events.h"
+#include "ruvia/http_transfer_coding.h"
 #include "ruvia/proxy_protocol.h"
 
 // Replacement operators belong only to this isolated test executable.
@@ -55,15 +56,19 @@ namespace {
 std::atomic<std::size_t> live_allocations{};
 thread_local bool counting = false;
 thread_local std::size_t allocation_index = 0;
+thread_local std::size_t default_aligned_allocation_bytes = 0;
 thread_local std::size_t failure_index = (std::numeric_limits<std::size_t>::max)();
 thread_local const void* last_allocation = nullptr;
 thread_local const void* observed_allocation = nullptr;
 thread_local const ruvia::http_response_head_buffer* observed_head = nullptr;
 thread_local bool retired_after_publish = false;
 
-void before_allocation() {
-    if (counting && allocation_index++ == failure_index) {
-        throw std::bad_alloc();
+void before_allocation(std::size_t default_aligned_bytes = 0) {
+    if (counting) {
+        if (allocation_index++ == failure_index) {
+            throw std::bad_alloc();
+        }
+        default_aligned_allocation_bytes += default_aligned_bytes;
     }
 }
 
@@ -95,6 +100,7 @@ void release_aligned_allocation(void* pointer) noexcept {
 struct allocation_scope final {
     explicit allocation_scope(std::size_t failure) {
         allocation_index = 0;
+        default_aligned_allocation_bytes = 0;
         failure_index = failure;
         counting = true;
     }
@@ -127,7 +133,7 @@ struct outbound_allocation_observation final {
 }  // namespace
 
 void* operator new(std::size_t bytes) {
-    before_allocation();
+    before_allocation(bytes);
     void* pointer = std::malloc(bytes == 0 ? 1 : bytes);
     if (pointer == nullptr) {
         throw std::bad_alloc();
@@ -1132,6 +1138,24 @@ TEST(Ruvia, http1_body_decoder_stays_failed_after_transfer_codec_allocation_erro
     ASSERT_NE(output, nullptr);
     EXPECT_EQ(output->bytes(), "ordinary body");
     EXPECT_TRUE(decoder.decode(std::string_view(wire).substr(decoded.consumed_bytes()), scratch).holds<ruvia::decode_complete>());
+}
+
+TEST(Ruvia, transfer_coding_scratch_storage_scales_with_stack_depth) {
+    std::array<ruvia::http_content_coding, ruvia::max_content_codings> codings;
+    codings.fill(ruvia::http_content_coding::gzip);
+    const auto allocated = [&codings](std::size_t layers) {
+        // The native codec allocator is explicitly aligned; count only
+        // the default-aligned C++ storage owned by the transfer stack.
+        const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
+        const ruvia::http_transfer_coding_stack_decoder decoder(std::span(codings).first(layers), ruvia::protocol_byte_limit::unlimited());
+        const auto bytes_value = default_aligned_allocation_bytes;
+        EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
+        return bytes_value;
+    };
+    const auto single = allocated(1);
+    const auto layered = allocated(2);
+    EXPECT_LT(single, layered);
+    EXPECT_LT(layered, allocated(codings.size()));
 }
 
 TEST(Ruvia, identity_content_encoder_enters_failed_state_when_copying_output_throws) {
