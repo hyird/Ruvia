@@ -623,8 +623,9 @@ public:
     // Stops the pool and waits for every worker to finish its managed cleanup.
     // If join() happens before start(), it creates short-lived owner threads to
     // drain accepted work and run stop callbacks. Loop handles become invalid
-    // once joined. Calling join() from a pool worker throws logic_error before
-    // stopping the pool.
+    // once joined. A member worker, a shutdown observer, the joining thread's
+    // diagnostics, or a caller whose own thread or reservation would have to
+    // drain gets logic_error before join changes the pool's state.
     void join();
 
     [[nodiscard]] std::size_t loop_count() const noexcept;

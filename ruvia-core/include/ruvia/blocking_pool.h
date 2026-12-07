@@ -371,7 +371,7 @@ public:
     // Rethrows the stored error, or throws blocking_operation_rejected if the
     // operation was rejected.
     template <typename self_type = t_type>
-        requires(!std::is_void_v<self_type>)
+        requires(std::same_as<self_type, t_type> && !std::is_void_v<self_type>)
     [[nodiscard]] const self_type& value() const& RUVIA_LIFETIMEBOUND {
         rethrow_if_not_completed();
         return std::get<0>(payload_.outcome_);
@@ -384,7 +384,7 @@ public:
     }
 
     template <typename self_type = t_type>
-        requires(!std::is_void_v<self_type>)
+        requires(std::same_as<self_type, t_type> && !std::is_void_v<self_type>)
     const self_type& value() const&& = delete;
     void value() const&&
         requires std::is_void_v<t_type>
@@ -458,6 +458,7 @@ namespace detail {
 
 struct blocking_pool_access final {
     [[nodiscard]] static post_status post_factory(blocking_pool& pool, move_only_function<move_only_function<void()>()> factory);
+    [[nodiscard]] static const char* join_rejection(const blocking_pool& pool) noexcept;
 };
 
 // A delivered payload already holds its value, its non-null error, or its

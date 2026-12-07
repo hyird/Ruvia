@@ -798,12 +798,20 @@ struct slot_driver final {
         }
         static void cancel_slot(slot_driver& owner, std::size_t slot) noexcept {
             owner.cancelled_slot_ = slot;
+            if (owner.on_cancel_) {
+                owner.on_cancel_();
+            }
         }
     };
 
     std::optional<std::size_t> expired_slot_;
     std::optional<std::size_t> cancelled_slot_;
+    ruvia::move_only_function<void()> on_cancel_;
 };
+
+template <typename pool_type>
+concept acquires_from_temporary = requires(pool_type&& pool) { std::move(pool).acquire(ruvia::operation_deadline{}, std::nullopt, {}); };
+static_assert(!acquires_from_temporary<ruvia::slot_pool<slot_driver::policy>>);
 
 ruvia::task<throwing_move_result> make_throwing_move_task(int value) {
     co_return throwing_move_result(value);
@@ -893,6 +901,25 @@ TEST(Ruvia, function_ref_forwards_by_value_once_and_rejects_rvalue_callables) {
     const ruvia::function_ref<int()> empty_ref(empty_owner);
     EXPECT_FALSE(static_cast<bool>(empty_ref));
     EXPECT_EQ(empty_ref, nullptr);
+}
+
+TEST(Ruvia, asio_completion_propagates_deferred_result_construction_failure_to_waiter) {
+    struct transfer_error final {};
+    struct result final {
+        result() = default;
+        result(result&&) {
+            throw transfer_error{};
+        }
+    };
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto operation = ruvia::async_asio<result>([&](auto handler) {
+        asio::post(io, [handler] {
+            handler(std::error_code{}, result{});
+        });
+    });
+    ASSERT_TRUE(operation.await_suspend(std::noop_coroutine()));
+    io.run();
+    EXPECT_THROW((void)operation.await_resume(), transfer_error);
 }
 
 TEST(Ruvia, public_core_primitives_compose_interrupt_slot_pool_and_executor) {
@@ -1041,6 +1068,30 @@ TEST(Ruvia, unhandled_failure_sink_installs_delivers_all_and_restores_default) {
     }
 
     EXPECT_EQ(ruvia::get_unhandled_failure_sink(), nullptr);
+}
+
+TEST(Ruvia, slot_pool_stop_retires_deadline_before_notifying_policy) {
+    using core_public_surface_test::slot_driver;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    slot_driver owner;
+    ruvia::slot_pool<slot_driver::policy> pool(owner, 1, worker);
+    bool notified = false;
+    asio::post(io, [&] {
+        const auto slot = pool.try_acquire().value();
+        owner.on_cancel_ = [&, slot] {
+            EXPECT_TRUE(pool.aborted(slot));
+            EXPECT_EQ(pool.deadline_kind(slot), nullptr);
+            pool.release(slot);
+            notified = true;
+        };
+        EXPECT_TRUE(pool.arm_deadline(slot, (std::chrono::steady_clock::time_point::max)(), slot_driver::deadline_kind::io));
+        attachment.request_stop();
+    });
+    attachment.run();
+    EXPECT_TRUE(notified);
 }
 
 TEST(Ruvia, slot_pool_try_acquire_and_o1_slot_cancellation) {

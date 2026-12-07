@@ -867,7 +867,7 @@ TEST(Ruvia, scoped_operation_seal_retires_capabilities_when_last_operation_finis
         EXPECT_EQ(expired_count, 1);
     };
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
@@ -917,7 +917,7 @@ TEST(Ruvia, scoped_operation_reuses_worker_timer_and_signal_across_scopes) {
         EXPECT_EQ(first_expirations, 1);
     };
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
@@ -989,7 +989,7 @@ TEST(Ruvia, scoped_operation_publishes_one_owned_root_result_after_close) {
     payload_counter result_resource;
     int writes = 0;
     auto root = [&] {
-        auto& context = ruvia::test::new_test_io_context();
+        decltype(auto) context = ruvia::test::new_test_io_context();
         ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
         const auto loop = attachment.loop();
         const auto& worker = loop.worker();
@@ -1036,7 +1036,7 @@ TEST(Ruvia, scoped_operation_publishes_one_owned_root_result_after_close) {
 
 TEST(Ruvia, scoped_operation_join_waits_for_both_independently_ready_root_results) {
     using namespace ruvia::test::scoped_operation_tests;
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1097,7 +1097,7 @@ TEST(Ruvia, scoped_operation_can_swap_pending_root_results_during_join) {
     using namespace ruvia::test::scoped_operation_tests;
     payload_counter result_resource;
     auto [first_slot, second_slot] = [&] {
-        auto& context = ruvia::test::new_test_io_context();
+        decltype(auto) context = ruvia::test::new_test_io_context();
         ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
         const auto loop = attachment.loop();
         const auto& worker = loop.worker();
@@ -1208,7 +1208,7 @@ TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {
         EXPECT_TRUE(consumer_finished);
     };
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
@@ -1291,7 +1291,7 @@ TEST(Ruvia, scoped_operation_join_retires_frame_when_owned_result_and_stop_compe
 
     for (const bool stop_first : {false, true}) {
         SCOPED_TRACE(stop_first ? "stop before result" : "result before stop");
-        auto& context = ruvia::test::new_test_io_context();
+        decltype(auto) context = ruvia::test::new_test_io_context();
         ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
         const auto loop = attachment.loop();
         ruvia::test::run_worker_tasks(attachment, exercise(loop.worker(), stop_first));

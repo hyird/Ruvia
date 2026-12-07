@@ -50,7 +50,8 @@ protected:
 
     template <typename callback_type>
     void exercise(callback_type&& callback) {
-        event_loop_attachment attachment(test::new_test_io_context(), {.queue_capacity_ = 8});
+        decltype(auto) attachment_io = test::new_test_io_context();
+        event_loop_attachment attachment(attachment_io, {.queue_capacity_ = 8});
         db_client client(attachment.loop(), config_);
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
             auto db = connected.db();

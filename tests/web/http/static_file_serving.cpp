@@ -789,7 +789,7 @@ TEST(Ruvia, static_selected_encodings_revalidate_only_their_own_representation) 
     fs::last_write_time(path, fs::last_write_time(sidecar) - std::chrono::hours(1));
     const ruvia::static_root files(directory.path(), {.cache_control_ = "max-age=60"});
 
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::test::tcp_port_reservation port(io);
     const auto run = [&]() -> ruvia::task<void> {

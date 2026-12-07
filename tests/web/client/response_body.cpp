@@ -673,7 +673,7 @@ private:
 };
 
 TEST(Ruvia, client_response_body_collectors_return_public_results) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const std::string expected("\0\xff\xc3", 3);
     loopback_response_server server(io, worker.worker_, {expected});
@@ -707,7 +707,7 @@ TEST(Ruvia, http1_buffered_request_exposes_identity_body_before_response_end) {
     for (const bool explicit_identity : {false, true}) {
         for (const bool decode : {false, true}) {
             SCOPED_TRACE(::testing::Message() << "identity field: " << explicit_identity << ", decode: " << decode);
-            auto& io = ruvia::test::new_test_io_context();
+            decltype(auto) io = ruvia::test::new_test_io_context();
             test_worker worker(io);
             scripted_origin origin(io, worker.worker_);
             asio::ip::tcp::socket socket(io);
@@ -762,7 +762,7 @@ TEST(Ruvia, http1_buffered_request_exposes_identity_body_before_response_end) {
 TEST(Ruvia, http1_client_keeps_encoded_head_metadata_and_reuses_connection) {
     using ruvia::http_client_test::http_client_pool_test::run_against;
     using ruvia::http_client_test::http_client_pool_test::scripted_origin;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     asio::ip::tcp::socket socket(io);
@@ -831,7 +831,7 @@ TEST(Ruvia, http1_client_distinguishes_empty_framed_responses_from_empty_eof_del
     using ruvia::http_client_test::http_client_pool_test::run_against;
     using ruvia::http_client_test::http_client_pool_test::scripted_origin;
     using framing = ruvia::http_client_response_framing;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     asio::ip::tcp::socket persistent(io);
@@ -924,7 +924,7 @@ TEST(Ruvia, http1_client_distinguishes_empty_framed_responses_from_empty_eof_del
 TEST(Ruvia, http1_client_follows_query_only_options_asterisk_redirect) {
     using ruvia::http_client_test::http_client_pool_test::run_against;
     using ruvia::http_client_test::http_client_pool_test::scripted_origin;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     asio::ip::tcp::socket socket(io);
@@ -1014,8 +1014,8 @@ class encoded_revalidation_routes final {
 
 TEST(Ruvia, http2_client_keeps_encoded_304_and_head_metadata_on_reused_connection) {
     using namespace encoded_revalidation_test;
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     test_worker worker(io);
     const auto url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
     ruvia::http_client client(worker.loop_, {.base_url_ = url, .decode_content_ = true, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(3), .versions_ = {.http1_ = false}});
@@ -1109,8 +1109,8 @@ class empty_response_writes_routes final {
 }  // namespace empty_response_writes_test
 
 TEST(Ruvia, http2_client_empty_stream_writes_preserve_body_and_trailers_until_eof) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     test_worker worker(io);
     const auto url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
     ruvia::http_client client(worker.loop_, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(3), .versions_ = {.http1_ = false}});
@@ -1169,7 +1169,7 @@ TEST(Ruvia, http2_client_empty_stream_writes_preserve_body_and_trailers_until_eo
 #endif
 
 TEST(Ruvia, client_body_operations_honor_expired_deadline_with_buffered_body) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     constexpr std::string_view body = R"("buffered")";
     const auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, body, {.max_encoded_bytes_ = 128});
@@ -1213,7 +1213,7 @@ TEST(Ruvia, client_body_operations_honor_expired_deadline_with_buffered_body) {
 
 TEST(Ruvia, client_response_body_completion_preserves_truncation_after_buffered_bytes) {
     for (const auto& prefix : {std::string{}, std::string("abc")}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         scripted_head_peer peer(io, worker.worker_, {std::string("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n") + prefix});
         const std::string client_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
@@ -1263,7 +1263,7 @@ TEST(Ruvia, client_response_body_completion_preserves_truncation_after_buffered_
 // boundary belong to no requested response: retain the complete response and
 // retire the connection instead of turning the valid message into a failure.
 TEST(Ruvia, http_client_preserves_fixed_length_response_before_unsolicited_bytes) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_head_peer peer(io, worker.worker_, {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokunsolicited"});
     const std::string client_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
@@ -1283,7 +1283,7 @@ TEST(Ruvia, http_client_chunked_body_preserves_trailer_ownership_after_read_or_c
     for (const bool with_trailers : {false, true}) {
         for (const bool collect : {false, true}) {
             SCOPED_TRACE(::testing::Message() << "with_trailers=" << with_trailers << ", collect=" << collect);
-            auto& io = ruvia::test::new_test_io_context();
+            decltype(auto) io = ruvia::test::new_test_io_context();
             test_worker worker(io);
             constexpr std::string_view head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n";
             std::string wire(head);
@@ -1349,7 +1349,7 @@ TEST(Ruvia, http_client_chunked_body_preserves_trailer_ownership_after_read_or_c
 
 TEST(Ruvia, client_body_collection_limit_rejects_before_end_and_preserves_bytes) {
     for (const bool parse_json : {false, true}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         const auto encoded = large_gzip_response_body();
         http1_chunked_response_peer peer(io, encoded);
@@ -1388,7 +1388,7 @@ TEST(Ruvia, client_body_collection_limit_rejects_before_end_and_preserves_bytes)
 }
 
 TEST(Ruvia, client_response_body_claims_its_shared_lane_only_when_started) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     http1_chunked_response_peer peer(io, large_gzip_response_body());
     peer.start();
@@ -1438,7 +1438,7 @@ TEST(Ruvia, client_response_body_claims_its_shared_lane_only_when_started) {
 namespace response_cookie_head_tests {
 void exercise_final_head_cookies(ruvia::http_client_versions protocol) {
     for (const auto policy : {ruvia::http_client_received_cookie_policy::retain_and_send, ruvia::http_client_received_cookie_policy::ignore}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         const bool http2 = protocol == ruvia::http_client_versions{.http1_ = false};
         cookie_stream_peer peer(io, worker.worker_, http2 ? cookie_peer_mode::http2 : cookie_peer_mode::http1);
@@ -1491,7 +1491,7 @@ TEST(Ruvia, http2_client_retains_final_head_cookies_before_body_completion_and_a
 #endif
 
 TEST(Ruvia, http1_slow_body_completion_does_not_roll_back_newer_final_head_cookies) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     cookie_stream_peer peer(io, worker.worker_, cookie_peer_mode::http1_replacement);
     const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
@@ -1526,7 +1526,7 @@ TEST(Ruvia, http1_slow_body_completion_does_not_roll_back_newer_final_head_cooki
 }
 
 TEST(Ruvia, http_client_merges_explicit_cookie_fields_without_losing_other_headers) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_head_peer peer(io, worker.worker_, {"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"});
     const std::string invalid_overridden_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
@@ -1588,7 +1588,7 @@ TEST(Ruvia, http_client_merges_explicit_cookie_fields_without_losing_other_heade
 
 // RFC 9110 section 9.3.8: stored cookies are sensitive and stay out of TRACE.
 TEST(Ruvia, http_client_omits_stored_cookies_from_trace) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_head_peer peer(io, worker.worker_, {"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"});
     const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
@@ -1616,7 +1616,7 @@ TEST(Ruvia, http_client_omits_stored_cookies_from_trace) {
 // RFC 9110 sections 14 and 15.3.7: a range of an encoded representation is not
 // decodable alone, so a 206 body is delivered as received.
 TEST(Ruvia, http_client_passes_encoded_partial_content_through) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const std::string gzip_prefix("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03", 10);
     scripted_head_peer peer(io, worker.worker_,
@@ -1643,7 +1643,7 @@ TEST(Ruvia, http_client_passes_encoded_partial_content_through) {
 // without Accept-Encoding accepts any of them. A stack the client cannot fully
 // decode is delivered as received, with Content-Encoding kept.
 TEST(Ruvia, http_client_passes_unsupported_content_codings_through) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const std::string opaque("\x01opaque\xff", 8);
     scripted_head_peer peer(io, worker.worker_, {std::string("HTTP/1.1 200 OK\r\nContent-Encoding: x-custom\r\nContent-Length: 8\r\nConnection: close\r\n\r\n") + opaque, std::string("HTTP/1.1 200 OK\r\nContent-Encoding: gzip, compress\r\nContent-Length: 8\r\nConnection: close\r\n\r\n") + opaque});
@@ -1667,7 +1667,7 @@ TEST(Ruvia, http_client_passes_unsupported_content_codings_through) {
 }
 
 TEST(Ruvia, http_client_strips_decoded_content_encoding_and_rejects_overdeep_known_stacks) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const auto gz_hello = *ruvia::encode_http_content(ruvia::http_content_coding::gzip, "hello", {.max_encoded_bytes_ = 1024});
     scripted_head_peer peer(io, worker.worker_,
@@ -1711,7 +1711,7 @@ TEST(Ruvia, http_client_strips_decoded_content_encoding_and_rejects_overdeep_kno
 TEST(Ruvia, http1_client_decodes_stacked_content_and_reuses_connection_after_eof) {
     using ruvia::http_client_test::http_client_pool_test::run_against;
     using ruvia::http_client_test::http_client_pool_test::scripted_origin;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const std::string expected = std::string(20 * 1024, 'a') + '\n' + std::string(20 * 1024, 'b');
     const auto gzip = ruvia::test::gzip_compress(expected);
@@ -1785,7 +1785,7 @@ TEST(Ruvia, http1_client_decodes_stacked_content_and_reuses_connection_after_eof
 }
 
 TEST(Ruvia, http_client_preserves_large_unsigned_timeout_bounds) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     loopback_response_server server(io, worker.worker_, {"first", "second"}, std::chrono::milliseconds(10));
     const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(server.port())));
@@ -1816,7 +1816,7 @@ TEST(Ruvia, http_client_preserves_large_unsigned_timeout_bounds) {
 
 TEST(Ruvia, http_client_ref_options_only_tighten_pool_timeout_and_start_when_operation_runs) {
     {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         loopback_response_server server(io, worker.worker_, {"slow"}, std::chrono::milliseconds(350));
         const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(server.port())));
@@ -1852,7 +1852,7 @@ TEST(Ruvia, http_client_ref_options_only_tighten_pool_timeout_and_start_when_ope
     }
 
     {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         loopback_response_server server(io, worker.worker_, {"late"}, std::chrono::milliseconds(350));
         const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(server.port())));
@@ -1891,7 +1891,7 @@ TEST(Ruvia, http_client_ref_options_only_tighten_pool_timeout_and_start_when_ope
     }
 
     for (const bool stop_base : {true, false}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         loopback_response_server server(io, worker.worker_, {"cancelled"}, std::chrono::milliseconds(350));
         const std::string client_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(server.port())));
@@ -1927,7 +1927,7 @@ TEST(Ruvia, http_client_ref_options_only_tighten_pool_timeout_and_start_when_ope
     }
 
     {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         loopback_response_server server(io, worker.worker_, {"retiring"}, std::chrono::milliseconds(350));
         const std::string client_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(server.port())));
@@ -1955,7 +1955,7 @@ TEST(Ruvia, http_client_ref_options_only_tighten_pool_timeout_and_start_when_ope
     }
 
     {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         loopback_response_server server(io, worker.worker_, {"closing"}, std::chrono::milliseconds(350));
         const std::string client_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(server.port())));
@@ -1987,7 +1987,7 @@ TEST(Ruvia, http_client_ref_options_only_tighten_pool_timeout_and_start_when_ope
 
 TEST(Ruvia, http1_full_response_queue_cancellation_and_deadline_finish_without_reading) {
     for (const bool deadline : {false, true}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         loopback_response_server server(io, worker.worker_, {std::string(65536, 'q')});
         const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(server.port())));
@@ -2035,7 +2035,7 @@ TEST(Ruvia, http1_full_response_queue_cancellation_and_deadline_finish_without_r
 }
 
 TEST(Ruvia, http1_full_response_queue_loop_stop_joins_without_reading) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     loopback_response_server server(io, worker.worker_, {std::string(65536, 'q')});
     const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(server.port())));
@@ -2065,7 +2065,7 @@ TEST(Ruvia, http1_full_response_queue_loop_stop_joins_without_reading) {
 TEST(Ruvia, http1_transfer_gzip_full_queue_cancel_and_deadline_without_reading) {
     const auto encoded = large_gzip_response_body();
     for (const bool deadline : {false, true}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         http1_chunked_response_peer peer(io, encoded, http1_chunked_response_peer::end_mode_type::wait_for_client_close);
         const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
@@ -2117,7 +2117,7 @@ TEST(Ruvia, http1_transfer_gzip_full_queue_cancel_and_deadline_without_reading) 
 }
 
 TEST(Ruvia, http1_transfer_gzip_full_queue_loop_stop_joins_without_reading) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const auto encoded = large_gzip_response_body();
     http1_chunked_response_peer peer(io, encoded, http1_chunked_response_peer::end_mode_type::wait_for_client_close);
@@ -2151,7 +2151,7 @@ TEST(Ruvia, http1_transfer_gzip_full_queue_loop_stop_joins_without_reading) {
 }
 
 TEST(Ruvia, http1_transfer_gzip_chunked_streams_before_terminal_chunk_and_bounds_each_decode) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const std::string expected(128 * 1024, 'z');
     auto encoded_result = ruvia::encode_http_content(ruvia::http_content_coding::gzip, expected, {.max_encoded_bytes_ = expected.size()});
@@ -2207,7 +2207,7 @@ TEST(Ruvia, http1_transfer_gzip_chunked_streams_before_terminal_chunk_and_bounds
 }
 
 TEST(Ruvia, http1_response_storage_remains_worker_owned_after_client_destruction) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const std::string expected(128 * 1024, 'z');
     const auto encoded = large_gzip_response_body();
@@ -2267,7 +2267,7 @@ TEST(Ruvia, http1_response_storage_remains_worker_owned_after_client_destruction
 }
 
 TEST(Ruvia, client_response_cold_collection_survives_client_and_expires_with_response) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     loopback_response_server server(io, worker.worker_, {"cold-body"});
     server.start();
@@ -2298,7 +2298,7 @@ TEST(Ruvia, client_response_cold_collection_survives_client_and_expires_with_res
 }
 
 TEST(Ruvia, client_json_cold_read_follows_response_moves_and_owns_its_result) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const std::string payload(32 * 1024, 'x');
     const std::string text = '"' + payload + '"';
@@ -2331,7 +2331,7 @@ TEST(Ruvia, client_json_cold_read_follows_response_moves_and_owns_its_result) {
 }
 
 TEST(Ruvia, http_client_sends_heads_beyond_the_retained_buffer_and_rejects_oversized_heads) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     loopback_response_server server(io, worker.worker_, {"large-head", "small-head"});
     server.start();
@@ -2368,7 +2368,7 @@ TEST(Ruvia, http_client_sends_heads_beyond_the_retained_buffer_and_rejects_overs
 }
 
 TEST(Ruvia, client_shutdown_keeps_incomplete_response_error_observable) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     http1_chunked_response_peer peer(io, large_gzip_response_body(), http1_chunked_response_peer::end_mode_type::wait_for_client_close);
     peer.start();
@@ -2432,7 +2432,7 @@ TEST(Ruvia, client_body_result_uses_pool_budget_after_client_and_worker_teardown
         "data",
         6);
     {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         {
             test_worker worker(io);
             asio::ip::tcp::acceptor acceptor(io, {asio::ip::tcp::v4(), std::uint16_t{0}});
@@ -2486,7 +2486,7 @@ TEST(Ruvia, client_body_result_uses_pool_budget_after_client_and_worker_teardown
 }
 
 TEST(Ruvia, client_moved_body_keeps_its_budget_until_the_owner_is_destroyed) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     loopback_response_server server(io, worker.worker_, {"bytes", "bytes"});
     server.start();
@@ -2516,7 +2516,7 @@ TEST(Ruvia, client_moved_body_keeps_its_budget_until_the_owner_is_destroyed) {
 }
 
 TEST(Ruvia, client_result_budget_rejects_zero_limit_at_client_startup) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     bool rejected_at_client_startup = false;
     try {
@@ -2528,7 +2528,7 @@ TEST(Ruvia, client_result_budget_rejects_zero_limit_at_client_startup) {
 }
 
 TEST(Ruvia, http_client_connect_failure_message_is_utf8) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     // Bound but not listening: connections are refused, and no other process
     // can claim the port meanwhile.
@@ -2567,7 +2567,7 @@ TEST(Ruvia, http_client_connect_failure_message_is_utf8) {
 
 TEST(Ruvia, http_client_upload_exchange_owns_chunks_and_trailers_and_drives_continue) {
     for (const auto mode : {upload_peer::mode_type::chunked, upload_peer::mode_type::known_length, upload_peer::mode_type::continue_, upload_peer::mode_type::continue_timeout}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         upload_peer peer(io, worker.worker_, mode);
         const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
@@ -2679,7 +2679,7 @@ TEST(Ruvia, http_client_upload_exchange_owns_chunks_and_trailers_and_drives_cont
 TEST(Ruvia, http1_small_upload_completes_with_a_bounded_response_budget) {
     for (const auto mode : {upload_peer::mode_type::known_length, upload_peer::mode_type::chunked}) {
         const bool known = mode == upload_peer::mode_type::known_length;
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         upload_peer peer(io, worker.worker_, mode);
         const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
@@ -2728,7 +2728,7 @@ TEST(Ruvia, http1_small_upload_completes_with_a_bounded_response_budget) {
 
 TEST(Ruvia, http_client_tunnel_claims_output_when_started_and_retires_after_abort) {
     for (const bool aborting : {false, true}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         asio::ip::tcp::acceptor acceptor(io, {asio::ip::tcp::v4(), 0});
         ruvia::worker_signal peer_done(worker.worker_);
@@ -2859,7 +2859,7 @@ TEST(Ruvia, http_client_tunnel_claims_output_when_started_and_retires_after_abor
 }
 
 TEST(Ruvia, http_client_upload_exchange_preserves_early_final_response_and_stops_upload) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     upload_peer peer(io, worker.worker_, upload_peer::mode_type::early_final);
     const std::string client_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
@@ -2903,7 +2903,7 @@ TEST(Ruvia, http_client_upload_exchange_preserves_early_final_response_and_stops
 
 namespace early_upload_response_tests {
 void exercise_early_response_during_upload(upload_peer::mode_type mode) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     upload_peer peer(io, worker.worker_, mode);
     const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));

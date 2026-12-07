@@ -2015,6 +2015,12 @@ concept body_finish_input_available = requires(decoder_type&& decoder) {
     std::forward<decoder_type>(decoder).finish_input(std::string_view{}, std::span<char>{});
 };
 
+template <typename list_type>
+concept argument_span_available = requires(list_type&& list) { std::forward<list_type>(list).span(); };
+
+static_assert(argument_span_available<ruvia::argument_list<http_header_view>&>);
+static_assert(!argument_span_available<ruvia::argument_list<http_header_view>>);
+
 }  // namespace
 
 static_assert(unique_header_lookup_available<std::vector<ruvia::http_header>&>);

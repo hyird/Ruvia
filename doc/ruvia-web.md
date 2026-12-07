@@ -224,7 +224,7 @@ flowchart LR
 | `http_protocol_error`（[ruvia-http.md](ruvia-http.md#api-http-protocol-h)） | 其 `status()` | 其 `code()` | `detail` 为 `what()` |
 | 请求内容编码不受支持 | `415` | `unsupported_content_coding` | 写 `Accept-Encoding` |
 | 限流拒绝（[8.3](#api-rate-limiting-h)） | `429` | `too_many_requests` | 写限流响应头 |
-| 入站缓冲预算超限（`std::bad_alloc`） | `503` | `inbound_buffer_limit` | — |
+| 入站缓冲预算超限（`inbound_buffer_limit_error`，派生自 `std::bad_alloc`） | `503` | `inbound_buffer_limit` | 普通分配失败不归为预算超限 |
 | `blocking_operation_rejected`（[ruvia-core.md](ruvia-core.md#api-blocking-pool-h)） | `503` | `blocking_pool_unavailable` | — |
 | 其他任何异常 | `500` | `internal_error` | 不回显 `what()`；`c.exception()` 保留原异常；未配置 `on_error` 时经 `report_unhandled_failure` 上报 |
 
@@ -4227,12 +4227,13 @@ co_await client.shutdown();
 
 - **内联字面量与阻塞池卸载**：`dns_resolver` 对数值 IPv4 / IPv6 字面量在事件循环内零分配同步返回 `dns_resolve_result::literal_`；对域名把系统 `getaddrinfo` 卸载至所属 `worker_ref` 的有界 `blocking_pool`，取消或停机立即唤醒等待方并安全丢弃迟到结果。
 - **RFC 8305 Happy Eyeballs v2**：`address_family_interleaver` 保持 RFC 6724 顺序，无分配地交替 IPv6 / IPv4 并去重。TCP 尝试通常相隔 `happy_eyeballs_attempt_delay`（250 ms）；快速失败可提前下一次，但两次发起至少相隔 10 ms（§5）。首个连接成功后关闭并 join 其余尝试。
+- **操作寿命**：解析器与拨号器在所属 Worker 上使用；宿主析构后等待未启动任务抛 `std::logic_error`，已启动任务必须先收尾。空闲解析器移动时转移未启动的域名查询；拨号器的 `connect()` 只能执行一次，不能再次移走已交付的 socket。
 
 | 符号 / 声明 | 说明 |
 | --- | --- |
 | `[[nodiscard]] constexpr bool is_valid_dns_host(std::string_view host) noexcept` | 校验 ASCII 传输主机名（允许尾随根点 `.`），词法拒绝四段全数字 IPv4 字面量 |
 | `struct dns_resolve_result final` | `addresses_`（`asio::ip::tcp::resolver::results_type`）、`literal_`（`std::optional<asio::ip::tcp::endpoint>`）、`error_`（`std::error_code`） |
-| `using dns_resolve_operation = std::variant<dns_resolve_result, task<dns_resolve_result>>` | 字面量/已取消同步结果或异步阻塞池查询任务 |
+| `using dns_resolve_operation = std::variant<dns_resolve_result, task<dns_resolve_result>>` | 字面量、已取消或已过期操作同步返回结果；其余域名查询返回任务 |
 | `class dns_resolver final` | `explicit dns_resolver(const worker_ref& worker RUVIA_LIFETIMEBOUND) noexcept`（拒绝临时 `worker_ref&&`，可移动不可复制）；`resolve(host, port, timeout, stop = {})` 返回 `dns_resolve_operation`；`cancel() noexcept` 取消在途查询 |
 | `inline constexpr std::chrono::milliseconds happy_eyeballs_attempt_delay{250}` | RFC 8305 连接尝试交错延迟 |
 | `template <typename results_type> class address_family_interleaver final` | `explicit address_family_interleaver(const results_type& addresses RUVIA_LIFETIMEBOUND)`（拒绝右值临时结果集）；`has_next() const noexcept`、`next()` 逐个产出交替地址族且去重后的端点 |
@@ -4263,10 +4264,12 @@ co_await client.shutdown();
 
 供 HTTP/1、WebSocket、原始 `tcp_client`、`redis_pool` 及自定义下游协议客户端直接复用的单 Worker TCP + TLS 双通道字节流传输：集成异步 DNS + Happy Eyeballs v2 拨号、读写独立截止期定时器、scatter-gather 写出与发送侧半关闭。
 
+传输、读写缓冲与端点配置在所属 Worker 上使用。异步读写借用字节区（分散写也借用切片数组），调用方须保留到操作完成；未启动的任务或就绪等待物在传输析构后等待会抛 `std::logic_error`。已启动的读写和连接任务应在析构前结束；`cancel_wait()` 可唤醒已经发起的就绪等待。空读缓冲成功返回 0 字节，不表示对端 EOF；过期的 `shutdown_send` 不会发起半关闭。
+
 | 符号 / 声明 | 说明 |
 | --- | --- |
 | `apply_tcp_socket_policies`、`class client_tls_socket final` | 应用 `TCP_NODELAY` / `SO_KEEPALIVE`，并在取消或部分写失败后追踪 TLS 记录完整性 |
-| `client_abort_reason`、`client_transport_status`、`struct client_transport_result final` | 传输完成状态（`ok` / `eof` / `aborted` / `resolve_failed` / `connect_failed` / `tls_failed` / `io_failed`）、中止原因与已传输字节数 |
+| `client_abort_reason`、`client_transport_status`、`struct client_transport_result final` | 传输完成状态（`ok` / `eof` / `aborted` / `resolve_failed` / `connect_failed` / `tls_failed` / `io_failed`）、中止原因与本次实际传输字节数；部分完成后出错或超时也保留已传输字节数 |
 | `struct client_tcp_endpoint final`、`struct client_wire_counters final`、`client_idle_transport_status` | 拨号目标描述、线上收发字节计数与空闲连接可复用性探测状态 |
 | `class client_tcp_transport final` | 单 Worker 独占传输（拒绝临时 `worker_ref&&`，不可复制或移动）：提供 `connect`、`read_some`、`write`（连续视图或 `asio::const_buffer` 切片数组）、`shutdown_send`、`abort`、`close`、`idle_status`、`wait_readable` / `cancel_wait` |
 

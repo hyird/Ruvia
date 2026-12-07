@@ -182,7 +182,7 @@ void with_live_mariadb(run_type&& run, std::size_t pool_size = 1) {
     ASSERT_EQ(end, port_string.data() + port_string.size());
     ASSERT_NE(port, 0);
 
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     const db_config live_config{
         .driver_ = db_driver::mariadb,
@@ -213,7 +213,7 @@ TEST(Ruvia, db_mariadb_repeated_statement_runs_prepared_and_reuses_cached_handle
                        {.rows_ = std::vector<std::string>({std::string("e")})},
                    }),
         peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
@@ -247,7 +247,7 @@ TEST(Ruvia, db_mariadb_prepared_parameters_keep_their_types) {
     using namespace ruvia;
     using mariadb_statement_test::peer_type;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<std::string, 2> results{std::string(), std::string()};
@@ -296,7 +296,7 @@ TEST(Ruvia, db_mariadb_prepared_reals_decode_as_typed_scalars) {
                            .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>(rows)},
                    }),
         peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::optional<db_rows> text_rows;
@@ -340,7 +340,7 @@ TEST(Ruvia, db_mariadb_prepared_values_decode_typed_scalars_and_temporals) {
     const std::vector<column> columns({{.name_ = std::string("dd"), .type_ = type_double, .decimals_ = 6, .length_ = 20}, {.name_ = std::string("fd"), .type_ = type_float, .decimals_ = 3, .length_ = 9}, {.name_ = std::string("z"), .type_ = type_long, .flags_ = unsigned_flag | zerofill_flag, .length_ = 8}, {.name_ = std::string("dt3"), .type_ = type_datetime, .decimals_ = 3, .length_ = 23}, {.name_ = std::string("t3"), .type_ = type_time, .decimals_ = 3, .length_ = 14}, {.name_ = std::string("t"), .type_ = type_time, .length_ = 10}, {.name_ = std::string("da"), .type_ = type_date, .length_ = 10}, {.name_ = std::string("de"), .type_ = type_newdecimal, .decimals_ = 10, .length_ = 32}, {.name_ = std::string("bu"), .type_ = type_longlong, .flags_ = unsigned_flag, .length_ = 20}, {.name_ = std::string("b"), .type_ = type_longlong, .length_ = 20}, {.name_ = std::string("bl"), .type_ = type_blob, .flags_ = 128, .length_ = 65535}, {.name_ = std::string("n"), .type_ = type_double, .decimals_ = not_fixed, .length_ = 22}});
     const std::vector<binary_row> rows({binary_row({std::string(real(1.5)), std::string(single(1.5F)), std::string(little(42, 4)), std::string(datetime(2001, 2, 3, 4, 5, 6, 789000)), std::string(time(true, 34, 22, 59, 59, 500000)), std::string(time(false, 1, 1, 0, 0)), std::string(datetime(0, 0, 0)), std::string(text("-1.5000000000")), std::string(little(18446744073709551615ULL, 8)), std::string(little(static_cast<std::uint64_t>(INT64_MIN), 8)), std::string(text(std::string("\0\xff\x10", 3))), std::nullopt}), binary_row({std::string(real(123456789.125)), std::string(single(0.1F)), std::string(little(0, 4)), std::string(datetime(0, 0, 0)), std::string(time(true, 0, 0, 0, 0, 500000)), std::string(time(false, 34, 22, 59, 59)), std::string(datetime(2024, 2, 29)), std::string(text("0.0000000001")), std::string(little(0, 8)), std::string(little(7, 8)), std::string(text("")), std::string(real(0.1))})});
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("x")})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(columns), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>(rows)}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::optional<db_rows> text_rows;
@@ -390,7 +390,7 @@ TEST(Ruvia, db_mariadb_prepared_bit_columns_return_bytes) {
         },
     };
     peer_type peer(std::move(replies), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::optional<db_rows> rows;
@@ -416,7 +416,7 @@ TEST(Ruvia, db_mariadb_prepared_zerofill_reals_match_text_results) {
         .binary_rows_ = {{single(1.25F), real(1.25), text("0001.250")}, {std::nullopt, real(0.0), text("0000.000")}},
     };
     peer_type peer(std::vector<reply>({text_reply, binary_reply, binary_reply, binary_reply}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
@@ -462,7 +462,7 @@ TEST(Ruvia, db_mariadb_statement_the_server_will_not_prepare_runs_as_text) {
     using namespace ruvia;
     using mariadb_statement_test::peer_type;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.error_ = std::string("This command is not supported in the prepared statement protocol yet"), .code_ = 1295, .sql_state_ = std::string("HY000"), .prepare_fails_ = true}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")})}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<pipeline_test::outcome, 3> outcomes;
@@ -485,7 +485,7 @@ TEST(Ruvia, db_mariadb_stale_prepared_statement_is_prepared_again_once) {
     using mariadb_statement_test::peer_type;
     const peer_type::maria_reply unknown{.error_ = "Unknown prepared statement handler", .code_ = 1243, .sql_state_ = "HY000"};
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, unknown, {.rows_ = std::vector<std::string>({std::string("c")})}, unknown, unknown}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<pipeline_test::outcome, 4> outcomes;
@@ -512,7 +512,7 @@ TEST(Ruvia, db_mariadb_cached_statements_arriving_together_run_as_pipelined_text
     using namespace ruvia;
     using mariadb_statement_test::peer_type;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")}), .hold_ = 1}, {.rows_ = std::vector<std::string>({std::string("d")}), .batch_ = 2}, {.rows_ = std::vector<std::string>({std::string("e")})}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
@@ -539,7 +539,7 @@ TEST(Ruvia, db_mariadb_transaction_statement_runs_prepared_and_reuses_handle) {
     using namespace ruvia;
     using mariadb_statement_test::peer_type;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.column_ = std::string(""), .status_ = 3}, {.rows_ = std::vector<std::string>({std::string("a")}), .status_ = 3}, {.rows_ = std::vector<std::string>({std::string("b")}), .status_ = 3}, {.column_ = std::string("")}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<std::string, 2> results{std::string(), std::string()};
@@ -564,7 +564,7 @@ TEST(Ruvia, db_mariadb_least_recently_used_prepared_statement_is_closed_for_a_ne
     constexpr std::size_t statements = 129;
     std::vector<peer_type::maria_reply> replies(statements * 2, peer_type::maria_reply{.rows_ = std::vector<std::string>({std::string("v")})});
     peer_type peer(std::move(replies), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::size_t failures = 0;
@@ -594,7 +594,7 @@ TEST(Ruvia, db_mariadb_prepared_server_error_above_the_client_range_is_the_state
     using namespace ruvia;
     using mariadb_statement_test::peer_type;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.column_ = std::string(""), .affected_rows_ = 1}, {.column_ = std::string(""), .error_ = std::string("CONSTRAINT `t.v` failed for `db`.`t`"), .code_ = 4025, .sql_state_ = std::string("23000")}, {.column_ = std::string(""), .affected_rows_ = 1}}), peer_type::after_startup::reaccept);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<pipeline_test::outcome, 3> outcomes;
@@ -620,7 +620,7 @@ TEST(Ruvia, db_mariadb_all_parameter_types_and_edge_values_execute_in_binary_pro
     using namespace mariadb_statement_test;
     constexpr std::string_view sql = "SELECT v FROM t WHERE a = ?";
     peer_type peer(std::vector<reply>(9, reply{.rows_ = std::vector<std::string>({std::string("v")})}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 9> outcomes;
@@ -2361,7 +2361,7 @@ TEST(Ruvia, db_mariadb_utc_parameters_preserve_precision_without_rewriting_strin
     EXPECT_EQ(timestamp.text(), plain);
     constexpr std::string_view sql = "SELECT CAST(? AS DATETIME(6)), CAST(? AS DATETIME(6)), CAST(? AS DATETIME(6)), ?";
     peer_type peer(std::vector<reply>(4, reply{.rows_ = {"v"}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
@@ -2609,7 +2609,7 @@ TEST(Ruvia, db_mariadb_concurrent_connections_run_prepared_and_parameterized_str
             peer_type::after_startup::reaccept, 2);
         auto cfg = config(peer);
         cfg.pool_size_per_worker_ = 2;
-        auto& context_value = test::new_test_io_context();
+        decltype(auto) context_value = test::new_test_io_context();
         auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
         db_client client(attachment.loop(), cfg);
         std::array<pipeline_test::outcome, 2> warm;
@@ -2651,7 +2651,7 @@ TEST(Ruvia, db_mariadb_concurrent_connections_run_prepared_and_parameterized_str
                 {.rows_ = std::vector<std::string>({std::string("reused")})},
             }),
             peer_type::after_startup::idle);
-        auto& context_value = test::new_test_io_context();
+        decltype(auto) context_value = test::new_test_io_context();
         auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
         db_client client(attachment.loop(), config(peer));
         std::vector<std::pair<std::int64_t, std::string>> streamed;
@@ -2689,7 +2689,7 @@ TEST(Ruvia, db_mariadb_statements_the_binary_protocol_runs_otherwise_are_never_p
     std::vector<reply> replies(12, reply{.rows_ = std::vector<std::string>({std::string("v")})});
     replies[7] = {.rows_ = {"*"}};
     peer_type peer(std::move(replies), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 11> outcomes;
@@ -2738,7 +2738,7 @@ TEST(Ruvia, db_mariadb_prepared_auto_fractional_temporals_format_cleanly) {
     const std::vector<column> columns({{.name_ = std::string("dd"), .type_ = type_double, .decimals_ = 6, .length_ = 20}, {.name_ = std::string("dt"), .type_ = type_datetime, .decimals_ = auto_digits, .length_ = 26}, {.name_ = std::string("t"), .type_ = type_time, .decimals_ = auto_digits, .length_ = 17}});
     const std::vector<binary_row> rows({binary_row({std::string(real(std::numeric_limits<double>::infinity())), std::string(datetime(1970, 1, 1, 0, 0, 1, 500000)), std::string(time(false, 0, 0, 0, 1, 500000))}), binary_row({std::string(real(std::numeric_limits<double>::quiet_NaN())), std::string(datetime(1970, 1, 1, 0, 0, 1)), std::string(time(false, 0, 1, 2, 3))}), binary_row({std::string(real(-std::numeric_limits<double>::infinity())), std::string(datetime(2020, 1, 1, 10, 0, 0, 10)), std::string(time(true, 1, 10, 0, 0, 250000))})});
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("x")})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(columns), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>(rows)}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::optional<db_rows> text_rows;
@@ -2773,7 +2773,7 @@ TEST(Ruvia, db_mariadb_year_columns_execute_natively_in_prepared_protocol) {
             {.columns_ = plain, .binary_rows_ = {binary_row({little(0, 2)}), binary_row({little(2026, 2)})}},
         }),
         peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::optional<db_rows> text_padded;
@@ -2814,7 +2814,7 @@ TEST(Ruvia, db_mariadb_statement_whose_result_changed_shape_fails_once_and_is_pr
     const std::vector<column> one({{.name_ = std::string("v")}});
     const std::vector<column> two({{.name_ = std::string("v")}, {.name_ = std::string("w")}});
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("1")})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(one), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(text("1"))})})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(two), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(text("2")), std::string(text("2"))}), std::vector<std::optional<std::string>>({std::string(text("3")), std::string(text("4"))})})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(two), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(text("3")), std::string(text("2"))})})}}), peer_type::after_startup::reaccept);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 4> outcomes;
@@ -2842,7 +2842,7 @@ TEST(Ruvia, db_mariadb_statement_whose_result_changed_shape_fails_inside_a_trans
     const std::vector<column> one({{.name_ = std::string("v")}});
     const std::vector<column> two({{.name_ = std::string("v")}, {.name_ = std::string("w")}});
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.column_ = std::string(""), .status_ = 3}, {.rows_ = std::vector<std::string>({std::string("1")}), .status_ = 3}, {.status_ = 3, .columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(one), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(text("1"))})})}, {.status_ = 3, .columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(two), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(text("1")), std::string(text("2"))})})}, {.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string("after")})}}), peer_type::after_startup::reaccept);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::vector<std::string> results{};
@@ -2881,7 +2881,7 @@ TEST(Ruvia, db_mariadb_abandoned_prepare_is_finished_from_the_cached_statement_t
     sql.append(std::size_t{15} * 1024 * 1024, 'x');
     sql.append(" */");
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("text")})}, {.rows_ = std::vector<std::string>({std::string("second")}), .read_hold_ = 1}, {.rows_ = std::vector<std::string>({std::string("third")})}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 4> outcomes;
@@ -2922,7 +2922,7 @@ TEST(Ruvia, db_mariadb_prepared_statement_failing_in_its_rows_leaves_the_others_
     using namespace mariadb_statement_test;
     const reply unknown{.error_ = "Unknown prepared statement handler", .code_ = 1243, .sql_state_ = "HY000"};
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("1")})}, {.rows_ = std::vector<std::string>({std::string("2")}), .error_ = std::string("DOUBLE value is out of range"), .code_ = 1690, .sql_state_ = std::string("22003"), .error_after_rows_ = true}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, unknown, {.rows_ = std::vector<std::string>({std::string("b")})}}), peer_type::after_startup::reaccept);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
@@ -2952,7 +2952,7 @@ TEST(Ruvia, db_mariadb_prepared_statement_runs_again_after_its_rows_failed) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("1")})}, {.rows_ = std::vector<std::string>({std::string("2")}), .error_ = std::string("Subquery returns more than 1 row"), .code_ = 1242, .sql_state_ = std::string("21000"), .error_after_rows_ = true}, {.rows_ = std::vector<std::string>({std::string("3")})}, {.rows_ = std::vector<std::string>({std::string("f1")})}, {.rows_ = std::vector<std::string>({std::string("f2")})}}), peer_type::after_startup::reaccept);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
@@ -2984,7 +2984,7 @@ TEST(Ruvia, db_mariadb_session_change_drops_the_cached_statements) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string("sql_mode"), std::string("PIPES_AS_CONCAT,ANSI_QUOTES,STRICT_TRANS_TABLES")}})}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.rows_ = std::vector<std::string>({std::string("d")})}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
@@ -3012,7 +3012,7 @@ TEST(Ruvia, db_mariadb_rowless_stream_preserves_session_changes_and_invalidates_
     using namespace ruvia;
     using namespace mariadb_statement_test;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("0")})}, {.rows_ = std::vector<std::string>({std::string("0")})}, {.column_ = std::string(""), .status_ = 514, .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string("sql_mode"), std::string("PIPES_AS_CONCAT,NO_BACKSLASH_ESCAPES")}})}, {.rows_ = std::vector<std::string>({std::string("ab")}), .status_ = 514}, {.rows_ = std::vector<std::string>({std::string("ab")}), .status_ = 514}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 4> outcomes;
@@ -3052,7 +3052,7 @@ TEST(Ruvia, db_mariadb_statements_run_as_text_while_the_client_character_set_dif
     replies.push_back({.column_ = "", .tracked_ = utf8mb4});
     replies.insert(replies.end(), 2, reply{.rows_ = std::vector<std::string>({std::string("v")})});
     peer_type peer(std::move(replies), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 7> outcomes;
@@ -3081,7 +3081,7 @@ TEST(Ruvia, db_mariadb_set_and_use_are_not_cached) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string("")}, {.column_ = std::string("")}, {.column_ = std::string("")}, {.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string("sql_mode"), std::string("PIPES_AS_CONCAT")}})}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.rows_ = std::vector<std::string>({std::string("d")})}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 8> outcomes;
@@ -3136,7 +3136,7 @@ TEST(Ruvia, db_mariadb_one_character_set_variable_off_utf8mb4_uses_transient_pre
         replies.push_back({.column_ = "", .tracked_ = {{variable, "utf8mb4"}}});
         replies.insert(replies.end(), 2, reply{.rows_ = std::vector<std::string>({std::string("y")})});
         peer_type peer(std::move(replies), peer_type::after_startup::idle);
-        auto& context_value = test::new_test_io_context();
+        decltype(auto) context_value = test::new_test_io_context();
         auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
         db_client client(attachment.loop(), config(peer));
         std::array<pipeline_test::outcome, 4> outcomes;
@@ -3187,7 +3187,7 @@ TEST(Ruvia, db_mariadb_untracked_session_runs_nothing_prepared) {
     using namespace mariadb_statement_test;
     {
         peer_type peer(std::vector<reply>(3, reply{.rows_ = std::vector<std::string>({std::string("v")})}), peer_type::after_startup::idle, 1, false);
-        auto& context_value = test::new_test_io_context();
+        decltype(auto) context_value = test::new_test_io_context();
         auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
         db_client client(attachment.loop(), config(peer));
         std::array<pipeline_test::outcome, 3> outcomes;
@@ -3207,7 +3207,7 @@ TEST(Ruvia, db_mariadb_untracked_session_runs_nothing_prepared) {
         std::vector<reply> replies({{.rows_ = std::vector<std::string>({std::string("v")})}, {.rows_ = std::vector<std::string>({std::string("v")})}, {.column_ = std::string("")}});
         replies.insert(replies.end(), 2, reply{.rows_ = std::vector<std::string>({std::string("v")})});
         peer_type peer(std::move(replies), peer_type::after_startup::idle);
-        auto& context_value = test::new_test_io_context();
+        decltype(auto) context_value = test::new_test_io_context();
         auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
         db_client client(attachment.loop(), config(peer));
         std::array<pipeline_test::outcome, 5> outcomes;
@@ -3239,7 +3239,7 @@ TEST(Ruvia, db_mariadb_statements_that_run_as_text_take_no_cache_places) {
     std::vector<reply> replies(cached * 2 + calls * 2 + 1 + cached, reply{.rows_ = std::vector<std::string>({std::string("v")})});
     replies[cached * 2 + calls * 2] = {.rows_ = {std::string(server_tracked_list)}};
     peer_type peer(std::move(replies), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::size_t failures = 0;
@@ -3287,7 +3287,7 @@ TEST(Ruvia, db_mariadb_reports_of_other_variables_keep_the_cached_statements) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string(""), .affected_rows_ = 1, .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string("last_gtid"), std::string("0-1-5")}})}, {.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string("autocommit"), std::string("OFF")}})}, {.rows_ = std::vector<std::string>({std::string("c")})}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
@@ -3312,7 +3312,7 @@ TEST(Ruvia, db_mariadb_call_has_the_tracked_variables_read_back) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string(server_tracked_list)})}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string("time_zone")})}, {.rows_ = std::vector<std::string>({std::string("d")})}, {.rows_ = std::vector<std::string>({std::string("e")})}}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 7> outcomes;

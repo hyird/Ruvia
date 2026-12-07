@@ -41,6 +41,11 @@ static_assert(separated_blocking_result_access<int>);
 static_assert(separated_blocking_result_access<void>);
 static_assert(separated_blocking_result_access<std::unique_ptr<int>>);
 
+template <typename result_type>
+concept borrows_as_double = requires(const result_type& result) { result.template value<double>(); };
+static_assert(!borrows_as_double<blocking_result<int>>);
+static_assert(!borrows_as_double<ruvia::delivery_result<int, post_status, post_status::accepted, int>>);
+
 struct yielding_result final {
     explicit yielding_result(int value) noexcept :
         value_(value) {}
@@ -909,6 +914,7 @@ TEST(Ruvia, standalone_loops_own_a_default_blocking_pool) {
     EXPECT_EQ(attached_pool->thread_count(), 1U);
     attachment.request_stop();
     io_context.run();
+    EXPECT_EQ(loop.worker().blocking_pool(), nullptr);
 
     ruvia::event_loop_pool loops({.loop_count_ = 2});
     const auto first_loop = loops.loop(0);
@@ -917,6 +923,7 @@ TEST(Ruvia, standalone_loops_own_a_default_blocking_pool) {
     ASSERT_NE(shared_pool, nullptr);
     EXPECT_EQ(second_loop.worker().blocking_pool(), shared_pool);
     loops.join();
+    EXPECT_EQ(first_loop.worker().blocking_pool(), nullptr);
 }
 
 TEST(Ruvia, blocking_pool_rejects_empty_tasks) {

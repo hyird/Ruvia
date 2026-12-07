@@ -270,13 +270,13 @@ public:
     // pre-suspend outcome so owning awaiters can reclaim its payload or slot.
     [[nodiscard]] std::optional<wait_result<t_type>> detach_ready_before_suspend() & noexcept {
         stop_registration_.reset();
-        if (completion_.unconsumed_after_suspend()) {
-            std::terminate();
-        }
         if (!state_) {
             return std::nullopt;
         }
         auto lock = state_->lock_state();
+        if (completion_.unconsumed_after_suspend()) {
+            std::terminate();
+        }
         (void)state_->wait_slot().detach(this);
         return completion_.take_ready_before_suspend();
     }

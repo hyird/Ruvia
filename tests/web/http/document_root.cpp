@@ -148,10 +148,10 @@ document_root_files::document_root_files() :
     ruvia::app().document_root(std::move(config)).use<document_root_response_stamp>();
 }
 
-[[nodiscard]] ruvia::test::http_server_fixture document_root_server(asio::io_context& io) {
+[[nodiscard]] ruvia::test::http_server_fixture document_root_server() {
     // Configure the shared application before the first test starts it.
     (void)root_files();
-    return ruvia::test::http_server_fixture(io);
+    return ruvia::test::http_server_fixture();
 }
 
 // Sends one request on a fresh connection and returns the complete response.
@@ -170,8 +170,8 @@ document_root_files::document_root_files() :
 }
 
 TEST(Ruvia, document_root_never_serves_targets_rejected_by_routing) {
-    auto& io = ruvia::test::new_test_io_context();
-    auto server = document_root_server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto server = document_root_server();
 
     // The document root still answers paths no route claims.
     const auto public_file = exchange(io, server.endpoint(), "/public.txt");
@@ -256,8 +256,8 @@ TEST(Ruvia, document_root_never_serves_targets_rejected_by_routing) {
 }
 
 TEST(Ruvia, file_conditions_use_published_validators) {
-    auto& io = ruvia::test::new_test_io_context();
-    auto server = document_root_server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto server = document_root_server();
     const auto& endpoint = server.endpoint();
     constexpr std::string_view range = "Range: bytes=1-2\r\n";
     for (const bool weak : {false, true}) {
@@ -311,8 +311,8 @@ TEST(Ruvia, file_conditions_use_published_validators) {
 }
 
 TEST(Ruvia, file_ranges_preserve_declared_content_coding) {
-    auto& io = ruvia::test::new_test_io_context();
-    auto server = document_root_server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto server = document_root_server();
     const auto& endpoint = server.endpoint();
     const auto& gzip = root_files().gzip_;
     const auto single = exchange(io, endpoint, "/gzip-file", "GET", "Accept-Encoding: gzip\r\nRange: bytes=0-1\r\n");

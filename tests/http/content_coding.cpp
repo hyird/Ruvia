@@ -114,6 +114,13 @@ static_assert(!content_decoder_accepts_input<const std::initializer_list<char>&>
 static_assert(content_decoder_accepts_input<const std::string&>);
 static_assert(content_decoder_accepts_input<std::string_view>);
 
+template <typename pool_type>
+concept can_lease_encoder = requires(pool_type&& pool) {
+    std::forward<pool_type>(pool).acquire_encoder(http_content_coding::gzip);
+};
+
+static_assert(!can_lease_encoder<ruvia::http_content_codecs>);
+
 }  // namespace
 
 TEST(RuviaHttpPublicApi, identity_content_decoder_borrows_input_without_touching_scratch) {
@@ -437,6 +444,45 @@ TEST(RuviaHttpPublicApi, content_codec_shared_request_budget_is_not_per_instance
     EXPECT_EQ(memory.live_bytes(), 0U);
 }
 
+TEST(RuviaHttpPublicApi, shared_codec_budget_reserves_pending_allocator_requests) {
+    std::size_t encoder_bytes = 0;
+    {
+        ruvia::http_codec_memory measuring;
+        http_content_encoder encoder(http_content_coding::gzip, {.memory_ = &measuring});
+        encoder_bytes = measuring.live_bytes();
+    }
+    struct allocator_context {
+        ruvia::http_codec_memory* memory_{nullptr};
+        bool attempted_{false};
+        bool denied_{false};
+    } context;
+    const ruvia::http_codec_allocation_callbacks callbacks{
+        .context_ = &context,
+        .allocate_ = [](std::size_t bytes, std::size_t alignment, void* opaque) -> void* {
+        auto& state = *static_cast<allocator_context*>(opaque);
+        if (!std::exchange(state.attempted_, true)) {
+            try {
+                http_content_encoder nested(http_content_coding::gzip, {.memory_ = state.memory_});
+            } catch (const std::bad_alloc&) {
+                state.denied_ = true;
+            }
+        }
+        return ::operator new(bytes, std::align_val_t{alignment});
+    },
+        .deallocate_ = [](void* pointer, std::size_t bytes, std::size_t alignment, void*) noexcept {
+        ::operator delete(pointer, bytes, std::align_val_t{alignment});
+    },
+    };
+    ruvia::http_codec_memory memory(encoder_bytes, callbacks);
+    context.memory_ = &memory;
+    {
+        http_content_encoder encoder(http_content_coding::gzip, {.memory_ = &memory});
+        EXPECT_TRUE(context.denied_);
+        EXPECT_EQ(memory.live_bytes(), encoder_bytes);
+    }
+    EXPECT_EQ(memory.live_bytes(), 0U);
+}
+
 TEST(RuviaHttpPublicApi, content_encoder_keeps_one_shot_and_streaming_representations_separate) {
     for (const auto coding : {http_content_coding::identity, http_content_coding::gzip}) {
         SCOPED_TRACE(static_cast<int>(coding));
@@ -641,6 +687,13 @@ TEST(Ruvia, http_content_coding_field_bounds_the_coding_stack) {
     if (!oversized_identity) {
         EXPECT_TRUE(oversized_identity.error() == ruvia::http_content_decode_error::decoded_size_exceeded);
     }
+
+    const auto gzip = encode_http_content(http_content_coding::gzip, "a", {.max_encoded_bytes_ = 128});
+    ASSERT_TRUE(gzip);
+    constexpr std::array outer_identity{http_content_coding::gzip, http_content_coding::identity};
+    const auto oversized_outer = decode_http_content(outer_identity, *gzip, {.max_decoded_bytes_ = 1});
+    ASSERT_FALSE(oversized_outer);
+    EXPECT_EQ(oversized_outer.error(), http_content_decode_error::decoded_size_exceeded);
 }
 
 TEST(Ruvia, http_zstd_content_rejects_window_above_rfc9659_limit) {

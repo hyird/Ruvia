@@ -248,9 +248,10 @@ private:
             const auto result = co_await backend.transport_.read_some(backend.buffer_, timeout);
             if (result.status_ == client_transport_status::eof) {
                 backend.eof_ = true;
-                co_return std::nullopt;
-            }
-            if (!result.ok()) {
+                if (result.bytes_ == 0) {
+                    co_return std::nullopt;
+                }
+            } else if (!result.ok()) {
                 throw_transport_error(result);
             }
             co_return as_bytes(std::string_view(backend.buffer_.data(), result.bytes_));

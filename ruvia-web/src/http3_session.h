@@ -407,7 +407,7 @@ private:
 
     [[nodiscard]] static quic_timestamp now() noexcept;
     [[nodiscard]] http3_quic_path path(const asio::ip::udp::endpoint& remote) const noexcept;
-    void register_connection_id(const quic_cid& cid);
+    [[nodiscard]] bool register_connection_id(const quic_cid& cid);
     void unregister_connection_ids() noexcept;
 
     // Connection events.

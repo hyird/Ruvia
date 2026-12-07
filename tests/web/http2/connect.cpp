@@ -204,10 +204,10 @@ ruvia::task<void> flush_peer(asio::ip::tcp::socket& socket, ruvia::http2_connect
     }
 }
 TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_requests_available) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     auto run = [&]() -> ruvia::task<void> {
         auto& observation_value = *observation;
         asio::ip::tcp::socket socket(io);
@@ -381,10 +381,10 @@ TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_req
 // RFC 9113 section 8.5 / RFC 9298 section 5: DATA a client sends before the 2xx
 // is tunnel data. The route consumes it once the tunnel is accepted.
 TEST(Ruvia, http2_connect_route_receives_data_sent_before_the_response) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     auto run = [&]() -> ruvia::task<void> {
         auto& observation_value = *observation;
         observation_value.return_early_ = false;
@@ -499,10 +499,10 @@ TEST(Ruvia, http2_connect_route_receives_data_sent_before_the_response) {
     }
 }
 TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_peer_input) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     auto run = [&]() -> ruvia::task<void> {
         asio::ip::tcp::socket socket(io);
         asio::steady_timer watchdog_value(io, std::chrono::seconds(5));
@@ -653,10 +653,10 @@ TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_p
     }
 }
 TEST(Ruvia, http2_websocket_request_half_closed_before_handshake_receives_error_response) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     auto run = [&]() -> ruvia::task<void> {
         asio::ip::tcp::socket socket(io);
         asio::steady_timer watchdog_value(io, std::chrono::seconds(5));
@@ -749,10 +749,10 @@ TEST(Ruvia, http2_websocket_request_half_closed_before_handshake_receives_error_
 // processing the request content. DATA arriving while the suspended error
 // handler runs is discarded, so the request it reads stays stable and empty.
 TEST(Ruvia, http2_rejected_expectation_discards_request_content_received_during_error_handler) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     std::string body{};
     auto run = [&]() -> ruvia::task<void> {
         asio::ip::tcp::socket socket(io);
@@ -847,11 +847,11 @@ TEST(Ruvia, http2_rejected_expectation_discards_request_content_received_during_
 // RFC 9297 section 3.3 / RFC 9113 section 8.1.1: a truncated capsule makes the
 // tunnel request malformed, so the server resets its stream with PROTOCOL_ERROR.
 TEST(Ruvia, http2_capsule_route_resets_truncated_capsule_with_protocol_error) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
     std::optional<ruvia::http2_error_code> reset_error;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     auto run = [&]() -> ruvia::task<void> {
         asio::ip::tcp::socket socket(io);
         asio::steady_timer watchdog_value(io, std::chrono::seconds(5));
@@ -947,10 +947,10 @@ TEST(Ruvia, http2_capsule_route_resets_truncated_capsule_with_protocol_error) {
 // RST_STREAM follows (RFC 9113 section 5.1 forbids frames on a closed stream)
 // and the connection keeps serving.
 TEST(Ruvia, http2_capsule_route_closed_stream_rejects_truncated_capsule_without_reset) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     observation->halfclose_capsules_ = true;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     std::string raw_from_server{};
     // The frames read from the server, as (type, flags, payload).
     const auto server_frames = [&] {
@@ -1044,10 +1044,10 @@ TEST(Ruvia, http2_capsule_route_closed_stream_rejects_truncated_capsule_without_
 // once HEADERS opens the stream, and a buffered push stream resets with CANCEL when
 // the client lowers SETTINGS_MAX_CONCURRENT_STREAMS to 0.
 TEST(Ruvia, http2_web_idle_priority_update_and_buffered_push_stream_limit_cancel) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     observation->seen_urgency_ = -1;
     observation->hold_push_ = true;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket sock(io);
     sock.connect(server.endpoint());
 

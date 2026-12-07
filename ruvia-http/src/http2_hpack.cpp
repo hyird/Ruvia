@@ -223,13 +223,17 @@ public:
     void encode_block(std::string& output, std::span<const http_header_view> headers) {
         std::string aliased_storage;
         std::size_t aliased_bytes = 0;
+        const auto count_aliased = [&](std::string_view text) {
+            if (http_text_aliases_string(text, output)) {
+                if (text.size() > aliased_storage.max_size() - aliased_bytes) {
+                    throw std::length_error("aliased HPACK fields exceed the storage size limit");
+                }
+                aliased_bytes += text.size();
+            }
+        };
         for (const auto& header : headers) {
-            if (http_text_aliases_string(header.name(), output)) {
-                aliased_bytes += header.name().size();
-            }
-            if (http_text_aliases_string(header.value(), output)) {
-                aliased_bytes += header.value().size();
-            }
+            count_aliased(header.name());
+            count_aliased(header.value());
         }
         if (aliased_bytes != 0) {
             aliased_storage.reserve(aliased_bytes);

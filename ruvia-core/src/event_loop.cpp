@@ -20,6 +20,7 @@
 
 #include "event_loop_state.h"
 #include "fnv1a.h"
+#include "join_dependency.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
@@ -58,7 +59,7 @@ struct event_loop_pool::impl_type final {
     void report_failure(detail::event_loop_state& loop, std::exception_ptr failure) noexcept;
     void request_stop() noexcept;
     [[nodiscard]] std::exception_ptr join() noexcept;
-    [[nodiscard]] bool on_loop_worker() const noexcept;
+    [[nodiscard]] const char* join_rejection() const noexcept;
 
     std::shared_ptr<blocking_pool> owned_blocking_pool_;
     std::vector<std::shared_ptr<detail::event_loop_state>> loops_;
@@ -120,17 +121,16 @@ void event_loop_pool::impl_type::report_failure(detail::event_loop_state& loop, 
     if (!failure) {
         return;
     }
-    bool joined = false;
-    {
-        const std::lock_guard lock(failure_mutex_);
-        joined = joined_;
-    }
-    if (joined) {
+    if (group_.failure_admission_closed_.load(std::memory_order_acquire)) {
         report_unhandled_failure("event loop failure after pool retirement", std::move(failure));
         return;
     }
-    if (!loop.owned_runtime().fail(failure) && !equivalent_failures(failure, loop.recorded_failure())) {
-        report_unhandled_failure("additional event loop failure", failure);
+    if (!loop.owned_runtime().fail(failure)) {
+        if (group_.failure_admission_closed_.load(std::memory_order_acquire)) {
+            report_unhandled_failure("event loop failure after pool retirement", std::move(failure));
+        } else if (!equivalent_failures(failure, loop.recorded_failure())) {
+            report_unhandled_failure("additional event loop failure", std::move(failure));
+        }
     }
     request_stop();
 }
@@ -143,7 +143,7 @@ void event_loop_pool::impl_type::request_stop() noexcept {
 }
 
 std::exception_ptr event_loop_pool::impl_type::join() noexcept {
-    auto failure = group_.join();
+    auto failure = group_.join_members(nullptr);
     for (const auto& loop : loops_) {
         loop->dispatcher_.wait_for_reservations();
     }
@@ -155,10 +155,11 @@ std::exception_ptr event_loop_pool::impl_type::join() noexcept {
     return failure;
 }
 
-bool event_loop_pool::impl_type::on_loop_worker() const noexcept {
-    return std::ranges::any_of(loops_, [](const auto& loop) {
-        return loop->worker_.is_current();
-    });
+const char* event_loop_pool::impl_type::join_rejection() const noexcept {
+    if (const auto* rejection = group_.join_rejection()) {
+        return rejection;
+    }
+    return owned_blocking_pool_ ? detail::blocking_pool_access::join_rejection(*owned_blocking_pool_) : nullptr;
 }
 
 event_loop_pool::event_loop_pool(event_loop_pool_options options) :
@@ -167,7 +168,7 @@ event_loop_pool::event_loop_pool(event_loop_pool_options options) :
 }
 
 event_loop_pool::~event_loop_pool() {
-    if (impl_->on_loop_worker()) {
+    if (impl_->join_rejection() != nullptr) {
         std::terminate();
     }
     impl_->request_stop();
@@ -197,8 +198,8 @@ void event_loop_pool::request_stop() noexcept {
 }
 
 void event_loop_pool::join() {
-    if (impl_->on_loop_worker()) {
-        throw std::logic_error("cannot join an event loop pool from one of its workers");
+    if (const auto* rejection = impl_->join_rejection()) {
+        throw std::logic_error(rejection);
     }
     impl_->request_stop();
     const auto failure = impl_->join();
@@ -756,6 +757,7 @@ bool event_loop::defer_cleanup_task(move_only_function<move_only_function<void()
             task_();
         }
     };
+    const detail::join_dependency reservation(state_->dispatcher_);
     cleanup_control control(state_);
     control.task_ = prepare();
     return state_->worker_.defer_completion(std::move(control));

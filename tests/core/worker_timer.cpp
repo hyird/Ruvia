@@ -1068,7 +1068,7 @@ TEST(Ruvia, timer_self_rescheduling_preserves_other_expirations) {
 }
 
 TEST(Ruvia, timer_rescheduled_deadlines_keep_their_order_across_timer_rounds) {
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1114,7 +1114,7 @@ TEST(Ruvia, timer_expiration_follows_distinct_deadlines) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1157,7 +1157,7 @@ TEST(Ruvia, timer_earlier_deadline_replaces_an_active_wait) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1201,7 +1201,7 @@ TEST(Ruvia, timer_idle_expiration_order_and_rearm) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1271,7 +1271,7 @@ TEST(Ruvia, timer_past_deadlines_preserve_pending_timers_until_stop) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.blocking_pool_ = nullptr});
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1336,7 +1336,7 @@ TEST(Ruvia, timer_retired_handles_and_rearm_across_close) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1393,7 +1393,7 @@ TEST(Ruvia, timer_cancel_notification_does_not_retire_replacement) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1444,7 +1444,7 @@ TEST(Ruvia, timer_expiration_rearms_retired_peer_and_notifies_due_sibling) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1499,7 +1499,7 @@ TEST(Ruvia, timer_completion_destruction_cancels_owned_registration) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1541,7 +1541,7 @@ TEST(Ruvia, timer_completion_transfers_ownership_of_pending_peer) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1581,7 +1581,7 @@ TEST(Ruvia, timer_due_callback_replaces_token_cancelled_peer) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1627,7 +1627,7 @@ TEST(Ruvia, timer_shutdown_listener_can_quietly_retire_a_peer) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;
 
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
     const auto worker = loop.worker();
@@ -1776,7 +1776,7 @@ ruvia::task<void> verify_wait_timeouts_resume_after_timer_turn(const ruvia::work
 }
 
 TEST(Ruvia, timer_sleep_rounds_fractional_milliseconds_up) {
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context);
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, verify_sleep_rounds_up(attachment, loop.worker()));

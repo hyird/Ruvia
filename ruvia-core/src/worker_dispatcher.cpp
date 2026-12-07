@@ -17,6 +17,7 @@
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
+#include "join_dependency.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
@@ -103,7 +104,7 @@ void unregister_external_runner(const worker_dispatcher* dispatcher) noexcept {
         if (!candidate) {
             return nullptr;
         }
-        if (candidate->attached() && candidate->io_context().get_executor().running_in_this_thread()) {
+        if (candidate->is_current()) {
             return candidate;
         }
         // Destroy candidate outside external_runner_mutex() if the owning
@@ -278,6 +279,7 @@ post_status worker_dispatcher::post_factory(move_only_function<move_only_functio
     if (const auto status = reserve(index); status != post_status::accepted) {
         return status;
     }
+    const join_dependency reservation(*this);
     try {
         auto task_value = factory();
         if (!task_value) {
@@ -324,6 +326,7 @@ void worker_dispatcher::release_abandoned_node(std::size_t index) noexcept {
     // The caller exclusively claimed this pending node. Move its payload out
     // before returning the slot; user destruction can reenter admission or
     // reconcile higher-level work, and must run unlocked before idle callbacks.
+    const join_dependency reservation(*this);
     auto abandoned = std::move(nodes_[index].task_);
     waiter_node_type* callbacks = nullptr;
     bool all_pending_released = false;
@@ -390,6 +393,7 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()> task_value,
         }
         ++defer_count_;
     }
+    const join_dependency reservation(*this);
     try {
         post_task();
     } catch (...) {

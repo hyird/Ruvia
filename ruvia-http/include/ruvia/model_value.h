@@ -559,19 +559,14 @@ public:
 
     explicit decimal(std::string_view text);
 
-    [[nodiscard]] static constexpr decimal from_scaled(std::int64_t unscaled, std::uint8_t scale = 0) {
-        if (scale > max_digits) {
-            throw std::out_of_range("decimal scale exceeds 28");
+    template <typename integer_type, typename scale_type = int>
+        requires(detail::is_model_integer<integer_type> && detail::is_model_integer<scale_type>)
+    [[nodiscard]] static constexpr decimal from_scaled(integer_type unscaled, scale_type scale = 0) {
+        if (std::cmp_less(scale, 0) || std::cmp_greater(scale, max_digits)) {
+            throw std::out_of_range("decimal scale must be in 0..28");
         }
-        decimal result;
-        result.scale_ = scale;
-        if (unscaled < 0) {
-            result.negative_ = true;
-            result.lo_ = static_cast<std::uint64_t>(-(unscaled + 1)) + 1ULL;
-        } else {
-            result.lo_ = static_cast<std::uint64_t>(unscaled);
-        }
-        result.normalize_zero();
+        decimal result(detail::checked_model_integer<std::int64_t>(unscaled));
+        result.scale_ = static_cast<std::uint8_t>(scale);
         return result;
     }
 

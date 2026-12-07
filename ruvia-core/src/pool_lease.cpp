@@ -12,6 +12,7 @@
 
 #include "ruvia/failure_report.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_cancellation.h"
@@ -21,6 +22,11 @@
 #include "worker_dispatcher.h"
 
 namespace ruvia {
+
+void detail::raise_slot_error(function_ref<void()> raise, const char* returned_message) {
+    raise();
+    throw std::logic_error(returned_message);
+}
 
 class pool_lease_scheduler::impl_type final {
 public:
@@ -251,11 +257,9 @@ void pool_lease_acquire_operation::notify_leave() noexcept {
 
 std::coroutine_handle<> pool_lease_acquire_operation::resolve(wait_result<std::size_t> result_value) noexcept {
     cancel_registrations();
+    const auto continuation = completion_.complete(std::move(result_value)) ? completion_.continuation() : std::coroutine_handle<>{};
     notify_leave();
-    if (completion_.complete(std::move(result_value))) {
-        return completion_.continuation();
-    }
-    return {};
+    return continuation;
 }
 
 void pool_lease_acquire_operation::on_end(wait_status status) noexcept {

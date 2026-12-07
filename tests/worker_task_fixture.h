@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <deque>
 #include <exception>
 #include <filesystem>
 #include <random>
@@ -12,6 +11,11 @@
 #include <utility>
 
 #include <asio/io_context.hpp>
+
+#if defined(ASIO_HAS_IOCP)
+#include <forward_list>
+#include <mutex>
+#endif
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
@@ -33,27 +37,23 @@ template <typename fn_type>
 }
 #endif
 
-// Hands each socket-driven unit test a fresh asio::io_context that is deliberately
-// never destroyed. This is a correctness requirement on Windows, not an optimization.
-//
-// asio's win_iocp backend spawns a dedicated timer thread the first time any
-// steady_timer is bound to a context (e.g. via worker_dispatcher). Joining that thread
-// while the context is destroyed can deadlock after a few rapid create/destroy cycles
-// on the Windows IOCP backend -- see the long-standing Asio reports #424 and #520.
-// Because every socket test builds and tears down its own io_context, that
-// teardown is exactly the trigger: once enough of them have run, ~io_context hangs and
-// the whole test binary times out. (A no-timer context never spawns the thread, so
-// non-socket tests are unaffected -- but sharing one helper keeps the rule uniform.)
-//
-// Skipping io_context destruction entirely sidesteps the buggy join while keeping each
-// test fully isolated with its own context. The contexts are owned by a leaked deque so
-// they stay reachable (leak-sanitizer clean) and are reclaimed by the OS at process
-// exit; deque never invalidates references to existing elements, so the returned
-// reference stays valid for the test's lifetime.
-inline asio::io_context& new_test_io_context() {
-    static std::deque<asio::io_context>& registry = *new std::deque<asio::io_context>();
-    return registry.emplace_back();
+#if defined(ASIO_HAS_IOCP)
+// Avoid rapid IOCP timer-service teardown between cases. Destroy the retained
+// contexts at process shutdown, after the test workers have joined.
+[[nodiscard]] inline asio::io_context& new_test_io_context() {
+    static std::forward_list<asio::io_context> retained;
+    static std::mutex mutex;
+    std::forward_list<asio::io_context> pending;
+    auto& io = pending.emplace_front();
+    std::lock_guard lock(mutex);
+    retained.splice_after(retained.before_begin(), pending);
+    return io;
 }
+#else
+[[nodiscard]] inline asio::io_context new_test_io_context() {
+    return asio::io_context{};
+}
+#endif
 
 class scoped_temp_directory final {
 public:

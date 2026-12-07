@@ -768,7 +768,7 @@ PostgreSQL 的 ISO `DATE` 和时间戳保留结果原文。转换为 `civil_date
 | --- | --- |
 | `db_query_result_cache(const db_query_result_cache& other) noexcept` | 复制 |
 | `db_query_result_cache& operator=(const db_query_result_cache&) = delete` | 不可赋值 |
-| `task<void> remove(std::span<const std::string_view> ids) const` | 删除以这些 `db_cache_options::id_` 缓存的条目，含仓储 Builder 由其派生的 `get_first` / `get_exists` / `get_count` 结果 |
+| `task<void> remove(std::span<const std::string_view> ids) const` | 删除以这些 `db_cache_options::id_` 缓存的条目，含仓储 Builder 由其派生的 `get_first` / `get_exists` / `get_count` 结果；空集合不访问存储，但仍服从取消和截止期 |
 | `template <typename... ids_type> requires (sizeof...(ids_type) > 0 && (std::convertible_to<ids_type&&, std::string_view> && ...)) task<void> remove(ids_type&&... ids) const` | 变参形式；键视图在删除命令取得自有参数后即可释放（`std::initializer_list<std::string_view>` 重载已删除） |
 | `task<void> clear() const` | 清空本别名（`key_prefix_` 下）的全部缓存条目 |
 
@@ -845,7 +845,7 @@ co_await client.shutdown();
 - **有序迁移**：`db_migrator` 在调用方事件循环上开一条独立连接（不属于任何池，与 `pool_size_per_worker_` 无关），持后端锁（MariaDB `GET_LOCK`、PostgreSQL 会话级咨询锁）串行化并发部署者，按顺序执行未应用的迁移并记入迁移表（默认 `ruvia_schema_migrations`）。
 - **锁作用域**：PostgreSQL 以实际连接的数据库名确定锁键。同一数据库的迁移共用这把锁，即使历史表名不同。从使用表级锁的 1.2.2 升级时，先停止启动旧版迁移，待在途迁移结束后再启动新版迁移。
 - **单语句**：每个 `db_migration::sql()` 恰为一条语句（允许尾随 `;` 及方言空白）。预检不解析含内部分号的例程体；需要多条语句的变更拆成多个迁移。
-- **id**：在 schema 生命周期内标识一次已应用迁移；按迁移表排序规则比较，因此仅大小写不同的 id 直接拒绝。
+- **id**：在 schema 生命周期内标识一次已应用迁移；首尾不得有 ASCII 空白。按迁移表排序规则比较，因此仅 ASCII 字母大小写不同的 id 直接拒绝。
 - **原子性**：PostgreSQL 默认把迁移与其记录行放在同一事务（`transactional`，受 `transaction_timeout_` 约束）；`CREATE INDEX CONCURRENTLY`、`VACUUM` 等不能在事务块中的语句用 `unwrapped`。MariaDB 的专用迁移会话启用自动提交；DDL 与记录是两条语句，中断可能留下“已应用未记录”，迁移须可重跑（如 `CREATE TABLE IF NOT EXISTS`）。
 - **摘要与只追加校验**：执行前，非空计划须包含全部已应用 id，且不得在它们之前插入新迁移；每个已应用 id 的 SHA-256 摘要必须与计划一致。历史表不记录已应用项的相对顺序，部署者不得重排。空计划只检查历史表结构。摘要列缺失、`NULL`、空或不符时拒绝执行，不从当前源码补记。
 - **期限**：`db_config` 的各超时作用于每一步；无 `connect_timeout_` / `command_timeout_` 时，停滞的后端会无限阻塞，除非运行自身的 `operation_options` 限定。超时关闭客户端连接，不等于服务端已取消 SQL；MariaDB 自动提交迁移可能在超时后仍成功却未记录，重试前须核对。
@@ -933,7 +933,7 @@ auto report = ruvia::db_migrator::run(config, migrations);
 | `db_migrator& operator=(db_migrator&&) noexcept` | 移动赋值 |
 | `task<db_migration_report> migrate(std::span<const db_migration> migrations, operation_options operation = {}) const&` | 返回冷任务前校验并复制迁移列表；必须在绑定循环上运行（否则 `std::logic_error`）。`operation` 限定整次运行（含建连）：非正超时在调用处抛 `std::invalid_argument`，已停止令牌在建连前抛 `db_error(cancelled)`；到期或取消关闭专用连接（释放锁）并抛 `db_error(timeout / cancelled)`，已提交的迁移保留记录 |
 | `task<db_migration_report> migrate(std::span<const db_migration>, operation_options = {}) const&& = delete` | 禁止在临时迁移器上运行 |
-| `static db_migration_report run(const db_config& config, std::span<const db_migration> migrations, const db_migrator_options& options = {}, operation_options operation = {})` | 宿主线程启动桥：在临时单循环 `event_loop_pool`（带阻塞池解析 DNS）上运行并汇合，返回报告或重抛失败；不得在事件循环 Worker 上调用 |
+| `static db_migration_report run(const db_config& config, std::span<const db_migration> migrations, const db_migrator_options& options = {}, operation_options operation = {})` | 宿主线程启动桥：在临时单循环 `event_loop_pool`（带阻塞池解析 DNS）上运行并汇合，返回报告或重抛失败；在事件循环 Worker 上调用时抛 `std::logic_error`，应改用 `co_await migrator.migrate(...)` |
 
 <a id="api-db-query-h"></a>
 
@@ -2242,8 +2242,8 @@ auto changed = co_await w.get_first<employee_summary>();
 | `template <typename output_type = entity_type> task<std::optional<output_type>> get_first() const` | 读取首个根匹配：保留偏移和 `LIMIT 0`，其余情况最多读取一行；无匹配返回 `std::nullopt` |
 | `task<db_rows> get_raw_many() const` | 原始结果集 |
 | `template <typename output_type = entity_type> task<std::pair<entity_rows<output_type>, db_rows>> get_raw_and_entities() const` | 同一结果集的实体与原始行；允许额外具名列 |
-| `template <db_mapped_value scalar_type> task<std::optional<scalar_type>> get_scalar() const` | 首行首列，行数与偏移规则同 `get_first()`；无行或 `NULL` 为 `std::nullopt` |
-| `template <db_mapped_value scalar_type> task<std::vector<scalar_type>> get_scalars() const` | 每行首列；遇 `NULL` 抛 `conversion_error(unexpected_null)` |
+| `template <db_mapped_value scalar_type> task<std::optional<scalar_type>> get_scalar() const` | 首行首列，行数与偏移规则同 `get_first()`；无行或 `NULL` 为 `std::nullopt`，有行但无首列抛 `conversion_error(missing_column)` |
+| `template <db_mapped_value scalar_type> task<std::vector<scalar_type>> get_scalars() const` | 每行首列；遇 `NULL` 抛 `conversion_error(unexpected_null)`，有行但无首列抛 `conversion_error(missing_column)` |
 | `task<db_stream_result> stream() const` | 流式读取（运行时经 `db_statement_runner::require_streamable()` 校验仅池化 `db_executor` 可用，事务路径抛 `std::logic_error`） |
 | `task<std::uint64_t> get_count() const` | 忽略排序、锁与分页的计数；预加载时按根主键去重 |
 | `task<bool> get_exists() const` | 存在性 |
@@ -2487,7 +2487,7 @@ co_await client.shutdown();
 - **结果寿命**：命令结果可跨客户端退休与销毁保存；`redis_pubsub_event` 文本除外。
 - **借给路由与测试**：[`ruvia::bind_redis(target, alias, client)`](#api-redis-executor-h) 把同 worker 的独立客户端按别名借给独立 [`router`](ruvia-web.md#api-router-h) 或 [`test_app`](ruvia-web.md#api-test-app-h)；客户端须活过并晚于宿主关闭。
 
-**认证与凭据**：配置了 `username_` 或 `password_` 时每条新连接先发送 `AUTH`，`database_` 非零时发送 `SELECT`；序列化后的 `AUTH` 请求写出后立即从连接写缓冲擦除，口令只保留在配置副本中供重连使用。
+**认证与凭据**：配置了 `username_` 或 `password_` 时每条新连接先发送 `AUTH`，`database_` 非零时发送 `SELECT`；每步都须收到 `OK`，其他非错误回复按 `protocol_error` 断开。序列化后的 `AUTH` 请求在写入完成或失败后立即从连接写缓冲擦除，口令只保留在配置副本中供重连使用。
 
 **错误模型**
 

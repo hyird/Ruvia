@@ -60,7 +60,7 @@ private:
 
 int main() {
     ruvia::app()
-        .listen({.address_ = "0.0.0.0", .http_ = 8080})
+        .listen({.address_ = "127.0.0.1", .http_ = 8080})
         .run();
 }
 ```

@@ -9,10 +9,12 @@
 #include <chrono>
 #include <exception>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include "credentials.h"
 #include "ruvia/app.h"
 #include "ruvia/controller.h"
 #include "ruvia/jwt.h"
@@ -20,17 +22,13 @@
 
 namespace {
 
-// Demonstration only. Production must load an independently generated random
-// key from protected configuration, never reuse this public example key.
-constexpr std::string_view jwt_secret = "development-only-not-for-production-0123456789abcdef0123456789abcdef";
-
 inline constexpr std::array<ruvia::jwt_claim_view, 1> default_claims{{
     {.name_ = "scope", .value_ = "example"},
 }};
 
 ruvia::jwt_sign_options sign_options() {
     ruvia::jwt_sign_options options;
-    options.secret_ = jwt_secret;
+    options.secret_ = example::signing_key();
     options.issuer_ = "ruvia-example";
     options.audience_ = "ruvia-api";
     options.expires_in_ = std::chrono::minutes(30);
@@ -41,7 +39,7 @@ ruvia::jwt_sign_options sign_options() {
 ruvia::jwt_verify_options verify_options(std::string_view token) {
     ruvia::jwt_verify_options options;
     options.token_ = token;
-    options.secret_ = jwt_secret;
+    options.secret_ = example::signing_key();
     options.issuer_ = "ruvia-example";
     options.audience_ = "ruvia-api";
     options.leeway_ = std::chrono::seconds(30);
@@ -58,7 +56,8 @@ struct authenticated_user final {
 class jwt_auth_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
-        const auto token = ruvia::extract_bearer_token(c.request().header("Authorization").value_or(""));
+        const auto authorization = c.request().unique_header("Authorization");
+        const auto token = authorization.status_ == ruvia::unique_lookup_status::found ? ruvia::extract_bearer_token(authorization.value_) : std::nullopt;
         if (!token) {
             // RFC 9110 15.5.2: a 401 names the scheme that would succeed.
             c.policy().header("WWW-Authenticate", "Bearer");
@@ -117,7 +116,8 @@ private:
 
 int main() {
     try {
-        ruvia::app().listen({.address_ = "0.0.0.0", .http_ = 8085}).workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
+        (void)example::signing_key();
+        ruvia::app().listen({.address_ = "127.0.0.1", .http_ = 8085}).workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

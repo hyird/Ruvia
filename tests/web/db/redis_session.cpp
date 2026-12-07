@@ -231,8 +231,8 @@ TEST(Ruvia, session_ids_isolate_prefixes_and_preserve_fixed_length_lifecycle) {
     ruvia::use_redis(ruvia::app(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)})
         .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/a"}, ruvia::redis_session_config{.key_prefix_ = "sess:", .session_ = {.cookie_name_ = "sid_a"}})
         .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/b"}, ruvia::redis_session_config{.key_prefix_ = "sess:a", .session_ = {.cookie_name_ = "sid_b"}});
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     const auto request = [&](std::string_view path, std::string_view cookie = {}) {
         return session_test::request(io, server.endpoint(), path, cookie);
     };

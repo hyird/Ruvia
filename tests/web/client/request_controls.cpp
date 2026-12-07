@@ -192,7 +192,7 @@ private:
 };
 
 void raw_stream(bool http2, bool configured_raw) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
     const auto worker = loop_for_worker.worker();
@@ -248,7 +248,7 @@ void raw_stream(bool http2, bool configured_raw) {
 }
 
 void read_timeout(bool http2, bool total_only, bool try_relax = false) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
     const auto worker = loop_for_worker.worker();
@@ -353,7 +353,7 @@ struct informational_callback_error final : std::runtime_error {
 };
 
 void informational_backpressure(bool fail_callback) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
     const auto worker = loop_for_worker.worker();
@@ -492,7 +492,7 @@ TEST(Ruvia, http_client_http2_informational_failure_after_final_head_rejects_del
 #endif
 
 TEST(Ruvia, http_client_ipv6_dial_target_preserves_logical_authority) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     asio::ip::tcp::acceptor acceptor(io);
     std::error_code ipv6_error;
     acceptor.open(asio::ip::tcp::v6(), ipv6_error);
@@ -576,7 +576,7 @@ TEST(Ruvia, http_client_dial_and_dns_ports_reject_invalid_original_integer_domai
         EXPECT_THROW(config.dial_port_ = invalid, std::invalid_argument);
         EXPECT_THROW(((void)ruvia::http_client_config{.base_url_ = "http://127.0.0.1:8001", .dial_port_ = invalid}), std::invalid_argument);
     }
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto reject_zero_dial = [&]() {
         ruvia::http_client client(attachment.loop(), {.base_url_ = "http://127.0.0.1:8001", .dial_port_ = 0});
@@ -595,7 +595,7 @@ TEST(Ruvia, http_client_dial_and_dns_ports_reject_invalid_original_integer_domai
 }
 
 TEST(Ruvia, http_client_builders_enforce_consumed_state_websocket_options_and_digest_redirect_strip) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     const auto url = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
@@ -669,7 +669,7 @@ TEST(Ruvia, http_client_builders_enforce_consumed_state_websocket_options_and_di
 }
 
 TEST(Ruvia, http_client_plain_connect_omits_origin_cookies_even_for_matching_authority) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     const auto authority = "127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
@@ -786,7 +786,7 @@ struct peer_observation final {
 // participates on the peer side.
 template <typename client_fn_type>
 peer_observation exchange(std::string_view wire, client_fn_type&& exercise) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
     const auto& worker = loop_for_worker.worker();
@@ -1007,7 +1007,7 @@ TEST(Ruvia, http1_client_copies_shared_accept_fields_before_sending) {
 }
 
 TEST(Ruvia, http1_client_empty_accept_encoding_requests_identity) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::test::tcp_port_reservation port(io);
     const std::string representation(4096, 'r');
@@ -1196,7 +1196,7 @@ TEST(Ruvia, http1_client_buffered_upload_receives_hints_before_blocked_write_com
     constexpr std::size_t content_bytes = 16 * 1024 * 1024;
     for (const auto expected : {outcome::complete, outcome::cancel, outcome::early_final}) {
         SCOPED_TRACE(static_cast<int>(expected));
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         auto attachment = ruvia::event_loop_attachment(io);
         const auto loop_for_worker = attachment.loop();
         const auto& worker = loop_for_worker.worker();
@@ -1336,7 +1336,7 @@ TEST(Ruvia, http1_client_buffered_upload_receives_hints_before_blocked_write_com
 }
 
 TEST(Ruvia, http1_client_borrowed_small_chunk_pauses_read_inactivity_until_next_read) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
     const auto& worker = loop_for_worker.worker();
@@ -1413,7 +1413,7 @@ TEST(Ruvia, http1_client_borrowed_small_chunk_pauses_read_inactivity_until_next_
 // lengths send chunked content ending in its last chunk and trailer section.
 // Each request must end exactly where the next one begins.
 TEST(Ruvia, http1_client_request_framing_reuses_one_connection_at_exact_boundaries) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
     const auto& worker = loop_for_worker.worker();
@@ -1539,7 +1539,7 @@ TEST(Ruvia, http1_client_request_framing_reuses_one_connection_at_exact_boundari
 }
 
 TEST(Ruvia, http1_client_streaming_continue_preserves_final_trailers_and_reuses_connection) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop = attachment.loop();
     const auto& worker = loop.worker();
@@ -1664,7 +1664,7 @@ TEST(Ruvia, http1_client_streaming_continue_preserves_final_trailers_and_reuses_
 }
 
 TEST(Ruvia, http1_client_retries_head_but_not_streaming_put_after_reused_connection_closes) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop = attachment.loop();
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});

@@ -233,7 +233,8 @@ public:
     http_content_codecs& operator=(const http_content_codecs&) = delete;
 
     // identity has no encoder and throws std::logic_error.
-    [[nodiscard]] http_content_encoder_lease acquire_encoder(http_content_coding coding);
+    [[nodiscard]] http_content_encoder_lease acquire_encoder(http_content_coding coding) & RUVIA_LIFETIMEBOUND;
+    http_content_encoder_lease acquire_encoder(http_content_coding) && = delete;
 
 private:
     friend class http_content_encoder_lease;

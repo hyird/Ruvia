@@ -191,7 +191,7 @@ TEST(Ruvia, http_client_rejects_tls10_and_tls11_without_request_bytes) {
 }
 
 TEST(Ruvia, http_client_ref_origin_and_expired_send_reject_after_shutdown) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
     auto run = [&]() -> ruvia::task<void> {
@@ -262,7 +262,7 @@ TEST(Ruvia, http_client_ref_origin_and_expired_send_reject_after_shutdown) {
 }
 
 TEST(Ruvia, http_client_response_and_body_moved_from_throw_logic_error) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -349,7 +349,7 @@ TEST(Ruvia, http_client_response_and_body_moved_from_throw_logic_error) {
 // leaves non-followed responses readable and resolves absolute Locations
 // independently of the path and query of the original request.
 TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_absolute_paths) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     const std::string base_url = "http://127.0.0.1:" + std::to_string(peer.local_endpoint().port());
@@ -859,7 +859,7 @@ void verify_request_host_cancellation(server& server);
 }  // namespace fluent_client_tests
 
 TEST(Ruvia, http_client_moved_upload_response_retains_buffered_body_and_trailers) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     asio::ip::tcp::socket socket(io);
@@ -932,7 +932,7 @@ TEST(Ruvia, http_client_moved_upload_response_retains_buffered_body_and_trailers
 
 TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
     fluent_client_tests::server server;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
     const auto run = [&]() -> ruvia::task<void> {
@@ -1370,7 +1370,7 @@ TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
 
 void fluent_client_tests::verify_standalone_origins(server& server) {
     SCOPED_TRACE("standalone origins, isolated policies and shared budget");
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
     const auto run = [&]() -> ruvia::task<void> {
@@ -1470,7 +1470,7 @@ void fluent_client_tests::verify_standalone_origins(server& server) {
 
 void fluent_client_tests::verify_request_host_cancellation(server& server) {
     SCOPED_TRACE("user options preserve request-host cancellation");
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
     const auto run = [&]() -> ruvia::task<void> {
@@ -1514,7 +1514,7 @@ void fluent_client_tests::verify_request_host_cancellation(server& server) {
 }
 
 TEST(Ruvia, http_client_unconsumed_builders_outlive_shutdown_and_client_storage) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
     const auto run = [&]() -> ruvia::task<void> {

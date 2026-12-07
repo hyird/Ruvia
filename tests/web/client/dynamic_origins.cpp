@@ -15,6 +15,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <asio/co_spawn.hpp>
@@ -22,6 +23,7 @@
 #include <asio/ip/address_v6.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/ip/v6_only.hpp>
+#include <asio/post.hpp>
 #include <asio/read.hpp>
 #include <asio/read_until.hpp>
 #include <asio/redirect_error.hpp>
@@ -166,7 +168,7 @@ private:
 }  // namespace ruvia::test::dynamic_origin_tests
 
 TEST(Ruvia, http_client_dynamic_origins_own_inputs_and_atomically_replace_one_alias) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto run = [&]() -> ruvia::task<void> {
         ruvia::http_client client(attachment.loop(), std::span<const ruvia::http_client_config>{});
@@ -233,7 +235,7 @@ TEST(Ruvia, http_client_dynamic_origins_own_inputs_and_atomically_replace_one_al
 }
 
 TEST(Ruvia, http_client_dynamic_origins_preserve_other_pool_connections_and_cookies) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop = attachment.loop();
     constexpr std::string_view reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: stable=1; Path=/\r\n\r\n";
@@ -275,7 +277,7 @@ TEST(Ruvia, http_client_dynamic_origins_preserve_other_pool_connections_and_cook
 }
 
 TEST(Ruvia, http_client_refreshes_selected_origin_idle_limit_and_reuses_the_fallback) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop = attachment.loop();
     constexpr std::string_view fallback_reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Origin: fallback\r\n\r\n";
@@ -341,7 +343,7 @@ TEST(Ruvia, http_client_refreshes_selected_origin_idle_limit_and_reuses_the_fall
 }
 
 TEST(Ruvia, http_client_dynamic_origin_replacement_cancels_and_joins_live_requests) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop = attachment.loop();
     constexpr std::array replies{std::string_view{}};
@@ -363,7 +365,7 @@ TEST(Ruvia, http_client_dynamic_origin_replacement_cancels_and_joins_live_reques
 }
 
 TEST(Ruvia, http_client_redirect_policy_can_register_an_origin_and_remains_fail_closed) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop = attachment.loop();
     constexpr std::array target_replies{std::string_view("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")};
@@ -437,7 +439,7 @@ TEST(Ruvia, http_client_redirect_policy_can_register_an_origin_and_remains_fail_
 }
 
 TEST(Ruvia, http_client_retired_origin_handles_and_cold_operations_expire_with_owner) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto run = [&]() -> ruvia::task<void> {
         std::optional<ruvia::http_client_ref> retired;
@@ -474,7 +476,7 @@ TEST(Ruvia, http_client_retired_origin_handles_and_cold_operations_expire_with_o
 }
 
 TEST(Ruvia, http_client_dynamic_origins_reject_non_worker_mutation) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::http_client client(attachment.loop(), {.base_url_ = "http://127.0.0.1:8001"});
     EXPECT_THROW((void)client.upsert({.base_url_ = "http://127.0.0.1:8002"}), std::logic_error);
@@ -487,7 +489,7 @@ TEST(Ruvia, http_client_dynamic_origins_reject_non_worker_mutation) {
 }
 
 TEST(Ruvia, http_client_cold_upload_and_tunnel_pin_replaced_origins_without_handles) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto run = [&]() -> ruvia::task<void> {
         ruvia::http_client client(attachment.loop(), {.base_url_ = "http://127.0.0.1:8001"});
@@ -524,7 +526,7 @@ TEST(Ruvia, http_client_cold_upload_and_tunnel_pin_replaced_origins_without_hand
 }
 
 TEST(Ruvia, http_client_retired_origin_resources_release_after_last_cold_borrow) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
     const auto worker = loop_for_worker.worker();
@@ -575,7 +577,7 @@ TEST(Ruvia, http_client_tls_upsert_prepares_owned_paths_and_password_off_worker)
         ASSERT_NE(output, nullptr);
         ASSERT_EQ(PEM_write_bio_PrivateKey(output.get(), SSL_CTX_get0_privatekey(identity.context_.native_handle()), EVP_aes_256_cbc(), reinterpret_cast<const unsigned char*>(password.data()), static_cast<int>(password.size()), nullptr, nullptr), 1);
     }
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::blocking_pool blocking({.thread_count_ = 1});
     auto attachment = ruvia::event_loop_attachment(io, {.blocking_pool_ = &blocking});
     const auto run = [&]() -> ruvia::task<void> {
@@ -626,7 +628,7 @@ TEST(Ruvia, http_client_tls_upsert_prepares_owned_paths_and_password_off_worker)
 }
 
 TEST(Ruvia, http_client_tls_upsert_without_blocking_pool_fails_without_publication) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io, {.blocking_pool_ = nullptr});
     const auto run = [&]() -> ruvia::task<void> {
         ruvia::http_client client(attachment.loop(), {.base_url_ = "http://127.0.0.1:8001"});
@@ -656,7 +658,7 @@ enum class cancellation_case : std::uint8_t { timeout,
 
 void exercise_origin_preparation_cancellation(cancellation_case mode) {
     tls_identity identity("localhost");
-    auto& io = new_test_io_context();
+    decltype(auto) io = new_test_io_context();
     blocking_pool blocking({.thread_count_ = 1, .queue_capacity_ = 4});
     std::promise<void> release;
     auto gate = release.get_future().share();
@@ -719,7 +721,7 @@ void exercise_origin_preparation_cancellation(cancellation_case mode) {
 }
 
 void exercise_redirect_policy_cancellation(cancellation_case mode) {
-    auto& io = new_test_io_context();
+    decltype(auto) io = new_test_io_context();
     auto attachment = event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
     const auto worker = loop_for_worker.worker();
@@ -1580,7 +1582,7 @@ TEST(Ruvia, http_client_fast_address_failure_advances_before_regular_stagger) {
         // A single-family host has no cross-family race to exercise.
         return;
     }
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     // Looks "localhost" up on the pool the loop borrows; declared first, it
     // outlives the attachment.
     ruvia::blocking_pool lookups({.thread_count_ = 1});
@@ -1608,7 +1610,7 @@ TEST(Ruvia, http_client_connects_to_an_ipv6_literal) {
     if (!localhost_first_is_v6()) {
         return;
     }
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     auto loop = attachment.loop();
     auto worker = loop.worker();
@@ -1621,7 +1623,7 @@ TEST(Ruvia, http_client_connects_to_an_ipv6_literal) {
 
 TEST(Ruvia, happy_eyeballs_fast_failure_respects_minimum_delay_and_interleaves_families) {
     using namespace happy_eyeballs_tests;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop = attachment.loop();
     const auto worker = loop.worker();
@@ -1652,6 +1654,7 @@ TEST(Ruvia, happy_eyeballs_fast_failure_respects_minimum_delay_and_interleaves_f
             if (result.socket_) {
                 EXPECT_EQ(result.socket_->remote_endpoint(), endpoints[2]);
             }
+            EXPECT_THROW((void)co_await dialer.connect(), std::logic_error);
 
             same_family.non_blocking(true);
             tcp::socket unexpected_peer(io);
@@ -1672,7 +1675,7 @@ TEST(Ruvia, happy_eyeballs_fast_failure_respects_minimum_delay_and_interleaves_f
 #if defined(__linux__)
 TEST(Ruvia, happy_eyeballs_closes_the_other_in_flight_socket_before_returning) {
     using namespace happy_eyeballs_tests;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop = attachment.loop();
     const auto worker = loop.worker();
@@ -1967,7 +1970,7 @@ ruvia::task<void> serve_client_connect(asio::ip::tcp::socket& stream, unsigned m
 }
 
 void exercise_client_connect(unsigned mode) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::string received{};
     std::exception_ptr failure;
@@ -2109,7 +2112,7 @@ ruvia::task<void> write_all(asio::ip::tcp::socket& stream, std::string_view byte
 // rejection with bytes of unknown ownership. The client delivers the rejection
 // but never reuses that connection: the next request opens a new one.
 TEST(Ruvia, http1_client_rejected_keep_alive_connect_retires_the_proxy_connection) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     unsigned accepted = 0;
     std::string after_rejection{};
@@ -2248,6 +2251,17 @@ ruvia::task<void> run_scatter_gather_write_test(ruvia::event_loop_attachment& at
     const auto connect_result = co_await transport.connect(deadline);
     EXPECT_TRUE(connect_result.ok());
 
+    const auto empty_read = co_await transport.read_some({}, deadline);
+    EXPECT_TRUE(empty_read.ok());
+    EXPECT_EQ(empty_read.bytes_, 0u);
+    const auto expired_finish = co_await transport.shutdown_send(ruvia::operation_deadline((std::chrono::steady_clock::time_point::min)()));
+    EXPECT_EQ(expired_finish.status_, ruvia::client_transport_status::aborted);
+    EXPECT_EQ(expired_finish.abort_, ruvia::client_abort_reason::timeout);
+    asio::post(io, [&transport] {
+        transport.cancel_wait();
+    });
+    const auto cancelled = co_await transport.wait_readable();
+    EXPECT_EQ(cancelled.code(), asio::error::operation_aborted);
     constexpr std::array<std::string_view, 10> segments{
         "seg0-",
         "seg1-",
@@ -2280,6 +2294,47 @@ ruvia::task<void> run_scatter_gather_write_test(ruvia::event_loop_attachment& at
     }
     EXPECT_EQ(received, expected);
     attachment.request_stop();
+}
+
+TEST(Ruvia, retired_dialing_and_transport_operations_reject_before_touching_their_hosts) {
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io);
+    const auto loop = attachment.loop();
+    auto exercise = [&]() -> ruvia::task<void> {
+        auto query = [&] {
+            ruvia::dns_resolver resolver(loop.worker());
+            return resolver.resolve("localhost", 80, {});
+        }();
+        EXPECT_THROW((void)co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(query)), std::logic_error);
+
+        ruvia::stop_source stop;
+        std::optional<ruvia::dns_resolver> resolver(std::in_place, loop.worker());
+        auto pending = resolver->resolve("localhost", 80, {}, stop.token());
+        ruvia::dns_resolver moved(std::move(*resolver));
+        resolver.reset();
+        stop.request_stop();
+        const auto cancelled = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(pending));
+        EXPECT_EQ(cancelled.error_, asio::error::operation_aborted);
+        const auto expired = moved.resolve("127.0.0.1", 80, ruvia::operation_deadline((std::chrono::steady_clock::time_point::min)()));
+        EXPECT_EQ(std::get<ruvia::dns_resolve_result>(expired).error_, asio::error::timed_out);
+
+        auto dial = [&] {
+            ruvia::happy_eyeballs_dialer dialer(loop.worker(), io.get_executor(), {});
+            return dialer.connect();
+        }();
+        EXPECT_THROW((void)co_await std::move(dial), std::logic_error);
+
+        asio::ssl::context tls(asio::ssl::context::tls_client);
+        ruvia::client_wire_counters counters;
+        const ruvia::client_tcp_endpoint endpoint{.host_ = "127.0.0.1", .port_ = 80, .tls_ = nullptr, .tcp_ = {}};
+        std::optional<ruvia::client_tcp_transport> transport(std::in_place, io, tls, loop.worker(), endpoint, counters);
+        auto readable = transport->wait_readable();
+        auto connect = transport->connect({});
+        transport.reset();
+        EXPECT_THROW((void)co_await readable, std::logic_error);
+        EXPECT_THROW((void)co_await std::move(connect), std::logic_error);
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise());
 }
 
 }  // namespace ruvia::test::dynamic_origin_tests

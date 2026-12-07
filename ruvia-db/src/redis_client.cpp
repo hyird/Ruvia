@@ -40,10 +40,10 @@ redis_registry::redis_registry(asio::io_context& io_context, std::span<const red
 redis_registry::~redis_registry() = default;
 
 task<void> redis_registry::connect(operation_options options) {
+    options.timeout_ = operation_deadline(options.timeout_).timeout();
     for (auto& entry : runtimes_) {
         co_await entry->connect(options);
     }
-    co_return;
 }
 
 void redis_registry::close_now() noexcept {

@@ -801,12 +801,12 @@ task<void> db_query_cache_state::invalidate(std::optional<std::vector<std::strin
     const operation_options& options = linked.options();
     scoped_request_io_timer timer(tracks_redis_io_metrics_ ? io_metrics : nullptr, "redis");
     const operation_deadline deadline(options.timeout_);
-    if (keys && keys->empty()) {
-        co_return;
-    }
     require_running(options.stop_token_);
     if (deadline.expired()) {
         throw_db_cache_timeout();
+    }
+    if (keys && keys->empty()) {
+        co_return;
     }
     {
         std::vector<fill_pointer> writes;

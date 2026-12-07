@@ -397,6 +397,33 @@ TEST(Ruvia, public_json_primitives_escape_parse_and_consume_one_cursor) {
         ruvia::json_object_visit_result::complete);
 }
 
+TEST(Ruvia, json_primitives_preserve_outputs_on_rejected_input) {
+    int integer = 7;
+    std::string_view number = "12.5";
+    EXPECT_FALSE(ruvia::parse_json_number_value(number, integer));
+    EXPECT_EQ(integer, 7);
+    EXPECT_EQ(number, "12.5");
+
+    std::string scratch = R"("line\n" tail)";
+    std::string_view input = scratch;
+    EXPECT_THROW((void)ruvia::parse_json_string(input, &scratch), std::invalid_argument);
+    EXPECT_EQ(input, R"("line\n" tail)");
+    EXPECT_EQ(scratch, input);
+}
+
+TEST(Ruvia, json_escaped_key_budget_propagates_allocation_failure) {
+    std::string_view input = R"({"na\u006de":true})";
+    const auto original = input;
+    const auto consume = [](std::string_view, std::string_view&) {
+        return true;
+    };
+    const auto budget = [](std::size_t, bool) -> bool {
+        throw std::bad_alloc();
+    };
+    EXPECT_THROW((void)ruvia::consume_json_object_fields(input, 0, consume, budget), std::bad_alloc);
+    EXPECT_EQ(input, original);
+}
+
 TEST(Ruvia, model_json_strict_fields_reject_unknown_names_recursively_in_one_parse) {
     constexpr ruvia::model_parse_options strict{.reject_unknown_fields_ = true};
     const auto check_unknown = [](const auto& result, std::string_view expected) {
@@ -1950,6 +1977,10 @@ TEST(Ruvia, json_append_preserves_view_borrowing_empty_output_buffer) {
     ASSERT_TRUE(string_out.empty());
     ruvia::append_json_string(string_out, std::string_view(string_out.data(), 1));
     EXPECT_EQ(string_out, R"("\u0000")");
+
+    std::string key_out;
+    ASSERT_TRUE(ruvia::append_json_member_key(key_out, std::string_view(key_out.data(), 1)));
+    EXPECT_EQ(key_out, R"(,"\u0000":)");
 
     email_rule_model model;
     model.set<"mail">("a@b.c");

@@ -1,8 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <coroutine>
+#include <cstdint>
 #include <exception>
 #include <memory>
+#include <stdexcept>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -23,7 +26,6 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/suspend_race.h"
 #include "ruvia/task.h"
 
 namespace ruvia {
@@ -117,41 +119,63 @@ public:
         return false;
     }
 
-    // If initiate_ throws, the exception propagates from the await-expression
-    // directly ([expr.await]/5), without an exception_ptr side channel.
-    //
-    // An asio initiation may complete synchronously (for example a closed
-    // socket or a resolver cache hit), invoking the completion handler before
-    // await_suspend returns. Resuming the continuation from inside that window
-    // would run the coroutine while it is still suspended-by-await_suspend and
-    // potentially destroy its frame before this function returns. The
-    // suspend_race_state records the completion instead; the return value of
-    // await_suspend then reports the actual race order, so a synchronous
-    // completion is consumed by await_resume without resuming at all.
+    // A successful initiation delivers exactly once; a throwing initiation
+    // must not retain the handler. The two parties publish the result and the
+    // suspension independently: only a handler arriving second resumes.
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
+        if (phase_.load(std::memory_order_relaxed) != phase::pending) {
+            throw std::logic_error("Asio completion cannot be awaited twice");
+        }
         if constexpr (std::is_void_v<result_type>) {
-            initiate_([this, continuation](std::error_code ec, auto&&...) mutable {
-                if (state_.complete(asio_completion<void>(ec))) {
-                    continuation.resume();
-                }
+            initiate_([this, continuation](std::error_code ec, auto&&...) {
+                outcome_.template emplace<1>(ec);
+                publish(continuation);
             });
         } else {
-            initiate_([this, continuation](std::error_code ec, result_type result_value) mutable {
-                if (state_.complete(asio_completion<result_type>(ec, std::move(result_value)))) {
-                    continuation.resume();
+            initiate_([this, continuation]<typename value_type = result_type>(std::error_code ec, value_type&& value) {
+                try {
+                    outcome_.template emplace<1>(ec, std::forward<value_type>(value));
+                } catch (...) {
+                    outcome_.template emplace<0>(std::current_exception());
                 }
+                publish(continuation);
             });
         }
-        return state_.suspend(continuation);
+        auto expected = phase::pending;
+        return phase_.compare_exchange_strong(expected, phase::suspended, std::memory_order_acq_rel, std::memory_order_acquire);
     }
 
-    [[nodiscard]] asio_completion<result_type> await_resume() noexcept(std::is_void_v<result_type> || std::is_nothrow_move_constructible_v<result_type>) {
-        return state_.take_value();
+    [[nodiscard]] asio_completion<result_type> await_resume() noexcept(std::is_void_v<result_type>) {
+        if (phase_.load(std::memory_order_acquire) != phase::ready) {
+            std::terminate();
+        }
+        phase_.store(phase::consumed, std::memory_order_relaxed);
+        if constexpr (!std::is_void_v<result_type>) {
+            if (const auto* failure = std::get_if<0>(&outcome_)) {
+                std::rethrow_exception(*failure);
+            }
+        }
+        return std::move(std::get<1>(outcome_));
     }
 
 private:
+    enum class phase : std::uint8_t { pending,
+        suspended,
+        ready,
+        consumed };
+
+    void publish(std::coroutine_handle<> continuation) noexcept {
+        const auto previous = phase_.exchange(phase::ready, std::memory_order_acq_rel);
+        if (previous == phase::suspended) {
+            continuation.resume();
+        } else if (previous != phase::pending) {
+            std::terminate();
+        }
+    }
+
     initiate_type initiate_;
-    suspend_race_state<asio_completion<result_type>> state_;
+    std::variant<std::exception_ptr, asio_completion<result_type>> outcome_;
+    std::atomic<phase> phase_{phase::pending};
 };
 
 // Adapts a completion-based Asio operation for a Ruvia coroutine. The

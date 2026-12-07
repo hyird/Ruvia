@@ -396,7 +396,7 @@ flowchart LR
 | `[[nodiscard]] const result_type& value() const& noexcept RUVIA_LIFETIMEBOUND;` | 左值只读借用（右值 `const&& = delete`） |
 | `[[nodiscard]] result_type take_value() && noexcept(...);` | 右值提取结果 |
 
-**`template <typename result_type, typename initiate_type> class asio_completion_awaiter final`**：`async_asio` 返回的单次等待物；不可复制、不可移动、不可取址（`operator&() = delete`），内部通过 [`suspend_race_state`](#api-suspend-race-h) 裁决同步完成与挂起竞争。
+**`template <typename result_type, typename initiate_type> class asio_completion_awaiter final`**：`async_asio` 返回的单次等待物；不可复制、不可移动、不可取址。允许发起时同步完成，或发起与完成在不同线程交错。若先挂起，协程在完成处理器的线程恢复；Worker 亲和的操作须把原生处理器绑定到该 Worker。发起成功只交付一次，发起抛异常不得再保留处理器；交付结果的构造异常由 `co_await` 原样重抛。
 
 **自由函数与类型别名**
 
@@ -569,12 +569,12 @@ flowchart LR
 | 声明 | 契约 |
 | --- | --- |
 | `explicit event_loop_pool(event_loop_pool_options options = {});` | 创建全部循环，尚不启动线程 |
-| `~event_loop_pool();` | 在自身 Worker 线程析构时 `std::terminate()`；否则 `request_stop()` + join，未被 `join()` 观察的首个失败以 `"event loop pool"` 上报 |
+| `~event_loop_pool();` | 等待路径依赖当前线程时（见下方 `join()` 的拒绝条件）`std::terminate()`；否则 `request_stop()` + join，未被 `join()` 观察的首个失败以 `"event loop pool"` 上报 |
 | `event_loop_pool(const event_loop_pool&) = delete;`、`event_loop_pool& operator=(const event_loop_pool&) = delete;` | 固定地址 |
 | `event_loop_pool(event_loop_pool&&) = delete;`、`event_loop_pool& operator=(event_loop_pool&&) = delete;` | 同上 |
 | `void start();` | 启动全部线程，不等待就绪；重复启动抛 `std::logic_error`；线程创建失败时停止并 join 后重抛 |
 | `void request_stop() noexcept;` | 任意线程关闭全部循环准入，不等待 |
-| `void join();` | 停止并等待每个 Worker 完成托管清理，重抛首个失败；从池内 Worker 调用在停止前抛 `std::logic_error`；`start()` 前调用时创建短生命期线程排空已准入工作并运行停机回调；join 后循环句柄失效，重复 join 不再重抛 |
+| `void join();` | 停止并等待每个 Worker 完成托管清理，重抛首个失败；从成员 Worker、自有阻塞池线程、持有相应投递预留的调用栈、成员停机通知或当前 join 的诊断回调重入时，在等待前抛 `std::logic_error`，不消费首个失败；`start()` 前调用时创建短生命期线程排空已准入工作并运行停机回调；join 后循环句柄失效，重复 join 不再重抛 |
 | `[[nodiscard]] std::size_t loop_count() const noexcept;` | 循环数 |
 | `[[nodiscard]] event_loop loop(std::size_t index) const;` | 越界抛 `std::out_of_range` |
 | `[[nodiscard]] event_loop next_loop() noexcept;` | 原子轮转选择 |
@@ -582,7 +582,7 @@ flowchart LR
 | `[[nodiscard]] event_loop loop_for(std::string_view key) const noexcept;` | `loop_for(worker_selection_hash(key))` |
 
 - **启动前准入**：`start()` 前 `submit` 可被准入，线程启动后执行。
-- **失败策略**：任一循环失败使整个池停止；首个失败由 `join()` 重抛，其后不等价的失败以 `"additional event loop failure"` 上报；`join()` 之后经保留句柄上报的失败以 `"event loop failure after pool retirement"` 上报。
+- **失败策略**：任一循环失败使整个池停止；首个失败由 `join()` 重抛，其后不等价的失败以 `"additional event loop failure"` 上报。全部 Worker 线程退出后，`join()` 在汇总成员失败前关闭失败准入；此后经保留句柄上报的失败立即以 `"event loop failure after pool retirement"` 上报，不丢失也不留给下次 `join()`。
 
 <a id="api-worker-ref-h"></a>
 ### 4.2 `worker_ref.h`
@@ -606,7 +606,7 @@ flowchart LR
 | `[[nodiscard]] bool accepting() const noexcept;` | 仍接受新工作 |
 | `[[nodiscard]] bool is_current() const noexcept;` | 调用线程正在运行该 Worker |
 | `[[nodiscard]] worker_id_type id() const noexcept;` | 进程内唯一、从 1 开始；空端点为 `0` |
-| `[[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept;` | 该 Worker 事件循环使用的阻塞池，无池或空端点为 `nullptr`；池所有者保证其至少与 Worker 同寿 |
+| `[[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept;` | 借出该 Worker 事件循环使用的阻塞池，无池、空端点或已脱离上下文的端点返回 `nullptr`；指针不延长池寿命，跨线程使用须与池的退役同步 |
 | `template <worker_shutdown_observer owner_type> [[nodiscard]] bool register_shutdown(const std::shared_ptr<owner_type>& owner, worker_shutdown_registration std::type_identity_t<owner_type>::* registration) const;` | 将 `owner->*registration` 链入 Worker 停机登记表（仅持弱引用）；Worker 已停止接收或空端点返回 `false`，空指针抛 `std::invalid_argument`，重复登记抛 `std::logic_error` |
 | `[[nodiscard]] post_status post_factory(move_only_function<move_only_function<void()>()> factory) const;` | 通用有界投递 |
 | `template <typename payload_type, typename wrap_type> [[nodiscard]] delivery_result<payload_type, post_status, post_status::accepted> post_payload(payload_type payload, wrap_type wrap) const;` | 类型化负载投递；`wrap&` 以 `payload_type&&` 可调用且结果可转换为 `move_only_function<void()>` |
@@ -671,10 +671,10 @@ flowchart LR
 | `void request_serve();` | 须已就绪，否则抛 `std::logic_error`；在拥有线程运行 `serve_` |
 | `[[nodiscard]] bool wait_until_serving();` | 规则同 `wait_until_ready()` |
 | `void request_stop() noexcept;` | 先中止待定阶段，再派发停止通知；每次返回前关闭派发准入；重复或重入请求不等待胜出的停止派发结束 |
-| `bool fail(std::exception_ptr failure) noexcept;` | 记录首个失败、唤醒阶段等待者并请求停止；只有胜出失败到达 `failure_`，此时返回 `true` |
+| `bool fail(std::exception_ptr failure) noexcept;` | 记录首个失败、唤醒阶段等待者并请求停止；只有胜出失败到达 `failure_`，此时返回 `true`。Worker 组已开始汇总退役结果时，不再接收成员失败，返回 `false` |
 | `[[nodiscard]] bool post_control(move_only_function<void()> control) noexcept;` | 冷路径生命周期控制，与 finalize 串行；停止开始后返回 `false` |
 | `void finalize() noexcept;` | 可靠的拥有线程二阶段控制，首次调用生效；不停止 `io_context` |
-| `void join();` | 建立线程屏障：启动前即被停止时，先等待外部停止派发，再完成拥有者亲和的排空；并发 join 等待同一屏障；不重抛运行失败，所有者全部 join 后再检查或重抛；从拥有线程或正在派发其停止钩子的线程调用抛 `std::logic_error` |
+| `void join();` | 建立线程屏障：启动前即被停止时，先等待外部停止派发，再完成拥有者亲和的排空；并发 join 等待同一屏障；不重抛运行失败，所有者全部 join 后再检查或重抛；从拥有线程、停机钩子或持有本 Worker 未完成投递预留的调用栈调用抛 `std::logic_error` |
 | `[[nodiscard]] std::exception_ptr observe_failure() noexcept;` | 接管首个失败的上报责任，析构不再上报；重复调用返回同一失败 |
 | `[[nodiscard]] worker_runtime_state state() const noexcept;` | 当前状态 |
 | `[[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;` | Worker 端点（底层 `asio::io_context&` 经 [`asio_context(runtime)`](#api-asio-bridge-h) 访问，保持本头零 Asio 依赖） |
@@ -709,7 +709,7 @@ flowchart LR
 | `[[nodiscard]] bool serve();` | 阶段二，须在 `start()` 成功后；结果规则同 `start()`；只能一次 |
 | `void request_stop() noexcept;` | 返回前关闭全部成员的准入；组发出的停止不经成员回传递归派发 |
 | `[[nodiscard]] bool stop_requested() const noexcept;` | 组是否已请求停止 |
-| `[[nodiscard]] std::exception_ptr join(std::exception_ptr primary = nullptr) noexcept;` | 在组内 Worker 上、派发任一成员的停机通知时，或在当前 join 线程重入，均返回 `std::logic_error`，不请求停止；否则停止并 join 全部成员，返回 `primary`（若给定）或注册顺序中首个成员失败 |
+| `[[nodiscard]] std::exception_ptr join(std::exception_ptr primary = nullptr) noexcept;` | 在组内 Worker 上、持有成员投递预留或派发成员停机通知时，或在当前 join 线程重入，均返回 `std::logic_error`，不请求停止；否则停止并 join 全部成员，返回 `primary`（若给定）或注册顺序中首个成员失败 |
 
 - **失败传播**：成员失败关闭整个组的准入并唤醒阶段等待，保留原始异常；独立停止的成员中止组，组自身停止则使阶段调用返回 `false`。
 - **上报**：`join` 返回的失败不在此上报；其余成员失败以 `"additional worker"` 上报，等价失败合并为一行并附计数；重复 join 返回首次结果，不重复退役与诊断。
@@ -766,9 +766,9 @@ flowchart LR
 | `[[nodiscard]] status_type status() const noexcept;` | 投递状态 |
 | `[[nodiscard]] bool accepted() const noexcept;` | `status() == accepted_status` |
 | `[[nodiscard]] bool ok() const noexcept;` | 统一成功谓词，等价于 `accepted()` |
-| `template <typename self_type = accepted_type> requires(!std::is_void_v<self_type>) [[nodiscard]] const self_type& value() const& RUVIA_LIFETIMEBOUND;` | 借出接受值；未接受或已提取抛 `std::logic_error` |
-| `template <typename self_type = accepted_type> requires(!std::is_void_v<self_type>) const self_type& value() const&& = delete;` | 右值只能提取 |
-| `template <typename self_type = accepted_type> requires(!std::is_void_v<self_type>) [[nodiscard]] self_type take_value() &&;` | 提取接受值并清空；未接受或已提取抛 `std::logic_error` |
+| `value() const&` | 借出 `const accepted_type&`；仅非 `void` 接受值可用，未接受或已提取抛 `std::logic_error` |
+| `value() const&& = delete;` | 右值只能提取 |
+| `take_value() &&` | 提取 `accepted_type` 并清空；仅非 `void` 接受值可用，未接受或已提取抛 `std::logic_error` |
 | `[[nodiscard]] const t_type* rejected() const& noexcept RUVIA_LIFETIMEBOUND;` | 被拒负载指针；无负载时为 `nullptr` |
 | `const t_type* rejected() const&& = delete;` | 右值只能提取 |
 | `[[nodiscard]] T take_rejected() &&;` | 提取被拒负载；已接受或无负载抛 `std::logic_error` |
@@ -1007,14 +1007,14 @@ flowchart LR
 | 声明 | 契约 |
 | --- | --- |
 | `worker_timer_registration() noexcept = default;` | 未绑定 |
-| `~worker_timer_registration();` | 注销，不产生迟到回调 |
+| `~worker_timer_registration();` | 等同于静默 `cancel()` |
 | `worker_timer_registration(const worker_timer_registration&) = delete;`、`worker_timer_registration& operator=(const worker_timer_registration&) = delete;` | 地址固定 |
 | `worker_timer_registration(worker_timer_registration&&) = delete;`、`worker_timer_registration& operator=(worker_timer_registration&&) = delete;` | 同上 |
 | `bool schedule(const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status)> completion) &;` | 在 `worker` 上登记，须在该 Worker 线程调用（否则 `std::logic_error`）；定时器队列已停止（含移入 completion 期间停止）时返回 `false`，不存储、不调用、保持未绑定；空 `worker_ref` 抛 `std::invalid_argument`；仍挂起时重新登记抛 `std::logic_error` |
 | `bool schedule(const worker_ref&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) && = delete;` | 拒绝临时注册 |
 | `bool schedule(worker_ref&&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) & = delete;` | `worker` 被借用，须比注册存活更久 |
 | `bool schedule(const worker_ref&&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) & = delete;` | 同上 |
-| `void cancel() noexcept;` | 移除且不交付完成（所有者已不再观察：完成、重布置、建立回滚）；析构同此。停机回调静默取消仍挂起的其他定时器时，也立即释放其完成回调 |
+| `void cancel() noexcept;` | 撤销尚未被 Worker 认领的完成，不交付通知。跨线程取消不等待已被认领的回调；回调借用的数据须活到该回调结束。停机回调静默取消仍挂起的其他定时器时，也立即释放其完成回调 |
 | `void cancel_and_notify() noexcept;` | 移除并交付 `cancelled`，供必须运行以恢复或释放等待者的完成；在 Worker 自身线程上投递而不重入 |
 | `[[nodiscard]] worker_timer_cancellation cancellation() const&;` | 跨线程取消句柄；未激活时抛 `std::logic_error` |
 | `worker_timer_cancellation cancellation() const&& = delete;` | 拒绝从临时注册取句柄 |
@@ -1378,7 +1378,7 @@ flowchart LR
 | `[[nodiscard]] bool await_ready();` | 须在调度器 Worker（否则 `std::logic_error`）；依次检查 `closed`、`cancelled`、空闲槽位（同步租出）、`worker_stopping`、`timed_out` |
 | `[[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);` | 池饱和时排队并布置截止期与取消 |
 | `[[nodiscard]] wait_result<std::size_t> await_resume() noexcept;` | 槽位下标，或 `closed` / `worker_stopping` / `timed_out` / `cancelled` |
-| `void set_on_leave(void (*callback)(void*) noexcept, void* context) noexcept;` | 注册排队等待者因取消、超时、关闭或析构而未获租约离队时的确定性通知钩子 |
+| `void set_on_leave(void (*callback)(void*) noexcept, void* context) noexcept;` | 排队的等待者正常离队时同步通知一次，在恢复之前；包括成功交接、取消、超时、关闭和停机。立即完成、冷丢弃或建立等待时抛异常不通知 |
 
 - **停机**：Worker 停机通知到达或定时器队列停止后，排队中与新到的饱和获取以 `worker_stopping` 完成；空闲槽位仍同步租出；不为此抛异常。
 - **超时**：超时的等待者不影响其他排队者；已过的截止期使饱和获取立即超时。
@@ -1392,8 +1392,8 @@ flowchart LR
 | 声明 | 契约 |
 | --- | --- |
 | `enum class pool_slot_abort_reason : std::uint8_t { none, cancelled, closing };` | 槽位中止状态 |
-| `template <typename policy_type> concept slot_pool_policy` | 提供 `owner_type`、`deadline_kind_type` 以及静态钩子 `throw_acquire_failure(const_owner, status)`、`throw_aborted(const_owner, reason)`、`expire_slot(owner, slot, kind) noexcept`、`cancel_slot(owner, slot) noexcept` |
-| `template <slot_pool_policy policy_type> class slot_pool final` | 构造期一次性分配 `slot_count` 槽位（拒绝右值 `worker_ref`）；提供 `acquire(...)`（返回 `acquire_awaiter`）、无挂起 `try_acquire()`、`release(slot)`、`close()` / `closing()`、RAII `lease_guard` 与 `cancellation_guard`、`aborted(slot)` / `throw_if_aborted(slot)`，以及槽位级截止期 `arm_deadline` / `clear_deadline` / `poll_deadline` / `deadline_kind` |
+| `template <typename policy_type> concept slot_pool_policy` | 提供 `owner_type`、`deadline_kind_type` 以及静态钩子 `throw_acquire_failure(const_owner, status)`、`throw_aborted(const_owner, reason)`、`expire_slot(owner, slot, kind) noexcept`、`cancel_slot(owner, slot) noexcept`；两个 `throw_` 钩子须抛出领域异常，若正常返回则由池抛 `std::logic_error` |
+| `template <slot_pool_policy policy_type> class slot_pool final` | 构造期一次性分配 `slot_count` 槽位（拒绝右值 `worker_ref`）；仅可从左值池 `acquire(...)`，返回的 `acquire_awaiter` 借用池；另提供无挂起 `try_acquire()`、`release(slot)`、`close()` / `closing()`、RAII `lease_guard` 与 `cancellation_guard`、`aborted(slot)` / `throw_if_aborted(slot)`，以及槽位级截止期 `arm_deadline` / `clear_deadline` / `poll_deadline` / `deadline_kind` |
 
 <a id="api-worker-wait-h"></a>
 ### 7.7 `worker_wait.h`
@@ -1452,7 +1452,7 @@ flowchart LR
 <a id="api-suspend-race-h"></a>
 ### 7.8 `suspend_race.h`
 
-源码：[../ruvia-core/include/ruvia/suspend_race.h](../ruvia-core/include/ruvia/suspend_race.h)。“先完成后挂起 / 先挂起后完成”双向竞争的确定性状态机，供自定义协程等待物（如 `asio_completion_awaiter`、`channel`、`pool_lease`、`worker_wait`）复用，防止同步完成回调在 `await_suspend` 返回前直接恢复并销毁当前帧。
+源码：[../ruvia-core/include/ruvia/suspend_race.h](../ruvia-core/include/ruvia/suspend_race.h)。“先完成后挂起 / 先挂起后完成”双向竞争的确定性状态机，供 `channel`、`pool_lease`、`worker_wait` 等等待物复用，防止同步完成回调在 `await_suspend` 返回前直接恢复并销毁当前帧。其状态本身不跨线程同步；使用方以同一 Worker 或同一锁串行化访问。
 
 **`template <typename T> class suspend_race_state final`**（不可复制、不可移动，须由调用方单线程或持锁串行访问）
 

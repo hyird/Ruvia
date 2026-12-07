@@ -317,9 +317,9 @@ std::string noise_message(std::size_t size) {
 }
 
 void check_fair_handoff(bool peer_close) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     std::exception_ptr failure;
@@ -470,7 +470,7 @@ TEST(Ruvia, http1_websocket_fair_handoff_flushes_peer_close_between_sequential_w
 // websocket read side (RFC 6455 7.1.5, abnormal closure); read() reports the
 // end instead of failing as a transport read error.
 TEST(Ruvia, http1_websocket_read_reports_orderly_peer_eof_as_end) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     websocket_eof_observed->first_message_ = false;
     websocket_eof_observed->eof_ = false;
@@ -478,7 +478,7 @@ TEST(Ruvia, http1_websocket_read_reports_orderly_peer_eof_as_end) {
     websocket_eof_observed->write_overlap_rejected_ = false;
     websocket_eof_observed->failed_ = false;
     websocket_eof_observed->inform_rejected_ = false;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     std::exception_ptr failure;
@@ -562,11 +562,11 @@ TEST(Ruvia, http1_websocket_read_reports_orderly_peer_eof_as_end) {
 }
 
 TEST(Ruvia, http1_websocket_close_excludes_reads_writes_and_another_close) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     websocket_eof_observed->close_rejections_ = std::promise<unsigned>();
     auto rejections = websocket_eof_observed->close_rejections_.get_future();
     websocket_eof_observed->close_completed_ = false;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     constexpr std::string_view request =
@@ -599,14 +599,14 @@ TEST(Ruvia, http1_websocket_close_excludes_reads_writes_and_another_close) {
 // send(websocket_message&&) echoes the borrowed read payload with its own
 // opcode, and no read or close can run until that frame is written.
 TEST(Ruvia, http1_websocket_send_echoes_borrowed_message_while_holding_read_lane) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     websocket_eof_observed->send_read_rejected_ = false;
     websocket_eof_observed->send_close_rejected_ = false;
     websocket_eof_observed->send_during_read_rejected_ = false;
     websocket_eof_observed->send_echo_finished_ = false;
     websocket_eof_observed->failed_ = false;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     std::exception_ptr failure;
@@ -701,9 +701,9 @@ TEST(Ruvia, http1_websocket_send_echoes_borrowed_message_while_holding_read_lane
 // longest configurable heartbeat that budget is effectively unbounded, so a
 // write the client takes a while to drain is never aborted.
 TEST(Ruvia, http1_websocket_longest_heartbeat_never_aborts_a_slow_write) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     std::exception_ptr failure;
@@ -795,8 +795,8 @@ TEST(Ruvia, http1_websocket_longest_heartbeat_never_aborts_a_slow_write) {
 // the connection until the handler's own Close instead of being aborted once
 // the ping interval plus Pong timeout have elapsed.
 TEST(Ruvia, http1_websocket_heartbeat_does_not_abort_an_unread_responsive_peer) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     constexpr std::string_view upgrade =
@@ -865,9 +865,9 @@ TEST(Ruvia, http1_websocket_heartbeat_does_not_abort_an_unread_responsive_peer) 
 // own with 400 instead of switching protocols, and still selects one that is
 // offered alongside unknown entries.
 TEST(Ruvia, http1_websocket_required_subprotocol_refuses_offers_without_one) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     std::exception_ptr failure;
     std::array<std::string, 3> heads{std::string{}, std::string{}, std::string{}};
     auto run = [&]() -> ruvia::task<void> {
@@ -933,9 +933,9 @@ TEST(Ruvia, http1_websocket_required_subprotocol_refuses_offers_without_one) {
 // RFC 9110 section 7.8: a server that receives Upgrade together with
 // Expect: 100-continue MUST send 100 (Continue) before 101 (Switching Protocols).
 TEST(Ruvia, http1_websocket_upgrade_with_continue_expectation_sends_100_before_101) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     std::exception_ptr failure;
     std::array<std::string, 2> heads{std::string{}, std::string{}};
     auto run = [&]() -> ruvia::task<void> {
@@ -998,8 +998,8 @@ TEST(Ruvia, http1_websocket_upgrade_with_continue_expectation_sends_100_before_1
 // answering the resulting 1011 Close ends the connection normally: exactly one
 // failure is counted.
 TEST(Ruvia, http1_websocket_handler_failure_is_reported_and_a_close_reset_is_not) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     const auto failures_before = ruvia::app().stats().connection_failures_;
     {
         asio::ip::tcp::socket client(io);
@@ -1043,8 +1043,8 @@ TEST(Ruvia, http1_websocket_handler_failure_is_reported_and_a_close_reset_is_not
 TEST(Ruvia, http1_websocket_deflate_echoes_with_shared_and_takeover_codecs) {
     using http1_websocket_test::noise_message;
     using http1_websocket_test::sample_message;
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     for (const bool takeover : {false, true}) {
         asio::ip::tcp::socket client(io);
         client.connect(server.endpoint());
@@ -1113,8 +1113,8 @@ TEST(Ruvia, http1_websocket_deflate_echoes_with_shared_and_takeover_codecs) {
 }
 
 TEST(Ruvia, websocket_route_receive_limit_rejects_before_payload) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     constexpr std::string_view upgrade =
@@ -1188,7 +1188,7 @@ class http1_tunnel_routes final {
 };
 
 void exercise_connect(bool finish_first) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     {
         std::lock_guard lock(observed->mutex_);
@@ -1197,7 +1197,7 @@ void exercise_connect(bool finish_first) {
     observed->finish_first_ = finish_first;
     observed->ended_ = false;
     observed->retained_stable_ = true;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     const std::string initial_value(5007, 't');
@@ -1338,9 +1338,9 @@ class http1_interim_routes final {
 
 // Sends one closing request and returns every byte the server wrote until EOF.
 std::string exchange_closing_request(std::string_view request) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     std::string received{};

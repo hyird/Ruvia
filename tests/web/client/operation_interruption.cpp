@@ -24,7 +24,7 @@
 namespace client_operation_interruption_test {
 
 void exercise(const std::string& url, ruvia::http_client_versions versions) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
     const auto worker = loop_for_worker.worker();
@@ -50,8 +50,7 @@ void exercise(const std::string& url, ruvia::http_client_versions versions) {
 }  // namespace client_operation_interruption_test
 
 TEST(Ruvia, http_client_operations_end_one_wait_or_abort_their_stream_over_http1_and_http2) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     const std::string url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
     std::vector<ruvia::http_client_versions> protocols({ruvia::http_client_versions{.http2_ = false}});
 #ifdef RUVIA_ENABLE_HTTP2

@@ -798,6 +798,63 @@ TEST(RuviaDeathTest, worker_group_rejects_join_from_stop_notification) {
     ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
+TEST(RuviaDeathTest, event_loop_pool_rejects_join_during_reserved_post_without_stopping) {
+    const auto verify = [] {
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            std::_Exit(2);
+        }).detach();
+        ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
+        const auto loop = pool.loop(0);
+        bool ran = false;
+        EXPECT_EQ(loop.worker().post_factory([&]() -> ruvia::move_only_function<void()> {
+            EXPECT_THROW(pool.join(), std::logic_error);
+            EXPECT_TRUE(loop.worker().accepting());
+            return [&] {
+                ran = true;
+            };
+        }),
+            ruvia::post_status::accepted);
+        pool.join();
+        EXPECT_TRUE(ran);
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+    };
+    ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+TEST(Ruvia, worker_group_settled_join_refuses_a_late_first_failure) {
+    ruvia::worker_runtime member;
+    ruvia::worker_group group;
+    group.add(member);
+    ASSERT_EQ(group.join(), nullptr);
+    EXPECT_FALSE(member.fail(std::make_exception_ptr(std::runtime_error("late failure"))));
+    EXPECT_EQ(member.observe_failure(), nullptr);
+}
+
+TEST(Ruvia, event_loop_pool_stop_observer_cannot_consume_the_pool_failure) {
+    struct observer final {
+        ruvia::worker_shutdown_registration registration_;
+        ruvia::event_loop_pool& pool_;
+        bool rejected_{false};
+        explicit observer(ruvia::event_loop_pool& pool) :
+            pool_(pool) {}
+        void worker_stopping() noexcept {
+            try {
+                pool_.join();
+            } catch (const std::logic_error&) {
+                rejected_ = true;
+            }
+        }
+    };
+    ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
+    const auto loop = pool.loop(0);
+    auto listener = std::make_shared<observer>(pool);
+    ASSERT_TRUE(loop.worker().register_shutdown(listener, &observer::registration_));
+    loop.report_failure(std::make_exception_ptr(std::runtime_error("worker failed")));
+    EXPECT_TRUE(listener->rejected_);
+    EXPECT_THROW(pool.join(), std::runtime_error);
+}
+
 #ifndef _WIN32
 TEST(RuviaDeathTest, worker_group_stops_many_members_on_a_bounded_stack) {
     const auto verify = [] {

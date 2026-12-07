@@ -1085,6 +1085,15 @@ TEST(RuviaHttpPrimitives, http3_expectation_gate_and_quic_packet_primitives) {
     EXPECT_TRUE(std::ranges::equal(decoded_vn.dcid_, scid));
     EXPECT_TRUE(std::ranges::equal(decoded_vn.scid_, dcid));
 
+    std::array<std::byte, 256> long_cid{};
+    EXPECT_EQ(ruvia::write_quic_version_negotiation_packet(vn_buf, 0, long_cid, dcid, versions), 0U);
+    EXPECT_EQ(ruvia::write_quic_version_negotiation_packet(vn_buf, 0, scid, dcid, {}), 0U);
+    unsupported_pkt[5] = std::byte{24};
+    unsupported_pkt[30] = std::byte{0};
+    const auto longer = ruvia::decode_quic_packet_version_cid(unsupported_pkt, 8);
+    ASSERT_EQ(longer.status_, ruvia::quic_packet_version_status::version_negotiation);
+    EXPECT_EQ(longer.dcid_.size(), 24U);
+
     ruvia::http3_quic_stateless_reset_token token{};
     token.fill(std::byte{0xEE});
     std::array<std::byte, 64> rand_bytes{};

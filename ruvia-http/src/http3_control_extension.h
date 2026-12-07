@@ -35,7 +35,7 @@ class http3_control_extension_output final {
     };
 
 public:
-    http3_control_extension_output() noexcept = default;
+    http3_control_extension_output() = default;
     http3_control_extension_output(const http3_control_extension_output&) = delete;
     http3_control_extension_output& operator=(const http3_control_extension_output&) = delete;
     http3_control_extension_output(http3_control_extension_output&&) = delete;

@@ -217,8 +217,8 @@ constexpr std::string_view connect_request = "CONNECT inbound-tunnel.test:443 HT
 // it: the error body must carry its own diagnostic text, not bytes of a stack
 // slot that died before the error handler ran.
 TEST(Ruvia, http1_head_rejections_answer_with_their_complete_error_text) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, inbound_memory_config());
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(inbound_memory_config());
     {
         test_client client(io, server.endpoint());
         client.send("POST /inbound-bounded HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\nConnection: close\r\n\r\n");
@@ -239,8 +239,8 @@ TEST(Ruvia, http1_head_rejections_answer_with_their_complete_error_text) {
 }
 
 TEST(Ruvia, streamed_request_body_reads_count_against_the_connection_inbound_budget) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, inbound_memory_config());
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(inbound_memory_config());
     {
         // Uncoded chunked buffered body charges the connection inbound budget.
         test_client client(io, server.endpoint());
@@ -278,8 +278,8 @@ TEST(Ruvia, streamed_request_body_reads_count_against_the_connection_inbound_bud
 }
 
 TEST(Ruvia, tunnel_reads_reuse_one_window_within_the_connection_inbound_budget) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, inbound_memory_config());
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(inbound_memory_config());
     test_client client(io, server.endpoint());
     EXPECT_TRUE(open_tunnel(client));
     client.send(std::string(20000, 't'));
@@ -292,8 +292,8 @@ TEST(Ruvia, tunnel_reads_reuse_one_window_within_the_connection_inbound_budget) 
 }
 
 TEST(Ruvia, tunnel_reads_count_against_the_worker_inbound_budget) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, inbound_memory_config());
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(inbound_memory_config());
     // Two tunnels each hold their read window, within their own connection
     // budgets; a third tunnel's first read exceeds the worker's.
     test_client first(io, server.endpoint());
@@ -349,10 +349,9 @@ TEST(Ruvia, inbound_buffer_accounts_charge_worker_and_connection_budgets) {
 
 #if defined(RUVIA_ENABLE_HTTP2)
 TEST(Ruvia, http2_request_body_inbound_budget_exhaustion_answers_with_503) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, inbound_memory_config());
+    ruvia::test::http_server_fixture server(inbound_memory_config());
 
-    auto& client_io = ruvia::test::new_test_io_context();
+    decltype(auto) client_io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(client_io);
     const auto url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
 
@@ -387,8 +386,8 @@ TEST(Ruvia, http2_inbound_budget_exhaustion_keeps_the_last_body_view_valid) {
     state.first_read_bytes_ = 0;
     state.release_ = false;
     state.intact_ = false;
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, inbound_memory_config());
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(inbound_memory_config());
     const held_view_release release_at_exit{};
     asio::ip::tcp::socket socket(io);
     socket.connect(server.endpoint());

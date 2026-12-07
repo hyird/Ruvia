@@ -113,7 +113,7 @@ std::string lowercase(std::string_view text) {
 // bytes the server wrote before closing, or nullopt when it is still open
 // after 5 s.
 std::optional<std::string> stalled_connection_output(const asio::ip::tcp::endpoint& server_endpoint, const asio::ip::address_v4& local_address, std::string_view prefix) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     asio::ip::tcp::socket socket(io);
     socket.open(asio::ip::tcp::v4());
     socket.bind({local_address, 0});
@@ -146,8 +146,8 @@ std::string status_codes(std::string_view output) {
 }
 
 TEST(Ruvia, http1_clients_share_406_admission_and_rate_limit_budget) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, admission_server_config());
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(admission_server_config());
     constexpr std::string_view refuse_every_coding = "Accept-Encoding: identity;q=0, *;q=0\r\n";
     // Each exchange runs on its own connection from the same client address.
     // A response stream commits its representation before a status can be
@@ -198,8 +198,7 @@ TEST(Ruvia, http1_clients_share_406_admission_and_rate_limit_budget) {
 }
 
 TEST(Ruvia, http1_server_closes_connections_stalled_past_request_phase_timeouts) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, admission_server_config());
+    ruvia::test::http_server_fixture server(admission_server_config());
     const auto loopback = asio::ip::address_v4::loopback();
     // Idle: a connection that never sends a request.
     const auto idle = stalled_connection_output(server.endpoint(), loopback, "");
@@ -223,8 +222,8 @@ TEST(Ruvia, http1_failed_handler_error_response_is_not_renegotiated_into_406) {
     // the error handler again. No compression is configured, so
     // "gzip, identity;q=0" cannot be satisfied either. Distinct loopback source
     // addresses keep these requests outside the other cases' rate-limit budgets.
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, admission_server_config());
+
+    ruvia::test::http_server_fixture server(admission_server_config());
     const std::array<std::pair<std::string_view, std::string_view>, 2> cases{{
         {"127.0.0.3", "identity;q=0, *;q=0"},
         {"127.0.0.4", "gzip, identity;q=0"},
@@ -244,8 +243,7 @@ TEST(Ruvia, http1_failed_handler_error_response_is_not_renegotiated_into_406) {
 }
 
 TEST(Ruvia, http1_rate_limits_canonicalize_forwarded_client_addresses) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, admission_server_config());
+    ruvia::test::http_server_fixture server(admission_server_config());
     const auto loopback = asio::ip::address_v4::loopback();
     // Each pair has its own address budget. The second spelling must consume
     // the first spelling's budget through both independently enforced rules.
@@ -300,8 +298,7 @@ TEST(Ruvia, http1_rate_limits_canonicalize_forwarded_client_addresses) {
 // still answered. A body still incomplete closes the connection instead.
 // Distinct loopback source addresses give each case its own rate-limit budget.
 TEST(Ruvia, http1_unread_buffered_body_keeps_the_connection) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, admission_server_config());
+    ruvia::test::http_server_fixture server(admission_server_config());
     const auto output_from = [&](std::string_view source, std::string_view requests) {
         auto output = stalled_connection_output(server.endpoint(), asio::ip::make_address_v4(source), requests);
         EXPECT_TRUE(output.has_value());

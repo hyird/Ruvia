@@ -401,7 +401,7 @@ using namespace http2_liveness_test;
 using namespace ruvia::http_client_test;
 
 TEST(Ruvia, http2_client_uses_available_stream_capacity_across_connections) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::array<std::optional<asio::ip::tcp::socket>, 2> sockets;
@@ -548,7 +548,7 @@ TEST(Ruvia, http2_client_uses_available_stream_capacity_across_connections) {
 }
 
 TEST(Ruvia, http2_cold_start_cancelled_waiter_does_not_close_active_session) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     ruvia::worker_signal peer_done(worker.worker_);
@@ -645,7 +645,7 @@ TEST(Ruvia, http2_cold_start_cancelled_waiter_does_not_close_active_session) {
 }
 
 TEST(Ruvia, http_client_alpn_renegotiates_after_http2_disconnect_and_closes_on_mismatch) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     ruvia::test::tls_identity identity("localhost");
     std::atomic<bool> offer_h2{true};
@@ -791,7 +791,7 @@ TEST(Ruvia, http_client_alpn_renegotiates_after_http2_disconnect_and_closes_on_m
 
 TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_uploads) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
@@ -881,7 +881,7 @@ TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_upload
 
 TEST(Ruvia, http2_client_reuses_connection_for_get_after_head_of_the_same_representation) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     constexpr std::string_view target = "/guide";
@@ -946,7 +946,7 @@ TEST(Ruvia, http2_client_reuses_connection_for_get_after_head_of_the_same_repres
 
 TEST(Ruvia, http2_client_keeps_repeated_vary_separate_from_the_next_final_response) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     constexpr std::array<std::string_view, 2> targets{"/guide", "/index"};
@@ -1011,7 +1011,7 @@ TEST(Ruvia, http2_client_keeps_repeated_vary_separate_from_the_next_final_respon
 namespace ruvia::http_client_test::http_client_pool_test {
 
 void expect_continue_upload(bool accept_upload) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     constexpr std::string_view preload = "</upload.css>; rel=preload";
@@ -1123,7 +1123,7 @@ TEST(Ruvia, http2_client_stops_streaming_upload_on_final_before_100) {
 
 TEST(Ruvia, http2_client_keeps_early_hints_ordered_and_isolated_across_streams) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     constexpr std::array first_fields{
@@ -1248,7 +1248,7 @@ TEST(Ruvia, http2_client_keeps_early_hints_ordered_and_isolated_across_streams) 
 
 TEST(Ruvia, http2_client_waits_for_trailers_after_consuming_the_declared_body_with_early_hints) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
@@ -1305,7 +1305,7 @@ TEST(Ruvia, http2_client_waits_for_trailers_after_consuming_the_declared_body_wi
 
 TEST(Ruvia, http2_client_drains_a_trailered_get_after_dropping_its_sibling) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     const std::string tail(32 * 1024, 'b');
@@ -1415,7 +1415,7 @@ TEST(Ruvia, http2_client_drains_a_trailered_get_after_dropping_its_sibling) {
 // returning it to idle, and the next request opens a new one.
 TEST(Ruvia, http2_client_stream_timeout_evicts_a_silent_session) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     unsigned connections = 0;
@@ -1471,7 +1471,7 @@ TEST(Ruvia, http2_client_stream_timeout_evicts_a_silent_session) {
 // reuses the session.
 TEST(Ruvia, http2_client_stream_timeout_keeps_a_session_that_answers_other_streams) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
@@ -1525,7 +1525,7 @@ TEST(Ruvia, http2_client_stream_timeout_keeps_a_session_that_answers_other_strea
 // idle_timeout_ closes an HTTP/2 connection once its last stream is gone,
 // with GOAWAY before the close (RFC 9113 section 6.8).
 TEST(Ruvia, http2_client_idle_timeout_closes_a_connection_without_streams) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     http2_liveness_peer peer(io, worker.worker_, http2_liveness_peer::mode_type::answer);
     peer.start();
@@ -1548,7 +1548,7 @@ TEST(Ruvia, http2_client_idle_timeout_closes_a_connection_without_streams) {
 // http2_ping_interval_: a connection that stays silent for an interval gets a
 // PING, and one that stays silent for another fails with timeout.
 TEST(Ruvia, http2_client_ping_fails_a_silent_connection) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     http2_liveness_peer peer(io, worker.worker_, http2_liveness_peer::mode_type::silent_after_request);
     peer.start();
@@ -1577,7 +1577,7 @@ TEST(Ruvia, http2_client_ping_fails_a_silent_connection) {
 // A peer that acknowledges the liveness PINGs keeps a quiet connection alive
 // beyond two intervals.
 TEST(Ruvia, http2_client_ping_ack_keeps_a_quiet_connection_alive) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     http2_liveness_peer peer(io, worker.worker_, http2_liveness_peer::mode_type::answer_after_pings);
     peer.start();
@@ -1600,7 +1600,7 @@ TEST(Ruvia, http2_client_ping_ack_keeps_a_quiet_connection_alive) {
 // connection acquisition (Pingora never reuses a shutting-down connection).
 TEST(Ruvia, http2_client_draining_session_bounds_a_new_request_by_acquire_timeout) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
@@ -1644,7 +1644,7 @@ TEST(Ruvia, http2_client_draining_session_bounds_a_new_request_by_acquire_timeou
 // /next takes the lease of the draining slot.
 TEST(Ruvia, http2_client_draining_session_yields_to_a_free_slot) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
@@ -1724,7 +1724,7 @@ TEST(Ruvia, http2_client_draining_session_yields_to_a_free_slot) {
 // exchange (Pingora RetryType::ReusedOnly); a non-idempotent one is not.
 TEST(Ruvia, http2_client_retries_only_idempotent_requests_after_a_reused_connection_fails) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     unsigned connections = 0;
@@ -1783,7 +1783,7 @@ TEST(Ruvia, http2_client_retries_only_idempotent_requests_after_a_reused_connect
 // timeout; a parked request proceeds once a stream closes.
 TEST(Ruvia, http2_client_stream_capacity_wait_is_an_acquisition) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {
@@ -1842,7 +1842,7 @@ TEST(Ruvia, http2_client_stream_capacity_wait_is_an_acquisition) {
 // connection offers only http/1.1 (Pingora's prefer_h1).
 TEST(Ruvia, http_client_retries_over_http11_after_http11_required) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     ruvia::test::tls_identity identity("localhost");
     // Whether each handshake offered h2; the origin selects it when offered.

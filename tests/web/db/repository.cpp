@@ -41,7 +41,7 @@ RUVIA_DB_ENTITY(parent, "parents", db_column<"id", std::int64_t, db_column_optio
 RUVIA_DB_ENTITY(child, "children", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"parent_id", std::int64_t>, db_many_to_one<"parent", parent, db_join_column<"parent_id", "id">>)
 
 struct repository_runtime final {
-    asio::io_context& context_ = test::new_test_io_context();
+    decltype(test::new_test_io_context()) context_ = test::new_test_io_context();
     event_loop_attachment attachment_ = event_loop_attachment(context_, {.queue_capacity_ = 8});
 };
 db_config database_config() {
@@ -2074,7 +2074,7 @@ static_assert(accepts_direct_query<db_transaction_operations>);
 TEST(Ruvia, db_postgresql_declares_float8_for_doubles_and_leaves_other_parameters_untyped) {
     using namespace ruvia;
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("raw")})}, {.rows_ = std::vector<std::string>({std::string("compiled")})}}));
-    auto& context = test::new_test_io_context();
+    decltype(auto) context = test::new_test_io_context();
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
@@ -2109,7 +2109,7 @@ TEST(Ruvia, db_postgresql_owns_lazy_query_inputs_and_preserves_text_parameter_va
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("first")})}, {.rows_ = std::vector<std::string>({std::string("second")})}}));
-    auto& io = test::new_test_io_context();
+    decltype(auto) io = test::new_test_io_context();
     auto attachment = event_loop_attachment(io);
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
@@ -2193,7 +2193,7 @@ TEST(Ruvia, db_repository_decodes_postgresql_array_bounds_in_element_order) {
     }
     replies.push_back({.column_ = "values", .type_ = 1007, .rows_ = {"{21,22}"}});
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::move(replies));
-    auto& context = test::new_test_io_context();
+    decltype(auto) context = test::new_test_io_context();
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
@@ -2235,7 +2235,7 @@ TEST(Ruvia, db_repository_bounds_declared_postgresql_array_length_by_arrived_tex
     replies.push_back({.column_ = "values", .type_ = 1007, .rows_ = {"[0:2147483646]={7}"}});
     replies.push_back({.column_ = "values", .type_ = 1007, .rows_ = {"{21,22}"}});
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::move(replies));
-    auto& context = test::new_test_io_context();
+    decltype(auto) context = test::new_test_io_context();
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
@@ -2268,7 +2268,7 @@ TEST(Ruvia, db_repository_write_paths_stamp_version_and_update_date) {
     using peer_type = test::backend_startup_peer;
     std::vector<peer_type::postgres_reply> replies(6, peer_type::postgres_reply{.column_ = std::string(""), .command_ = std::string("UPDATE 1")});
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
-    auto& context = test::new_test_io_context();
+    decltype(auto) context = test::new_test_io_context();
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
@@ -2314,7 +2314,7 @@ TEST(Ruvia, db_repository_rejects_repeated_mapped_result_columns_without_wildcar
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.columns_ = std::vector<std::string>({std::string("id"), std::string("name"), std::string("name")}), .values_ = std::vector<std::vector<std::string>>({std::vector<std::string>({std::string("1"), std::string("first"), std::string("second")})})}, {.columns_ = std::vector<std::string>({std::string("name"), std::string("id")}), .values_ = std::vector<std::vector<std::string>>({std::vector<std::string>({std::string("third"), std::string("3")})})}}));
-    auto& context = test::new_test_io_context();
+    decltype(auto) context = test::new_test_io_context();
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
@@ -2413,7 +2413,7 @@ TEST(Ruvia, db_repository_single_template_param_works_across_executor_and_transa
             {.rows_ = std::vector<std::string>({std::string("from-tx-options")}), .status_ = 'T'},
             {.column_ = std::string(""), .command_ = std::string("COMMIT")},
         }));
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::db_client client(attachment.loop(), peer.config());
     ruvia::test::drive_backend_client(attachment, client, [&](ruvia::db_client& connected) -> ruvia::task<void> {

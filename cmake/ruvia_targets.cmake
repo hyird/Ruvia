@@ -3,25 +3,10 @@
 # CMAKE_CURRENT_SOURCE_DIR at call time, so a component invoking these resolves
 # paths against its own directory.
 
-# Every component compiles its sources against its own src/pch.h.
-function(ruvia_configure_library target component)
-    add_library(ruvia::${component} ALIAS ${target})
-    set_target_properties(${target} PROPERTIES EXPORT_NAME ${component})
-    target_compile_features(${target} PUBLIC cxx_std_20)
-    target_precompile_headers(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.h")
-
-    target_include_directories(${target}
-        PUBLIC
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-        PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/src
-    )
+# Keep warnings identical for libraries and their consumers in tests/examples.
+function(ruvia_apply_warnings target)
     if(MSVC)
-        target_compile_definitions(${target} PUBLIC _WIN32_WINNT=0x0A00)
-        target_compile_options(${target}
-            PUBLIC /utf-8 /Zc:preprocessor /permissive-
-            PRIVATE /W4 /bigobj /FS /MP)
+        target_compile_options(${target} PRIVATE /W4 /bigobj /FS /MP)
     else()
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
         # Reject local/parameter shadowing without rejecting member names.
@@ -31,11 +16,39 @@ function(ruvia_configure_library target component)
             # long double. The note is not a defect in that return and cannot
             # be silenced with a diagnostic pragma.
             target_compile_options(${target} PRIVATE -Wno-psabi)
-        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            # Clang's -Wshadow and -Wshadow-uncaptured-local both diagnose
-            # member shadowing in the same group as locals; neither offers
-            # GCC's local-only coverage. Musl CI therefore does not enforce it.
         endif()
+    endif()
+endfunction()
+
+function(ruvia_configure_development_target target)
+    ruvia_apply_warnings(${target})
+    if(MSVC)
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
+        set_target_properties(${target} PROPERTIES
+            INTERPROCEDURAL_OPTIMIZATION OFF
+            INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+        if(CMAKE_INTERPROCEDURAL_OPTIMIZATION OR CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE)
+            target_link_options(${target} PRIVATE "$<$<CONFIG:Release>:/LTCG>")
+        endif()
+    endif()
+endfunction()
+
+function(ruvia_configure_library target component)
+    add_library(ruvia::${component} ALIAS ${target})
+    set_target_properties(${target} PROPERTIES EXPORT_NAME ${component})
+    target_compile_features(${target} PUBLIC cxx_std_20)
+    target_precompile_headers(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.h")
+    target_include_directories(${target}
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    ruvia_apply_warnings(${target})
+    if(MSVC)
+        target_compile_definitions(${target} PUBLIC _WIN32_WINNT=0x0A00)
+        target_compile_options(${target} PUBLIC /utf-8 /Zc:preprocessor /permissive-)
     endif()
 endfunction()
 

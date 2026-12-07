@@ -28,6 +28,13 @@ RUVIA_MODEL(wide_values, RUVIA_OPTIONAL_FIELD(i32, std::int32_t), RUVIA_OPTIONAL
 RUVIA_MODEL(floating_nullable, RUVIA_OPTIONAL_FIELD(single, float, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(real, double, RUVIA_NULLABLE));
 }  // namespace
 
+TEST(Ruvia, scaled_decimal_checks_both_inputs_before_narrowing) {
+    EXPECT_EQ(ruvia::decimal::from_scaled(-25, 1), ruvia::decimal("-2.5"));
+    EXPECT_THROW((void)ruvia::decimal::from_scaled(1, 256), std::out_of_range);
+    EXPECT_THROW((void)ruvia::decimal::from_scaled(1, -256), std::out_of_range);
+    EXPECT_THROW((void)ruvia::decimal::from_scaled((std::numeric_limits<std::uint64_t>::max)()), std::out_of_range);
+}
+
 TEST(Ruvia, model_narrow_value_types_preserve_boundaries) {
     narrow_values boundary;
     boundary.set<"i8">(-128).set<"u8">(255).set<"i16">(-32768).set<"u16">(65535).set<"real">(1.0);

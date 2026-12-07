@@ -205,16 +205,18 @@ inline void append_json_string(string_t_type& output, std::string_view value) {
     output.push_back('"');
 }
 
+namespace detail {
+
 template <typename output_type>
-[[nodiscard]] constexpr bool append_json_member_key(output_type& output, std::string_view name) {
-    [[maybe_unused]] const auto initial_size = [&]() constexpr noexcept {
+[[nodiscard]] constexpr bool append_unaliased_json_member_key(output_type& output, std::string_view name) {
+    [[maybe_unused]] const auto initial_size = [&]() constexpr {
         if constexpr (requires { output.size(); }) {
             return output.size();
         } else {
             return std::size_t{0};
         }
     }();
-    const auto fail = [&]() constexpr noexcept {
+    const auto fail = [&]() constexpr {
         if constexpr (requires { output.resize(initial_size); }) {
             output.resize(initial_size);
         }
@@ -268,6 +270,19 @@ template <typename output_type>
     output.push_back('"');
     output.push_back(':');
     return true;
+}
+
+}  // namespace detail
+
+template <typename output_type>
+[[nodiscard]] constexpr bool append_json_member_key(output_type& output, std::string_view name) {
+    if constexpr (std::same_as<output_type, std::string>) {
+        if (!name.empty() && (std::is_constant_evaluated() || detail::address_within_closed_range(name.data(), output.data(), output.size()))) {
+            const std::string stable_name(name);
+            return detail::append_unaliased_json_member_key(output, stable_name);
+        }
+    }
+    return detail::append_unaliased_json_member_key(output, name);
 }
 
 [[nodiscard]] bool read_json_hex4(std::string_view input, std::uint32_t& value) noexcept;
@@ -439,10 +454,12 @@ template <typename number_t_type>
         }
         value = *parsed_value;
     } else {
-        const auto [ptr, ec] = std::from_chars(number.data(), number.data() + number.size(), value);
+        number_t_type parsed{};
+        const auto [ptr, ec] = std::from_chars(number.data(), number.data() + number.size(), parsed);
         if (ec != std::errc{} || ptr != number.data() + number.size()) {
             return false;
         }
+        value = parsed;
     }
     input.remove_prefix(token.length_);
     return true;
@@ -581,7 +598,7 @@ template <typename visitor_type, typename key_allocation_type>
             return static_cast<bool>(visitor_ref(std::string_view(decoded_key), value_input));
         }
         return static_cast<bool>(visitor_ref(key.raw(), value_input));
-    }, [&](std::size_t bytes_value) noexcept {
+    }, [&](std::size_t bytes_value) {
         const bool first = !std::exchange(key_started, true);
         return consume_key_allocation(bytes_value, first);
     });

@@ -57,7 +57,7 @@
 namespace client_tls_reconnect_tests {
 using namespace ruvia::http_client_test;
 void exercise_tls_response_retirement(bool join_before_reuse) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     ruvia::test::tls_identity identity("localhost");
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
@@ -163,7 +163,7 @@ TEST(Ruvia, http1_tls_queued_reconnect_joins_cancelled_producer_before_replacing
 // close without it may be an attacker truncating the response.
 TEST(Ruvia, http1_tls_close_delimited_response_requires_close_notify) {
     for (const bool close_notify : {true, false}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         ruvia::test::tls_identity identity("localhost");
         asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
@@ -244,7 +244,7 @@ TEST(Ruvia, http_client_tls_matches_dns_names_only_against_dns_id_subject_alt_na
         identity_case{"www.example.com", std::string("DNS:*.example.com"), "www.example.com", true},
     };
     for (const auto& identity_value : cases) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         ruvia::test::tls_identity identity(identity_value.common_name_, identity_value.subject_alt_name_);
         asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
@@ -298,7 +298,7 @@ TEST(Ruvia, http_client_tls_matches_dns_names_only_against_dns_id_subject_alt_na
 
 TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_endpoint) {
     using namespace std::chrono_literals;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     ruvia::test::tls_identity identity("pool.example", "DNS:pool.example", true);
     using tls_stream = asio::ssl::stream<asio::ip::tcp::socket>;
@@ -471,7 +471,7 @@ namespace client_tls_reconnect_tests {
 TEST(Ruvia, http_client_tls_record_budget_covers_handshake_and_replaced_connect_bio) {
     for (const int version : {TLS1_2_VERSION, TLS1_3_VERSION}) {
         for (const std::uint64_t limit : {std::uint64_t{1}, std::uint64_t{32}}) {
-            auto& io = ruvia::test::new_test_io_context();
+            decltype(auto) io = ruvia::test::new_test_io_context();
             test_worker worker(io);
             ruvia::test::tls_identity identity("localhost");
             EXPECT_TRUE(SSL_CTX_set_min_proto_version(identity.context_.native_handle(), version) == 1);
@@ -497,7 +497,7 @@ TEST(Ruvia, http_client_tls_record_budget_covers_handshake_and_replaced_connect_
 
 // RFC 6066 §8: a staple belongs to a server identity; a client never sends one.
 TEST(Ruvia, http_client_tls_rejects_a_stapled_client_identity) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     ruvia::test::tls_identity identity("localhost");
     auto config = local_http_client_config("https://127.0.0.1:443");
@@ -506,7 +506,7 @@ TEST(Ruvia, http_client_tls_rejects_a_stapled_client_identity) {
 }
 
 TEST(Ruvia, http_client_tls_rejects_unsafe_outgoing_record_limits) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     for (const std::uint64_t limit : {std::uint64_t{0}, (std::uint64_t{1} << 23) + 1}) {
         auto config = local_http_client_config("https://127.0.0.1:443");
@@ -518,7 +518,7 @@ TEST(Ruvia, http_client_tls_rejects_unsafe_outgoing_record_limits) {
 // An engaged CA or identity path must name a file: an empty one is a mistake,
 // never a fallback to the system trust store or to no client certificate.
 TEST(Ruvia, http_client_tls_rejects_empty_file_paths) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     const std::array<ruvia::client_tls_config, 3> invalid{
         ruvia::client_tls_config{.ca_file_ = std::filesystem::path{}},
@@ -533,7 +533,7 @@ TEST(Ruvia, http_client_tls_rejects_empty_file_paths) {
 }
 
 TEST(Ruvia, tcp_client_tls_constructor_defers_credential_io_until_connect) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     ruvia::test::tls_identity identity("localhost");
     ruvia::tcp_client_config config{.host_ = "127.0.0.1", .port_ = 443};
@@ -558,7 +558,7 @@ using client_tls_reconnect_tests::acceptor_closer;
 using client_tls_reconnect_tests::local_http_client_config;
 using client_tls_reconnect_tests::test_worker;
 void exercise_concurrent_tls_preparation(std::optional<std::size_t> cancelled, bool invalid_ca = false) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::test::tls_identity identity("localhost");
     ruvia::blocking_pool blocking({.thread_count_ = 1, .queue_capacity_ = 1});
     std::promise<void> entered, release;
@@ -703,7 +703,7 @@ TEST(Ruvia, concurrent_initial_tls_requests_receive_the_credential_failure) {
 }
 
 TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::test::tls_identity identity("localhost");
     ruvia::blocking_pool blocking({.thread_count_ = 1, .queue_capacity_ = 1});
     std::promise<void> entered, release;
@@ -769,7 +769,7 @@ enum class tls_startup_cancel : std::uint8_t { caller,
     shutdown };
 
 void exercise_initial_tls_cancellation(bool raw_tcp, tls_startup_cancel mode) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::test::tls_identity identity("localhost");
     ruvia::blocking_pool blocking({.thread_count_ = 1, .queue_capacity_ = 4});
     std::promise<void> release;
@@ -858,7 +858,7 @@ TEST(Ruvia, initial_tls_preparation_cancellation_joins_work_before_client_retire
 // is answered with a no_renegotiation alert, which ends the server's attempt,
 // while the response already sent is still delivered.
 TEST(Ruvia, http_client_tls_refuses_server_initiated_renegotiation) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     ruvia::test::tls_identity identity("localhost");
     EXPECT_EQ(SSL_CTX_set_max_proto_version(identity.context_.native_handle(), TLS1_2_VERSION), 1);
@@ -927,7 +927,7 @@ TEST(Ruvia, tls_client_sends_close_notify_before_closing) {
              peer_mode::http2,
 #endif
          }) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         ruvia::test::tls_identity identity("localhost");
         if (mode == peer_mode::http2) {
@@ -1017,7 +1017,7 @@ TEST(Ruvia, tls_client_sends_close_notify_before_closing) {
 // retires the connection, and the next request uses a fresh one.
 TEST(Ruvia, http_client_tls_idle_probe_retires_a_connection_with_unread_peer_records) {
     for (const bool peer_closes : {false, true}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         ruvia::test::tls_identity identity("localhost");
         asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});

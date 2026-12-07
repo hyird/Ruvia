@@ -157,7 +157,7 @@ public:
     std::uint64_t affected_rows_{0};
     std::optional<std::uint64_t> insert_id_{};
     std::exception_ptr failure_{};
-    // The statement deadline, from its first send.
+    // The acquire deadline while parked, then the statement deadline from its first send.
     std::optional<std::chrono::steady_clock::time_point> deadline_{};
     std::coroutine_handle<> continuation_{};
     // The record of its flight while pending.
@@ -326,6 +326,7 @@ private:
     void join(member_type& member, std::size_t slot) noexcept;
     void park(member_type& member, const operation_deadline& admission_deadline);
     void unpark(member_type& member) noexcept;
+    [[nodiscard]] member_type* next_waiter() noexcept;
     // Serves parked statements in arrival order.
     void dispatch() noexcept;
     // Records what woke a member and posts its resumption.
@@ -504,6 +505,9 @@ db_pipeline_event db_pipeline_state<io_type>::admit(member_type& member, const o
         throw cancelled();
     }
     member.arrival_ = pool_.next_arrival();
+    if (admission_deadline.expired()) {
+        pool_type::slot_policy::throw_acquire_failure(pool_, wait_status::timed_out);
+    }
     if (parked_head_ == nullptr) {
         if (const auto event = place(member); event != db_pipeline_event::none) {
             return event;
@@ -532,7 +536,8 @@ void db_pipeline_state<io_type>::admitted(db_pipeline_event event) const {
 
 template <typename io_type>
 void db_pipeline_state<io_type>::park(member_type& member, const operation_deadline& admission_deadline) {
-    if (const auto deadline_value = admission_deadline.deadline()) {
+    member.deadline_ = admission_deadline.deadline();
+    if (const auto deadline_value = member.deadline_) {
         if (*deadline_value <= std::chrono::steady_clock::now()) {
             pool_type::slot_policy::throw_acquire_failure(pool_, wait_status::timed_out);
         }
@@ -575,16 +580,35 @@ void db_pipeline_state<io_type>::unpark(member_type& member) noexcept {
     member.next_parked_ = nullptr;
 }
 
+// A release can run before a queued timer or cross-thread cancellation callback.
+template <typename io_type>
+auto db_pipeline_state<io_type>::next_waiter() noexcept -> member_type* {
+    while (parked_head_ != nullptr) {
+        auto& head = *parked_head_;
+        const bool stopped = head.stopped();
+        if (!stopped && (!head.deadline_ || *head.deadline_ > std::chrono::steady_clock::now())) {
+            return &head;
+        }
+        unpark(head);
+        head.phase_ = db_pipeline_phase::admitting;
+        settle(head, stopped ? db_pipeline_event::cancelled : db_pipeline_event::timed_out);
+    }
+    return nullptr;
+}
+
 template <typename io_type>
 void db_pipeline_state<io_type>::dispatch() noexcept {
-    while (parked_head_ != nullptr && !pool_.closing()) {
-        auto& head = *parked_head_;
-        const auto event = place(head);
+    while (!pool_.closing()) {
+        auto* head = next_waiter();
+        if (head == nullptr) {
+            return;
+        }
+        const auto event = place(*head);
         if (event == db_pipeline_event::none) {
             return;
         }
-        unpark(head);
-        settle(head, event);
+        unpark(*head);
+        settle(*head, event);
     }
 }
 
@@ -593,10 +617,14 @@ void db_pipeline_state<io_type>::dispatch() noexcept {
 // statement already.
 template <typename io_type>
 bool db_pipeline_state<io_type>::take_released_slot(std::size_t slot) noexcept {
-    if (parked_head_ == nullptr || pool_.closing() || !may_share(parked_head_->arrival_)) {
+    if (pool_.closing()) {
         return false;
     }
-    auto& head = *parked_head_;
+    auto* waiting = next_waiter();
+    if (waiting == nullptr || !may_share(waiting->arrival_)) {
+        return false;
+    }
+    auto& head = *waiting;
     unpark(head);
     head.slot_ = slot;
     head.phase_ = db_pipeline_phase::leased;
@@ -1154,8 +1182,8 @@ task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& 
     using member_type = db_pipeline_member<io_type>;
     constexpr bool returns_rows = std::is_same_v<result_type, db_rows>;
     scoped_request_io_timer timer(io_metrics, "db");
-    auto statement = io_type::prepare(sql, std::span<const db_value>(params));
     const operation_deadline timeout(options.timeout_);
+    auto statement = io_type::prepare(sql, std::span<const db_value>(params));
     auto& pipeline = pool.state();
     auto output = db_result_access::make_result();
     member_type member(pipeline, returns_rows ? &output : nullptr, options.stop_token_);

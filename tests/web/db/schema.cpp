@@ -455,7 +455,8 @@ TEST(Ruvia, db_schema_mariadb_live_defaults_and_computed_columns_survive_alter) 
     ASSERT_NE(port, 0);
 
     const db_config config{.driver_ = db_driver::mariadb, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)};
-    event_loop_attachment attachment(test::new_test_io_context());
+    decltype(auto) attachment_io = test::new_test_io_context();
+    event_loop_attachment attachment(attachment_io);
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
         constexpr std::string_view table = "schema_live_defaults";
@@ -554,7 +555,8 @@ TEST(Ruvia, db_schema_postgresql_live_generated_identity_and_default_transitions
     ASSERT_NE(port, 0);
 
     const db_config config{.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)};
-    event_loop_attachment attachment(test::new_test_io_context());
+    decltype(auto) attachment_io = test::new_test_io_context();
+    event_loop_attachment attachment(attachment_io);
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
         constexpr std::string_view table = "schema_live_pg_transitions";

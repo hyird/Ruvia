@@ -358,8 +358,8 @@ public:
     constexpr borrowed_span(std::span<const element_type> values) noexcept;
     constexpr borrowed_span(std::span<element_type> values) noexcept;
     template <typename range_type>
-        requires(!std::same_as<std::remove_cvref_t<range_type>, borrowed_span>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<const element_type>>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<element_type>>) && std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type>
-    constexpr borrowed_span(range_type&& values) noexcept;
+        requires /* 元素类型匹配、可构造 span 的有大小连续范围左值；排除自身和 span 重载 */
+    constexpr borrowed_span(range_type&& values) noexcept(noexcept(std::span<const element_type>(values)));
     template </* 元素类型为 element_type 的临时、非 borrowed_range 连续容器 */ range_type>
     borrowed_span(range_type&&) = delete;
     constexpr borrowed_span(std::initializer_list<element_type>) = delete;
@@ -368,7 +368,7 @@ public:
     constexpr borrowed_span& operator=(std::span<element_type> values) noexcept;
     template <typename range_type>
         requires /* 与上述左值范围构造函数相同的约束 */
-    constexpr borrowed_span& operator=(range_type&& values) noexcept;
+    constexpr borrowed_span& operator=(range_type&& values) noexcept(noexcept(std::span<const element_type>(values)));
     template </* 同上 */ range_type>
     borrowed_span& operator=(range_type&&) = delete;
     constexpr borrowed_span& operator=(std::initializer_list<element_type>) = delete;
@@ -423,17 +423,18 @@ public:
     constexpr argument_list(std::span<const element_type> values) noexcept;
     constexpr argument_list(std::initializer_list<element_type> values) noexcept;
     template <typename range_type>
-        requires(!std::same_as<std::remove_cvref_t<range_type>, argument_list>) && std::ranges::contiguous_range<range_type> && std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type>
-    constexpr argument_list(range_type&& values) noexcept;
+        requires /* 元素类型匹配、可构造 span 的有大小连续范围；排除自身 */
+    constexpr argument_list(range_type&& values) noexcept(noexcept(std::span<const element_type>(values)));
     argument_list(const argument_list&) = delete;
     argument_list& operator=(const argument_list&) = delete;
 
-    [[nodiscard]] constexpr std::span<const element_type> span() const noexcept RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] constexpr std::span<const element_type> span() const& noexcept RUVIA_LIFETIMEBOUND;
+    std::span<const element_type> span() const&& = delete;
 };
 }
 ```
 
-按值接收、并在函数返回前同步消费完毕的只读参数列表。与 `borrowed_span` 不同，它接受花括号列表和临时容器：这些存储至少存活到整个调用表达式结束，足够同步消费者使用。为防止越出该区间，`argument_list` 既不可复制也不可移动（复制构造/复制赋值 `= delete`，因此也没有隐式移动），不能被返回、捕获或保存为成员。`span()` 返回元素视图，只在当前调用期间有效。
+按值接收、并在函数返回前同步消费完毕的只读参数列表。与 `borrowed_span` 不同，它接受花括号列表和临时容器：这些存储至少存活到整个调用表达式结束，足够同步消费者使用。`argument_list` 不可复制或移动；这不会延长源存储的寿命。不得保存参数或从中取得的视图供调用结束后使用。`span()` 只能在左值上调用。
 
 #### 4.1.5 `class static_text`、`class static_bytes` 与 `borrowed_bytes`
 
@@ -454,7 +455,7 @@ template <typename value_type>
 struct unique_lookup final {
     unique_lookup_status status_{unique_lookup_status::absent};
     value_type value_{};
-    constexpr void add_occurrence(value_type value) noexcept;
+    constexpr void add_occurrence(value_type value) noexcept(noexcept(value_ = value) && noexcept(value_ = {}));
 };
 }
 ```
@@ -1908,6 +1909,8 @@ concept http_header_field_source = std::same_as<std::remove_cvref_t<source_type>
 | `http_header_field_message` | 本身不是字段范围、但通过 `headers()` 返回字段范围左值引用或借用范围的消息（如 `http_request`、`http_response`、`http_client_response_head`）。拒绝按值返回拥有型容器的消息，即使消息本身是左值。 |
 | `http_header_field_source` | 可读取字段的一切来源：字段范围、上述消息，或已绑定的 `http_header_range_view`。 |
 | `http_unique_field_lookup` | HTTP 字段查找所用实例 `unique_lookup<std::string_view>`；模板与 `unique_lookup_status` 定义见 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。 |
+
+自定义字段适配器用于 `http_header_range_view` 时，其范围访问、迭代和字段文本访问不得抛异常；视图不会捕获用户回调的异常。
 
 #### 5.1.5 `class http_header_range_view`
 
@@ -3507,7 +3510,8 @@ public:
     ~http_content_codecs();
     http_content_codecs(const http_content_codecs&) = delete;
     http_content_codecs& operator=(const http_content_codecs&) = delete;
-    [[nodiscard]] http_content_encoder_lease acquire_encoder(http_content_coding coding);
+    [[nodiscard]] http_content_encoder_lease acquire_encoder(http_content_coding coding) & RUVIA_LIFETIMEBOUND;
+    http_content_encoder_lease acquire_encoder(http_content_coding) && = delete;
 };
 ```
 
@@ -3937,7 +3941,7 @@ public:
 | `live_bytes()` / `max_bytes()` | 当前活跃原生负载字节（不含分配器元数据）与构造时上限；全部绑定的 codec 释放后 `live_bytes()` 归零。 |
 
 - **寿命与并发**：非线程安全；其地址及回调上下文必须活到所有绑定的 encoder、decoder 与 transfer decoder 销毁。
-- **异常边界**：单次负载请求超过 `max_bytes() - live_bytes()` 时不调用回调、产生 `std::bad_alloc`；回调异常在 C 边界捕获，返回 C++ 后保留原类型重抛。异常后 codec 的状态见 [7.2](#api-http-content-codec-h)、[7.3](#api-http-transfer-coding-h)。
+- **异常边界**：单次负载请求超过 `max_bytes() - live_bytes()` 时不调用回调、产生 `std::bad_alloc`；调用分配回调前先预留负载字节，失败时退还，因而共享预算的另一 codec 在回调期间也不能透支。回调异常在 C 边界捕获，返回 C++ 后保留原类型重抛。异常后 codec 的状态见 [7.2](#api-http-content-codec-h)、[7.3](#api-http-transfer-coding-h)。
 
 ## 8. 目标、源站、转发与连接元数据
 
@@ -9029,6 +9033,8 @@ struct http3_connection_options final {
 | `observer_context_` | `nullptr` | 两个观察器共用的上下文，借用至连接销毁 |
 | `request_target_policy_` | `strict_rfc3986` | 入站请求目标校验策略 |
 
+本端 `max_field_section_size_`、`qpack_max_dtable_capacity_` 与 `qpack_blocked_streams_` 作为 SETTINGS 值必须可表示为 QUIC 变长整数（不超过 $2^{62}-1$），否则构造抛 `std::invalid_argument`。
+
 #### 12.1.4 `class http3_connection`
 
 ```cpp
@@ -9359,13 +9365,15 @@ while (auto event = connection.next_event()) {
 #### 12.3.2 `http3_quic_connection_options`、`http3_quic_connection` 与无状态包工具
 
 - **`http3_quic_connection_options`**：持有 `configure_crypto_callbacks_`、`owner_callbacks_`、`quic_cid` 形态的 `source_connection_id_` / `destination_connection_id_` / `original_destination_connection_id_` / `retry_source_connection_id_`、`borrowed_bytes retry_token_`、`stateless_reset_token_`、`disable_active_migration_`、`http3_quic_path initial_path_`、`version_`、`initial_timestamp_`、`std::chrono::nanoseconds` 形态的 `handshake_timeout_` / `idle_timeout_`、流控与流数上限、`max_udp_payload_size_`、`max_pending_datagram_bytes_`、`callback_context_` 与内部 `http3_` 选项。
+- **QUIC 参数边界**：每个方向的初始流数量至多为 \(2^{60}\)，初始流控字节数和活动 CID 上限须能用 62 位 QUIC 整数表示，活动 CID 上限至少为 2；UDP 负载上限为 1200–65527 字节。客户端首个 Initial 的目的 CID 至少为 8 字节。无效参数或缺少当前角色所需的 QUIC 回调时，构造抛 `std::invalid_argument`。`receive_datagram()` 的 ECN 只接受 0–3，其他值返回 `invalid_state`，不消费数据报。
 - **`class http3_quic_connection final`**：`client(options)` / `server(options)` 工厂构造，仅可移动（`noexcept`）；提供 `role()`、`native()`（左值借用 `ngtcp2_conn*` 供 QUIC-TLS 适配器绑定）、`callback_context()`、`set_tls_session(void*)`、`handshake_completed()`、`after_retry()`、`stateless_reset_received()`、`start_http3()` / `http3_started()` / `open_request_stream()`、0-RTT `start_early_http3(byte_view, http3_peer_settings)` / `reject_early_data()` / `early_data_rejected()` / `encode_early_transport_parameters(mutable_byte_view)`、路径与 I/O `current_path() -> http3_quic_path` / `migrate(path, timestamp)` / `submit_datagram(stream_id, byte_view)` / `max_datagram_payload_size(stream_id)` / `receive_datagram(path, ecn, byte_view, timestamp)` / `next_datagram(capacity, timestamp, output)` / `expire_timers(timestamp)` / `expiry()`、终止 `reset_stream` / `reset_send_stream` / `stop_receiving` / `close` / `closed()` / `close_period() -> std::chrono::nanoseconds`、以及 `next_event()`、`http3()`、`application_error()`、`transport_error()`。
 - **请求流额度**：QUIC 的 `initial_max_streams_bidi_` 可以为零，独立于 `http3_.max_concurrent_streams_`；服务端从实际传输授权初始化累计额度，后续按 QUIC 通知递增。客户端进入排空后，`open_request_stream()` 返回 `std::nullopt`，不消耗新流号。
 - **无状态包解复用与响应原语**：
   - `enum class quic_packet_version_status : std::uint8_t { ok, version_negotiation, invalid };`
-  - `decode_quic_packet_version_cid(byte_view packet RUVIA_LIFETIMEBOUND, std::size_t short_dcid_size) noexcept -> quic_packet_version_cid`（`status_` 为 `quic_packet_version_status`，`dcid_` / `scid_` 借用 `packet`）。
+  - `decode_quic_packet_version_cid(byte_view packet RUVIA_LIFETIMEBOUND, std::size_t short_dcid_size) noexcept -> quic_packet_version_cid`（`status_` 为 `quic_packet_version_status`，`dcid_` / `scid_` 借用 `packet`）。短首部的目的 CID 长度最多为 20；未知版本的长首部按版本无关格式保留最长 255 字节的 CID，以便响应版本协商。
   - `decode_quic_initial_packet(byte_view packet RUVIA_LIFETIMEBOUND) noexcept -> std::optional<quic_initial_packet_header>`（校验服务端接入所需的客户端 Initial 包，产出 `version_`、`quic_cid dcid_` / `scid_` 与借用 `token_`）。
   - `write_quic_version_negotiation_packet(mutable_byte_view output, std::uint8_t unused_random, byte_view dcid, byte_view scid, std::span<const std::uint32_t> supported_versions) noexcept -> std::size_t`。
+    CID 长度不能超过 255，版本列表不得为空；参数无效或空间不足时返回 0，不写输出。
   - `write_http3_quic_stateless_reset(const http3_quic_stateless_reset_token& token, byte_view random_bytes, mutable_byte_view output, std::size_t max_packet_bytes) noexcept -> std::size_t`。
 
 ### 12.4 `"ruvia/quic_varint.h"`
@@ -10525,7 +10533,7 @@ RFC 6455 §5.2–§5.5 底层帧头编解码、SSE2/NEON 加速原地掩码、Cl
 | `ruvia::string` | 仅移动（显式 `.clone()` 深拷贝）；支持借用切片（`parse_json_borrowed`）与自有 `std::string` 存储，`assign` / `take_string() &&` / `view() const&`（`const&& = delete`） |
 | `ruvia::bytes` + `enum class bytes_encoding : std::uint8_t { base64, base64url, hex }` | `std::byte` 二进制序列（仅移动，显式 `.clone()` 深拷贝）：隐式接受 `byte_view`（复制）与精确 `std::vector<std::byte>&&`（O(1) 接管），提供 `view() const& -> byte_view`、`take_bytes() && -> std::vector<std::byte>`；默认标准填充 Base64，字段可配 `RUVIA_BYTES_BASE64`、`RUVIA_BYTES_BASE64URL` 或 `RUVIA_BYTES_HEX` |
 | `ruvia::uuid` | 16 字节 RFC 9562 UUID 值类型：默认零 UUID，`explicit uuid(std::string_view)` / `uuid::try_parse(text)`（大小写不敏感 36 字符规范格式，统一格式化为小写），`explicit constexpr uuid(std::span<const std::byte, 16>) noexcept`、`static std::optional<uuid> try_from_value(byte_view) noexcept`（长度非 16 返回 `std::nullopt`）、`bytes() const&`、`is_nil()`、`version()`、`format_to(span<char, 36>)`、`to_string()`、`<=>`；JSON 与 Form 均为 36 字符字符串 |
-| `ruvia::decimal` | 128 位定点十进制值类型（最高 28 位有效数字，指数标度 `0..28`，精确比较正规化尾随零）：`explicit decimal(std::string_view)` / `decimal::try_parse(text)`、`decimal(integer)`（全部非 `bool` 整数标量）、`from_scaled(unscaled, scale)`、`is_zero()`、`is_negative()`、`scale()`、`to_string()`、`<=>`；JSON 输出规范十进制字符串（可选 `RUVIA_DECIMAL_NUMBER` 输出数字）并同时接受 JSON 字符串或无精度损失的 JSON 数字字面量，Form 接受十进制字符串 |
+| `ruvia::decimal` | 128 位定点十进制值类型（最高 28 位有效数字，标度 `0..28`）：`explicit decimal(std::string_view)` / `decimal::try_parse(text)`、`decimal(integer)`、`from_scaled(unscaled, scale)`（转换前校验 `unscaled` 可表示为 `int64_t`、`scale` 在 `0..28`，否则抛 `std::out_of_range`）、`is_zero()`、`is_negative()`、`scale()`、`to_string()`、`<=>`（比较时正规化尾随零）；JSON 输出规范十进制字符串（可选 `RUVIA_DECIMAL_NUMBER` 输出数字）并同时接受 JSON 字符串或无精度损失的 JSON 数字字面量，Form 接受十进制字符串 |
 | `civil_date`（`std::chrono::year_month_day`）、`utc_seconds`、`utc_milliseconds`、`utc_microseconds`（`std::chrono::sys_time<...>`） | RFC 3339 / ISO-8601 日期（`YYYY-MM-DD`，年份限 `0000..9999`）与 UTC 时间戳（接受 `Z` 或 `±HH:MM` 偏移并换算为 UTC，序列化固定 `Z` 结尾）。小数秒无固定位数上限，解析时向下截断至微秒。JSON 与 Form 均支持 |
 | `RUVIA_ENUM(EnumType, RUVIA_ENUM_VALUE(EnumType::kVal, "wire"), ...)` | 非侵入式 ADL 枚举字符串映射：提供 `try_parse_enum<E>(text)`、`try_format_enum(val)`（未映射值返回 `std::nullopt`）；JSON、Form、SQL ORM 与 Redis ORM 统一按映射名读写 |
 | `ruvia::array<T>`、`ruvia::boxed_array<T>` | 仅移动（提供 `.clone()` 与事务性移动赋值，检测自包含防 UB）：`array<T>` 支持 `std::vector<T>&&` 零拷贝接管与 `take_items() &&`；除 `bool` 外连续存储并可用 `items()` 取得只读 span。`array<bool>` 使用位代理写入，const 下标、`front()`、`back()` 返回 `bool` 值；可迭代但不提供 `items()`。`boxed_array<T>` 支持未完成类型的自引用递归模型；Form / Query / Header 中标量 `array<T>` 自动按出现顺序聚合同名重复键 |
@@ -10539,6 +10547,7 @@ RFC 8259 单遍词法扫描、SSE2/NEON 字符串快速跳读、Copy-on-Unescape
 - **常量与核心类型**：`max_json_depth = 64`、`json_string_encoding`（`literal` / `escaped`）、`json_string_token`（`raw()` / `encoding()`）、`json_number_token`、`json_object_visit_result`（`complete` / `stopped` / `invalid`）。
 - **扫描与写出**：`skip_json_whitespace`、`consume_json_char`、`consume_json_literal`、`find_json_string_token_byte`、`read_json_hex4`、`is_json_high_surrogate` / `is_json_low_surrogate`、`json_string_size_hint`、`json_byte_needs_escape`、`append_json_escape`、`append_json_string`（非法 UTF-8 最大子部分替换为 U+FFFD）、`append_json_member_key`、`append_json_utf8`。
 - **解析与容器遍历**：`parse_json_string`、`json_string_text`、`scan_json_number_token`、`skip_json_number_token`、`parse_json_number_value`、`consume_json_array_elements`、`consume_json_object_members`、`consume_json_object_fields`、`skip_json_value` / `skip_json_array` / `skip_json_object`、`visit_json_object_fields`。
+- `append_json_member_key` 写入 `std::string` 时允许名称借用目标字符串（包括其终止 NUL）。`parse_json_string` 的 raw token 和剩余游标借用原输入，因此需写出转义内容时，输入与解码 scratch 重叠会在改写前抛 `std::invalid_argument`。`consume_json_object_fields` 的预算回调异常原样传出。
 
 ### 14.4 `"ruvia/json_value.h"`
 <a id="api-json-value-h"></a>

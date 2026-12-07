@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <coroutine>
 #include <cstddef>
@@ -109,6 +110,7 @@ public:
     void request_stop() noexcept;
     // Records the first failure, wakes phase waiters, and requests stop. Only
     // the winning failure reaches the failure_ hook. Returns true for it.
+    // A group that has begun collecting its join result refuses late failures.
     bool fail(std::exception_ptr failure) noexcept;
     // Cold-path lifecycle control, serialized with finalization. Returns false
     // once stopping starts; it cannot strand a control after the thread barrier.
@@ -122,8 +124,8 @@ public:
     // stopped before start. Concurrent joins wait for the same barrier. This
     // does not rethrow run failures: inspect/rethrow them after all owners join.
     // Waits for any external stop dispatch before draining a cold owner. Joining
-    // from its owner or from a thread currently dispatching its stop hooks
-    // throws logic_error instead of waiting on itself.
+    // from its owner, a stop notification, or the stack holding an unfinished
+    // admission for this worker throws logic_error instead of waiting on itself.
     void join();
 #if defined(_WIN32)
     class thread_join_operation final {
@@ -224,9 +226,9 @@ public:
     [[nodiscard]] bool serve();
     void request_stop() noexcept;
     [[nodiscard]] bool stop_requested() const noexcept;
-    // Rejects calls from a member worker, during its stop notifications, or
-    // reentrantly on the joining thread with a logic_error, without requesting
-    // stop. Otherwise, stops and joins all members, then returns:
+    // Rejects calls from a member worker, its stop notifications, an unfinished
+    // member admission, or reentrantly on the joining thread with a logic_error
+    // without requesting stop. Otherwise, stops and joins all members, then returns:
     // `primary` when given (a failure the caller already holds, such as one
     // start() or serve() threw), else the first member failure in registration
     // order. It is chosen before any report, so it is never reported here;
@@ -237,6 +239,9 @@ public:
 
 private:
     friend class worker_runtime;
+    friend class event_loop_pool;
+    [[nodiscard]] const char* join_rejection() const noexcept;
+    [[nodiscard]] std::exception_ptr join_members(std::exception_ptr primary) noexcept;
     [[nodiscard]] bool launch(worker_runtime& member);
     [[nodiscard]] bool settle(bool reached, const char* phase);
     void member_failed(worker_runtime& member, std::exception_ptr failure) noexcept;
@@ -247,6 +252,7 @@ private:
 
     // Borrowed members in registration order.
     std::vector<worker_runtime*> members_;
+    std::atomic_bool failure_admission_closed_{false};
     mutable std::mutex mutex_;
     std::condition_variable stop_changed_;
     bool stopping_{false};

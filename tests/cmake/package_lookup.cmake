@@ -20,6 +20,14 @@ foreach(component IN LISTS components)
     )
 endforeach()
 
+# A consumer's stale result cannot satisfy an unknown required component.
+set(ruvia_unknown_FOUND TRUE)
+find_package(ruvia CONFIG QUIET COMPONENTS unknown
+    PATHS "${prefix}/${libdir}/cmake/ruvia" NO_DEFAULT_PATH)
+if(ruvia_FOUND OR ruvia_unknown_FOUND)
+    message(FATAL_ERROR "Ruvia accepted an unknown required component")
+endif()
+
 set(CMAKE_DISABLE_FIND_PACKAGE_asio TRUE)
 foreach(module_path IN ITEMS "unset" "set")
     if(module_path STREQUAL "unset")
@@ -73,6 +81,6 @@ endforeach()
 set(CMAKE_FIND_REQUIRED TRUE)
 find_package(ruvia CONFIG REQUIRED OPTIONAL_COMPONENTS core
     PATHS "${prefix}/${libdir}/cmake/ruvia" NO_DEFAULT_PATH)
-if(NOT ruvia_FOUND OR ruvia_core_FOUND)
+if(NOT ruvia_FOUND OR ruvia_core_FOUND OR ruvia_NOT_FOUND_MESSAGE)
     message(FATAL_ERROR "The missing dependency of optional core should not fail the package lookup")
 endif()

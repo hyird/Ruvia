@@ -171,9 +171,8 @@ public:
         return transport_.write(write_buffer_, timeout);
     }
     void finish_transport_write(const client_transport_result& written) const;
-    // Sends and then releases the serialized request, wiping it first when it
-    // carries a credential, whether or not the write succeeded.
-    task<void> write_request(const operation_deadline& timeout, redis_request_content content = redis_request_content::ordinary);
+    // Sends and releases an ordinary serialized request.
+    task<void> write_request(const operation_deadline& timeout);
     // Consumes one already-buffered complete reply without suspending, or
     // returns std::nullopt when more socket bytes are needed.
     [[nodiscard]] std::optional<redis_value> try_read_buffered_reply();
@@ -193,8 +192,8 @@ public:
 
 private:
     void ensure_reader();
-    // One connection-setup command (AUTH, SELECT) and its reply.
-    task<redis_value> exchange_control_command(std::span<const std::string_view> args, operation_deadline deadline, redis_request_content content);
+    // Runs a connection-setup command (AUTH, SELECT), requiring its OK reply.
+    task<void> exchange_control_command(std::span<const std::string_view> args, operation_deadline deadline, redis_request_content content);
 
     const redis_config_storage& config_;
     client_tcp_transport transport_;
@@ -280,6 +279,7 @@ private:
     void join_shared_slot(shared_member& member, std::size_t slot, bool founder);
     void park_shared_member(shared_member& member, const operation_deadline& admission_deadline);
     void unpark_shared_member(shared_member& member) noexcept;
+    [[nodiscard]] shared_member* next_waiter() noexcept;
     void dispatch_shareable() noexcept;
     void release_slot(std::size_t slot) noexcept;
     void settle_shared_member(shared_member& member, shared_event event) noexcept;

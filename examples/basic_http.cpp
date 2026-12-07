@@ -4,6 +4,7 @@
 // prefix-scoped not_found/on_error fallbacks layered under the app-wide one.
 // Run ruvia_example_basic_http; curl http://127.0.0.1:8080/api/hello.
 // Try /api/users/42, /api/files/a/b, and /api/inputs?name=Ada.
+// The admin route stays closed unless RUVIA_ADMIN_TOKEN configures X-Admin-Token.
 // Use Ctrl+C to stop servers built with process signal handlers installed.
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <system_error>
 #include <variant>
 
+#include "credentials.h"
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/controller.h"
@@ -34,12 +36,16 @@ public:
 class admin_auth_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
-        if (c.request().header("X-Admin-Token").value_or("") != "secret") {
+        if (!token_.matches(c.request().unique_header("X-Admin-Token"))) {
+            c.policy().header("WWW-Authenticate", R"(AdminToken realm="basic-http")");
             c.respond(c.error({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing admin token"}));
             co_return;
         }
         co_await next_value();
     }
+
+private:
+    example::header_token token_{"RUVIA_ADMIN_TOKEN"};
 };
 
 RUVIA_MODEL(user_response, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(active, bool));
@@ -162,7 +168,7 @@ private:
 int main() {
     try {
         ruvia::app()
-            .listen({.address_ = "0.0.0.0", .http_ = 8080})
+            .listen({.address_ = "127.0.0.1", .http_ = 8080})
             .workers({
                 .worker_count_ = 2,
                 .process_signal_handlers_ = ruvia::process_signal_handler_policy::install,

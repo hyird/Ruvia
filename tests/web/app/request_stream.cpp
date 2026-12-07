@@ -848,7 +848,7 @@ TEST(Ruvia, request_stream_listeners_serve_every_protocol_beside_routes) {
     targets.push_back({"https://localhost:" + std::to_string(http3_port), ruvia::http_client_versions{.http1_ = false, .http2_ = false, .http3_ = true}, ruvia::http_protocol_version::http3, "HTTP/3"});
 #endif
     {
-        auto& client_io = ruvia::test::new_test_io_context();
+        decltype(auto) client_io = ruvia::test::new_test_io_context();
         auto attachment = ruvia::event_loop_attachment(client_io);
         std::exception_ptr failure;
         auto run = [&]() -> ruvia::task<void> {
@@ -2207,7 +2207,7 @@ TEST(Ruvia, response_pipe_bounds_upstream_reads_and_downstream_writes) {
 }
 
 TEST(Ruvia, response_pipe_to_request_stream_forwards_status_headers_body_and_trailers) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::test::tcp_port_reservation port(io);
     const auto run = [&]() -> ruvia::task<void> {
@@ -2364,7 +2364,7 @@ TEST(Ruvia, response_pipe_to_request_stream_forwards_status_headers_body_and_tra
 }
 
 TEST(Ruvia, response_pipe_to_request_stream_respects_no_transform) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::test::tcp_port_reservation port(io);
     constexpr std::string_view gzip_body("\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x2b\xc8\x49\xcc\xcc\x53\x28\x4a\x2d\x28\x4a\x2d\x4e\xcd\x2b\x49\x2c\xc9\xcc\xcf\x03\x00\x67\x92\xf0\x38\x14\x00\x00\x00", 40);
@@ -2440,7 +2440,7 @@ TEST(Ruvia, response_pipe_to_request_stream_respects_no_transform) {
 
 // policy() fields reach the CONNECT 2xx head committed by accept_tunnel().
 TEST(Ruvia, request_stream_policy_reaches_accepted_tunnel_head) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::test::tcp_port_reservation port(io);
     const auto run = [&]() -> ruvia::task<void> {
@@ -2488,7 +2488,7 @@ TEST(Ruvia, request_stream_policy_reaches_accepted_tunnel_head) {
 // answer is built from the request and handed to respond(), and policy()
 // fields join whichever response is delivered.
 TEST(Ruvia, request_stream_builders_answer_from_request_state) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::test::tcp_port_reservation port(io);
     const auto run = [&]() -> ruvia::task<void> {
@@ -2542,7 +2542,7 @@ TEST(Ruvia, request_stream_builders_answer_from_request_state) {
 // stream_text() and stream_sse() stage the same default head for a
 // request_stream callback as for a route, and the caller's status is kept.
 TEST(Ruvia, request_stream_text_and_event_streams_stage_their_default_head) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::test::tcp_port_reservation port(io);
     const auto run = [&]() -> ruvia::task<void> {

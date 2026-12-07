@@ -258,9 +258,9 @@ public:
         values_(values) {}
 
     template <typename range_type>
-        requires(!std::same_as<std::remove_cvref_t<range_type>, borrowed_span>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<const element_type>>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<element_type>>) && std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type>
-    constexpr borrowed_span(range_type&& values) noexcept :
-        values_(std::ranges::data(values), std::ranges::size(values)) {}
+        requires(!std::same_as<std::remove_cvref_t<range_type>, borrowed_span>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<const element_type>>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<element_type>>) && std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type> && std::constructible_from<std::span<const element_type>, range_type&>
+    constexpr borrowed_span(range_type&& values) noexcept(noexcept(std::span<const element_type>(values))) :
+        values_(values) {}
 
     template <detail::temporary_owning_contiguous_range<element_type> range_type>
     borrowed_span(range_type&&) = delete;
@@ -278,9 +278,9 @@ public:
     }
 
     template <typename range_type>
-        requires(!std::same_as<std::remove_cvref_t<range_type>, borrowed_span>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<const element_type>>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<element_type>>) && std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type>
-    constexpr borrowed_span& operator=(range_type&& values) noexcept {
-        values_ = std::span<const element_type>(std::ranges::data(values), std::ranges::size(values));
+        requires(!std::same_as<std::remove_cvref_t<range_type>, borrowed_span>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<const element_type>>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<element_type>>) && std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type> && std::constructible_from<std::span<const element_type>, range_type&>
+    constexpr borrowed_span& operator=(range_type&& values) noexcept(noexcept(std::span<const element_type>(values))) {
+        values_ = std::span<const element_type>(values);
         return *this;
     }
 
@@ -338,8 +338,8 @@ using borrowed_bytes = borrowed_span<std::byte>;
 // Read-only element list taken by value as a function parameter and consumed
 // before that function returns. Unlike borrowed_span it also binds a braced
 // list and temporary containers: their storage lasts for the full call
-// expression, which is all a synchronous consumer needs. It can be neither
-// copied nor moved, so it cannot be returned, captured or stored in a member.
+// expression, which is all a synchronous consumer needs. It cannot be copied
+// or moved; callers must not retain it or its views beyond that expression.
 template <typename element_type>
 class argument_list final {
 public:
@@ -352,16 +352,17 @@ public:
         values_(values.begin(), values.size()) {}
 
     template <typename range_type>
-        requires(!std::same_as<std::remove_cvref_t<range_type>, argument_list>) && std::ranges::contiguous_range<range_type> && std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type>
-    constexpr argument_list(range_type&& values) noexcept :
-        values_(std::ranges::data(values), std::ranges::size(values)) {}
+        requires(!std::same_as<std::remove_cvref_t<range_type>, argument_list>) && std::ranges::contiguous_range<range_type> && std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type> && std::constructible_from<std::span<const element_type>, range_type&>
+    constexpr argument_list(range_type&& values) noexcept(noexcept(std::span<const element_type>(values))) :
+        values_(values) {}
 
     argument_list(const argument_list&) = delete;
     argument_list& operator=(const argument_list&) = delete;
 
-    [[nodiscard]] constexpr std::span<const element_type> span() const noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] constexpr std::span<const element_type> span() const& noexcept RUVIA_LIFETIMEBOUND {
         return values_;
     }
+    std::span<const element_type> span() const&& = delete;
 
 private:
     std::span<const element_type> values_{};
@@ -383,13 +384,13 @@ struct unique_lookup final {
     value_type value_{};
 
     // absent -> found(value) -> repeated (value cleared); repeated is terminal.
-    constexpr void add_occurrence(value_type value) noexcept {
+    constexpr void add_occurrence(value_type value) noexcept(noexcept(value_ = value) && noexcept(value_ = {})) {
         if (status_ == unique_lookup_status::absent) {
-            status_ = unique_lookup_status::found;
             value_ = value;
-        } else {
-            status_ = unique_lookup_status::repeated;
+            status_ = unique_lookup_status::found;
+        } else if (status_ == unique_lookup_status::found) {
             value_ = {};
+            status_ = unique_lookup_status::repeated;
         }
     }
 };

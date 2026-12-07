@@ -293,7 +293,7 @@ namespace {
 // arrived, so that the tunnel or WebSocket ends; any other early FIN would
 // read as the client leaving a streamed response still in flight.
 [[nodiscard]] std::optional<std::string> exchange(const asio::ip::tcp::endpoint& server_endpoint, std::string_view request) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     asio::ip::tcp::socket socket(io);
     socket.connect(server_endpoint);
     asio::write(socket, asio::buffer(request));
@@ -332,8 +332,7 @@ namespace {
 }  // namespace
 
 TEST(Ruvia, http1_response_stream_head_carries_the_application_cors_policy) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     for (const bool valid : {true, false}) {
         const auto origin = valid ? "https://client.test" : "https://client.test/path";
         const auto response = response_policy_tests::exchange(server.endpoint(), std::string("GET /policy-stream HTTP/1.1\r\nHost: localhost\r\nOrigin: ") + origin + "\r\nConnection: close\r\n\r\n");
@@ -350,8 +349,7 @@ TEST(Ruvia, http1_response_stream_head_carries_the_application_cors_policy) {
 // Trailers are optional metadata: an HTTP/1.0 close-delimited stream drops the
 // Trailer field and the trailer section instead of failing with 500.
 TEST(Ruvia, http1_response_stream_discards_trailers_it_cannot_frame) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     const auto http10 = response_policy_tests::exchange(server.endpoint(), "GET /policy-trailer-stream HTTP/1.0\r\nHost: localhost\r\n\r\n");
     const auto http11 = response_policy_tests::exchange(server.endpoint(), "GET /policy-trailer-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
@@ -370,8 +368,7 @@ TEST(Ruvia, http1_response_stream_discards_trailers_it_cannot_frame) {
 // without content, and the connection stays framed for the next request. A
 // websocket GET route is an upgrade, not a representation, so HEAD stays 405.
 TEST(Ruvia, http1_head_falls_back_to_response_stream_get_routes) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     const auto pipelined = response_policy_tests::exchange(server.endpoint(),
         "HEAD /policy-stream HTTP/1.1\r\nHost: localhost\r\nOrigin: https://client.test\r\n\r\n"
         "HEAD /policy-trailer-stream HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -399,8 +396,7 @@ TEST(Ruvia, http1_head_falls_back_to_response_stream_get_routes) {
 
 // 完成头后不生产正文；非法写/等待明确失败，正常完成仍不是 abort。
 TEST(Ruvia, http1_head_only_stream_completes_without_cancellation) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     const auto output = response_policy_tests::exchange(server.endpoint(),
         "HEAD /policy-head-loop HTTP/1.1\r\nHost: localhost\r\n\r\n"
         "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -420,8 +416,7 @@ TEST(Ruvia, http1_head_only_stream_completes_without_cancellation) {
 }
 
 TEST(Ruvia, http1_not_modified_stream_commit_completes_without_abort) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     const auto output = response_policy_tests::exchange(server.endpoint(), "GET /policy-head-loop?not-modified HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
     EXPECT_TRUE(output.has_value());
@@ -433,8 +428,7 @@ TEST(Ruvia, http1_not_modified_stream_commit_completes_without_abort) {
 }
 
 TEST(Ruvia, http1_security_policy_covers_stream_head_and_precommit_error) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     for (const auto request : {"GET /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HEAD /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "GET /policy-secure-stream?fail HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"}) {
         const auto output = response_policy_tests::exchange(server.endpoint(), request);
         EXPECT_TRUE(output.has_value());
@@ -446,8 +440,8 @@ TEST(Ruvia, http1_security_policy_covers_stream_head_and_precommit_error) {
 
 // HEAD 在提交时完成，不等待客户端断开，也不启动无限正文循环。
 TEST(Ruvia, http1_head_only_producer_finishes_at_commit) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(cors_server());
     for (const std::string_view request : {
              std::string_view("HEAD /policy-head-naive HTTP/1.1\r\nHost: localhost\r\n\r\n"),
              std::string_view("HEAD /policy-head-naive HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello"),
@@ -504,8 +498,7 @@ TEST(Ruvia, http1_head_only_producer_finishes_at_commit) {
 // into a 500 sees a normal success, so HEAD on a stream route completes and
 // the connection stays usable for the pipelined GET.
 TEST(Ruvia, http1_head_only_stream_is_a_success_for_error_converting_middleware) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     const auto output = response_policy_tests::exchange(server.endpoint(),
         "HEAD /policy-head-convert HTTP/1.1\r\nHost: localhost\r\n\r\n"
         "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -520,8 +513,7 @@ TEST(Ruvia, http1_head_only_stream_is_a_success_for_error_converting_middleware)
 }
 
 TEST(Ruvia, http1_stream_failure_after_commit_is_not_converted_to_buffered_response_by_middleware) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     const auto output = response_policy_tests::exchange(server.endpoint(), "GET /policy-stream-fail-after-commit HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
     EXPECT_TRUE(output.has_value());
@@ -534,8 +526,7 @@ TEST(Ruvia, http1_stream_failure_after_commit_is_not_converted_to_buffered_respo
 // A failed CONNECT closes the connection: bytes the client already sent for
 // the tunnel are never parsed as another request (RFC 9110 9.3.6).
 TEST(Ruvia, http1_failed_connect_closes_instead_of_parsing_tunnel_bytes) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     for (const std::string_view authority : {"unrouted-target.test:443", "denied-target.test:443"}) {
         const std::string request(std::string("CONNECT ") + std::string(authority) + " HTTP/1.1\r\nHost: " + std::string(authority) + "\r\n\r\nGET /policy-plain HTTP/1.1\r\nHost: smuggled\r\n\r\n");
         const auto output = response_policy_tests::exchange(server.endpoint(), request);
@@ -549,8 +540,7 @@ TEST(Ruvia, http1_failed_connect_closes_instead_of_parsing_tunnel_bytes) {
 }
 
 TEST(Ruvia, http1_successful_upgrades_are_access_logged_once_with_their_handshake_status) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     static_cast<void>(take_access_entries());
 
     const auto tunnel = response_policy_tests::exchange(server.endpoint(), "CONNECT policy-target.test:443 HTTP/1.1\r\nHost: policy-target.test:443\r\n\r\n");
@@ -583,8 +573,7 @@ TEST(Ruvia, http1_successful_upgrades_are_access_logged_once_with_their_handshak
 // that produced them were already replaced by later ones; each still gets
 // exactly one record, in request order, with its own method, path and status.
 TEST(Ruvia, http1_pipelined_responses_are_access_logged_in_order) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     static_cast<void>(take_access_entries());
 
     const auto output = response_policy_tests::exchange(server.endpoint(),
@@ -616,8 +605,7 @@ TEST(Ruvia, http1_pipelined_responses_are_access_logged_in_order) {
 }
 
 TEST(Ruvia, http1_connect_handshake_carries_the_committed_session_cookie) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, cors_server());
+    ruvia::test::http_server_fixture server(cors_server());
     const auto tunnel = response_policy_tests::exchange(server.endpoint(), "CONNECT session-target.test:443 HTTP/1.1\r\nHost: session-target.test:443\r\n\r\n");
     server.finish();
     EXPECT_TRUE(tunnel.has_value());

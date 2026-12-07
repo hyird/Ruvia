@@ -30,6 +30,7 @@
 #include "ruvia/dns_resolver.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/operation_scope.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
@@ -331,6 +332,7 @@ class client_tcp_transport final {
 public:
     client_tcp_transport(asio::io_context& io, asio::ssl::context& tls, const worker_ref& worker_value, client_tcp_endpoint endpoint, client_wire_counters& counters);
     client_tcp_transport(asio::io_context&, asio::ssl::context&, worker_ref&&, client_tcp_endpoint, client_wire_counters&) = delete;
+    client_tcp_transport(asio::io_context&, asio::ssl::context&, const worker_ref&&, client_tcp_endpoint, client_wire_counters&) = delete;
     ~client_tcp_transport();
     client_tcp_transport(const client_tcp_transport&) = delete;
     client_tcp_transport& operator=(const client_tcp_transport&) = delete;
@@ -382,9 +384,7 @@ public:
     void close() noexcept;
     [[nodiscard]] client_idle_transport_status idle_status() noexcept;
     [[nodiscard]] auto wait_readable() & {
-        return async_asio([this](auto handler) mutable {
-            stream_->next_layer().socket().async_wait(asio::socket_base::wait_read, std::move(handler));
-        });
+        return async_asio(read_wait(*this));
     }
     auto wait_readable() && = delete;
     void cancel_wait() noexcept;
@@ -396,18 +396,50 @@ public:
     asio::ssl::stream<client_tls_socket>& stream() && = delete;
 
 private:
+    // The socket owns an initiated Asio wait; a not-yet-initiated wait must
+    // lose access to the socket when the transport retires.
+    class read_wait final {
+    public:
+        explicit read_wait(client_tcp_transport& transport) noexcept :
+            transport_(&transport),
+            registration_(transport.operations_, *this) {}
+        read_wait(read_wait&& other) noexcept :
+            transport_(std::exchange(other.transport_, nullptr)),
+            registration_(std::move(other.registration_), *this) {}
+
+        template <typename handler_type>
+        void operator()(handler_type handler) {
+            registration_.require_active();
+            if (!transport_->stream_) {
+                handler(std::make_error_code(std::errc::not_connected));
+                return;
+            }
+            transport_->stream_->next_layer().socket().async_wait(asio::socket_base::wait_read, std::move(handler));
+        }
+
+    private:
+        void expire() noexcept {
+            transport_ = nullptr;
+        }
+        client_tcp_transport* transport_;
+        capability_registration<&read_wait::expire> registration_;
+    };
+
     struct lane_deadline final {
         deadline_lifecycle<> deadline_;
         worker_timer_registration timer_;
     };
 
+    [[nodiscard]] task<client_transport_result> connect_socket(operation_deadline timeout);
+    [[nodiscard]] task<client_transport_result> read_bytes(std::span<char> bytes, operation_deadline timeout);
+    [[nodiscard]] task<client_transport_result> finish_send(operation_deadline timeout);
     template <typename buffers_type>
     [[nodiscard]] task<client_transport_result> write_buffers(buffers_type buffers, operation_deadline timeout);
     void send_close_notify() noexcept;
     [[nodiscard]] bool arm(lane_deadline& lane, const operation_deadline& timeout);
     [[nodiscard]] bool clear(lane_deadline& lane) noexcept;
     [[nodiscard]] client_transport_result finish(lane_deadline& lane, const operation_deadline& timeout, const std::error_code& error, std::size_t bytes, client_transport_status failure) noexcept;
-    [[nodiscard]] client_transport_result aborted() const noexcept;
+    [[nodiscard]] client_transport_result aborted(std::size_t bytes = 0) const noexcept;
 
     asio::io_context& io_;
     const worker_ref& worker_;
@@ -430,6 +462,7 @@ private:
     bool writing_{false};
     static constexpr std::uint8_t max_inline_io = 64;
     std::uint8_t remaining_inline_io_{max_inline_io};
+    operation_scope operations_;
 };
 
 }  // namespace ruvia

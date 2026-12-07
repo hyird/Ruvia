@@ -5,10 +5,9 @@
 
 #include <chrono>
 #include <exception>
-#include <filesystem>
 #include <iostream>
-#include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "backend_config.h"
 #include "ruvia/app.h"
@@ -65,19 +64,9 @@ int main() {
         app.load_dotenv();
         const example::environment env_value(&app.env());
         ruvia::listen_config listener_value{.address_ = "127.0.0.1", .http_ = 8094};
-        const auto cert = env_value.get("RUVIA_TLS_CERT");
-        const auto key = env_value.get("RUVIA_TLS_KEY");
-        if (cert.has_value() != key.has_value()) {
-            throw std::invalid_argument("set both RUVIA_TLS_CERT and RUVIA_TLS_KEY");
-        }
-        if (cert && key) {
+        if (auto identity = env_value.identity("RUVIA_TLS_CERT", "RUVIA_TLS_KEY")) {
             listener_value.https_ = 8445;
-            listener_value.tls_.identities_ = ruvia::tls_fixed_identities{
-                .primary_ = {
-                    .certificate_chain_file_ = std::filesystem::path(*cert),
-                    .private_key_file_ = std::filesystem::path(*key),
-                },
-            };
+            listener_value.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)};
         }
         app.workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .listen(std::move(listener_value))

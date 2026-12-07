@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "join_dependency.h"
 #include "runtime_thread.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
@@ -122,33 +123,7 @@ struct blocking_pool::impl_type final {
         node_type* next_{nullptr};
     };
 
-    // A callable may reenter join() while the current stack still owns an
-    // admission slot. Nested posts to other pools must not hide that slot.
-    class reserved_post_scope final {
-    public:
-        explicit reserved_post_scope(const impl_type& pool) noexcept :
-            pool_(&pool),
-            previous_(std::exchange(current_, this)) {}
-        reserved_post_scope(const reserved_post_scope&) = delete;
-        reserved_post_scope& operator=(const reserved_post_scope&) = delete;
-        ~reserved_post_scope() {
-            current_ = previous_;
-        }
-
-        [[nodiscard]] static bool contains(const impl_type& pool) noexcept {
-            for (auto* scope = current_; scope != nullptr; scope = scope->previous_) {
-                if (scope->pool_ == &pool) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-    private:
-        static inline thread_local const reserved_post_scope* current_ = nullptr;
-        const impl_type* pool_;
-        const reserved_post_scope* previous_;
-    };
+    using reserved_post_scope = detail::join_dependency<impl_type>;
 
     explicit impl_type(const blocking_pool_options& options) :
         thread_count_(resolve_thread_count(options.thread_count_)),
@@ -284,12 +259,19 @@ struct blocking_pool::impl_type final {
         }
     }
 
-    void join() {
+    [[nodiscard]] const char* join_rejection() const noexcept {
         if (g_current_blocking_pool == this) {
-            throw std::logic_error("cannot join a blocking pool from one of its threads");
+            return "cannot join a blocking pool from one of its threads";
         }
         if (reserved_post_scope::contains(*this)) {
-            throw std::logic_error("cannot join a blocking pool while posting to it");
+            return "cannot join a blocking pool while posting to it";
+        }
+        return nullptr;
+    }
+
+    void join() {
+        if (const auto* rejection = join_rejection()) {
+            throw std::logic_error(rejection);
         }
         request_stop();
         std::vector<detail::runtime_thread> joining_threads;
@@ -534,6 +516,10 @@ post_status detail::blocking_pool_access::post_factory(blocking_pool& pool, move
         }
         return status;
     });
+}
+
+const char* detail::blocking_pool_access::join_rejection(const blocking_pool& pool) noexcept {
+    return pool.impl_->join_rejection();
 }
 
 void blocking_pool::request_stop() noexcept {

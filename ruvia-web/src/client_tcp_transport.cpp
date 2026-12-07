@@ -55,6 +55,7 @@ client_tcp_transport::client_tcp_transport(asio::io_context& io, asio::ssl::cont
     // Owners build their transports eagerly, before any member that must be
     // retired, so a host this worker cannot look up rejects the client itself.
     require_client_host_lookup(endpoint_.host_, worker_);
+    operations_.bind_worker(worker_);
 }
 
 client_tcp_transport::~client_tcp_transport() = default;
@@ -201,8 +202,8 @@ bool client_tcp_transport::clear(lane_deadline& lane) noexcept {
     return lane.deadline_.take_expired();
 }
 
-client_transport_result client_tcp_transport::aborted() const noexcept {
-    return {.status_ = client_transport_status::aborted, .abort_ = abort_reason_ == client_abort_reason::none ? client_abort_reason::timeout : abort_reason_};
+client_transport_result client_tcp_transport::aborted(std::size_t bytes) const noexcept {
+    return {.status_ = client_transport_status::aborted, .abort_ = abort_reason_ == client_abort_reason::none ? client_abort_reason::timeout : abort_reason_, .bytes_ = bytes};
 }
 
 client_transport_result client_tcp_transport::finish(lane_deadline& lane, const operation_deadline& timeout, const std::error_code& error, std::size_t bytes, client_transport_status failure) noexcept {
@@ -211,11 +212,11 @@ client_transport_result client_tcp_transport::finish(lane_deadline& lane, const 
     }
     if (abort_reason_ != client_abort_reason::none) {
         tls_close_ready_ = false;
-        return aborted();
+        return aborted(bytes);
     }
     if (error) {
         if (failure == client_transport_status::io_failed && detail::is_stream_read_end(error)) {
-            return {.status_ = client_transport_status::eof, .error_ = error};
+            return {.status_ = client_transport_status::eof, .bytes_ = bytes, .error_ = error};
         }
         const auto status = secure() && tls_started_ && is_tls_error(error) ? client_transport_status::tls_failed : failure;
         return {.status_ = status, .bytes_ = bytes, .error_ = error};
@@ -224,6 +225,10 @@ client_transport_result client_tcp_transport::finish(lane_deadline& lane, const 
 }
 
 task<client_transport_result> client_tcp_transport::connect(operation_deadline timeout) & {
+    return operations_.attach(connect_socket(timeout));
+}
+
+task<client_transport_result> client_tcp_transport::connect_socket(operation_deadline timeout) {
     const auto connect_started = std::chrono::steady_clock::now();
     connect_duration_ = {};
     tls_duration_ = {};
@@ -341,11 +346,21 @@ std::string_view client_tcp_transport::alpn() & noexcept {
 }
 
 task<client_transport_result> client_tcp_transport::read_some(std::span<char> bytes_value, operation_deadline timeout) & {
+    return operations_.attach(read_bytes(bytes_value, timeout));
+}
+
+task<client_transport_result> client_tcp_transport::read_bytes(std::span<char> bytes_value, operation_deadline timeout) {
     if (abort_reason_ != client_abort_reason::none) {
         co_return aborted();
     }
+    if (bytes_value.empty()) {
+        co_return timeout.expired() ? aborted() : client_transport_result{};
+    }
+    if (!stream_) {
+        co_return client_transport_result{.status_ = client_transport_status::io_failed, .error_ = std::make_error_code(std::errc::not_connected)};
+    }
     const auto buffer = asio::buffer(bytes_value);
-    if (!secure() && !bytes_value.empty() && remaining_inline_io_ != 0) {
+    if (!secure() && remaining_inline_io_ != 0) {
         auto& socket = stream_->next_layer().socket();
         if (socket.non_blocking()) {
             if (timeout.expired()) {
@@ -359,7 +374,7 @@ task<client_transport_result> client_tcp_transport::read_some(std::span<char> by
                 counters_.received_ += sync_read;
                 if (timeout.expired()) {
                     abort_reason_ = client_abort_reason::timeout;
-                    co_return aborted();
+                    co_return aborted(sync_read);
                 }
                 co_return sync_read == 0 ? client_transport_result{.status_ = client_transport_status::eof} : client_transport_result{.bytes_ = sync_read};
             }
@@ -388,7 +403,7 @@ task<client_transport_result> client_tcp_transport::read_some(std::span<char> by
     }
     const auto transferred = completion.value();
     counters_.received_ += transferred;
-    auto result_value = finish(read_, timeout, completion.code(), completion.code() ? 0 : transferred, client_transport_status::io_failed);
+    auto result_value = finish(read_, timeout, completion.code(), transferred, client_transport_status::io_failed);
     if (result_value.ok() && result_value.bytes_ == 0) {
         result_value.status_ = client_transport_status::eof;
     }
@@ -402,7 +417,10 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
     }
     const auto total_bytes = asio::buffer_size(buffers);
     if (total_bytes == 0) {
-        co_return client_transport_result{};
+        co_return timeout.expired() ? aborted() : client_transport_result{};
+    }
+    if (!stream_) {
+        co_return client_transport_result{.status_ = client_transport_status::io_failed, .error_ = std::make_error_code(std::errc::not_connected)};
     }
     std::size_t sync_written = 0;
     std::array<asio::const_buffer, 8> remaining_buffers{};
@@ -432,7 +450,7 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
                     --remaining_inline_io_;
                     if (timeout.expired()) {
                         abort_reason_ = client_abort_reason::timeout;
-                        co_return aborted();
+                        co_return aborted(sync_written);
                     }
                     co_return client_transport_result{.bytes_ = sync_written};
                 }
@@ -463,7 +481,7 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
     }
     if (!arm(write_, timeout)) {
         tls_close_ready_ = false;
-        co_return aborted();
+        co_return aborted(sync_written);
     }
     struct write_guard final {
         bool& writing_;
@@ -510,7 +528,7 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
     }
     const auto transferred = completion.value();
     counters_.sent_ += transferred;
-    auto result_value = finish(write_, timeout, completion.code(), completion.code() ? 0 : sync_written + transferred, client_transport_status::io_failed);
+    auto result_value = finish(write_, timeout, completion.code(), sync_written + transferred, client_transport_status::io_failed);
     if (result_value.status_ == client_transport_status::eof) {
         result_value.status_ = client_transport_status::io_failed;
     }
@@ -518,15 +536,19 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
 }
 
 task<client_transport_result> client_tcp_transport::write(std::string_view bytes_value, operation_deadline timeout) & {
-    return write_buffers(asio::buffer(bytes_value), timeout);
+    return operations_.attach(write_buffers(asio::buffer(bytes_value), timeout));
 }
 
 task<client_transport_result> client_tcp_transport::write(std::span<const asio::const_buffer> buffers, operation_deadline timeout) & {
-    return write_buffers(buffers, timeout);
+    return operations_.attach(write_buffers(buffers, timeout));
 }
 
 task<client_transport_result> client_tcp_transport::shutdown_send(operation_deadline timeout) & {
-    if (abort_reason_ != client_abort_reason::none) {
+    return operations_.attach(finish_send(timeout));
+}
+
+task<client_transport_result> client_tcp_transport::finish_send(operation_deadline timeout) {
+    if (abort_reason_ != client_abort_reason::none || timeout.expired()) {
         co_return aborted();
     }
     if (!stream_) {
@@ -618,7 +640,7 @@ task<client_transport_result> client_tcp_transport::shutdown_send(operation_dead
     const auto completion = co_await async_asio<std::size_t>([this, buf](auto handler) mutable {
         asio::async_write(stream_->next_layer(), buf, std::move(handler));
     });
-    auto result_value = finish(write_, timeout, completion.code(), completion.code() ? 0 : completion.value(), client_transport_status::io_failed);
+    auto result_value = finish(write_, timeout, completion.code(), completion.value(), client_transport_status::io_failed);
     if (result_value.status_ == client_transport_status::eof) {
         result_value.status_ = client_transport_status::io_failed;
     }

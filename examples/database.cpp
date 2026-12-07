@@ -32,16 +32,22 @@
 
 namespace {
 
-ruvia::db_config db_config_from_env(const example::environment& env_value) {
-#if defined(RUVIA_ENABLE_MARIADB) && defined(RUVIA_ENABLE_POSTGRESQL)
-    const auto driver = env_value.get("RUVIA_DB_DRIVER");
-    const auto selected = driver && *driver == "postgresql" ? ruvia::db_driver::postgresql : ruvia::db_driver::mariadb;
-#elif defined(RUVIA_ENABLE_MARIADB)
-    const auto selected = ruvia::db_driver::mariadb;
-#else
-    const auto selected = ruvia::db_driver::postgresql;
+ruvia::db_driver configured_driver(std::optional<std::string_view> name) {
+#if defined(RUVIA_ENABLE_MARIADB)
+    if (!name || *name == "mariadb") {
+        return ruvia::db_driver::mariadb;
+    }
 #endif
-    auto config = example::database_config(env_value, selected);
+#if defined(RUVIA_ENABLE_POSTGRESQL)
+    if (!name || *name == "postgresql") {
+        return ruvia::db_driver::postgresql;
+    }
+#endif
+    throw std::invalid_argument("unknown or disabled RUVIA_DB_DRIVER");
+}
+
+ruvia::db_config db_config_from_env(const example::environment& env_value) {
+    auto config = example::database_config(env_value, configured_driver(env_value.get("RUVIA_DB_DRIVER")));
     config.acquire_timeout_ = std::chrono::seconds(2);
     config.connect_timeout_ = std::chrono::seconds(5);
     config.command_timeout_ = std::chrono::seconds(30);

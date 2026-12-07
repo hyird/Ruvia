@@ -36,7 +36,8 @@ std::size_t http3_stream_output::byte_size() const noexcept {
 namespace {
 
 [[nodiscard]] detail::http3_received_data_ledger& create_checked_credit_ledger(http_connection_role role, const http3_connection_options& options) {
-    if (options.max_concurrent_streams_ == 0 || options.max_stream_output_bytes_ == 0 || options.qpack_max_dtable_capacity_ > (std::numeric_limits<std::size_t>::max)() || options.qpack_blocked_streams_ > (std::numeric_limits<std::size_t>::max)() || !detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
+    constexpr auto max_qpack_setting = (std::min)(quic_varint_max, static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)()));
+    if (options.max_concurrent_streams_ == 0 || options.max_stream_output_bytes_ == 0 || options.max_field_section_size_ > quic_varint_max || options.qpack_max_dtable_capacity_ > max_qpack_setting || options.qpack_blocked_streams_ > max_qpack_setting || !detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
         throw std::invalid_argument("invalid HTTP/3 connection options");
     }
     if (!options.origins_.empty()) {
@@ -237,6 +238,11 @@ http3_transport_status http3_connection::bind_control_streams(http_stream_id con
     if (impl_->control_streams_bound_ || !native_control || !native_encoder || !native_decoder || *native_control == *native_encoder || *native_control == *native_decoder || *native_encoder == *native_decoder) {
         return http3_transport_status::invalid_state;
     }
+    // RFC 9000 §2.1: all three are locally initiated unidirectional streams.
+    const auto local_uni = impl_->role_ == http_connection_role::client ? 2U : 3U;
+    if ((control_stream_id & 3U) != local_uni || (qpack_encoder_stream_id & 3U) != local_uni || (qpack_decoder_stream_id & 3U) != local_uni) {
+        return http3_transport_status::invalid_state;
+    }
     int result = nghttp3_conn_bind_control_stream(impl_->connection_.get(), *native_control);
     if (result == 0) {
         result = nghttp3_conn_bind_qpack_streams(impl_->connection_.get(), *native_encoder, *native_decoder);
@@ -275,8 +281,8 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     impl_->observe_frames(*native_id, bytes);
     const auto result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), fin ? 1 : 0, ts_nanoseconds);
     impl_->rethrow_callback_error();
-    impl_->throw_if_no_memory(static_cast<int>(result));
     if (result < 0) {
+        impl_->throw_if_no_memory(static_cast<int>(result));
         return impl_->fail(static_cast<int>(result));
     }
     // A peer that sent GOAWAY opens no further streams (RFC 9114 §5.2), so a
@@ -320,8 +326,8 @@ http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http
     int fin = 0;
     const auto result = nghttp3_conn_writev_stream(impl_->connection_.get(), &stream_id, &fin, vectors.data(), vectors.size());
     impl_->rethrow_callback_error();
-    impl_->throw_if_no_memory(static_cast<int>(result));
     if (result < 0) {
+        impl_->throw_if_no_memory(static_cast<int>(result));
         return impl_->fail(static_cast<int>(result));
     }
     if (stream_id == -1) {

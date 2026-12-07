@@ -275,7 +275,7 @@ http_content_codecs::encoder_pool_type& http_content_codecs::pool(http_content_c
     throw std::logic_error("identity content coding has no encoder");
 }
 
-http_content_encoder_lease http_content_codecs::acquire_encoder(http_content_coding coding) {
+http_content_encoder_lease http_content_codecs::acquire_encoder(http_content_coding coding) & {
     auto& encoders = pool(coding);
     if (encoders.count_ != 0) {
         return http_content_encoder_lease(*this, std::move(encoders.free_[--encoders.count_]));
@@ -288,8 +288,10 @@ void http_content_codecs::release_encoder(std::unique_ptr<http_content_encoder> 
     if (encoders.count_ < encoders.free_.size()) {
         try {
             encoder->reset();
-            encoders.free_[encoders.count_++] = std::move(encoder);
-            return;
+            // An allocator callback during reset may return another lease.
+            if (encoders.count_ < encoders.free_.size()) {
+                encoders.free_[encoders.count_++] = std::move(encoder);
+            }
         } catch (...) {
             // An encoder that cannot reset is destroyed instead of pooled.
         }
@@ -349,15 +351,16 @@ tl::expected<std::string, http_content_decode_error> decode_http_content(http_co
 }
 
 tl::expected<std::string, http_content_decode_error> decode_http_content(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options) {
-    // Nothing is allocated until a stage produces content, so an oversized
-    // identity body is rejected before any allocation.
+    // Identity stages borrow their input; enforce their limit without copying.
     std::optional<std::string> current;
     for (auto coding = codings.rbegin(); coding != codings.rend(); ++coding) {
-        // identity transforms nothing; only the size limit below applies to it.
+        const std::string_view source_value = current.has_value() ? std::string_view(*current) : input;
         if (*coding == http_content_coding::identity) {
+            if (source_value.size() > options.max_decoded_bytes_) {
+                return tl::unexpected(http_content_decode_error::decoded_size_exceeded);
+            }
             continue;
         }
-        const std::string_view source_value = current.has_value() ? std::string_view(*current) : input;
         auto stage = decode_content_stage(*coding, source_value, options);
         if (!stage) {
             return tl::unexpected(stage.error());

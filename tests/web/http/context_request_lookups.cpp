@@ -1361,9 +1361,9 @@ class invalid_final_response_routes final {
 namespace context_request_lookups_tests {
 
 TEST(Ruvia, server_answers_an_uncommittable_route_response_with_a_closing_error) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     std::exception_ptr failure;

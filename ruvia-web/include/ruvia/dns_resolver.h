@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,7 @@
 #include "ruvia/http_authority.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -131,8 +133,8 @@ using dns_resolve_operation = std::variant<dns_resolve_result, task<dns_resolve_
 // the late result safely.
 class dns_resolver final {
 public:
-    explicit dns_resolver(const worker_ref& worker RUVIA_LIFETIMEBOUND) noexcept :
-        worker_(&worker) {}
+    explicit dns_resolver(const worker_ref& worker RUVIA_LIFETIMEBOUND) noexcept;
+    ~dns_resolver();
     dns_resolver(worker_ref&&) = delete;
     dns_resolver(const worker_ref&&) = delete;
     dns_resolver(const dns_resolver&) = delete;
@@ -146,6 +148,9 @@ public:
         if (stop.stop_requested()) {
             return dns_resolve_result{.error_ = asio::error::operation_aborted};
         }
+        if (timeout.expired()) {
+            return dns_resolve_result{.error_ = asio::error::timed_out};
+        }
         if (const auto address = try_parse_asio_ip_address(std::string_view(host))) {
             return dns_resolve_result{.literal_ = asio::ip::tcp::endpoint(*address, port)};
         }
@@ -158,10 +163,11 @@ public:
 
 private:
     struct query;
+    struct query_state;
     [[nodiscard]] task<dns_resolve_result> resolve_query(std::string host, std::uint16_t port, operation_deadline timeout, stop_token stop);
 
     const worker_ref* worker_;
-    std::optional<stop_source> stop_;
+    std::unique_ptr<query_state> state_;
 };
 
 inline constexpr std::chrono::milliseconds happy_eyeballs_attempt_delay{250};
@@ -239,8 +245,9 @@ struct happy_eyeballs_result final {
 // Closes and joins losing attempts after the first success or on cancellation.
 class happy_eyeballs_dialer final {
 public:
-    happy_eyeballs_dialer(const worker_ref& worker, const asio::ip::tcp::socket::executor_type& executor, const asio::ip::tcp::resolver::results_type& addresses);
+    happy_eyeballs_dialer(const worker_ref& worker RUVIA_LIFETIMEBOUND, const asio::ip::tcp::socket::executor_type& executor, const asio::ip::tcp::resolver::results_type& addresses);
     happy_eyeballs_dialer(worker_ref&&, const asio::ip::tcp::socket::executor_type&, const asio::ip::tcp::resolver::results_type&) = delete;
+    happy_eyeballs_dialer(const worker_ref&&, const asio::ip::tcp::socket::executor_type&, const asio::ip::tcp::resolver::results_type&) = delete;
     ~happy_eyeballs_dialer();
     happy_eyeballs_dialer(const happy_eyeballs_dialer&) = delete;
     happy_eyeballs_dialer& operator=(const happy_eyeballs_dialer&) = delete;
@@ -264,6 +271,7 @@ private:
         bool active_{false};
     };
 
+    [[nodiscard]] task<happy_eyeballs_result> run_race();
     void on_connect(std::size_t index, const std::error_code& error) noexcept;
     void close_active() noexcept;
 
@@ -277,7 +285,9 @@ private:
     std::error_code last_error_;
     bool launch_ready_{false};
     bool cancelled_{false};
+    bool started_{false};
     worker_timer_registration delay_;
+    operation_scope operations_;
 };
 
 }  // namespace ruvia

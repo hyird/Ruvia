@@ -395,7 +395,7 @@ ruvia::task<void> wait_until(const ruvia::worker_ref& worker, predicate_type rea
 // reported.
 template <typename scenario_type>
 void run_with_query_cache(redis_store_peer& redis_peer, const ruvia::db_config& database_config, scenario_type& scenario, std::optional<std::size_t> max_reply_bytes = ruvia::redis_config{}.max_reply_bytes_) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::redis_config redis_config{.host_ = "127.0.0.1", .port_ = redis_peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1};
     redis_config.max_reply_bytes_ = max_reply_bytes;
@@ -450,7 +450,7 @@ TEST(Ruvia, db_query_result_cache_remove_invalidates_repository_result_shapes) {
             {.rows_ = std::vector<std::string>({std::string("delta")})},
             {.rows_ = std::vector<std::string>({std::string("epsilon")})},
         }));
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const ruvia::redis_config redis_config{.host_ = "127.0.0.1", .port_ = redis_peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1};
     auto exercise = [&]() -> ruvia::task<void> {
@@ -537,7 +537,7 @@ TEST(Ruvia, db_query_result_cache_remove_invalidates_repository_result_shapes) {
 TEST(Ruvia, db_query_result_cache_distinguishes_sql_parameter_values) {
     redis_store_peer redis_peer;
     ruvia::test::backend_startup_peer database_peer(ruvia::test::backend_startup_peer::protocol::postgresql, false, ruvia::test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("first")})}, {.rows_ = std::vector<std::string>({std::string("second")})}}));
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const ruvia::redis_config redis_config{.host_ = "127.0.0.1", .port_ = redis_peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1};
     auto exercise = [&]() -> ruvia::task<void> {
@@ -588,7 +588,7 @@ TEST(Ruvia, db_query_result_cache_preserves_empty_and_zero_column_results) {
     empty.append(16, '\0');
     redis_peer.poison_reads(empty);
     ruvia::test::backend_startup_peer database_peer(ruvia::test::backend_startup_peer::protocol::postgresql, false, ruvia::test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>());
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const ruvia::redis_config redis_config{.host_ = "127.0.0.1", .port_ = redis_peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1};
     auto exercise = [&]() -> ruvia::task<void> {
@@ -619,6 +619,18 @@ TEST(Ruvia, db_query_result_cache_preserves_empty_and_zero_column_results) {
                 EXPECT_EQ(rows.size(), 2u);
                 EXPECT_TRUE(rows[0].empty());
                 EXPECT_TRUE(rows[1].empty());
+                for (const bool many : {false, true}) {
+                    try {
+                        if (many) {
+                            (void)co_await query.get_scalars<std::string>();
+                        } else {
+                            (void)co_await query.get_scalar<std::string>();
+                        }
+                        ADD_FAILURE() << "scalar mapping accepted a row without a first column";
+                    } catch (const ruvia::conversion_error& error) {
+                        EXPECT_EQ(error.code(), ruvia::conversion_error::code_type::missing_column);
+                    }
+                }
                 EXPECT_TRUE(empty_rows.empty());
                 EXPECT_TRUE(named_empty_rows.empty());
             } catch (...) {
@@ -654,7 +666,7 @@ TEST(Ruvia, db_query_result_cache_rejects_corrupt_zero_column_entries) {
     corrupt.append(8, '\0');
     redis_peer.poison_reads(std::move(corrupt));
     ruvia::test::backend_startup_peer database_peer(ruvia::test::backend_startup_peer::protocol::postgresql, false, ruvia::test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("fresh")})}}));
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const ruvia::redis_config redis_config{.host_ = "127.0.0.1", .port_ = redis_peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1};
     auto exercise = [&]() -> ruvia::task<void> {
@@ -694,7 +706,7 @@ TEST(Ruvia, db_query_result_cache_rejects_corrupt_zero_column_entries) {
 TEST(Ruvia, db_client_shutdown_cancels_inflight_cache_without_closing_borrowed_redis) {
     redis_store_peer redis_peer;
     ruvia::test::backend_startup_peer database_peer(ruvia::test::backend_startup_peer::protocol::postgresql, false, ruvia::test::backend_startup_peer::after_startup::idle);
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const ruvia::redis_config redis_config{.host_ = "127.0.0.1", .port_ = redis_peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1};
     auto exercise = [&]() -> ruvia::task<void> {
@@ -1010,7 +1022,7 @@ TEST(Ruvia, db_query_result_cache_supports_custom_query_cache_store) {
             {.rows_ = std::vector<std::string>({std::string(128, 'z')})},
             {.rows_ = std::vector<std::string>({std::string("uncached-again")})},
         }));
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     auto store = std::make_shared<query_cache_test::memory_query_cache_store>();
 
@@ -1077,7 +1089,7 @@ TEST(Ruvia, db_query_result_cache_invalidation_drains_pending_writes) {
     for (const bool clear : {false, true}) {
         SCOPED_TRACE(clear ? "clear" : "remove");
         peer_type database_peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"stale"}, .deferred_ = clear}, {.rows_ = {"fresh"}}});
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         auto attachment = ruvia::event_loop_attachment(io);
         auto store = std::make_shared<query_cache_test::memory_query_cache_store>();
         ruvia::db_client database(attachment.loop(), database_peer.config(), store, ruvia::db_cache_config{});
@@ -1139,7 +1151,7 @@ TEST(Ruvia, db_query_result_cache_invalidation_drains_pending_writes) {
 TEST(Ruvia, db_query_result_cache_discarded_invalidation_leaves_existing_fill_intact) {
     using peer_type = ruvia::test::backend_startup_peer;
     peer_type database_peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"first"}, .deferred_ = true}, {.rows_ = {"second"}}});
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     auto store = std::make_shared<query_cache_test::memory_query_cache_store>();
     ruvia::db_client database(attachment.loop(), database_peer.config(), store, ruvia::db_cache_config{});
@@ -1163,7 +1175,7 @@ TEST(Ruvia, db_query_result_cache_discarded_invalidation_leaves_existing_fill_in
 TEST(Ruvia, db_query_result_cache_custom_store_hit_honors_cancellation) {
     using peer_type = ruvia::test::backend_startup_peer;
     peer_type database_peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"first"}}});
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     auto store = std::make_shared<query_cache_test::memory_query_cache_store>();
     ruvia::db_client database(attachment.loop(), database_peer.config(), store, ruvia::db_cache_config{});
@@ -1175,6 +1187,12 @@ TEST(Ruvia, db_query_result_cache_custom_store_hit_honors_cancellation) {
         query_cache_test::read_outcome cancelled;
         co_await query_cache_test::read_many_into(executor.with_options({.stop_token_ = stop.token()}), cancelled);
         EXPECT_EQ(cancelled.error_, ruvia::backend_error_code::cancelled);
+        try {
+            co_await executor.with_options({.stop_token_ = stop.token()}).query_result_cache().remove(std::span<const std::string_view>{});
+            ADD_FAILURE() << "an empty invalidation lost its cancellation";
+        } catch (const ruvia::db_error& error) {
+            EXPECT_EQ(error.code(), ruvia::backend_error_code::cancelled);
+        }
         EXPECT_EQ(co_await read_many(executor), std::vector<std::string>({"first"}));
     });
 }

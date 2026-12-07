@@ -326,7 +326,7 @@ void with_live_redis_repository(exercise_type exercise) {
     ASSERT_EQ(end, port_string.data() + port_string.size());
     ASSERT_NE(port, 0);
 
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     redis_test_worker worker(io);
     ruvia::redis_config config;
     config.host_ = "127.0.0.1";
@@ -376,9 +376,33 @@ void exercise_with_server(redis_test_worker& worker, ruvia::redis_client& client
     return hex;
 }
 
+TEST(Ruvia, redis_connect_requires_ok_for_auth_and_database_selection) {
+    for (const bool authenticate : {false, true}) {
+        redis_command_server server(std::vector<std::string>{":1\r\n"});
+        auto config = make_redis_config(server);
+        if (authenticate) {
+            config.password_ = "test";
+        } else {
+            config.database_ = 1;
+        }
+        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::redis_client client(pool.loop(0), config);
+        pool.start();
+        try {
+            pool.loop(0).submit(client.connect()).take_value().take_value();
+            ADD_FAILURE() << "connection setup accepted an integer instead of OK";
+        } catch (const ruvia::redis_error& error) {
+            EXPECT_EQ(error.code(), ruvia::backend_error_code::protocol_error);
+        }
+        pool.loop(0).submit(client.shutdown()).take_value().take_value();
+        pool.join();
+        server.finish();
+    }
+}
+
 TEST(Ruvia, redis_repository_insert_owns_input_through_async_handoff) {
     redis_command_server server(std::vector<std::string>({std::string(":1\r\n")}));
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     {
         ruvia::redis_client client(worker.loop(), make_redis_config(server));
@@ -421,7 +445,7 @@ TEST(Ruvia, redis_cached_script_owns_source_keys_and_arguments_before_starting) 
     const std::string argument("a\0b", 3);
     for (const bool cached : {true, false}) {
         redis_command_server server(cached ? std::vector<std::string>{":7\r\n"} : std::vector<std::string>{"-NOSCRIPT No matching script.\r\n", ":7\r\n"});
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         redis_test_worker worker(io);
         ruvia::redis_client client(worker.loop(), make_redis_config(server));
         exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
@@ -449,7 +473,7 @@ TEST(Ruvia, redis_cached_script_owns_source_keys_and_arguments_before_starting) 
 
 TEST(Ruvia, redis_cached_script_only_reloads_the_noscript_error_token) {
     redis_command_server server(std::vector<std::string>{"-NOSCRIPTING application error\r\n"});
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     redis_test_worker worker(io);
     ruvia::redis_client client(worker.loop(), make_redis_config(server));
     exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
@@ -468,7 +492,7 @@ TEST(Ruvia, redis_repository_scripts_run_by_digest_and_reload_on_noscript) {
     const std::string noscript("-NOSCRIPT No matching script. Please use EVAL.\r\n");
     for (const bool cached : {true, false}) {
         redis_command_server server(cached ? std::vector<std::string>({std::string(":1\r\n"), std::string(":1\r\n")}) : std::vector<std::string>({std::string(noscript), std::string(":1\r\n"), std::string(noscript), std::string(":1\r\n")}));
-        auto& io_context = ruvia::test::new_test_io_context();
+        decltype(auto) io_context = ruvia::test::new_test_io_context();
         redis_test_worker worker(io_context);
         std::uint64_t inserted = 0;
         std::uint64_t removed = 0;
@@ -686,7 +710,7 @@ TEST(Ruvia, redis_repository_script_reload_shares_the_operation_timeout) {
     // exceeds it. Both commands must have reached the peer before timeout.
     for (const bool remove : {false, true}) {
         redis_command_server server(std::vector<std::string>({std::string("-NOSCRIPT No matching script. Please use EVAL.\r\n"), std::string(":1\r\n")}), 650ms);
-        auto& io_context = test::new_test_io_context();
+        decltype(auto) io_context = test::new_test_io_context();
         redis_test_worker worker(io_context);
         auto config = make_redis_config(server);
         config.command_timeout_ = std::nullopt;
@@ -731,7 +755,7 @@ TEST(Ruvia, redis_repository_find_without_limit_returns_one_default_page) {
     for (const bool paged : {false, true}) {
         // An FT.SEARCH page that reports more matches than it returns.
         redis_command_server server(std::vector<std::string>({std::string("*1\r\n:150\r\n")}));
-        auto& io_context = ruvia::test::new_test_io_context();
+        decltype(auto) io_context = ruvia::test::new_test_io_context();
         redis_test_worker worker(io_context);
         std::optional<std::size_t> returned_rows;
         {
@@ -758,7 +782,7 @@ TEST(Ruvia, redis_repository_find_without_limit_returns_one_default_page) {
 TEST(Ruvia, redis_repository_search_consumes_expired_documents_without_truncation) {
     const std::string reply("*3\r\n:1\r\n$7\r\nusers:1\r\n$-1\r\n");
     redis_command_server server(std::vector<std::string>({std::string(reply), std::string(reply), std::string(reply)}));
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     {
         ruvia::redis_client client(worker.loop(), make_redis_config(server));
@@ -779,7 +803,7 @@ TEST(Ruvia, redis_repository_search_consumes_expired_documents_without_truncatio
 }
 
 TEST(Ruvia, redis_repository_pre_cancelled_operations_report_cancellation) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     ruvia::test::with_connected_redis_client(worker.attachment(), {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
         const auto executor = client.redis();
@@ -806,7 +830,7 @@ TEST(Ruvia, redis_repository_pre_cancelled_operations_report_cancellation) {
 }
 
 TEST(Ruvia, redis_repository_input_may_die_before_a_cancelled_await) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     ruvia::test::with_connected_redis_client(worker.attachment(), {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
         const auto executor = client.redis();
@@ -837,7 +861,7 @@ TEST(Ruvia, redis_repository_input_may_die_before_a_cancelled_await) {
 
 TEST(Ruvia, redis_repository_inflight_operation_observes_cancellation) {
     redis_command_server server(redis_command_server::stalled_tag{});
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     auto config = make_redis_config(server);
     config.command_timeout_ = std::nullopt;
@@ -880,7 +904,7 @@ TEST(Ruvia, redis_repository_inflight_operation_observes_cancellation) {
 }
 
 TEST(Ruvia, redis_repository_rejects_invalid_input_before_io) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     ruvia::test::with_connected_redis_client(worker.attachment(), {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
         const auto repository = client.redis().repository<test_redis_user>(test_redis_user_mapping());
@@ -2810,7 +2834,7 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
     const auto signed_mapping = ruvia::redis_search_mapping::create<test_redis_signed_pk_user>({.indexes_ = {{.column_ = "id", .kind_ = ruvia::redis_index_kind::numeric}}});
 
     {
-        auto& io_context = ruvia::test::new_test_io_context();
+        decltype(auto) io_context = ruvia::test::new_test_io_context();
         redis_test_worker worker(io_context);
         ruvia::test::with_connected_redis_client(worker.attachment(), {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
             const auto text_repo = client.redis().repository<test_redis_user>(test_redis_user_mapping());
@@ -2888,7 +2912,7 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
 
     {
         redis_command_server server(std::vector<std::string>{":1\r\n", ":1\r\n", ":1234\r\n", ":1\r\n"});
-        auto& io_context = ruvia::test::new_test_io_context();
+        decltype(auto) io_context = ruvia::test::new_test_io_context();
         redis_test_worker worker(io_context);
         {
             ruvia::redis_client client(worker.loop(), make_redis_config(server));
@@ -2926,7 +2950,7 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
 
     {
         redis_command_server server(std::vector<std::string>{":1\r\n", ":1\r\n"});
-        auto& io_context = ruvia::test::new_test_io_context();
+        decltype(auto) io_context = ruvia::test::new_test_io_context();
         redis_test_worker worker(io_context);
         {
             ruvia::redis_client client(worker.loop(), make_redis_config(server));

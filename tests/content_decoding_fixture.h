@@ -70,44 +70,48 @@ using ruvia::protocol_byte_limit;
 
 inline constexpr std::size_t decoded_body_limit = 16 * 1024 * 1024;
 
-inline std::string zlib_deflate_compress(std::string_view wire_bytes) {
+inline std::string deflate_test_bytes(std::string_view wire_bytes, int window_bits) {
+    if (!std::in_range<uInt>(wire_bytes.size())) {
+        throw std::length_error("test input exceeds zlib's single-buffer limit");
+    }
     z_stream stream{};
-    if (deflateInit(&stream, Z_BEST_COMPRESSION) != Z_OK) {
-        return {};
+    const auto initialized = deflateInit2(&stream, Z_BEST_COMPRESSION, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY);
+    if (initialized == Z_MEM_ERROR) {
+        throw std::bad_alloc();
     }
-    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(wire_bytes.data()));
-    stream.avail_in = static_cast<uInt>(wire_bytes.size());
-    std::string output(wire_bytes.size() + 256, '\0');
-    stream.next_out = reinterpret_cast<Bytef*>(output.data());
-    stream.avail_out = static_cast<uInt>(output.size());
-    const int status = deflate(&stream, Z_FINISH);
-    const auto written = stream.total_out;
-    deflateEnd(&stream);
-    if (status != Z_STREAM_END) {
-        return {};
+    if (initialized != Z_OK) {
+        throw std::runtime_error("cannot initialize test compressor");
     }
-    output.resize(written);
-    return output;
-}
-
-inline std::string gzip_compress(std::string_view wire_bytes) {
-    z_stream stream{};
-    if (deflateInit2(&stream, Z_BEST_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
-        return {};
-    }
+    struct end_stream final {
+        z_stream& stream_;
+        ~end_stream() {
+            (void)deflateEnd(&stream_);
+        }
+    } guard{stream};
     stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(wire_bytes.data()));
     stream.avail_in = static_cast<uInt>(wire_bytes.size());
     std::string out;
-    std::array<char, 16384> buffer{};
-    int status = Z_OK;
-    do {
+    std::array<char, 16384> buffer;
+    for (;;) {
         stream.next_out = reinterpret_cast<Bytef*>(buffer.data());
         stream.avail_out = static_cast<uInt>(buffer.size());
-        status = deflate(&stream, Z_FINISH);
+        const auto status = deflate(&stream, Z_FINISH);
+        if (status != Z_OK && status != Z_STREAM_END) {
+            throw std::runtime_error("cannot compress test input");
+        }
         out.append(buffer.data(), buffer.size() - stream.avail_out);
-    } while (status == Z_OK);
-    (void)deflateEnd(&stream);
-    return out;
+        if (status == Z_STREAM_END) {
+            return out;
+        }
+    }
+}
+
+inline std::string zlib_deflate_compress(std::string_view wire_bytes) {
+    return deflate_test_bytes(wire_bytes, 15);
+}
+
+inline std::string gzip_compress(std::string_view wire_bytes) {
+    return deflate_test_bytes(wire_bytes, 15 + 16);
 }
 
 struct transfer_decode_observation final {

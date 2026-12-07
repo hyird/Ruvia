@@ -18,6 +18,7 @@
 #include <system_error>
 #include <utility>
 
+#include "credentials.h"
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
@@ -402,7 +403,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> signed_cookies(ruvia::context& c) {
-        static constexpr std::string_view secret = "surface-signing-secret";
+        const auto secret = example::signing_key();
         const std::array cookies_value{ruvia::set_cookie_options{.name_ = "signed-session", .value_ = "signed-value", .secret_ = secret}};
         const auto verified = c.request().signed_cookie({.name_ = "signed-session", .secret_ = secret});
         const auto absent = c.request().signed_cookie({.name_ = "absent", .secret_ = secret});
@@ -444,6 +445,7 @@ private:
 
 int main() {
     try {
+        (void)example::signing_key();
         ruvia::app().listen({.address_ = "0.0.0.0", .http_ = 8088}).workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).on_not_found(&surface_not_found).run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';

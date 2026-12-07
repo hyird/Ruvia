@@ -21,7 +21,7 @@
 // caller's own sockets: framing, masking, the close handshake and teardown
 // need no server route or HTTP client.
 TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
     asio::ip::tcp::socket client_socket(io);

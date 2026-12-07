@@ -244,8 +244,8 @@ constexpr unsigned close_opcode = 0x8;
 }
 
 TEST(Ruvia, tunnel_idle_timeout_aborts_a_tunnel_without_traffic) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, streaming_bounds_config());
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(streaming_bounds_config());
     raw_client client(io, server.endpoint());
     client.send("CONNECT idle-tunnel.test:443 HTTP/1.1\r\nHost: idle-tunnel.test:443\r\n\r\n");
     const auto head = client.read_head();
@@ -267,8 +267,8 @@ TEST(Ruvia, tunnel_idle_timeout_aborts_a_tunnel_without_traffic) {
 }
 
 TEST(Ruvia, websocket_idle_timeout_aborts_a_session_without_traffic) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, streaming_bounds_config());
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(streaming_bounds_config());
     raw_client client(io, server.endpoint());
     EXPECT_TRUE(open_websocket(client, "/idle-websocket"));
     const auto start = std::chrono::steady_clock::now();
@@ -289,8 +289,8 @@ TEST(Ruvia, websocket_idle_timeout_aborts_a_session_without_traffic) {
 }
 
 TEST(Ruvia, websocket_message_completion_timeout_is_not_extended_by_pongs_or_fragments) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, streaming_bounds_config());
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(streaming_bounds_config());
     raw_client client(io, server.endpoint());
     EXPECT_TRUE(open_websocket(client, "/slow-message"));
     const auto start = std::chrono::steady_clock::now();
@@ -321,8 +321,8 @@ TEST(Ruvia, websocket_message_completion_timeout_is_not_extended_by_pongs_or_fra
 }
 
 TEST(Ruvia, websocket_reassembly_counts_against_the_connection_inbound_budget) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, streaming_bounds_config());
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(streaming_bounds_config());
     raw_client client(io, server.endpoint());
     EXPECT_TRUE(open_websocket(client, "/budget-websocket"));
     const std::string fragment(fragment_size, 'f');

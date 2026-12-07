@@ -14,6 +14,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_server.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket_connection.h"
@@ -27,13 +28,15 @@ public:
     worker_codecs(const worker_codecs&) = delete;
     worker_codecs& operator=(const worker_codecs&) = delete;
 
-    [[nodiscard]] http_content_encoder_lease acquire_encoder(http_content_coding coding) {
+    [[nodiscard]] http_content_encoder_lease acquire_encoder(http_content_coding coding) & RUVIA_LIFETIMEBOUND {
         return content_codecs_.acquire_encoder(coding);
     }
+    http_content_encoder_lease acquire_encoder(http_content_coding) && = delete;
 
-    [[nodiscard]] websocket_deflate_codecs& websocket_deflate() noexcept {
+    [[nodiscard]] websocket_deflate_codecs& websocket_deflate() & noexcept RUVIA_LIFETIMEBOUND {
         return websocket_deflate_;
     }
+    websocket_deflate_codecs& websocket_deflate() && = delete;
 
 private:
     http_content_codecs content_codecs_;

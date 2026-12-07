@@ -26,6 +26,7 @@
 #include <asio/io_context.hpp>
 
 #include "event_loop_state.h"
+#include "join_dependency.h"
 #include "runtime_thread.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/failure_report.h"
@@ -146,6 +147,9 @@ public:
     [[nodiscard]] bool record_failure(std::exception_ptr failure, bool observed) noexcept {
         {
             const std::lock_guard lock(mutex_);
+            if (group_ != nullptr && group_->failure_admission_closed_.load(std::memory_order_acquire)) {
+                return false;
+            }
             if (!failure_.record(failure, observed)) {
                 return false;
             }
@@ -348,6 +352,7 @@ public:
             phase_changed_.wait(lock, resolved);
         }
         if (const auto failure = failure_.observe()) {
+            lock.unlock();
             std::rethrow_exception(failure);
         }
         return phase == phase_type::reached;
@@ -533,6 +538,9 @@ public:
         }
         if (dispatcher_->notifying_shutdown_on_current_thread()) {
             throw std::logic_error("cannot join a worker runtime while notifying its shutdown observers");
+        }
+        if (detail::join_dependency<detail::worker_dispatcher>::contains(*dispatcher_)) {
+            throw std::logic_error("cannot join a worker runtime while posting to it");
         }
         request_stop();
         detail::runtime_thread joining_thread;
@@ -851,9 +859,10 @@ bool worker_stop_chain::post_control(move_only_function<void()> control) noexcep
     return true;
 }
 
-void worker_stop_chain::post_counted_control(move_only_function<void()> control) noexcept {
+void worker_stop_chain::post_counted_control(move_only_function<void()>&& control) noexcept {
     // Both guard releases wait for the count, so the context keeps running
     // until the control is queued.
+    const join_dependency reservation(dispatcher_);
     dispatcher_.defer_or_terminate(std::move(control));
     // Notified under the mutex: a released guard lets finalize_ destroy the
     // chain as soon as the waiter reacquires it.

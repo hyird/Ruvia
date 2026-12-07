@@ -1046,11 +1046,10 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
     }
     bool should_initialize = false;
     {
+        std::vector<listener_socket_group> grown;
         std::unique_lock<std::mutex> lock(bind_mutex_);
-        while (listener_sockets_.size() <= listener_index) {
+        if (listener_sockets_.size() <= listener_index) {
             lock.unlock();
-            std::vector<listener_socket_group> grown;
-            std::vector<listener_socket_group> retired_groups;
             grown.resize(listener_index + 1);
             lock.lock();
             if (listener_sockets_.size() < grown.size()) {
@@ -1058,11 +1057,7 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
                     grown[i].fds_.swap(listener_sockets_[i].fds_);
                     grown[i].initializing_ = listener_sockets_[i].initializing_;
                 }
-                retired_groups.swap(listener_sockets_);
                 listener_sockets_.swap(grown);
-                lock.unlock();
-                // Destroy retired_groups and empty grown outside bind_mutex_.
-                lock.lock();
             }
         }
         auto& group = listener_sockets_[listener_index];

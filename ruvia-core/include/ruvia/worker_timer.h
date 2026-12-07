@@ -74,22 +74,21 @@ public:
     worker_timer_registration& operator=(worker_timer_registration&&) = delete;
 
     // Schedules this registration on `worker`, which must outlive it;
-    // destruction unregisters without a late callback. Shutdown is a normal
+    // destruction quietly cancels a still-pending timer. Shutdown is a normal
     // state, not a failure: once that worker's timer queue has stopped (even
     // while the completion is being moved in), returns false, stores nothing,
     // never invokes the completion, and leaves the registration unbound -- the
-    // same terminal point stop_timers() reaches for a pending timer by
-    // delivers worker_timer_status::cancelled. Rescheduling a still-pending
-    // registration throws std::logic_error; an empty worker_ref throws
-    // std::invalid_argument.
+    // corresponding pending timers receive worker_timer_status::cancelled.
+    // Rescheduling a still-pending registration throws std::logic_error;
+    // an empty worker_ref throws std::invalid_argument.
     [[nodiscard]] bool schedule(const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status)> completion) &;
     bool schedule(const worker_ref&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) && = delete;
     bool schedule(worker_ref&&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) & = delete;
     bool schedule(const worker_ref&&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) & = delete;
 
-    // Removes the registration without delivering its completion: the owner
-    // that cancels has stopped observing the outcome (a finished operation,
-    // a re-arm, setup rollback). Destruction does the same.
+    // Suppresses a completion not yet claimed by the worker. Remote quiet
+    // cancellation is not a barrier for an already claimed callback: any
+    // borrowed captures must outlive it. Destruction does the same.
     void cancel() noexcept;
     // Removes the registration and delivers worker_timer_status::cancelled,
     // for a completion that must run to resume or release its waiter. On the

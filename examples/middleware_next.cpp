@@ -1,12 +1,13 @@
 // Middleware continuation, response decoration, and early responses.
 // Run ruvia_example_middleware_next on port 8089.
 // curl -i http://127.0.0.1:8089/middleware-next
-// /middleware-next/protected returns 401 unless X-Demo-Key: example is present.
+// /middleware-next/protected requires X-Demo-Key matching RUVIA_DEMO_KEY.
 
 #include <array>
 #include <exception>
 #include <iostream>
 
+#include "credentials.h"
 #include "ruvia/app.h"
 #include "ruvia/controller.h"
 #include "ruvia/middleware.h"
@@ -25,7 +26,7 @@ public:
 class require_demo_key final {
 public:
     ruvia::task<void> invoke(ruvia::context& context_value, ruvia::next& next_value) {
-        if (context_value.request().header("X-Demo-Key") != "example") {
+        if (!token_.matches(context_value.request().unique_header("X-Demo-Key"))) {
             // An early response skips this branch. Outer middleware still
             // resumes after its own awaited next(). A 401 must carry a
             // challenge (RFC 9110 15.5.2); this demo's credential is the
@@ -37,6 +38,9 @@ public:
         }
         co_await next_value();
     }
+
+private:
+    example::header_token token_{"RUVIA_DEMO_KEY"};
 };
 
 class middleware_next_controller final {
@@ -56,7 +60,7 @@ private:
 
 int main() {
     try {
-        ruvia::app().listen({.address_ = "0.0.0.0", .http_ = 8089}).workers({.worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
+        ruvia::app().listen({.address_ = "127.0.0.1", .http_ = 8089}).workers({.worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

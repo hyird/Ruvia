@@ -109,10 +109,9 @@ public:
     [[nodiscard]] bool is_current() const noexcept;
     [[nodiscard]] worker_id_type id() const noexcept;
 
-    // The blocking pool the worker's event loop uses, or null (always null for
-    // an empty worker_ref); run_blocking() on a worker without one reports
-    // blocking_status::unavailable. The pool's owner keeps it alive for at
-    // least the worker's lifetime.
+    // Borrows the active worker's blocking pool, or null if none is bound or
+    // the endpoint is empty or detached. The pointer does not extend the pool's
+    // lifetime; a caller on another thread must synchronize with retirement.
     [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept;
 
     // Links `owner->*registration` into the worker's shutdown registry, so the

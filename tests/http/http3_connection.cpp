@@ -1344,6 +1344,21 @@ TEST(Ruvia, http3_datagram_truncated_prefix_and_disabled_setting_are_connection_
     EXPECT_TRUE(disabled.read_datagram(http3_bytes(wire)).status_ == ruvia::http3_transport_status::protocol_error);
 }
 
+TEST(Ruvia, http3_control_bind_rejects_wrong_stream_classes_without_consuming_the_binding) {
+    auto client = ruvia::http3_connection::client({});
+    EXPECT_EQ(client.bind_control_streams(0, 6, 10), ruvia::http3_transport_status::invalid_state);
+    EXPECT_EQ(client.bind_control_streams(2, 7, 10), ruvia::http3_transport_status::invalid_state);
+    EXPECT_EQ(client.bind_control_streams(2, 6, 11), ruvia::http3_transport_status::invalid_state);
+    EXPECT_EQ(client.bind_control_streams(2, 6, 10), ruvia::http3_transport_status::accepted);
+}
+
+TEST(Ruvia, http3_rejects_settings_that_do_not_fit_a_wire_integer) {
+    constexpr auto too_large = std::uint64_t{1} << 62;
+    EXPECT_THROW((void)ruvia::http3_connection::server({.max_field_section_size_ = too_large}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http3_connection::server({.qpack_max_dtable_capacity_ = too_large}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http3_connection::server({.qpack_blocked_streams_ = too_large}), std::invalid_argument);
+}
+
 TEST(Ruvia, http3_origin_frame_advertises_initial_and_dynamic_origins) {
     constexpr std::array<std::string_view, 2> initial_origins{
         "https://example.test",
@@ -3778,7 +3793,7 @@ bool quic_test_get_new_cid(ruvia::quic_cid& cid, ruvia::http3_quic_stateless_res
 
 }  // namespace
 
-TEST(Ruvia, http3_quic_connection_validates_timeout_bounds) {
+TEST(Ruvia, http3_quic_connection_validates_transport_options) {
     using namespace std::chrono_literals;
     constexpr std::array<std::byte, 8> cid_a{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}, std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8}};
     constexpr std::array<std::byte, 8> cid_b{std::byte{9}, std::byte{10}, std::byte{11}, std::byte{12}, std::byte{13}, std::byte{14}, std::byte{15}, std::byte{16}};
@@ -3802,8 +3817,24 @@ TEST(Ruvia, http3_quic_connection_validates_timeout_bounds) {
         .handshake_timeout_ = 0ns,
         .idle_timeout_ = 0ns,
     };
-    const auto valid_client_conn = ruvia::http3_quic_connection::client(valid_client);
+    auto valid_client_conn = ruvia::http3_quic_connection::client(valid_client);
     EXPECT_FALSE(valid_client_conn.handshake_completed());
+    EXPECT_EQ(valid_client_conn.receive_datagram(client_path, 256, {}, valid_client.initial_timestamp_).status_, ruvia::http3_quic_status::invalid_state);
+
+    auto bad_transport = valid_client;
+    for (const auto size : {1199U, 65528U}) {
+        bad_transport.max_udp_payload_size_ = size;
+        EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad_transport), std::invalid_argument);
+    }
+    bad_transport = valid_client;
+    bad_transport.initial_max_streams_uni_ = (std::uint64_t{1} << 60) + 1;
+    EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad_transport), std::invalid_argument);
+    bad_transport = valid_client;
+    bad_transport.initial_max_data_ = std::uint64_t{1} << 62;
+    EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad_transport), std::invalid_argument);
+    bad_transport = valid_client;
+    bad_transport.configure_crypto_callbacks_ = install_quic_test_server_crypto;
+    EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad_transport), std::invalid_argument);
 
     auto bad_client_handshake = valid_client;
     bad_client_handshake.handshake_timeout_ = -1ns;

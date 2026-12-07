@@ -37,7 +37,7 @@
 #include "worker_task_fixture.h"
 namespace http2_websocket_client_tests {
 void exercise_client(bool reset_peer, bool secure = false) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::optional<ruvia::test::tls_identity> identity;
@@ -225,7 +225,7 @@ enum class closing_peer : std::uint8_t { clean_release,
     end_without_close };
 
 void exercise_closing_peer(closing_peer behavior) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -394,7 +394,7 @@ enum class handshake_end : std::uint8_t { close_on_data,
 // orderly close), or 200 HEADERS that themselves carry END_STREAM. It then
 // waits for the client connection to retire after shutdown.
 void exercise_handshake_end(handshake_end mode) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -563,7 +563,7 @@ TEST(Ruvia, http2_websocket_close_handshake_timeout_sends_end_stream_before_goaw
 }
 
 TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_streams) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     const auto loop = attachment.loop();

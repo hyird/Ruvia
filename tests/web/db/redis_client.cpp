@@ -127,7 +127,7 @@ TEST(Ruvia, redis_block_wait_saturates_before_narrowing_and_rounds_up) {
 
 TEST(Ruvia, redis_timeout_config_rejects_non_positive_inputs) {
     using namespace std::chrono_literals;
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     for (const auto field : {&ruvia::redis_config::connect_timeout_, &ruvia::redis_config::command_timeout_, &ruvia::redis_config::acquire_timeout_, &ruvia::redis_config::subscription_ping_interval_}) {
         ruvia::redis_config config{.tls_ = {.mode_ = ruvia::client_tls_mode::disabled}};
@@ -141,7 +141,7 @@ TEST(Ruvia, redis_timeout_config_rejects_non_positive_inputs) {
 }
 
 TEST(Ruvia, redis_blocking_commands_ignore_the_ordinary_pool_timeout_and_honor_operation_cancellation) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     ruvia::redis_config config;
     config.command_timeout_ = std::chrono::milliseconds(1);
@@ -260,7 +260,7 @@ void with_live_redis_commands(exercise_type exercise) {
     ASSERT_EQ(end, port_string.data() + port_string.size());
     ASSERT_NE(port, 0);
 
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io);
     ruvia::redis_config config;
     config.port_ = port;
@@ -1361,7 +1361,7 @@ ruvia::task<void> stop_unless_done(const ruvia::worker_ref& worker, ruvia::stop_
 
 void check_request_cancellation_with_user_token(bool pipeline) {
     using namespace std::chrono_literals;
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io_context);
     ruvia::test::tcp_port_reservation port(io_context);
     ruvia::test::with_connected_redis_client(attachment, {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
@@ -1434,7 +1434,7 @@ TEST(Ruvia, redis_pipeline_with_a_user_token_keeps_request_cancellation) {
 }
 
 TEST(Ruvia, redis_stream_read_options_route_claim_as_blocking_and_reject_unknown_options) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     ruvia::test::with_connected_redis_client(worker, {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
         auto redis = client.redis();
@@ -1468,7 +1468,7 @@ TEST(Ruvia, redis_stream_read_options_route_claim_as_blocking_and_reject_unknown
 }
 
 TEST(Ruvia, redis_batch_builders_own_cold_payload_and_reject_reuse) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     ruvia::test::with_connected_redis_client(worker, {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
         auto executor = client.redis();
@@ -1571,7 +1571,7 @@ TEST(Ruvia, redis_set_expiration_cannot_represent_conflicting_modes) {
 }
 
 TEST(Ruvia, redis_expire_rejects_non_positive_ttl_before_io) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     ruvia::test::with_connected_redis_client(worker, {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
         auto redis = client.redis();
@@ -1596,7 +1596,7 @@ TEST(Ruvia, redis_expire_rejects_non_positive_ttl_before_io) {
 }
 
 TEST(Ruvia, redis_multi_key_commands_reject_empty_key_spans_before_io) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     ruvia::test::with_connected_redis_client(worker, {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
         auto redis = client.redis();
@@ -1731,7 +1731,7 @@ void check_redis_result_moves(const result_type& original, const result_type& se
 }
 
 TEST(Ruvia, redis_raw_stream_reads_accept_size_limits_and_reordered_group) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     const std::string stream_reply = "*1\r\n*2\r\n$6\r\nstream\r\n*1\r\n*2\r\n$3\r\n1-0\r\n*2\r\n$5\r\nfield\r\n$5\r\nvalue\r\n";
     scripted_redis_peer peer({stream_reply, stream_reply, "+PONG\r\n"});
@@ -1766,7 +1766,7 @@ TEST(Ruvia, redis_raw_stream_reads_accept_size_limits_and_reordered_group) {
 
 TEST(Ruvia, redis_rejected_multi_does_not_send_transaction_body) {
     using namespace std::chrono_literals;
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     scripted_redis_peer peer({"-NOPERM MULTI is not permitted\r\n", "+OK\r\n", "-ERR EXEC without MULTI\r\n"});
     ruvia::redis_config config{.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .command_timeout_ = 2s};
@@ -1789,7 +1789,7 @@ TEST(Ruvia, redis_rejected_multi_does_not_send_transaction_body) {
 }
 
 TEST(Ruvia, redis_typed_commands_preserve_arguments_across_direct_pipeline_and_transaction) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     const std::vector<std::string> command_replies({std::string(":1\r\n"), std::string(":2\r\n"), std::string("*1\r\n$5\r\nentry\r\n"), std::string(":1\r\n"), std::string("*1\r\n$6\r\nmember\r\n")});
     auto replies = decltype(command_replies)(command_replies);
@@ -1861,7 +1861,7 @@ TEST(Ruvia, redis_typed_commands_preserve_arguments_across_direct_pipeline_and_t
 // Batches carry the whole typed command table, not a hand-picked subset: these
 // commands once existed only on the executor.
 TEST(Ruvia, redis_batches_queue_the_full_typed_command_table) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     const std::vector<std::string> command_replies({std::string("*2\r\n$1\r\nv\r\n$-1\r\n"), std::string(":1\r\n"), std::string("*1\r\n$1\r\nf\r\n"), std::string("$1\r\nx\r\n")});
     auto replies = decltype(command_replies)(command_replies);
@@ -1923,7 +1923,7 @@ TEST(Ruvia, redis_pipeline_and_transaction_preserve_nil_empty_and_error_reply_sl
     wire.push_back(std::move(executed));
     wire.emplace_back("$1\r\n2\r\n");
 
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     scripted_redis_peer peer(std::move(wire));
     ruvia::redis_client client(worker.loop(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
@@ -1957,7 +1957,7 @@ TEST(Ruvia, redis_pipeline_and_transaction_preserve_nil_empty_and_error_reply_sl
 }
 
 TEST(Ruvia, redis_sorted_set_replies_and_arguments_round_trip_infinite_scores) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     scripted_redis_peer peer(std::vector<std::string>({
         std::string(":1\r\n"),
@@ -2024,7 +2024,7 @@ TEST(Ruvia, redis_composite_results_own_nested_storage_across_moves) {
     const auto bulk_field = redis_bulk_reply(field_name);
     const auto bulk_value = redis_bulk_reply(field_value);
     const auto group_reply = "*2\r\n*2\r\n" + redis_bulk_reply(stream_name) + std::string("*2\r\n*2\r\n$3\r\n1-0\r\n*2\r\n") + bulk_field + bulk_value + "*2\r\n$3\r\n2-0\r\n$-1\r\n*2\r\n$4\r\nseed\r\n*1\r\n*2\r\n$3\r\n3-0\r\n*0\r\n";
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     scripted_redis_peer peer(std::vector<std::string>({
         std::string("*2\r\n*1\r\n") + bulk_value + ":42\r\n",
@@ -2156,7 +2156,7 @@ TEST(Ruvia, redis_string_array_replies_reject_nil_elements) {
     // LRANGE positions and set members are never nil; dropping one would
     // silently shorten or shift the result.
     scripted_redis_peer peer(std::vector<std::string>({std::string("*3\r\n$1\r\na\r\n$-1\r\n$1\r\nc\r\n"), std::string("*1\r\n$-1\r\n"), std::string("*2\r\n$1\r\n0\r\n*1\r\n$-1\r\n"), std::string("$1\r\nv\r\n")}));
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io);
     ruvia::redis_client client(worker.loop(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
     ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
@@ -2184,7 +2184,7 @@ TEST(Ruvia, redis_set_result_copy_and_assignment_preserve_previous_value) {
     std::string text(4096, 'v');
     text[17] = '\0';
     scripted_redis_peer peer(std::vector<std::string>{redis_bulk_reply(text), "$0\r\n\r\n", "$-1\r\n"});
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io);
     ruvia::redis_client client(worker.loop(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
     ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
@@ -2249,7 +2249,7 @@ TEST(Ruvia, redis_typed_replies_retain_binary_payloads_and_recover_from_invalid_
         return array({array({bulk_key, array({array({redis_bulk_reply("1-0"), values})})})});
     };
     scripted_redis_peer peer(std::vector<std::string>({std::string(bulk_payload), std::string(bulk_payload), std::string(bulk_payload), std::string(array({bulk_payload, "$-1\r\n", "$0\r\n\r\n"})), std::string(array({bulk_payload, bulk_key})), std::string(fields), std::string(scored), std::string(scan(array({bulk_key, bulk_payload}))), std::string(scan(fields)), std::string(scan(scored)), std::string(stream(fields)), std::string(array({bulk_payload, ":1\r\n"})), std::string(scan(array({bulk_key}))), std::string(stream(array({bulk_key}))), std::string(bulk_payload), std::string(":1\r\n"), std::string("$-1\r\n")}));
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io);
     ruvia::redis_client client(worker.loop(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
     ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
@@ -2341,7 +2341,7 @@ TEST(Ruvia, redis_resp_values_preserve_mixed_nested_array_across_reads) {
         "*3\r\n" + redis_bulk_reply(payload) + "*4\r\n$-1\r\n" + redis_bulk_reply(binary) + ":-9223372036854775808\r\n*0\r\n$0\r\n\r\n",
         "+PONG\r\n",
     });
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io);
     ruvia::redis_client client(worker.loop(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
     std::optional<ruvia::redis_value> retained;
@@ -3322,7 +3322,7 @@ TEST(Ruvia, redis_subscription_idle_probe_relies_on_an_unanswered_command) {
 }
 
 TEST(Ruvia, redis_owned_results_outlive_client_retirement_and_destruction) {
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     const std::string expected(256, 'v');
     redis_client_test::scripted_redis_peer peer({redis_client_test::redis_bulk_reply(expected)});
@@ -3351,7 +3351,7 @@ ruvia::task<void> verify_tls_connect_defers_credential_io(ruvia::redis_client& c
 }
 
 TEST(Ruvia, redis_client_tls_constructor_defers_credential_io_until_connect) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(io);
     ruvia::test::tls_identity identity("localhost");
     ruvia::redis_config config{.host_ = "127.0.0.1", .port_ = 6379};
@@ -3629,7 +3629,7 @@ TEST(Ruvia, redis_result_types_support_zero_copy_take_and_reject_initializer_lis
     static_assert(!redis_executor_allows_xread_init_list<ruvia::redis_executor>);
     static_assert(!redis_executor_allows_xread_group_init_list<ruvia::redis_executor>);
 
-    auto& io_context = ruvia::test::new_test_io_context();
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io_context);
     const std::string expected_str(256, 'v');
     const std::string expected_err(160, 'e');
@@ -3804,7 +3804,7 @@ TEST(Ruvia, redis_executor_xread_and_info_encode_decode_and_route_blocking_pool)
         std::thread thread_;
     };
 
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io);
     two_pool_redis_peer peer(
         {
@@ -4054,7 +4054,7 @@ TEST(Ruvia, redis_pool_shared_auto_pipelining_coalesces_concurrent_commands_and_
         std::thread thread_;
     };
 
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io);
     batch_wave_redis_peer peer(4);
     ruvia::redis_client client(worker.loop(), {
@@ -4099,7 +4099,7 @@ TEST(Ruvia, redis_pool_shared_auto_pipelining_coalesces_concurrent_commands_and_
 TEST(Ruvia, redis_batch_exec_as_and_exec_each_decode_typed_replies_and_validate_before_consume) {
     using namespace std::chrono_literals;
 
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto worker = ruvia::event_loop_attachment(io);
     redis_client_test::scripted_redis_peer peer({
         "+PONG\r\n",

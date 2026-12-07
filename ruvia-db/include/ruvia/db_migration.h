@@ -160,8 +160,8 @@ public:
 
     // Startup bridge for the host thread: runs the migrations on a short-lived
     // one-loop event_loop_pool, whose blocking pool looks a DNS host up, joins
-    // it and returns the report or rethrows the run's failure. Never call it
-    // from an event-loop worker.
+    // it and returns the report or rethrows the run's failure. On an event-loop
+    // worker it throws std::logic_error before starting another pool.
     static db_migration_report run(const db_config& config, std::span<const db_migration> migrations, const db_migrator_options& options = {}, operation_options operation = {});
 
 private:

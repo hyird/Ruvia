@@ -315,14 +315,14 @@ using udp_tunnel_test::udp_observation;
 
 TEST(Ruvia, http1_udp_tunnel_capsules_echo_preserve_siblings_and_owned_lifetime) {
     using namespace udp_tunnel_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     const auto& observation = udp_observation;
     observation->eof_ = false;
     observation->read_overlap_rejected_ = false;
     observation->write_overlap_rejected_ = false;
     observation->capsule_bound_rejected_ = false;
     observation->failed_ = false;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     {
         auto tunnel = open_udp_tunnel(io, server.endpoint(), "/.well-known/masque/udp/target.test/53/");
         EXPECT_TRUE(tunnel.head_.starts_with("HTTP/1.1 101 "));
@@ -358,8 +358,8 @@ TEST(Ruvia, http1_udp_tunnel_capsules_echo_preserve_siblings_and_owned_lifetime)
 // are refused before any tunnel route can capture them, and a path with no
 // connect-udp route serves its GET route with the Upgrade ignored (RFC 9110 §7.8).
 TEST(Ruvia, http1_udp_tunnel_upgrade_routes_only_normalized_tunnel_paths) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     udp_observation->dynamic_invoked_ = false;
     const auto exchange = [&](std::string_view path) {
         asio::ip::tcp::socket client(io);
@@ -408,8 +408,8 @@ TEST(Ruvia, http1_udp_tunnel_upgrade_routes_only_normalized_tunnel_paths) {
 // 100 (Continue) before the 101 (Switching Protocols), for a CONNECT-UDP
 // upgrade exactly as for a WebSocket one, even though no content follows.
 TEST(Ruvia, http1_udp_tunnel_upgrade_with_continue_expectation_sends_100_before_101) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     constexpr std::string_view request =
@@ -430,8 +430,8 @@ TEST(Ruvia, http1_udp_tunnel_upgrade_with_continue_expectation_sends_100_before_
 
 TEST(Ruvia, server_capsule_and_udp_results_outlive_unread_input_and_connections) {
     using namespace udp_tunnel_test;
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     for (const bool capsule : {true, false}) {
         {
             auto tunnel = open_udp_tunnel(io, server.endpoint(), capsule ? "/.well-known/masque/udp/retained-capsule.test/53/" : "/.well-known/masque/udp/retained-datagram.test/53/");

@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
+#include "http_field_text.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/utf8.h"
 
@@ -214,6 +216,10 @@ std::optional<json_string_token> parse_json_string_impl(std::string_view& input,
         const char c = remaining[i];
         if (c == '\\') {
             if (encoding == json_string_encoding::literal && decoded != nullptr) {
+                // The returned raw token and remaining cursor must still borrow input.
+                if (http_text_aliases_string(input, *decoded)) {
+                    throw std::invalid_argument("escaped JSON input overlaps its decoding scratch");
+                }
                 decoded->clear();
             }
             encoding = json_string_encoding::escaped;

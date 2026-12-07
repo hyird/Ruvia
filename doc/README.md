@@ -112,6 +112,10 @@ ruvia_link_controllers(my_service user_controllers)
 
 后端示例通过 `backend_config.h` 共享启动配置：先加载可执行文件旁的 `.env`，进程环境优先；`RUVIA_DB_*` 选择 SQL 连接，`RUVIA_REDIS_*` 选择 Redis 连接（包括 `DATABASE`、认证与 TLS）。ORM 查询缓存使用独立前缀 `RUVIA_ORM_CACHE_REDIS_*`。
 
+示例的 TLS 文件路径可不设，不可设为空字符串；证书和私钥必须成对提供。`runtime_config` 缺少主身份时拒绝启动已配置的 HTTPS、SNI 或客户端证书策略，不回退到明文。`database` 的 `RUVIA_DB_DRIVER` 如显式设置，须为本次构建启用的 `mariadb` 或 `postgresql`。
+
+`basic_http` 和 `middleware_next` 的受保护路由默认拒绝访问，分别通过进程环境变量 `RUVIA_ADMIN_TOKEN` 和 `RUVIA_DEMO_KEY` 设置令牌。它们和演示 JWT 签发的 `auth_jwt` 只监听回环地址。示例签发的 JWT 和签名 Cookie 在进程重启后失效。
+
 独立服务使用不同端口：基础 HTTP `8080`、请求策略 `8097`、运维 `8098`、HTTP 客户端网关 `8099`。客户端示例的上游地址保持各自注释所述配置。
 
 | 示例文件 | CMake Target | 所需开关 | 核心演示内容 |

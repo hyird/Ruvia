@@ -861,12 +861,15 @@ struct db_map_first_projection final {
 template <db_mapped_value scalar_type>
 struct db_map_scalar final {
     std::optional<scalar_type> operator()(db_rows&& rows) const {
-        if (rows.empty() || !rows.front()[std::size_t{0}].value()) {
+        if (rows.empty()) {
             return std::nullopt;
         }
-        auto row_fields = db_result_access::row_fields(rows, 0);
+        auto& field = db_result_access::first_field(rows, 0);
+        if (field.is_null()) {
+            return std::nullopt;
+        }
         auto out = entity_value_slot<scalar_type>::make_value();
-        detail::decode_db_field(row_fields[std::size_t{0}], out);
+        detail::decode_db_field(field, out);
         return out;
     }
 };
@@ -876,12 +879,12 @@ struct db_map_scalars final {
         std::vector<scalar_type> result;
         result.reserve(rows.size());
         for (std::size_t row_index = 0; row_index < rows.size(); ++row_index) {
-            auto row_fields = db_result_access::row_fields(rows, row_index);
-            if (!row_fields[std::size_t{0}].value()) {
+            auto& field = db_result_access::first_field(rows, row_index);
+            if (field.is_null()) {
                 throw conversion_error(conversion_error::code_type::unexpected_null, "database scalar column is NULL");
             }
             auto out = entity_value_slot<scalar_type>::make_value();
-            detail::decode_db_field(row_fields[std::size_t{0}], out);
+            detail::decode_db_field(field, out);
             result.push_back(std::move(out));
         }
         return result;

@@ -276,7 +276,8 @@ template <typename packet_type>
 std::optional<quic_initial_packet_header> decode_quic_initial_packet(packet_type&&) = delete;
 
 // Writes a QUIC Version Negotiation packet (RFC 9000 §17.2.1). Returns the
-// number of bytes written, or 0 if `output` cannot hold the packet.
+// number of bytes written, or 0 for insufficient space, a CID longer than
+// 255 bytes, or an empty supported-version list.
 [[nodiscard]] std::size_t write_quic_version_negotiation_packet(mutable_byte_view output, std::uint8_t unused_random, byte_view dcid, byte_view scid, std::span<const std::uint32_t> supported_versions) noexcept;
 
 // Writes a QUIC Stateless Reset packet (RFC 9000 §10.3) into `output`, using

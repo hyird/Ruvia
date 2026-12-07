@@ -30,6 +30,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia {
 namespace detail {
@@ -78,12 +79,16 @@ namespace {
     return true;
 }
 
+[[nodiscard]] constexpr bool is_migration_whitespace(char ch) noexcept {
+    return is_sql_whitespace(ch) || ch == '\f' || ch == '\v';
+}
+
 // MariaDB's collations are PAD SPACE, including the binary one the migrations
 // table pins, so "v1" and "v1 " are one id there and two everywhere else. An id
 // wrapped in whitespace is a typo in every case that matters, so it is refused
 // rather than quietly folded.
 [[nodiscard]] bool has_surrounding_whitespace(std::string_view id) noexcept {
-    return !id.empty() && (is_sql_whitespace(id.front()) || is_sql_whitespace(id.back()));
+    return !id.empty() && (is_migration_whitespace(id.front()) || is_migration_whitespace(id.back()));
 }
 
 // Two migration ids are the same id to the schema table if they differ only in
@@ -95,10 +100,6 @@ namespace {
 // the ambiguity is refused at the source instead.
 [[nodiscard]] bool migration_ids_collide(std::string_view left, std::string_view right) noexcept {
     return http_ascii_equals_ignore_case(left, right);
-}
-
-[[nodiscard]] constexpr bool is_migration_sql_whitespace(char ch) noexcept {
-    return is_sql_whitespace(ch) || ch == '\f' || ch == '\v';
 }
 
 // A migration is one statement. Both backends enforce that anyway -- libpq's
@@ -134,7 +135,7 @@ namespace {
 
 [[nodiscard]] bool has_trailing_sql_only(std::string_view sql, std::size_t after, db_driver driver) noexcept {
     for (auto index = after; index < sql.size();) {
-        if (!is_migration_sql_whitespace(sql[index])) {
+        if (!is_migration_whitespace(sql[index])) {
             const auto next_value = skip_migration_comment(sql, index, driver);
             if (next_value == index) {
                 return false;
@@ -149,7 +150,7 @@ namespace {
 
 [[nodiscard]] bool has_migration_statement_text(std::string_view sql, db_driver driver) noexcept {
     for (auto index = std::size_t{0}; index < sql.size();) {
-        if (is_migration_sql_whitespace(sql[index]) || sql[index] == ';') {
+        if (is_migration_whitespace(sql[index]) || sql[index] == ';') {
             ++index;
             continue;
         }
@@ -512,7 +513,7 @@ private:
                 pending_checksums.push_back(std::move(checksum));
                 continue;
             }
-            const auto value = existing[0][0].value();
+            const auto value = db_result_access::single_field(existing).value();
             if (!value || *value != std::string_view(checksum)) {
                 throw migration_drift(migration.id());
             }
@@ -530,7 +531,7 @@ private:
         // Looking up only the supplied ids cannot detect rows that the plan
         // omits, even if added migrations keep the plan's total length intact.
         const auto history_count = co_await executor.query(build_count_migrations_sql(options.table_, driver));
-        if (history_count[0][0].as<std::uint64_t>() != report.skipped_.size()) {
+        if (db_result_access::single_field(history_count).as<std::uint64_t>() != report.skipped_.size()) {
             throw std::runtime_error("database migration plan omits already-applied migrations; migrations are append-only");
         }
         if (pending_checksums.empty()) {
@@ -628,6 +629,9 @@ task<db_migration_report> db_migrator::migrate(std::span<const db_migration> mig
 }
 
 db_migration_report db_migrator::run(const db_config& config, std::span<const db_migration> migrations, const db_migrator_options& options, operation_options operation) {
+    if (worker_ref::current().valid()) {
+        throw std::logic_error("use db_migrator::migrate on an event-loop worker");
+    }
     // The pool owns the one-thread blocking pool that looks a DNS host up.
     event_loop_pool loops({.loop_count_ = 1});
     const db_migrator migrator(loops.loop(0), config, options);

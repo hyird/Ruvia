@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
@@ -20,6 +21,11 @@
 #include "ruvia/worker_timer.h"
 
 namespace ruvia {
+
+namespace detail {
+// A conforming policy throws; a returning policy is a configuration error.
+[[noreturn]] void raise_slot_error(function_ref<void()> raise, const char* returned_message);
+}  // namespace detail
 
 enum class pool_slot_abort_reason : std::uint8_t {
     none,
@@ -109,7 +115,10 @@ public:
             if (result_value.has_value()) {
                 return result_value.value();
             }
-            policy_type::throw_acquire_failure(owner_, result_value.status());
+            const auto raise = [&] {
+                policy_type::throw_acquire_failure(owner_, result_value.status());
+            };
+            detail::raise_slot_error(raise, "slot pool policy returned from throw_acquire_failure");
         }
         void set_on_leave(void (*callback)(void*) noexcept, void* context) noexcept {
             acquire_.set_on_leave(callback, context);
@@ -122,9 +131,10 @@ public:
 
     // The common free-slot path completes directly in the caller's frame.
     // Saturated pools use the same scheduler, timeout and cancellation path.
-    [[nodiscard]] acquire_awaiter acquire(const operation_deadline& timeout, std::optional<timeout_duration> acquire_timeout, stop_token stop_token_value) {
+    [[nodiscard]] acquire_awaiter acquire(const operation_deadline& timeout, std::optional<timeout_duration> acquire_timeout, stop_token stop_token_value) & RUVIA_LIFETIMEBOUND {
         return acquire_awaiter(owner_, scheduler_.acquire({.timeout_ = timeout.constrained_by(acquire_timeout).timeout(), .stop_token_ = std::move(stop_token_value)}));
     }
+    acquire_awaiter acquire(const operation_deadline&, std::optional<timeout_duration>, stop_token) && = delete;
 
     // Leases a free slot without waiting; nullopt while every slot is leased
     // or the pool is closing. A free slot is exactly what acquire() leases
@@ -238,7 +248,10 @@ public:
     void throw_if_aborted(std::size_t slot) const {
         const auto reason = slots_[slot].abort_reason_;
         if (reason != pool_slot_abort_reason::none) {
-            policy_type::throw_aborted(owner_, reason);
+            const auto raise = [&] {
+                policy_type::throw_aborted(owner_, reason);
+            };
+            detail::raise_slot_error(raise, "slot pool policy returned from throw_aborted");
         }
     }
 
@@ -268,11 +281,11 @@ public:
                 }
                 if (outcome == worker_timer_status::cancelled) {
                     auto& current = slots_[slot];
+                    current.deadline_.reset();
                     if (current.abort_reason_ == pool_slot_abort_reason::none) {
                         current.abort_reason_ = pool_slot_abort_reason::closing;
                         policy_type::cancel_slot(owner_, slot);
                     }
-                    current.deadline_.reset();
                 }
             });
         } catch (...) {
@@ -285,7 +298,7 @@ public:
             if (state.abort_reason_ == pool_slot_abort_reason::none) {
                 state.abort_reason_ = pool_slot_abort_reason::closing;
             }
-            policy_type::throw_aborted(owner_, state.abort_reason_);
+            throw_if_aborted(slot);
         }
         return true;
     }

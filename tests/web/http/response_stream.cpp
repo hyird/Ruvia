@@ -357,8 +357,8 @@ class stream_lane_routes final {
 using response_stream_test::stream_lane_observed;
 
 TEST(Ruvia, response_stream_cold_outputs_share_a_lane_only_when_started) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     stream_lane_observed->write_overlap_rejected_ = false;
     stream_lane_observed->end_overlap_rejected_ = false;
     stream_lane_observed->overlap_checked_ = false;
@@ -405,8 +405,8 @@ TEST(Ruvia, response_stream_cold_outputs_share_a_lane_only_when_started) {
 // A peer that resets a streaming response (a closed SSE tab) ends the
 // connection normally: it is neither reported nor counted as a failure.
 TEST(Ruvia, response_stream_peer_reset_is_not_a_connection_failure) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     stream_lane_observed->endless_write_failed_ = false;
     const auto failures_before = ruvia::app().stats().connection_failures_;
     {
@@ -434,8 +434,8 @@ TEST(Ruvia, response_stream_peer_reset_is_not_a_connection_failure) {
 // ending inbound connection also produces: an upstream timeout says nothing
 // about the peer, so the truncated response is a real fault.
 TEST(Ruvia, response_stream_handler_failure_with_a_transport_code_is_a_connection_failure) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     const auto failures_before = ruvia::app().stats().connection_failures_;
     {
         asio::ip::tcp::socket client(io);
@@ -460,8 +460,8 @@ TEST(Ruvia, response_stream_handler_failure_with_a_transport_code_is_a_connectio
 // that committed before its handler read the body already answered the
 // expectation, so the body read writes no 100 Continue into the stream.
 TEST(Ruvia, response_stream_body_read_after_commit_sends_no_continue) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     std::string response{};
     {
         asio::ip::tcp::socket client(io);
@@ -531,8 +531,8 @@ TEST(Ruvia, response_stream_completed_head_preserves_transfer_coded_request_cons
     stream_lane_observed->uaf_failed_.store(false);
     stream_lane_observed->uaf_decoded_bytes_.store(0);
 
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io, {.connection_scan_interval_ = std::chrono::milliseconds(5)});
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server({.connection_scan_interval_ = std::chrono::milliseconds(5)});
 
     asio::ip::tcp::socket sock(io);
     sock.connect(server.endpoint());
@@ -570,8 +570,8 @@ TEST(Ruvia, response_stream_completed_head_preserves_transfer_coded_request_cons
 }
 
 TEST(Ruvia, response_stream_middleware_short_circuit_after_body_read_preserves_pipelined_request) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     const std::string_view wire =
@@ -612,8 +612,7 @@ namespace {
 }  // namespace
 
 TEST(Ruvia, response_stream_declared_length_is_sent_unchunked_and_keeps_connection) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     const auto response = read_until_close(server.endpoint(),
         "GET /server-stream-length/exact HTTP/1.1\r\nHost: localhost\r\n\r\n"
         "GET /server-stream-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -634,8 +633,7 @@ TEST(Ruvia, response_stream_declared_length_is_sent_unchunked_and_keeps_connecti
 // A declared-length head leaves only with its first body bytes, so a first
 // write past the length is rejected before any byte of the response is sent.
 TEST(Ruvia, response_stream_write_past_declared_length_closes_without_extra_bytes) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     const auto response = read_until_close(server.endpoint(),
         "GET /server-stream-length/over HTTP/1.1\r\nHost: localhost\r\n\r\n"
         "GET /server-stream-plain HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -645,8 +643,7 @@ TEST(Ruvia, response_stream_write_past_declared_length_closes_without_extra_byte
 }
 
 TEST(Ruvia, response_stream_ending_short_of_declared_length_closes_connection) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     const auto response = read_until_close(server.endpoint(),
         "GET /server-stream-length/short HTTP/1.1\r\nHost: localhost\r\n\r\n"
         "GET /server-stream-plain HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -659,8 +656,7 @@ TEST(Ruvia, response_stream_ending_short_of_declared_length_closes_connection) {
 }
 
 TEST(Ruvia, stream_head_options_are_atomic_on_failure) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     stream_lane_observed->head_candidate_rejected_ = false;
     const auto response = read_until_close(server.endpoint(), "GET /server-stream-head-atomic HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
@@ -676,8 +672,7 @@ TEST(Ruvia, stream_head_options_are_atomic_on_failure) {
 }
 
 TEST(Ruvia, response_stream_rejects_oversized_trailers_before_retaining_them) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     const auto response = read_until_close(server.endpoint(), "GET /server-stream-trailer-budget HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
     ASSERT_TRUE(response.has_value());
@@ -686,8 +681,7 @@ TEST(Ruvia, response_stream_rejects_oversized_trailers_before_retaining_them) {
 }
 
 TEST(Ruvia, stream_text_keeps_an_application_content_type) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     const auto response = read_until_close(server.endpoint(), "GET /server-stream-head-typed HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
     ASSERT_TRUE(response.has_value());
@@ -702,8 +696,7 @@ TEST(Ruvia, stream_text_keeps_an_application_content_type) {
 }
 
 TEST(Ruvia, stream_sse_rejects_a_content_type_and_keeps_an_application_cache_control) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     stream_lane_observed->sse_content_type_rejected_ = false;
     const auto response = read_until_close(server.endpoint(), "GET /server-stream-head-sse HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     server.finish();
@@ -877,8 +870,8 @@ TEST(Ruvia, pipelined_file_responses_arrive_complete_and_in_order) {
             .file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all},
         });
 
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
 
     std::string requests{};
     requests += get("/file-transfer/small");
@@ -937,8 +930,8 @@ TEST(Ruvia, empty_file_responses_preserve_pipeline_framing) {
             .file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all},
         });
 
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     std::string requests = get("/file-transfer/small");
     requests += get("/file-transfer/indexed-small");
     requests += "HEAD /file-transfer/small HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -971,8 +964,8 @@ TEST(Ruvia, changed_or_deleted_indexed_empty_file_never_commits_success) {
     std::error_code ignored;
     fs::remove_all(transfer_dir(), ignored);
     fs::create_directories(transfer_dir());
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     for (const bool remove : {false, true}) {
         const auto path = transfer_dir() / "small.bin";
         write_file(path, "");
@@ -1001,8 +994,8 @@ TEST(Ruvia, empty_file_changed_after_framing_does_not_commit_a_pipeline_head) {
     std::error_code ignored;
     fs::remove_all(transfer_dir(), ignored);
     fs::create_directories(transfer_dir());
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     const auto path = transfer_dir() / "empty.bin";
     write_file(path, "");
     rewritten = false;
@@ -1043,8 +1036,8 @@ TEST(Ruvia, changed_indexed_file_is_never_sent_under_a_stale_head) {
     write_file(transfer_dir() / "small.bin", file_bytes(small_size + 1, 'x'));
     write_file(transfer_dir() / "large.bin", file_bytes(large_size + 1, 'y'));
 
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     for (const std::string_view target : {"/file-transfer/indexed-small", "/file-transfer/indexed-large"}) {
         const auto response = exchange(io, server.endpoint(), get(target, "Connection: close\r\n"));
         // The file is checked before the head is sent, so the connection
@@ -1064,8 +1057,8 @@ TEST(Ruvia, file_changed_in_place_after_framing_is_never_sent_under_its_head) {
     write_file(transfer_dir() / "small.bin", file_bytes(small_size, 'a'));
     write_file(transfer_dir() / "large.bin", file_bytes(large_size, 'c'));
 
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     for (const auto& [name, size] : {std::pair<std::string_view, std::size_t>{"small.bin", small_size}, std::pair<std::string_view, std::size_t>{"large.bin", large_size}}) {
         rewritten = false;
         asio::ip::tcp::socket socket(io);
@@ -1112,8 +1105,8 @@ TEST(Ruvia, file_response_keeps_its_opened_file_after_path_replacement) {
     const auto path = transfer_dir() / "owned.bin";
     write_file(path, original);
 
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     rewritten = false;
     asio::ip::tcp::socket socket(io);
     socket.connect(server.endpoint());
@@ -1147,8 +1140,8 @@ TEST(Ruvia, abandoned_file_response_does_not_hold_the_worker) {
     const auto contents = file_bytes(4 * 1024 * 1024, 'a');
     write_file(transfer_dir() / "large.bin", contents);
 
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket socket(io);
     socket.open(asio::ip::tcp::v4());
     socket.set_option(asio::socket_base::receive_buffer_size(1024));
@@ -1500,9 +1493,9 @@ class body_lane_routes final {
 };
 
 void exercise_lazy_body_reads(std::string_view target, std::string_view body, std::string_view expected) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     std::exception_ptr failure;
@@ -1575,9 +1568,9 @@ void exercise_lazy_body_reads(std::string_view target, std::string_view body, st
 // `body`, half-closes when `shutdown_send` is set, and returns every byte the
 // server sends until it closes the connection.
 std::string exchange_raw_request(std::string_view head, std::string_view body, bool await_continue, bool shutdown_send) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     std::string response{};
@@ -1701,8 +1694,8 @@ TEST(Ruvia, multipart_read_interrupted_by_its_operation_resumes_parsing) {
     body_lane_observed->multipart_waiting_ = false;
     constexpr std::string_view first = "--cut\r\nContent-Disposition: form-data; name=field\r\n\r\nval";
     constexpr std::string_view rest = "ue\r\n--cut--\r\n";
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     std::string request =
         "POST /server-multipart-interrupted HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
         "Content-Length: " +
@@ -1751,8 +1744,8 @@ TEST(Ruvia, buffered_body_read_interrupted_by_its_operation_resumes) {
             rest = "world";
         }
         request.append(first);
-        auto& io = ruvia::test::new_test_io_context();
-        ruvia::test::http_server_fixture server(io);
+        decltype(auto) io = ruvia::test::new_test_io_context();
+        ruvia::test::http_server_fixture server;
         std::string response;
         {
             asio::ip::tcp::socket client(io);

@@ -8,12 +8,12 @@
 #include <chrono>
 #include <cstddef>
 #include <exception>
-#include <filesystem>
 #include <iostream>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "backend_config.h"
 #include "ruvia/app.h"
@@ -128,22 +128,12 @@ int main() {
         app.load_dotenv();
         const example::environment env_value(&app.env());
         ruvia::listen_config listener_value{.address_ = "127.0.0.1", .http_ = 8093};
-        const auto certificate = env_value.get("RUVIA_TLS_CERT");
-        const auto key = env_value.get("RUVIA_TLS_KEY");
-        if (certificate.has_value() != key.has_value()) {
-            throw std::invalid_argument("set both RUVIA_TLS_CERT and RUVIA_TLS_KEY");
-        }
-        if (certificate && key) {
+        if (auto identity = env_value.identity("RUVIA_TLS_CERT", "RUVIA_TLS_KEY")) {
             listener_value.https_ = 8444;
 #if defined(RUVIA_ENABLE_HTTP3)
             listener_value.http3_ = 8444;
 #endif
-            listener_value.tls_.identities_ = ruvia::tls_fixed_identities{
-                .primary_ = {
-                    .certificate_chain_file_ = std::filesystem::path(*certificate),
-                    .private_key_file_ = std::filesystem::path(*key),
-                },
-            };
+            listener_value.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)};
         }
         app.workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).server({.compression_ = ruvia::compression_config{.min_bytes_ = 16}}).listen(std::move(listener_value)).run();
     } catch (...) {

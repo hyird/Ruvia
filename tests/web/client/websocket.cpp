@@ -80,7 +80,7 @@ namespace websocket_client_session_tests {
 }
 
 void check_peer_exchange(bool reply_close, bool truncated_frame = false) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -198,7 +198,7 @@ void check_peer_exchange(bool reply_close, bool truncated_frame = false) {
 // TCP connection first; the client waits for that, bounded by
 // close_handshake_timeout_, and only then closes without failing.
 void check_server_closes_first(bool client_initiates, bool server_closes) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -294,7 +294,7 @@ void check_server_closes_first(bool client_initiates, bool server_closes) {
 }
 
 TEST(Ruvia, websocket_client_negotiates_deflate_and_can_skip_individual_messages) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -500,7 +500,7 @@ TEST(Ruvia, websocket_client_event_loop_stop_joins_pending_connect) {
 }
 
 TEST(Ruvia, websocket_client_handshake_sends_heads_beyond_the_retained_buffer) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     // Larger than the handshake head buffer first tried, within the limit.
@@ -579,7 +579,7 @@ TEST(Ruvia, websocket_client_handshake_sends_heads_beyond_the_retained_buffer) {
 TEST(Ruvia, websocket_client_preserves_subprotocol_offer_order_and_optional_selection) {
     constexpr std::array<std::string_view, 2> offered{"mqtt", "Redfish"};
     constexpr std::array<std::string_view, 3> preferred{"redfish", "Redfish", "mqtt"};
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -664,7 +664,7 @@ TEST(Ruvia, websocket_client_handshake_sends_the_default_user_agent_unless_heade
         {.user_agent_ = "", .expected_ = {}},
     };
     for (const auto& test_case : cases) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         auto attachment = ruvia::event_loop_attachment(io);
         asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
         std::exception_ptr peer_failure;
@@ -986,7 +986,7 @@ TEST(Ruvia, websocket_client_lets_the_server_close_the_connection_first) {
 }
 
 TEST(Ruvia, websocket_client_reads_frame_above_default_message_limit) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -1081,7 +1081,7 @@ TEST(Ruvia, websocket_client_rejects_untrusted_tls_peer) {
     require(SSL_CTX_use_certificate(tls.native_handle(), certificate.get()) == 1);
     require(SSL_CTX_use_PrivateKey(tls.native_handle(), key.get()) == 1);
 
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     bool handshake_rejected = false;
@@ -1170,7 +1170,7 @@ asio::awaitable<void> answer_client_close(asio::ip::tcp::socket& socket) {
 }
 
 void check_heartbeat_policy(bool enabled) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     const auto loop_for_worker = attachment.loop();
@@ -1266,7 +1266,7 @@ enum class client_failure_scenario : std::uint8_t {
 
 // The peer sends the scenario's frame, then drains the client until it ends.
 void check_client_failure_termination(client_failure_scenario scenario) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     const auto loop_for_worker = attachment.loop();
@@ -1377,7 +1377,7 @@ TEST(Ruvia, websocket_client_absent_ping_interval_disables_heartbeat) {
 }
 
 TEST(Ruvia, websocket_client_keeps_a_peer_whose_pong_waits_for_the_next_read) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -1444,7 +1444,7 @@ TEST(Ruvia, websocket_client_keeps_a_peer_whose_pong_waits_for_the_next_read) {
 }
 
 TEST(Ruvia, websocket_client_read_progresses_between_back_to_back_writes) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -1515,7 +1515,7 @@ TEST(Ruvia, websocket_client_read_progresses_between_back_to_back_writes) {
 }
 
 TEST(Ruvia, websocket_client_handshake_rejection_records_upstream_http_status) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;

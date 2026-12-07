@@ -7,6 +7,7 @@
 #include <exception>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <system_error>
 #include <utility>
 
@@ -75,6 +76,7 @@ happy_eyeballs_dialer::happy_eyeballs_dialer(const worker_ref& worker, const asi
     worker_(worker),
     changed_(worker),
     attempts_() {
+    operations_.bind_worker(worker_);
     if (addresses.empty()) {
         return;
     }
@@ -136,6 +138,13 @@ void happy_eyeballs_dialer::on_connect(std::size_t index, const std::error_code&
 }
 
 task<happy_eyeballs_result> happy_eyeballs_dialer::connect() & {
+    return operations_.attach(run_race());
+}
+
+task<happy_eyeballs_result> happy_eyeballs_dialer::run_race() {
+    if (std::exchange(started_, true)) {
+        throw std::logic_error("Happy Eyeballs dialer can only connect once");
+    }
     if (cancelled_) {
         co_return happy_eyeballs_result{{}, asio::error::operation_aborted};
     }

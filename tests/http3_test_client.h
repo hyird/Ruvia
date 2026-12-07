@@ -34,6 +34,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
+#include <openssl/x509v3.h>
 
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/http3_quic_connection.h"
@@ -186,6 +187,7 @@ public:
         static constexpr std::array<unsigned char, 3> h3_alpn{2, 'h', '3'};
         std::error_code literal_error;
         static_cast<void>(asio::ip::make_address(server_name_text.c_str(), literal_error));
+        SSL_set_hostflags(tls_.get(), X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         const bool configured = SSL_set_alpn_protos(tls_.get(), h3_alpn.data(), static_cast<unsigned int>(h3_alpn.size())) == 0 && (literal_error ? SSL_set_tlsext_host_name(tls_.get(), server_name_text.c_str()) == 1 && SSL_set1_host(tls_.get(), server_name_text.c_str()) == 1 : X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(tls_.get()), server_name_text.c_str()) == 1);
         ngtcp2_crypto_ossl_ctx* crypto = nullptr;
         if (!configured || ngtcp2_crypto_ossl_ctx_new(&crypto, tls_.get()) != 0) {
@@ -1111,18 +1113,7 @@ public:
         // This client owns ngtcp2 itself, so it installs the adapter's crypto
         // callbacks next to its own stream callbacks.
         ngtcp2_callbacks callbacks{};
-        callbacks.client_initial = ngtcp2_crypto_client_initial_cb;
-        callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
-        callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
-        callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
-        callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
-        callbacks.recv_retry = ngtcp2_crypto_recv_retry_cb;
-        callbacks.update_key = ngtcp2_crypto_update_key_cb;
-        callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
-        callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-        callbacks.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
-        callbacks.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
-        callbacks.rand = http3_test_fill_random;
+        http3_test_configure_client_crypto_callbacks(callbacks);
         callbacks.get_new_connection_id2 = http3_test_raw_new_connection_id;
         callbacks.handshake_completed = [](ngtcp2_conn*, void* user_data) noexcept {
             static_cast<http3_raw_request_client*>(user_data)->handshake_completed_ = true;
@@ -1147,22 +1138,17 @@ public:
         const auto source = http3_test_raw_random_connection_id(16);
         const auto destination = http3_test_raw_random_connection_id(18);
         const auto initial_path = path();
-        if (ngtcp2_conn_client_new(&connection_, &destination, &source, &initial_path, NGTCP2_PROTO_VER_V1, &callbacks, &settings, &parameters, nullptr, this) != 0) {
+        ngtcp2_conn* connection = nullptr;
+        if (ngtcp2_conn_client_new(&connection, &destination, &source, &initial_path, NGTCP2_PROTO_VER_V1, &callbacks, &settings, &parameters, nullptr, this) != 0) {
             throw std::runtime_error("HTTP/3 raw client cannot create its QUIC connection");
         }
-        tls_.bind(get_connection, this, connection_);
+        connection_.reset(connection);
+        tls_.bind(get_connection, this, connection_.get());
         if (!wait_until([this] {
             return handshake_completed_ && start_http3();
         })) {
             throw std::runtime_error("HTTP/3 raw client handshake failed");
         }
-    }
-
-    ~http3_raw_request_client() {
-        if (http3_ != nullptr) {
-            nghttp3_conn_del(http3_);
-        }
-        ngtcp2_conn_del(connection_);
     }
 
     http3_raw_request_client(const http3_raw_request_client&) = delete;
@@ -1237,7 +1223,7 @@ public:
 
     // For assertions on the CONNECTION_CLOSE the peer sent.
     [[nodiscard]] const ngtcp2_conn* native() const noexcept {
-        return connection_;
+        return connection_.get();
     }
 
 private:
@@ -1276,7 +1262,7 @@ private:
         }, "HTTP/3 raw client did not receive SETTINGS");
         std::int64_t stream_id = -1;
         wait_or_throw([&] {
-            return ngtcp2_conn_open_bidi_stream(connection_, &stream_id, nullptr) == 0;
+            return ngtcp2_conn_open_bidi_stream(connection_.get(), &stream_id, nullptr) == 0;
         }, "HTTP/3 raw client cannot open a request stream");
         std::vector<nghttp3_nv> native;
         native.reserve(fields.size());
@@ -1293,13 +1279,13 @@ private:
         response_ = {};
         complete_ = false;
         acknowledged_bytes_ = 0;
-        if (nghttp3_conn_submit_request(http3_, stream_id, native.data(), native.size(), reader, nullptr) != 0) {
+        if (nghttp3_conn_submit_request(http3_.get(), stream_id, native.data(), native.size(), reader, nullptr) != 0) {
             throw std::runtime_error("HTTP/3 raw client cannot submit the field section");
         }
     }
 
     static ngtcp2_conn* get_connection(ngtcp2_crypto_conn_ref* reference) noexcept {
-        return self(reference->user_data).connection_;
+        return self(reference->user_data).connection_.get();
     }
 
     [[nodiscard]] static ngtcp2_tstamp timestamp() noexcept {
@@ -1319,7 +1305,7 @@ private:
         if (http3_ != nullptr) {
             return true;
         }
-        if (ngtcp2_conn_get_streams_uni_left2(connection_) < 3) {
+        if (ngtcp2_conn_get_streams_uni_left2(connection_.get()) < 3) {
             return false;
         }
         nghttp3_callbacks callbacks{};
@@ -1328,8 +1314,13 @@ private:
         callbacks.recv_trailer = receive_header;
         callbacks.recv_data = [](nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* bytes, std::size_t size, void* user_data, void*) noexcept {
             auto& client = self(user_data);
-            if (stream_id == client.stream_id_) {
-                client.response_.body_.append(reinterpret_cast<const char*>(bytes), size);
+            if (stream_id == client.stream_id_ && size != 0) {
+                try {
+                    client.response_.body_.append(reinterpret_cast<const char*>(bytes), size);
+                } catch (...) {
+                    client.callback_failure_ = std::current_exception();
+                    return NGHTTP3_ERR_CALLBACK_FAILURE;
+                }
             }
             return 0;
         };
@@ -1339,11 +1330,11 @@ private:
             return 0;
         };
         callbacks.stop_sending = [](nghttp3_conn*, std::int64_t stream_id, std::uint64_t error, void* user_data, void*) noexcept {
-            (void)ngtcp2_conn_shutdown_stream_read(self(user_data).connection_, 0, stream_id, error);
+            (void)ngtcp2_conn_shutdown_stream_read(self(user_data).connection_.get(), 0, stream_id, error);
             return 0;
         };
         callbacks.reset_stream = [](nghttp3_conn*, std::int64_t stream_id, std::uint64_t error, void* user_data, void*) noexcept {
-            (void)ngtcp2_conn_shutdown_stream_write(self(user_data).connection_, 0, stream_id, error);
+            (void)ngtcp2_conn_shutdown_stream_write(self(user_data).connection_.get(), 0, stream_id, error);
             return 0;
         };
         callbacks.recv_settings2 = [](nghttp3_conn*, const nghttp3_proto_settings*, void* user_data) noexcept {
@@ -1352,16 +1343,18 @@ private:
         };
         nghttp3_settings settings;
         nghttp3_settings_default(&settings);
-        if (nghttp3_conn_client_new(&http3_, &callbacks, &settings, nullptr, this) != 0) {
+        nghttp3_conn* http3 = nullptr;
+        if (nghttp3_conn_client_new(&http3, &callbacks, &settings, nullptr, this) != 0) {
             throw std::runtime_error("HTTP/3 raw client cannot create its HTTP/3 connection");
         }
+        http3_.reset(http3);
         std::array<std::int64_t, 3> streams{};
         for (auto& stream_id : streams) {
-            if (ngtcp2_conn_open_uni_stream(connection_, &stream_id, nullptr) != 0) {
+            if (ngtcp2_conn_open_uni_stream(connection_.get(), &stream_id, nullptr) != 0) {
                 throw std::runtime_error("HTTP/3 raw client cannot open its control streams");
             }
         }
-        if (nghttp3_conn_bind_control_stream(http3_, streams[0]) != 0 || nghttp3_conn_bind_qpack_streams(http3_, streams[1], streams[2]) != 0) {
+        if (nghttp3_conn_bind_control_stream(http3_.get(), streams[0]) != 0 || nghttp3_conn_bind_qpack_streams(http3_.get(), streams[1], streams[2]) != 0) {
             throw std::runtime_error("HTTP/3 raw client cannot bind its control streams");
         }
         return true;
@@ -1390,6 +1383,7 @@ private:
                 client.response_.headers_.emplace_back(name_view, value_view);
             }
         } catch (...) {
+            client.callback_failure_ = std::current_exception();
             return NGHTTP3_ERR_CALLBACK_FAILURE;
         }
         return 0;
@@ -1397,7 +1391,7 @@ private:
 
     static int receive_stream_data(ngtcp2_conn* connection, std::uint32_t flags, std::int64_t stream_id, std::uint64_t, const std::uint8_t* bytes, std::size_t size, void* user_data, void*) noexcept {
         auto& client = self(user_data);
-        if (client.http3_ == nullptr || nghttp3_conn_read_stream2(client.http3_, stream_id, bytes, size, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0, ngtcp2_conn_get_timestamp(connection)) < 0) {
+        if (client.http3_ == nullptr || nghttp3_conn_read_stream2(client.http3_.get(), stream_id, bytes, size, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0, ngtcp2_conn_get_timestamp(connection)) < 0) {
             return NGTCP2_ERR_CALLBACK_FAILURE;
         }
         // Every received byte is consumed at once.
@@ -1411,7 +1405,7 @@ private:
         if (stream_id == client.stream_id_) {
             client.acknowledged_bytes_ += static_cast<std::size_t>(size);
         }
-        return client.http3_ == nullptr || nghttp3_conn_add_ack_offset(client.http3_, stream_id, size) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+        return client.http3_ == nullptr || nghttp3_conn_add_ack_offset(client.http3_.get(), stream_id, size) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
     }
 
     static int close_stream(ngtcp2_conn*, std::uint32_t flags, std::int64_t stream_id, std::uint64_t receive_error, std::uint64_t send_error, void* user_data, void*) noexcept {
@@ -1432,7 +1426,7 @@ private:
         if ((flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) != 0) {
             native_flags |= NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET;
         }
-        const int result = nghttp3_conn_close_stream2(client.http3_, native_flags, stream_id, receive_error, send_error);
+        const int result = nghttp3_conn_close_stream2(client.http3_.get(), native_flags, stream_id, receive_error, send_error);
         return result == 0 || result == NGHTTP3_ERR_STREAM_NOT_FOUND ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
     }
 
@@ -1441,12 +1435,12 @@ private:
         if (stream_id == client.stream_id_ && !client.response_.reset_error_) {
             client.response_.reset_error_ = static_cast<http3_error_code>(error);
         }
-        return client.http3_ == nullptr || nghttp3_conn_shutdown_stream_read(client.http3_, stream_id) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+        return client.http3_ == nullptr || nghttp3_conn_shutdown_stream_read(client.http3_.get(), stream_id) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
     }
 
     static int extend_stream_data(ngtcp2_conn*, std::int64_t stream_id, std::uint64_t, void* user_data, void*) noexcept {
         auto& client = self(user_data);
-        return client.http3_ == nullptr || nghttp3_conn_unblock_stream(client.http3_, stream_id) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+        return client.http3_ == nullptr || nghttp3_conn_unblock_stream(client.http3_.get(), stream_id) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
     }
 
     template <typename predicate_type>
@@ -1459,7 +1453,7 @@ private:
     void pump(std::chrono::steady_clock::time_point deadline) {
         flush();
         auto wake = deadline;
-        const auto expiry = ngtcp2_conn_get_expiry(connection_);
+        const auto expiry = ngtcp2_conn_get_expiry(connection_.get());
         if (expiry < static_cast<ngtcp2_tstamp>((std::numeric_limits<std::int64_t>::max)())) {
             wake = (std::min)(wake, std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(static_cast<std::int64_t>(expiry)))));
         }
@@ -1472,8 +1466,8 @@ private:
             io_.run();
         }
         receive_available();
-        if (!failed_ && timestamp() >= ngtcp2_conn_get_expiry(connection_)) {
-            failed_ = ngtcp2_conn_handle_expiry(connection_, timestamp()) != 0;
+        if (!failed_ && timestamp() >= ngtcp2_conn_get_expiry(connection_.get())) {
+            failed_ = ngtcp2_conn_handle_expiry(connection_.get(), timestamp()) != 0;
         }
         flush();
     }
@@ -1493,7 +1487,10 @@ private:
             }
             const auto received_path = path();
             const ngtcp2_pkt_info info{};
-            failed_ = ngtcp2_conn_read_pkt(connection_, &received_path, &info, reinterpret_cast<const std::uint8_t*>(input_.data()), size, timestamp()) != 0;
+            failed_ = ngtcp2_conn_read_pkt(connection_.get(), &received_path, &info, reinterpret_cast<const std::uint8_t*>(input_.data()), size, timestamp()) != 0;
+            if (callback_failure_) {
+                std::rethrow_exception(callback_failure_);
+            }
         }
     }
 
@@ -1507,7 +1504,7 @@ private:
             int fin = 0;
             nghttp3_ssize count = 0;
             if (http3_ != nullptr) {
-                count = nghttp3_conn_writev_stream(http3_, &stream_id, &fin, vectors.data(), vectors.size());
+                count = nghttp3_conn_writev_stream(http3_.get(), &stream_id, &fin, vectors.data(), vectors.size());
                 if (count < 0) {
                     failed_ = true;
                     return;
@@ -1521,18 +1518,23 @@ private:
             ngtcp2_path_storage_zero(&storage);
             ngtcp2_pkt_info info{};
             ngtcp2_ssize written = -1;
-            const auto size = ngtcp2_conn_writev_stream(connection_, &storage.path, &info, reinterpret_cast<std::uint8_t*>(output_.data()), output_.size(), &written, flags, stream_id, reinterpret_cast<const ngtcp2_vec*>(vectors.data()), static_cast<std::size_t>(count), timestamp());
+            std::array<ngtcp2_vec, 16> transport_vectors;
+            const auto vector_count = static_cast<std::size_t>(count);
+            for (std::size_t i = 0; i < vector_count; ++i) {
+                transport_vectors[i] = {.base = vectors[i].base, .len = vectors[i].len};
+            }
+            const auto size = ngtcp2_conn_writev_stream(connection_.get(), &storage.path, &info, reinterpret_cast<std::uint8_t*>(output_.data()), output_.size(), &written, flags, stream_id, transport_vectors.data(), vector_count, timestamp());
             if (size < 0) {
                 if (size == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
-                    nghttp3_conn_block_stream(http3_, stream_id);
+                    nghttp3_conn_block_stream(http3_.get(), stream_id);
                     continue;
                 }
                 if (size == NGTCP2_ERR_STREAM_SHUT_WR) {
-                    nghttp3_conn_shutdown_stream_write(http3_, stream_id);
+                    nghttp3_conn_shutdown_stream_write(http3_.get(), stream_id);
                     continue;
                 }
                 if (size == NGTCP2_ERR_WRITE_MORE) {
-                    if (nghttp3_conn_add_write_offset(http3_, stream_id, static_cast<std::size_t>(written)) != 0) {
+                    if (nghttp3_conn_add_write_offset(http3_.get(), stream_id, static_cast<std::size_t>(written)) != 0) {
                         failed_ = true;
                         return;
                     }
@@ -1541,7 +1543,7 @@ private:
                 failed_ = true;
                 return;
             }
-            if (written >= 0 && nghttp3_conn_add_write_offset(http3_, stream_id, static_cast<std::size_t>(written)) != 0) {
+            if (written >= 0 && nghttp3_conn_add_write_offset(http3_.get(), stream_id, static_cast<std::size_t>(written)) != 0) {
                 failed_ = true;
                 return;
             }
@@ -1562,8 +1564,7 @@ private:
     asio::io_context io_;
     asio::ip::udp::socket socket_;
     http3_test_client_tls tls_;
-    ngtcp2_conn* connection_{nullptr};
-    nghttp3_conn* http3_{nullptr};
+    std::exception_ptr callback_failure_;
     std::array<std::byte, max_udp_payload_bytes> output_{};
     std::vector<std::byte> input_ = std::vector<std::byte>(64 * 1024);
     http3_test_response response_;
@@ -1576,6 +1577,8 @@ private:
     bool settings_received_{false};
     bool complete_{false};
     bool failed_{false};
+    std::unique_ptr<ngtcp2_conn, decltype(&ngtcp2_conn_del)> connection_{nullptr, ngtcp2_conn_del};
+    std::unique_ptr<nghttp3_conn, decltype(&nghttp3_conn_del)> http3_{nullptr, nghttp3_conn_del};
 };
 
 }  // namespace ruvia::test

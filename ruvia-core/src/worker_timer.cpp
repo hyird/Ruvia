@@ -434,13 +434,11 @@ move_only_function<void(worker_timer_status)> worker_dispatcher::take_timer(std:
     if (!has_occupied_timer(slot_index, generation)) {
         return {};
     }
-    const bool active = timer_slots_[slot_index].active_generation_.load(std::memory_order_acquire) == generation;
     // Remove the heap entry before moving the completion: its target
     // may cancel another timer reentrantly.
     timer_slots_[slot_index].cancel_requested_ = true;
     erase_timer_heap_entry(slot_index);
-    auto completion = release_timer_slot(slot_index);
-    return active ? std::move(completion) : move_only_function<void(worker_timer_status)>{};
+    return release_timer_slot(slot_index);
 }
 
 void worker_dispatcher::stop_timers() noexcept {
@@ -470,10 +468,9 @@ void worker_dispatcher::stop_timers() noexcept {
         if (!timer_slots_[index].occupied_) {
             continue;
         }
-        const bool active = timer_slots_[index].active_generation_.load(std::memory_order_acquire) != 0;
         auto completion = release_timer_slot(index);
         try {
-            if (active && completion) {
+            if (completion) {
                 completion(worker_timer_status::cancelled);
             }
         } catch (...) {
@@ -523,9 +520,8 @@ void worker_dispatcher::fire_timers() {
         while (!timers_.empty() && timer_due_this_round(timers_.front())) {
             const auto slot_index = timers_.front().slot_;
             erase_timer_heap_entry(slot_index);
-            const bool active = timer_slots_[slot_index].active_generation_.load(std::memory_order_acquire) != 0;
             auto completion = release_timer_slot(slot_index);
-            if (active && completion) {
+            if (completion) {
                 completion(worker_timer_status::expired);
             }
         }
@@ -575,10 +571,13 @@ move_only_function<void(worker_timer_status)> worker_dispatcher::release_timer_s
     slot.heap_index_ = no_timer_slot;
     // A callback move can rearm its registration, but cannot reuse this slot
     // until the move has finished.
-    slot.active_generation_.store(0, std::memory_order_release);
+    const bool claimed = slot.active_generation_.exchange(0, std::memory_order_acq_rel) != 0;
     auto completion = std::move(slot.completion_);
     slot.next_free_ = free_timer_slot_;
     free_timer_slot_ = slot_index;
+    if (!claimed) {
+        completion = nullptr;
+    }
     return completion;
 }
 

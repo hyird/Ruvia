@@ -439,24 +439,24 @@ class http_server_fixture final {
 public:
     // The application is shared by every case in the executable, so the first
     // fixture constructed fixes its server_config.
-    explicit http_server_fixture(asio::io_context& io, server_config config = {.connection_scan_interval_ = std::chrono::milliseconds(5)}, application_worker_config workers = {.worker_count_ = 1}) :
-        runtime_(&shared_runtime(io, config, workers)) {}
+    explicit http_server_fixture(server_config config = {.connection_scan_interval_ = std::chrono::milliseconds(5)}, application_worker_config workers = {.worker_count_ = 1}) :
+        runtime_(shared_runtime(config, workers)) {}
 
     [[nodiscard]] const asio::ip::tcp::endpoint& endpoint() const noexcept {
-        return runtime_->endpoint();
+        return runtime_.endpoint();
     }
 
     // Call after closing or shutting down every client belonging to this case.
     // The application stays running for subsequent cases in the same executable.
     void finish() {
-        runtime_->finish_case();
+        runtime_.finish_case();
     }
 
 private:
     class server_runtime final {
     public:
-        server_runtime(asio::io_context& io, const server_config& config, const application_worker_config& workers) :
-            reservation_(io),
+        server_runtime(const server_config& config, const application_worker_config& workers) :
+            reservation_(io_),
             endpoint_(reservation_.endpoint()),
             startup_(std::make_shared<startup_state>()) {
             app().workers(workers).server(config).listen({.address_ = "127.0.0.1", .http_ = endpoint_.port()}).on_start([startup = std::weak_ptr<startup_state>(startup_)] {
@@ -466,16 +466,11 @@ private:
             });
             auto ready = startup_->ready_.get_future();
             runner_ = std::make_unique<app_run>(app());
-            try {
-                wait_until([&] {
-                    return ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready || runner_->failure() != nullptr;
-                }, std::chrono::seconds(5));
-                rethrow_failure();
-                ready.get();
-            } catch (...) {
-                runner_.reset();
-                throw;
-            }
+            wait_until([&] {
+                return ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready || runner_->failure() != nullptr;
+            }, std::chrono::seconds(5));
+            rethrow_failure();
+            ready.get();
         }
 
         [[nodiscard]] const asio::ip::tcp::endpoint& endpoint() const noexcept {
@@ -500,18 +495,19 @@ private:
             }
         }
 
+        asio::io_context io_;
         tcp_port_reservation reservation_;
         asio::ip::tcp::endpoint endpoint_;
         std::shared_ptr<startup_state> startup_;
         std::unique_ptr<app_run> runner_;
     };
 
-    static server_runtime& shared_runtime(asio::io_context& io, const server_config& config, const application_worker_config& workers) {
-        static server_runtime runtime(io, config, workers);
+    static server_runtime& shared_runtime(const server_config& config, const application_worker_config& workers) {
+        static server_runtime runtime(config, workers);
         return runtime;
     }
 
-    server_runtime* runtime_;
+    server_runtime& runtime_;
 };
 
 template <typename callback_type>

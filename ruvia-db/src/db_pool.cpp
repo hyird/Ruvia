@@ -362,7 +362,6 @@ void db_pool<driver_type>::expire_idle_lease(std::size_t index) noexcept {
     if (leased.lease_busy_) {
         return;
     }
-    driver_type::discard_stream(std::exchange(leased.stream_result_, nullptr));
     close_slot(index);
 }
 
@@ -442,6 +441,12 @@ void db_pool<driver_type>::close_slot(std::size_t index) noexcept {
         return;
     }
 
+    // An idle stream has no driver call borrowing its result. Retire it before
+    // closing the session, including on shutdown; an active stream unwinds
+    // through fail_stream instead.
+    if (!slot.lease_busy_ && slot.stream_result_ != nullptr) {
+        driver_type::discard_stream(std::exchange(slot.stream_result_, nullptr));
+    }
     (void)leases_.clear_deadline(index);
     slot.deadline_continuation_ = {};
     // Closing the duplicate first leaves the driver's handle as the last
@@ -685,7 +690,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(std::size_t inde
                 if (!command_timeout.expired()) {
                     leases_.throw_if_aborted(index);
                     const auto rows = co_await driver_type::query(*this, index, "SELECT @@in_transaction", {}, command_timeout);
-                    transaction_open = rows.front()[std::size_t{0}].template as<bool>().value();
+                    transaction_open = db_result_access::single_field(rows).template as<bool>();
                 }
             }
             if (transaction_open.has_value()) {

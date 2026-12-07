@@ -103,8 +103,8 @@ struct dispatcher_node final {
 #endif
 class worker_dispatcher final : public std::enable_shared_from_this<worker_dispatcher> {
 public:
-    // `pool` is borrowed: offloads from this worker run there, and it must
-    // outlive the dispatcher. Null leaves the worker without one.
+    // The blocking pool is borrowed until context detachment. Null leaves the
+    // worker without one; detached dispatcher endpoints may outlive the pool.
     worker_dispatcher(asio::io_context& io_context, std::size_t capacity, ruvia::blocking_pool* pool);
     ~worker_dispatcher();
 
@@ -310,7 +310,7 @@ inline bool worker_dispatcher::timers_stopping() const noexcept {
 }
 
 inline ruvia::blocking_pool* worker_dispatcher::blocking_pool() const noexcept {
-    return blocking_pool_;
+    return attached() ? blocking_pool_ : nullptr;
 }
 
 inline std::size_t worker_dispatcher::checked_queue_capacity(std::size_t capacity) {
@@ -383,7 +383,7 @@ private:
 
     // Queues a control whose post was counted in control_posts_ under the
     // chain mutex; the post itself runs unlocked.
-    void post_counted_control(move_only_function<void()> control) noexcept;
+    void post_counted_control(move_only_function<void()>&& control) noexcept;
     void post_stop_control() noexcept;
     // Refuses further controls, waits out accepted ones still being queued,
     // and hands the work guard to the caller to release unlocked.

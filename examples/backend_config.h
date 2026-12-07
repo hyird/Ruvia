@@ -65,13 +65,28 @@ public:
         throw std::invalid_argument("invalid example setting: " + std::string(name));
     }
 
-    // A file setting; an absent or empty value selects none.
+    // Only absence selects the default trust store or disables a file setting.
     [[nodiscard]] std::optional<std::filesystem::path> path(std::string_view name) const {
         const auto text = get(name);
-        if (!text || text->empty()) {
+        if (!text) {
             return std::nullopt;
         }
+        if (text->empty()) {
+            throw std::invalid_argument("empty path: " + std::string(name));
+        }
         return std::filesystem::path(*text);
+    }
+
+    [[nodiscard]] std::optional<ruvia::tls_identity_config> identity(std::string_view cert_name, std::string_view key_name) const {
+        auto cert = path(cert_name);
+        auto key = path(key_name);
+        if (cert.has_value() != key.has_value()) {
+            throw std::invalid_argument("set both " + std::string(cert_name) + " and " + std::string(key_name));
+        }
+        if (!cert) {
+            return std::nullopt;
+        }
+        return ruvia::tls_identity_config{.certificate_chain_file_ = std::move(*cert), .private_key_file_ = std::move(*key)};
     }
 
 private:
@@ -88,17 +103,9 @@ private:
     ruvia::client_tls_config config{
         .mode_ = env.get<bool>(base + "_TLS").value_or(true) ? ruvia::client_tls_mode::verify_identity : ruvia::client_tls_mode::disabled,
         .ca_file_ = env.path(base + "_CA"),
+        .identity_ = env.identity(base + "_CERT", base + "_KEY"),
     };
-    const auto certificate = env.path(base + "_CERT");
-    const auto key = env.path(base + "_KEY");
-    if (certificate || key) {
-        // Only one of the two is a configuration error, reported by the client.
-        config.identity_ = ruvia::tls_identity_config{
-            .certificate_chain_file_ = certificate.value_or(std::filesystem::path{}),
-            .private_key_file_ = key.value_or(std::filesystem::path{}),
-        };
-    }
-    if (auto name = env.get(base + "_SERVER_NAME"); name && !name->empty()) {
+    if (auto name = env.get(base + "_SERVER_NAME")) {
         config.server_name_.emplace(*name);
     }
     return config;

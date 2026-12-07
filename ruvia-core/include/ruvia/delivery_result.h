@@ -48,16 +48,16 @@ public:
     }
 
     template <typename self_type = accepted_type>
-        requires(!std::is_void_v<self_type>)
+        requires(std::same_as<self_type, accepted_type> && !std::is_void_v<self_type>)
     [[nodiscard]] const self_type& value() const& RUVIA_LIFETIMEBOUND {
         return require_accepted();
     }
     template <typename self_type = accepted_type>
-        requires(!std::is_void_v<self_type>)
+        requires(std::same_as<self_type, accepted_type> && !std::is_void_v<self_type>)
     const self_type& value() const&& = delete;
 
     template <typename self_type = accepted_type>
-        requires(!std::is_void_v<self_type>)
+        requires(std::same_as<self_type, accepted_type> && !std::is_void_v<self_type>)
     [[nodiscard]] self_type take_value() && {
         auto& accepted_value = require_accepted();
         const consume_on_return<accepted_storage_type> consumed{storage_};

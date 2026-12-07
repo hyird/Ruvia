@@ -2,21 +2,7 @@
 function(ruvia_add_example name)
     add_executable(${name} ${ARGN})
     target_link_libraries(${name} PRIVATE ruvia::web)
-    if(MSVC)
-        target_compile_options(${name} PRIVATE /W4 /bigobj /FS /MP)
-        target_compile_definitions(${name} PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
-        set_target_properties(${name} PROPERTIES
-            INTERPROCEDURAL_OPTIMIZATION OFF
-            INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
-        if(CMAKE_INTERPROCEDURAL_OPTIMIZATION OR CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE)
-            target_link_options(${name} PRIVATE "$<$<CONFIG:Release>:/LTCG>")
-        endif()
-    else()
-        target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic)
-        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-            target_compile_options(${name} PRIVATE -Wshadow=local -Wno-psabi)
-        endif()
-    endif()
+    ruvia_configure_development_target(${name})
 endfunction()
 
 function(ruvia_add_db_example name)

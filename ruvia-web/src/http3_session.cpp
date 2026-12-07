@@ -415,11 +415,11 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
 
     // Registered last: a constructor that throws leaves no table entry behind.
     connection_ids_.reserve(2);
-    register_connection_id(*source);
     try {
         // Retransmitted client Initials still carry the Initial packet's ID.
-        if (const auto initial_destination = to_quic_cid(initial.dcid); initial_destination != *source) {
-            register_connection_id(initial_destination);
+        const auto initial_destination = to_quic_cid(initial.dcid);
+        if (!register_connection_id(*source) || (initial_destination != *source && !register_connection_id(initial_destination))) {
+            throw std::runtime_error("QUIC connection ID collision");
         }
     } catch (...) {
         unregister_connection_ids();
@@ -439,13 +439,18 @@ http3_quic_path http3_session::path(const asio::ip::udp::endpoint& remote) const
     return make_quic_path(path_local_, remote, path_interface_index_);
 }
 
-void http3_session::register_connection_id(const quic_cid& cid) {
+bool http3_session::register_connection_id(const quic_cid& cid) {
     const auto key = http3_cid_key::from(cid);
-    connection_ids_.push_back(key);
     if (!endpoint_.register_connection_id(key, *this)) {
-        connection_ids_.pop_back();
-        throw std::runtime_error("QUIC connection ID collision");
+        return false;
     }
+    try {
+        connection_ids_.push_back(key);
+    } catch (...) {
+        endpoint_.unregister_connection_id(key);
+        throw;
+    }
+    return true;
 }
 
 void http3_session::unregister_connection_ids() noexcept {
@@ -467,14 +472,11 @@ bool http3_session::new_connection_id(quic_cid& cid, http3_quic_stateless_reset_
             if (!reset_token) {
                 return false;
             }
-            const auto key = http3_cid_key::from(*minted);
-            self.connection_ids_.push_back(key);
-            if (self.endpoint_.register_connection_id(key, self)) {
+            if (self.register_connection_id(*minted)) {
                 cid = *minted;
                 token = *reset_token;
                 return true;
             }
-            self.connection_ids_.pop_back();
         }
     } catch (...) {
         return false;

@@ -188,9 +188,9 @@ ruvia::task<received_frame> read_frame(asio::ip::tcp::socket& socket) {
 
 void check_file_end(bool exhaust_connection) {
     const test_file file;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     std::exception_ptr failure;
     bool expired = false;
     bool ended = false;
@@ -302,11 +302,11 @@ void check_file_end(bool exhaust_connection) {
 }
 
 void check_concurrent_credit_waiters(std::string_view target, std::string_view expected) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
     const auto worker = loop_for_worker.worker();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     std::exception_ptr failure;
     auto run = [&]() -> ruvia::task<void> {
         const auto base_url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
@@ -384,9 +384,9 @@ TEST(Ruvia, http2_file_response_end_waits_for_exhausted_stream_window) {
 
 TEST(Ruvia, http2_buffered_response_resumes_after_stream_window_update) {
     using namespace http2_file_flow_control_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     std::exception_ptr failure;
     bool expired = false;
     bool ended = false;
@@ -493,9 +493,9 @@ TEST(Ruvia, http2_buffered_response_resumes_after_stream_window_update) {
 TEST(Ruvia, http2_file_body_is_read_only_after_send_window_is_granted) {
     using namespace http2_file_flow_control_test;
     const test_file file;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     std::exception_ptr failure;
     bool expired = false;
     bool reset = false;
@@ -600,9 +600,9 @@ TEST(Ruvia, http2_failed_file_writes_release_output_budget_slots) {
         output << std::string(mutated_file_size, 'f');
         ASSERT_TRUE(output.flush());
     }
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     std::exception_ptr failure;
     bool expired = false;
     std::string final_status{};
@@ -738,9 +738,9 @@ TEST(Ruvia, http2_empty_file_validation_precedes_end_stream_headers) {
     using namespace http2_file_flow_control_test;
     const auto& directory = empty_directory();
     const auto path = directory / "body.bin";
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     std::exception_ptr failure;
     bool expired = false;
     auto run = [&]() -> ruvia::task<void> {
@@ -1237,7 +1237,7 @@ private:
 };
 
 void exercise_abandon_during_drain() {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
     const auto worker = loop_for_worker.worker();
@@ -1292,7 +1292,7 @@ void exercise_abandon_during_drain() {
 }
 
 void exercise(response_mode mode) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     // The peer's signal borrows this handle through completion and join.
     const auto loop_for_worker = attachment.loop();

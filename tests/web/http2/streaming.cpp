@@ -310,8 +310,8 @@ using http2_streaming_test::sleeping_stream_observed;
 // the connection retire instead of staying suspended for the full duration;
 // the disconnect is not counted as a connection failure.
 TEST(Ruvia, http2_response_stream_sleep_ends_when_the_peer_disconnects) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     sleeping_stream_observed->sleep_failed_ = false;
     sleeping_stream_observed->sleep_elapsed_ = false;
     const auto failures_before = ruvia::app().stats().connection_failures_;
@@ -341,8 +341,8 @@ TEST(Ruvia, http2_response_stream_sleep_ends_when_the_peer_disconnects) {
 }
 
 TEST(Ruvia, http2_post_sse_reads_the_request_body_before_streaming) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     const auto wire = request_wire("POST", "/http2-post-sse", "{\"id\":\"1\"}");
@@ -353,8 +353,8 @@ TEST(Ruvia, http2_post_sse_reads_the_request_body_before_streaming) {
 // A quiet SSE producer waits on context::stop_token(), not on a transport
 // write or writer.sleep(). RST_STREAM must wake it without closing its sibling.
 TEST(Ruvia, http2_quiet_sse_peer_reset_cancels_wait_and_preserves_connection) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     sleeping_stream_observed->sse_wait_cancelled_ = false;
     sleeping_stream_observed->sse_wait_failed_ = false;
     sleeping_stream_observed->sse_wait_finished_ = false;
@@ -447,8 +447,8 @@ TEST(Ruvia, http2_quiet_sse_peer_reset_cancels_wait_and_preserves_connection) {
 }
 
 TEST(Ruvia, http2_opt_in_writer_sleep_preserves_reset_error) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     sleeping_stream_observed->sleep_failed_ = false;
     sleeping_stream_observed->sleep_elapsed_ = false;
     const auto before = ruvia::app().stats().connection_failures_;
@@ -474,8 +474,8 @@ TEST(Ruvia, http2_opt_in_writer_sleep_preserves_reset_error) {
 // streaming upload: the handler is dispatched for the head and consumes the
 // already-received content rather than the stream being reset.
 TEST(Ruvia, http2_streaming_upload_received_in_one_read_is_dispatched) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     for (const std::size_t body_size : {std::size_t{1}, std::size_t{5000}}) {
         asio::ip::tcp::socket client(io);
         client.connect(server.endpoint());
@@ -492,8 +492,8 @@ TEST(Ruvia, http2_streaming_upload_received_in_one_read_is_dispatched) {
 // body read), and a request whose final status is known from the head alone
 // (404) is answered with that status and never asked for its content.
 TEST(Ruvia, http2_expect_continue_is_answered_when_the_content_is_consumed) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     {
         ruvia::hpack_decoder decoder;
         asio::ip::tcp::socket client(io);
@@ -522,8 +522,8 @@ TEST(Ruvia, http2_expect_continue_is_answered_when_the_content_is_consumed) {
 // RFC 9110 9.3.2: HEAD on an SSE GET route answers 200 with the GET head and
 // ends the stream without content.
 TEST(Ruvia, http2_head_falls_back_to_sse_get_route_without_content) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     ruvia::hpack_decoder decoder;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
@@ -572,8 +572,8 @@ TEST(Ruvia, http2_head_falls_back_to_sse_get_route_without_content) {
 // 完成态拒绝非法生产/等待，aborted 与取消 token 只表示真实失败。
 TEST(Ruvia, http2_head_and_304_streams_complete_without_abort) {
     for (const bool not_modified : {false, true}) {
-        auto& io = ruvia::test::new_test_io_context();
-        ruvia::test::http_server_fixture server(io);
+        decltype(auto) io = ruvia::test::new_test_io_context();
+        ruvia::test::http_server_fixture server;
         asio::ip::tcp::socket client(io);
         client.connect(server.endpoint());
         asio::write(client, asio::buffer(request_wire(not_modified ? "GET" : "HEAD", not_modified ? "/http2-head-loop-sse?not-modified" : "/http2-head-loop-sse", {})));
@@ -613,8 +613,8 @@ TEST(Ruvia, http2_head_and_304_streams_complete_without_abort) {
 // must not be held in connection_scanner::phase::reading_payload and killed by
 // request_body_timeout_ or body_completion_timeout_ while streaming responses.
 TEST(Ruvia, http2_sse_response_is_not_killed_by_request_body_completion_timeout) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io,
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(
         ruvia::server_config{
             .idle_timeout_ = std::chrono::milliseconds(2000),
             .connection_scan_interval_ = std::chrono::milliseconds(10),
@@ -664,8 +664,8 @@ TEST(Ruvia, http2_sse_response_is_not_killed_by_request_body_completion_timeout)
 }
 
 TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     const std::string oversized(64, 'x');
     // Read through END_STREAM: a valid head alone cannot prove that the
     // rejection's borrowed diagnostic survived until its response was sent.
@@ -780,8 +780,8 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
 }
 
 TEST(Ruvia, http2_head_stream_with_trailers_strips_trailer_header_and_stops_eof_token) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     auto& observed = *sleeping_stream_observed;
     observed.head_trailer_stopped_ = false;
     observed.head_trailer_sleep_stopped_ = false;
@@ -914,10 +914,10 @@ public:
 };
 
 TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_cold_reads_and_shutdown) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto observed = prepare_observation();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     auto run = [&]() -> ruvia::task<void> {
         std::optional<ruvia::http_client_push> retained;
         std::optional<ruvia::http_client_response> retained_response;
@@ -1013,10 +1013,10 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_cold_reads
 
 TEST(Ruvia, http2_push_queue_overflow_and_disabled_permission_keep_parent_response_usable) {
     for (const bool enabled : {false, true}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         auto attachment = ruvia::event_loop_attachment(io);
         const auto observed = prepare_observation();
-        ruvia::test::http_server_fixture server(io);
+        ruvia::test::http_server_fixture server;
         auto run = [&]() -> ruvia::task<void> {
             const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
             ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .versions_ = ruvia::http_client_versions{.http1_ = false}, .push_ = {.enabled_ = enabled, .max_queued_pushes_ = 1}});
@@ -1053,10 +1053,10 @@ TEST(Ruvia, http2_push_queue_overflow_and_disabled_permission_keep_parent_respon
 // Waiting for a pushed response is a read: its timeout or an already-stopped
 // token ends only that wait, and a later response() still receives it.
 TEST(Ruvia, http2_push_response_wait_honours_its_operation) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto observed = prepare_observation();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     auto run = [&]() -> ruvia::task<void> {
         const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .versions_ = ruvia::http_client_versions{.http1_ = false}, .push_ = {.enabled_ = true}});

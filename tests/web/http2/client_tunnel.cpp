@@ -98,11 +98,11 @@ ruvia::task<void> client_tunnel_routes::echo(ruvia::context& c) {
     co_await tunnel.finish();
 }
 TEST(Ruvia, http2_client_tunnel_owns_cold_input_half_closes_and_preserves_siblings) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
     std::optional<ruvia::http_client_tunnel> retained_tunnel;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     auto run = [&]() -> ruvia::task<void> {
         const auto loop_for_worker_value = attachment.loop();
         const auto& worker_value = loop_for_worker_value.worker();
@@ -244,10 +244,10 @@ ruvia::task<void> client_tunnel_routes::no_datagrams(ruvia::context& c) {
     co_await tunnel.finish();
 }
 TEST(Ruvia, http2_client_capsule_stream_retains_results_and_cold_operations_after_shutdown) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     auto run = [&]() -> ruvia::task<void> {
         std::optional<ruvia::http_capsule> retained;
         std::unique_ptr<ruvia::task<void>> cold;
@@ -333,10 +333,10 @@ TEST(Ruvia, http2_client_capsule_stream_retains_results_and_cold_operations_afte
 // std::logic_error, received capsules stay valid, and the connection keeps
 // serving other requests.
 TEST(Ruvia, http2_client_capsule_stream_closes_when_its_tunnel_owner_is_destroyed_first) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     auto run = [&]() -> ruvia::task<void> {
         const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(5), .max_response_bytes_ = 16384, .versions_ = ruvia::http_client_versions{.http1_ = false}});
@@ -397,7 +397,7 @@ TEST(Ruvia, http2_client_capsule_stream_closes_when_its_tunnel_owner_is_destroye
 // malformed message (RFC 9297 section 3.3): RST_STREAM(PROTOCOL_ERROR) per
 // RFC 9113 section 8.1.1, not CANCEL.
 TEST(Ruvia, http2_client_udp_tunnel_skips_dropped_capsules_and_resets_malformed_input_with_protocol_error) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -508,7 +508,7 @@ TEST(Ruvia, http2_client_udp_tunnel_skips_dropped_capsules_and_resets_malformed_
 // A truncated capsule remains an application error after both HTTP/2 stream
 // directions close; a closed stream need not emit another reset frame.
 TEST(Ruvia, http2_client_half_closed_tunnel_rejects_truncated_capsule_on_end_stream) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     bool server_done = false;
@@ -586,7 +586,7 @@ TEST(Ruvia, http2_client_half_closed_tunnel_rejects_truncated_capsule_on_end_str
 // HTTP/2 connection generation must not submit RST_STREAM(PROTOCOL_ERROR) on
 // the same stream ID of a newly reconnected HTTP/2 session.
 TEST(Ruvia, http2_client_stale_tunnel_malformed_abort_does_not_reset_reconnected_session_stream) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     ruvia::http_stream_id second_conn_rst_stream_id = 0;

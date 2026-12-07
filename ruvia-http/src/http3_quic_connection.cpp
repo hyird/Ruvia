@@ -146,6 +146,13 @@ struct native_path_buffer final {
 }
 
 [[nodiscard]] http3_connection_options resolve_http3_options(const http3_quic_connection_options& options, http3_received_data_credit_sink_type sink, void* context) {
+    constexpr auto max_stream_count = std::uint64_t{1} << 60;  // RFC 9000 §4.6
+    if (options.initial_max_streams_bidi_ > max_stream_count || options.initial_max_streams_uni_ > max_stream_count ||
+        options.initial_max_data_ > NGTCP2_MAX_VARINT || options.initial_max_stream_data_ > NGTCP2_MAX_VARINT ||
+        options.active_connection_id_limit_ < 2 || options.active_connection_id_limit_ > NGTCP2_MAX_VARINT ||
+        options.max_udp_payload_size_ < NGTCP2_MAX_UDP_PAYLOAD_SIZE || options.max_udp_payload_size_ > NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE) {
+        throw std::invalid_argument("invalid QUIC transport limits");
+    }
     if (options.http3_.received_data_credit_sink_ != nullptr || options.http3_.received_data_credit_context_ != nullptr) {
         throw std::invalid_argument("HTTP/3 QUIC connection owns the received DATA credit sink");
     }
@@ -181,7 +188,7 @@ public:
         http3_(role, http3_options_, options.initial_max_streams_bidi_) {
         ngtcp2_ccerr_default(&close_error_);
         const bool server = role == http_connection_role::server;
-        if (options.handshake_timeout_.count() < 0 || options.idle_timeout_.count() < 0 || options.max_udp_payload_size_ == 0 || options.max_pending_datagram_bytes_ == 0 || options.source_connection_id_.empty() || (!server && options.destination_connection_id_.empty()) || options.active_connection_id_limit_ < 2) {
+        if (options.handshake_timeout_.count() < 0 || options.idle_timeout_.count() < 0 || options.max_pending_datagram_bytes_ == 0 || options.source_connection_id_.empty() || (!server && options.destination_connection_id_.size() < quic_min_initial_dcid_bytes)) {
             throw std::invalid_argument("invalid HTTP/3 QUIC connection options");
         }
         if (server != options.original_destination_connection_id_.has_value() || (!server && (options.retry_source_connection_id_.has_value() || !options.retry_token_.empty() || options.stateless_reset_token_.has_value() || options.disable_active_migration_))) {
@@ -228,6 +235,15 @@ public:
         callbacks_.stream_close2 = stream_close_callback;
         callbacks_.recv_datagram = recv_datagram_callback;
         callbacks_.tls_early_data_rejected = early_data_rejected_callback;
+
+        if ((server ? callbacks_.recv_client_initial == nullptr : callbacks_.client_initial == nullptr || callbacks_.recv_retry == nullptr) ||
+            callbacks_.recv_crypto_data == nullptr || callbacks_.encrypt == nullptr || callbacks_.decrypt == nullptr || callbacks_.hp_mask == nullptr ||
+            callbacks_.rand == nullptr || callbacks_.update_key == nullptr || callbacks_.version_negotiation == nullptr ||
+            callbacks_.delete_crypto_aead_ctx == nullptr || callbacks_.delete_crypto_cipher_ctx == nullptr ||
+            (callbacks_.get_new_connection_id == nullptr && callbacks_.get_new_connection_id2 == nullptr) ||
+            (callbacks_.get_path_challenge_data == nullptr && callbacks_.get_path_challenge_data2 == nullptr)) {
+            throw std::invalid_argument("missing required QUIC connection callbacks");
+        }
 
         ngtcp2_settings settings;
         ngtcp2_settings_default(&settings);
@@ -794,7 +810,7 @@ http3_quic_result http3_quic_connection::receive_datagram(const http3_quic_path&
     if (const auto closed = impl_->check_open()) {
         return *closed;
     }
-    if (impl_->http3_.events_pending()) {
+    if (ecn > NGTCP2_ECN_MASK || impl_->http3_.events_pending()) {
         return {.status_ = http3_quic_status::invalid_state};
     }
     const native_path_buffer native_path(path);
@@ -1119,9 +1135,17 @@ std::optional<std::uint64_t> http3_quic_connection::transport_error() const noex
 }
 
 quic_packet_version_cid decode_quic_packet_version_cid(byte_view packet, std::size_t short_dcid_size) noexcept {
+    if (packet.empty() || ((std::to_integer<unsigned int>(packet.front()) & 0x80U) == 0 && short_dcid_size > quic_max_cid_bytes)) {
+        return {};
+    }
     ngtcp2_version_cid header{};
     const auto decoded = ngtcp2_pkt_decode_version_cid(&header, reinterpret_cast<const std::uint8_t*>(packet.data()), packet.size(), short_dcid_size);
-    if ((decoded != 0 && decoded != NGTCP2_ERR_VERSION_NEGOTIATION) || header.dcidlen > NGTCP2_MAX_CIDLEN || header.scidlen > NGTCP2_MAX_CIDLEN) {
+    if (decoded != 0 && decoded != NGTCP2_ERR_VERSION_NEGOTIATION) {
+        return {};
+    }
+    // Unsupported versions and Version Negotiation use the version-independent
+    // one-byte CID length, not the 20-byte limit of QUIC v1 and v2.
+    if (decoded == 0 && header.version != 0 && (header.dcidlen > quic_max_cid_bytes || header.scidlen > quic_max_cid_bytes)) {
         return {};
     }
     return {
@@ -1146,6 +1170,14 @@ std::optional<quic_initial_packet_header> decode_quic_initial_packet(byte_view p
 }
 
 std::size_t write_quic_version_negotiation_packet(mutable_byte_view output, std::uint8_t unused_random, byte_view dcid, byte_view scid, std::span<const std::uint32_t> supported_versions) noexcept {
+    constexpr auto max_cid_length = (std::numeric_limits<std::uint8_t>::max)();
+    if (dcid.size() > max_cid_length || scid.size() > max_cid_length || supported_versions.empty()) {
+        return 0;
+    }
+    const auto header_bytes = 7 + dcid.size() + scid.size();
+    if (output.size() < header_bytes || supported_versions.size() > (output.size() - header_bytes) / sizeof(std::uint32_t)) {
+        return 0;
+    }
     const auto written = ngtcp2_pkt_write_version_negotiation(reinterpret_cast<std::uint8_t*>(output.data()), output.size(), unused_random, reinterpret_cast<const std::uint8_t*>(dcid.data()), dcid.size(), reinterpret_cast<const std::uint8_t*>(scid.data()), scid.size(), supported_versions.data(), supported_versions.size());
     return written > 0 ? static_cast<std::size_t>(written) : 0;
 }

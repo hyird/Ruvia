@@ -114,7 +114,7 @@ private:
 // A response on a connection that is not reused completes even when trailing
 // bytes arrive with it: they are discarded with the connection, not parsed.
 TEST(Ruvia, http1_response_on_a_closing_connection_discards_trailing_bytes) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_head_peer peer(io, worker.worker_, {"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhelloXjunk", "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 6\r\n\r\ndeniedHTTP/1.1 200 OK\r\n\r\n"});
     peer.start();
@@ -147,7 +147,7 @@ TEST(Ruvia, http1_response_on_a_closing_connection_discards_trailing_bytes) {
 
 TEST(Ruvia, http1_client_reuses_connection_after_buffering_redirect_with_empty_fragment) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     asio::ip::tcp::socket socket(io);
@@ -210,7 +210,7 @@ TEST(Ruvia, http1_client_reuses_connection_after_buffering_redirect_with_empty_f
 
 TEST(Ruvia, http1_client_reuses_connection_after_head_and_get_of_the_same_representation) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     asio::ip::tcp::socket socket(io);
@@ -283,7 +283,7 @@ TEST(Ruvia, http1_client_reuses_connection_after_head_and_get_of_the_same_repres
 }
 
 TEST(Ruvia, http_client_retries_only_idempotent_requests_after_a_reused_connection_fails_before_its_response) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     unsigned connections = 0;
@@ -380,7 +380,7 @@ TEST(Ruvia, http_client_retries_only_idempotent_requests_after_a_reused_connecti
 }
 
 TEST(Ruvia, http_client_abandoned_queued_request_is_never_written) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::vector<std::string> request_lines{};
@@ -458,7 +458,7 @@ TEST(Ruvia, http_client_abandoned_queued_request_is_never_written) {
 // Dropping an exchange whose connection is still being established cancels
 // that connect: the slot frees at once instead of after connect_timeout_.
 TEST(Ruvia, http_client_abandoned_request_cancels_its_connect_in_progress) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -524,7 +524,7 @@ TEST(Ruvia, http_client_finishes_upload_after_an_early_persistent_response_befor
         const bool expect_continue = mode != release_mode::immediate;
         const bool timeout_release = mode == release_mode::timed_out || mode == release_mode::submillisecond_timeout;
         for (const bool known_length : {false, true}) {
-            auto& io = ruvia::test::new_test_io_context();
+            decltype(auto) io = ruvia::test::new_test_io_context();
             test_worker worker(io);
             asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
             std::exception_ptr peer_failure;
@@ -640,7 +640,7 @@ TEST(Ruvia, http1_client_empty_writes_leave_early_response_and_producer_end_inde
     using ruvia::http_client_test::http_client_pool_test::scripted_origin;
     for (const bool known_zero : {false, true}) {
         SCOPED_TRACE(known_zero);
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         scripted_origin origin(io, worker.worker_);
         asio::ip::tcp::socket socket(io);
@@ -704,7 +704,7 @@ TEST(Ruvia, http1_client_empty_writes_leave_early_response_and_producer_end_inde
 }
 
 TEST(Ruvia, http_client_abandoned_upload_cancels_its_retained_incomplete_response) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -769,7 +769,7 @@ TEST(Ruvia, http_client_abandoned_upload_cancels_its_retained_incomplete_respons
 }
 
 TEST(Ruvia, http_client_bounds_unfinished_upload_after_response_body_completion) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -849,7 +849,7 @@ TEST(Ruvia, http_client_bounds_unfinished_upload_after_response_body_completion)
 // cancellation. The response body is left unread so the receiver sits in the
 // backpressure wait without a read in flight and only the upload observes the reset.
 TEST(Ruvia, http_client_reports_upload_transport_failure_during_response_body) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::exception_ptr peer_failure;
@@ -911,7 +911,7 @@ TEST(Ruvia, http_client_reports_upload_transport_failure_during_response_body) {
 
 TEST(Ruvia, http_capsule_client_retains_payloads_across_reads_and_rejects_truncated_frames) {
     for (const bool truncated : {false, true}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         asio::ip::tcp::acceptor acceptor(io, {asio::ip::tcp::v4(), 0});
         ruvia::worker_signal peer_done(worker.worker_);
@@ -986,7 +986,7 @@ TEST(Ruvia, http_capsule_client_retains_payloads_across_reads_and_rejects_trunca
 // origin. A CONNECT-UDP tunnel to another authority carries none of them, and
 // that authority's Set-Cookie does not enter the origin's jar.
 TEST(Ruvia, http_client_scopes_cookies_to_the_origin_authority_for_tunnels) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_head_peer peer(io, worker.worker_,
         {"HTTP/1.1 407 Proxy Authentication Required\r\nSet-Cookie: tunnel=other\r\nContent-Length: 0\r\n"
@@ -1026,7 +1026,7 @@ TEST(Ruvia, http_client_scopes_cookies_to_the_origin_authority_for_tunnels) {
 // with timeout long before request_timeout_ and loses the connection.
 TEST(Ruvia, http1_client_read_timeout_bounds_a_stalled_response_head_and_body) {
     for (const bool head_sent : {false, true}) {
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
         bool client_closed = false;
@@ -1088,7 +1088,7 @@ TEST(Ruvia, http1_client_read_timeout_bounds_a_stalled_response_head_and_body) {
 // idle_timeout_ closes a pooled keep-alive connection that no exchange reused,
 // without a request; the next request opens a new connection.
 TEST(Ruvia, http1_client_idle_timeout_closes_an_unused_pooled_connection) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::optional<asio::ip::tcp::socket> idle_socket;
@@ -1174,7 +1174,7 @@ TEST(Ruvia, http1_client_idle_timeout_closes_an_unused_pooled_connection) {
 TEST(Ruvia, http1_client_closes_an_idle_connection_its_peer_ended_or_wrote_to) {
     for (const bool peer_writes : {false, true}) {
         using namespace http_client_pool_test;
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         test_worker worker(io);
         scripted_origin origin(io, worker.worker_);
         std::optional<std::chrono::steady_clock::duration> closed_after;
@@ -1229,7 +1229,7 @@ TEST(Ruvia, http1_client_closes_an_idle_connection_its_peer_ended_or_wrote_to) {
 
 TEST(Ruvia, http_client_enforces_max_in_flight_bytes_across_retained_responses) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     const std::string body_chunk(16384, 'm');
@@ -1270,7 +1270,7 @@ TEST(Ruvia, http_client_enforces_max_in_flight_bytes_across_retained_responses) 
 
 TEST(Ruvia, http_client_recovers_max_open_one_after_orphan_reader_completion) {
     using namespace http_client_pool_test;
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     scripted_origin origin(io, worker.worker_);
     const auto script = [&]() -> asio::awaitable<void> {

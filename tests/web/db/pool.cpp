@@ -67,7 +67,8 @@ TEST(Ruvia, db_retry_classifies_only_server_transaction_conflicts) {
 
 TEST(Ruvia, db_retry_invokes_a_fresh_task_and_preserves_its_move_only_result) {
     using namespace ruvia;
-    auto attachment = event_loop_attachment(test::new_test_io_context());
+    decltype(auto) attachment_io = test::new_test_io_context();
+    auto attachment = event_loop_attachment(attachment_io);
     const auto loop = attachment.loop();
     const auto worker = loop.worker();
     int attempts = 0;
@@ -88,7 +89,8 @@ TEST(Ruvia, db_retry_invokes_a_fresh_task_and_preserves_its_move_only_result) {
 
 TEST(Ruvia, db_retry_preserves_the_last_error_and_does_not_repeat_permanent_failures) {
     using namespace ruvia;
-    auto attachment = event_loop_attachment(test::new_test_io_context());
+    decltype(auto) attachment_io = test::new_test_io_context();
+    auto attachment = event_loop_attachment(attachment_io);
     const auto loop = attachment.loop();
     const auto worker = loop.worker();
     const auto exercise = [&]() -> task<void> {
@@ -113,7 +115,8 @@ TEST(Ruvia, db_retry_preserves_the_last_error_and_does_not_repeat_permanent_fail
 
 TEST(Ruvia, db_retry_cancels_pending_backoff_and_does_not_start_when_stopped) {
     using namespace ruvia;
-    auto attachment = event_loop_attachment(test::new_test_io_context());
+    decltype(auto) attachment_io = test::new_test_io_context();
+    auto attachment = event_loop_attachment(attachment_io);
     const auto loop = attachment.loop();
     const auto worker = loop.worker();
     stop_source stop;
@@ -166,7 +169,7 @@ TEST(Ruvia, db_pool_rejects_zero_capacity_at_configuration) {
 TEST(Ruvia, db_native_startup_cancellation_joins_offloaded_steps_before_retirement) {
     for (const auto driver : database_drivers) {
         for (const int mode : {0, 1, 2}) {
-            auto& io = ruvia::test::new_test_io_context();
+            decltype(auto) io = ruvia::test::new_test_io_context();
             ruvia::blocking_pool blocking({.thread_count_ = 1, .queue_capacity_ = 4});
             std::promise<void> release;
             const auto gate = release.get_future().share();
@@ -254,7 +257,7 @@ TEST(Ruvia, db_pool_opens_the_configured_number_of_connections) {
         auto config = peer.config();
         config.driver_ = driver;
         config.pool_size_per_worker_ = 3;
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         auto attachment = ruvia::event_loop_attachment(io);
         ruvia::db_client client(attachment.loop(), config);
         // Retained configuration owns its values independently of the caller.
@@ -281,7 +284,7 @@ TEST(Ruvia, db_pool_failed_startup_retires_already_connected_slots) {
         config.driver_ = driver;
         config.pool_size_per_worker_ = 3;
         config.connect_timeout_ = std::chrono::seconds(1);
-        auto& io = ruvia::test::new_test_io_context();
+        decltype(auto) io = ruvia::test::new_test_io_context();
         auto attachment = ruvia::event_loop_attachment(io);
         ruvia::db_client client(attachment.loop(), config);
         bool entered = false;
@@ -431,7 +434,7 @@ TEST(Ruvia, db_pool_transaction_retirement_checks_server_state_before_reuse) {
             auto config = peer.config();
             config.driver_ = db_driver::mariadb;
             config.pool_size_per_worker_ = 1;
-            auto& io = test::new_test_io_context();
+            decltype(auto) io = test::new_test_io_context();
             auto attachment = event_loop_attachment(io);
             db_client client(attachment.loop(), config);
             test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
@@ -471,7 +474,7 @@ TEST(Ruvia, db_pool_allows_parallel_transactions_and_reuses_released_connections
     auto config = peer.config();
     config.pool_size_per_worker_ = 2;
     config.acquire_timeout_ = std::chrono::milliseconds(100);
-    auto& io = test::new_test_io_context();
+    decltype(auto) io = test::new_test_io_context();
     auto attachment = event_loop_attachment(io);
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [&](db_client& value) -> task<void> {
@@ -528,7 +531,8 @@ TEST(Ruvia, db_postgresql_live_transaction_modes_reset_on_the_same_connection) {
     ASSERT_EQ(end, text.data() + text.size());
     ASSERT_NE(port, 0);
 
-    event_loop_attachment attachment(test::new_test_io_context());
+    decltype(auto) attachment_io = test::new_test_io_context();
+    event_loop_attachment attachment(attachment_io);
     db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1, .command_timeout_ = std::chrono::seconds(2)});
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
         using isolation = db_transaction_isolation;
@@ -623,7 +627,8 @@ TEST(Ruvia, db_postgresql_live_nested_savepoints_recover_and_reuse_the_connectio
     ASSERT_EQ(end, text.data() + text.size());
     ASSERT_NE(port, 0);
 
-    event_loop_attachment attachment(test::new_test_io_context());
+    decltype(auto) attachment_io = test::new_test_io_context();
+    event_loop_attachment attachment(attachment_io);
     db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1, .command_timeout_ = std::chrono::seconds(2)});
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
         const auto db = connected.db();
@@ -692,7 +697,7 @@ TEST(Ruvia, db_pool_shutdown_wakes_waiters_while_all_connections_are_leased) {
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.column_ = std::string(""), .command_ = std::string("BEGIN"), .status_ = 'T'}, {.column_ = std::string(""), .command_ = std::string("BEGIN"), .status_ = 'T'}}), 2);
     auto config = peer.config();
     config.pool_size_per_worker_ = 2;
-    auto& io = test::new_test_io_context();
+    decltype(auto) io = test::new_test_io_context();
     auto attachment = event_loop_attachment(io);
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [&](db_client& value) -> task<void> {
@@ -818,6 +823,23 @@ TEST(Ruvia, db_migrator_validates_before_opening_connection) {
         rejected = std::string_view(error.what()) == "database migration ids must be unique, including case";
     }
     EXPECT_TRUE(rejected);
+    for (const auto id : {"\fversion", "version\v"}) {
+        const std::array plan{ruvia::db_migration{{.id_ = id, .sql_ = "SELECT 1"}}};
+        EXPECT_THROW((void)migrator.migrate(plan), std::invalid_argument);
+    }
+}
+
+TEST(Ruvia, db_migrator_host_bridge_rejects_calls_from_a_worker) {
+    migrator_loop worker;
+    worker.loops_.start();
+    const auto run = []() -> ruvia::task<void> {
+        ruvia::stop_source stop;
+        stop.request_stop();
+        EXPECT_THROW((void)ruvia::db_migrator::run(test_db_config(), {}, {}, {.stop_token_ = stop.token()}), std::logic_error);
+        co_return;
+    };
+    worker.loop().submit(run()).take_value().take_value();
+    worker.loops_.join();
 }
 
 TEST(Ruvia, db_migrator_distinguishes_sql_trivia_from_migration_text) {
@@ -979,7 +1001,8 @@ protected:
     template <typename callback_type>
     void use_database(callback_type&& callback) const {
         using namespace ruvia;
-        event_loop_attachment attachment(test::new_test_io_context());
+        decltype(auto) attachment_io = test::new_test_io_context();
+        event_loop_attachment attachment(attachment_io);
         db_client client(attachment.loop(), config_);
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
             auto db = connected.db();
@@ -1231,7 +1254,7 @@ void check_session_ended_while_idle(ruvia::test::backend_startup_peer& peer, ruv
     using namespace ruvia;
     auto config = peer.config();
     config.driver_ = driver;
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config);
     std::string before{};
@@ -1273,7 +1296,7 @@ TEST(Ruvia, db_connection_lost_mid_result_is_an_io_error) {
     };
     for (const auto driver : drivers) {
         for (const auto kind : {statement_kind::query, statement_kind::execute, statement_kind::stream}) {
-            auto& context_value = test::new_test_io_context();
+            decltype(auto) context_value = test::new_test_io_context();
             auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
             std::optional<std::error_code> code;
             test::with_connected_db_client(attachment, db_config{.driver_ = driver}, test::backend_startup_peer::after_startup::drop_mid_result, [&](db_client& client) -> task<void> {
@@ -1316,7 +1339,7 @@ TEST(Ruvia, db_session_ended_while_idle_reconnects_before_the_next_statement) {
 TEST(Ruvia, db_rejected_statement_keeps_the_pooled_connection) {
     using namespace ruvia;
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.error_ = std::string("duplicate key value violates unique constraint"), .sql_state_ = std::string("23505")}, {.rows_ = std::vector<std::string>({std::string("kept")})}}));
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     std::optional<std::error_code> code;
@@ -1344,7 +1367,7 @@ TEST(Ruvia, db_rejected_statement_keeps_the_pooled_connection) {
 TEST(Ruvia, db_postgresql_statement_error_omits_server_text) {
     using namespace ruvia;
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.error_ = std::string("duplicate key value violates unique constraint for secret@example.com"), .sql_state_ = std::string("23505")}}));
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     std::optional<std::error_code> code;
@@ -1372,7 +1395,7 @@ TEST(Ruvia, db_postgresql_statement_error_omits_server_text) {
 TEST(Ruvia, db_rejected_transaction_statement_rolls_back_on_the_kept_connection) {
     using namespace ruvia;
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.column_ = std::string(""), .command_ = std::string("BEGIN"), .status_ = 'T'}, {.status_ = 'E', .error_ = std::string("syntax error at or near \"SELEC\"")}, {.column_ = std::string(""), .command_ = std::string("ROLLBACK")}, {.rows_ = std::vector<std::string>({std::string("after")})}}));
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     std::optional<std::error_code> code;
@@ -1409,7 +1432,7 @@ TEST(Ruvia, db_copy_result_fails_the_statement_and_closes_the_connection) {
     for (const auto copy : {direction::input, direction::output}) {
         for (const auto kind : {statement_kind::query, statement_kind::execute}) {
             test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::reaccept, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.copy_ = copy}, {.rows_ = std::vector<std::string>({std::string("fresh")})}}));
-            auto& context_value = test::new_test_io_context();
+            decltype(auto) context_value = test::new_test_io_context();
             auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
             db_client client(attachment.loop(), peer.config());
             std::optional<std::error_code> code;
@@ -1446,7 +1469,7 @@ TEST(Ruvia, db_mariadb_statement_error_omits_server_text) {
     using peer_type = test::backend_startup_peer;
     const peer_type::maria_reply duplicate{.column_ = std::string(""), .error_ = std::string("Duplicate entry 'secret@example.com' for key 'email'"), .code_ = 1062, .sql_state_ = std::string("23000")};
     peer_type peer(std::vector<peer_type::maria_reply>({duplicate, duplicate}), peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     auto config = peer.config();
     config.driver_ = db_driver::mariadb;
@@ -1505,7 +1528,7 @@ using parameter_values = std::vector<std::optional<std::string>>;
 TEST(Ruvia, db_postgresql_repeated_statement_is_parsed_once_per_connection) {
     using namespace ruvia;
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.rows_ = std::vector<std::string>({std::string("d")})}, {.rows_ = std::vector<std::string>({std::string("e")})}, {.rows_ = std::vector<std::string>({std::string("f")})}}));
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     std::vector<std::string> values{};
@@ -1546,7 +1569,7 @@ TEST(Ruvia, db_postgresql_stale_cached_statement_is_retried) {
     };
     for (const auto stale : {stale_case{"0A000", "RevalidateCachedQuery"}, stale_case{"26000", "FetchPreparedStatement"}}) {
         test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.error_ = std::string("stale statement"), .sql_state_ = std::string(stale.sql_state_), .routine_ = std::string(stale.routine_)}, {.rows_ = std::vector<std::string>({std::string("c")})}}));
-        auto& context_value = test::new_test_io_context();
+        decltype(auto) context_value = test::new_test_io_context();
         auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
         db_client client(attachment.loop(), peer.config());
         std::vector<std::string> values{};
@@ -1568,7 +1591,7 @@ TEST(Ruvia, db_postgresql_stale_cached_statement_is_retried) {
 TEST(Ruvia, db_postgresql_stale_statement_in_transaction_fails_and_is_parsed_again) {
     using namespace ruvia;
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.column_ = std::string(""), .command_ = std::string("BEGIN"), .status_ = 'T'}, {.rows_ = std::vector<std::string>({std::string("a")}), .status_ = 'T'}, {.rows_ = std::vector<std::string>({std::string("b")}), .status_ = 'T'}, {.status_ = 'E', .error_ = std::string("cached plan must not change result type"), .sql_state_ = std::string("0A000"), .routine_ = std::string("RevalidateCachedQuery")}, {.column_ = std::string(""), .command_ = std::string("ROLLBACK")}, {.rows_ = std::vector<std::string>({std::string("c")})}}));
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     std::string sql_state{};
@@ -1605,7 +1628,7 @@ TEST(Ruvia, db_postgresql_stale_statement_in_transaction_fails_and_is_parsed_aga
 TEST(Ruvia, db_postgresql_stale_sql_state_raised_by_the_statement_is_not_retried) {
     using namespace ruvia;
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.error_ = std::string("not supported"), .sql_state_ = std::string("0A000"), .routine_ = std::string("ExecInitNode")}, {.rows_ = std::vector<std::string>({std::string("c")})}}));
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     std::optional<std::error_code> code;
@@ -2139,7 +2162,7 @@ TEST(Ruvia, db_pool_exclusive_waiter_timeout_immediately_unblocks_queued_shared_
             {.rows_ = {"third"}},
         }),
         peer_type::after_startup::idle);
-    auto& context_value = test::new_test_io_context();
+    decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 16});
     auto cfg = peer.config();
     cfg.driver_ = db_driver::mariadb;
@@ -2181,7 +2204,7 @@ TEST(Ruvia, db_query_stream_read_honors_host_stop_while_per_call_token_stays_liv
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<peer_type::postgres_reply>({{.rows_ = {"first", "second"}, .command_ = "SELECT 2", .deferred_ = true, .first_row_before_hold_ = true}}));
     auto config = peer.config();
     config.read_timeout_.reset();
-    auto& io = test::new_test_io_context();
+    decltype(auto) io = test::new_test_io_context();
     auto attachment = event_loop_attachment(io, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config);
     stop_source per_call_stop;

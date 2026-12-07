@@ -163,8 +163,7 @@ struct redis_pool::shared_member final {
 
     void arm_command_timer() {
         timer_.cancel();
-        command_deadline_ = operation_timeout_.constrained_by(pool_.command_timeout_);
-        if (const auto deadline_point = command_deadline_.deadline()) {
+        if (const auto deadline_point = operation_timeout_.constrained_by(pool_.command_timeout_).deadline()) {
             if (*deadline_point <= std::chrono::steady_clock::now()) {
                 pool_.abandon_shared_member(*this, client_abort_reason::timeout);
                 pool_.settle_shared_member(*this, shared_event::command_timed_out);
@@ -182,7 +181,7 @@ struct redis_pool::shared_member final {
     redis_pool& pool_;
     std::string wire_;
     operation_deadline operation_timeout_;
-    operation_deadline command_deadline_;
+    operation_deadline admission_deadline_;
     const stop_token& stop_token_;
     redis_value reply_{};
     std::exception_ptr failure_{};
@@ -432,6 +431,7 @@ task<redis_value> redis_pool::execute_exclusive_wire(std::string wire, operation
     slot_pool_type::cancellation_guard cancellation(slots_, slot, stop_token_value);
     auto& connection = *connections_[slot];
     try {
+        slots_.throw_if_aborted(slot);
         if (!connection.reusable_idle()) {
             co_await connection.connect(&operation_timeout_value, command_timeout_);
         }
@@ -601,6 +601,7 @@ bool redis_pool::admit_shared_member(shared_member& member) {
 }
 
 void redis_pool::park_shared_member(shared_member& member, const operation_deadline& admission_deadline) {
+    member.admission_deadline_ = admission_deadline;
     if (const auto deadline_point = admission_deadline.deadline()) {
         if (*deadline_point <= std::chrono::steady_clock::now()) {
             slot_policy::throw_acquire_failure(*this, wait_status::timed_out);
@@ -640,12 +641,27 @@ void redis_pool::unpark_shared_member(shared_member& member) noexcept {
     member.next_parked_ = nullptr;
 }
 
-void redis_pool::dispatch_shareable() noexcept {
-    while (parked_head_ != nullptr && !slots_.closing()) {
+redis_pool::shared_member* redis_pool::next_waiter() noexcept {
+    while (parked_head_ != nullptr) {
         auto& head = *parked_head_;
-        if (!may_share(head.arrival_)) {
+        const bool stopped = head.stopped();
+        if (!stopped && !head.admission_deadline_.expired()) {
+            return &head;
+        }
+        unpark_shared_member(head);
+        head.phase_ = shared_phase::settled;
+        settle_shared_member(head, stopped ? shared_event::cancelled : shared_event::acquire_timed_out);
+    }
+    return nullptr;
+}
+
+void redis_pool::dispatch_shareable() noexcept {
+    while (!slots_.closing()) {
+        auto* waiting = next_waiter();
+        if (waiting == nullptr || !may_share(waiting->arrival_)) {
             return;
         }
+        auto& head = *waiting;
         std::optional<std::size_t> target_slot;
         bool founder = false;
         if (const auto free_slot = slots_.try_acquire()) {
@@ -668,8 +684,9 @@ void redis_pool::dispatch_shareable() noexcept {
 }
 
 void redis_pool::release_slot(std::size_t slot) noexcept {
-    if (allow_sharing_ && parked_head_ != nullptr && !slots_.closing() && may_share(parked_head_->arrival_)) {
-        auto& head = *parked_head_;
+    auto* waiting = allow_sharing_ && !slots_.closing() ? next_waiter() : nullptr;
+    if (waiting != nullptr && may_share(waiting->arrival_)) {
+        auto& head = *waiting;
         unpark_shared_member(head);
         try {
             join_shared_slot(head, slot, true);
@@ -832,7 +849,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
     auto& group = *shared_groups_[slot];
     auto& connection = *connections_[slot];
     try {
-        if (group.connecting_) {
+        if (group.connecting_ && !group.closing_ && !slots_.closing()) {
             const auto* founder = group.records_[group.head_];
             const auto connect_deadline = founder != nullptr ? founder->operation_timeout_ : operation_deadline(config_.connect_timeout_);
             connection.close();
@@ -954,6 +971,11 @@ task<redis_value> redis_pool::execute_shared_wire(std::string wire, operation_de
     }
 
     shared_member member(*this, std::move(wire), operation_timeout_value, stop_token_value);
+    // Registration can deliver a racing stop inline, before the member has
+    // either a queue position or a flight for the callback to retire.
+    if (member.stopped()) {
+        throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
+    }
     member.arrival_ = next_arrival();
     if (parked_head_ != nullptr || !admit_shared_member(member)) {
         park_shared_member(member, admission_deadline);
@@ -1020,6 +1042,7 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_ow
     slot_pool_type::cancellation_guard cancellation(slots_, slot, options.stop_token_);
     auto& connection = *connections_[slot];
     try {
+        slots_.throw_if_aborted(slot);
         if (!connection.reusable_idle()) {
             co_await connection.connect(&operation_timeout_value, command_timeout_);
         }
@@ -1180,10 +1203,10 @@ void redis_connection::finish_transport_write(const client_transport_result& wri
     }
 }
 
-task<void> redis_connection::write_request(const operation_deadline& timeout, redis_request_content content) {
+task<void> redis_connection::write_request(const operation_deadline& timeout) {
     // Closing the socket does not end an in-flight write's borrow. Retire the
     // buffer only after the transport task completes, including on exception.
-    const request_buffer_guard release(write_buffer_, content);
+    const request_buffer_guard release(write_buffer_, redis_request_content::ordinary);
     const auto written = co_await start_transport_write(timeout);
     finish_transport_write(written);
 }
@@ -1305,18 +1328,12 @@ task<void> redis_connection::connect(const operation_deadline* operation_timeout
             const std::array<std::string_view, 3> user_args{"AUTH", std::string_view(config_.username_), password};
             const std::array<std::string_view, 2> password_args{"AUTH", password};
             const auto auth_args = config_.username_.empty() ? std::span<const std::string_view>(password_args) : std::span<const std::string_view>(user_args);
-            const auto reply = co_await exchange_control_command(auth_args, control_deadline, redis_request_content::credential);
-            if (reply.kind() == redis_value::kind_type::error) {
-                throw redis_error(backend_error_code::connect_failed, reply.error());
-            }
+            co_await exchange_control_command(auth_args, control_deadline, redis_request_content::credential);
         }
         if (config_.database_ != 0) {
             std::array<char, max_decimal_size> database_digits;
             const std::array<std::string_view, 2> args{"SELECT", format_decimal(database_digits, config_.database_)};
-            const auto reply = co_await exchange_control_command(args, control_deadline, redis_request_content::ordinary);
-            if (reply.kind() == redis_value::kind_type::error) {
-                throw redis_error(backend_error_code::connect_failed, reply.error());
-            }
+            co_await exchange_control_command(args, control_deadline, redis_request_content::ordinary);
         }
     } catch (...) {
         close();
@@ -1324,11 +1341,21 @@ task<void> redis_connection::connect(const operation_deadline* operation_timeout
     }
 }
 
-task<redis_value> redis_connection::exchange_control_command(std::span<const std::string_view> args, operation_deadline deadline, redis_request_content content) {
-    write_buffer_.clear();
-    append_resp_command(write_buffer_, args);
-    co_await write_request(deadline, content);
-    co_return co_await read_reply(deadline);
+task<void> redis_connection::exchange_control_command(std::span<const std::string_view> args, operation_deadline deadline, redis_request_content content) {
+    {
+        const request_buffer_guard release(write_buffer_, content);
+        write_buffer_.clear();
+        append_resp_command(write_buffer_, args);
+        const auto written = co_await start_transport_write(deadline);
+        finish_transport_write(written);
+    }
+    const auto reply = co_await read_reply(deadline);
+    if (reply.kind() == redis_value::kind_type::error) {
+        throw redis_error(backend_error_code::connect_failed, "Redis connection setup command was rejected");
+    }
+    if (reply.kind() != redis_value::kind_type::string || reply.string() != "OK") {
+        throw redis_error(backend_error_code::protocol_error, "unexpected Redis connection setup reply");
+    }
 }
 
 }  // namespace ruvia::detail

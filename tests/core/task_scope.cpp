@@ -712,56 +712,56 @@ TEST(Ruvia, task_scope_lifecycle) {
 }
 
 TEST(Ruvia, task_scope_join_releases_observed_failure) {
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_join_releases_observed_failure(loop.worker()));
 }
 
 TEST(Ruvia, task_scope_joins_same_wake_children_and_can_spawn_again_before_join) {
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_same_wake_completion_and_reuse(loop.worker()));
 }
 
 TEST(Ruvia, task_scope_failure_cancels_and_joins_suspended_sibling) {
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_failure_cancels_sibling(loop.worker()));
 }
 
 TEST(Ruvia, task_scope_and_operation_scope_join_mixed_siblings) {
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_task_and_operation_joins_with_mixed_siblings(loop.worker()));
 }
 
 TEST(Ruvia, task_scope_stop_callback_can_start_an_immediately_failing_child) {
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_stop_callback_starts_child(loop.worker()));
 }
 
 TEST(Ruvia, task_scope_retires_first_result_and_delivers_second_before_join) {
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_scoped_result_retirement_order(loop.worker(), false));
 }
 
 TEST(Ruvia, task_scope_reports_first_result_failure_and_delivers_second_before_join) {
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_scoped_result_retirement_order(loop.worker(), true));
 }
 
 TEST(Ruvia, task_scope_join_waits_for_deadline_result) {
-    auto& context = ruvia::test::new_test_io_context();
+    decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_join_waits_for_deadline_result(loop.worker()));

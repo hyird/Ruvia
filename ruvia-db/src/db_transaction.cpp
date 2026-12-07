@@ -35,7 +35,7 @@ template <typename guard_type>
 [[nodiscard]] linked_operation_options admit_db_operation(guard_type& operation, operation_options overrides, const stop_token& request_stop = {}) {
     const bool replaces_user_stop = overrides.stop_token_.has_state();
     auto effective = override_operation_options(operation.lease().options_, std::move(overrides));
-    if (effective.stop_token_.stop_requested()) {
+    if (effective.stop_token_.stop_requested() || (replaces_user_stop && request_stop.stop_requested())) {
         operation.finish_active();
         throw db_error(backend_error_code::cancelled, std::nullopt, "database operation cancelled");
     }
@@ -232,7 +232,11 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
                             return client.query_on_transaction_slot(lease_value.slot_, std::string(maria_savepoint_key_sql), std::move(key_params), *savepoint_budget, keep_on_failure, &lease_kept);
                         });
                         try {
-                            savepoint_name.assign(keys.front()[std::size_t{0}].value().value());
+                            const auto key = detail::db_result_access::single_field(keys).value();
+                            if (!key) {
+                                throw conversion_error(conversion_error::code_type::unexpected_null, "database savepoint sort key is NULL");
+                            }
+                            savepoint_name.assign(*key);
                             if (savepoint_budget->stop_token_.stop_requested()) {
                                 throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
                             }
@@ -245,6 +249,9 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
                             lease_value.abort();
                             throw;
                         }
+                        // The lookup succeeded. Until the next statement starts,
+                        // a failure creating its task still leaves this lease owned.
+                        lease_kept = true;
                     } else {
                         for (char& ch : savepoint_name) {
                             if (ch >= 'a' && ch <= 'z') {
@@ -277,12 +284,12 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
             });
             if constexpr (std::is_same_v<result_type, bool>) {
                 try {
-                    if (rows.size() != 1) {
-                        throw std::runtime_error("database boolean scalar query did not return one row");
+                    const auto result = detail::db_result_access::single_field(rows).template as<bool>();
+                    if (!result) {
+                        throw conversion_error(conversion_error::code_type::unexpected_null, "database boolean scalar is NULL");
                     }
-                    const bool result = rows.front()[std::size_t{0}].template as<bool>().value();
                     operation.finish_active();
-                    co_return result;
+                    co_return *result;
                 } catch (...) {
                     lease_value.abort();
                     throw;

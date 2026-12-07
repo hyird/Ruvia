@@ -130,7 +130,7 @@ class pipelining_routes final {
 // Writes `requests`, then reads until the server closes; nullopt when it is
 // still open after 10 s.
 [[nodiscard]] std::optional<std::string> exchange_pipelined(const asio::ip::tcp::endpoint& endpoint, std::string_view requests) {
-    auto& io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
     asio::ip::tcp::socket socket(io);
     socket.connect(endpoint);
     asio::write(socket, asio::buffer(requests));
@@ -172,8 +172,8 @@ TEST(Ruvia, pipelined_responses_of_every_kind_leave_in_request_order) {
         std::ofstream output(pipelined_file_path(), std::ios::binary | std::ios::trunc);
         output << "file-body";
     }
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+
+    ruvia::test::http_server_fixture server;
     std::string requests{};
     requests += get("/pipelining/item/1");
     requests += get("/pipelining/item/2");
@@ -206,8 +206,7 @@ TEST(Ruvia, pipelined_responses_of_every_kind_leave_in_request_order) {
 }
 
 TEST(Ruvia, a_long_pipelined_burst_is_answered_completely_and_in_order) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     constexpr std::size_t request_count = 400;
     std::string requests{};
     for (std::size_t index = 0; index < request_count; ++index) {
@@ -233,8 +232,7 @@ TEST(Ruvia, a_long_pipelined_burst_is_answered_completely_and_in_order) {
 }
 
 TEST(Ruvia, a_long_interim_head_is_sent_whole_between_pipelined_responses) {
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    ruvia::test::http_server_fixture server;
     const auto response = exchange_pipelined(server.endpoint(), get("/pipelining/item/before") + get("/pipelining/long-hint") + get("/pipelining/item/after", "Connection: close\r\n"));
     server.finish();
 
@@ -250,8 +248,8 @@ TEST(Ruvia, an_unserializable_pipelined_response_becomes_a_500_after_the_held_on
     // fails to serialize. The held response still leaves first, the failed
     // one is answered with the generic error response, and the connection
     // closes without that counting as a connection failure.
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+
+    ruvia::test::http_server_fixture server;
     const auto failures_before = ruvia::app().stats().connection_failures_;
     const auto response = exchange_pipelined(server.endpoint(), get("/pipelining/item/before") + get("/pipelining/too-many-fields") + get("/pipelining/item/after"));
     server.finish();
@@ -269,8 +267,8 @@ TEST(Ruvia, a_stream_route_that_consumed_its_request_body_keeps_the_connection) 
     // The body bytes are read before the stream head commits, so nothing of
     // the request is left in the socket and the pipelined request after it
     // is served on the same connection.
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+
+    ruvia::test::http_server_fixture server;
     const auto response = exchange_pipelined(server.endpoint(), "GET /pipelining/stream-echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody" + get("/pipelining/item/after", "Connection: close\r\n"));
     server.finish();
 
@@ -285,8 +283,8 @@ TEST(Ruvia, held_pipelined_responses_are_sent_before_waiting_for_more_input) {
     // The burst ends inside the next request head: the server must deliver
     // what it has answered before it waits for the rest of that head, or a
     // client that sends the rest only after reading would wait forever.
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket socket(io);
     socket.connect(server.endpoint());
     const auto first = get("/pipelining/item/first") + get("/pipelining/item/second") + "GET /pipelining/item/third";
@@ -317,8 +315,8 @@ TEST(Ruvia, a_stalled_reader_does_not_block_other_connections_on_its_worker) {
     // The test server has one worker. A client that never reads makes the
     // server's non-blocking write fall back to an asynchronous one; a
     // blocking write would stall the worker and starve the second client.
-    auto& io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(io);
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket stalled(io);
     stalled.connect(server.endpoint());
     stalled.set_option(asio::socket_base::receive_buffer_size(4096));

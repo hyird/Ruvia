@@ -22,12 +22,17 @@ void* http_codec_memory::allocate(std::size_t payload_bytes, std::size_t total_b
     if (payload_bytes > max_bytes_ - live_bytes_) {
         throw std::bad_alloc();
     }
-    void* pointer = callbacks_.allocate_ != nullptr ? callbacks_.allocate_(total_bytes, alignment, callbacks_.context_) : ::operator new(total_bytes, std::align_val_t{alignment});
-    if (pointer == nullptr) {
-        throw std::bad_alloc();
-    }
     live_bytes_ += payload_bytes;
-    return pointer;
+    try {
+        void* pointer = callbacks_.allocate_ != nullptr ? callbacks_.allocate_(total_bytes, alignment, callbacks_.context_) : ::operator new(total_bytes, std::align_val_t{alignment});
+        if (pointer == nullptr) {
+            throw std::bad_alloc();
+        }
+        return pointer;
+    } catch (...) {
+        live_bytes_ -= payload_bytes;
+        throw;
+    }
 }
 
 void http_codec_memory::deallocate(void* pointer, std::size_t payload_bytes, std::size_t total_bytes, std::size_t alignment) noexcept {

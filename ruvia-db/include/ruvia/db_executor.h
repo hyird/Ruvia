@@ -1179,6 +1179,29 @@ struct db_result_access final {
         return {result_value.fields_.data() + offset, row.size()};
     }
 
+    [[nodiscard]] static db_field& first_field(db_rows& result_value RUVIA_LIFETIMEBOUND, std::size_t row_index) {
+        auto fields = row_fields(result_value, row_index);
+        if (fields.empty()) {
+            throw conversion_error(conversion_error::code_type::missing_column, "database scalar result has no column");
+        }
+        return fields.front();
+    }
+
+    [[nodiscard]] static const db_field& single_field(const db_rows& result_value RUVIA_LIFETIMEBOUND) {
+        if (result_value.size() != 1) {
+            throw conversion_error(conversion_error::code_type::unexpected_row_count, "database scalar query did not return exactly one row");
+        }
+        const auto& row = result_value.front();
+        if (row.empty()) {
+            throw conversion_error(conversion_error::code_type::missing_column, "database scalar result has no column");
+        }
+        if (row.size() != 1) {
+            throw conversion_error(conversion_error::code_type::invalid_format, "database scalar query returned more than one column");
+        }
+        return row[std::size_t{0}];
+    }
+    static const db_field& single_field(const db_rows&&) = delete;
+
     [[nodiscard]] static db_row borrowed_row(const db_field* fields_value, std::size_t size, const std::string* column_names, std::size_t column_count) noexcept {
         return db_row(fields_value, size, column_names, column_count);
     }
