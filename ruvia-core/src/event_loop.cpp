@@ -368,21 +368,18 @@ public:
     }
 
     void cancel() noexcept {
-        move_only_function<task<void>()> abandoned;
         std::shared_ptr<event_loop_state> active_loop;
         {
             const std::lock_guard lock(mutex_);
-            if (started_ || cancelled_) {
+            if (phase_ == phase::started || phase_ == phase::cancelled) {
                 return;
             }
-            cancelled_ = true;
-            if (std::exchange(retirement_begun_, false)) {
-                active_loop = std::move(active_loop_);
-            }
+            phase_ = phase::cancelled;
+            active_loop.swap(active_loop_);
         }
-        // Cancellation owns the callback after publishing cancelled_; neither
-        // the stop notification nor a deferred start may use it now.
-        abandoned = std::move(callback_);
+        // Once cancelled, neither the stop notification nor a deferred
+        // start can touch the callback while its target moves or retires.
+        auto abandoned = std::move(callback_);
         abandoned = nullptr;
         if (active_loop) {
             active_loop->retirement_.finish();
@@ -396,12 +393,12 @@ public:
         }
         {
             const std::lock_guard lock(mutex_);
-            if (cancelled_ || !callback_ || retirement_begun_ || started_) {
+            if (phase_ != phase::registered) {
                 return;
             }
             loop->retirement_.begin();
-            active_loop_ = std::move(loop);
-            retirement_begun_ = true;
+            active_loop_.swap(loop);
+            phase_ = phase::queued;
         }
         worker_ref_access::defer_or_terminate(worker_, [self = shared_from_this()]() mutable noexcept {
             self->start_callback(std::move(self));
@@ -409,6 +406,13 @@ public:
     }
 
 private:
+    enum class phase : std::uint8_t {
+        registered,
+        queued,
+        started,
+        cancelled,
+    };
+
     void finish_callback(std::exception_ptr failure) noexcept {
         auto active_loop = std::move(active_loop_);
         if (failure != nullptr) {
@@ -421,10 +425,10 @@ private:
     void start_callback(std::shared_ptr<event_loop_stop_listener> self) noexcept {
         {
             const std::lock_guard lock(mutex_);
-            if (cancelled_ || !callback_ || !retirement_begun_) {
+            if (phase_ != phase::queued) {
                 return;
             }
-            started_ = true;
+            phase_ = phase::started;
         }
         try {
             auto task = callback_();
@@ -441,10 +445,9 @@ private:
     worker_shutdown_registration shutdown_registration_;
     worker_ref worker_;
     asio::io_context::executor_type executor_;
+    // Protects phase_ and the retirement pin until cancellation or start claims it.
     std::mutex mutex_;
-    bool retirement_begun_{false};
-    bool cancelled_{false};
-    bool started_{false};
+    phase phase_{phase::registered};
     move_only_function<task<void>()> callback_;
     std::weak_ptr<event_loop_state> loop_;
     std::shared_ptr<event_loop_state> active_loop_;
