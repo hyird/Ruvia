@@ -65,6 +65,63 @@ void reserve_geometric(container_type& container, std::size_t required) {
     container.reserve((std::max)(required, doubled));
 }
 
+// Builds comma-separated field text without allocating for short values.
+class http_field_list_text final {
+public:
+    http_field_list_text() noexcept = default;
+    http_field_list_text(const http_field_list_text&) = delete;
+    http_field_list_text& operator=(const http_field_list_text&) = delete;
+
+    // `member` is nonempty; `suffix` continues it without a separator.
+    void append_member(std::string_view member, std::string_view suffix = {}) {
+        if (!empty()) {
+            append_bytes(", ");
+        }
+        append_bytes(member);
+        if (!suffix.empty()) {
+            append_bytes(suffix);
+        }
+    }
+
+    [[nodiscard]] bool empty() const noexcept {
+        return size_ == 0 && overflow_.empty();
+    }
+
+    // The next append invalidates the view.
+    [[nodiscard]] std::string_view view() const& noexcept {
+        return overflow_.empty() ? std::string_view(buffer_.data(), size_) : std::string_view(overflow_);
+    }
+
+    std::string_view view() const&& = delete;
+
+    [[nodiscard]] std::string take() && {
+        return overflow_.empty() ? std::string(buffer_.data(), size_) : std::move(overflow_);
+    }
+
+private:
+    void append_bytes(std::string_view text) {
+        if (!overflow_.empty()) {
+            overflow_.append(text);
+            return;
+        }
+        if (text.size() <= buffer_.size() - size_) {
+            std::memcpy(buffer_.data() + size_, text.data(), text.size());
+            size_ += text.size();
+            return;
+        }
+        if (text.size() > overflow_.max_size() - size_) {
+            throw std::length_error("HTTP field list exceeds string capacity");
+        }
+        overflow_.reserve((std::max)(2 * buffer_.size(), size_ + text.size()));
+        overflow_.append(buffer_.data(), size_);
+        overflow_.append(text);
+    }
+
+    std::array<char, 256> buffer_;
+    std::size_t size_{0};
+    std::string overflow_;
+};
+
 // A source can borrow a slice of the destination as it grows by appending.
 // Store an offset into its original prefix and remember the old NUL separately.
 class http_append_text_source final {

@@ -580,8 +580,7 @@ public:
             const auto eq = token.find('=');
             const auto name = http_trim_ows(eq == std::string_view::npos ? token : token.substr(0, eq));
             if (!name.empty() && !http_ascii_equals_ignore_case(name, "max-age")) {
-                append_separator();
-                append(token);
+                text_.append_member(token);
             }
             return true;
         });
@@ -597,48 +596,21 @@ public:
 
     void append_max_age(std::optional<std::uint64_t> client_max_age) {
         if (client_max_age) {
-            append_separator();
-            append("max-age=");
             std::array<char, max_decimal_size> digits;
-            append(format_decimal(digits, *client_max_age));
+            text_.append_member("max-age=", format_decimal(digits, *client_max_age));
         }
     }
 
     [[nodiscard]] std::string_view view() const noexcept {
-        return overflow_ ? std::string_view(*overflow_) : std::string_view(buffer_.data(), size_);
+        return text_.view();
     }
 
     [[nodiscard]] std::string take() && {
-        return overflow_ ? std::move(*overflow_) : std::string(buffer_.data(), size_);
+        return std::move(text_).take();
     }
 
 private:
-    void append_separator() {
-        if (size_ != 0 || overflow_) {
-            append(", ");
-        }
-    }
-
-    void append(std::string_view text) {
-        if (!overflow_) {
-            if (text.size() <= buffer_.size() - size_) {
-                std::copy(text.begin(), text.end(), buffer_.data() + size_);
-                size_ += text.size();
-                return;
-            }
-            auto& overflow = overflow_.emplace();
-            if (text.size() > overflow.max_size() - size_) {
-                throw std::length_error("rewritten Cache-Control exceeds string capacity");
-            }
-            overflow.reserve((std::max)(2 * buffer_.size(), size_ + text.size()));
-            overflow.append(buffer_.data(), size_);
-        }
-        overflow_->append(text);
-    }
-
-    std::array<char, 256> buffer_;
-    std::size_t size_{0};
-    std::optional<std::string> overflow_;
+    detail::http_field_list_text text_;
 };
 
 class vary_header_value_cursor final {

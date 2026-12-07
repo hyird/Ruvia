@@ -927,6 +927,13 @@ TEST(Ruvia, commit_http1_final_response_preserves_custom_connection_options_when
     ASSERT_TRUE(upgrade_committed.has_value());
     EXPECT_EQ(upgrade_committed->close_policy(), ruvia::http1_close_policy::close_after_response);
     EXPECT_EQ(upgrade_response.header("Connection").value_or(""), std::string_view("close, Upgrade, X-Hop-2"));
+
+    http_response large_response;
+    const auto long_option = "X-" + std::string(300, 'a');
+    large_response.header("Connection", "keep-alive, X-First, " + long_option + ", X-Last");
+    const auto large_committed = ruvia::commit_http1_final_response(large_response, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, true, false));
+    ASSERT_TRUE(large_committed.has_value());
+    EXPECT_EQ(large_response.header("Connection").value_or(""), "close, X-First, " + long_option + ", X-Last");
 }
 
 TEST(Ruvia, response_write_plan_unifies_method_status_and_body_size) {
@@ -1227,6 +1234,14 @@ TEST(Ruvia, response_vary_membership_checks_wildcards_and_tokens_in_one_field_wa
     wildcard.header("Vary", "Origin, Accept");
     wildcard.add_vary_token("*");
     EXPECT_EQ(wildcard.header("Vary").value_or(""), "*");
+
+    ruvia::http_response large;
+    const auto extension = "X-" + std::string(300, 'a');
+    large.header("Vary", "Origin");
+    large.header("Vary", extension, append);
+    large.add_vary_token("Accept-Encoding");
+    EXPECT_EQ(large.header("Vary"), "Origin, " + extension + ", Accept-Encoding");
+    EXPECT_EQ(large.headers().size(), 1U);
 }
 
 TEST(Ruvia, response_header_transfer_appends_disjoint_fields_with_their_rules) {

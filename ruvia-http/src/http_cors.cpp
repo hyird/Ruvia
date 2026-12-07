@@ -111,7 +111,6 @@ void merge_http_vary_tokens(editable_http_headers headers, std::span<const std::
     const auto current_missing = [&]() noexcept -> std::span<const std::string_view> {
         return overflow_missing.empty() ? std::span<const std::string_view>(inline_missing.data(), inline_missing_count) : std::span<const std::string_view>(overflow_missing);
     };
-    std::size_t added_bytes = 0;
     bool has_token = false;
     for (const auto token : tokens) {
         const auto trimmed = http_trim_ows(token);
@@ -136,7 +135,6 @@ void merge_http_vary_tokens(editable_http_headers headers, std::span<const std::
             return http_ascii_equals_ignore_case(current, trimmed);
         });
         if (!duplicate) {
-            added_bytes += trimmed.size() + 2U;
             if (!overflow_missing.empty()) {
                 overflow_missing.push_back(trimmed);
             } else if (inline_missing_count < inline_missing.size()) {
@@ -153,29 +151,7 @@ void merge_http_vary_tokens(editable_http_headers headers, std::span<const std::
         return;
     }
 
-    std::array<char, 256> inline_combined{};
-    std::size_t inline_combined_size = 0;
-    std::string overflow_combined;
-    const auto append_chunk = [&](std::string_view chunk) {
-        if (!overflow_combined.empty()) {
-            overflow_combined.append(chunk);
-            return;
-        }
-        if (chunk.size() <= inline_combined.size() - inline_combined_size) {
-            std::copy(chunk.begin(), chunk.end(), inline_combined.data() + inline_combined_size);
-            inline_combined_size += chunk.size();
-            return;
-        }
-        overflow_combined.reserve(inline_combined_size + added_bytes + chunk.size() + 32U);
-        overflow_combined.append(inline_combined.data(), inline_combined_size);
-        overflow_combined.append(chunk);
-    };
-    const auto append_member = [&](std::string_view member) {
-        if (inline_combined_size != 0 || !overflow_combined.empty()) {
-            append_chunk(", ");
-        }
-        append_chunk(member);
-    };
+    detail::http_field_list_text combined;
     for (const auto field : fields) {
         if (!http_ascii_equals_ignore_case(field.name(), "Vary")) {
             continue;
@@ -186,14 +162,13 @@ void merge_http_vary_tokens(editable_http_headers headers, std::span<const std::
             return;
         }
         if (!listed.empty()) {
-            append_member(listed);
+            combined.append_member(listed);
         }
     }
     for (const auto token : missing) {
-        append_member(token);
+        combined.append_member(token);
     }
-    const std::string_view combined_view = !overflow_combined.empty() ? std::string_view(overflow_combined) : std::string_view(inline_combined.data(), inline_combined_size);
-    headers.set("Vary", combined_view);
+    headers.set("Vary", combined.view());
 }
 
 void merge_http_vary_token(editable_http_headers headers, std::string_view token) {

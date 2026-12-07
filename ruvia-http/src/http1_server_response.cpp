@@ -327,48 +327,22 @@ void mark_http1_connection_close(http_response& response, http1_connection_close
         response.header("Connection", base);
         return;
     }
-    std::array<char, 256> inline_buffer;
-    std::size_t inline_size = 0;
-    std::string overflow;
-    const auto append_chunk = [&](std::string_view chunk) {
-        if (!overflow.empty()) {
-            overflow.append(chunk);
-            return;
-        }
-        if (chunk.size() <= inline_buffer.size() - inline_size) {
-            std::memcpy(inline_buffer.data() + inline_size, chunk.data(), chunk.size());
-            inline_size += chunk.size();
-            return;
-        }
-        overflow.reserve(inline_size + chunk.size() + 64);
-        overflow.append(inline_buffer.data(), inline_size);
-        overflow.append(chunk);
-    };
-    const auto append_option = [&](std::string_view option) {
-        if (inline_size == 0 && overflow.empty()) {
-            append_chunk(base);
-        }
-        append_chunk(", ");
-        append_chunk(option);
-    };
+    detail::http_field_list_text options;
     for (const auto& header : response.headers()) {
         if (detail::http_response_header_access::known_bit(header) != detail::response_header_connection) {
             continue;
         }
-        detail::http_visit_comma_separated_quoted(header.value(), [&append_option](std::string_view option) {
+        detail::http_visit_comma_separated_quoted(header.value(), [&options, base](std::string_view option) {
             if (!http_ascii_equals_ignore_case(option, "close") && !http_ascii_equals_ignore_case(option, "keep-alive") && !http_ascii_equals_ignore_case(option, "Upgrade")) {
-                append_option(option);
+                if (options.empty()) {
+                    options.append_member(base);
+                }
+                options.append_member(option);
             }
             return true;
         });
     }
-    if (inline_size == 0 && overflow.empty()) {
-        response.header("Connection", base);
-    } else if (!overflow.empty()) {
-        response.header("Connection", overflow);
-    } else {
-        response.header("Connection", std::string_view(inline_buffer.data(), inline_size));
-    }
+    response.header("Connection", options.empty() ? base : options.view());
 }
 
 tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan) {
