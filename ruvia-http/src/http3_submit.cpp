@@ -531,16 +531,9 @@ tl::expected<http_buffered_response_write_plan, http_response_head_error> http3_
     if (const auto error = impl_->response_head_admission_error(*native_id, response.status())) {
         return tl::unexpected(*error);
     }
-    if (write_plan.body_plan().request_method() != impl_->find_stream(*native_id)->request_method_ || !write_plan.matches_response(response)) {
-        return tl::unexpected(http_response_head_error::response_plan_mismatch);
-    }
-    if (detail::http_binary_final_response_control_plan(response).has_value()) {
-        return tl::unexpected(http_response_head_error::invalid_message);
-    }
-    const auto head_plan_result = detail::http_framed_buffered_response_head_plan(write_plan, response);
+    const auto head_plan_result = detail::plan_http_binary_buffered_response_head(impl_->find_stream(*native_id)->request_method_, write_plan, response);
     if (!head_plan_result) {
-        const auto error = head_plan_result.error();
-        return tl::unexpected(error == detail::http_framed_response_head_plan_error::response_status_mismatch || error == detail::http_framed_response_head_plan_error::response_representation_mismatch ? http_response_head_error::response_plan_mismatch : http_response_head_error::invalid_message);
+        return tl::unexpected(head_plan_result.error());
     }
     const bool send_body = write_plan.send_body();
     if (const auto error = impl_->submit_final_response(*native_id, response, *head_plan_result, !send_body, send_body ? std::optional<std::uint64_t>(write_plan.content_length()) : std::nullopt, generated_date)) {
@@ -557,20 +550,13 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http3_c
     if (const auto error = impl_->response_head_admission_error(*native_id, response.status())) {
         return tl::unexpected(*error);
     }
-    auto commit_plan = plan_http_response_stream_commit(http_multiplexed_frames{}, impl_->find_stream(*native_id)->request_method_, response.status(), trailer_intent);
-    if (!commit_plan.trailer_intent_allowed() || detail::http_binary_final_response_control_plan(response).has_value()) {
-        return tl::unexpected(http_response_head_error::invalid_message);
+    const auto prepared = detail::prepare_http_binary_streaming_response_head(impl_->find_stream(*native_id)->request_method_, std::move(response), trailer_intent);
+    if (!prepared) {
+        return tl::unexpected(prepared.error());
     }
-    auto prepared_head = prepare_http_response_stream_head(std::move(response), commit_plan);
-    if (!prepared_head) {
-        return tl::unexpected(prepared_head.error());
-    }
-    const auto head_plan_result = detail::http_framed_streaming_response_head_plan(commit_plan.body_plan(), prepared_head->response());
-    if (!head_plan_result) {
-        return tl::unexpected(http_response_head_error::invalid_message);
-    }
+    const auto& commit_plan = prepared->head_.commit_plan();
     const bool end_stream = commit_plan.head_disposition() == http_response_stream_head_disposition::message_ended;
-    if (const auto error = impl_->submit_final_response(*native_id, prepared_head->response(), *head_plan_result, end_stream, end_stream ? std::nullopt : head_plan_result->streaming_content_length(), generated_date)) {
+    if (const auto error = impl_->submit_final_response(*native_id, prepared->head_.response(), prepared->fields_, end_stream, end_stream ? std::nullopt : prepared->fields_.streaming_content_length(), generated_date)) {
         return tl::unexpected(*error);
     }
     return commit_plan;

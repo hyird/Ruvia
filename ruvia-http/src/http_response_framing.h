@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 #include <tl/expected.hpp>
 
@@ -12,6 +13,7 @@
 #include "http_message_framing_fields.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_response.h"
+#include "ruvia/http_response_stream.h"
 
 // Final-response control and Content-Length framing decided before any wire
 // encoding: the HTTP/1 Connection/Upgrade commit, the HTTP/2 and HTTP/3
@@ -184,13 +186,8 @@ static_assert(sizeof(http_framed_response_head_plan) <= 24);
 
 using http_framed_response_head_plan_result = tl::expected<http_framed_response_head_plan, http_framed_response_head_plan_error>;
 
-[[nodiscard]] inline http_framed_response_head_plan_result http_framed_buffered_response_head_plan(const http_response_body_plan& body_plan, std::uint64_t content_length, const http_response& response) noexcept {
-    if (body_plan.response_status() != response.status()) {
-        return tl::unexpected(http_framed_response_head_plan_error::response_status_mismatch);
-    }
-    if (content_length != body_plan.buffered_representation_length(response)) {
-        return tl::unexpected(http_framed_response_head_plan_error::response_representation_mismatch);
-    }
+// Callers first match the plan to the response they are committing.
+[[nodiscard]] inline http_framed_response_head_plan_result plan_framed_buffered_response_fields(http_response_body_plan body_plan, std::uint64_t content_length, const http_response& response) noexcept {
     // A HEAD response without a materialized representation can describe the
     // GET representation through an explicit length. A file representation
     // remains authoritative even when it has zero bytes (RFC 9110 §8.6).
@@ -206,14 +203,32 @@ using http_framed_response_head_plan_result = tl::expected<http_framed_response_
     return http_framed_response_head_plan::omit(body_plan);
 }
 
-[[nodiscard]] inline http_framed_response_head_plan_result http_framed_buffered_response_head_plan(const http_buffered_response_write_plan& write_plan, const http_response& response) noexcept {
-    return http_framed_buffered_response_head_plan(write_plan.body_plan(), write_plan.content_length(), response);
-}
-
-[[nodiscard]] inline http_framed_response_head_plan_result http_framed_streaming_response_head_plan(const http_response_body_plan& body_plan, const http_response& response) noexcept {
+[[nodiscard]] inline http_framed_response_head_plan_result http_framed_buffered_response_head_plan(const http_response_body_plan& body_plan, std::uint64_t content_length, const http_response& response) noexcept {
     if (body_plan.response_status() != response.status()) {
         return tl::unexpected(http_framed_response_head_plan_error::response_status_mismatch);
     }
+    if (content_length != body_plan.buffered_representation_length(response)) {
+        return tl::unexpected(http_framed_response_head_plan_error::response_representation_mismatch);
+    }
+    return plan_framed_buffered_response_fields(body_plan, content_length, response);
+}
+
+[[nodiscard]] inline tl::expected<http_framed_response_head_plan, http_response_head_error> plan_http_binary_buffered_response_head(http_known_method request_method, const http_buffered_response_write_plan& write_plan, const http_response& response) noexcept {
+    const auto body_plan = write_plan.body_plan();
+    if (body_plan.request_method() != request_method || !write_plan.matches_response(response)) {
+        return tl::unexpected(http_response_head_error::response_plan_mismatch);
+    }
+    if (http_binary_final_response_control_plan(response)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    const auto fields = plan_framed_buffered_response_fields(body_plan, write_plan.content_length(), response);
+    if (!fields) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    return *fields;
+}
+
+[[nodiscard]] inline http_framed_response_head_plan_result plan_framed_streaming_response_fields(http_response_body_plan body_plan, const http_response& response) noexcept {
     if (body_plan.auto_content_length_allowed() && !body_plan.status_allows_body()) {
         return http_framed_response_head_plan::canonical(body_plan, 0);
     }
@@ -221,6 +236,35 @@ using http_framed_response_head_plan_result = tl::expected<http_framed_response_
         return http_framed_response_head_plan::preserve_explicit(body_plan, response);
     }
     return http_framed_response_head_plan::omit(body_plan);
+}
+
+[[nodiscard]] inline http_framed_response_head_plan_result http_framed_streaming_response_head_plan(const http_response_body_plan& body_plan, const http_response& response) noexcept {
+    if (body_plan.response_status() != response.status()) {
+        return tl::unexpected(http_framed_response_head_plan_error::response_status_mismatch);
+    }
+    return plan_framed_streaming_response_fields(body_plan, response);
+}
+
+struct http_binary_streaming_response_head final {
+    http_response_stream_head head_;
+    http_framed_response_head_plan fields_;
+};
+
+[[nodiscard]] inline tl::expected<http_binary_streaming_response_head, http_response_head_error> prepare_http_binary_streaming_response_head(http_known_method request_method, http_response&& response, http_response_trailer_intent trailer_intent) {
+    const auto commit_plan = plan_http_response_stream_commit(http_multiplexed_frames{}, request_method, response.status(), trailer_intent);
+    auto head = prepare_http_response_stream_head(std::move(response), commit_plan);
+    if (!head) {
+        return tl::unexpected(head.error());
+    }
+    // The common preparation already checked and removed Transfer-Encoding.
+    if (http_binary_final_response_control_plan(head->response())) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    const auto fields = plan_framed_streaming_response_fields(commit_plan.body_plan(), head->response());
+    if (!fields) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    return tl::expected<http_binary_streaming_response_head, http_response_head_error>(tl::in_place, std::move(*head), *fields);
 }
 
 // A successful CONNECT opens a tunnel and carries no Content-Length (RFC 9110

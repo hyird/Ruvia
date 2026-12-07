@@ -163,17 +163,9 @@ tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_
     if (const auto error = response_head_admission_error(stream, response.status())) {
         return tl::unexpected(*error);
     }
-    if (write_plan.body_plan().request_method() != stream->request_known_method() || !write_plan.matches_response(response)) {
-        return tl::unexpected(http_response_head_error::response_plan_mismatch);
-    }
-    if (http_binary_final_response_control_plan(response).has_value()) {
-        return tl::unexpected(http_response_head_error::invalid_message);
-    }
-    const auto head_plan_result = http_framed_buffered_response_head_plan(write_plan, response);
+    const auto head_plan_result = plan_http_binary_buffered_response_head(stream->request_known_method(), write_plan, response);
     if (!head_plan_result) {
-        const auto error = head_plan_result.error();
-        const bool response_plan_mismatch = error == http_framed_response_head_plan_error::response_status_mismatch || error == http_framed_response_head_plan_error::response_representation_mismatch;
-        return tl::unexpected(response_plan_mismatch ? http_response_head_error::response_plan_mismatch : http_response_head_error::invalid_message);
+        return tl::unexpected(head_plan_result.error());
     }
     const auto end_stream = write_plan.send_body() ? http2_end_stream::keep_open : http2_end_stream::end_stream;
     if (!commit_final_response_head(*stream, response, *head_plan_result, end_stream, write_plan.content_length(), generated_date)) {
@@ -187,27 +179,13 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_e
     if (const auto error = response_head_admission_error(stream, response.status())) {
         return tl::unexpected(*error);
     }
-    auto prepared_commit_plan = plan_http_response_stream_commit(http_multiplexed_frames{}, stream->request_known_method(), response.status(), trailer_intent);
-    if (!prepared_commit_plan.trailer_intent_allowed()) {
-        return tl::unexpected(http_response_head_error::invalid_message);
+    const auto prepared = prepare_http_binary_streaming_response_head(stream->request_known_method(), std::move(response), trailer_intent);
+    if (!prepared) {
+        return tl::unexpected(prepared.error());
     }
-    if (http_binary_final_response_control_plan(response).has_value()) {
-        return tl::unexpected(http_response_head_error::invalid_message);
-    }
-    auto prepared_stream_head = prepare_http_response_stream_head(std::move(response), std::move(prepared_commit_plan));
-    if (!prepared_stream_head) {
-        return tl::unexpected(prepared_stream_head.error());
-    }
-    auto& stream_head = *prepared_stream_head;
-    const auto& commit_plan = stream_head.commit_plan();
-    // One prepared plan owns both the encoded Content-Length metadata and the
-    // local DATA accounting contract.
-    const auto head_plan_result = http_framed_streaming_response_head_plan(commit_plan.body_plan(), stream_head.response());
-    if (!head_plan_result) {
-        return tl::unexpected(http_response_head_error::invalid_message);
-    }
+    const auto& commit_plan = prepared->head_.commit_plan();
     const auto end_stream = commit_plan.head_disposition() == http_response_stream_head_disposition::message_ended ? http2_end_stream::end_stream : http2_end_stream::keep_open;
-    if (!commit_final_response_head(*stream, stream_head.response(), *head_plan_result, end_stream, head_plan_result->streaming_content_length(), generated_date)) {
+    if (!commit_final_response_head(*stream, prepared->head_.response(), prepared->fields_, end_stream, prepared->fields_.streaming_content_length(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     return commit_plan;

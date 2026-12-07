@@ -1124,12 +1124,22 @@ TEST(Ruvia, http2_public_server_submits_buffered_response_head_and_returns_write
     (void)ruvia::test::drain_output(server);
 
     ruvia::http_response response;
+    const auto stale_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, response);
     response.body("payload");
+    response.header("Connection", "close");
     const auto wrong_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response);
     const auto mismatch = server.submit_response_head(1, response, wrong_plan);
     EXPECT_FALSE(mismatch.has_value());
     EXPECT_TRUE(!mismatch && mismatch.error() == ruvia::http_response_head_error::response_plan_mismatch);
+    const auto stale = server.submit_response_head(1, response, stale_plan);
+    ASSERT_FALSE(stale.has_value());
+    EXPECT_EQ(stale.error(), ruvia::http_response_head_error::response_plan_mismatch);
     const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, response);
+    const auto forbidden = server.submit_response_head(1, response, write_plan);
+    ASSERT_FALSE(forbidden.has_value());
+    EXPECT_EQ(forbidden.error(), ruvia::http_response_head_error::invalid_message);
+    EXPECT_FALSE(server.wants_write());
+    response.remove_header("Connection");
     const auto submitted = server.submit_response_head(1, response, write_plan);
     EXPECT_TRUE(submitted.has_value());
     if (submitted) {
