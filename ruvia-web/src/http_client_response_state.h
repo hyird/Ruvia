@@ -127,15 +127,15 @@ struct http_client_final_head final {
     bool opens_tunnel_{false};
 };
 
-// Stores a received HTTP/2 or HTTP/3 final head in the state: its fields
-// (moved when they already use the state's resource), Content-Length and the
-// framing its status implies for the request method.
+// Retains fields and Content-Length from an HTTP/2 or HTTP/3 head before
+// handshake validation and final-head publication.
 void retain_http_client_binary_response_head(http_client_response_state& state_value, http_client_response_head&& head);
 
 // The final-head publication shared by HTTP/1, HTTP/2 and HTTP/3: stops an upload the
-// response completed, records status, version and body plan, retains origin
-// cookies, settles tunnel acceptance (rejecting an invalid CONNECT-UDP head),
-// selects collection of an encoded body, then wakes the head consumer.
+// response completed, records status, version and body plan, derives HTTP/2
+// and HTTP/3 framing, retains origin cookies, settles tunnel acceptance
+// (rejecting an invalid CONNECT-UDP head), selects collection of an encoded
+// body, then wakes the head consumer.
 void publish_http_client_final_head(http_client_response_state& state_value, client_request_policy& policy, const http_client_final_head& head, bool notify_head = true);
 
 // Validates an RFC 8441 Extended CONNECT WebSocket response head (HTTP/2 or

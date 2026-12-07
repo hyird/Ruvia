@@ -319,15 +319,14 @@ namespace {
 
 // An encoded body must be collected to FIN before any bytes can be returned
 // to the consumer.
-void configure_http_client_response_decoding(http_client_response_state& state_value) {
+void configure_http_client_response_decoding(http_client_response_state& state_value, const http_response_body_plan& plan) {
     state_value.body_decode_required_ = false;
     state_value.body_decode_blocks_forwarding_ = false;
     state_value.content_coding_.reset();
-    const auto* plan = state_value.response_body_plan_ ? &*state_value.response_body_plan_ : nullptr;
     // A 206 body (single range or multipart/byteranges) holds slices of the
     // encoded representation that cannot be decoded alone (RFC 9110 §14,
     // §15.3.7); it is exposed as received, with Content-Encoding kept.
-    if (!state_value.decode_content_ || plan == nullptr || plan->body_suppressed() || !plan->status_allows_body() || plan->content_semantics() != http_response_content_semantics::with_content || state_value.status_.status() == http_status::partial_content) {
+    if (!state_value.decode_content_ || plan.body_suppressed() || plan.response_status() == http_status::partial_content) {
         return;
     }
     // Parsed once with the final head; decoding reuses this result at FIN.
@@ -402,15 +401,8 @@ void decode_http_client_response_body(http_client_response_state& state_value, b
 }  // namespace
 
 void retain_http_client_binary_response_head(http_client_response_state& state_value, http_client_response_head&& head) {
-    const auto status = head.status();
     state_value.content_length_ = head.content_length();
     state_value.set_headers(std::move(head).take_headers());
-    const auto body_plan = plan_http_response_body(state_value.request_method_, status);
-    state_value.framing_ = body_plan.content_semantics() == http_response_content_semantics::connect_tunnel
-        ? http_client_response_framing::tunnel
-        : body_plan.body_suppressed()
-        ? http_client_response_framing::none
-        : http_client_response_framing::stream;
 }
 
 #ifdef RUVIA_ENABLE_HTTP3
@@ -422,8 +414,8 @@ void http_client_response_state::note_alt_svc_request_start() noexcept {
 #endif
 
 void publish_http_client_final_head(http_client_response_state& state_value, client_request_policy& policy, const http_client_final_head& head, bool notify_head) {
+    const auto status = head.status_.status();
     if (state_value.upload_ && !state_value.upload_->output_.ended_) {
-        const auto status = head.status_.status();
         const bool rewrite_upload_redirect = state_value.upload_->redirect_request_ != nullptr && (status == http_status::see_other || ((status == http_status::moved_permanently || status == http_status::found) && state_value.request_method_ == http_known_method::post));
         if (head.request_content_signal_ == http_client_request_content_signal::exchange_complete || rewrite_upload_redirect) {
             if (rewrite_upload_redirect) {
@@ -434,7 +426,15 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
     }
     state_value.status_ = head.status_;
     state_value.protocol_version_ = head.protocol_version_;
-    state_value.response_body_plan_ = plan_http_response_body(state_value.request_method_, state_value.status_.status());
+    const auto& body_plan = state_value.response_body_plan_.emplace(plan_http_response_body(state_value.request_method_, status));
+    // HTTP/1 keeps its parser-selected framing, including 205 and Upgrade.
+    if (head.protocol_version_ == http_protocol_version::http2 || head.protocol_version_ == http_protocol_version::http3) {
+        state_value.framing_ = body_plan.content_semantics() == http_response_content_semantics::connect_tunnel
+            ? http_client_response_framing::tunnel
+            : body_plan.body_suppressed()
+            ? http_client_response_framing::none
+            : http_client_response_framing::stream;
+    }
     // A received final head changes the jar before consumers can issue
     // another request, regardless of body completion or abandonment.
     if (head.origin_target_) {
@@ -447,7 +447,7 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
 #endif
     auto* const tunnel = state_value.tunnel_ ? &*state_value.tunnel_ : nullptr;
     if (tunnel != nullptr) {
-        if (head.opens_tunnel_ && tunnel->udp_ && validate_http_connect_udp_response(state_value.protocol_version_, state_value.status_.status(), state_value.headers_) != http_connect_udp_status::valid) {
+        if (head.opens_tunnel_ && tunnel->udp_ && validate_http_connect_udp_response(state_value.protocol_version_, status, state_value.headers_) != http_connect_udp_status::valid) {
             throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid CONNECT-UDP response head");
         }
         tunnel->accepted_ = head.opens_tunnel_;
@@ -456,7 +456,7 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
         }
     }
     if (tunnel == nullptr || !tunnel->accepted_) {
-        configure_http_client_response_decoding(state_value);
+        configure_http_client_response_decoding(state_value, body_plan);
     }
     state_value.head_ready_ = true;
     if (notify_head) {
