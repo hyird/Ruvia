@@ -992,6 +992,8 @@ private:
         return self.template issue<result_type>(std::move(command), std::move(decoder));
     }
 
+    static reply<redis_value> raw(command_surface& self, detail::redis_owned_command&& command);
+
     // Reassembles a flat alternating argument list into the pair sequence the
     // span overloads take.
     template <typename... args_type>

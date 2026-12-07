@@ -1016,6 +1016,33 @@ TEST(Ruvia, redis_stream_group_history_and_acknowledgement_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_eval_preserves_error_values_alongside_typed_batch_replies) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr std::string_view script = "return redis.error_reply('ERR invalid script input')";
+        constexpr std::string_view missing_digest = "0000000000000000000000000000000000000000";
+        const auto expect_error = [](const ruvia::redis_value& reply, std::string_view prefix) {
+            ASSERT_TRUE(reply.is_error());
+            EXPECT_TRUE(reply.error().starts_with(prefix)) << reply.error();
+        };
+
+        const auto redis = connected.redis();
+        expect_error(co_await redis.eval(script), "ERR invalid script input");
+        expect_error(co_await redis.eval_sha(missing_digest), "NOSCRIPT ");
+
+        auto pipeline = redis.pipeline();
+        pipeline.eval(script).ping("pipeline");
+        const auto [script_error, pipeline_echo] = co_await std::move(pipeline).exec_as<ruvia::redis_value, std::string>();
+        expect_error(script_error, "ERR invalid script input");
+        EXPECT_EQ(pipeline_echo, "pipeline");
+
+        auto transaction = redis.transaction();
+        transaction.eval_sha(missing_digest).ping("transaction");
+        const auto [cache_miss, transaction_echo] = co_await std::move(transaction).exec_as<ruvia::redis_value, std::string>();
+        expect_error(cache_miss, "NOSCRIPT ");
+        EXPECT_EQ(transaction_echo, "transaction");
+    });
+}
+
 TEST(Ruvia, redis_transaction_converts_mixed_nested_replies_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {

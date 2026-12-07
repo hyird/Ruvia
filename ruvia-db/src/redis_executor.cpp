@@ -355,11 +355,6 @@ void require_positive_redis_ttl(duration_type ttl, const char* message) {
     return std::nullopt;
 }
 
-// eval/eval_sha return the script's reply as is.
-[[nodiscard]] redis_value take_redis_reply(redis_value&& reply) noexcept {
-    return std::move(reply);
-}
-
 [[nodiscard]] redis_ttl decode_redis_seconds_ttl(redis_value&& reply) {
     return detail::decode_redis_ttl(std::move(reply), true);
 }
@@ -580,21 +575,18 @@ redis_batch<mode>& redis_batch<mode>::command(std::span<const std::string_view> 
     if (barrier) {
         detail::require_bounded_redis_wait(bound_operation_options(options_, request_stop_), "redis barrier pipeline requires a stop_token or finite operation timeout");
     }
-    detail::redis_batch_decoder_entry raw_entry{
-        type_key<redis_value>(),
-        nullptr,
-        +[](void (*)(), redis_value&& reply_val, void* out) {
-        static_cast<std::optional<redis_value>*>(out)->emplace(std::move(reply_val));
-    },
-    };
-    return append_owned(detail::make_owned_redis_command(args), raw_entry);
+    return append_owned(detail::make_owned_redis_command(args), {.result_type_key_ = type_key<redis_value>()});
 }
 
 template <redis_batch_mode mode>
 redis_batch<mode>& redis_batch<mode>::append_owned(detail::redis_owned_command command, detail::redis_batch_decoder_entry decoder) {
-    decoders_.reserve(commands_.size() + 1);
     commands_.push_back(std::move(command));
-    decoders_.push_back(decoder);
+    try {
+        decoders_.push_back(decoder);
+    } catch (...) {
+        commands_.pop_back();
+        throw;
+    }
     return *this;
 }
 
@@ -618,6 +610,16 @@ task<std::vector<redis_value>> redis_batch<mode>::exec() && {
 
 template class redis_batch<redis_batch_mode::pipeline>;
 template class redis_batch<redis_batch_mode::transaction>;
+
+template <typename surface_type>
+auto redis_command_set<surface_type>::raw(command_surface& self, detail::redis_owned_command&& command) -> reply<redis_value> {
+    if constexpr (std::same_as<surface_type, redis_executor>) {
+        return self.registration_.attach(self.command_owned(std::move(command)));
+    } else {
+        self.require_ready();
+        return self.append_owned(std::move(command), {.result_type_key_ = type_key<redis_value>()});
+    }
+}
 
 // The typed command table: one encoding and one reply decoder per command,
 // shared by redis_executor and both batch modes.
@@ -1009,12 +1011,12 @@ auto redis_command_set<surface_type>::zscan_command(command_surface& self, std::
 
 template <typename surface_type>
 auto redis_command_set<surface_type>::eval_command(command_surface& self, std::string_view script, std::span<const std::string_view> keys, std::span<const std::string_view> args) -> reply<redis_value> {
-    return typed<redis_value>(self, detail::redis_eval_args("EVAL", script, keys, args), take_redis_reply);
+    return raw(self, detail::redis_eval_args("EVAL", script, keys, args));
 }
 
 template <typename surface_type>
 auto redis_command_set<surface_type>::eval_sha_command(command_surface& self, std::string_view sha1, std::span<const std::string_view> keys, std::span<const std::string_view> args) -> reply<redis_value> {
-    return typed<redis_value>(self, detail::redis_eval_args("EVALSHA", sha1, keys, args), take_redis_reply);
+    return raw(self, detail::redis_eval_args("EVALSHA", sha1, keys, args));
 }
 
 template <typename surface_type>
