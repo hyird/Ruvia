@@ -27,6 +27,7 @@
 #include "ruvia/http_message.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
+#include "ruvia/http_request_content_plan.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
@@ -462,7 +463,47 @@ private:
     return encoded_protocol;
 }
 
-[[nodiscard]] inline bool http_binary_is_valid_outbound_regular_request_head(std::string_view method, http_known_method known_method, std::string_view scheme, std::uint16_t default_port, std::optional<std::string_view> authority, std::string_view path, std::span<const http_header_view> headers, http_request_content_indication content_indication, std::string_view content_length_value, http_client_request_expectation expectation, http_request_field_source source, std::uint64_t limit, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {
+class http_binary_request_content final {
+public:
+    explicit http_binary_request_content(const http_request_content_plan& content) noexcept {
+        if (const auto* fixed = content.known_length_content()) {
+            declared_length_ = fixed->length().value();
+            ends_with_head_ = *declared_length_ == 0;
+        } else if (const auto* streaming = content.streaming_content()) {
+            if (const auto length = streaming->expected_length()) {
+                declared_length_ = length->value();
+            }
+            // Streaming zero has no DATA payload, but can still send trailers.
+            ends_with_head_ = false;
+        }
+    }
+
+    [[nodiscard]] bool ends_with_head() const noexcept {
+        return ends_with_head_;
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> declared_length() const noexcept {
+        return declared_length_;
+    }
+
+    [[nodiscard]] http_request_content_indication indication() const noexcept {
+        const bool has_content = declared_length_ ? *declared_length_ != 0 : !ends_with_head_;
+        return has_content ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
+    }
+
+    [[nodiscard]] std::string_view content_length_field(std::string_view method, std::span<char, max_decimal_size> output RUVIA_LIFETIMEBOUND) const noexcept {
+        return declared_length_ && method != "TRACE" ? format_decimal(output, *declared_length_) : std::string_view{};
+    }
+
+private:
+    std::optional<std::uint64_t> declared_length_;
+    bool ends_with_head_{true};
+};
+
+[[nodiscard]] inline bool http_binary_is_valid_outbound_regular_request_head(const http_request_head_view& request, http_known_method known_method, std::optional<std::string_view> authority, http_request_content_indication content_indication, std::string_view content_length_value, std::uint64_t limit, http_request_target_policy target_policy) noexcept {
+    const auto method = request.method_.view();
+    const auto scheme = request.scheme_.view();
+    const auto path = request.target_.view();
     if (!http_binary_is_valid_outbound_method(method, known_method) || !is_valid_uri_scheme(scheme) || (authority.has_value() && !is_valid_binary_request_authority(scheme, *authority)) || !http_binary_is_valid_regular_request_path(known_method, scheme, path, target_policy) || (!authority.has_value() && binary_regular_request_requires_authority(scheme, path))) {
         return false;
     }
@@ -473,7 +514,7 @@ private:
     }
     binary_field_section_size section_size(limit);
     bool expect_continue = false;
-    switch (expectation) {
+    switch (request.expectation_) {
         case http_client_request_expectation::none:
             break;
         case http_client_request_expectation::continue_:
@@ -486,9 +527,10 @@ private:
         return false;
     }
     request_field_state fields{request_field_framing::binary};
-    if (!http_binary_are_valid_outbound_request_headers(authority, default_port, headers,
+    const auto default_port = http_uri_scheme_default_port(scheme);
+    if (!http_binary_are_valid_outbound_request_headers(authority, default_port, request.headers_,
             /*allow_host=*/true,
-            /*allow_trailers=*/true, section_size, fields, source)) {
+            /*allow_trailers=*/true, section_size, fields, request.field_source_)) {
         return false;
     }
     if (!content_length_value.empty() && !section_size.add("content-length", content_length_value)) {
@@ -499,7 +541,7 @@ private:
     }
     const auto content_semantics = classify_http_request_content_semantics(method);
     // RFC 9110 section 9.3.7 applies the Content-Type requirement to generation.
-    return content_semantics != http_request_content_semantics::forbidden && (source == http_request_field_source::forwarded || content_semantics != http_request_content_semantics::content_type_required || fields.seen(http_field_kind::content_type));
+    return content_semantics != http_request_content_semantics::forbidden && (request.field_source_ == http_request_field_source::forwarded || content_semantics != http_request_content_semantics::content_type_required || fields.seen(http_field_kind::content_type));
 }
 
 // Sinks expose clear(), reserve(count), add(lowercase_name, borrowed_value),

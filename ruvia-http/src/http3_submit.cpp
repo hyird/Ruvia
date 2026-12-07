@@ -272,23 +272,18 @@ http_finish_status http3_connection::impl::submit_trailers(http_stream_id stream
 }
 
 http_submit_status http3_connection::impl::submit_regular_request(std::int64_t stream_id, const http_request_head_view& request) {
-    const auto& content = request.content_;
-    const auto declared_length = content.declared_length();
-    const auto* known_length = content.known_length_content();
-    // The head ends the stream only when no content can follow it.
-    const bool end_stream = content.without_content() != nullptr || (known_length != nullptr && known_length->length().value() == 0);
-    const auto content_indication = content.without_content() == nullptr && (!declared_length || declared_length->value() != 0) ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
+    const detail::http_binary_request_content content(request.content_);
     const auto method = classify_http_method(request.method_);
     const std::optional<std::string_view> authority = request.authority_ ? std::optional<std::string_view>(*request.authority_) : std::nullopt;
     std::array<char, max_decimal_size> length_bytes;
-    const auto length = declared_length && request.method_ != "TRACE" ? format_decimal(length_bytes, declared_length->value()) : std::string_view{};
-    if (!detail::http_binary_is_valid_outbound_regular_request_head(request.method_, method, request.scheme_, detail::http_uri_scheme_default_port(request.scheme_), authority, request.target_, request.headers_, content_indication, length, request.expectation_, request.field_source_, outbound_field_limit(), request_target_policy_)) {
+    const auto length = content.content_length_field(request.method_, length_bytes);
+    if (!detail::http_binary_is_valid_outbound_regular_request_head(request, method, authority, content.indication(), length, outbound_field_limit(), request_target_policy_)) {
         return http_submit_status::invalid_message;
     }
     field_release_guard guard{fields_};
     fields_.prepare_regular_request(request, authority, length);
     const auto nv = fields_.nv();
-    const auto status = submit_head(stream_id, nv.data(), nv.size(), end_stream, true, declared_length ? std::optional<std::uint64_t>(declared_length->value()) : std::nullopt);
+    const auto status = submit_head(stream_id, nv.data(), nv.size(), content.ends_with_head(), true, content.declared_length());
     if (status == http_submit_status::accepted) {
         auto& stream = *find_stream(stream_id);
         stream.request_method_ = method;

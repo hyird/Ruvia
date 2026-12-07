@@ -570,50 +570,34 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_request_hea
 }
 
 tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_regular_request_head(const http_request_head_view& request) {
-    const auto& content = request.content_;
     const auto method = request.method_.view();
     const auto scheme = request.scheme_.view();
     const auto authority = request.authority_.has_value() ? std::optional<std::string_view>(request.authority_->view()) : std::nullopt;
-    const auto expectation = request.expectation_;
-    const bool without_content = content.without_content() != nullptr;
-    const auto* known_length_content = content.known_length_content();
-    const bool streaming_content = content.streaming_content() != nullptr;
-    const auto declared_length = content.declared_length();
-    const auto expected_length = declared_length ? std::optional{declared_length->value()} : std::nullopt;
-    const bool content_will_follow = !without_content && (!expected_length || *expected_length != 0);
-    const auto content_indication = content_will_follow ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
-    auto end_stream = http2_end_stream::keep_open;
-    // Only the formatted prefix is exposed; an omitted length keeps an empty view.
+    const http_binary_request_content content(request.content_);
+    const auto end_stream = content.ends_with_head() ? http2_end_stream::end_stream : http2_end_stream::keep_open;
     std::array<char, max_decimal_size> length_buffer;
-    if (without_content) {
-        end_stream = http2_end_stream::end_stream;
-    } else if (known_length_content != nullptr) {
-        end_stream = known_length_content->length().value() == 0 ? http2_end_stream::end_stream : http2_end_stream::keep_open;
-    }
-    const auto known_method = classify_http_method(method);
-    const auto default_port = http_uri_scheme_default_port(scheme);
-    const auto content_length_value = expected_length && method != "TRACE" ? format_decimal(length_buffer, *expected_length) : std::string_view{};
+    const auto content_length_value = content.content_length_field(method, length_buffer);
     // Validate the entire semantic head and decoded-size budget before touching
     // the session, stream metadata, or lifecycle state.
-    if (!http_binary_is_valid_outbound_regular_request_head(method, known_method, scheme, default_port, authority, request.target_, request.headers_, content_indication, content_length_value, expectation, request.field_source_, max_http_header_bytes, request_target_policy_)) {
+    if (!http_binary_is_valid_outbound_regular_request_head(request, classify_http_method(method), authority, content.indication(), content_length_value, max_http_header_bytes, request_target_policy_)) {
         return tl::unexpected(http_submit_status::invalid_message);
     }
     return submit_local_request_head(end_stream, [&](http2_stream_state& stream) {
         stream.assign_request_method(method);
         stream.assign_request_scheme(scheme);
         fields_.prepare_regular_request(request, authority, content_length_value);
-        if (without_content) {
+        if (const auto length = content.declared_length()) {
+            stream.begin_local_content_known_length(*length);
+        } else if (content.ends_with_head()) {
             stream.begin_local_content_forbidden();
-        } else if (expected_length) {
-            stream.begin_local_content_known_length(*expected_length);
-        } else if (streaming_content) {
+        } else {
             stream.begin_local_content_unbounded();
         }
         if (http2_ends_stream(end_stream)) {
             (void)stream.commit_local_head_end_stream();
         } else {
             (void)stream.begin_local_request_content();
-            if (expectation == http_client_request_expectation::continue_) {
+            if (request.expectation_ == http_client_request_expectation::continue_) {
                 stream.await_request_continue();
             }
         }
@@ -667,9 +651,8 @@ tl::expected<http2_request_head_event, http2_push_submit_error> http2_engine::su
     // A promise is a regular GET or HEAD request with an authority and no
     // content (RFC 9113 §8.4).
     const auto known_method = request.method_ == "GET" ? http_known_method::get : (request.method_ == "HEAD" ? http_known_method::head : http_known_method::unknown);
-    const auto default_port = http_uri_scheme_default_port(request.scheme_);
     const auto authority = request.authority_.has_value() ? request.authority_->view() : std::string_view{};
-    if (known_method == http_known_method::unknown || request.protocol_.has_value() || request.content_.without_content() == nullptr || !http_binary_is_valid_outbound_regular_request_head(request.method_.view(), known_method, request.scheme_.view(), default_port, authority, request.target_.view(), request.headers_, http_request_content_indication::no_content, {}, request.expectation_, request.field_source_, max_http_header_bytes, request_target_policy_)) {
+    if (known_method == http_known_method::unknown || request.protocol_.has_value() || request.content_.without_content() == nullptr || !http_binary_is_valid_outbound_regular_request_head(request, known_method, authority, http_request_content_indication::no_content, {}, max_http_header_bytes, request_target_policy_)) {
         return tl::unexpected(http2_push_submit_error::invalid_request);
     }
     auto* stream = create_stream(promised_id);
@@ -682,7 +665,7 @@ tl::expected<http2_request_head_event, http2_push_submit_error> http2_engine::su
         stream->assign_request_scheme(request.scheme_);
         stream->assign_request_authority(authority);
         stream->assign_request_path(request.target_);
-        stream->mark_scheme(default_port);
+        stream->mark_scheme(http_uri_scheme_default_port(request.scheme_));
         stream->mark_authority();
         stream->mark_path();
         std::array<char, 64> lower_name_stack;
