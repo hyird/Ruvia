@@ -710,6 +710,15 @@ namespace {
     throw std::invalid_argument("invalid HTTP response header mode");
 }
 
+[[nodiscard]] bool skips_response_transfer_field(http_response_header_transfer mode, std::uint32_t known_bit) noexcept {
+    return mode == http_response_header_transfer::assign && known_bit == detail::response_header_content_type;
+}
+
+[[nodiscard]] std::size_t response_transfer_field_count(const http_response_headers& source, http_response_header_transfer mode) noexcept {
+    const auto content_type = detail::http_response_header_state_access::known_bits(source) & detail::response_header_content_type;
+    return source.size() - static_cast<std::size_t>(skips_response_transfer_field(mode, content_type));
+}
+
 }  // namespace
 
 http_response_headers http_response_headers::clone(std::size_t additional_headers) const {
@@ -747,15 +756,12 @@ bool http_response_headers::try_append_disjoint(const http_response_headers& sou
     if (&source == this) {
         return false;
     }
-    const auto skips = [mode](std::uint32_t known_bit) noexcept {
-        return mode == http_response_header_transfer::assign && known_bit == detail::response_header_content_type;
-    };
     // A source block already holds each field under its own rules: one line per
     // single-valued field and key-unique cookies. When no source field names a
     // field this block holds, every transfer mode keeps each source line as is.
     for (const auto& header_value : source) {
         const auto known_bit = detail::http_response_header_access::known_bit(header_value);
-        if (skips(known_bit)) {
+        if (skips_response_transfer_field(mode, known_bit)) {
             continue;
         }
         if (known_bit != 0 ? (known_header_bits_ & known_bit) != 0 : find_header_index(header_value.name(), 0).has_value()) {
@@ -763,12 +769,12 @@ bool http_response_headers::try_append_disjoint(const http_response_headers& sou
         }
     }
 
-    reserve(size() + source.size());
     const auto first_index = size();
+    reserve(first_index + response_transfer_field_count(source, mode));
     try {
         for (const auto& header_value : source) {
             const auto known_bit = header_value.known_bit_;
-            if (skips(known_bit)) {
+            if (skips_response_transfer_field(mode, known_bit)) {
                 continue;
             }
             // Static descriptors are shared; owning descriptors get an
@@ -809,12 +815,12 @@ void http_response_headers::transfer_from(const http_response_headers& source, h
     }
     // Fields that meet existing ones are resolved on a staged copy, so a
     // failure leaves this block unchanged.
-    auto staged = clone(source.size());
+    auto staged = clone(response_transfer_field_count(source, mode));
     const auto original_size = staged.size();
     bool removed_cookies = false;
     for (const auto& header_value : source) {
         const auto known_bit = detail::http_response_header_access::known_bit(header_value);
-        if (mode == http_response_header_transfer::assign && known_bit == detail::response_header_content_type) {
+        if (skips_response_transfer_field(mode, known_bit)) {
             continue;
         }
         const auto name = header_value.name();

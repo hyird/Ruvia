@@ -556,6 +556,29 @@ TEST(Ruvia, response_coding_reuses_header_room_freed_by_identity_metadata) {
     }
 }
 
+TEST(Ruvia, response_header_assignment_does_not_reserve_for_source_content_type) {
+    ruvia::http_response source;
+    source.content_type(ruvia::http_content_type::text_plain_utf8);
+    source.header("Vary", "Origin");
+
+    ruvia::http_response destination;
+    destination.content_type(ruvia::http_content_type::application_json);
+    constexpr std::array<std::string_view, 6> names{"X-One", "X-Two", "X-Three", "X-Four", "X-Five", "X-Six"};
+    for (const auto name : names) {
+        destination.header(name, "preserved");
+    }
+
+    {
+        const allocation_scope scope(0);
+        destination.transfer_headers_from(source, ruvia::http_response_header_transfer::assign);
+    }
+    EXPECT_EQ(destination.header("Content-Type"), "application/json");
+    EXPECT_EQ(destination.header("Vary"), "Origin");
+    for (const auto name : names) {
+        EXPECT_EQ(destination.header(name), "preserved");
+    }
+}
+
 TEST(Ruvia, response_coding_does_not_allocate_for_extensions_after_a_known_refusal) {
     const auto parsed = ruvia::test::parse_http1_request_message("GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: *, br;q=0\r\n\r\n");
     ASSERT_TRUE(parsed.complete());
