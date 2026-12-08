@@ -968,11 +968,14 @@ private:
     [[nodiscard]] task<listener_candidate> prepare_addition_candidate(empty_pin, worker_ref caller, owned_listen_configs input, bool external) {
         const auto& source = workers_.front();
         const bool blocking = input.needs_tls_preparation();
-        auto prepare_fn = [input = std::move(input), external, config = source->options_.server_, callbacks = source->callbacks_, count = workers_.size(), origin = source->key_origin_]() mutable {
+        auto prepare_fn = [input = std::move(input), external, config = source->options_.server_, callbacks = source->callbacks_, count = workers_.size(), origin = source->key_origin_, prepare_sessions = started_]() mutable {
             const auto options = standalone_options(config, *callbacks, count);
             listener_candidate candidate;
             append_listener_definitions(candidate.definitions_, input, external, options, origin);
-            candidate.sessions_ = prepare_listener_sessions(candidate.definitions_, count, static_cast<bool>(callbacks->tls_client_hello_));
+            // Before startup, an external service stages definitions only.
+            if (prepare_sessions) {
+                candidate.sessions_ = prepare_listener_sessions(candidate.definitions_, count, static_cast<bool>(callbacks->tls_client_hello_));
+            }
             return candidate;
         };
         require_caller_accepting(caller);
@@ -1286,16 +1289,7 @@ private:
             co_return;
         }
         co_await self->build_callbacks(caller);
-        const auto& source = self->workers_.front();
-        const bool blocking = input.needs_tls_preparation();
-        auto prepare_fn = [input = std::move(input), config = source->options_.server_, callbacks = source->callbacks_, count = self->workers_.size(), origin = source->key_origin_]() mutable {
-            const auto options = standalone_options(config, *callbacks, count);
-            listener_candidate candidate;
-            append_listener_definitions(candidate.definitions_, input, true, options, origin);
-            return candidate;
-        };
-        require_caller_accepting(caller);
-        auto candidate = blocking ? co_await run_listener_control_blocking(caller, std::move(prepare_fn)) : prepare_fn();
+        auto candidate = co_await self->prepare_addition_candidate({}, caller, std::move(input), true);
         self->require_open();
         self->validate_new_group_listeners(candidate.definitions_);
         auto staged = std::make_shared<std::vector<std::vector<http_server_state::service>>>();
