@@ -268,6 +268,11 @@ private:
 }  // namespace
 
 struct qualified_expression_importer final {
+    struct qualifier_scope final {
+        bool source_bound_{false};
+        bool target_bound_{false};
+    };
+
     const std::vector<db_query_node>& source_nodes_;
     const std::vector<db_query>& source_queries_;
     std::vector<db_query_node>& target_nodes_;
@@ -310,7 +315,7 @@ struct qualified_expression_importer final {
         }
     }
 
-    void rewrite_subquery_node(db_query_storage& query_storage, node_visit_set& visited, bool source_bound, bool target_bound, std::size_t node, std::size_t node_depth) {
+    void rewrite_subquery_node(db_query_storage& query_storage, node_visit_set& visited, qualifier_scope scope, std::size_t node, std::size_t node_depth) {
         // The left operand is visited last, iteratively: continuing an AND/OR
         // chain does not add a level.
         while (node != no_db_node) {
@@ -319,24 +324,24 @@ struct qualified_expression_importer final {
                 return;
             }
             auto& sub_node = query_storage.nodes_[node];
-            if (!source_bound && !sub_node.explicit_alias_ && (sub_node.kind_ == db_node_kind::column || sub_node.kind_ == db_node_kind::star) && sub_node.qualifier_ == source_qualifier_) {
-                if (target_bound) {
+            if (!scope.source_bound_ && !sub_node.explicit_alias_ && (sub_node.kind_ == db_node_kind::column || sub_node.kind_ == db_node_kind::star) && sub_node.qualifier_ == source_qualifier_) {
+                if (scope.target_bound_) {
                     throw std::invalid_argument("expression qualifier mapping would capture a correlated reference");
                 }
                 sub_node.qualifier_ = target_qualifier_;
             }
-            rewrite_subquery_node(query_storage, visited, source_bound, target_bound, sub_node.right_, node_depth + 1);
+            rewrite_subquery_node(query_storage, visited, scope, sub_node.right_, node_depth + 1);
             for (const auto arg : sub_node.args_) {
-                rewrite_subquery_node(query_storage, visited, source_bound, target_bound, arg, node_depth + 1);
+                rewrite_subquery_node(query_storage, visited, scope, arg, node_depth + 1);
             }
             for (const auto& arg : sub_node.named_) {
-                rewrite_subquery_node(query_storage, visited, source_bound, target_bound, arg.expression_, node_depth + 1);
+                rewrite_subquery_node(query_storage, visited, scope, arg.expression_, node_depth + 1);
             }
             for (const auto& order : sub_node.orders_) {
-                rewrite_subquery_node(query_storage, visited, source_bound, target_bound, order.expression_, node_depth + 1);
+                rewrite_subquery_node(query_storage, visited, scope, order.expression_, node_depth + 1);
             }
             if (sub_node.query_ != no_db_node) {
-                rewrite_subquery(query_storage.queries_[sub_node.query_].storage(), source_bound, target_bound, node_depth + 1);
+                rewrite_subquery(query_storage.queries_[sub_node.query_].storage(), scope, node_depth + 1);
             }
             if (!continues_logical_chain(query_storage.nodes_, sub_node, sub_node.left_)) {
                 ++node_depth;
@@ -345,61 +350,60 @@ struct qualified_expression_importer final {
         }
     }
 
-    void rewrite_subquery_source(db_query_storage& query_storage, node_visit_set& visited, bool outer_source_bound, bool outer_target_bound, bool source_bound, bool target_bound, const db_query_source& src, std::size_t subquery_depth) {
-        rewrite_subquery_node(query_storage, visited, source_bound, target_bound, src.expression_, subquery_depth + 1);
+    void rewrite_subquery_source(db_query_storage& query_storage, node_visit_set& visited, qualifier_scope outer_scope, qualifier_scope body_scope, const db_query_source& src, std::size_t subquery_depth) {
+        rewrite_subquery_node(query_storage, visited, body_scope, src.expression_, subquery_depth + 1);
         if (src.query_ != no_db_node) {
-            rewrite_subquery(query_storage.queries_[src.query_].storage(), src.lateral_ ? source_bound : outer_source_bound, src.lateral_ ? target_bound : outer_target_bound, subquery_depth + 1);
+            rewrite_subquery(query_storage.queries_[src.query_].storage(), src.lateral_ ? body_scope : outer_scope, subquery_depth + 1);
         }
     }
 
-    void rewrite_subquery(db_query_storage& query_storage, bool outer_source_bound, bool outer_target_bound, std::size_t subquery_depth) {
+    void rewrite_subquery(db_query_storage& query_storage, qualifier_scope outer_scope, std::size_t subquery_depth) {
         require_depth(subquery_depth);
-        bool source_bound = outer_source_bound;
-        bool target_bound = outer_target_bound;
+        auto body_scope = outer_scope;
         if (query_storage.source_) {
-            source_bound = source_bound || source_binds_name(*query_storage.source_, source_qualifier_);
-            target_bound = target_bound || source_binds_name(*query_storage.source_, target_qualifier_);
+            body_scope.source_bound_ = body_scope.source_bound_ || source_binds_name(*query_storage.source_, source_qualifier_);
+            body_scope.target_bound_ = body_scope.target_bound_ || source_binds_name(*query_storage.source_, target_qualifier_);
         }
         for (const auto& join : query_storage.joins_) {
-            source_bound = source_bound || source_binds_name(join.source_, source_qualifier_);
-            target_bound = target_bound || source_binds_name(join.source_, target_qualifier_);
+            body_scope.source_bound_ = body_scope.source_bound_ || source_binds_name(join.source_, source_qualifier_);
+            body_scope.target_bound_ = body_scope.target_bound_ || source_binds_name(join.source_, target_qualifier_);
         }
         // Only reachable expressions participate: abandoned builder nodes cannot
         // introduce a capture or an otherwise invisible nested query.
         node_visit_set visited(query_storage.nodes_.size());
         for (const auto node : query_storage.projections_) {
-            rewrite_subquery_node(query_storage, visited, source_bound, target_bound, node, subquery_depth + 1);
+            rewrite_subquery_node(query_storage, visited, body_scope, node, subquery_depth + 1);
         }
         for (const auto node : query_storage.distinct_on_) {
-            rewrite_subquery_node(query_storage, visited, source_bound, target_bound, node, subquery_depth + 1);
+            rewrite_subquery_node(query_storage, visited, body_scope, node, subquery_depth + 1);
         }
         for (const auto node : query_storage.groups_) {
-            rewrite_subquery_node(query_storage, visited, source_bound, target_bound, node, subquery_depth + 1);
+            rewrite_subquery_node(query_storage, visited, body_scope, node, subquery_depth + 1);
         }
         for (const auto& order : query_storage.orders_) {
-            rewrite_subquery_node(query_storage, visited, source_bound, target_bound, order.expression_, subquery_depth + 1);
+            rewrite_subquery_node(query_storage, visited, body_scope, order.expression_, subquery_depth + 1);
         }
-        rewrite_subquery_node(query_storage, visited, source_bound, target_bound, query_storage.predicate_, subquery_depth + 1);
-        rewrite_subquery_node(query_storage, visited, source_bound, target_bound, query_storage.having_, subquery_depth + 1);
+        rewrite_subquery_node(query_storage, visited, body_scope, query_storage.predicate_, subquery_depth + 1);
+        rewrite_subquery_node(query_storage, visited, body_scope, query_storage.having_, subquery_depth + 1);
         for (const auto& row : query_storage.rows_) {
             for (const auto node : row) {
-                rewrite_subquery_node(query_storage, visited, source_bound, target_bound, node, subquery_depth + 1);
+                rewrite_subquery_node(query_storage, visited, body_scope, node, subquery_depth + 1);
             }
         }
         if (query_storage.source_) {
-            rewrite_subquery_source(query_storage, visited, outer_source_bound, outer_target_bound, source_bound, target_bound, *query_storage.source_, subquery_depth);
+            rewrite_subquery_source(query_storage, visited, outer_scope, body_scope, *query_storage.source_, subquery_depth);
         }
         for (const auto& join : query_storage.joins_) {
-            rewrite_subquery_source(query_storage, visited, outer_source_bound, outer_target_bound, source_bound, target_bound, join.source_, subquery_depth);
-            rewrite_subquery_node(query_storage, visited, source_bound, target_bound, join.on_, subquery_depth + 1);
+            rewrite_subquery_source(query_storage, visited, outer_scope, body_scope, join.source_, subquery_depth);
+            rewrite_subquery_node(query_storage, visited, body_scope, join.on_, subquery_depth + 1);
         }
         // CTE bodies and set operands are siblings of this query's body:
         // its FROM bindings do not shadow their correlated references.
         for (const auto& cte : query_storage.ctes_) {
-            rewrite_subquery(query_storage.queries_[cte.query_].storage(), outer_source_bound, outer_target_bound, subquery_depth + 1);
+            rewrite_subquery(query_storage.queries_[cte.query_].storage(), outer_scope, subquery_depth + 1);
         }
         for (const auto& operation : query_storage.set_operations_) {
-            rewrite_subquery(query_storage.queries_[operation.query_].storage(), outer_source_bound, outer_target_bound, subquery_depth + 1);
+            rewrite_subquery(query_storage.queries_[operation.query_].storage(), outer_scope, subquery_depth + 1);
         }
     }
 
@@ -450,7 +454,7 @@ private:
         if (node_value.query_ != no_db_node) {
             auto snapshot = source_queries_[node_value.query_].clone();
             if (!source_qualifier_.empty()) {
-                rewrite_subquery(snapshot.storage(), false, false, depth + 1);
+                rewrite_subquery(snapshot.storage(), qualifier_scope{}, depth + 1);
             }
             node_value.query_ = target_queries_.size();
             target_queries_.push_back(std::move(snapshot));
