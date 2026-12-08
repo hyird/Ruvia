@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/json_codec.h"
@@ -349,6 +350,70 @@ std::optional<decimal> parse_json_fixed_decimal(std::string_view number, bool no
     return decimal_parse_access::from_parts(hi, lo, scale, negative);
 }
 
+namespace {
+
+[[nodiscard]] std::span<char> extend_json_string(std::string& output, std::size_t count) {
+    const auto start = output.size();
+    if (count > output.max_size() - start) {
+        throw std::length_error("Model binary value exceeds JSON output capacity");
+    }
+    output.resize(start + count);
+    return {output.data() + start, count};
+}
+
+template <typename prepare_type>
+void append_binary_token(byte_view value, bytes_encoding encoding, const prepare_type& prepare) {
+    constexpr auto max_payload_size = (std::numeric_limits<std::size_t>::max)() - 2;
+    const auto prepare_payload = [&prepare](std::size_t size) {
+        if (size > max_payload_size) {
+            throw std::length_error("Model binary value exceeds JSON output capacity");
+        }
+        auto token = prepare(size + 2);
+        token.front() = '"';
+        token.back() = '"';
+        return token.subspan(1, size);
+    };
+    switch (encoding) {
+        case bytes_encoding::base64:
+        case bytes_encoding::base64url: {
+            const bool url_safe = encoding == bytes_encoding::base64url;
+            const auto padding = url_safe ? base64_padding::forbidden : base64_padding::required;
+            const auto charset = url_safe ? base64_charset::url_safe : base64_charset::standard;
+            (void)base64_encode(prepare_payload(base64_encoded_size(value.size(), padding)), value, charset, padding);
+            return;
+        }
+        case bytes_encoding::hex:
+            if (value.size() > max_payload_size / 2) {
+                throw std::length_error("Model binary value exceeds JSON output capacity");
+            }
+            (void)encode_lower_hex(prepare_payload(value.size() * 2), value);
+            return;
+    }
+    throw std::invalid_argument("invalid Model binary encoding");
+}
+
+}  // namespace
+
+void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding) {
+    append_binary_token(value, encoding, [&output](std::size_t count) {
+        return extend_json_string(output, count);
+    });
+}
+
+void json_wire_sink::append_binary(byte_view value, bytes_encoding encoding) {
+    append_binary_token(value, encoding, [this](std::size_t count) -> std::span<char> {
+        if (!spilled_) {
+            if (count <= inline_capacity - inline_size_) {
+                char* const start = inline_.data() + inline_size_;
+                inline_size_ += count;
+                return {start, count};
+            }
+            spill(count);
+        }
+        return extend_json_string(overflow_, count);
+    });
+}
+
 std::string json_wire_sink::finish() && {
     if (spilled_) {
         return std::move(overflow_);
@@ -357,6 +422,9 @@ std::string json_wire_sink::finish() && {
 }
 
 void json_wire_sink::spill(std::size_t extra) {
+    if (extra > overflow_.max_size() - inline_size_) {
+        throw std::length_error("JSON output capacity exceeded");
+    }
     overflow_.reserve((std::max)(inline_capacity * 2, inline_size_ + extra));
     overflow_.assign(inline_.data(), inline_size_);
     spilled_ = true;

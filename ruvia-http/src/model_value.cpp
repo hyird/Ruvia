@@ -92,30 +92,6 @@ void throw_model_move_source_owns_destination() {
     throw std::invalid_argument("model move source owns its destination");
 }
 
-void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding) {
-    output.push_back('"');
-    switch (encoding) {
-        case bytes_encoding::base64:
-        case bytes_encoding::base64url: {
-            const bool url_safe = encoding == bytes_encoding::base64url;
-            const auto padding = url_safe ? base64_padding::forbidden : base64_padding::required;
-            const auto charset = url_safe ? base64_charset::url_safe : base64_charset::standard;
-            const auto encoded_size = base64_encoded_size(value.size(), padding);
-            const auto start = output.size();
-            if (encoded_size >= output.max_size() - start) {
-                throw std::length_error("Model binary value exceeds JSON output capacity");
-            }
-            output.resize(start + encoded_size);
-            (void)base64_encode(std::span<char>(output.data() + start, encoded_size), value, charset, padding);
-            break;
-        }
-        case bytes_encoding::hex:
-            append_lower_hex(output, value);
-            break;
-    }
-    output.push_back('"');
-}
-
 std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding) {
     if (encoded.empty()) {
         return bytes();

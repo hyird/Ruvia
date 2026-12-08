@@ -253,9 +253,7 @@ void append_json_value(output_type& output, const value_type& value) {
         if constexpr (std::same_as<output_type, std::string>) {
             append_model_binary(output, value.view(), bin_encoding);
         } else {
-            output.append_via_string([&](std::string& scratch) {
-                append_model_binary(scratch, value.view(), bin_encoding);
-            });
+            output.append_binary(value.view(), bin_encoding);
         }
     } else if constexpr (is_ruvia_uuid<t_type>) {
         std::array<char, uuid::text_size + 2> token;

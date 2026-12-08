@@ -435,6 +435,8 @@ public:
         append(buffer.data(), static_cast<std::size_t>(ptr - buffer.data()));
     }
 
+    void append_binary(byte_view value, bytes_encoding encoding);
+
     template <typename fn_type>
     void append_via_string(fn_type&& fn) {
         if (spilled_) {

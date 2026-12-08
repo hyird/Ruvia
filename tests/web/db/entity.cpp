@@ -2331,6 +2331,7 @@ TEST(Ruvia, orm_rich_types_json_serialization_transactional_patch_and_field_comp
     EXPECT_NE(json_out.find(R"("metadata":{"theme":"dark","beta":true})"), std::string_view::npos);
     EXPECT_NE(json_out.find(R"("department":{"id":7,"title":"Platform"})"), std::string_view::npos);
     EXPECT_NE(json_out.find(R"("balance":"12345.67")"), std::string_view::npos);
+    EXPECT_NE(json_out.find(R"("avatar":"AQL/")"), std::string_view::npos);
 
     ruvia::entity_rows<surface_account_summary> summaries;
     surface_account_summary sum;

@@ -16,6 +16,7 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -857,6 +858,21 @@ TEST(Ruvia, json_timestamp_serialization_only_allocates_for_the_owned_result) {
     check(floor<seconds>(instant), R"("1969-12-31T23:59:59Z")");
     check(floor<milliseconds>(instant), R"("1969-12-31T23:59:59.999Z")");
     check(instant, R"("1969-12-31T23:59:59.999999Z")");
+}
+
+TEST(Ruvia, json_binary_serialization_only_allocates_for_the_owned_result) {
+    for (const std::size_t input_size : {std::size_t{510}, std::size_t{765}, std::size_t{768}, std::size_t{1536}}) {
+        SCOPED_TRACE(input_size);
+        const ruvia::bytes value(std::vector<std::byte>(input_size, std::byte{0}));
+        std::string expected(input_size / 3 * 4 + 2, 'A');
+        expected.front() = '"';
+        expected.back() = '"';
+        const auto encoded = [&value] {
+            const allocation_scope scope(1);
+            return ruvia::to_json(value);
+        }();
+        EXPECT_EQ(encoded, expected);
+    }
 }
 
 TEST(Ruvia, json_pointer_compares_long_escaped_segments_without_allocating) {
