@@ -129,6 +129,8 @@ public:
     bool connection_utf8mb4_{true};
     bool changed_{false};
     bool verify_{false};
+    // Stable, writable storage for zero-length binds.
+    char empty_parameter_{'\0'};
     std::vector<unsigned int> types_;
     std::vector<st_mysql_bind> binds_;
     std::vector<mariadb_param_value> values_;

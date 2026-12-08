@@ -550,6 +550,7 @@ std::exception_ptr bind_mariadb_stmt_params(mariadb_statement_cache& cache, MYSQ
     }
     auto* binds = reset_binds(cache.binds_, params.size());
     cache.values_.resize(params.size());
+    void* const empty_parameter = &cache.empty_parameter_;
     for (std::size_t index = 0; index < params.size(); ++index) {
         auto& bind = binds[index];
         auto& value = cache.values_[index];
@@ -561,7 +562,7 @@ std::exception_ptr bind_mariadb_stmt_params(mariadb_statement_cache& cache, MYSQ
             case db_value_type::string: {
                 const auto text = db_value_access::mariadb_text(param);
                 bind.buffer_type = MYSQL_TYPE_STRING;
-                bind.buffer = text.empty() ? const_cast<char*>("") : const_cast<char*>(text.data());
+                bind.buffer = text.empty() ? empty_parameter : const_cast<char*>(text.data());
                 bind.buffer_length = static_cast<unsigned long>(text.size());
                 break;
             }
@@ -590,7 +591,7 @@ std::exception_ptr bind_mariadb_stmt_params(mariadb_statement_cache& cache, MYSQ
             case db_value_type::bytes: {
                 const auto raw = param.bytes();
                 bind.buffer_type = MYSQL_TYPE_BLOB;
-                bind.buffer = raw.empty() ? const_cast<char*>("") : const_cast<char*>(reinterpret_cast<const char*>(raw.data()));
+                bind.buffer = raw.empty() ? empty_parameter : const_cast<std::byte*>(raw.data());
                 bind.buffer_length = static_cast<unsigned long>(raw.size());
                 break;
             }
