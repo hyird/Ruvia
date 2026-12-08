@@ -126,34 +126,36 @@ struct http_response_coding_qualities final {
 private:
     friend class http_response_coding_selection;
 
-    [[nodiscard]] int score(http_content_coding coding) const noexcept {
-        const http_accepted_encoding_quality* coding_quality = nullptr;
+    [[nodiscard]] static constexpr http_accepted_encoding_quality http_response_coding_qualities::* quality_member(http_content_coding coding) noexcept {
         switch (coding) {
             case http_content_coding::identity:
-                if (field_present_ && !has_non_empty_item_) {
-                    return 1000;
-                }
-                return identity_.quality(true) > 0 ? identity_.quality(true) : -1;
+                return &http_response_coding_qualities::identity_;
             case http_content_coding::gzip:
-                coding_quality = &gzip_;
-                break;
+                return &http_response_coding_qualities::gzip_;
             case http_content_coding::deflate:
-                coding_quality = &deflate_;
-                break;
+                return &http_response_coding_qualities::deflate_;
             case http_content_coding::brotli:
-                coding_quality = &brotli_;
-                break;
+                return &http_response_coding_qualities::brotli_;
             case http_content_coding::zstd:
-                coding_quality = &zstd_;
-                break;
+                return &http_response_coding_qualities::zstd_;
         }
-        if (coding_quality == nullptr) {
+        return nullptr;
+    }
+
+    [[nodiscard]] int score(http_content_coding coding) const noexcept {
+        const auto member = quality_member(coding);
+        if (member == nullptr) {
             return -1;
         }
-        if (!field_present_) {
+        const bool is_identity = coding == http_content_coding::identity;
+        if (is_identity && field_present_ && !has_non_empty_item_) {
+            return 1000;
+        }
+        if (!is_identity && !field_present_) {
             return 999;
         }
-        return coding_quality->quality() > 0 ? coding_quality->quality() : -1;
+        const int quality = (this->*member).quality(is_identity);
+        return quality > 0 ? quality : -1;
     }
 };
 

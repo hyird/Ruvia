@@ -36,6 +36,7 @@ namespace ruvia::detail {
 [[nodiscard]] std::optional<std::size_t> try_resp_bulk_serialized_size(std::size_t arg_bytes) noexcept;
 void add_resp_serialized_size(std::size_t& current, std::size_t amount);
 void append_resp_header(std::string& output, std::size_t arg_count);
+void append_resp_bulk_prefix(std::string& output, std::size_t payload_size);
 void append_resp_bulk(std::string& output, std::string_view arg);
 
 struct redis_evalsha_layout final {
@@ -158,25 +159,26 @@ inline constexpr std::size_t redis_score_scratch_size = 64;
     return {scratch.data(), static_cast<std::size_t>(ptr - scratch.data())};
 }
 
-[[nodiscard]] inline char* write_resp_header_to(char* out, std::size_t arg_count) noexcept {
-    *out++ = '*';
-    std::array<char, max_decimal_size> scratch{};
-    const auto digits = format_decimal(scratch, static_cast<std::uint64_t>(arg_count));
-    std::memcpy(out, digits.data(), digits.size());
-    out += digits.size();
-    *out++ = '\r';
-    *out++ = '\n';
-    return out;
+using resp_header_buffer = std::array<char, max_decimal_size + 3>;
+
+[[nodiscard]] inline std::string_view format_resp_header(resp_header_buffer& scratch, char marker, std::size_t count) noexcept {
+    scratch.front() = marker;
+    const auto digits = format_decimal(std::span<char, max_decimal_size>(scratch.data() + 1, max_decimal_size), static_cast<std::uint64_t>(count));
+    const auto end = 1 + digits.size();
+    scratch[end] = '\r';
+    scratch[end + 1] = '\n';
+    return {scratch.data(), end + 2};
+}
+
+[[nodiscard]] inline char* write_resp_header_to(char* out, char marker, std::size_t count) noexcept {
+    resp_header_buffer scratch;
+    const auto header = format_resp_header(scratch, marker, count);
+    std::memcpy(out, header.data(), header.size());
+    return out + header.size();
 }
 
 [[nodiscard]] inline char* write_resp_bulk_to(char* out, std::string_view arg) noexcept {
-    *out++ = '$';
-    std::array<char, max_decimal_size> scratch{};
-    const auto digits = format_decimal(scratch, static_cast<std::uint64_t>(arg.size()));
-    std::memcpy(out, digits.data(), digits.size());
-    out += digits.size();
-    *out++ = '\r';
-    *out++ = '\n';
+    out = write_resp_header_to(out, '$', arg.size());
     if (!arg.empty()) {
         std::memcpy(out, arg.data(), arg.size());
         out += arg.size();
@@ -201,7 +203,7 @@ template <typename enumerate_type>
     add_resp_serialized_size(size, bulk_bytes);
     redis_owned_command command;
     if (size <= redis_owned_command::inline_capacity) {
-        char* cursor = write_resp_header_to(command.inline_.data(), arg_count);
+        char* cursor = write_resp_header_to(command.inline_.data(), '*', arg_count);
         enumerate_arguments([&](std::string_view arg) {
             cursor = write_resp_bulk_to(cursor, arg);
         });

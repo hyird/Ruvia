@@ -490,22 +490,6 @@ void http_accept_match::update_token(std::string_view field, std::string_view of
 
 namespace {
 
-[[nodiscard]] int& explicit_quality(http_response_coding_qualities& qualities, http_content_coding coding) noexcept {
-    switch (coding) {
-        case http_content_coding::gzip:
-            return qualities.gzip_.explicit_quality_;
-        case http_content_coding::deflate:
-            return qualities.deflate_.explicit_quality_;
-        case http_content_coding::brotli:
-            return qualities.brotli_.explicit_quality_;
-        case http_content_coding::zstd:
-            return qualities.zstd_.explicit_quality_;
-        case http_content_coding::identity:
-            break;
-    }
-    return qualities.identity_.explicit_quality_;
-}
-
 // Keep the shared quote-aware list walk, but let each consumer decide
 // whether the member's weight is relevant before parsing it.
 template <typename visitor_type>
@@ -589,7 +573,7 @@ void http_response_coding_qualities::update(std::string_view accept_encoding) no
     visit_accept_encoding_members(accept_encoding, [this](std::string_view token, std::string_view suffix) noexcept {
         has_non_empty_item_ = true;
         if (const auto coding = parse_http_content_coding_token(token)) {
-            merge_encoding_weight(explicit_quality(*this, *coding), suffix);
+            merge_encoding_weight((this->*quality_member(*coding)).explicit_quality_, suffix);
         } else if (token == "*") {
             const int weight = detail::http_weight_parameter(suffix);
             for (auto* coding_quality : {&gzip_, &deflate_, &brotli_, &zstd_, &identity_}) {

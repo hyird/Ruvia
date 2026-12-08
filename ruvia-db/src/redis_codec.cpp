@@ -85,6 +85,11 @@ void append_resp_command_impl(std::string& output, const args_type& args, std::s
     serialize_resp_command_impl(output, args, prefix);
 }
 
+void append_resp_count(std::string& output, char marker, std::size_t count) {
+    resp_header_buffer scratch;
+    output.append(format_resp_header(scratch, marker, count));
+}
+
 [[nodiscard]] redis_reply_builder& builder_of(const redisReadTask* task_value) noexcept {
     return *static_cast<redis_reply_builder*>(task_value->privdata);
 }
@@ -130,15 +135,15 @@ std::size_t resp_bulk_serialized_size(std::size_t arg_bytes) {
 }
 
 void append_resp_header(std::string& output, std::size_t arg_count) {
-    output.push_back('*');
-    append_decimal(output, static_cast<std::uint64_t>(arg_count));
-    output.append("\r\n", 2);
+    append_resp_count(output, '*', arg_count);
+}
+
+void append_resp_bulk_prefix(std::string& output, std::size_t payload_size) {
+    append_resp_count(output, '$', payload_size);
 }
 
 void append_resp_bulk(std::string& output, std::string_view arg) {
-    output.push_back('$');
-    append_decimal(output, static_cast<std::uint64_t>(arg.size()));
-    output.append("\r\n", 2);
+    append_resp_bulk_prefix(output, arg.size());
     if (!arg.empty()) {
         output.append(arg.data(), arg.size());
     }

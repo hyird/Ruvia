@@ -76,9 +76,7 @@ void append_prefixed_resp_bulk(std::string& output, std::string_view prefix, std
         throw std::length_error("redis RESP command is too large");
     }
     const auto size = prefix.size() + suffix.size();
-    output.push_back('$');
-    append_decimal(output, static_cast<std::uint64_t>(size));
-    output.append("\r\n", 2);
+    append_resp_bulk_prefix(output, size);
     output.append(prefix);
     output.append(suffix);
     output.append("\r\n", 2);
@@ -662,9 +660,7 @@ void append_hex_tag_resp_bulk(std::string& output, std::string_view value) {
         throw std::length_error("redis RESP command is too large");
     }
     const std::size_t encoded_size = 1U + value.size() * 2U;
-    output.push_back('$');
-    append_decimal(output, static_cast<std::uint64_t>(encoded_size));
-    output.append("\r\n", 2);
+    append_resp_bulk_prefix(output, encoded_size);
     output.push_back('x');
     append_lower_hex(output, value);
     output.append("\r\n", 2);
