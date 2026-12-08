@@ -402,7 +402,7 @@ void append_model_binary(std::string& output, byte_view value, bytes_encoding en
 
 void json_wire_sink::append_binary(byte_view value, bytes_encoding encoding) {
     append_binary_token(value, encoding, [this](std::size_t count) -> std::span<char> {
-        if (!spilled_) {
+        if (!overflow_) {
             if (count <= inline_capacity - inline_size_) {
                 char* const start = inline_.data() + inline_size_;
                 inline_size_ += count;
@@ -410,38 +410,43 @@ void json_wire_sink::append_binary(byte_view value, bytes_encoding encoding) {
             }
             spill(count);
         }
-        return extend_json_string(overflow_, count);
+        return extend_json_string(*overflow_, count);
     });
 }
 
 std::string json_wire_sink::finish() && {
-    if (spilled_) {
-        return std::move(overflow_);
+    if (overflow_) {
+        return std::move(*overflow_);
     }
     return std::string(inline_.data(), inline_size_);
 }
 
 void json_wire_sink::spill(std::size_t extra) {
-    if (extra > overflow_.max_size() - inline_size_) {
-        throw std::length_error("JSON output capacity exceeded");
+    auto& output = overflow_.emplace(std::string_view{});
+    try {
+        if (extra > output.max_size() - inline_size_) {
+            throw std::length_error("JSON output capacity exceeded");
+        }
+        output.reserve((std::max)(inline_capacity * 2, inline_size_ + extra));
+        output.assign(inline_.data(), inline_size_);
+    } catch (...) {
+        overflow_.reset();
+        throw;
     }
-    overflow_.reserve((std::max)(inline_capacity * 2, inline_size_ + extra));
-    overflow_.assign(inline_.data(), inline_size_);
-    spilled_ = true;
 }
 
 void json_wire_sink::push_back_slow(char ch) {
-    if (!spilled_) {
+    if (!overflow_) {
         spill(1);
     }
-    overflow_.push_back(ch);
+    overflow_->push_back(ch);
 }
 
 void json_wire_sink::append_slow(const char* data, std::size_t count) {
-    if (!spilled_) {
+    if (!overflow_) {
         spill(count);
     }
-    overflow_.append(data, count);
+    overflow_->append(data, count);
 }
 
 model_parse_error make_model_validation_error(bool structure_valid, std::vector<validation_issue>&& issues) {

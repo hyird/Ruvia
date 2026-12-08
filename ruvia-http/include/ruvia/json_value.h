@@ -383,7 +383,7 @@ public:
     json_wire_sink& operator=(const json_wire_sink&) = delete;
 
     void push_back(char ch) {
-        if (!spilled_ && inline_size_ < inline_capacity) {
+        if (!overflow_ && inline_size_ < inline_capacity) {
             inline_[inline_size_++] = ch;
             return;
         }
@@ -394,7 +394,7 @@ public:
         if (count == 0) {
             return;
         }
-        if (!spilled_ && count <= inline_capacity - inline_size_) {
+        if (!overflow_ && count <= inline_capacity - inline_size_) {
             std::memcpy(inline_.data() + inline_size_, data, count);
             inline_size_ += count;
             return;
@@ -408,7 +408,7 @@ public:
 
     template <std::integral integer_type>
     void append_integer(integer_type value) {
-        if (!spilled_ && inline_capacity - inline_size_ >= max_decimal_size) {
+        if (!overflow_ && inline_capacity - inline_size_ >= max_decimal_size) {
             const auto formatted = format_decimal(std::span<char, max_decimal_size>(inline_.data() + inline_size_, max_decimal_size), value);
             inline_size_ += formatted.size();
             return;
@@ -419,7 +419,7 @@ public:
 
     template <std::floating_point float_type>
     void append_floating(float_type value, const char* error_message) {
-        if (!spilled_ && inline_capacity - inline_size_ >= 64) {
+        if (!overflow_ && inline_capacity - inline_size_ >= 64) {
             char* const start = inline_.data() + inline_size_;
             const auto [ptr, ec] = std::to_chars(start, start + 64, value);
             if (ec != std::errc{}) {
@@ -447,8 +447,7 @@ private:
 
     std::array<char, inline_capacity> inline_;
     std::size_t inline_size_{0};
-    std::string overflow_;
-    bool spilled_{false};
+    std::optional<std::string> overflow_;
 };
 
 template <bool stringify_i64 = false, bool decimal_num = false, typename output_type, typename value_type>

@@ -213,7 +213,7 @@ bool read_json_hex4(std::string_view input, std::uint32_t& value) noexcept {
 
 namespace detail {
 
-std::optional<json_string_token> parse_json_string_impl(std::string_view& input, std::string* decoded, bool (*consume_escaped_bytes)(void*, std::size_t), void* context) {
+std::optional<json_string_token> parse_json_string_impl(std::string_view& input, std::string* decoded, bool (*consume_escaped_bytes)(void*, std::size_t), void* context, std::optional<std::string>* deferred) {
     auto remaining = input;
     skip_json_whitespace(remaining);
     if (remaining.empty() || remaining.front() != '"') {
@@ -297,9 +297,18 @@ std::optional<json_string_token> parse_json_string_impl(std::string_view& input,
                     return std::nullopt;
             }
             const auto next_until = i + escape_length;
-            if (decoded != nullptr) {
+            if (decoded != nullptr || deferred != nullptr) {
                 if (consume_escaped_bytes != nullptr && !consume_escaped_bytes(context, next_until - decoded_until)) {
                     return std::nullopt;
+                }
+                if (decoded == nullptr) {
+                    // Literal keys never need scratch, even when the STL
+                    // allocates a debug iterator proxy for an empty string.
+                    if (!*deferred) {
+                        deferred->emplace(std::string_view{});
+                    }
+                    decoded = &**deferred;
+                    decoded->clear();
                 }
                 decoded->append(remaining.data() + decoded_until, i - decoded_until);
                 append_json_utf8(*decoded, code_point);

@@ -46,7 +46,7 @@ template <std::floating_point t_type = double>
     return convert_decimal_number<t_type>(text, saw_non_zero);
 }
 
-[[nodiscard]] std::optional<json_string_token> parse_json_string_impl(std::string_view& input, std::string* decoded, bool (*consume_escaped_bytes)(void*, std::size_t), void* context);
+[[nodiscard]] std::optional<json_string_token> parse_json_string_impl(std::string_view& input, std::string* decoded, bool (*consume_escaped_bytes)(void*, std::size_t), void* context, std::optional<std::string>* deferred = nullptr);
 [[nodiscard]] bool skip_json_array_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, void* context) noexcept;
 [[nodiscard]] bool skip_json_object_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, void* context) noexcept;
 [[nodiscard]] bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, void* context) noexcept;
@@ -301,7 +301,7 @@ public:
     }
 
 private:
-    friend std::optional<json_string_token> detail::parse_json_string_impl(std::string_view& input, std::string* decoded, bool (*consume_escaped_bytes)(void*, std::size_t), void* context);
+    friend std::optional<json_string_token> detail::parse_json_string_impl(std::string_view& input, std::string* decoded, bool (*consume_escaped_bytes)(void*, std::size_t), void* context, std::optional<std::string>* deferred);
     json_string_token(std::string_view raw, json_string_encoding encoding) noexcept :
         raw_(raw),
         encoding_(encoding) {}
@@ -310,12 +310,21 @@ private:
     json_string_encoding encoding_;
 };
 
+namespace detail {
+
+template <typename escaped_budget_type>
+[[nodiscard]] std::optional<json_string_token> parse_json_string_with_budget(std::string_view& input, std::string* decoded, escaped_budget_type&& consume_escaped_bytes, std::optional<std::string>* deferred = nullptr) {
+    auto& budget_ref = consume_escaped_bytes;
+    return parse_json_string_impl(input, decoded, [](void* context, std::size_t bytes_value) -> bool {
+        return static_cast<bool>((*static_cast<std::remove_reference_t<escaped_budget_type>*>(context))(bytes_value));
+    }, const_cast<void*>(static_cast<const void*>(std::addressof(budget_ref))), deferred);
+}
+
+}  // namespace detail
+
 template <typename escaped_budget_type>
 [[nodiscard]] inline std::optional<json_string_token> parse_json_string(std::string_view& input, std::string* decoded, escaped_budget_type&& consume_escaped_bytes) {
-    auto& budget_ref = consume_escaped_bytes;
-    return detail::parse_json_string_impl(input, decoded, [](void* context, std::size_t bytes_value) -> bool {
-        return static_cast<bool>((*static_cast<std::remove_reference_t<escaped_budget_type>*>(context))(bytes_value));
-    }, const_cast<void*>(static_cast<const void*>(std::addressof(budget_ref))));
+    return detail::parse_json_string_with_budget(input, decoded, std::forward<escaped_budget_type>(consume_escaped_bytes));
 }
 
 [[nodiscard]] std::optional<json_string_token> parse_json_string(std::string_view& input, std::string* decoded = nullptr);
@@ -477,8 +486,10 @@ template <typename visitor_type>
     }
 }
 
-template <typename visitor_type, typename key_budget_type>
-[[nodiscard]] bool consume_json_object_members(std::string_view& input, std::size_t depth, std::string* decoded_key, visitor_type&& visitor, key_budget_type&& consume_key_bytes) {
+namespace detail {
+
+template <typename visitor_type, typename parse_key_type>
+[[nodiscard]] bool consume_json_members(std::string_view& input, std::size_t depth, visitor_type&& visitor, const parse_key_type& parse_key) {
     if (depth > max_json_depth) {
         return false;
     }
@@ -496,7 +507,7 @@ template <typename visitor_type, typename key_budget_type>
 
     auto& visitor_ref = visitor;
     while (true) {
-        const auto key = parse_json_string(remaining, decoded_key, consume_key_bytes);
+        const auto key = parse_key(remaining);
         if (!key.has_value() || !consume_json_char(remaining, ':')) {
             return false;
         }
@@ -518,6 +529,15 @@ template <typename visitor_type, typename key_budget_type>
         }
         remaining.remove_prefix(1);
     }
+}
+
+}  // namespace detail
+
+template <typename visitor_type, typename key_budget_type>
+[[nodiscard]] bool consume_json_object_members(std::string_view& input, std::size_t depth, std::string* decoded_key, visitor_type&& visitor, key_budget_type&& consume_key_bytes) {
+    return detail::consume_json_members(input, depth, std::forward<visitor_type>(visitor), [decoded_key, &consume_key_bytes](std::string_view& key_input) {
+        return parse_json_string(key_input, decoded_key, consume_key_bytes);
+    });
 }
 
 template <typename visitor_type>
@@ -562,17 +582,19 @@ enum class json_object_visit_result : unsigned char {
 template <typename visitor_type, typename key_allocation_type>
 [[nodiscard]] bool consume_json_object_fields(std::string_view& input, std::size_t depth, visitor_type&& visitor, key_allocation_type&& consume_key_allocation) {
     auto& visitor_ref = visitor;
-    std::string decoded_key;
+    std::optional<std::string> decoded_key;
     bool key_started = false;
-    return consume_json_object_members(input, depth, &decoded_key, [&](const json_string_token& key, std::string_view& value_input) {
+    return detail::consume_json_members(input, depth, [&](const json_string_token& key, std::string_view& value_input) {
         key_started = false;
         if (key.encoding() == json_string_encoding::escaped) {
-            return static_cast<bool>(visitor_ref(std::string_view(decoded_key), value_input));
+            return static_cast<bool>(visitor_ref(std::string_view(*decoded_key), value_input));
         }
         return static_cast<bool>(visitor_ref(key.raw(), value_input));
-    }, [&](std::size_t bytes_value) {
-        const bool first = !std::exchange(key_started, true);
-        return consume_key_allocation(bytes_value, first);
+    }, [&](std::string_view& key_input) {
+        return detail::parse_json_string_with_budget(key_input, nullptr, [&](std::size_t bytes_value) {
+            const bool first = !std::exchange(key_started, true);
+            return consume_key_allocation(bytes_value, first);
+        }, &decoded_key);
     });
 }
 

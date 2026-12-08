@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -133,6 +134,29 @@ struct outbound_allocation_observation final {
 #else
     return false;
 #endif
+}
+
+template <typename value_type>
+void expect_json_uses_only_result_storage(const value_type& value, std::string_view expected) {
+    constexpr auto count_only = (std::numeric_limits<std::size_t>::max)();
+    const auto encoded = [&] {
+        const allocation_scope scope(count_only);
+        return ruvia::to_json(value);
+    }();
+    const auto allocations = allocation_index;
+    const auto reference = [&] {
+        const allocation_scope scope(count_only);
+        if constexpr (std::same_as<value_type, ruvia::bytes>) {
+            // A spilled buffer is transferred, not copied. MSVC's debug
+            // string move can allocate an iterator proxy even when noexcept.
+            std::string storage(expected);
+            return std::string(std::move(storage));
+        } else {
+            return std::string(expected);
+        }
+    }();
+    EXPECT_EQ(encoded, reference);
+    EXPECT_LE(allocations, allocation_index);
 }
 }  // namespace
 
@@ -882,35 +906,20 @@ TEST(Ruvia, json_append_of_owned_scalars_reuses_capacity_and_survives_failed_gro
 
 TEST(Ruvia, json_uuid_serialization_only_allocates_for_the_owned_result) {
     const ruvia::uuid value("017F22E2-79B0-7CC3-98C4-DC0C0C07398F");
-    const auto encoded = [&value] {
-        const allocation_scope scope(1);
-        return ruvia::to_json(value);
-    }();
-    EXPECT_EQ(encoded, R"("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")");
+    expect_json_uses_only_result_storage(value, R"("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")");
 }
 
 TEST(Ruvia, json_timestamp_serialization_only_allocates_for_the_owned_result) {
     using namespace std::chrono;
     const ruvia::utc_microseconds instant{microseconds{-1}};
-    const auto check = [](auto value, std::string_view expected) {
-        const auto encoded = [value] {
-            const allocation_scope scope(1);
-            return ruvia::to_json(value);
-        }();
-        EXPECT_EQ(encoded, expected);
-    };
-    check(floor<seconds>(instant), R"("1969-12-31T23:59:59Z")");
-    check(floor<milliseconds>(instant), R"("1969-12-31T23:59:59.999Z")");
-    check(instant, R"("1969-12-31T23:59:59.999999Z")");
+    expect_json_uses_only_result_storage(floor<seconds>(instant), R"("1969-12-31T23:59:59Z")");
+    expect_json_uses_only_result_storage(floor<milliseconds>(instant), R"("1969-12-31T23:59:59.999Z")");
+    expect_json_uses_only_result_storage(instant, R"("1969-12-31T23:59:59.999999Z")");
 }
 
 TEST(Ruvia, json_decimal_serialization_only_allocates_for_the_owned_result) {
     const ruvia::decimal value("-0.0000000000000000000000000001");
-    const auto encoded = [&value] {
-        const allocation_scope scope(1);
-        return ruvia::to_json(value);
-    }();
-    EXPECT_EQ(encoded, R"("-0.0000000000000000000000000001")");
+    expect_json_uses_only_result_storage(value, R"("-0.0000000000000000000000000001")");
 }
 
 TEST(Ruvia, json_binary_serialization_only_allocates_for_the_owned_result) {
@@ -920,12 +929,31 @@ TEST(Ruvia, json_binary_serialization_only_allocates_for_the_owned_result) {
         std::string expected(input_size / 3 * 4 + 2, 'A');
         expected.front() = '"';
         expected.back() = '"';
-        const auto encoded = [&value] {
-            const allocation_scope scope(1);
-            return ruvia::to_json(value);
-        }();
-        EXPECT_EQ(encoded, expected);
+        expect_json_uses_only_result_storage(value, expected);
     }
+}
+
+TEST(Ruvia, json_escaped_key_scratch_can_retry_after_allocation_failure) {
+    const std::string prefix(512, 'a');
+    const auto source = "{\"" + prefix + R"(\u0062":true,"n\u0065xt":false})";
+    std::string_view remaining = source;
+    std::size_t visited = 0;
+    const auto consume = [&](std::string_view key, std::string_view& value) {
+        if (visited++ == 0) {
+            return key.size() == prefix.size() + 1 && key.starts_with(prefix) && key.back() == 'b' && ruvia::consume_json_literal(value, "true");
+        }
+        return key == "next" && ruvia::consume_json_literal(value, "false");
+    };
+    EXPECT_THROW({
+        const allocation_scope scope(0);
+        (void)ruvia::consume_json_object_fields(remaining, 0, consume);
+    },
+        std::bad_alloc);
+    EXPECT_EQ(remaining, source);
+    EXPECT_EQ(visited, 0u);
+    EXPECT_TRUE(ruvia::consume_json_object_fields(remaining, 0, consume));
+    EXPECT_EQ(visited, 2u);
+    EXPECT_TRUE(remaining.empty());
 }
 
 TEST(Ruvia, json_pointer_compares_long_escaped_segments_without_allocating) {
