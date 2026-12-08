@@ -860,6 +860,15 @@ TEST(Ruvia, json_timestamp_serialization_only_allocates_for_the_owned_result) {
     check(instant, R"("1969-12-31T23:59:59.999999Z")");
 }
 
+TEST(Ruvia, json_decimal_serialization_only_allocates_for_the_owned_result) {
+    const ruvia::decimal value("-0.0000000000000000000000000001");
+    const auto encoded = [&value] {
+        const allocation_scope scope(1);
+        return ruvia::to_json(value);
+    }();
+    EXPECT_EQ(encoded, R"("-0.0000000000000000000000000001")");
+}
+
 TEST(Ruvia, json_binary_serialization_only_allocates_for_the_owned_result) {
     for (const std::size_t input_size : {std::size_t{510}, std::size_t{765}, std::size_t{768}, std::size_t{1536}}) {
         SCOPED_TRACE(input_size);

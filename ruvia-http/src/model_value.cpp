@@ -127,13 +127,17 @@ std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encodin
     return std::nullopt;
 }
 
-void append_civil_date(std::string& out, civil_date ymd) {
+void format_model_civil_date(civil_date ymd, std::span<char, civil_date_wire_size> output) {
     const int y = static_cast<int>(ymd.year());
     if (!ymd.ok() || y < 0 || y > 9999) {
         throw std::invalid_argument("civil_date must be a valid date in years 0000..9999");
     }
+    write_civil_date(output, ymd);
+}
+
+void append_civil_date(std::string& out, civil_date ymd) {
     std::array<char, civil_date_wire_size> formatted;
-    write_civil_date(formatted, ymd);
+    format_model_civil_date(ymd, formatted);
     out.append(formatted.data(), formatted.size());
 }
 
@@ -253,17 +257,15 @@ decimal::decimal(std::string_view text) {
     *this = *parsed;
 }
 
-void decimal::append_to(std::string& output) const {
-    // At most max_digits digits plus a sign, a decimal point and a leading zero.
-    std::array<char, max_digits + 3U> buffer;
+std::string_view detail::decimal_format_access::format_to(const decimal& value, std::span<char, text_size> buffer) noexcept {
     char* const end = buffer.data() + buffer.size();
     char* first = end;
-    auto hi = hi_;
-    auto lo = lo_;
-    if (scale_ != 0) {
-        auto remaining = scale_;
+    auto hi = value.hi_;
+    auto lo = value.lo_;
+    if (value.scale_ != 0) {
+        auto remaining = value.scale_;
         while (remaining != 0 && (hi != 0 || lo != 0)) {
-            *--first = static_cast<char>('0' + divide_10(hi, lo));
+            *--first = static_cast<char>('0' + decimal::divide_10(hi, lo));
             --remaining;
         }
         first -= remaining;
@@ -271,12 +273,17 @@ void decimal::append_to(std::string& output) const {
         *--first = '.';
     }
     do {
-        *--first = static_cast<char>('0' + divide_10(hi, lo));
+        *--first = static_cast<char>('0' + decimal::divide_10(hi, lo));
     } while (hi != 0 || lo != 0);
-    if (negative_) {
+    if (value.negative_) {
         *--first = '-';
     }
-    output.append(first, static_cast<std::size_t>(end - first));
+    return {first, static_cast<std::size_t>(end - first)};
+}
+
+void decimal::append_to(std::string& output) const {
+    std::array<char, detail::decimal_format_access::text_size> buffer;
+    output.append(detail::decimal_format_access::format_to(*this, buffer));
 }
 
 std::string decimal::to_string() const {

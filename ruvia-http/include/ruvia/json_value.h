@@ -437,17 +437,6 @@ public:
 
     void append_binary(byte_view value, bytes_encoding encoding);
 
-    template <typename fn_type>
-    void append_via_string(fn_type&& fn) {
-        if (spilled_) {
-            fn(overflow_);
-            return;
-        }
-        std::string scratch;
-        fn(scratch);
-        append(scratch);
-    }
-
     [[nodiscard]] std::string finish() &&;
 
 private:

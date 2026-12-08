@@ -531,7 +531,8 @@ private:
 
 namespace detail {
 struct decimal_parse_access;
-}
+struct decimal_format_access;
+}  // namespace detail
 
 // Exact base-10 fixed-point decimal (up to 28 significant digits, scale 0..28).
 // Normalized on construction: trailing fractional zeros beyond scale 0? No —
@@ -576,6 +577,7 @@ public:
 
 private:
     friend struct detail::decimal_parse_access;
+    friend struct detail::decimal_format_access;
 
     [[nodiscard]] static constexpr std::optional<decimal> parse(std::string_view text, bool* out_of_range) noexcept {
         if (text.empty()) {
@@ -781,6 +783,14 @@ struct decimal_parse_access final {
         return result;
     }
 };
+
+struct decimal_format_access final {
+    // Digits, a sign, a decimal point and a leading zero.
+    static constexpr std::size_t text_size = decimal::max_digits + 3U;
+
+    // Writes into the suffix of output.
+    [[nodiscard]] static std::string_view format_to(const decimal& value, std::span<char, text_size> output RUVIA_LIFETIMEBOUND) noexcept;
+};
 }  // namespace detail
 
 // Enum string reflection (ADL-discovered, works inside any namespace).
@@ -863,6 +873,7 @@ template <typename enum_type>
 void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding = bytes_encoding::base64);
 [[nodiscard]] std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding = bytes_encoding::base64);
 
+void format_model_civil_date(civil_date date, std::span<char, civil_date_wire_size> output);
 void append_civil_date(std::string& out, civil_date ymd);
 
 template <typename duration_type>

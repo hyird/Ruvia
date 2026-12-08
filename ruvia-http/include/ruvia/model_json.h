@@ -262,18 +262,17 @@ void append_json_value(output_type& output, const value_type& value) {
         token.back() = '"';
         output.append(token.data(), token.size());
     } else if constexpr (is_ruvia_decimal<t_type>) {
-        if constexpr (!decimal_num) {
-            output.push_back('"');
-        }
-        if constexpr (std::same_as<output_type, std::string>) {
-            value.append_to(output);
+        constexpr std::size_t quote_width = decimal_num ? 0 : 1;
+        constexpr auto max_size = decimal_format_access::text_size;
+        std::array<char, max_size + 2 * quote_width> token;
+        const auto formatted = decimal_format_access::format_to(value, std::span<char, max_size>(token.data() + quote_width, max_size));
+        if constexpr (decimal_num) {
+            output.append(formatted);
         } else {
-            output.append_via_string([&](std::string& scratch) {
-                value.append_to(scratch);
-            });
-        }
-        if constexpr (!decimal_num) {
-            output.push_back('"');
+            char* const start = token.data() + max_size - formatted.size();
+            *start = '"';
+            token.back() = '"';
+            output.append(start, formatted.size() + 2);
         }
     } else if constexpr (is_chrono_timestamp<t_type>) {
         std::array<char, rfc3339_utc_max_size + 2> token;
@@ -282,15 +281,11 @@ void append_json_value(output_type& output, const value_type& value) {
         token[formatted.size() + 1] = '"';
         output.append(token.data(), formatted.size() + 2);
     } else if constexpr (is_civil_date<t_type>) {
-        output.push_back('"');
-        if constexpr (std::same_as<output_type, std::string>) {
-            append_civil_date(output, value);
-        } else {
-            output.append_via_string([&](std::string& scratch) {
-                append_civil_date(scratch, value);
-            });
-        }
-        output.push_back('"');
+        std::array<char, civil_date_wire_size + 2> token;
+        token.front() = '"';
+        format_model_civil_date(value, std::span<char, civil_date_wire_size>(token.data() + 1, civil_date_wire_size));
+        token.back() = '"';
+        output.append(token.data(), token.size());
     } else if constexpr (is_ruvia_enum<t_type>) {
         append_json_string(output, require_enum_name(value));
     } else if constexpr (is_ruvia_string<t_type>) {
