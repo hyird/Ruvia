@@ -16,7 +16,6 @@
 #include "http_date_parts.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/byte_view.h"
-#include "ruvia/http_date.h"
 #include "ruvia/outbound_bytes.h"
 
 namespace ruvia::detail {
@@ -160,15 +159,6 @@ void append_civil_date(std::string& out, civil_date ymd) {
     std::array<char, civil_date_wire_size> formatted;
     write_civil_date(formatted, ymd);
     out.append(formatted.data(), formatted.size());
-}
-
-void append_rfc3339(std::string& out, utc_microseconds tp, rfc3339_subsecond_precision precision) {
-    std::array<char, rfc3339_utc_max_size> buffer{};
-    const auto formatted = ::ruvia::format_rfc3339_utc_to(tp, buffer, precision);
-    if (!formatted.has_value()) {
-        throw std::invalid_argument("RFC 3339 timestamp must be in years 0000..9999");
-    }
-    out.append(*formatted);
 }
 
 }  // namespace ruvia::detail

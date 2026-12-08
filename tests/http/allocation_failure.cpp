@@ -844,6 +844,21 @@ TEST(Ruvia, json_uuid_serialization_only_allocates_for_the_owned_result) {
     EXPECT_EQ(encoded, R"("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")");
 }
 
+TEST(Ruvia, json_timestamp_serialization_only_allocates_for_the_owned_result) {
+    using namespace std::chrono;
+    const ruvia::utc_microseconds instant{microseconds{-1}};
+    const auto check = [](auto value, std::string_view expected) {
+        const auto encoded = [value] {
+            const allocation_scope scope(1);
+            return ruvia::to_json(value);
+        }();
+        EXPECT_EQ(encoded, expected);
+    };
+    check(floor<seconds>(instant), R"("1969-12-31T23:59:59Z")");
+    check(floor<milliseconds>(instant), R"("1969-12-31T23:59:59.999Z")");
+    check(instant, R"("1969-12-31T23:59:59.999999Z")");
+}
+
 TEST(Ruvia, json_pointer_compares_long_escaped_segments_without_allocating) {
     const std::string prefix(512, 'a');
     const auto source = "{\"" + prefix + "/~2\":0,\"" + prefix + "/~1\":[7]}";

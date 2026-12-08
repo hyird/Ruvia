@@ -864,7 +864,6 @@ void append_model_binary(std::string& output, byte_view value, bytes_encoding en
 [[nodiscard]] std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding = bytes_encoding::base64);
 
 void append_civil_date(std::string& out, civil_date ymd);
-void append_rfc3339(std::string& out, utc_microseconds tp, rfc3339_subsecond_precision precision);
 
 template <typename duration_type>
 [[nodiscard]] std::optional<std::chrono::sys_time<duration_type>> try_parse_rfc3339(std::string_view text) noexcept {
@@ -876,15 +875,20 @@ template <typename duration_type>
 }
 
 template <typename duration_type>
-inline void append_rfc3339(std::string& out, std::chrono::sys_time<duration_type> tp) {
+[[nodiscard]] inline std::string_view format_model_timestamp(std::chrono::sys_time<duration_type> tp, std::span<char, rfc3339_utc_max_size> buffer RUVIA_LIFETIMEBOUND) {
     using enum rfc3339_subsecond_precision;
     constexpr auto precision = std::same_as<duration_type, std::chrono::microseconds> ? microseconds : (std::same_as<duration_type, std::chrono::milliseconds> ? milliseconds : seconds);
-    std::array<char, rfc3339_utc_max_size> buffer{};
     const auto formatted = format_rfc3339_utc_to(tp, buffer, precision);
     if (!formatted.has_value()) {
         throw std::invalid_argument("RFC 3339 timestamp must be in years 0000..9999");
     }
-    out.append(*formatted);
+    return *formatted;
+}
+
+template <typename duration_type>
+inline void append_rfc3339(std::string& out, std::chrono::sys_time<duration_type> tp) {
+    std::array<char, rfc3339_utc_max_size> buffer;
+    out.append(format_model_timestamp(tp, buffer));
 }
 
 template <typename t_type>

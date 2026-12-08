@@ -364,15 +364,11 @@ void append_json_value(output_type& output, const value_type& value) {
             output.push_back('"');
         }
     } else if constexpr (is_chrono_timestamp<t_type>) {
-        output.push_back('"');
-        if constexpr (std::same_as<output_type, std::string>) {
-            append_rfc3339(output, value);
-        } else {
-            output.append_via_string([&](std::string& scratch) {
-                append_rfc3339(scratch, value);
-            });
-        }
-        output.push_back('"');
+        std::array<char, rfc3339_utc_max_size + 2> token;
+        const auto formatted = format_model_timestamp(value, std::span<char, rfc3339_utc_max_size>(token.data() + 1, rfc3339_utc_max_size));
+        token.front() = '"';
+        token[formatted.size() + 1] = '"';
+        output.append(token.data(), formatted.size() + 2);
     } else if constexpr (is_civil_date<t_type>) {
         output.push_back('"');
         if constexpr (std::same_as<output_type, std::string>) {
