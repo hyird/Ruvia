@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -23,7 +22,6 @@
 
 #include "connection_scanner.h"
 #include "inbound_buffer_ops.h"
-#include "ruvia/asio_bridge.h"
 #include "ruvia/crypto.h"
 #include "ruvia/duplex_byte_transport.h"
 #include "ruvia/inbound_buffer.h"
@@ -131,40 +129,6 @@ void restart_websocket_pong_window(websocket_liveness_state_type& state_value, s
     }
     return idle_for >= ping_interval && std::holds_alternative<websocket_liveness_idle>(state_value) ? websocket_liveness_decision::send_ping : websocket_liveness_decision::idle;
 }
-
-// Single-use awaiter that bridges duplex_byte_transport's native Asio hooks
-// directly onto the caller's coroutine frame without a wrapper coroutine.
-class duplex_asio_awaiter final {
-public:
-    using initiate_type = void (*)(void*, duplex_io_completion);
-
-    duplex_asio_awaiter(void* context, initiate_type initiate) noexcept :
-        context_(context),
-        initiate_(initiate) {}
-    duplex_asio_awaiter(const duplex_asio_awaiter&) = delete;
-    duplex_asio_awaiter& operator=(const duplex_asio_awaiter&) = delete;
-    duplex_asio_awaiter(duplex_asio_awaiter&&) = delete;
-    duplex_asio_awaiter& operator=(duplex_asio_awaiter&&) = delete;
-    void operator&() const = delete;
-
-    [[nodiscard]] bool await_ready() const noexcept {
-        return false;
-    }
-
-    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-        initiate_(context_, state_.callback());
-        return state_.suspend(continuation);
-    }
-
-    [[nodiscard]] asio_completion<std::size_t> await_resume() {
-        return state_.take_value();
-    }
-
-private:
-    void* context_;
-    initiate_type initiate_;
-    worker_io_completion state_;
-};
 
 // Half of the shortest configured timeout, at most one second: a session
 // without a scanner ticks this often, and not at all without a timeout.
@@ -875,17 +839,10 @@ task<bool> websocket_session_core::read_more() {
             read_space = read_space.first(max_read_bytes);
         }
     }
-    struct native_read_context final {
-        duplex_byte_transport* transport_;
-        std::span<char> read_space_;
-        asio::cancellation_slot slot_;
-    };
-    native_read_context read_context{&transport_, read_space, read_cancellation_.slot()};
     // Only this read is cancelled: a TLS stream shields its own record
     // writes from the slot, so the engine resumes cleanly on the next read.
-    const auto read_completion = co_await duplex_asio_awaiter(&read_context, [](void* raw, duplex_io_completion completion) {
-        auto& ctx = *static_cast<native_read_context*>(raw);
-        ctx.transport_->start_read_some(ctx.read_space_, ctx.slot_, completion);
+    const auto read_completion = co_await worker_io_awaiter([this, read_space, slot = read_cancellation_.slot()](duplex_io_completion completion) {
+        transport_.start_read_some(read_space, slot, completion);
     });
     const auto ec = read_completion.code();
     const auto bytes_read = read_completion.value();
@@ -1113,17 +1070,8 @@ task<void> websocket_session_core::flush_protocol_output_now() {
                 if (scanner_entry_ != nullptr) {
                     write_stall_clock.emplace(*scanner_entry_);
                 }
-                struct native_write_context final {
-                    duplex_byte_transport* transport_;
-                    std::array<asio::const_buffer, 2> buffers_;
-                };
-                native_write_context write_context{
-                    &transport_,
-                    {asio::buffer(plan.bytes().data(), plan.bytes().size()), asio::buffer(plan.borrowed_bytes().data(), plan.borrowed_bytes().size())},
-                };
-                const auto write_result = co_await duplex_asio_awaiter(&write_context, [](void* raw, duplex_io_completion completion) {
-                    auto& ctx = *static_cast<native_write_context*>(raw);
-                    ctx.transport_->start_write_buffers(ctx.buffers_, completion);
+                const auto write_result = co_await worker_io_awaiter([this, buffers = std::array{asio::buffer(plan.bytes().data(), plan.bytes().size()), asio::buffer(plan.borrowed_bytes().data(), plan.borrowed_bytes().size())}](duplex_io_completion completion) {
+                    transport_.start_write_buffers(buffers, completion);
                 });
                 ec = write_result.code();
             } else {

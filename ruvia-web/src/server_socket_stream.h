@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -520,91 +519,6 @@ private:
 
 using server_byte_stream_completion = duplex_io_completion;
 
-class server_byte_stream;
-
-class server_byte_stream_read_awaiter final {
-public:
-    server_byte_stream_read_awaiter(server_byte_stream& stream, std::span<char> buffer, asio::cancellation_slot slot = {}) noexcept :
-        stream_(stream),
-        buffer_(buffer),
-        slot_(slot) {}
-    server_byte_stream_read_awaiter(const server_byte_stream_read_awaiter&) = delete;
-    server_byte_stream_read_awaiter& operator=(const server_byte_stream_read_awaiter&) = delete;
-    server_byte_stream_read_awaiter(server_byte_stream_read_awaiter&&) = delete;
-    server_byte_stream_read_awaiter& operator=(server_byte_stream_read_awaiter&&) = delete;
-    void operator&() const = delete;
-
-    [[nodiscard]] bool await_ready() const noexcept {
-        return false;
-    }
-
-    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
-
-    [[nodiscard]] asio_completion<std::size_t> await_resume() {
-        return state_.take_value();
-    }
-
-private:
-    server_byte_stream& stream_;
-    std::span<char> buffer_;
-    asio::cancellation_slot slot_;
-    worker_io_completion state_;
-};
-
-class server_byte_stream_write_awaiter final {
-public:
-    server_byte_stream_write_awaiter(server_byte_stream& stream, asio::const_buffer buffer) noexcept :
-        stream_(stream),
-        buffer_(buffer) {}
-    server_byte_stream_write_awaiter(const server_byte_stream_write_awaiter&) = delete;
-    server_byte_stream_write_awaiter& operator=(const server_byte_stream_write_awaiter&) = delete;
-    server_byte_stream_write_awaiter(server_byte_stream_write_awaiter&&) = delete;
-    server_byte_stream_write_awaiter& operator=(server_byte_stream_write_awaiter&&) = delete;
-    void operator&() const = delete;
-
-    [[nodiscard]] bool await_ready() const noexcept {
-        return false;
-    }
-
-    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
-
-    [[nodiscard]] asio_completion<std::size_t> await_resume() {
-        return state_.take_value();
-    }
-
-private:
-    server_byte_stream& stream_;
-    asio::const_buffer buffer_;
-    worker_io_completion state_;
-};
-
-class server_byte_stream_write_buffers_awaiter final {
-public:
-    server_byte_stream_write_buffers_awaiter(server_byte_stream& stream, std::span<const asio::const_buffer> buffers) noexcept :
-        stream_(stream),
-        buffers_(buffers) {}
-    server_byte_stream_write_buffers_awaiter(const server_byte_stream_write_buffers_awaiter&) = delete;
-    server_byte_stream_write_buffers_awaiter& operator=(const server_byte_stream_write_buffers_awaiter&) = delete;
-    server_byte_stream_write_buffers_awaiter(server_byte_stream_write_buffers_awaiter&&) = delete;
-    server_byte_stream_write_buffers_awaiter& operator=(server_byte_stream_write_buffers_awaiter&&) = delete;
-    void operator&() const = delete;
-
-    [[nodiscard]] bool await_ready() const noexcept {
-        return false;
-    }
-
-    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
-
-    [[nodiscard]] asio_completion<std::size_t> await_resume() {
-        return state_.take_value();
-    }
-
-private:
-    server_byte_stream& stream_;
-    std::span<const asio::const_buffer> buffers_;
-    worker_io_completion state_;
-};
-
 // Initiates the async_write of what follows the first `written` bytes.
 // The native stream reports each transfer's progress. A transfer that
 // completes within its initiation continues inline under the stream's
@@ -715,39 +629,30 @@ public:
     void async_write_after(std::array<asio::const_buffer, 2> buffers, std::size_t written, server_byte_stream_completion completion);
     void async_write_after(std::array<asio::const_buffer, 3> buffers, std::size_t written, server_byte_stream_completion completion);
 
-    [[nodiscard]] server_byte_stream_read_awaiter read_some(std::span<char> buffer, asio::cancellation_slot slot = {}) & noexcept {
-        return server_byte_stream_read_awaiter(*this, buffer, slot);
+    [[nodiscard]] auto read_some(std::span<char> buffer, asio::cancellation_slot slot = {}) & noexcept {
+        return worker_io_awaiter([this, buffer, slot](duplex_io_completion completion) {
+            async_read_some(buffer, completion, slot);
+        });
     }
-    server_byte_stream_read_awaiter read_some(std::span<char>, asio::cancellation_slot = {}) && = delete;
+    auto read_some(std::span<char>, asio::cancellation_slot = {}) && = delete;
 
-    [[nodiscard]] server_byte_stream_write_awaiter write_all(asio::const_buffer buffer) & noexcept {
-        return server_byte_stream_write_awaiter(*this, buffer);
+    [[nodiscard]] auto write_all(asio::const_buffer buffer) & noexcept {
+        return worker_io_awaiter([this, buffer](duplex_io_completion completion) {
+            async_write(buffer, completion);
+        });
     }
-    server_byte_stream_write_awaiter write_all(asio::const_buffer) && = delete;
+    auto write_all(asio::const_buffer) && = delete;
 
-    [[nodiscard]] server_byte_stream_write_buffers_awaiter write_all(std::span<const asio::const_buffer> buffers) & noexcept {
-        return server_byte_stream_write_buffers_awaiter(*this, buffers);
+    [[nodiscard]] auto write_all(std::span<const asio::const_buffer> buffers) & noexcept {
+        return worker_io_awaiter([this, buffers](duplex_io_completion completion) {
+            async_write(buffers, completion);
+        });
     }
-    server_byte_stream_write_buffers_awaiter write_all(std::span<const asio::const_buffer>) && = delete;
+    auto write_all(std::span<const asio::const_buffer>) && = delete;
 
 private:
     std::variant<inbound_socket_stream*, server_tls_stream*> stream_;
 };
-
-inline bool server_byte_stream_read_awaiter::await_suspend(std::coroutine_handle<> continuation) {
-    stream_.async_read_some(buffer_, state_.callback(), slot_);
-    return state_.suspend(continuation);
-}
-
-inline bool server_byte_stream_write_awaiter::await_suspend(std::coroutine_handle<> continuation) {
-    stream_.async_write(buffer_, state_.callback());
-    return state_.suspend(continuation);
-}
-
-inline bool server_byte_stream_write_buffers_awaiter::await_suspend(std::coroutine_handle<> continuation) {
-    stream_.async_write(buffers_, state_.callback());
-    return state_.suspend(continuation);
-}
 
 // How a TCP connection session ended, which decides how its socket closes.
 // A stopping worker closes every connection immediately, whatever its mode.

@@ -3,6 +3,8 @@
 #include <coroutine>
 #include <cstddef>
 #include <system_error>
+#include <type_traits>
+#include <utility>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/duplex_byte_transport.h"
@@ -10,16 +12,13 @@
 
 namespace ruvia::detail {
 
-// The initiating operation and its completion both run on the owning Worker.
+// The operation holds the callback and invokes it once on the initiating Worker.
 // An inline completion publishes only its result; a later one resumes the waiter.
 class worker_io_completion final {
 public:
-    [[nodiscard]] duplex_io_completion callback() & noexcept {
-        return {this, &complete};
-    }
-    duplex_io_completion callback() && = delete;
-
-    [[nodiscard]] bool suspend(std::coroutine_handle<> continuation) noexcept {
+    template <typename initiate_type>
+    [[nodiscard]] bool start_and_suspend(std::coroutine_handle<> continuation, initiate_type&& initiate) & {
+        std::forward<initiate_type>(initiate)(duplex_io_completion{this, &complete});
         return state_.suspend(continuation);
     }
 
@@ -36,6 +35,35 @@ private:
     }
 
     suspend_race_state<asio_completion<std::size_t>> state_;
+};
+
+template <typename initiate_type>
+class [[nodiscard]] worker_io_awaiter final {
+public:
+    explicit worker_io_awaiter(initiate_type initiate) noexcept(std::is_nothrow_move_constructible_v<initiate_type>) :
+        initiate_(std::move(initiate)) {}
+
+    worker_io_awaiter(const worker_io_awaiter&) = delete;
+    worker_io_awaiter& operator=(const worker_io_awaiter&) = delete;
+    worker_io_awaiter(worker_io_awaiter&&) = delete;
+    worker_io_awaiter& operator=(worker_io_awaiter&&) = delete;
+    void operator&() const = delete;
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
+        return completion_.start_and_suspend(continuation, initiate_);
+    }
+
+    [[nodiscard]] asio_completion<std::size_t> await_resume() noexcept {
+        return completion_.take_value();
+    }
+
+private:
+    initiate_type initiate_;
+    worker_io_completion completion_;
 };
 
 }  // namespace ruvia::detail

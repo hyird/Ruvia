@@ -25,7 +25,6 @@
 #include "response_stream_state.h"
 #include "route_stream_dispatch.h"
 #include "route_table.h"
-#include "ruvia/asio_bridge.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_message_body.h"
@@ -49,6 +48,7 @@
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
+#include "worker_io_completion.h"
 
 // Internal declarations shared by the HTTP/1 server session translation units:
 //   - http1_body_reader.cpp: connection read buffer, streaming & lazy request
@@ -186,8 +186,9 @@ public:
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
         started_async_ = true;
-        stream_.async_write_after(buffers_, written_.bytes_, state_.callback());
-        return state_.suspend(continuation);
+        return state_.start_and_suspend(continuation, [this](duplex_io_completion completion) {
+            stream_.async_write_after(buffers_, written_.bytes_, completion);
+        });
     }
 
     [[nodiscard]] connection_write_outcome await_resume() {
@@ -651,34 +652,6 @@ private:
 // by a borrowed body.
 class http1_response_output final {
 public:
-    class write_remaining_awaiter final {
-    public:
-        explicit write_remaining_awaiter(http1_response_output& owner) noexcept :
-            owner_(owner) {}
-        write_remaining_awaiter(const write_remaining_awaiter&) = delete;
-        write_remaining_awaiter& operator=(const write_remaining_awaiter&) = delete;
-        write_remaining_awaiter(write_remaining_awaiter&&) = delete;
-        write_remaining_awaiter& operator=(write_remaining_awaiter&&) = delete;
-        void operator&() const = delete;
-
-        [[nodiscard]] bool await_ready() const noexcept {
-            return false;
-        }
-
-        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            owner_.write_remaining(state_.callback());
-            return state_.suspend(continuation);
-        }
-
-        [[nodiscard]] asio_completion<std::size_t> await_resume() {
-            return state_.take_value();
-        }
-
-    private:
-        http1_response_output& owner_;
-        worker_io_completion state_;
-    };
-
     http1_response_output(server_byte_stream& stream, http_response_head_buffer& output, http1_deferred_access_log& deferred_access, const access_log_sink& access_log, ip_address remote_address, connection_scanner::entry& progress) noexcept :
         stream_(stream),
         output_(output),
@@ -706,15 +679,13 @@ public:
 
     // Initiates what start() left; the native stream reports each actual
     // transport write, keeping inactivity separate from completion time.
-    void write_remaining(server_byte_stream_completion completion) {
-        progress_.set_phase(connection_scanner::phase::writing);
-        stream_.async_write_after(std::array<asio::const_buffer, 2>{asio::buffer(output_.view()), asio::buffer(body_)}, written_.bytes_, completion);
+    [[nodiscard]] auto async_write_remaining() & noexcept {
+        return worker_io_awaiter([this](duplex_io_completion completion) {
+            progress_.set_phase(connection_scanner::phase::writing);
+            stream_.async_write_after(std::array<asio::const_buffer, 2>{asio::buffer(output_.view()), asio::buffer(body_)}, written_.bytes_, completion);
+        });
     }
-
-    [[nodiscard]] write_remaining_awaiter async_write_remaining() & noexcept {
-        return write_remaining_awaiter(*this);
-    }
-    write_remaining_awaiter async_write_remaining() && = delete;
+    auto async_write_remaining() && = delete;
 
     // Records the asynchronous remainder's outcome.
     void finish(std::error_code error, std::size_t bytes) noexcept {
