@@ -320,8 +320,6 @@ private:
     [[nodiscard]] std::int64_t last_active_ms() const noexcept;
     void finish_write(bool restart_pong = true) noexcept;
     void resume_pong_window_on_read_start() noexcept;
-    [[nodiscard]] bool pong_observable() const noexcept;
-    [[nodiscard]] bool transfer_deadline_lapsed(std::int64_t now) const noexcept;
     void track_message_completion() noexcept;
     void resume_message_clock() noexcept;
     void pause_message_clock() noexcept;
