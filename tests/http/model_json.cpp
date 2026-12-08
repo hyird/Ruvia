@@ -1948,6 +1948,13 @@ TEST(Ruvia, parse_json_and_model_take_transfer_owned_buffers_zero_copy) {
     EXPECT_EQ(extracted_json.data(), raw_ptr);
     EXPECT_EQ(token.view(), std::string_view("{}"));
 
+    auto borrowed = ruvia::json_object::parse(extracted_json).take_value();
+    EXPECT_EQ(borrowed.view().data(), extracted_json.data());
+    const std::string copied_json = std::move(borrowed).take_string();
+    EXPECT_EQ(copied_json, extracted_json);
+    EXPECT_NE(copied_json.data(), extracted_json.data());
+    EXPECT_EQ(borrowed.view(), std::string_view("{}"));
+
     email_rule_model model;
     std::string address(160, 'a');
     address += "@example.com";

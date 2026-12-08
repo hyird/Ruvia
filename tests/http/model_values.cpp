@@ -313,9 +313,11 @@ TEST(Ruvia, model_string_move_assignment_preserves_values_and_reclaims_storage) 
     const std::string target_text(128, 't');
     ruvia::string source_value(source_text);
     ruvia::string target(target_text);
+    const auto* const storage = source_value.data();
 
     target = std::move(source_value);
     EXPECT_EQ(target.view(), std::string_view(source_text));
+    EXPECT_EQ(target.data(), storage);
 
     source_value.assign(std::string(128, 'm'));
     const std::string moved_from_text(128, 'm');

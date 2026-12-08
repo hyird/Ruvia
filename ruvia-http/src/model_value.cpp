@@ -63,22 +63,27 @@ model_text_storage model_text_storage::rebind() const& {
 }
 
 std::string model_text_storage::take() && {
-    own_borrowed_in_place();
-    std::string taken(std::move(std::get<std::string>(value_)));
+    const auto* borrowed = std::get_if<std::string_view>(&value_);
+    std::string taken = borrowed != nullptr ? std::string(*borrowed) : std::move(std::get<std::string>(value_));
     assign_borrowed({});
     return taken;
 }
 
 model_text_storage model_text_storage::rebind() && {
-    return model_text_storage(std::move(*this).take());
+    own_borrowed_in_place();
+    return model_text_storage(std::move(*this));
 }
 
 void model_text_storage::assign_owned_from(model_text_storage&& source_value) {
     if (this == &source_value) {
         return;
     }
-    source_value.own_borrowed_in_place();
-    *this = std::move(source_value);
+    if (const auto* borrowed = std::get_if<std::string_view>(&source_value.value_)) {
+        assign_owned(*borrowed);
+    } else {
+        assign_owned(std::move(std::get<std::string>(source_value.value_)));
+    }
+    source_value.assign_borrowed({});
 }
 
 model_text_storage::model_text_storage(std::string&& owned) noexcept :
@@ -249,10 +254,7 @@ bytes bytes::rebind_for_model() const& {
 }
 
 bytes bytes::rebind_for_model() && noexcept {
-    bytes rebound;
-    rebound.items_ = std::move(items_);
-    items_.clear();
-    return rebound;
+    return bytes(std::move(*this));
 }
 
 outbound_bytes::outbound_bytes(const ruvia::bytes& value) :
