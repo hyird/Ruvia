@@ -132,39 +132,6 @@ public:
             }
         }
     }
-    // A cancellation emitted on `slot` ends only this transport read and
-    // appends nothing, after which `check` may throw to abandon it.
-    template <typename check_type>
-    [[nodiscard]] task<bool> read_more(std::string& bytes_value, check_type check, asio::cancellation_slot slot, inbound_buffer_reservation* reservation = nullptr) {
-        constexpr std::size_t read_bytes = 4096;
-        const auto old_size = bytes_value.size();
-        if (reservation != nullptr) {
-            inbound_resize(bytes_value, *reservation, old_size + read_bytes);
-        } else {
-            bytes_value.resize(old_size + read_bytes);
-        }
-        const auto result_value = co_await async_asio<std::size_t>([&](auto handler) {
-            stream_.async_read_some(asio::buffer(bytes_value.data() + old_size, read_bytes), asio::bind_cancellation_slot(slot, std::move(handler)));
-        });
-        if (reservation != nullptr) {
-            inbound_resize(bytes_value, *reservation, old_size + result_value.value());
-        } else {
-            bytes_value.resize(old_size + result_value.value());
-        }
-        // A TLS peer that closed TCP without close_notify ends the tunnel byte
-        // stream exactly like an orderly FIN or close_notify.
-        if (is_stream_read_end(result_value.code())) {
-            co_return false;
-        }
-        if (result_value.code()) {
-            if (result_value.code() == asio::error::operation_aborted) {
-                check();
-            }
-            throw inbound_transport_error(result_value.code(), "HTTP tunnel read");
-        }
-        co_return result_value.value() != 0;
-    }
-
     // A cancellation emitted on `slot` ends only this transport read (a TLS
     // stream shields its record writes), after which `check` may throw to
     // abandon it.
@@ -182,7 +149,7 @@ public:
             if (result.code() == asio::error::operation_aborted) {
                 check();
             }
-            throw inbound_transport_error(result.code(), "upgraded stream read");
+            throw inbound_transport_error(result.code(), "TCP stream read");
         }
         co_return result.value() != 0;
     }

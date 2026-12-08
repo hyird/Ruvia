@@ -19,39 +19,38 @@ namespace ruvia::detail {
     return value.capacity() > sso_capacity ? value.capacity() : 0;
 }
 
-inline void inbound_reserve(std::string& target, inbound_buffer_reservation& reservation, std::size_t capacity) {
-    if (capacity <= target.capacity()) {
-        return;
-    }
-    static const std::size_t sso_capacity = std::string{}.capacity();
-    if (capacity > sso_capacity) {
-        reservation.resize_to(capacity);
-    }
+template <typename write_type>
+inline void grow_inbound_string(std::string& target, inbound_buffer_reservation& reservation, std::size_t capacity, write_type write) {
+    // Reserve the final charge against the existing reservation. Keep the
+    // old value alive until the replacement's actual capacity fits.
+    const auto previous = reservation.bytes();
+    reservation.resize_to(capacity);
     try {
-        target.reserve(capacity);
+        std::string replacement;
+        replacement.reserve(capacity);
+        replacement.append(target);
+        write(replacement);
+        reservation.resize_to(inbound_string_heap_bytes(replacement));
+        target.swap(replacement);
     } catch (...) {
-        reservation.shrink_to(inbound_string_heap_bytes(target));
+        reservation.shrink_to(previous);
         throw;
     }
-    reservation.resize_to(inbound_string_heap_bytes(target));
+}
+
+inline void inbound_reserve(std::string& target, inbound_buffer_reservation& reservation, std::size_t capacity) {
+    if (capacity > target.capacity()) {
+        grow_inbound_string(target, reservation, capacity, [](std::string&) noexcept {});
+    }
 }
 
 inline void inbound_resize(std::string& target, inbound_buffer_reservation& reservation, std::size_t new_size) {
     if (new_size > target.capacity()) {
-        static const std::size_t sso_capacity = std::string{}.capacity();
-        if (new_size > sso_capacity) {
-            reservation.resize_to(new_size);
-        }
-        try {
-            target.resize(new_size);
-        } catch (...) {
-            reservation.shrink_to(inbound_string_heap_bytes(target));
-            throw;
-        }
-        reservation.resize_to(inbound_string_heap_bytes(target));
+        grow_inbound_string(target, reservation, new_size, [new_size](std::string& replacement) {
+            replacement.resize(new_size);
+        });
     } else {
         target.resize(new_size);
-        reservation.shrink_to(inbound_string_heap_bytes(target));
     }
 }
 
@@ -64,11 +63,14 @@ inline void inbound_append(std::string& target, inbound_buffer_reservation& rese
     }
     const auto needed = target.size() + bytes.size();
     if (needed > target.capacity()) {
-        const auto doubled = target.capacity() > target.max_size() / 2 ? target.max_size() : target.capacity() * 2;
-        inbound_reserve(target, reservation, (std::max)(needed, doubled));
+        const auto heap = inbound_string_heap_bytes(target);
+        const auto doubled = heap > target.max_size() / 2 ? target.max_size() : heap * 2;
+        grow_inbound_string(target, reservation, (std::max)(needed, doubled), [bytes](std::string& replacement) {
+            replacement.append(bytes);
+        });
+    } else {
+        target.append(bytes);
     }
-    target.append(bytes.data(), bytes.size());
-    reservation.resize_to(inbound_string_heap_bytes(target));
 }
 
 inline void inbound_clear_retaining_small(std::string& target, inbound_buffer_reservation& reservation, std::size_t retained_bytes = http_retained_string_bytes) noexcept {

@@ -424,8 +424,9 @@ task<void> finish_stream_query(postgresql_pool& pool, std::size_t index, const P
         if (PQexitPipelineMode(connection) == 0) {
             throw postgresql_error(*connection, "PQexitPipelineMode", backend_error_code::protocol_error);
         }
-    } catch (const db_error&) {
-        if (!failure.has_value()) {
+    } catch (const db_error& error) {
+        const auto code = error.code();
+        if (!failure.has_value() || code == backend_error_code::cancelled || code == backend_error_code::timeout || code == backend_error_code::closing) {
             throw;
         }
         // Keep the original SQL diagnostic, but never reuse a connection

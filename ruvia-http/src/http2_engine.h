@@ -992,7 +992,7 @@ public:
         return drain_final() && streams_.size() == 0;
     }
     [[nodiscard]] bool header_block_in_progress() const noexcept {
-        return header_block_in_progress_ || header_block_.has_value();
+        return inbound_header_block_bytes_.has_value();
     }
     // Queues the role-specific connection preface (client magic, SETTINGS and the
     // connection WINDOW_UPDATE) exactly once.
@@ -1082,13 +1082,15 @@ private:
     void check_nghttp2(int result);
     // A local connection error: GOAWAY(error) through nghttp2, then terminal state.
     void fail_connection(http2_error_code error);
+    void discard_inbound_header_block() noexcept;
     void record_callback_failure() noexcept;
 
     int on_begin_frame(const nghttp2_frame_hd& header);
     // The non-progress frame budget (http2_connection_options::max_non_progress_frames_).
     void charge_non_progress_frame();
     void refund_non_progress_frames(std::size_t data_bytes) noexcept;
-    nghttp2_ssize receive_observed(std::string_view input);
+    int receive_input(std::string_view input);
+    [[nodiscard]] bool account_inbound_header_fragment(const http2_frame_header& header) noexcept;
     void observe_frame_payload(std::string_view input) noexcept;
     void observe_header(http2_header_observation_phase phase, std::string_view name = {}, std::string_view value = {}) noexcept;
     int on_begin_headers(const nghttp2_frame& frame);
@@ -1235,6 +1237,14 @@ private:
     bool enable_push_{false};
     bool receive_origin_advertisements_{false};
     bool receive_frame_metadata_{false};
+    // The wire cursor is independent of callbacks: nghttp2 can consume frame
+    // payloads (including HPACK fragments) without exposing those frames.
+    std::size_t inbound_preface_remaining_{0};
+    std::array<char, http2_frame_header_bytes> inbound_frame_header_{};
+    std::size_t inbound_frame_header_size_{0};
+    std::size_t inbound_payload_remaining_{0};
+    std::optional<std::uint64_t> inbound_header_block_bytes_;
+    bool end_header_block_on_payload_end_{false};
     http2_frame_observer_type frame_observer_{nullptr};
     http2_header_observer_type header_observer_{nullptr};
     void* observer_context_{nullptr};
@@ -1243,7 +1253,7 @@ private:
     std::uint64_t observed_header_sequence_{0};
     std::size_t observed_field_index_{0};
     std::uint32_t observed_header_stream_{0};
-    std::size_t observed_payload_remaining_{0};
+    bool observe_inbound_payload_{false};
     std::size_t observed_payload_offset_{0};
     std::array<unsigned char, 6> observed_scalar_{};
     std::size_t observed_scalar_size_{0};
@@ -1252,7 +1262,6 @@ private:
     // The peer's SETTINGS in force, captured when each SETTINGS frame is
     // applied; empty until the first one.
     std::optional<http2_peer_settings> peer_settings_{};
-    bool header_block_in_progress_{false};
     bool liveness_ping_outstanding_{false};
     bool local_draining_{false};
     bool local_drain_final_{false};
@@ -1260,7 +1269,6 @@ private:
     std::uint32_t highest_peer_stream_id_{0};
     std::uint32_t active_local_request_streams_{0};
     std::optional<http2_goaway_event> peer_goaway_;
-    std::uint64_t header_block_bytes_{0};
 
     std::uint32_t malformed_request_streams_{0};
     std::uint64_t peer_reset_streams_{0};

@@ -59,7 +59,7 @@ public:
     http3_stream(http3_request_head head, route_resolution resolution, request_body_mode body_mode, inbound_buffer_account* inbound = nullptr) noexcept :
         multiplexed_request_stream_state(inbound),
         head_(std::move(head)),
-        datagram_reservation_(inbound) {
+        inbound_(inbound) {
         (void)select_route(std::move(resolution), body_mode);
     }
 
@@ -84,41 +84,39 @@ public:
     }
 
     // HTTP Datagrams of a tunnel (RFC 9297) waiting for its reader, their
-    // payload bytes charged to the inbound budget like body bytes. One that
-    // does not fit -- the per-stream count, `byte_limit` or the budget -- is
+    // heap capacity charged to the inbound budget like body storage. One that
+    // does not fit -- the per-stream count, payload byte limit or budget -- is
     // dropped: RFC 9221 permits loss, and a datagram must never backpressure
     // reliable DATA.
     void store_datagram(std::string_view payload, std::size_t byte_limit) {
         if ((datagrams_ && datagrams_->size() >= 64) || datagram_bytes_ > byte_limit || payload.size() > byte_limit - datagram_bytes_) {
             return;
         }
+        queued_datagram datagram{inbound_buffer_reservation(inbound_), {}};
         try {
-            datagram_reservation_.resize_to(datagram_bytes_ + payload.size());
-            if (!datagrams_) {
-                datagrams_.emplace();
-            }
-            datagrams_->emplace_back(payload);
+            inbound_append(datagram.payload_, datagram.reservation_, payload);
         } catch (const inbound_buffer_limit_error&) {
-            // Thrown by the charge itself: nothing was reserved.
+            // A lost datagram must not affect reliable DATA.
             return;
-        } catch (...) {
-            datagram_reservation_.shrink_to(datagram_bytes_);
-            throw;
         }
+        if (!datagrams_) {
+            datagrams_.emplace();
+        }
+        datagrams_->push_back(std::move(datagram));
         datagram_bytes_ += payload.size();
         if (auto* stream_signal = signal()) {
             stream_signal->wake();
         }
     }
-    // The reader owns the payload from here on.
-    [[nodiscard]] std::optional<std::string> pop_datagram() {
+    // The same-worker reader takes over the charge before it can suspend.
+    [[nodiscard]] std::optional<std::string> pop_datagram() noexcept {
         if (!datagrams_ || datagrams_->empty()) {
             return std::nullopt;
         }
-        auto payload = std::move(datagrams_->front());
+        auto& entry = datagrams_->front();
+        datagram_bytes_ -= entry.payload_.size();
+        auto payload = std::move(entry.payload_);
         datagrams_->pop_front();
-        datagram_bytes_ -= payload.size();
-        datagram_reservation_.shrink_to(datagram_bytes_);
         return payload;
     }
 
@@ -128,7 +126,6 @@ public:
     bool discard_inbound() noexcept {
         datagrams_.reset();
         datagram_bytes_ = 0;
-        datagram_reservation_.clear();
         return discard_body();
     }
 
@@ -173,9 +170,14 @@ public:
     }
 
 private:
+    struct queued_datagram final {
+        inbound_buffer_reservation reservation_;
+        std::string payload_;
+    };
+
     http3_request_head head_;
-    std::optional<std::deque<std::string>> datagrams_;
-    inbound_buffer_reservation datagram_reservation_;
+    inbound_buffer_account* inbound_;
+    std::optional<std::deque<queued_datagram>> datagrams_;
     std::size_t datagram_bytes_{0};
     bool aborted_{false};
     bool closed_{false};

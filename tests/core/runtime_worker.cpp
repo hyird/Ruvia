@@ -3238,6 +3238,14 @@ TEST(Ruvia, worker_root_task_delivers_const_result) {
 }
 
 #if defined(_WIN32)
+namespace ruvia::test::runtime_worker_tests {
+
+task<std::uintptr_t> prepare_native_thread_join(worker_runtime& runtime, worker_ref caller) {
+    co_return co_await runtime.prepare_thread_join(caller);
+}
+
+}  // namespace ruvia::test::runtime_worker_tests
+
 TEST(Ruvia, worker_native_thread_join_rejects_own_unfinished_admission) {
     asio::io_context context;
     ruvia::event_loop_attachment attachment(context);
@@ -3287,10 +3295,7 @@ TEST(Ruvia, worker_native_thread_wait_does_not_wait_for_running_or_cold_cleanup)
             ASSERT_TRUE(runtime.start());
             ASSERT_TRUE(runtime.wait_until_ready());
         }
-        const auto prepare = [&]() -> ruvia::task<std::uintptr_t> {
-            co_return co_await runtime.prepare_thread_join(caller.worker());
-        };
-        const auto native = caller.submit(prepare()).take_value().take_value();
+        const auto native = caller.submit(ruvia::test::runtime_worker_tests::prepare_native_thread_join(runtime, caller.worker())).take_value().take_value();
         ASSERT_NE(native, std::uintptr_t{0});
         const std::unique_ptr<void, decltype(&::CloseHandle)> wait_descriptor(reinterpret_cast<HANDLE>(native), &::CloseHandle);
         ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
@@ -3300,7 +3305,7 @@ TEST(Ruvia, worker_native_thread_wait_does_not_wait_for_running_or_cold_cleanup)
         ASSERT_EQ(::WaitForSingleObject(wait_descriptor.get(), 5000), WAIT_OBJECT_0);
         runtime.join();
         EXPECT_EQ(runtime.state(), ruvia::worker_runtime_state::stopped);
-        EXPECT_EQ(caller.submit(prepare()).take_value().take_value(), std::uintptr_t{0});
+        EXPECT_EQ(caller.submit(ruvia::test::runtime_worker_tests::prepare_native_thread_join(runtime, caller.worker())).take_value().take_value(), std::uintptr_t{0});
     }
     pool.join();
 }

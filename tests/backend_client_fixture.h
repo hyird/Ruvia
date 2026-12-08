@@ -112,6 +112,8 @@ public:
         bool sync_fails_{false};
         // Lose the socket after sending the result but before ReadyForQuery.
         bool disconnect_before_ready_{false};
+        // Send ReadyForQuery only after the deferred_/hold_ gate opens.
+        bool ready_after_hold_{false};
     };
 
     // One extended-protocol Parse message: the statement text, the parameter
@@ -591,7 +593,12 @@ private:
     // Answers each message of a flight in order, with `reply` supplying the
     // statement's outcome. An incomplete answer stops after the first row,
     // before CommandComplete and ReadyForQuery.
-    static void postgres_flight_response(std::string& response, std::string_view messages, const postgres_reply& reply, bool complete = true) {
+    static void postgres_flight_response(std::string& response, std::string_view messages, const postgres_reply& reply, bool complete = true, bool include_ready = true) {
+        const auto ready = [&] {
+            if (include_ready && !reply.disconnect_before_ready_) {
+                message(response, 'Z', std::string_view(&reply.status_, 1));
+            }
+        };
         for (const char type : messages) {
             switch (type) {
                 case 'C':
@@ -601,7 +608,7 @@ private:
                     if (reply.parse_fails_) {
                         // The server skips the rest of the flight up to Sync.
                         postgres_error(response, reply);
-                        message(response, 'Z', std::string_view(&reply.status_, 1));
+                        ready();
                         return;
                     }
                     message(response, '1', {});
@@ -609,16 +616,14 @@ private:
                 case 'b': {
                     const postgres_reply missing{.error_ = "prepared statement does not exist", .sql_state_ = "26000", .routine_ = "FetchPreparedStatement"};
                     postgres_error(response, missing);
-                    message(response, 'Z', std::string_view(&reply.status_, 1));
+                    ready();
                     return;
                 }
                 case 'B':
                     if (!reply.error_.empty() && !reply.sync_fails_) {
                         // The server skips the rest of the flight up to Sync.
                         postgres_error(response, reply);
-                        if (!reply.disconnect_before_ready_) {
-                            message(response, 'Z', std::string_view(&reply.status_, 1));
-                        }
+                        ready();
                         return;
                     }
                     message(response, '2', {});
@@ -682,9 +687,7 @@ private:
                     if (reply.sync_fails_) {
                         postgres_error(response, reply);
                     }
-                    if (!reply.disconnect_before_ready_) {
-                        message(response, 'Z', std::string_view(&reply.status_, 1));
-                    }
+                    ready();
                     break;
                 default:
                     break;
@@ -741,12 +744,15 @@ private:
                 flights.push_back(std::move(*messages));
             }
             std::size_t written_prefix = 0;
-            if (reply.first_row_before_hold_) {
-                if (flights.size() != 1 || (reply.rows_.empty() && reply.values_.empty())) {
-                    throw std::invalid_argument("a split PostgreSQL reply requires one flight and a row");
+            if (reply.first_row_before_hold_ || reply.ready_after_hold_) {
+                if (flights.size() != 1) {
+                    throw std::invalid_argument("a split PostgreSQL reply requires one flight");
+                }
+                if (reply.first_row_before_hold_ && reply.rows_.empty() && reply.values_.empty()) {
+                    throw std::invalid_argument("a first-row PostgreSQL reply requires a row");
                 }
                 std::string first;
-                postgres_flight_response(first, flights.front(), reply, false);
+                postgres_flight_response(first, flights.front(), reply, !reply.first_row_before_hold_, !reply.ready_after_hold_);
                 co_await asio::async_write(socket, asio::buffer(first), asio::use_awaitable);
                 written_prefix = first.size();
             }

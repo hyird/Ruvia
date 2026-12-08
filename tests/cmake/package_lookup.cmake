@@ -88,13 +88,24 @@ endif()
 # Configure an actual, no-PCH consumer of the installed export using the
 # producer's ABI/toolchain and existing dependency installation.
 set(cache_options CMAKE_TOOLCHAIN_FILE CMAKE_CXX_COMPILER CMAKE_MAKE_PROGRAM CMAKE_PREFIX_PATH
+    CMAKE_CONFIGURATION_TYPES CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS
     VCPKG_CHAINLOAD_TOOLCHAIN_FILE VCPKG_INSTALLED_DIR VCPKG_TARGET_TRIPLET RUVIA_MUSL_ROOT
     asio_DIR mimalloc_DIR)
+if(NOT config STREQUAL "")
+    string(TOUPPER "${config}" config_suffix)
+    list(APPEND cache_options CMAKE_CXX_FLAGS_${config_suffix} CMAKE_EXE_LINKER_FLAGS_${config_suffix})
+endif()
 load_cache("${build_dir}" READ_WITH_PREFIX producer_
-    CMAKE_GENERATOR CMAKE_GENERATOR_PLATFORM CMAKE_GENERATOR_TOOLSET ${cache_options})
+    CMAKE_GENERATOR CMAKE_GENERATOR_PLATFORM CMAKE_GENERATOR_TOOLSET CMAKE_GENERATOR_INSTANCE
+    ${cache_options})
+# Only the configuration under test is installed into this prefix.
+if(DEFINED producer_CMAKE_CONFIGURATION_TYPES)
+    set(producer_CMAKE_CONFIGURATION_TYPES "${config}")
+endif()
 set(consumer_build "${prefix}/allocator-consumer")
-set(configure_args -S "${CMAKE_CURRENT_LIST_DIR}/allocator_consumer" -B "${consumer_build}"
+set(configure_args --fresh -S "${CMAKE_CURRENT_LIST_DIR}/allocator_consumer" -B "${consumer_build}"
     -G "${producer_CMAKE_GENERATOR}" "-DCMAKE_BUILD_TYPE=${config}"
+    "-DCMAKE_MSVC_RUNTIME_LIBRARY=${msvc_runtime_library}"
     "-Druvia_DIR=${prefix}/${libdir}/cmake/ruvia" -DVCPKG_MANIFEST_MODE=OFF)
 if(producer_CMAKE_GENERATOR_PLATFORM)
     list(APPEND configure_args -A "${producer_CMAKE_GENERATOR_PLATFORM}")
@@ -102,8 +113,11 @@ endif()
 if(producer_CMAKE_GENERATOR_TOOLSET)
     list(APPEND configure_args -T "${producer_CMAKE_GENERATOR_TOOLSET}")
 endif()
+if(producer_CMAKE_GENERATOR_INSTANCE)
+    list(APPEND configure_args "-DCMAKE_GENERATOR_INSTANCE=${producer_CMAKE_GENERATOR_INSTANCE}")
+endif()
 foreach(option IN LISTS cache_options)
-    if(producer_${option})
+    if(DEFINED producer_${option})
         string(REPLACE ";" "\\;" option_value "${producer_${option}}")
         list(APPEND configure_args "-D${option}=${option_value}")
     endif()

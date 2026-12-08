@@ -18,6 +18,7 @@
 #include "http_tunnel_session.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/http_io_buffer.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_scope.h"
@@ -109,7 +110,7 @@ private:
             co_return std::nullopt;
         }
         owner.entry_.touch();
-        co_return std::as_bytes(std::span(owner.read_buffer_.data(), owner.read_buffer_.size()));
+        co_return owner.read_buffer_.bytes();
     }
     static task<void> write_thunk(void* raw, std::string bytes, bool& write_active, const bool& send_ended, operation_options operation) {
         auto lease = claim_operation_lane(write_active, lane_in_progress);
@@ -139,7 +140,7 @@ private:
     connection_scanner::entry& entry_;
     connection_lifecycle* lifecycle_;
     const worker_ref& worker_;
-    std::string read_buffer_;
+    http_io_buffer read_buffer_;
     inbound_buffer_reservation read_reservation_;
     asio::cancellation_signal read_cancellation_;
     bool receive_ended_{false};

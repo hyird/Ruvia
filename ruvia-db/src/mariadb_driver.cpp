@@ -342,16 +342,26 @@ task<bool> finish_mysql_stmt_results(mariadb_pool& pool, std::size_t index, MYSQ
     co_return extra_row_set;
 }
 
+void populate_mysql_column_names(std::vector<std::string>& names, const MYSQL_FIELD* fields, std::size_t count) {
+    if (fields == nullptr || count == 0) {
+        throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB result has no field metadata");
+    }
+    names.reserve(count);
+    for (const auto& field : std::span(fields, count)) {
+        if (field.name == nullptr) {
+            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB result has an unnamed field");
+        }
+        names.emplace_back(field.name, static_cast<std::size_t>(field.name_length));
+    }
+}
+
 void materialize_mysql_rows(db_rows& output, MYSQL_RES& raw_result) {
     const auto field_count = static_cast<std::size_t>(mysql_num_fields(&raw_result));
     const auto row_count = static_cast<std::size_t>(mysql_num_rows(&raw_result));
     auto& result_fields = db_result_access::fields(output);
     auto& result_column_names = db_result_access::column_names(output);
     db_result_access::reserve_result(output, row_count, field_count);
-    const auto* fields_value = mysql_fetch_fields(&raw_result);
-    for (std::size_t i = 0; i < field_count; ++i) {
-        result_column_names.emplace_back(fields_value[i].name, static_cast<std::size_t>(fields_value[i].name_length));
-    }
+    populate_mysql_column_names(result_column_names, mysql_fetch_fields(&raw_result), field_count);
     while (auto* row = mysql_fetch_row(&raw_result)) {
         const auto* lengths = mysql_fetch_lengths(&raw_result);
         if (lengths == nullptr) {
@@ -1086,18 +1096,7 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
             co_return empty;
         }
         db_stream_start start;
-        const auto field_count = static_cast<std::size_t>(mysql_num_fields(result.get()));
-        const auto* fields_value = mysql_fetch_fields(result.get());
-        if (field_count == 0 || fields_value == nullptr) {
-            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB stream result has no field metadata");
-        }
-        start.column_names_.reserve(field_count);
-        for (std::size_t i = 0; i < field_count; ++i) {
-            if (fields_value[i].name == nullptr) {
-                throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB stream result has an unnamed field");
-            }
-            start.column_names_.emplace_back(fields_value[i].name, static_cast<std::size_t>(fields_value[i].name_length));
-        }
+        populate_mysql_column_names(start.column_names_, mysql_fetch_fields(result.get()), mysql_num_fields(result.get()));
         slot.session_.stream_ = {result.release(), nullptr, &statements};
         start.result_ = &slot.session_.stream_;
         co_return start;
@@ -1175,21 +1174,14 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
         co_return empty;
     }
     auto& connection = *slot.connection_;
-    if (raw_stmt->fields == nullptr || connection.fields == nullptr || mysql_field_count(&connection) != field_count) {
+    if (raw_stmt->fields == nullptr || mysql_field_count(&connection) != field_count) {
         throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB stream statement field metadata does not match the result");
     }
+    db_stream_start start;
+    populate_mysql_column_names(start.column_names_, connection.fields, field_count);
     auto* binds = bind_mariadb_stmt_results(statements, raw_stmt->fields, field_count, true);
     if (mysql_stmt_bind_result(raw_stmt, binds) != 0) {
         throw mariadb_stmt_error(*raw_stmt, "mysql_stmt_bind_result");
-    }
-    db_stream_start start;
-    start.column_names_.reserve(field_count);
-    for (std::size_t i = 0; i < field_count; ++i) {
-        const auto& field = connection.fields[i];
-        if (field.name == nullptr) {
-            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB stream result has an unnamed field");
-        }
-        start.column_names_.emplace_back(field.name, static_cast<std::size_t>(field.name_length));
     }
     slot.session_.stream_ = {nullptr, std::exchange(guard.stmt_, nullptr), &statements};
     start.result_ = &slot.session_.stream_;

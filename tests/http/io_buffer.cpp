@@ -53,6 +53,33 @@ TEST(Ruvia, io_buffer_growth_preserves_readable_bytes_and_rejects_unaddressable_
     EXPECT_EQ(buffer.view(), "abcd" + large);
 }
 
+TEST(Ruvia, io_buffer_predicts_capacity_without_invalidating_readable_bytes) {
+    ruvia::http_io_buffer buffer;
+    buffer.reserve(8);
+    buffer.append("abcdef");
+    buffer.consume(4);
+
+    const auto readable = buffer.view();
+    EXPECT_EQ(buffer.capacity_after_write(0), 8u);
+    EXPECT_EQ(buffer.capacity_after_write(3), 8u);
+    EXPECT_EQ(buffer.view().data(), readable.data());
+    EXPECT_EQ(buffer.view(), "ef");
+
+    write_text(buffer.prepare(3), "ghi");
+    buffer.commit(3);
+    EXPECT_EQ(buffer.capacity(), 8u);
+    const auto grown = buffer.capacity_after_write(4);
+    EXPECT_GE(grown, 9u);
+    EXPECT_EQ(buffer.capacity(), 8u);
+    buffer.append("jklm");
+    EXPECT_EQ(buffer.capacity(), grown);
+    EXPECT_EQ(buffer.view(), "efghijklm");
+
+    EXPECT_THROW((void)buffer.capacity_after_write(static_cast<std::size_t>(-1)), std::length_error);
+    EXPECT_EQ(buffer.capacity(), grown);
+    EXPECT_EQ(buffer.view(), "efghijklm");
+}
+
 TEST(Ruvia, io_buffer_append_accepts_its_own_bytes) {
     ruvia::http_io_buffer buffer;
     buffer.reserve(8);

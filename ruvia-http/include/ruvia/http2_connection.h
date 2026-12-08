@@ -518,8 +518,8 @@ public:
     // section 3: receipt by a server "does not have any impact").
     [[nodiscard]] const std::optional<http2_peer_settings>& peer_settings() const& noexcept RUVIA_LIFETIMEBOUND;
     const std::optional<http2_peer_settings>& peer_settings() const&& = delete;
-    // Read-only observation for transport timeout decisions while a CONTINUATION
-    // sequence is incomplete.
+    // Read-only observation for transport timeouts while a wire header block
+    // is incomplete, even if its decoded fields are being discarded.
     [[nodiscard]] bool header_block_in_progress() const noexcept;
     // Monotonic count of receive steps that advanced a stream: a completed
     // header block, a DATA content chunk, or END_STREAM. Owners renew their

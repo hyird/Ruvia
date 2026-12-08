@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include <asio/post.hpp>
 #include <gtest/gtest.h>
 
 #include "backend_client_fixture.h"
@@ -3158,6 +3159,57 @@ TEST(Ruvia, db_postgresql_stream_preserves_sql_error_if_connection_drops_before_
         EXPECT_EQ(result.value_, "reconnected");
     });
     EXPECT_EQ(peer.startups(), std::size_t{2});
+}
+
+TEST(Ruvia, db_postgresql_stream_drain_interruption_takes_precedence_over_sql_error) {
+    using namespace ruvia;
+    using pipeline_test::peer_type;
+    for (const auto interruption : {backend_error_code::cancelled, backend_error_code::timeout, backend_error_code::closing}) {
+        std::vector<peer_type::postgres_reply> replies{
+            {.error_ = "division by zero", .sql_state_ = "22012", .hold_ = 1, .ready_after_hold_ = true},
+            {.rows_ = {"reconnected"}},
+        };
+        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::move(replies));
+        decltype(auto) context = test::new_test_io_context();
+        auto attachment = event_loop_attachment(context);
+        auto config = peer.config();
+        config.pool_size_per_worker_ = 1;
+        db_client client(attachment.loop(), config);
+        stop_source stop;
+        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+            const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            auto stream = co_await db.query_stream("SELECT 1 / 0");
+            // Startup has already received ErrorResponse. Post the interrupt so
+            // it runs after this read suspends while waiting for ReadyForQuery.
+            operation_options options;
+            if (interruption == backend_error_code::cancelled) {
+                options.stop_token_ = stop.token();
+                asio::post(context, [&stop] {
+                    stop.request_stop();
+                });
+            } else if (interruption == backend_error_code::closing) {
+                asio::post(context, [&connected] {
+                    connected.request_stop();
+                });
+            } else {
+                options.timeout_ = std::chrono::milliseconds(20);
+            }
+            try {
+                (void)co_await stream.read(options);
+                ADD_FAILURE() << "stream ended without reporting the interruption";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), interruption);
+            }
+            EXPECT_FALSE(stream.active());
+            peer.release_hold(1);
+            if (interruption != backend_error_code::closing) {
+                pipeline_test::outcome result;
+                co_await pipeline_test::query(db, "SELECT v FROM records", result);
+                EXPECT_EQ(result.value_, "reconnected");
+            }
+        });
+        EXPECT_EQ(peer.startups(), interruption == backend_error_code::closing ? std::size_t{1} : std::size_t{2});
+    }
 }
 
 // A pending statement whose caller stops it, or whose timeout passes, leaves

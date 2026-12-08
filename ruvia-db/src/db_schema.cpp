@@ -398,22 +398,22 @@ enum class drop_object_kind : std::uint8_t {
 };
 
 struct drop_object_syntax final {
-    std::string_view keyword;
-    bool qualified;
+    std::string_view keyword_;
+    bool qualified_;
 };
 
 [[nodiscard]] drop_object_syntax drop_syntax(drop_object_kind kind) {
     switch (kind) {
         case drop_object_kind::schema:
-            return {.keyword = "SCHEMA", .qualified = false};
+            return {.keyword_ = "SCHEMA", .qualified_ = false};
         case drop_object_kind::table:
-            return {.keyword = "TABLE", .qualified = true};
+            return {.keyword_ = "TABLE", .qualified_ = true};
         case drop_object_kind::type:
-            return {.keyword = "TYPE", .qualified = true};
+            return {.keyword_ = "TYPE", .qualified_ = true};
         case drop_object_kind::view:
-            return {.keyword = "VIEW", .qualified = true};
+            return {.keyword_ = "VIEW", .qualified_ = true};
         case drop_object_kind::materialized_view:
-            return {.keyword = "MATERIALIZED VIEW", .qualified = true};
+            return {.keyword_ = "MATERIALIZED VIEW", .qualified_ = true};
     }
     throw std::invalid_argument("unknown drop object kind");
 }
@@ -423,12 +423,12 @@ std::string make_drop_object_sql(db_driver driver, drop_object_kind kind, std::s
     std::string sql;
     sql.reserve(48U + name.size());
     sql += "DROP ";
-    sql += syntax.keyword;
+    sql += syntax.keyword_;
     sql += ' ';
     if (if_exists) {
         sql += "IF EXISTS ";
     }
-    if (syntax.qualified) {
+    if (syntax.qualified_) {
         append_db_qualified_identifier(sql, name, driver);
     } else {
         append_db_identifier(sql, name, driver);

@@ -178,6 +178,8 @@ public:
             if (!chunk) {
                 co_return false;
             }
+            // The HTTP/3 read completed on this worker without yielding
+            // after dequeuing; its capacity is now charged here.
             input_reservation_.resize_to(inbound_string_heap_bytes(chunk->bytes_));
             native_input_ = chunk->datagram_;
             owned_input_.emplace(std::move(chunk->bytes_));

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <concepts>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
@@ -575,11 +576,19 @@ template <db_pool_missing missing = db_pool_missing::reject, typename visitor_ty
 decltype(auto) visit_db_pool(const db_pool_ref_type& pool, visitor_type&& visitor) noexcept(missing == db_pool_missing::ignore) {
 #ifdef RUVIA_ENABLE_MARIADB
     if (const auto* client = std::get_if<db_pool<mariadb_driver>*>(&pool); client != nullptr && *client != nullptr) {
+        if constexpr (missing == db_pool_missing::ignore) {
+            static_assert(requires { { std::forward<visitor_type>(visitor)(**client) } noexcept -> std::same_as<void>; },
+                "ignoring a missing database pool requires a noexcept void visitor");
+        }
         return std::forward<visitor_type>(visitor)(**client);
     }
 #endif
 #ifdef RUVIA_ENABLE_POSTGRESQL
     if (const auto* client = std::get_if<db_pool<postgresql_driver>*>(&pool); client != nullptr && *client != nullptr) {
+        if constexpr (missing == db_pool_missing::ignore) {
+            static_assert(requires { { std::forward<visitor_type>(visitor)(**client) } noexcept -> std::same_as<void>; },
+                "ignoring a missing database pool requires a noexcept void visitor");
+        }
         return std::forward<visitor_type>(visitor)(**client);
     }
 #endif

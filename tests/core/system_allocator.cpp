@@ -1,4 +1,7 @@
 #include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <utility>
 
 #include <asio/io_context.hpp>
@@ -10,19 +13,30 @@
 
 namespace ruvia::test {
 
-struct alignas(64) aligned_value final {
-    std::array<int, 64 / sizeof(int)> values_;
+struct alignas(4096) aligned_value final {
+    explicit aligned_value(int value) noexcept :
+        value_(value),
+        addresses_aligned_(is_aligned(this)) {}
+    aligned_value(aligned_value&& other) noexcept :
+        value_(other.value_),
+        addresses_aligned_(other.addresses_aligned_ && is_aligned(&other) && is_aligned(this)) {}
+
+    int value_;
+    bool addresses_aligned_;
+    // Fill the alignment boundary explicitly to avoid MSVC C4324.
+    std::array<std::byte, 4096 - sizeof(int) - sizeof(bool)> padding_;
+
+private:
+    static bool is_aligned(const void* address) noexcept {
+        return reinterpret_cast<std::uintptr_t>(address) % alignof(aligned_value) == 0;
+    }
 };
 
-task<aligned_value> make_value() {
-    co_return aligned_value{.values_ = {42}};
-}
-
-task<int> run_with_system_allocator(event_loop_attachment& owner) {
-    const auto value = co_await make_value();
+task<aligned_value> make_value(event_loop_attachment& owner, std::unique_ptr<aligned_value> value) {
+    // Exercise the aligned promise without relying on compiler alignment of coroutine locals.
     collect_thread_heap();
     owner.request_stop();
-    co_return value.values_.front();
+    co_return std::move(*value);
 }
 
 }  // namespace ruvia::test
@@ -30,7 +44,8 @@ task<int> run_with_system_allocator(event_loop_attachment& owner) {
 int main() {
     asio::io_context io;
     ruvia::event_loop_attachment owner(io);
-    auto root = owner.loop().submit(ruvia::test::run_with_system_allocator(owner)).take_value();
+    auto root = owner.loop().submit(ruvia::test::make_value(owner, std::make_unique<ruvia::test::aligned_value>(42))).take_value();
     owner.run();
-    return std::move(root).take_value() == 42 ? 0 : 1;
+    const auto result = std::move(root).take_value();
+    return result.addresses_aligned_ && result.value_ == 42 ? 0 : 1;
 }

@@ -1276,10 +1276,16 @@ void http2_sans_io_session_engine::terminate(std::error_code error) noexcept {
 }
 
 void http2_sans_io_session_engine::reset_stream_no_throw(http_stream_id stream_id, http2_error_code error) noexcept {
+    auto* runtime = stream_runtimes_.find(stream_id);
+    if (runtime != nullptr) {
+        runtime->discard_unread_body();
+    }
     try {
         (void)connection_.submit_reset(stream_id, error);
-        if (auto* signal = stream_runtimes_.signal_for(stream_id)) {
-            signal->stop();
+        if (runtime != nullptr) {
+            if (auto* signal = runtime->signal()) {
+                signal->stop();
+            }
         }
     } catch (const std::bad_alloc&) {
         session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
@@ -1549,14 +1555,11 @@ bool http2_sans_io_session_engine::admit_stream(http_stream_id stream_id) {
 }
 
 void http2_sans_io_session_engine::reset_event_stream(http_stream_id stream_id, http2_error_code error) noexcept {
-    auto* signal = stream_runtimes_.signal_for(stream_id);
+    const bool dispatched = stream_runtimes_.signal_for(stream_id) != nullptr;
     reset_stream_no_throw(stream_id, error);
-    if (signal != nullptr) {
-        signal->wake();
-    } else {
+    if (!dispatched) {
         remove_stream_runtime(stream_id);
     }
-    wake_writer();
 }
 
 http2_sans_io_stream_runtime* http2_sans_io_session_engine::resolve_stream_route(const http2_request_head_event& message_head) {
@@ -1626,15 +1629,14 @@ void http2_sans_io_session_engine::on_body_chunk(http_stream_data_event& body_ch
     const auto stream_id = body_chunk.stream_id();
     auto* stream_runtime = stream_runtimes_.find(stream_id);
     if (stream_runtime == nullptr) {
-        // Destroying the taken credit returns its bytes to the receive windows.
-        if (std::move(body_chunk).take_credit().valid()) {
-            wake_writer();
-        }
+        (void)std::move(body_chunk).take_credit();
+        wake_writer();
         return;
     }
     // The reader stamped its scanner entry when this input arrived.
     stream_runtime->note_request_body_progress(session_.scanner_entry().last_active_ms());
     if (!stream_runtime->route_selected()) {
+        (void)std::move(body_chunk).take_credit();
         reset_event_stream(stream_id, http2_error_code::internal_error);
         return;
     }
@@ -1652,6 +1654,7 @@ void http2_sans_io_session_engine::on_body_chunk(http_stream_data_event& body_ch
     }
     if (streaming_body && !stream_runtime->dispatched()) {
         // A streamed body is dispatched from its request head.
+        (void)std::move(body_chunk).take_credit();
         reset_event_stream(stream_id, http2_error_code::internal_error);
         return;
     }
@@ -1670,9 +1673,8 @@ void http2_sans_io_session_engine::on_tunnel_data(http_stream_data_event& tunnel
     auto* stream_runtime = stream_runtimes_.find(stream_id);
     auto* signal = stream_runtime != nullptr ? stream_runtime->signal() : nullptr;
     if (stream_runtime == nullptr || signal == nullptr) {
-        if (std::move(tunnel_data).take_credit().valid()) {
-            wake_writer();
-        }
+        (void)std::move(tunnel_data).take_credit();
+        wake_writer();
         return;
     }
     if (!stream_runtime->route_selected() || stream_runtime->body_mode() != request_body_mode::stream) {
@@ -1742,6 +1744,7 @@ void http2_sans_io_session_engine::on_stream_closed(const http_stream_closed_eve
     auto* signal = stream_runtime != nullptr ? stream_runtime->signal() : nullptr;
     if (signal != nullptr) {
         if (connection_.stream_aborted(stream_id)) {
+            stream_runtime->discard_unread_body();
             output_budget_.wake();
             signal->stop();
         } else {

@@ -400,11 +400,13 @@ flowchart LR
 
 **`template <typename result_type, typename initiate_type> class asio_completion_awaiter final`**：`async_asio` 返回的单次等待物；不可复制、不可移动、不可取址。允许发起时同步完成，或发起与完成在不同线程交错。若先挂起，协程在完成处理器的线程恢复；Worker 亲和的操作须把原生处理器绑定到该 Worker。发起成功只交付一次，发起抛异常不得再保留处理器；交付结果的构造异常由 `co_await` 原样重抛。
 
+等待物在挂起等待完成期间不得销毁；析构检测到此状态时调用 `std::terminate()`。
+
 **自由函数与类型别名**
 
 | 声明 | 契约 |
 | --- | --- |
-| `template <typename result_type = void, typename initiate_type> [[nodiscard]] auto async_asio(initiate_type&& initiate);` | 把回调式 Asio 发起闭包适配为 Ruvia 协程等待物；`initiate` 接收一个形如 `(std::error_code[, result_type])` 的处理器，`co_await` 返回 `asio_completion<result_type>` |
+| `template <typename result_type = void, typename initiate_type> [[nodiscard]] asio_completion_awaiter<result_type, std::decay_t<initiate_type>> async_asio(initiate_type&& initiate);` | 把回调式 Asio 发起闭包适配为 Ruvia 协程等待物；`initiate` 接收一个形如 `(std::error_code[, result_type])` 的处理器，`co_await` 返回 `asio_completion<result_type>` |
 | `[[nodiscard]] asio::io_context::executor_type asio_executor(const worker_ref& worker);`<br>`[[nodiscard]] asio::io_context::executor_type asio_executor(const event_loop& loop);` | 取得绑定 Worker 或事件循环的原生 `io_context` 执行器；空/已分离 `worker_ref` 或空/已退役 `event_loop` 抛 `std::logic_error`，停机排空期间仍可取得以完成已准入操作 |
 | `[[nodiscard]] asio::io_context& asio_context(const event_loop& loop RUVIA_LIFETIMEBOUND);`<br>`[[nodiscard]] asio::io_context& asio_context(worker_runtime& runtime RUVIA_LIFETIMEBOUND) noexcept;`<br>`asio::io_context& asio_context(event_loop&&) = delete;`、`asio::io_context& asio_context(const event_loop&&) = delete;`、`asio::io_context& asio_context(worker_runtime&&) = delete;` | 取得循环或 `worker_runtime` 底层 `asio::io_context` 引用供原生 Asio 互操作；借用宿主底层存储（宿主须活过其上全部 I/O），空或已退役循环抛 `std::logic_error` |
 | `template <typename T> using task_completion_result = std::conditional_t<std::is_void_v<T>, std::exception_ptr, std::variant<T, std::exception_ptr>>;` | 值在前、失败在后；`void` 任务直接以 `std::exception_ptr` 满足 Asio disposition |
@@ -1185,7 +1187,7 @@ flowchart LR
 | --- | --- |
 | `struct channel_options final { std::size_t capacity_{0}; };` | 限制缓冲值与正在构造的发送预留；`0` 抛 `std::invalid_argument`，`SIZE_MAX` 抛 `std::length_error`；另预分配一个交付槽，供已分配给接收方的值在缓冲重新填满时使用 |
 | `template <typename T> using channel_send_result = delivery_result<T, channel_send_status, channel_send_status::sent>;` | 未交付时退回值 |
-| `template <typename T> [[nodiscard]] auto make_channel(worker_ref worker_value, channel_options options);` | 返回 `std::pair<channel_sender<T>, channel_receiver<T>>`；无效 Worker 抛 `std::invalid_argument`，Worker 已停止接收抛 `std::runtime_error` |
+| `template <typename T> [[nodiscard]] std::pair<channel_sender<T>, channel_receiver<T>> make_channel(worker_ref worker_value, channel_options options);` | 返回配对的发送端和接收端；无效 Worker 抛 `std::invalid_argument`，Worker 已停止接收抛 `std::runtime_error` |
 
 - **容量与 `full`**：所有槽位暂被接收或销毁操作占用时，`send()` 可在缓冲未满时也返回 `full`。
 
@@ -1267,7 +1269,7 @@ flowchart LR
 | 声明 | 契约 |
 | --- | --- |
 | `template <typename T> using one_shot_complete_result = delivery_result<T, one_shot_complete_status, one_shot_complete_status::completed>;` | 被拒时退回值 |
-| `template <typename T> [[nodiscard]] auto make_one_shot(worker_ref worker_value);` | 返回 `std::pair<one_shot_completion<T>, one_shot_receiver<T>>`；无效 Worker 抛 `std::invalid_argument`，Worker 已停止接收抛 `std::runtime_error` |
+| `template <typename T> [[nodiscard]] std::pair<one_shot_completion<T>, one_shot_receiver<T>> make_one_shot(worker_ref worker_value);` | 返回配对的一次性交付端和接收端；无效 Worker 抛 `std::invalid_argument`，Worker 已停止接收抛 `std::runtime_error` |
 
 **`template <typename T> class one_shot_completion final`**
 
@@ -1464,6 +1466,7 @@ flowchart LR
 | `template <typename u_type = T> requires(!std::is_void_v<u_type> && std::same_as<u_type, T>) [[nodiscard]] bool complete(u_type&& value);`<br>`[[nodiscard]] bool complete() noexcept requires std::is_void_v<T>;` | 提交完成结果（非 `void` 移动异常时回滚原状态）：先于 `suspend` 到达时缓存结果并返回 `false`；后于 `suspend` 到达时保存结果并返回 `true`，由调用方唤醒续体 |
 | `[[nodiscard]] std::coroutine_handle<> continuation() const noexcept;` | 先挂起后完成路径下读取已登记的续体句柄 |
 | `[[nodiscard]] T take_value() & noexcept(std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>);` | 从左值提取完成结果并标记已消费（右值 `&& = delete`） |
+| `[[nodiscard]] std::conditional_t<std::is_void_v<T>, bool, std::optional<T>> take_ready_before_suspend() & noexcept(std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>);` | 仅消费挂起前已就绪的结果；`void` 用布尔值表示是否消费，其他类型返回可选结果。右值重载已删除。 |
 
 ---
 

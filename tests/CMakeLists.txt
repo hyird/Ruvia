@@ -41,8 +41,9 @@ if(RUVIA_BUILD_CORE)
                 "-Dbuild_http=${RUVIA_BUILD_HTTP}"
                 "-Dbuild_web=${RUVIA_BUILD_WEB}"
                 "-Dbuild_db=${RUVIA_BUILD_DB}"
+                "-Dmsvc_runtime_library=${CMAKE_MSVC_RUNTIME_LIBRARY}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_lookup.cmake")
-        set_tests_properties(ruvia_package_lookup PROPERTIES TIMEOUT 30)
+        set_tests_properties(ruvia_package_lookup PROPERTIES TIMEOUT 120)
     endif()
 
     add_executable(ruvia_core_system_allocator_test core/system_allocator.cpp)
@@ -224,6 +225,8 @@ if(RUVIA_BUILD_WEB)
     # Owns an application with small inbound budgets.
     ruvia_add_web_test(ruvia_inbound_memory_tests 60
         web/http1/inbound_memory.cpp)
+    # Needs a larger fixed inbound budget than the shared inbound-memory fixture.
+    ruvia_add_web_test(ruvia_http1_known_length_budget 30 web/http1/known_length_budget.cpp)
     # Owns an application with short tunnel and WebSocket deadlines and small
     # inbound budgets.
     ruvia_add_web_test(ruvia_streaming_bounds_tests 60

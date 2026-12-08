@@ -173,12 +173,12 @@ public:
         (void)co_await reader.read();
         co_return context.text("unreachable");
     }
-    // Established and never read: tunnel bytes wait against the inbound
-    // budget until the stream is cancelled.
+    // A handler may still be unwinding after the tunnel is cancelled; keep
+    // this one parked so the test can check when its unread budget returns.
     ruvia::task<void> held_tunnel(ruvia::context& context) {
         (void)context.tunnel();
         const auto deadline = std::chrono::steady_clock::now() + client_timeout;
-        while (std::chrono::steady_clock::now() < deadline && co_await ruvia::sleep_for(context.worker(), 1ms, context.stop_token()) == ruvia::sleep_status::elapsed) {
+        while (!observed().release_held_.load() && std::chrono::steady_clock::now() < deadline && co_await ruvia::sleep_for(context.worker(), 1ms) == ruvia::sleep_status::elapsed) {
         }
     }
     // Reads its UDP packets only once the test has sent them all.
@@ -434,9 +434,34 @@ TEST(Ruvia, http3_tunnel_inbound_budget_exhaustion_cancels_the_stream) {
         client.send_stream_data(tunnel, byte_view(payload));
         const auto reply = client.finish_response(tunnel);
         EXPECT_EQ(reply.reset_error_, std::optional(ruvia::http3_error_code::request_cancelled));
-        EXPECT_EQ(client.request("GET", "/brief").status_, 200);
+        // The cancelled handler is still parked, but its unread storage no
+        // longer prevents a sibling request from using the worker budget.
+        const std::string body(inbound_budget_bytes / 2, 'b');
+        const auto next = client.request("POST", "/inbound-buffered", {}, body);
+        EXPECT_EQ(next.status_, 200);
+        EXPECT_EQ(next.body_, std::to_string(body.size()));
+        observed().release_held_ = true;
     }
     server.finish();
+}
+
+void deliver_held_udp_datagrams(ruvia::test::http3_test_client& client, std::size_t count, std::size_t payload_bytes) {
+    constexpr std::array udp_fields{ruvia::http_header_view{"capsule-protocol", "?1"}};
+    const ruvia::http_request_head_view udp_head{.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "localhost", .target_ = "/.well-known/masque/udp/held.test/53/", .headers_ = udp_fields};
+    const auto tunnel = client.start_tunnel(udp_head);
+    ASSERT_EQ(client.wait_for_response_head(tunnel).status_, 200);
+    // Context ID 0, then the UDP payload (RFC 9298 §5).
+    std::string packet(1 + payload_bytes, 'd');
+    packet.front() = '\0';
+    for (std::size_t sent = 0; sent != count; ++sent) {
+        client.send_datagram(tunnel, byte_view(packet));
+        // A round trip on another stream gives the server a turn to receive
+        // this datagram before the next one is sent.
+        (void)client.request("GET", "/brief");
+    }
+    observed().release_held_ = true;
+    client.send_stream_data(tunnel, {}, true);
+    EXPECT_FALSE(client.finish_response(tunnel).reset_error_.has_value());
 }
 
 // A tunnel's stored HTTP Datagrams are charged to the inbound budget like
@@ -449,26 +474,28 @@ TEST(Ruvia, http3_tunnel_datagrams_count_against_the_inbound_budget) {
     served_case server({.max_inbound_buffer_bytes_per_worker_ = inbound_budget_bytes});
     {
         auto client = server.connect();
-        constexpr std::array udp_fields{ruvia::http_header_view{"capsule-protocol", "?1"}};
-        const ruvia::http_request_head_view udp_head{.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "localhost", .target_ = "/.well-known/masque/udp/held.test/53/", .headers_ = udp_fields};
-        const auto tunnel = client.start_tunnel(udp_head);
-        EXPECT_EQ(client.wait_for_response_head(tunnel).status_, 200);
-        // Context ID 0, then the UDP payload (RFC 9298 §5).
-        const std::string packet = std::string(1, '\0') + std::string(datagram_payload_bytes, 'd');
-        for (std::size_t sent = 0; sent != datagram_count; ++sent) {
-            client.send_datagram(tunnel, byte_view(packet));
-            // A round trip on another stream, whatever its answer: the
-            // server has taken in the datagram sent before it.
-            (void)client.request("GET", "/brief");
-        }
-        state.release_held_ = true;
-        client.send_stream_data(tunnel, {}, true);
-        const auto reply = client.finish_response(tunnel);
-        EXPECT_FALSE(reply.reset_error_.has_value());
+        deliver_held_udp_datagrams(client, datagram_count, datagram_payload_bytes);
         const auto stored = state.datagrams_.load();
         EXPECT_GT(stored, std::size_t{0});
         EXPECT_LT(stored, datagram_count);
         EXPECT_LE(state.datagram_bytes_.load(), inbound_budget_bytes);
+    }
+    server.finish();
+}
+
+TEST(Ruvia, http3_inline_tunnel_datagrams_do_not_consume_heap_budget) {
+    constexpr std::size_t count = 8;
+    constexpr std::size_t payload_bytes = 8;
+    auto& state = observed();
+    state.reset();
+    // All packets fit in their own inline storage, even though their total
+    // wire payload is larger than this worker's available inbound heap budget.
+    served_case server({.max_inbound_buffer_bytes_per_worker_ = 16});
+    {
+        auto client = server.connect();
+        deliver_held_udp_datagrams(client, count, payload_bytes);
+        EXPECT_EQ(state.datagrams_.load(), count);
+        EXPECT_EQ(state.datagram_bytes_.load(), count * payload_bytes);
     }
     server.finish();
 }

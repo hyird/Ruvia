@@ -2,6 +2,7 @@
 
 #include <coroutine>
 #include <cstddef>
+#include <exception>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -16,6 +17,18 @@ namespace ruvia::detail {
 // An inline completion publishes only its result; a later one resumes the waiter.
 class worker_io_completion final {
 public:
+    worker_io_completion() = default;
+    worker_io_completion(const worker_io_completion&) = delete;
+    worker_io_completion& operator=(const worker_io_completion&) = delete;
+    worker_io_completion(worker_io_completion&&) = delete;
+    worker_io_completion& operator=(worker_io_completion&&) = delete;
+
+    ~worker_io_completion() {
+        if (state_.unconsumed_after_suspend()) {
+            std::terminate();
+        }
+    }
+
     template <typename initiate_type>
     [[nodiscard]] bool start_and_suspend(std::coroutine_handle<> continuation, initiate_type&& initiate) & {
         std::forward<initiate_type>(initiate)(duplex_io_completion{this, &complete});

@@ -1517,19 +1517,41 @@ TEST(Ruvia, http2_public_encoded_header_budget_applies_to_each_frame_of_a_block)
 
             std::string wire;
             append_peer_settings(wire);
-            append_frame(wire, ruvia::http2_frame_type::headers, static_cast<std::uint8_t>(end_stream | padded | (fragmented ? 0 : end_headers)), *stream, payload);
-            if (fragmented) {
-                append_frame(wire, ruvia::http2_frame_type::continuation, end_headers, *stream, std::string_view(block).substr(first_fragment));
-            }
+            const auto response_offset = wire.size();
+            const auto append_response = [&](ruvia::http_stream_id stream_id) {
+                append_frame(wire, ruvia::http2_frame_type::headers, static_cast<std::uint8_t>(end_stream | padded | (fragmented ? 0 : end_headers)), stream_id, payload);
+                if (fragmented) {
+                    append_frame(wire, ruvia::http2_frame_type::continuation, end_headers, stream_id, std::string_view(block).substr(first_fragment));
+                }
+            };
+            append_response(*stream);
             if (excess != 0) {
                 EXPECT_EQ(client.feed(wire), ruvia::http2_feed_status::protocol_failure);
                 EXPECT_EQ(client.connection_error(), ruvia::http2_error_code::compression_error);
+                EXPECT_FALSE(client.header_block_in_progress());
                 EXPECT_FALSE(client.next_event());
             } else {
-                ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
-                const auto response = client.next_event();
-                ASSERT_TRUE(response && response->response_head());
-                EXPECT_EQ(response->response_head()->head().status().value(), 299U);
+                const auto next_stream = client.submit_request_head({.authority_ = "example.test"});
+                ASSERT_TRUE(next_stream);
+                append_response(*next_stream);
+
+                const std::string_view input(wire);
+                const auto cut = response_offset + ruvia::http2_frame_header_bytes;
+                ASSERT_EQ(client.feed(input.substr(0, cut)), ruvia::http2_feed_status::accepted);
+                EXPECT_TRUE(client.header_block_in_progress());
+                EXPECT_FALSE(client.next_event());
+                ASSERT_EQ(client.feed(input.substr(cut)), ruvia::http2_feed_status::accepted);
+                EXPECT_FALSE(client.header_block_in_progress());
+                for (const auto id : {*stream, *next_stream}) {
+                    const auto response = client.next_event();
+                    ASSERT_TRUE(response && response->response_head());
+                    EXPECT_EQ(response->response_head()->stream_id(), id);
+                    EXPECT_EQ(response->response_head()->head().status().value(), 299U);
+                    const auto end = client.next_event();
+                    ASSERT_TRUE(end && end->message_end());
+                    EXPECT_EQ(end->message_end()->stream_id(), id);
+                }
+                EXPECT_FALSE(client.next_event());
             }
         }
     }

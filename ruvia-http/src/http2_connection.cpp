@@ -1,10 +1,11 @@
 // HTTP/2 sans-I/O connection core.
 //
 // A pure protocol state machine: it never touches a socket, a coroutine, a timer,
-// or asio. Inbound bytes go to one nghttp2_session (nghttp2_session_mem_recv2),
-// which owns framing, HPACK, stream states, flow control and SETTINGS/PING/GOAWAY
-// handling; its callbacks feed Ruvia's message semantics (field validation,
-// content accounting, CONNECT/tunnel phases, leases) and publish typed events.
+// or asio. The ingress tracks wire boundaries and the encoded header budget;
+// one nghttp2_session (nghttp2_session_mem_recv2) owns wire validation, HPACK,
+// stream states, flow control and SETTINGS/PING/GOAWAY handling. Its callbacks
+// feed Ruvia's message semantics (field validation, content accounting,
+// CONNECT/tunnel phases, leases) and publish typed events.
 // Every operation drains nghttp2_session_mem_send2 eagerly into the
 // frame-segmented output buffer, so the owner sees whole frames through
 // take_output_batch(). -> drain_output_batch(). The I/O loop, concurrency model and timeouts live entirely
@@ -237,7 +238,8 @@ http2_engine::http2_engine(http_connection_role role, const http2_connection_opt
         .enable_connect_protocol_ = options.enable_connect_protocol_ ? 1U : 0U,
     },
     role_(role),
-    request_target_policy_(options.request_target_policy_) {
+    request_target_policy_(options.request_target_policy_),
+    inbound_preface_remaining_(role == http_connection_role::server ? http2_client_preface.size() : 0) {
     enable_push_ = role == http_connection_role::client && options.enable_push_;
     receive_origin_advertisements_ = role == http_connection_role::client && options.receive_origin_advertisements_;
     receive_frame_metadata_ = options.receive_frame_metadata_;
@@ -331,13 +333,17 @@ void http2_engine::record_callback_failure() noexcept {
     }
 }
 
+void http2_engine::discard_inbound_header_block() noexcept {
+    inbound_header_block_bytes_.reset();
+    header_block_.reset();
+    push_scratch_.reset();
+}
+
 void http2_engine::fail_connection(http2_error_code error) {
     if (local_connection_state_.fatal_failure() != nullptr) {
         return;
     }
-    header_block_in_progress_ = false;
-    header_block_.reset();
-    push_scratch_.reset();
+    discard_inbound_header_block();
     local_connection_state_.fail(error);
     // Queues GOAWAY(error) and makes nghttp2 ignore every later inbound frame.
     // An allocation failure here only loses the GOAWAY; the state is already terminal.
@@ -407,6 +413,7 @@ void http2_engine::flush_session() {
     } catch (...) {
         // Neither the native encoder state nor its queued bytes can roll back.
         if (local_connection_state_.fatal_failure() == nullptr) {
+            discard_inbound_header_block();
             local_connection_state_.fail(http2_error_code::internal_error);
         }
         throw;
@@ -474,10 +481,10 @@ http2_feed_status http2_engine::feed(std::string_view in) {
     }
     events_.clear();
     event_offset_ = 0;
-    const auto consumed = frame_observer_ != nullptr ? receive_observed(in) : nghttp2_session_mem_recv2(session_.get(), reinterpret_cast<const std::uint8_t*>(in.data()), in.size());
-    if (consumed < 0) {
+    const auto error = receive_input(in);
+    if (error < 0) {
         try {
-            fail_on_nghttp2_error(static_cast<int>(consumed));
+            fail_on_nghttp2_error(error);
         } catch (...) {
             try {
                 flush_session();
@@ -491,30 +498,91 @@ http2_feed_status http2_engine::feed(std::string_view in) {
     return local_connection_state_.fatal_failure() != nullptr ? http2_feed_status::protocol_failure : http2_feed_status::accepted;
 }
 
-nghttp2_ssize http2_engine::receive_observed(std::string_view input) {
-    const auto original_size = input.size();
+int http2_engine::receive_input(std::string_view input) {
     while (!input.empty()) {
-        // nghttp2 is the only frame-header parser. Until on_begin_frame gives
-        // us a payload length, offer one octet; afterwards offer whole payload
-        // fragments. No magic/header bytes are interpreted or retained here.
-        const auto count = observed_payload_remaining_ == 0 ? std::size_t{1} : (std::min)(input.size(), observed_payload_remaining_);
-        if (observed_payload_remaining_ != 0) {
-            observe_frame_payload(input.substr(0, count));
-            observed_payload_remaining_ -= count;
-            if (observed_payload_remaining_ == 0) {
-                frame_observer_(observer_context_, observed_frame_);
+        const auto preface_bytes = (std::min)(input.size(), inbound_preface_remaining_);
+        std::size_t header_bytes = 0;
+        std::size_t payload_bytes = 0;
+        if (preface_bytes != 0) {
+            // nghttp2 validates the client magic, even when it spans feeds.
+            inbound_preface_remaining_ -= preface_bytes;
+        } else {
+            if (inbound_payload_remaining_ == 0) {
+                header_bytes = (std::min)(input.size(), http2_frame_header_bytes - inbound_frame_header_size_);
+                auto header_view = input.substr(0, header_bytes);
+                if (header_bytes != http2_frame_header_bytes) {
+                    header_view.copy(inbound_frame_header_.data() + inbound_frame_header_size_, header_bytes);
+                    inbound_frame_header_size_ += header_bytes;
+                    header_view = {inbound_frame_header_.data(), inbound_frame_header_size_};
+                }
+                if (const auto header = parse_http2_frame_header(as_bytes(header_view))) {
+                    inbound_frame_header_size_ = 0;
+                    if (!account_inbound_header_fragment(*header)) {
+                        // Preserve any earlier connection error nghttp2 already
+                        // queued, but has not yet reported through on_frame_send.
+                        flush_session();
+                        fail_connection(http2_error_code::compression_error);
+                        return 0;
+                    }
+                    inbound_payload_remaining_ = header->length_;
+                }
+            }
+            // Without frame observation, offer the header and payload together.
+            // Otherwise let nghttp2 first decide whether to expose the frame,
+            // then observe its payload before passing the final fragment on.
+            if (frame_observer_ == nullptr || header_bytes == 0) {
+                payload_bytes = (std::min)(input.size() - header_bytes, inbound_payload_remaining_);
+                if (observe_inbound_payload_) {
+                    observe_frame_payload(input.substr(0, payload_bytes));
+                    if (payload_bytes == inbound_payload_remaining_) {
+                        frame_observer_(observer_context_, observed_frame_);
+                        observe_inbound_payload_ = false;
+                    }
+                }
             }
         }
+
+        const auto count = preface_bytes + header_bytes + payload_bytes;
         const auto consumed = nghttp2_session_mem_recv2(session_.get(), reinterpret_cast<const std::uint8_t*>(input.data()), count);
         if (consumed < 0) {
-            return consumed;
+            return static_cast<int>(consumed);
         }
-        if (consumed == 0 || local_connection_state_.fatal_failure() != nullptr) {
+        if (local_connection_state_.fatal_failure() != nullptr) {
             break;
         }
-        input.remove_prefix(static_cast<std::size_t>(consumed));
+        // No receive callback pauses nghttp2, so it consumes the entire slice.
+        input.remove_prefix(count);
+        inbound_payload_remaining_ -= payload_bytes;
+        if (inbound_payload_remaining_ == 0 && end_header_block_on_payload_end_) {
+            inbound_header_block_bytes_.reset();
+            end_header_block_on_payload_end_ = false;
+        }
     }
-    return static_cast<nghttp2_ssize>(original_size);
+    return 0;
+}
+
+bool http2_engine::account_inbound_header_fragment(const http2_frame_header& header) noexcept {
+    switch (header.type_) {
+        case NGHTTP2_HEADERS:
+        case NGHTTP2_PUSH_PROMISE:
+            inbound_header_block_bytes_ = 0;
+            [[fallthrough]];
+        case NGHTTP2_CONTINUATION: {
+            const auto used = inbound_header_block_bytes_.value_or(0);
+            const auto limit = std::uint64_t{4} * local_settings_.max_header_list_size_;
+            if (header.length_ > limit - used) {
+                // Even when fields are discarded, skipping part of their
+                // encoded block would desynchronize HPACK (RFC 9113 §4.3).
+                return false;
+            }
+            inbound_header_block_bytes_ = used + header.length_;
+            end_header_block_on_payload_end_ = (header.flags_ & NGHTTP2_FLAG_END_HEADERS) != 0;
+            break;
+        }
+        default:
+            break;
+    }
+    return true;
 }
 
 void http2_engine::observe_frame_payload(std::string_view input) noexcept {
@@ -574,15 +642,17 @@ int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
         observed_frame_.stream_id_ = static_cast<std::uint32_t>(header.stream_id);
         observed_frame_.type_ = static_cast<http2_frame_type>(header.type);
         observed_frame_.flags_ = header.flags;
-        observed_payload_remaining_ = header.length;
-        observed_payload_offset_ = 0;
-        observed_scalar_size_ = 0;
-        observed_headers_padding_ = header.type == NGHTTP2_HEADERS && (header.flags & NGHTTP2_FLAG_PADDED) != 0;
-        if (header.type == NGHTTP2_SETTINGS) {
-            observed_frame_.settings_complete_ = header.length % 6 == 0 && header.length / 6 <= observed_frame_.settings_.size();
-        }
-        if (frame_observer_ != nullptr && header.length == 0) {
-            frame_observer_(observer_context_, observed_frame_);
+        if (frame_observer_ != nullptr) {
+            observed_payload_offset_ = 0;
+            observed_scalar_size_ = 0;
+            observed_headers_padding_ = header.type == NGHTTP2_HEADERS && (header.flags & NGHTTP2_FLAG_PADDED) != 0;
+            if (header.type == NGHTTP2_SETTINGS) {
+                observed_frame_.settings_complete_ = header.length % 6 == 0 && header.length / 6 <= observed_frame_.settings_.size();
+            }
+            observe_inbound_payload_ = header.length != 0;
+            if (!observe_inbound_payload_) {
+                frame_observer_(observer_context_, observed_frame_);
+            }
         }
     }
     if (non_progress_frame_header(header, peer_settings_.has_value())) {
@@ -593,29 +663,12 @@ int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
             if (role_ == http_connection_role::server && (header.stream_id & 1) != 0) {
                 highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, static_cast<std::uint32_t>(header.stream_id));
             }
-            [[fallthrough]];
-        case NGHTTP2_PUSH_PROMISE:
-            header_block_bytes_ = 0;
-            [[fallthrough]];
-        case NGHTTP2_CONTINUATION: {
-            const auto max_encoded_header_block_bytes = std::uint64_t{4} * local_settings_.max_header_list_size_;
-            if (header_block_bytes_ > max_encoded_header_block_bytes || header.length > max_encoded_header_block_bytes - header_block_bytes_) {
-                // A partial block cannot be skipped without desynchronizing the
-                // connection-wide HPACK state (RFC 9113 §4.3).
-                fail_connection(http2_error_code::compression_error);
-                return NGHTTP2_ERR_CALLBACK_FAILURE;
-            }
-            header_block_bytes_ += header.length;
-            header_block_in_progress_ = (header.flags & NGHTTP2_FLAG_END_HEADERS) == 0;
             break;
-        }
         case static_cast<std::uint8_t>(http2_frame_type::alternative_service):
         case static_cast<std::uint8_t>(http2_frame_type::origin):
-            header_block_in_progress_ = false;
             extension_payload_.clear();
             break;
         default:
-            header_block_in_progress_ = false;
             break;
     }
     return 0;
@@ -653,7 +706,6 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
         }
         case NGHTTP2_HEADERS:
         case NGHTTP2_PUSH_PROMISE:
-            header_block_in_progress_ = false;
             finish_header_block(frame);
             break;
         case NGHTTP2_RST_STREAM:
@@ -974,9 +1026,7 @@ int http2_engine::on_frame_send(const nghttp2_frame& frame) {
     // A GOAWAY carrying an error is nghttp2's own connection error (or ours,
     // already recorded); graceful drain GOAWAYs carry NO_ERROR.
     if (frame.hd.type == NGHTTP2_GOAWAY && frame.goaway.error_code != NGHTTP2_NO_ERROR && local_connection_state_.fatal_failure() == nullptr) {
-        header_block_in_progress_ = false;
-        header_block_.reset();
-        push_scratch_.reset();
+        discard_inbound_header_block();
         local_connection_state_.fail(static_cast<http2_error_code>(frame.goaway.error_code));
     } else if (frame.hd.type == NGHTTP2_DATA && (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
         const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);

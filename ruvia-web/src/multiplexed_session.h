@@ -702,9 +702,8 @@ public:
     }
     const multiplexed_request_body_queue& body_queue() const&& = delete;
 
-    // The inbound budget is exhausted: the content no handler was given goes
-    // back to it and every credit returns. What a handler borrows stays -- a
-    // dispatched buffered body, the reader's last chunk.
+    // The failed stream will not deliver any more content. Preserve what a
+    // handler already borrows (a buffered body or the reader's last chunk).
     void discard_unread_body() noexcept {
         if (!dispatched()) {
             inbound_discard(buffered_body_, buffered_reservation_);
@@ -1309,9 +1308,9 @@ void store_multiplexed_request_body_chunk(multiplexed_request_stream_state& stre
         // woken for it.
         auto credit = std::move(chunk_credit);
         status = stream.store_body(bytes, std::move(credit), total_limit, backlog_limit);
-        if (status == multiplexed_body_store_status::buffer_limit) {
-            stream.discard_unread_body();
-        }
+    }
+    if (status != multiplexed_body_store_status::stored) {
+        stream.discard_unread_body();
     }
     if (status == multiplexed_body_store_status::backlog_overflow) {
         reset_stream(true);
@@ -1343,8 +1342,14 @@ void store_multiplexed_request_body_chunk(multiplexed_request_stream_state& stre
 // budget overflow, so `cancel_stream() noexcept` resets the stream as
 // cancelled rather than truncating the byte stream.
 template <typename cancel_type>
-void store_multiplexed_tunnel_bytes(multiplexed_request_stream_state& stream, std::string_view bytes, http_received_data_credit&& credit, std::size_t backlog_limit, cancel_type&& cancel_stream) {
-    if (stream.body_queue().enqueue_bounded(bytes, std::move(credit), backlog_limit) != multiplexed_body_store_status::stored) {
+void store_multiplexed_tunnel_bytes(multiplexed_request_stream_state& stream, std::string_view bytes, http_received_data_credit&& chunk_credit, std::size_t backlog_limit, cancel_type&& cancel_stream) {
+    auto status = multiplexed_body_store_status::stored;
+    {
+        auto credit = std::move(chunk_credit);
+        status = stream.body_queue().enqueue_bounded(bytes, std::move(credit), backlog_limit);
+    }
+    if (status != multiplexed_body_store_status::stored) {
+        stream.discard_unread_body();
         cancel_stream();
     } else if (auto* signal = stream.signal()) {
         signal->wake();

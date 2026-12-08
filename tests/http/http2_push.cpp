@@ -248,8 +248,16 @@ TEST(Ruvia, http2_parent_reset_cancels_fragmented_push_and_keeps_hpack_state) {
             EXPECT_EQ(static_cast<unsigned char>(cancel.back()), static_cast<unsigned char>(ruvia::http2_error_code::cancel));
         }
         EXPECT_TRUE(!client.wants_write());
+        EXPECT_TRUE(client.header_block_in_progress());
         const auto promise_end = make_frame(ruvia::http2_frame_type::continuation, 4, parent_id, std::string_view(block).substr(split));
-        EXPECT_TRUE(client.feed(promise_end) == ruvia::http2_feed_status::accepted);
+        if (split != block.size()) {
+            const std::string_view ending(promise_end);
+            EXPECT_EQ(client.feed(ending.substr(0, ruvia::http2_frame_header_bytes)), ruvia::http2_feed_status::accepted);
+            EXPECT_TRUE(client.header_block_in_progress());
+            EXPECT_EQ(client.feed(ending.substr(ruvia::http2_frame_header_bytes)), ruvia::http2_feed_status::accepted);
+        } else {
+            EXPECT_EQ(client.feed(promise_end), ruvia::http2_feed_status::accepted);
+        }
         EXPECT_TRUE(!client.header_block_in_progress());
         EXPECT_TRUE(!client.next_event());
         const std::string pushed_block(1, static_cast<char>(0x88));

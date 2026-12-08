@@ -64,6 +64,12 @@ ruvia::task<void> join_failed_child(const ruvia::worker_ref& worker, std::shared
     co_await children.join();
 }
 
+ruvia::task<void> abandon_settled_result(ruvia::worker_ref worker, ruvia::root_task<void> settled) {
+    EXPECT_FALSE(worker.accepting());
+    const auto abandoned = std::move(settled);
+    co_return;
+}
+
 ruvia::task<void> verify_join_releases_observed_failure(ruvia::worker_ref worker_value) {
     ruvia::task_scope scope(worker_value);
     auto payload = std::make_shared<int>(27);
@@ -780,10 +786,8 @@ TEST(Ruvia, task_scope_settled_failure_reaches_pool_join_during_stop) {
     ASSERT_TRUE(loop.worker().accepting());
 
     // Keep the settled exception owned until join has closed admission.
-    const auto abandon_on_stop = loop.on_stop([worker = loop.worker(), settled = std::move(root)]() mutable -> ruvia::task<void> {
-        EXPECT_FALSE(worker.accepting());
-        const auto abandoned = std::move(settled);
-        co_return;
+    const auto abandon_on_stop = loop.on_stop([worker = loop.worker(), settled = std::move(root)]() mutable {
+        return ruvia::test::task_scope_tests::abandon_settled_result(worker, std::move(settled));
     });
     ASSERT_TRUE(abandon_on_stop.registered());
     try {

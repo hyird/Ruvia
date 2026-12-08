@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.28)
 project(ruvia_allocator_consumer LANGUAGES CXX)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 find_package(ruvia CONFIG REQUIRED COMPONENTS core)
 
 # Selecting the wrong installed backend must fail at link time, even when

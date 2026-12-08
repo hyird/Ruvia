@@ -1155,6 +1155,7 @@ public:
     [[nodiscard]] mutable_byte_view mutable_bytes() & noexcept RUVIA_LIFETIMEBOUND;
     mutable_byte_view mutable_bytes() && = delete;
     [[nodiscard]] std::size_t capacity() const noexcept;
+    [[nodiscard]] std::size_t capacity_after_write(std::size_t bytes) const;
 
     [[nodiscard]] std::span<char> prepare(std::size_t bytes) & RUVIA_LIFETIMEBOUND;
     std::span<char> prepare(std::size_t) && = delete;
@@ -1182,9 +1183,10 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | 默认构造 | 空，无存储。 |
-| 移动构造 | 接管存储与窗口，源对象变为无存储的空缓冲；不分配。复制与移动赋值均 `= delete`。 |
+| 移动构造 / 移动赋值 | 接管存储与窗口，源对象变为无存储的空缓冲；不分配。移动赋值释放目标原有存储并使其借用失效；自移动无操作。不可复制。 |
 | `data()` / `view()` / `size()` / `empty()` | 可读字节。 |
 | `capacity()` | 不重分配可容纳的字节数，含可读字节。 |
+| `capacity_after_write(bytes)` | 预测 `prepare(bytes)` 或追加同样字节数后的容量；不移动数据、不分配、不使借用失效。超出可寻址范围时抛 `std::length_error`。 |
 | `prepare(bytes)` | 返回恰好 `bytes` 个未初始化的可写字节，位于可读字节之后。已消费前缀覆盖存活字节且能腾出空间时先压缩，否则按几何级数增长以摊销小块读写。大小超出可寻址范围时抛 `std::length_error`；分配失败抛 `std::bad_alloc`，原窗口与已借用字节保留，可在恢复资源后重试。 |
 | `prepare_spare()` | 返回当前可写尾部而不增长；仅当尾部为空且已消费前缀覆盖存活字节时回收前缀。即使 `capacity() > size()` 也可能返回空 span：需要空间的读取方须先 `prepare(n)`，并按实际 span 长度读取。 |
 | `commit(bytes)` | 把可写空间的前 `bytes` 字节（调用方已写入）并入可读窗口；超过已准备空间时抛 `std::length_error` 且不改变状态。 |
@@ -5820,7 +5822,7 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| 构造函数 | 固定源站的方案与主机；IPv6 主机按地址值比较，不区分等价拼写。`http_origin_view` 重载取其 `scheme()` 与 `host()` |
+| 构造函数 | 固定源站的方案与主机；IPv6 主机按地址值比较，不区分等价拼写。方案不是 `http` / `https` 或主机非法时抛出 `std::invalid_argument`。`http_origin_view` 重载取其 `scheme()` 与 `host()` |
 | `set_cookie(name, value)` | 追加或覆盖一个应用配置的 Cookie：路径 `/`、host-only、非 `Secure`、永不过期；名称或值非法时抛出 `std::invalid_argument`。不受 `max_cookies_` / `max_cookie_bytes_` 拒绝，但其字节计入 `storage_bytes()`。配置 Cookie 不会被接收的同名 Cookie 替换，且总会发送（与 `include_received` 无关） |
 | `apply_set_cookie(target, value, now)` | 吸收一个 `Set-Cookie` 值。先淘汰已过期条目；再以 `parse_set_cookie()` 解析；以下情形拒绝并返回 `false`：解析失败、非 `https` 源站收到 `Secure`、`Domain` 与主机不域匹配、`SameSite=None` 或 `Partitioned` 缺少 `Secure`、名称前缀约束不满足、新增或替换后超出容量。返回 `true` 表示已存储、已替换或已按删除处理 |
 | `apply_response_cookies(target, headers, now)` | 对首部块中每个 `Set-Cookie` 行（大小写不敏感）执行与 `apply_set_cookie` 相同的处理，被拒绝的行静默忽略 |
@@ -8380,7 +8382,7 @@ public:
 | `server(options)` / `client(options)` | 创建对应角色的连接并排队本端前言/SETTINGS。`server()` 在 `enable_push_` 或 `receive_origin_advertisements_` 为真时抛 `std::invalid_argument`；两者在 `max_non_progress_frames_ == 0` 时抛 `std::invalid_argument` |
 | `role()` | 连接角色 |
 | `peer_settings()` | 收到对端首个 SETTINGS 之前为 `std::nullopt`；之后为当前生效值，每个后续 SETTINGS 刷新。服务端忽略收到的 `SETTINGS_ENABLE_CONNECT_PROTOCOL` 0 或 1（RFC 8441 §3：对服务端“没有任何影响”）。右值连接上被删除 |
-| `header_block_in_progress()` | CONTINUATION 序列未完成时为真；供传输层超时决策的只读观察 |
+| `header_block_in_progress()` | 线路上的首部块尚未收齐时为真，含首片负载未收齐或解码字段被丢弃；供传输层超时决策 |
 | `received_stream_progress()` | 单调计数推进流的接收步骤：完整字段块、DATA 内容分片、END_STREAM。所有者只在其变化时续期入站无活动时钟，使非推进帧无法让空闲连接保持打开；`ruvia-web` 的续期规则见 [ruvia-web](ruvia-web.md) |
 
 输入、事件与输出：
@@ -8458,7 +8460,7 @@ DATA 提交（双角色）：
 - **出站 HPACK**：复用连接唯一的 `nghttp2` 编码器，动态表容量取 `4096` 字节与对端 `SETTINGS_HEADER_TABLE_SIZE` 的较小值；对端扩大设置不会突破本端上限。
 - **压缩内存**：表容量按 RFC 7541 §4.1 的条目大小计算，不含库元数据；压缩状态不跨连接共享。
 - **凭据保护**：`authorization`、`proxy-authorization`、`cookie`、`set-cookie` 以 never-indexed 发送，不进入出站动态表。
-- **入站同步**：字段被判定非法时以流错误复位该流，`nghttp2` 继续解码剩余字段块以保持动态表同步；HPACK 解码失败是 `COMPRESSION_ERROR` 连接错误。
+- **入站同步**：字段被判定非法时以流错误复位该流，继续解码剩余字段块以保持动态表同步。每个字段块的帧载荷（含填充等附加字段）合计不得超过 `max_header_list_size_` 的 4 倍，即使解码字段被丢弃也计入；超限或 HPACK 解码失败是 `COMPRESSION_ERROR` 连接错误。
 - 接收字段文本增长时先为整个名/值对预留空间再复制；请求字段容量包含合成的 `Host` 与合并的 `Cookie`。无法放入公开请求视图的首部在发布前复位其流。
 - 1xx 信息头不结束接收半边，没有固定数量上限，每个字段节受解码上限约束；收到的 1xx 字段作为有序元数据保留，`Content-Length` 与 `Trailer` 不为临时或最终响应分帧；1xx 上的 END_STREAM 为畸形。
 - 收到的 `Trailer` 声明在请求与响应中都是不透明元数据，不授权被禁止的实际 Trailer 字段，也不选择消息分帧。
