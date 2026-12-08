@@ -246,10 +246,10 @@ private:
 
 class websocket_session_core::write_guard_type final {
 public:
-    explicit write_guard_type(websocket_session_core& connection, write_claim_type claim = write_claim_type::acquire, bool restart_pong = true) :
+    explicit write_guard_type(websocket_session_core& connection, write_boundary boundary) :
         connection_(connection),
-        restart_pong_(restart_pong) {
-        if (claim == write_claim_type::acquire) {
+        pong_window_(boundary == write_boundary::reader_poll ? pong_window_policy::preserve : pong_window_policy::restart) {
+        if (boundary != write_boundary::heartbeat_handoff) {
             if (connection_.write_lane_.write_in_progress()) {
                 throw std::logic_error("concurrent websocket writes are not supported");
             }
@@ -260,11 +260,11 @@ public:
     }
 
     void note_write() noexcept {
-        restart_pong_ = true;
+        pong_window_ = pong_window_policy::restart;
     }
 
     ~write_guard_type() {
-        connection_.finish_write(restart_pong_);
+        connection_.finish_write(pong_window_);
     }
 
     write_guard_type(const write_guard_type&) = delete;
@@ -272,7 +272,7 @@ public:
 
 private:
     websocket_session_core& connection_;
-    bool restart_pong_{true};
+    pong_window_policy pong_window_;
 };
 
 class websocket_session_core::write_operation_lease_type final {
@@ -339,7 +339,7 @@ public:
 
     ~borrowed_frame_guard_type() {
         if (connection_ != nullptr) {
-            connection_->abort_transport(websocket_termination::aborted);
+            connection_->abort_transport(websocket_termination::aborted, transport_abort_mode::follow_protocol);
         }
     }
 
@@ -450,7 +450,7 @@ void websocket_session_core::arm_liveness_timer() noexcept {
             arm_liveness_timer();
         });
     } catch (...) {
-        abort_transport(websocket_termination::aborted);
+        abort_transport(websocket_termination::aborted, transport_abort_mode::follow_protocol);
     }
 }
 
@@ -517,7 +517,7 @@ void websocket_session_core::abort() noexcept {
     if (!worker_.is_current()) {
         std::terminate();
     }
-    abort_transport(websocket_termination::aborted);
+    abort_transport(websocket_termination::aborted, transport_abort_mode::follow_protocol);
 }
 
 bool websocket_session_core::liveness_active() const noexcept {
@@ -533,9 +533,9 @@ void websocket_session_core::resume_pong_window_on_read_start() noexcept {
     }
 }
 
-void websocket_session_core::finish_write(bool restart_pong) noexcept {
+void websocket_session_core::finish_write(pong_window_policy pong_window) noexcept {
     write_lane_.release();
-    if (restart_pong && std::holds_alternative<websocket_awaiting_pong>(liveness_state_)) {
+    if (pong_window == pong_window_policy::restart && std::holds_alternative<websocket_awaiting_pong>(liveness_state_)) {
         restart_websocket_pong_window(liveness_state_, steady_stamp_ms());
     }
     write_lane_.notify();
@@ -548,7 +548,7 @@ void websocket_session_core::heartbeat_tick(std::int64_t now) noexcept {
         const auto& idle = lifecycle_options_.idle_timeout_;
         const bool idle_lapsed = idle.has_value() && observation != websocket_pong_observation::write_in_progress && now - last_transfer_ms_ >= idle->value().count();
         if (idle_lapsed || (message_deadline_ms_.has_value() && now >= *message_deadline_ms_)) {
-            abort_transport(websocket_termination::timeout, true);
+            abort_transport(websocket_termination::timeout, transport_abort_mode::force);
             return;
         }
     }
@@ -560,7 +560,7 @@ void websocket_session_core::heartbeat_tick(std::int64_t now) noexcept {
             return;
         case websocket_liveness_decision::abort_transport:
             // A heartbeat or close timeout closes the connection.
-            abort_transport(mode == websocket_liveness_mode::awaiting_peer_eof ? protocol_.termination() : websocket_termination::timeout, true);
+            abort_transport(mode == websocket_liveness_mode::awaiting_peer_eof ? protocol_.termination() : websocket_termination::timeout, transport_abort_mode::force);
             return;
         case websocket_liveness_decision::send_ping:
             break;
@@ -576,7 +576,7 @@ void websocket_session_core::heartbeat_tick(std::int64_t now) noexcept {
     try {
         background_tasks_.spawn(write_heartbeat_ping());
     } catch (...) {
-        finish_write();
+        finish_write(pong_window_policy::restart);
         fail_background(std::current_exception());
         return;
     }
@@ -609,7 +609,7 @@ void websocket_session_core::pause_message_clock() noexcept {
 }
 
 task<void> websocket_session_core::write_heartbeat_ping() {
-    write_guard_type write_guard(*this, write_claim_type::adopt);
+    write_guard_type write_guard(*this, write_boundary::heartbeat_handoff);
     try {
         const auto* sending = std::get_if<websocket_sending_ping>(&liveness_state_);
         if (sending == nullptr) {
@@ -633,7 +633,7 @@ task<void> websocket_session_core::write_heartbeat_ping() {
 }
 
 void websocket_session_core::fail_background(std::exception_ptr failure) noexcept {
-    abort_transport(websocket_termination::aborted);
+    abort_transport(websocket_termination::aborted, transport_abort_mode::follow_protocol);
     if (background_failure_ == nullptr) {
         background_failure_ = std::move(failure);
     }
@@ -661,7 +661,7 @@ void websocket_session_core::interrupt(operation_lane lane, operation_interrupt 
         return;
     }
     write_interrupt_ = reason;
-    abort_transport(reason == operation_interrupt::timed_out ? websocket_termination::timeout : websocket_termination::aborted, true);
+    abort_transport(reason == operation_interrupt::timed_out ? websocket_termination::timeout : websocket_termination::aborted, transport_abort_mode::force);
 }
 
 void websocket_session_core::throw_if_read_interrupted() const {
@@ -707,20 +707,23 @@ task<std::optional<websocket_message>> websocket_session_core::read(operation_op
                     if (write_lane_.write_in_progress()) {
                         co_await write_lane_.wait_for_idle(true, check_interrupt);
                     }
-                    write_guard_type write_guard(*this, write_claim_type::acquire, false);
+                    write_guard_type write_guard(*this, write_boundary::reader_poll);
                     if (auto polled = protocol_.next_event()) {
                         event.emplace(std::move(*polled));
                     }
                     track_message_completion();
                     if (event.has_value()) {
-                        if (event->ping() != nullptr) {
-                            write_guard.note_write();
-                            co_await flush_protocol_output_now();
-                        } else if (event->close() != nullptr || event->protocol_error() != nullptr || event->transport_end() != nullptr) {
-                            if (const auto* close_event = event->close()) {
+                        const auto* close_event = event->close();
+                        const bool ending = close_event != nullptr || event->protocol_error() != nullptr || event->transport_end() != nullptr;
+                        if (ending) {
+                            if (close_event != nullptr) {
                                 record_peer_close(*close_event);
+                                liveness_state_ = websocket_awaiting_peer_close{steady_stamp_ms()};
+                            } else {
+                                liveness_state_ = websocket_liveness_idle{};
                             }
-                            liveness_state_ = event->close() != nullptr ? websocket_liveness_state_type(websocket_awaiting_peer_close{steady_stamp_ms()}) : websocket_liveness_state_type(websocket_liveness_idle{});
+                        }
+                        if (ending || event->ping() != nullptr) {
                             write_guard.note_write();
                             co_await flush_protocol_output_now();
                         }
@@ -734,7 +737,7 @@ task<std::optional<websocket_message>> websocket_session_core::read(operation_op
                         if (write_lane_.write_in_progress()) {
                             co_await write_lane_.wait_for_idle(true, check_interrupt);
                         }
-                        write_guard_type write_guard(*this);
+                        write_guard_type write_guard(*this, write_boundary::writer);
                         protocol_.notify_transport_eof();
                         co_await flush_protocol_output_now();
                         close_stream();
@@ -770,12 +773,12 @@ task<std::optional<websocket_message>> websocket_session_core::read(operation_op
             }
         } catch (const websocket_interruption&) {
             if (!read_interrupt_.has_value()) {
-                abort_transport(websocket_termination::aborted, true);
+                abort_transport(websocket_termination::aborted, transport_abort_mode::force);
                 throw;
             }
             interrupted = read_interrupt_;
         } catch (...) {
-            abort_transport(websocket_termination::aborted, true);
+            abort_transport(websocket_termination::aborted, transport_abort_mode::force);
             throw;
         }
     }
@@ -804,7 +807,7 @@ task<bool> websocket_session_core::read_more() {
             co_return more;
         } catch (const inbound_transport_error&) {
             if (protocol_.liveness_mode() != websocket_liveness_mode::inactive) {
-                abort_transport(websocket_termination::io_error, true);
+                abort_transport(websocket_termination::io_error, transport_abort_mode::force);
                 throw;
             }
         }
@@ -858,7 +861,7 @@ task<bool> websocket_session_core::read_more() {
         if (read_interrupt_.has_value() && ec == asio::error::operation_aborted) {
             throw_interrupted(*read_interrupt_, "websocket read");
         }
-        abort_transport(websocket_termination::io_error, true);
+        abort_transport(websocket_termination::io_error, transport_abort_mode::force);
         throw inbound_transport_error(ec, "failed to read websocket bytes");
     }
     buffer_.commit(bytes_read);
@@ -888,7 +891,7 @@ task<void> websocket_session_core::write_owned(websocket_opcode opcode, std::str
             if (write_lane_.blocked_for_writer()) {
                 co_await write_lane_.wait_for_idle(false, duplex_read_check{this, &throw_if_write_interrupted_thunk});
             }
-            write_guard_type write_guard(*this);
+            write_guard_type write_guard(*this, write_boundary::writer);
             // The caller keeps the payload alive until this write completes, so an
             // uncompressed frame is gathered from it instead of being copied.
             borrowed_frame_guard_type borrowed_frame(*this, opcode, payload_value, compress, extent);
@@ -926,7 +929,7 @@ task<void> websocket_session_core::close(websocket_close_code code, std::string 
             }
             bool flush_output = false;
             {
-                write_guard_type write_guard(*this);
+                write_guard_type write_guard(*this, write_boundary::writer);
                 switch (protocol_.submit_close(code, reason)) {
                     case websocket_close_submit_status::accepted:
                         // The deadline covers the Close write too: a peer that stops
@@ -1000,7 +1003,7 @@ task<void> websocket_session_core::detach_and_drain_writes() {
     // part of the same structured drain. Force a transport abort when active
     // I/O remains even if the protocol already committed its normal close.
     const bool has_active_io = reading_ || write_lane_.write_in_progress();
-    abort_transport(websocket_termination::aborted, has_active_io);
+    abort_transport(websocket_termination::aborted, has_active_io ? transport_abort_mode::force : transport_abort_mode::follow_protocol);
     while (has_operations_to_drain()) {
         if (reading_) {
             co_await reader_done_signal_.wait();
@@ -1047,7 +1050,7 @@ task<void> websocket_session_core::flush_protocol_output_now() {
         websocket_termination cause_{websocket_termination::aborted};
         ~flush_abort_guard() noexcept {
             if (connection_ != nullptr) {
-                connection_->abort_transport(cause_, true);
+                connection_->abort_transport(cause_, transport_abort_mode::force);
             }
         }
     } guard{this};
@@ -1108,10 +1111,10 @@ task<void> websocket_session_core::flush_protocol_output_now() {
     }
 }
 
-void websocket_session_core::abort_transport(websocket_termination cause, bool force_transport) noexcept {
+void websocket_session_core::abort_transport(websocket_termination cause, transport_abort_mode mode) noexcept {
     liveness_state_ = websocket_liveness_idle{};
     const auto disposition = protocol_.abort(cause);
-    if (force_transport || disposition == websocket_abort_disposition::abort_transport) {
+    if (mode == transport_abort_mode::force || disposition == websocket_abort_disposition::abort_transport) {
         close_stream();
         notify_write_idle();
     }

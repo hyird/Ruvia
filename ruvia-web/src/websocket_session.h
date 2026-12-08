@@ -284,9 +284,20 @@ public:
     }
 
 private:
-    enum class write_claim_type : std::uint8_t {
-        acquire,
-        adopt,
+    enum class write_boundary : std::uint8_t {
+        writer,
+        reader_poll,
+        heartbeat_handoff,
+    };
+
+    enum class pong_window_policy : std::uint8_t {
+        preserve,
+        restart,
+    };
+
+    enum class transport_abort_mode : std::uint8_t {
+        follow_protocol,
+        force,
     };
 
     enum class operation_lane : std::uint8_t {
@@ -318,7 +329,7 @@ private:
     void arm_liveness_timer() noexcept;
     void touch_activity() noexcept;
     [[nodiscard]] std::int64_t last_active_ms() const noexcept;
-    void finish_write(bool restart_pong = true) noexcept;
+    void finish_write(pong_window_policy pong_window) noexcept;
     void resume_pong_window_on_read_start() noexcept;
     void track_message_completion() noexcept;
     void resume_message_clock() noexcept;
@@ -334,7 +345,7 @@ private:
     void throw_if_write_interrupted() const;
     [[noreturn]] static void throw_interrupted(operation_interrupt reason, const char* operation_name);
     void close_stream() noexcept;
-    void abort_transport(websocket_termination cause, bool force_transport = false) noexcept;
+    void abort_transport(websocket_termination cause, transport_abort_mode mode) noexcept;
     void fail_background(std::exception_ptr failure) noexcept;
     void record_peer_close(const websocket_close_event& close_event) noexcept {
         peer_close_.record(close_event);

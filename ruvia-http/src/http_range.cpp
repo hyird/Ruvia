@@ -45,8 +45,16 @@ void write_multipart_range_type(std::string& output, std::string_view boundary) 
     }
 }
 
+[[nodiscard]] bool range_within_representation(http_byte_range range, std::uint64_t representation_length) noexcept {
+    return range.length_ != 0 && range.offset_ < representation_length && range.length_ <= representation_length - range.offset_;
+}
+
 [[nodiscard]] bool valid_range_media_type(std::string_view media_type) noexcept {
     return media_type.empty() || is_valid_http_content_type_field_value(media_type);
+}
+
+[[nodiscard]] bool valid_multipart_range_fields(std::string_view media_type, std::string_view boundary) noexcept {
+    return valid_range_media_type(media_type) && multipart_boundary::try_parse(boundary).has_value();
 }
 
 void append_range_part_head(std::string& output, std::string_view boundary, std::string_view media_type, http_byte_range range, std::uint64_t representation_length) {
@@ -84,12 +92,6 @@ struct multipart_range_size final {
         metadata_ += part_metadata;
         total_ += part_metadata + range.length_;
         return true;
-    }
-
-    [[nodiscard]] bool add_all(std::span<const http_byte_range> ranges) noexcept {
-        return std::ranges::all_of(ranges, [&](http_byte_range range) {
-            return add(range);
-        });
     }
 
     std::uint64_t metadata_;
@@ -163,14 +165,14 @@ http_multipart_byte_range_plan::storage::storage(std::size_t segment_count) :
 
 http_multipart_byte_range_plan make_http_multipart_byte_range_plan(const http_byte_range_set& ranges, http_content_length representation_length_value, std::string_view media_type, std::string_view boundary) {
     const auto representation_length = representation_length_value.value();
-    if (ranges.ignored() || ranges.unsatisfiable() || ranges.size() < 2 || representation_length == 0 || !valid_range_media_type(media_type) || !multipart_boundary::try_parse(boundary).has_value()) {
+    if (ranges.ignored() || ranges.size() < 2 || representation_length == 0 || !valid_multipart_range_fields(media_type, boundary)) {
         throw std::invalid_argument("invalid multipart byte-range plan input");
     }
 
+    const auto parts = ranges.ranges();
     multipart_range_size size(boundary.size(), representation_length, media_type.size());
-    for (std::size_t index = 0; index < ranges.size(); ++index) {
-        const auto range = ranges[index];
-        if (range.length_ == 0 || range.offset_ > representation_length || range.length_ > representation_length - range.offset_) {
+    for (const auto& range : parts) {
+        if (!range_within_representation(range, representation_length)) {
             throw std::invalid_argument("multipart range is outside the representation");
         }
         if (!size.add(range)) {
@@ -197,8 +199,7 @@ http_multipart_byte_range_plan make_http_multipart_byte_range_plan(const http_by
         metadata_offset = end;
     };
 
-    for (std::size_t index = 0; index < ranges.size(); ++index) {
-        const auto range = ranges[index];
+    for (const auto& range : parts) {
         append_range_part_head(metadata, boundary, media_type, range, representation_length);
         record_metadata();
 
@@ -388,20 +389,21 @@ std::optional<std::uint64_t> compute_http_byte_range_content_length(std::span<co
     if (ranges.empty() || representation_length == 0) {
         return std::nullopt;
     }
-    for (const auto& range : ranges) {
-        if (range.length_ == 0 || range.offset_ > representation_length || range.length_ > representation_length - range.offset_) {
+    if (ranges.size() == 1) {
+        const auto& range = ranges.front();
+        if (!range_within_representation(range, representation_length)) {
             return std::nullopt;
         }
+        return range.length_;
     }
-    if (ranges.size() == 1) {
-        return ranges.front().length_;
-    }
-    if (!valid_range_media_type(media_type) || !multipart_boundary::try_parse(boundary).has_value()) {
+    if (!valid_multipart_range_fields(media_type, boundary)) {
         return std::nullopt;
     }
     multipart_range_size size(boundary.size(), representation_length, media_type.size());
-    if (!size.add_all(ranges)) {
-        return std::nullopt;
+    for (const auto& range : ranges) {
+        if (!range_within_representation(range, representation_length) || !size.add(range)) {
+            return std::nullopt;
+        }
     }
     return size.total_;
 }
@@ -462,19 +464,18 @@ http_byte_range_slicer::http_byte_range_slicer(std::span<const http_byte_range> 
     if (ranges.empty() || representation_length_ == 0) {
         throw std::invalid_argument("HTTP byte-range slicer requires at least one range");
     }
-    for (std::size_t index = 0; index < ranges.size(); ++index) {
-        const auto range = ranges[index];
-        if (range.length_ == 0 || range.offset_ > representation_length_ || range.length_ > representation_length_ - range.offset_) {
+    std::uint64_t previous_end = 0;
+    const auto validate_range = [this, &previous_end](http_byte_range range) {
+        if (!range_within_representation(range, representation_length_)) {
             throw std::invalid_argument("HTTP byte range is outside representation");
         }
-        if (index > 0) {
-            const auto prev = ranges[index - 1];
-            if (range.offset_ < prev.offset_ + prev.length_) {
-                throw std::invalid_argument("HTTP byte-range slicer requires ascending non-overlapping ranges");
-            }
+        if (range.offset_ < previous_end) {
+            throw std::invalid_argument("HTTP byte-range slicer requires ascending non-overlapping ranges");
         }
-    }
+        previous_end = range.offset_ + range.length_;
+    };
     if (ranges.size() == 1) {
+        validate_range(ranges.front());
         if (!valid_range_media_type(media_type)) {
             throw std::invalid_argument("invalid HTTP media type for byte-range slicer");
         }
@@ -489,11 +490,18 @@ http_byte_range_slicer::http_byte_range_slicer(std::span<const http_byte_range> 
         content_length_ = single_range_.length_;
         return;
     }
-    if (!valid_range_media_type(media_type) || !multipart_boundary::try_parse(boundary).has_value()) {
+    if (!valid_multipart_range_fields(media_type, boundary)) {
+        std::ranges::for_each(ranges, validate_range);
         throw std::invalid_argument("invalid multipart media type or boundary for byte-range slicer");
     }
     multipart_range_size size(boundary.size(), representation_length_, media_type.size());
-    if (!size.add_all(ranges)) {
+    // Range errors take precedence over multipart field errors and size overflow.
+    bool fits = true;
+    for (const auto& range : ranges) {
+        validate_range(range);
+        fits = fits && size.add(range);
+    }
+    if (!fits) {
         throw std::length_error("multipart byte-range response content length overflows uint64_t");
     }
     content_length_ = size.total_;

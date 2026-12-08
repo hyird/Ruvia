@@ -317,6 +317,17 @@ TEST(RuviaHttpPublicApi, ordered_closed_ranges_beyond_the_maximum_offset_are_uns
     }
 }
 
+TEST(RuviaHttpPublicApi, range_plans_reject_slices_outside_the_representation) {
+    constexpr auto length = (std::numeric_limits<std::uint64_t>::max)();
+    constexpr std::array wrapped{ruvia::http_byte_range{.offset_ = length - 2, .length_ = 4}};
+    EXPECT_FALSE(ruvia::compute_http_byte_range_content_length(wrapped, length).has_value());
+    EXPECT_THROW((void)ruvia::http_byte_range_slicer(wrapped, length), std::invalid_argument);
+
+    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-0,18446744073709551614-", length);
+    ASSERT_EQ(ranges.size(), 2U);
+    EXPECT_THROW((void)ruvia::make_http_multipart_byte_range_plan(ranges, length - 1, "text/plain", "parts"), std::invalid_argument);
+}
+
 TEST(Ruvia, multipart_range_plan_rejects_invalid_media_type) {
     const auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-1,8-9", 10);
     bool threw = false;
