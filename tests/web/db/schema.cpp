@@ -834,6 +834,18 @@ TEST(Ruvia, db_schema_ddl_operations_and_table_options_render_for_both_drivers) 
     }
 }
 
+TEST(Ruvia, db_schema_drop_distinguishes_schema_names_from_qualified_tables) {
+    pg_schema pg;
+    pg.drop_schema("archive.events", pg_drop_behavior::cascade, true);
+    pg.drop_table("archive.events", pg_drop_behavior::restrict, true);
+
+    const auto migrations = pg.compile("drop_names");
+    ASSERT_EQ(migrations.size(), std::size_t{1});
+    const auto sql = migrations.front().sql();
+    EXPECT_NE(sql.find("DROP SCHEMA IF EXISTS \"archive.events\" CASCADE"), std::string_view::npos);
+    EXPECT_NE(sql.find("DROP TABLE IF EXISTS \"archive\".\"events\""), std::string_view::npos);
+}
+
 TEST(Ruvia, db_schema_constraints_cover_actions_deferred_not_valid_and_rejections) {
     pg_schema pg;
     pg.add_constraint("cs_child", pg_schema_constraint{.name_ = "child_fk", .kind_ = ruvia::db_constraint_kind::foreign_key, .columns_ = {"parent_id"}, .referenced_table_ = "cs_parent", .referenced_columns_ = {"id"}, .on_delete_ = ruvia::db_referential_action::set_null, .on_update_ = ruvia::db_referential_action::set_default, .deferrable_ = true, .initially_deferred_ = true, .not_valid_ = true});

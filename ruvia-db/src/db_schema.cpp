@@ -382,16 +382,46 @@ std::string begin_timescale_perform(std::string_view function, std::string_view 
     return sql;
 }
 
-std::string make_drop_object_sql(db_driver driver, std::string_view kind, std::string_view name, bool qualified, bool if_exists) {
+enum class drop_object_kind : std::uint8_t {
+    schema,
+    table,
+    type,
+    view,
+    materialized_view,
+};
+
+struct drop_object_syntax final {
+    std::string_view keyword;
+    bool qualified;
+};
+
+[[nodiscard]] drop_object_syntax drop_syntax(drop_object_kind kind) {
+    switch (kind) {
+        case drop_object_kind::schema:
+            return {.keyword = "SCHEMA", .qualified = false};
+        case drop_object_kind::table:
+            return {.keyword = "TABLE", .qualified = true};
+        case drop_object_kind::type:
+            return {.keyword = "TYPE", .qualified = true};
+        case drop_object_kind::view:
+            return {.keyword = "VIEW", .qualified = true};
+        case drop_object_kind::materialized_view:
+            return {.keyword = "MATERIALIZED VIEW", .qualified = true};
+    }
+    throw std::invalid_argument("unknown drop object kind");
+}
+
+std::string make_drop_object_sql(db_driver driver, drop_object_kind kind, std::string_view name, bool if_exists) {
+    const auto syntax = drop_syntax(kind);
     std::string sql;
     sql.reserve(48U + name.size());
     sql += "DROP ";
-    sql += kind;
+    sql += syntax.keyword;
     sql += ' ';
     if (if_exists) {
         sql += "IF EXISTS ";
     }
-    if (qualified) {
+    if (syntax.qualified) {
         append_db_qualified_identifier(sql, name, driver);
     } else {
         append_db_identifier(sql, name, driver);
@@ -587,7 +617,7 @@ void db_schema::do_create_schema(std::string_view name, bool if_not_exists) {
 }
 
 void db_schema::drop_schema(std::string_view name, bool if_exists) {
-    append(make_drop_object_sql(driver_, "SCHEMA", name, false, if_exists));
+    append(make_drop_object_sql(driver_, drop_object_kind::schema, name, if_exists));
 }
 
 void db_schema::do_create_table(const db_table_definition& table) {
@@ -619,7 +649,7 @@ void db_schema::do_create_table(const db_table_definition& table) {
 }
 
 void db_schema::drop_table(std::string_view table, bool if_exists) {
-    append(make_drop_object_sql(driver_, "TABLE", table, true, if_exists));
+    append(make_drop_object_sql(driver_, drop_object_kind::table, table, if_exists));
 }
 
 void db_schema::do_rename_table(std::string_view table, std::string_view name) {
@@ -751,7 +781,7 @@ void db_schema::do_create_view(std::string_view name, const db_query& query, boo
 }
 
 void db_schema::drop_view(std::string_view name, bool if_exists) {
-    append(make_drop_object_sql(driver_, "VIEW", name, true, if_exists));
+    append(make_drop_object_sql(driver_, drop_object_kind::view, name, if_exists));
 }
 
 void db_schema::do_execute(const db_query& query) {
@@ -874,7 +904,7 @@ void pg_schema::append_pg_constraint(std::string& sql, const pg_schema_constrain
 }
 
 void pg_schema::drop_schema(std::string_view name, pg_drop_behavior behavior, bool if_exists) {
-    auto sql = make_drop_object_sql(pg_driver, "SCHEMA", name, false, if_exists);
+    auto sql = make_drop_object_sql(pg_driver, drop_object_kind::schema, name, if_exists);
     append_drop_behavior(sql, behavior);
     detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
 }
@@ -914,7 +944,7 @@ void pg_schema::create_table(const pg_table_definition& table) {
 }
 
 void pg_schema::drop_table(std::string_view table, pg_drop_behavior behavior, bool if_exists) {
-    auto sql = make_drop_object_sql(pg_driver, "TABLE", table, true, if_exists);
+    auto sql = make_drop_object_sql(pg_driver, drop_object_kind::table, table, if_exists);
     append_drop_behavior(sql, behavior);
     detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
 }
@@ -1096,7 +1126,7 @@ void pg_schema::add_enum_value(std::string_view name, std::string_view value, bo
 }
 
 void pg_schema::drop_enum(std::string_view name, pg_drop_behavior behavior, bool if_exists) {
-    auto sql = make_drop_object_sql(pg_driver, "TYPE", name, true, if_exists);
+    auto sql = make_drop_object_sql(pg_driver, drop_object_kind::type, name, if_exists);
     append_drop_behavior(sql, behavior);
     detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
 }
@@ -1113,7 +1143,7 @@ void pg_schema::create_extension(std::string_view name, bool if_not_exists) {
 }
 
 void pg_schema::drop_view(std::string_view name, pg_drop_behavior behavior, bool if_exists) {
-    auto sql = make_drop_object_sql(pg_driver, "VIEW", name, true, if_exists);
+    auto sql = make_drop_object_sql(pg_driver, drop_object_kind::view, name, if_exists);
     append_drop_behavior(sql, behavior);
     detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
 }
@@ -1130,7 +1160,7 @@ void pg_schema::create_materialized_view(std::string_view name, const db_query& 
 }
 
 void pg_schema::drop_materialized_view(std::string_view name, pg_drop_behavior behavior, bool if_exists) {
-    auto sql = make_drop_object_sql(pg_driver, "MATERIALIZED VIEW", name, true, if_exists);
+    auto sql = make_drop_object_sql(pg_driver, drop_object_kind::materialized_view, name, if_exists);
     append_drop_behavior(sql, behavior);
     detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
 }
