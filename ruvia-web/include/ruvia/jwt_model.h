@@ -96,8 +96,7 @@ private:
 template <typename claims_type>
     requires detail::is_model<claims_type>
 [[nodiscard]] std::string sign_jwt_claims(const claims_type& custom_claims, const jwt_sign_options& options) {
-    std::string custom_members;
-    custom_members.reserve(detail::model_json_access::size_hint(custom_claims));
+    detail::json_wire_sink custom_members;
     std::vector<std::string_view> custom_names;
     detail::model::visit_serialized_fields(custom_claims, [&](const auto& slot, auto kind, bool comma) {
         using slot_type = std::remove_cvref_t<decltype(slot)>;
@@ -109,7 +108,7 @@ template <typename claims_type>
             custom_members.append(std::string_view("null"));
         }
     });
-    return detail::sign_jwt_with_custom_members(custom_members, custom_names, options);
+    return detail::sign_jwt_with_custom_members(std::move(custom_members).finish(), custom_names, options);
 }
 
 // Authenticates and verifies `options`, then parses and validates custom claims

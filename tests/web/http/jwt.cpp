@@ -1152,7 +1152,8 @@ TEST(Ruvia, jwt_typed_model_claims_sign_and_verify) {
     jwt_custom_claims_model claims;
     claims.set<"tenant_id">(tenant).set<"tier">(account_tier::enterprise).set<"quota">(5000).set<"staff">(true);
     claims.ensure<"scopes">().emplace_back("read:all");
-    claims.ensure<"scopes">().emplace_back("write:billing");
+    const std::string long_scope = "write:billing:" + std::string(1280, 'x');
+    claims.ensure<"scopes">().emplace_back(long_scope);
 
     const std::string token = ruvia::sign_jwt_claims(claims, {
                                                                  .secret_ = model_secret,
@@ -1175,7 +1176,10 @@ TEST(Ruvia, jwt_typed_model_claims_sign_and_verify) {
     EXPECT_EQ(taken.claims().get<"quota">(), 5000);
     EXPECT_TRUE(taken.claims().get<"staff">());
     ASSERT_TRUE(taken.claims().has_value<"scopes">());
-    EXPECT_EQ(taken.claims().get<"scopes">()->size(), std::size_t{2});
+    const auto& scopes = *taken.claims().get<"scopes">();
+    ASSERT_EQ(scopes.size(), std::size_t{2});
+    EXPECT_EQ(scopes[0].view(), "read:all");
+    EXPECT_EQ(scopes[1].view(), long_scope);
 
     // Reserved JWT claim names in custom_claims must be rejected at sign time.
     jwt_reserved_claim_model bad_claims;

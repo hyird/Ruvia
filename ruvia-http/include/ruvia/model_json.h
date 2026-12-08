@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -184,97 +183,12 @@ struct json_discriminator final {
 };
 
 struct model_json_access final {
-    template <typename model_type>
-    [[nodiscard]] static std::size_t size_hint(const model_type& model);
-
     template <typename model_type, typename output_type>
     static void append(output_type& output, const model_type& model);
 
     template <typename model_type, typename output_type>
     static void append_members_only(output_type& output, const model_type& model, std::optional<json_discriminator> discriminator = {});
 };
-
-template <typename value_type>
-consteval std::size_t json_fixed_scalar_size_hint() noexcept {
-    using t_type = std::remove_cvref_t<value_type>;
-    if constexpr (std::is_same_v<t_type, bool>) {
-        return 5;
-    } else if constexpr (is_model_integer<t_type>) {
-        return static_cast<std::size_t>(std::numeric_limits<t_type>::digits10) + 5;
-    } else if constexpr (is_model_floating<t_type>) {
-        return 32;
-    } else if constexpr (is_ruvia_uuid<t_type>) {
-        return 38;
-    } else if constexpr (is_ruvia_decimal<t_type>) {
-        return 34;
-    } else if constexpr (is_chrono_timestamp<t_type>) {
-        return 32;
-    } else if constexpr (is_civil_date<t_type>) {
-        return 12;
-    } else {
-        return 0;
-    }
-}
-
-template <typename value_type, bytes_encoding bin_encoding = bytes_encoding::base64>
-[[nodiscard]] std::size_t json_size_hint_value(const value_type& value) {
-    using t_type = std::remove_cvref_t<value_type>;
-    if constexpr (json_fixed_scalar_size_hint<t_type>() != 0) {
-        return json_fixed_scalar_size_hint<t_type>();
-    } else if constexpr (is_ruvia_enum<t_type>) {
-        const auto formatted = try_format_enum(value);
-        return formatted ? json_string_size_hint(*formatted) : 16;
-    } else if constexpr (is_ruvia_bytes<t_type>) {
-        if constexpr (bin_encoding == bytes_encoding::hex) {
-            return value.size() * 2 + 2;
-        } else {
-            return base64_encoded_size(value.size(), bin_encoding == bytes_encoding::base64url ? base64_padding::forbidden : base64_padding::required) + 2;
-        }
-    } else if constexpr (is_ruvia_string<t_type>) {
-        return json_string_size_hint(value.view());
-    } else if constexpr (is_model<t_type>) {
-        return model_json_access::size_hint(value);
-    } else if constexpr (is_tagged_variant<t_type>) {
-        return value.json_size_hint();
-    } else if constexpr (is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type>) {
-        return value.view().size();
-    } else if constexpr (is_ruvia_array<t_type> || is_ruvia_boxed_array<t_type>) {
-        constexpr std::size_t item_hint = [] {
-            if constexpr (is_ruvia_array<t_type>) {
-                return json_fixed_scalar_size_hint<typename t_type::value_type>();
-            } else {
-                return std::size_t{0};
-            }
-        }();
-        if constexpr (item_hint != 0) {
-            return value.empty() ? 2 : 2 + value.size() * item_hint + (value.size() - 1);
-        } else {
-            std::size_t size = 2;
-            bool first = true;
-            for (const auto& item : value) {
-                if (!first) {
-                    ++size;
-                }
-                first = false;
-                size += json_size_hint_value<typename t_type::value_type, bin_encoding>(item);
-            }
-            return size;
-        }
-    } else if constexpr (is_ruvia_map<t_type>) {
-        std::size_t size = 2;
-        bool first = true;
-        for (const auto& entry : value) {
-            if (!first) {
-                ++size;
-            }
-            first = false;
-            size += json_string_size_hint(entry.key_.view()) + 1 + json_size_hint_value(entry.value_);
-        }
-        return size;
-    } else {
-        static_assert(always_false<t_type>, "JSON output must use Ruvia model types");
-    }
-}
 
 template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::base64, typename output_type>
 void append_json_sequence(output_type& output, const sequence_type& value) {
@@ -430,17 +344,6 @@ void visit_serialized_fields(const model_type& value, visitor_type&& visitor, bo
 }
 
 }  // namespace model
-
-template <typename model_type>
-std::size_t model_json_access::size_hint(const model_type& value) {
-    std::size_t size = 2;
-    model::visit_serialized_fields(value, [&size](const auto& slot, auto kind, bool comma) {
-        using slot_type = std::remove_cvref_t<decltype(slot)>;
-        size += slot.json_member_key(comma).size();
-        size += kind == model::serialized_field_kind::value ? json_size_hint_value<typename slot_type::value_type, slot_type::binary_encoding>(*slot.value()) : 4;
-    });
-    return size;
-}
 
 template <typename model_type, typename output_type>
 void model_json_access::append_members_only(output_type& output, const model_type& value, std::optional<json_discriminator> discriminator) {
@@ -616,18 +519,10 @@ private:
     friend struct detail::variant_discriminator<tagged_variant>;
     template <typename v_type, bytes_encoding, bool, bool, typename output_type>
     friend void detail::append_json_value(output_type&, const v_type&);
-    template <typename v_type, bytes_encoding>
-    friend std::size_t detail::json_size_hint_value(const v_type&);
     template <typename v_type>
     friend std::optional<v_type> detail::parse_json_tagged_variant(std::string_view&, std::size_t, detail::model_string_storage, detail::json_parse_budget&, bool*);
 
     static constexpr auto discriminator_key_ = detail::model::make_json_member_key<discriminator_field>();
-
-    [[nodiscard]] std::size_t json_size_hint() const {
-        return visit([this](const auto& alt) {
-            return detail::model_json_access::size_hint(alt) + discriminator_key_.size() + json_string_size_hint(tag());
-        });
-    }
 
     template <typename output_type>
     void append_json(output_type& output) const {
