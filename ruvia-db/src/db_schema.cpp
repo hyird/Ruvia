@@ -228,59 +228,73 @@ void append_column_type(std::string& sql, const db_type_definition& type, const 
     detail::append_db_type_name(sql, type.data_type_, type.custom_name_, type.length_, type.precision_, type.scale_, type.array_, policy, detail::db_sql_type_usage::schema_column);
 }
 
-void append_column_core(std::string& sql, std::string_view name, const db_type_definition& type, bool nullable, bool primary_key, bool unique, pg_identity identity, const db_expr& default_value, db_generated_type generated_type, const db_expr& as_expression, const db_dialect_policy& policy) {
+struct column_render_input final {
+    std::string_view name_;
+    const db_type_definition& type_;
+    bool nullable_;
+    bool primary_key_;
+    bool unique_;
+    pg_identity identity_;
+    const db_expr& default_value_;
+    db_generated_type generated_type_;
+    const db_expr& as_expression_;
+};
+
+void append_column_core(std::string& sql, const column_render_input& column, const db_dialect_policy& policy) {
+    const auto generated_type = column.generated_type_;
     if (generated_type != db_generated_type::none && generated_type != db_generated_type::stored && generated_type != db_generated_type::virtual_) {
         throw std::invalid_argument("unsupported generated column storage mode");
     }
-    if (name.empty()) {
+    if (column.name_.empty()) {
         throw std::invalid_argument("column name is required");
     }
-    if (generated_type == db_generated_type::none && !as_expression.empty()) {
+    if (generated_type == db_generated_type::none && !column.as_expression_.empty()) {
         throw std::invalid_argument("generated column expression requires generated metadata");
     }
-    if (generated_type != db_generated_type::none && (identity != pg_identity::none || !default_value.empty())) {
+    if (generated_type != db_generated_type::none && (column.identity_ != pg_identity::none || !column.default_value_.empty())) {
         throw std::invalid_argument("generated column conflicts with identity or default");
     }
-    append_db_identifier(sql, name, policy);
+    append_db_identifier(sql, column.name_, policy);
     sql += ' ';
+    const auto& type = column.type_;
     append_column_type(sql, type, policy);
     if (generated_type != db_generated_type::none) {
-        if (as_expression.empty()) {
+        if (column.as_expression_.empty()) {
             throw std::invalid_argument("generated column expression is required");
         }
         if (generated_type == db_generated_type::virtual_ && !policy.supports_virtual_generated_columns_) {
             throw std::invalid_argument("PostgreSQL schema compilation supports stored generated columns only");
         }
-        if (!policy.generated_column_not_null_allowed_ && (!nullable || primary_key)) {
+        if (!policy.generated_column_not_null_allowed_ && (!column.nullable_ || column.primary_key_)) {
             throw std::invalid_argument("MariaDB generated columns cannot declare NOT NULL or PRIMARY KEY");
         }
         sql += " GENERATED ALWAYS AS (";
-        append_required_expression(sql, as_expression, policy.driver_);
+        append_required_expression(sql, column.as_expression_, policy.driver_);
         sql += ')';
         sql += (generated_type == db_generated_type::stored || !policy.supports_virtual_generated_columns_) ? " STORED" : " VIRTUAL";
     }
-    if (identity != pg_identity::none) {
-        if (!default_value.empty() || nullable || type.array_ || (type.data_type_ != db_data_type::small_int && type.data_type_ != db_data_type::integer && type.data_type_ != db_data_type::big_int)) {
+    if (column.identity_ != pg_identity::none) {
+        if (!column.default_value_.empty() || column.nullable_ || type.array_ || (type.data_type_ != db_data_type::small_int && type.data_type_ != db_data_type::integer && type.data_type_ != db_data_type::big_int)) {
             throw std::invalid_argument("identity requires a non-null integer column without a default");
         }
-        if (identity == pg_identity::always) {
+        if (column.identity_ == pg_identity::always) {
             sql += " GENERATED ALWAYS AS IDENTITY";
         } else {
             sql += policy.default_identity_clause_;
         }
     }
-    if (!nullable) {
+    if (!column.nullable_) {
         sql += " NOT NULL";
     }
-    if (unique) {
+    if (column.unique_) {
         sql += " UNIQUE";
     }
-    if (primary_key) {
+    if (column.primary_key_) {
         sql += " PRIMARY KEY";
     }
-    if (!default_value.empty()) {
+    if (!column.default_value_.empty()) {
         sql += " DEFAULT ";
-        append_required_expression(sql, default_value, policy.driver_);
+        append_required_expression(sql, column.default_value_, policy.driver_);
     }
 }
 
@@ -543,8 +557,18 @@ void db_schema::append_type(std::string& sql, const db_type_definition& type) co
 }
 
 void db_schema::append_column(std::string& sql, const db_schema_column& column) const {
-    const auto identity = column.identity_ ? pg_identity::by_default : pg_identity::none;
-    append_column_core(sql, column.name_, column.type_, column.nullable_, column.primary_key_, column.unique_, identity, column.default_value_, column.generated_type_, column.as_expression_, sql_dialect_policy(driver_));
+    const column_render_input input{
+        .name_ = column.name_,
+        .type_ = column.type_,
+        .nullable_ = column.nullable_,
+        .primary_key_ = column.primary_key_,
+        .unique_ = column.unique_,
+        .identity_ = column.identity_ ? pg_identity::by_default : pg_identity::none,
+        .default_value_ = column.default_value_,
+        .generated_type_ = column.generated_type_,
+        .as_expression_ = column.as_expression_,
+    };
+    append_column_core(sql, input, sql_dialect_policy(driver_));
 }
 
 void db_schema::append_constraint(std::string& sql, const db_schema_constraint& constraint) const {
@@ -813,7 +837,18 @@ void pg_schema::append_drop_behavior(std::string& sql, pg_drop_behavior behavior
 }
 
 void pg_schema::append_pg_column(std::string& sql, const pg_schema_column& column) const {
-    append_column_core(sql, column.name_, column.type_, column.nullable_, column.primary_key_, column.unique_, column.identity_, column.default_value_, column.generated_type_, column.as_expression_, detail::postgresql_dialect_policy);
+    const column_render_input input{
+        .name_ = column.name_,
+        .type_ = column.type_,
+        .nullable_ = column.nullable_,
+        .primary_key_ = column.primary_key_,
+        .unique_ = column.unique_,
+        .identity_ = column.identity_,
+        .default_value_ = column.default_value_,
+        .generated_type_ = column.generated_type_,
+        .as_expression_ = column.as_expression_,
+    };
+    append_column_core(sql, input, detail::postgresql_dialect_policy);
 }
 
 void pg_schema::append_pg_constraint(std::string& sql, const pg_schema_constraint& constraint) const {
