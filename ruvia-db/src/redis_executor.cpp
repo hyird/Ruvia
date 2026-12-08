@@ -149,12 +149,18 @@ enum class redis_stream_read_kind : bool { read,
     throw std::invalid_argument("unsupported redis XREAD/XREADGROUP option");
 }
 
-// Classifies a raw pooled command before it is encoded. Connection-stateful
-// commands are rejected; WAIT/WAITAOF are accepted only where a barrier is
-// allowed. Returns whether the command needs the blocking pool; a blocking
-// command throws when `allow_blocking` is false. An XREAD/XREADGROUP option
-// this classifier does not know throws instead of being guessed non-blocking.
-[[nodiscard]] bool validate_redis_pooled_command(std::span<const std::string_view> args, bool allow_blocking, bool allow_barrier = false) {
+enum class redis_command_context : std::uint8_t { standalone,
+    pipeline,
+    transaction };
+
+enum class redis_command_admission : std::uint8_t { ordinary,
+    blocking_pool,
+    pipeline_barrier };
+
+// Reject connection-stateful commands and unrecognized stream read options
+// before encoding the command.
+[[nodiscard]] redis_command_admission admit_redis_pooled_command(std::span<const std::string_view> args, redis_command_context context) {
+    using enum redis_command_admission;
     if (args.empty() || args.front().empty()) {
         throw std::invalid_argument("redis command requires a command name");
     }
@@ -162,10 +168,10 @@ enum class redis_stream_read_kind : bool { read,
     // Redis barriers use the current connection's last write offset, not the
     // client's other pooled connections: https://redis.io/docs/latest/commands/wait/
     if (is_redis_token(command, "WAIT") || is_redis_token(command, "WAITAOF")) {
-        if (!allow_barrier) {
+        if (context != redis_command_context::pipeline) {
             throw std::invalid_argument("redis WAIT and WAITAOF require a non-transaction pipeline containing the writes");
         }
-        return true;
+        return pipeline_barrier;
     }
     const auto reject_stateful = [] {
         throw std::invalid_argument("stateful redis commands are not allowed through pooled command()");
@@ -230,12 +236,12 @@ enum class redis_stream_read_kind : bool { read,
             }
             break;
         default:
-            return false;
+            return ordinary;
     }
-    if (blocking && !allow_blocking) {
+    if (blocking && context != redis_command_context::standalone) {
         throw std::invalid_argument("blocking redis command is not allowed in a pipeline or transaction");
     }
-    return blocking;
+    return blocking ? blocking_pool : ordinary;
 }
 
 void require_bounded_redis_wait(const operation_options& options, const char* message) {
@@ -394,11 +400,11 @@ void redis_executor::expire_capability() noexcept {
 
 task<redis_value> redis_executor::command(std::span<const std::string_view> args) const {
     registration_.require_active();
-    const bool blocking = detail::validate_redis_pooled_command(args, true);
-    if (blocking) {
+    const auto admission = detail::admit_redis_pooled_command(args, detail::redis_command_context::standalone);
+    if (admission == detail::redis_command_admission::blocking_pool) {
         detail::require_bounded_redis_wait(bound_operation_options(operation_options_, request_stop_), "raw blocking redis command requires a stop_token or finite operation timeout");
     }
-    return registration_.attach(execute(blocking ? blocking_pool() : pool(), detail::make_owned_redis_command(args)));
+    return registration_.attach(execute(admission == detail::redis_command_admission::blocking_pool ? blocking_pool() : pool(), detail::make_owned_redis_command(args)));
 }
 
 task<redis_value> redis_executor::command_owned(std::vector<std::string>&& args) const {
@@ -546,8 +552,9 @@ void redis_batch<mode>::expire_capability() noexcept {
 template <redis_batch_mode mode>
 redis_batch<mode>& redis_batch<mode>::command(std::span<const std::string_view> args) & {
     require_ready();
-    const bool barrier = detail::validate_redis_pooled_command(args, false, mode == redis_batch_mode::pipeline);
-    if (barrier) {
+    constexpr auto context = mode == redis_batch_mode::pipeline ? detail::redis_command_context::pipeline : detail::redis_command_context::transaction;
+    const auto admission = detail::admit_redis_pooled_command(args, context);
+    if (admission == detail::redis_command_admission::pipeline_barrier) {
         detail::require_bounded_redis_wait(bound_operation_options(options_, request_stop_), "redis barrier pipeline requires a stop_token or finite operation timeout");
     }
     return append_owned(detail::make_owned_redis_command(args), {.result_type_key_ = type_key<redis_value>()});
