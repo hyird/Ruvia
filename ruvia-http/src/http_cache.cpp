@@ -55,6 +55,13 @@ namespace {
     return result_value;
 }
 
+void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<std::uint64_t>& seconds) noexcept {
+    if (!seen) {
+        seen = true;
+        seconds = parse_delta_seconds(arg);
+    }
+}
+
 [[nodiscard]] bool parse_nominated_field_list_arg(std::string_view validated_arg, auto&& add_field) noexcept {
     if (validated_arg.front() != '"') {
         return add_field(validated_arg);
@@ -117,6 +124,22 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
         const bool has_argument = eq != std::string_view::npos;
         const auto name = eq == std::string_view::npos ? token : token.substr(0, eq);
         const auto arg = eq == std::string_view::npos ? std::string_view{} : token.substr(eq + 1);
+        const auto parse_field_qualified = [this, has_argument, arg](cache_control_directive directive, cache_control_directive unqualified, cache_control::nominated_field_set& fields) noexcept {
+            if (has_argument && !is_http_token_or_quoted_string(arg)) {
+                return;
+            }
+            value_.set(directive);
+            if (value_.has(unqualified)) {
+                return;
+            }
+            const auto add_field = [&fields](std::string_view field_name) noexcept {
+                return fields.add_lowercase(field_name);
+            };
+            if (!has_argument || !parse_nominated_field_list_arg(arg, add_field)) {
+                value_.set(unqualified);
+                fields.clear();
+            }
+        };
         switch (name.size()) {
             case 6U:
                 if (!has_argument && http_ascii_equals_ignore_case(name, "public")) {
@@ -125,73 +148,32 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
                 break;
             case 7U:
                 if (http_ascii_equals_ignore_case(name, "max-age")) {
-                    if (!max_age_seen_) {
-                        max_age_seen_ = true;
-                        value_.max_age_ = parse_delta_seconds(arg);
-                    }
+                    parse_first_delta_seconds(arg, max_age_seen_, value_.max_age_);
                 } else if (http_ascii_equals_ignore_case(name, "private")) {
-                    if (!has_argument) {
-                        value_.set(cache_control_directive::private_);
-                        value_.set(cache_control_directive::private_unqualified);
-                        value_.private_fields_.clear();
-                    } else if (is_http_token_or_quoted_string(arg)) {
-                        value_.set(cache_control_directive::private_);
-                        if (!value_.is_unqualified_private()) {
-                            const bool added = parse_nominated_field_list_arg(arg, [this](std::string_view field_name) noexcept {
-                                return value_.private_fields_.add_lowercase(field_name);
-                            });
-                            if (!added) {
-                                value_.set(cache_control_directive::private_unqualified);
-                                value_.private_fields_.clear();
-                            }
-                        }
-                    }
+                    parse_field_qualified(cache_control_directive::private_, cache_control_directive::private_unqualified, value_.private_fields_);
                 }
                 break;
             case 8U:
                 if (!has_argument && http_ascii_equals_ignore_case(name, "no-store")) {
                     value_.set(cache_control_directive::no_store);
                 } else if (http_ascii_equals_ignore_case(name, "no-cache")) {
-                    if (!has_argument) {
-                        value_.set(cache_control_directive::no_cache);
-                        value_.set(cache_control_directive::no_cache_unqualified);
-                        value_.no_cache_fields_.clear();
-                    } else if (is_http_token_or_quoted_string(arg)) {
-                        value_.set(cache_control_directive::no_cache);
-                        if (!value_.is_unqualified_no_cache()) {
-                            const bool added = parse_nominated_field_list_arg(arg, [this](std::string_view field_name) noexcept {
-                                return value_.no_cache_fields_.add_lowercase(field_name);
-                            });
-                            if (!added) {
-                                value_.set(cache_control_directive::no_cache_unqualified);
-                                value_.no_cache_fields_.clear();
-                            }
-                        }
-                    }
+                    parse_field_qualified(cache_control_directive::no_cache, cache_control_directive::no_cache_unqualified, value_.no_cache_fields_);
                 } else if (http_ascii_equals_ignore_case(name, "s-maxage")) {
-                    if (!s_max_age_seen_) {
-                        s_max_age_seen_ = true;
-                        value_.s_max_age_ = parse_delta_seconds(arg);
-                    }
+                    parse_first_delta_seconds(arg, s_max_age_seen_, value_.s_max_age_);
                 }
                 break;
             case 9U:
                 if (!has_argument && http_ascii_equals_ignore_case(name, "immutable")) {
                     value_.set(cache_control_directive::immutable);
                 } else if (http_ascii_equals_ignore_case(name, "max-stale")) {
-                    if (!max_stale_seen_) {
+                    if (has_argument) {
+                        parse_first_delta_seconds(arg, max_stale_seen_, value_.max_stale_);
+                    } else if (!max_stale_seen_) {
                         max_stale_seen_ = true;
-                        if (!has_argument) {
-                            value_.set(cache_control_directive::max_stale_any);
-                        } else {
-                            value_.max_stale_ = parse_delta_seconds(arg);
-                        }
+                        value_.set(cache_control_directive::max_stale_any);
                     }
                 } else if (http_ascii_equals_ignore_case(name, "min-fresh")) {
-                    if (!min_fresh_seen_) {
-                        min_fresh_seen_ = true;
-                        value_.min_fresh_ = parse_delta_seconds(arg);
-                    }
+                    parse_first_delta_seconds(arg, min_fresh_seen_, value_.min_fresh_);
                 }
                 break;
             case 12U:
@@ -203,10 +185,7 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
                 if (!has_argument && http_ascii_equals_ignore_case(name, "only-if-cached")) {
                     value_.set(cache_control_directive::only_if_cached);
                 } else if (http_ascii_equals_ignore_case(name, "stale-if-error")) {
-                    if (!stale_if_error_seen_) {
-                        stale_if_error_seen_ = true;
-                        value_.stale_if_error_ = parse_delta_seconds(arg);
-                    }
+                    parse_first_delta_seconds(arg, stale_if_error_seen_, value_.stale_if_error_);
                 }
                 break;
             case 15U:
@@ -221,10 +200,7 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
                 break;
             case 22U:
                 if (http_ascii_equals_ignore_case(name, "stale-while-revalidate")) {
-                    if (!stale_while_revalidate_seen_) {
-                        stale_while_revalidate_seen_ = true;
-                        value_.stale_while_revalidate_ = parse_delta_seconds(arg);
-                    }
+                    parse_first_delta_seconds(arg, stale_while_revalidate_seen_, value_.stale_while_revalidate_);
                 }
                 break;
             default:
