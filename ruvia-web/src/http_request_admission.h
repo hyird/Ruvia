@@ -266,9 +266,9 @@ public:
     }
     const resolved_route* resolved() const&& = delete;
 
-    // CONNECT-UDP (RFC 9298) tunnel; meaningful for endpoint() == tunnel.
-    [[nodiscard]] bool udp_tunnel() const noexcept {
-        return udp_tunnel_;
+    // Meaningful for endpoint() == tunnel.
+    [[nodiscard]] tunnel_request_kind tunnel_kind() const noexcept {
+        return tunnel_kind_;
     }
 
     // The connection's request services after applying admission policy.
@@ -297,7 +297,7 @@ public:
         resolved_(other.resolved_),
         body_limit_(other.body_limit_),
         endpoint_(other.endpoint_),
-        udp_tunnel_(other.udp_tunnel_) {
+        tunnel_kind_(other.tunnel_kind_) {
         rebind_own_tail(other.tail_);
     }
 
@@ -310,7 +310,7 @@ public:
             resolved_ = other.resolved_;
             body_limit_ = other.body_limit_;
             endpoint_ = other.endpoint_;
-            udp_tunnel_ = other.udp_tunnel_;
+            tunnel_kind_ = other.tunnel_kind_;
         }
         return *this;
     }
@@ -322,7 +322,7 @@ public:
         resolved_(other.resolved_),
         body_limit_(other.body_limit_),
         endpoint_(other.endpoint_),
-        udp_tunnel_(other.udp_tunnel_) {
+        tunnel_kind_(other.tunnel_kind_) {
         rebind_own_tail(other.tail_);
     }
 
@@ -335,7 +335,7 @@ public:
             resolved_ = other.resolved_;
             body_limit_ = other.body_limit_;
             endpoint_ = other.endpoint_;
-            udp_tunnel_ = other.udp_tunnel_;
+            tunnel_kind_ = other.tunnel_kind_;
         }
         return *this;
     }
@@ -369,7 +369,7 @@ private:
     const resolved_route* resolved_{};
     protocol_byte_limit body_limit_{protocol_byte_limit::unlimited()};
     http_request_endpoint endpoint_{http_request_endpoint::buffered};
-    bool udp_tunnel_{false};
+    tunnel_request_kind tunnel_kind_{tunnel_request_kind::connect};
 };
 
 // Runs the admission policy once for one request. `services` are the

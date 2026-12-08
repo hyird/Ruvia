@@ -478,17 +478,15 @@ struct websocket_accept_access final {
     }
 };
 
-// `datagrams` is the route's http_tunnel_route_config::datagrams_, which
-// CONNECT-UDP (`udp`) always sets.
-[[nodiscard]] inline http_response prepare_tunnel_upgrade_response_head(context& context_value, http_protocol_version version, bool udp, bool datagrams) {
+[[nodiscard]] inline http_response prepare_tunnel_upgrade_response_head(context& context_value, http_protocol_version version, tunnel_request_kind kind, const http_tunnel_route_config& config) {
     auto head_response = context_access::streaming_head(context_value);
-    if (udp) {
+    if (kind == tunnel_request_kind::connect_udp) {
         auto negotiated = prepare_http_connect_udp_response(std::move(head_response), version);
         if (!negotiated) {
             throw std::invalid_argument("invalid CONNECT-UDP response metadata");
         }
         head_response = std::move(*negotiated);
-    } else if (datagrams && head_response.status().is_successful()) {
+    } else if (config.datagrams_ && head_response.status().is_successful()) {
         // RFC 9297 section 3.4: the route's protocol uses the Capsule Protocol,
         // so its successful response says so with exactly one ?1.
         head_response.header("Capsule-Protocol", "?1");
@@ -613,14 +611,14 @@ template <typename transport_type, typename commit_upgrade_type, typename commit
 struct tunnel_upgrade_session_operation final {
     using session_type = http_tunnel_session<transport_type>;
 
-    const http_request& request_;
+    http_protocol_version version_;
     const resolved_route& resolved_;
     const tunnel_route_endpoint& endpoint_;
     const context_services& services_;
     const http_server_options& options_;
     connection_scanner::entry& scanner_entry_;
     inbound_buffer_account& inbound_;
-    bool udp_;
+    tunnel_request_kind kind_;
     std::string_view pending_;
     commit_upgrade_type& commit_upgrade_;
     commit_websocket_type& commit_websocket_;
@@ -637,7 +635,7 @@ struct tunnel_upgrade_session_operation final {
     // Commits the upgrade head the context stages (accepted status plus
     // policy) and opens the session over the transport that head hands over.
     [[nodiscard]] task<void> establish(context& context_value) {
-        auto head_response = prepare_tunnel_upgrade_response_head(context_value, request_.protocol_version(), udp_, config_.datagrams_);
+        auto head_response = prepare_tunnel_upgrade_response_head(context_value, version_, kind_, config_);
         std::optional<transport_type> transport;
         if constexpr (requires { commit_upgrade_(context_value, head_response).operator co_await(); }) {
             transport.emplace(co_await commit_upgrade_(context_value, head_response));
@@ -657,7 +655,7 @@ struct tunnel_upgrade_session_operation final {
     }
 
     [[nodiscard]] task<std::reference_wrapper<http_tunnel>> accept_request_stream_tunnel(context& context_value, http_tunnel_route_config config) {
-        config_ = route_endpoint::validate_tunnel_config(!request_.protocol().empty() || request_.known_method() != http_known_method::connect, udp_, config);
+        config_ = route_endpoint::validate_tunnel_config(kind_, config);
         co_await establish(context_value);
         scanner_entry_.enter_long_lived();
         co_return std::ref(session_->tunnel());
@@ -721,18 +719,18 @@ struct tunnel_upgrade_session_operation final {
 };
 
 template <typename transport_type, typename commit_upgrade_type, typename commit_websocket_type>
-[[nodiscard]] task<std::optional<http_response>> execute_tunnel_upgrade_session(const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& services, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, bool udp, std::string_view pending, commit_upgrade_type commit_upgrade, commit_websocket_type commit_websocket) {
+[[nodiscard]] task<std::optional<http_response>> execute_tunnel_upgrade_session(const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& services, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, tunnel_request_kind kind, std::string_view pending, commit_upgrade_type commit_upgrade, commit_websocket_type commit_websocket) {
     using operation_type = tunnel_upgrade_session_operation<transport_type, commit_upgrade_type, commit_websocket_type>;
-    return run_http_upgrade_route<operation_type>(routes, request, resolved, services, [&, udp, pending, commit_upgrade = std::move(commit_upgrade), commit_websocket = std::move(commit_websocket)](auto& session) mutable {
+    return run_http_upgrade_route<operation_type>(routes, request, resolved, services, [&, kind, pending, commit_upgrade = std::move(commit_upgrade), commit_websocket = std::move(commit_websocket)](auto& session) mutable {
         return operation_type{
-            .request_ = request,
+            .version_ = request.protocol_version(),
             .resolved_ = resolved,
             .endpoint_ = *resolved.route().endpoint().tunnel(),
             .services_ = services,
             .options_ = options,
             .scanner_entry_ = scanner_entry,
             .inbound_ = inbound,
-            .udp_ = udp,
+            .kind_ = kind,
             .pending_ = pending,
             .commit_upgrade_ = commit_upgrade,
             .commit_websocket_ = commit_websocket,

@@ -1420,13 +1420,13 @@ template <typename writer_type, typename reset_type>
 // buffered response still to finish; none when the stream is answered -- the
 // tunnel ran, or the refusal was committed on the sink.
 template <typename transport_type, typename sink_type, typename commit_upgrade_type, typename commit_websocket_type>
-[[nodiscard]] task<std::optional<http_response>> execute_multiplexed_tunnel_endpoint(sink_type& refusal_sink, const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& dispatch_services, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, bool udp, http_response_tail& tail, commit_upgrade_type commit_upgrade, commit_websocket_type commit_websocket) {
+[[nodiscard]] task<std::optional<http_response>> execute_multiplexed_tunnel_endpoint(sink_type& refusal_sink, const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& dispatch_services, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, tunnel_request_kind kind, http_response_tail& tail, commit_upgrade_type commit_upgrade, commit_websocket_type commit_websocket) {
     auto refusal_writer = make_response_stream_writer(refusal_sink);
     auto upgrade_services = dispatch_services;
     if (is_request_stream_tunnel_route(resolved.route())) {
         upgrade_services.bind_response_stream(refusal_writer);
     }
-    auto buffered = co_await execute_tunnel_upgrade_session<transport_type>(routes, request, resolved, upgrade_services, options, scanner_entry, inbound, udp, std::string_view{}, std::move(commit_upgrade), std::move(commit_websocket));
+    auto buffered = co_await execute_tunnel_upgrade_session<transport_type>(routes, request, resolved, upgrade_services, options, scanner_entry, inbound, kind, std::string_view{}, std::move(commit_upgrade), std::move(commit_websocket));
     if (refusal_sink.committed()) {
         tail.record_access(options.access_log_, committed_response_stream_status(refusal_sink));
         co_return std::nullopt;
@@ -1620,7 +1620,7 @@ template <typename adapter_type>
                 };
                 std::optional<response_sink_type> refusal_sink;
                 adapter.emplace_response_sink(refusal_sink, request.known_method(), *options.codecs_, *admission.tail().coding_policy().selection(), options.compression_ ? &*options.compression_ : nullptr, admission.tail().cors(options));
-                auto buffered = co_await execute_multiplexed_tunnel_endpoint<tunnel_transport_type>(*refusal_sink, routes, request, *resolved, dispatch_services, options, scanner_entry, inbound_buffers, admission.udp_tunnel(), admission.tail(), commit, commit_websocket);
+                auto buffered = co_await execute_multiplexed_tunnel_endpoint<tunnel_transport_type>(*refusal_sink, routes, request, *resolved, dispatch_services, options, scanner_entry, inbound_buffers, admission.tunnel_kind(), admission.tail(), commit, commit_websocket);
                 if (!buffered) {
                     co_return;
                 }

@@ -84,17 +84,6 @@ task<http1_session_request_completion> dispatch_http_stream_body_route(http1_rou
     co_return complete_successful_http_body_route(d.scanner_entry_, d.response_, d.parsed_.connection_plan(), d.request_sequence_, request_bytes.size(), body_reader->reader());
 }
 
-// Admission already validated a CONNECT-UDP head (`udp`). HTTP/1 framing adds
-// one rule of its own: a CONNECT request cannot carry request content. A
-// successful handshake is access-logged through `tail` once its head reaches
-// the transport; a buffered answer is left to the session's ordinary tail.
-[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_tunnel_response_head_plan(const http_response& head_response, http_protocol_version version, bool udp) {
-    if (!udp) {
-        return prepare_http1_connect_response_head(head_response, version);
-    }
-    return prepare_http1_connect_udp_response_head(head_response);
-}
-
 template <typename concrete_stream_type>
 struct http1_tunnel_upgrade_commit final {
     using transport_type = http_socket_tunnel_transport<concrete_stream_type>;
@@ -102,14 +91,25 @@ struct http1_tunnel_upgrade_commit final {
     http1_route_dispatch& dispatch_;
     concrete_stream_type& concrete_stream_;
     http_response_tail& tail_;
-    bool udp_;
+    tunnel_request_kind kind_;
     std::optional<tls_tunnel_output>& tls_output_;
 
     // An HTTP/1.1 Upgrade (a request stream's accept_tunnel()) becomes the
     // 101 head; CONNECT and CONNECT-UDP keep their own heads.
     [[nodiscard]] task<transport_type> operator()(context& context_value, http_response& head_response) const {
         const auto& request = dispatch_.parsed_.request();
-        const auto plan = !udp_ && request.known_method() != http_known_method::connect ? prepare_http1_upgrade_response_head(head_response, request) : prepare_http1_tunnel_response_head_plan(head_response, request.protocol_version(), udp_);
+        const auto plan = [&] {
+            switch (kind_) {
+                case tunnel_request_kind::protocol_upgrade:
+                    return prepare_http1_upgrade_response_head(head_response, request);
+                case tunnel_request_kind::connect_udp:
+                    return prepare_http1_connect_udp_response_head(head_response);
+                case tunnel_request_kind::extended_connect:
+                case tunnel_request_kind::connect:
+                    return prepare_http1_connect_response_head(head_response, request.protocol_version());
+            }
+            std::terminate();
+        }();
         if (!plan) {
             throw make_http1_response_head_exception(plan.error());
         }
@@ -149,21 +149,22 @@ struct http1_tunnel_upgrade_commit final {
 };
 
 template <typename concrete_stream_type>
-[[nodiscard]] task<std::optional<http_response>> start_http1_tunnel_upgrade(http1_route_dispatch& d, concrete_stream_type& concrete_stream, http_response_tail& tail, const resolved_route& resolved, bool udp, std::string_view pending, std::optional<tls_tunnel_output>& tls_output) {
+[[nodiscard]] task<std::optional<http_response>> start_http1_tunnel_upgrade(http1_route_dispatch& d, concrete_stream_type& concrete_stream, http_response_tail& tail, const resolved_route& resolved, tunnel_request_kind kind, std::string_view pending, std::optional<tls_tunnel_output>& tls_output) {
     const http1_tunnel_upgrade_commit<concrete_stream_type> commit{
         .dispatch_ = d,
         .concrete_stream_ = concrete_stream,
         .tail_ = tail,
-        .udp_ = udp,
+        .kind_ = kind,
         .tls_output_ = tls_output,
     };
     auto commit_websocket = [commit](context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) {
         return commit.accept_websocket(context_value, endpoint, headers);
     };
-    return execute_tunnel_upgrade_session<http_socket_tunnel_transport<concrete_stream_type>>(d.routes_, d.parsed_.request(), resolved, d.base_route_services_, d.options_, d.scanner_entry_, d.inbound_buffers_, udp, pending, commit, std::move(commit_websocket));
+    return execute_tunnel_upgrade_session<http_socket_tunnel_transport<concrete_stream_type>>(d.routes_, d.parsed_.request(), resolved, d.base_route_services_, d.options_, d.scanner_entry_, d.inbound_buffers_, kind, pending, commit, std::move(commit_websocket));
 }
 
-[[nodiscard]] task<std::optional<http1_session_request_completion>> dispatch_http_tunnel_route(http1_route_dispatch d, http_response_tail& tail, const resolved_route& resolved, bool udp, std::string_view pending) {
+[[nodiscard]] task<std::optional<http1_session_request_completion>> dispatch_http_tunnel_route(http1_route_dispatch d, http_response_tail& tail, const resolved_route& resolved, tunnel_request_kind kind, std::string_view pending) {
+    // HTTP/1 framing adds one rule: a tunnel cannot carry request content.
     if (d.parsed_.body_plan().framing().requires_consumption()) {
         // A generated rejection does not inherit the negotiated coding promise.
         tail.disable_response_coding();
@@ -194,7 +195,7 @@ template <typename concrete_stream_type>
     std::optional<http_response> buffered;
     std::exception_ptr failure;
     try {
-        auto upgrade_task = d.stream_.is_tls() ? start_http1_tunnel_upgrade<server_tls_stream>(d, d.stream_.tls(), tail, resolved, udp, pending, tls_output) : start_http1_tunnel_upgrade<inbound_socket_stream>(d, d.stream_.plain(), tail, resolved, udp, pending, tls_output);
+        auto upgrade_task = d.stream_.is_tls() ? start_http1_tunnel_upgrade<server_tls_stream>(d, d.stream_.tls(), tail, resolved, kind, pending, tls_output) : start_http1_tunnel_upgrade<inbound_socket_stream>(d, d.stream_.plain(), tail, resolved, kind, pending, tls_output);
         buffered = co_await std::move(upgrade_task);
     } catch (...) {
         failure = std::current_exception();
@@ -403,7 +404,7 @@ using http1_unbuffered_dispatch_outcome = std::variant<http1_session_request_com
     const auto endpoint_kind = admission.endpoint();
     if (endpoint_kind == http_request_endpoint::tunnel || endpoint_kind == http_request_endpoint::websocket) {
         const auto pending = buffer_view.substr(request_head_bytes);
-        auto completion = endpoint_kind == http_request_endpoint::tunnel ? co_await dispatch_http_tunnel_route(std::move(route_dispatch), admission.tail(), *resolved, admission.udp_tunnel(), pending) : co_await dispatch_http_websocket_route(std::move(route_dispatch), admission.tail(), *resolved, pending);
+        auto completion = endpoint_kind == http_request_endpoint::tunnel ? co_await dispatch_http_tunnel_route(std::move(route_dispatch), admission.tail(), *resolved, admission.tunnel_kind(), pending) : co_await dispatch_http_websocket_route(std::move(route_dispatch), admission.tail(), *resolved, pending);
         if (!completion) {
             co_return endpoint_kind == http_request_endpoint::websocket&& session.stream_.raw_socket().is_open() ? http_connection_close::linger : http_connection_close::abort;
         }

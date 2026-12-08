@@ -93,6 +93,20 @@ private:
     detail::request_body_mode request_body_mode_;
 };
 
+enum class tunnel_request_kind : std::uint8_t {
+    connect,
+    extended_connect,
+    protocol_upgrade,
+    connect_udp,
+};
+
+[[nodiscard]] inline tunnel_request_kind classify_connect_tunnel(std::string_view protocol) noexcept {
+    if (protocol.empty()) {
+        return tunnel_request_kind::connect;
+    }
+    return protocol == "connect-udp" ? tunnel_request_kind::connect_udp : tunnel_request_kind::extended_connect;
+}
+
 class tunnel_route_endpoint final {
 public:
     [[nodiscard]] route_stream_handler::invoke_type invoke() const noexcept {
@@ -101,18 +115,23 @@ public:
     [[nodiscard]] std::string_view protocol() const noexcept {
         return protocol_;
     }
+    [[nodiscard]] tunnel_request_kind kind() const noexcept {
+        return kind_;
+    }
     [[nodiscard]] const http_tunnel_route_config& config() const noexcept {
         return config_;
     }
 
 private:
     friend class route_endpoint;
-    tunnel_route_endpoint(route_stream_handler::invoke_type invoke, std::string_view protocol, http_tunnel_route_config config) :
+    tunnel_route_endpoint(route_stream_handler::invoke_type invoke, std::string_view protocol, tunnel_request_kind kind, http_tunnel_route_config config) :
         invoke_(invoke),
         protocol_(protocol),
+        kind_(kind),
         config_(config) {}
     route_stream_handler::invoke_type invoke_;
     std::string protocol_;
+    tunnel_request_kind kind_;
     http_tunnel_route_config config_;
 };
 
@@ -208,11 +227,11 @@ public:
         return route_endpoint(websocket_route_endpoint(invoke, options, lifecycle));
     }
 
-    [[nodiscard]] static http_tunnel_route_config validate_tunnel_config(bool upgrade_protocol, bool udp, http_tunnel_route_config config) {
-        if (udp) {
+    [[nodiscard]] static http_tunnel_route_config validate_tunnel_config(tunnel_request_kind kind, http_tunnel_route_config config) {
+        if (kind == tunnel_request_kind::connect_udp) {
             config.datagrams_ = true;
         }
-        if (config.datagrams_ && !upgrade_protocol) {
+        if (config.datagrams_ && kind == tunnel_request_kind::connect) {
             throw std::invalid_argument("HTTP Datagrams require an upgrade-protocol tunnel route");
         }
         if (config.peer_transport_fin_timeout_.value() <= std::chrono::milliseconds::zero()) {
@@ -228,8 +247,9 @@ public:
         if (!protocol.empty() && !is_valid_http_header_name(protocol)) {
             throw std::invalid_argument("CONNECT protocol must be an HTTP token");
         }
-        config = validate_tunnel_config(!protocol.empty(), protocol == "connect-udp", config);
-        return route_endpoint(tunnel_route_endpoint(invoke, protocol, config));
+        const auto kind = classify_connect_tunnel(protocol);
+        config = validate_tunnel_config(kind, config);
+        return route_endpoint(tunnel_route_endpoint(invoke, protocol, kind, config));
     }
 
     [[nodiscard]] const tunnel_route_endpoint* tunnel() const& noexcept {

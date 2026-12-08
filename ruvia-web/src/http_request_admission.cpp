@@ -201,8 +201,20 @@ http_request_admission admit_http_request(const http_request_admission_input& in
         return admission;
     }
     if (const auto* tunnel = endpoint->tunnel()) {
-        admission.udp_tunnel_ = tunnel->protocol() == "connect-udp" || (request_stream && (request.protocol() == "connect-udp" || is_http_connect_udp_upgrade_request(request)));
-        if (admission.udp_tunnel_ && validate_http_connect_udp_request(request) != http_connect_udp_status::valid) {
+        admission.tunnel_kind_ = tunnel->kind();
+        if (request_stream) {
+            // Unlike a registered CONNECT route, the callback can also
+            // accept an HTTP/1 Upgrade; its protocol is carried in headers.
+            const auto connect_kind = classify_connect_tunnel(request.protocol());
+            if (connect_kind == tunnel_request_kind::connect_udp || is_http_connect_udp_upgrade_request(request)) {
+                admission.tunnel_kind_ = tunnel_request_kind::connect_udp;
+            } else if (request.known_method() != http_known_method::connect) {
+                admission.tunnel_kind_ = tunnel_request_kind::protocol_upgrade;
+            } else {
+                admission.tunnel_kind_ = connect_kind;
+            }
+        }
+        if (admission.tunnel_kind_ == tunnel_request_kind::connect_udp && validate_http_connect_udp_request(request) != http_connect_udp_status::valid) {
             mark_rejected(http_request_rejection::error(http_status::bad_request, {}, "invalid CONNECT-UDP request head"));
             return admission;
         }
