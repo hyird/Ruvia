@@ -418,14 +418,19 @@ task<void> finish_stream_query(postgresql_pool& pool, std::size_t index, const P
     }
 }
 
+enum class postgresql_result_shape : std::uint8_t {
+    rows,
+    command,
+};
+
 // Feeds the next PQgetResult() of a flight into its results; true once the
 // flight's Sync arrived. Rows go to `output` unless it is null (execute(), or
 // a statement its caller abandoned). A failure that leaves no protocol
 // boundary (transport loss, COPY, an unexpected result) is thrown, and the
 // connection must close; an error the server reported for the flight is
 // recorded and the rest of the flight read up to its Sync.
-[[nodiscard]] bool consume_flight_result(pg_conn& connection, const postgresql_flight& flight, postgresql_flight_results& results, PGresult* next_result, bool returns_rows, db_rows* output, bool require_commit = false) {
-    const std::string_view operation = returns_rows ? "PostgreSQL query" : "PostgreSQL execute";
+[[nodiscard]] bool consume_flight_result(pg_conn& connection, const postgresql_flight& flight, postgresql_flight_results& results, PGresult* next_result, postgresql_result_shape shape, db_rows* output, bool require_commit = false) {
+    const std::string_view operation = shape == postgresql_result_shape::rows ? "PostgreSQL query" : "PostgreSQL execute";
     postgresql_result_owner result_value(next_result);
     if (results.command_ == flight.setup_commands_ + 1) {
         return consume_sync_result(connection, result_value.get(), results.failure_, results.awaiting_sync_error_boundary_, operation);
@@ -477,7 +482,7 @@ task<void> finish_stream_query(postgresql_pool& pool, std::size_t index, const P
         throw postgresql_protocol_failure("PostgreSQL returned multiple tuple results");
     }
     results.returned_rows_ = true;
-    if (returns_rows && output != nullptr && results.output_failure_ == nullptr) {
+    if (shape == postgresql_result_shape::rows && output != nullptr && results.output_failure_ == nullptr) {
         // The result is complete, so a failure to keep it (an allocation in
         // the caller's resource) leaves the protocol in step: the flight is
         // read on to its Sync and only this statement fails.
@@ -491,6 +496,11 @@ task<void> finish_stream_query(postgresql_pool& pool, std::size_t index, const P
     }
     return false;
 }
+
+enum class postgresql_flight_retry : std::uint8_t {
+    forbidden,
+    stale_before_execution,
+};
 
 enum class postgresql_flight_end : std::uint8_t {
     completed,
@@ -506,14 +516,14 @@ enum class postgresql_flight_end : std::uint8_t {
 // it again. A stale statement that failed before running, outside a
 // transaction block, runs once more. The whole statement is read before a row
 // set is refused, so a shape mismatch leaves the connection idle.
-[[nodiscard]] postgresql_flight_end finish_flight(postgresql_statement_cache& statements, const postgresql_flight& flight, const postgresql_flight_results& results, bool returns_rows, bool may_retry, bool outside_transaction) noexcept {
+[[nodiscard]] postgresql_flight_end finish_flight(postgresql_statement_cache& statements, const postgresql_flight& flight, const postgresql_flight_results& results, postgresql_result_shape shape, postgresql_flight_retry retry) noexcept {
     if (flight.parses_ && !results.parsed_) {
         (void)statements.forget(*flight.statement_, false);
     }
     if (results.failure_.has_value()) {
         if (results.statement_failed_ && flight.statement_.has_value() && !flight.parses_ && results.stale_) {
             (void)statements.forget(*flight.statement_, false);
-            if (may_retry && results.stale_before_execution_ && outside_transaction) {
+            if (retry == postgresql_flight_retry::stale_before_execution && results.stale_before_execution_) {
                 return postgresql_flight_end::retry;
             }
         }
@@ -522,8 +532,11 @@ enum class postgresql_flight_end : std::uint8_t {
     if (results.output_failure_ != nullptr) {
         return postgresql_flight_end::output_failed;
     }
-    if (returns_rows != results.returned_rows_) {
-        return returns_rows ? postgresql_flight_end::rows_required : postgresql_flight_end::rows_refused;
+    if (shape == postgresql_result_shape::rows && !results.returned_rows_) {
+        return postgresql_flight_end::rows_required;
+    }
+    if (shape == postgresql_result_shape::command && results.returned_rows_) {
+        return postgresql_flight_end::rows_refused;
     }
     return postgresql_flight_end::completed;
 }
@@ -552,7 +565,7 @@ enum class postgresql_flight_end : std::uint8_t {
 // failed.
 template <typename result_type>
 task<result_type> run_cached_statement(postgresql_pool& pool, std::size_t index, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, bool require_commit = false) {
-    constexpr bool returns_rows = std::is_same_v<result_type, db_rows>;
+    constexpr auto shape = std::is_same_v<result_type, db_rows> ? postgresql_result_shape::rows : postgresql_result_shape::command;
     const postgresql_params encoded(params);
     auto* connection = pool.slot(index).connection_;
     auto& statements = pool.slot(index).session_.statements_;
@@ -572,21 +585,24 @@ task<result_type> run_cached_statement(postgresql_pool& pool, std::size_t index,
                 co_await wait_for_postgresql(pool, index, db_socket_readiness::read, deadline_value);
                 (void)exchange_postgresql_io(*connection, false);
             }
-            if (consume_flight_result(*connection, flight, results, PQgetResult(connection), returns_rows, &output, require_commit)) {
+            if (consume_flight_result(*connection, flight, results, PQgetResult(connection), shape, &output, require_commit)) {
                 break;
             }
         }
         if (PQexitPipelineMode(connection) == 0) {
             throw postgresql_error(*connection, "PQexitPipelineMode", backend_error_code::protocol_error);
         }
-        const auto end = finish_flight(statements, flight, results, returns_rows, may_retry, PQtransactionStatus(connection) == PQTRANS_IDLE);
+        const auto retry = may_retry && PQtransactionStatus(connection) == PQTRANS_IDLE
+            ? postgresql_flight_retry::stale_before_execution
+            : postgresql_flight_retry::forbidden;
+        const auto end = finish_flight(statements, flight, results, shape, retry);
         if (end == postgresql_flight_end::retry) {
             continue;
         }
         if (end != postgresql_flight_end::completed) {
             std::rethrow_exception(flight_failure(end, results));
         }
-        if constexpr (returns_rows) {
+        if constexpr (shape == postgresql_result_shape::rows) {
             co_return output;
         } else {
             co_return db_result_access::make_exec_result(results.affected_rows_);
@@ -819,7 +835,8 @@ bool postgresql_pipeline_io::advance(state_type& state, std::size_t index, membe
     auto& record = reading.records_[reading.head_];
     auto* member = record.member_;
     auto& results = reading.io_.head_results_;
-    if (!consume_flight_result(*connection, record.flight_, results, PQgetResult(connection), record.returns_rows_, member == nullptr ? nullptr : member->rows_)) {
+    const auto shape = record.returns_rows_ ? postgresql_result_shape::rows : postgresql_result_shape::command;
+    if (!consume_flight_result(*connection, record.flight_, results, PQgetResult(connection), shape, member == nullptr ? nullptr : member->rows_)) {
         return true;
     }
     // libpq reports a transaction status only once nothing follows in its
@@ -827,7 +844,10 @@ bool postgresql_pipeline_io::advance(state_type& state, std::size_t index, membe
     // runs inside a transaction block, so a status libpq cannot tell yet is
     // outside one.
     const auto status = PQtransactionStatus(connection);
-    const auto end = finish_flight(slot.session_.statements_, record.flight_, results, record.returns_rows_, member != nullptr && member->may_retry_, status == PQTRANS_IDLE || status == PQTRANS_ACTIVE);
+    const auto retry = member != nullptr && member->may_retry_ && (status == PQTRANS_IDLE || status == PQTRANS_ACTIVE)
+        ? postgresql_flight_retry::stale_before_execution
+        : postgresql_flight_retry::forbidden;
+    const auto end = finish_flight(slot.session_.statements_, record.flight_, results, shape, retry);
     db_pipeline_outcome outcome;
     if (end == postgresql_flight_end::retry) {
         outcome.retry_ = true;
