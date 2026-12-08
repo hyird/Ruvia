@@ -70,7 +70,7 @@ db_transaction::lease_type::lease_type(detail::db_pool_ref_type client, std::siz
     options_(std::move(options)) {}
 
 void db_transaction::lease_type::abort() noexcept {
-    detail::visit_db_pool_if_present(client_, [&](auto& client) noexcept {
+    detail::visit_db_pool<detail::db_pool_missing::ignore>(client_, [&](auto& client) noexcept {
         client.abort_transaction(slot_);
     });
 }
@@ -465,7 +465,7 @@ db_stream_result::lease_type::lease_type(detail::db_pool_ref_type client, std::s
     options_(std::move(options)) {}
 
 void db_stream_result::lease_type::abort() noexcept {
-    detail::visit_db_pool_if_present(client_, [&](auto& client) noexcept {
+    detail::visit_db_pool<detail::db_pool_missing::ignore>(client_, [&](auto& client) noexcept {
         client.abort_stream(slot_);
     });
 }

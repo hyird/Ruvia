@@ -263,7 +263,7 @@ void detail::db_registry::close_now() noexcept {
         if (entry.cache_) {
             entry.cache_->close_now();
         }
-        visit_db_pool_if_present(pool_ref(entry.pool_), [](auto& pool) noexcept {
+        visit_db_pool<db_pool_missing::ignore>(pool_ref(entry.pool_), [](auto& pool) noexcept {
             pool.close_now();
         });
     }
