@@ -144,8 +144,11 @@ private:
         bool expired_{false};
     };
 
+    struct cookie_receipt;
+
     void normalize_host();
     void set_cookie_impl(std::string_view name, std::string_view value, std::string* owned_name, std::string* owned_value);
+    [[nodiscard]] bool receive_set_cookie(cookie_receipt& receipt, std::string_view set_cookie_value);
     [[nodiscard]] std::optional<received_cookie> accept_set_cookie_view(std::string_view set_cookie_value, std::chrono::system_clock::time_point now) const;
     bool store_received_cookie(const received_cookie& cookie, std::chrono::system_clock::time_point now);
     void reserve_cookie_slot();

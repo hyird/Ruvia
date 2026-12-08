@@ -1018,7 +1018,11 @@ TEST(RuviaHttpPublicApi, cookie_jar_reuses_capacity_at_the_next_deadline_after_b
     };
     jar.apply_response_cookies("/", fields, start + seconds{1});
     EXPECT_FALSE(jar.apply_set_cookie("/", "fifth=keep", start + seconds{5}));
-    ASSERT_TRUE(jar.apply_set_cookie("/", "fifth=keep", start + seconds{6}));
+    const std::array next_fields{
+        ruvia::http_header_view("Set-Cookie", "invalid-without-equals"),
+        ruvia::http_header_view("Set-Cookie", "fifth=keep"),
+    };
+    jar.apply_response_cookies("/", next_fields, start + seconds{6});
     EXPECT_EQ(jar.format_cookie_header("/", true, start + seconds{6}), "second=new; fourth=keep; fifth=keep");
     EXPECT_EQ(jar.format_cookie_header("/", true, start + seconds{10}), "fourth=keep; fifth=keep");
 }

@@ -143,10 +143,20 @@ public:
 
     // Server admission needs only rejections; standalone callers also report
     // the remaining request budget after a successful admission.
-    [[nodiscard]] rate_limit_decision decide_default(std::string_view key, std::chrono::steady_clock::time_point now, bool include_remaining = true) noexcept;
-    [[nodiscard]] rate_limit_decision decide_rule(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, bool include_remaining = true) noexcept;
+    [[nodiscard]] rate_limit_decision decide_default(std::string_view key, std::chrono::steady_clock::time_point now) noexcept;
+    [[nodiscard]] rate_limit_decision decide_rule(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept;
 
 private:
+    enum class decision_detail : std::uint8_t {
+        admission_only,
+        full_counters,
+    };
+
+    [[nodiscard]] rate_limit_decision decide_default(std::string_view key, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept;
+    [[nodiscard]] rate_limit_decision decide_rule(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept;
+    [[nodiscard]] static rate_limit_decision consume_decision(rate_limit_slot& slot, const rate_limit_rule& rule, std::uint64_t window_ms, std::uint64_t remaining_ms, decision_detail detail) noexcept;
+    [[nodiscard]] static rate_limit_decision consume_new_key_decision(rate_limit_slot& slot, rate_limit_scope scope, std::string_view key, std::uint64_t hash, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept;
+
     std::optional<rate_limit_rule> default_rule_per_worker_;
     std::vector<rate_limit_slot> slots_;
     rate_limit_hash_key hash_key_{};

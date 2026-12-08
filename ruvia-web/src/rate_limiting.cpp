@@ -190,21 +190,23 @@ struct wide_unsigned final {
 // Moves the key to the window containing now. After one full window the
 // current count becomes the previous one; after two or more neither count is
 // inside the trailing window any more, so the key restarts as a new one.
-void roll_window(rate_limit_slot& slot, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
-    const auto window_ms = window_length_ms(rule);
+[[nodiscard]] std::uint64_t roll_window(rate_limit_slot& slot, const rate_limit_rule& rule, std::uint64_t window_ms, std::chrono::steady_clock::time_point now) noexcept {
     const auto elapsed = elapsed_ms(slot.window_start_, now);
     if (elapsed < window_ms) {
-        return;
+        return elapsed;
     }
     if (elapsed - window_ms < window_ms) {
         slot.previous_count_ = slot.current_count_;
+        slot.current_count_ = 0;
         // The elapsed check guarantees this advance fits before now.
         slot.window_start_ = deadline_after(slot.window_start_, rule.window_);
-    } else {
-        slot.previous_count_ = 0;
-        slot.window_start_ = now;
+        // Quantize relative to the new origin, which deadline_after rounds up.
+        return elapsed_ms(slot.window_start_, now);
     }
+    slot.previous_count_ = 0;
     slot.current_count_ = 0;
+    slot.window_start_ = now;
+    return 0;
 }
 
 // Refusals leave the counts alone, so the estimate only decays: the previous
@@ -231,12 +233,11 @@ void roll_window(rate_limit_slot& slot, const rate_limit_rule& rule, std::chrono
     return {.allowed_ = false, .limit_ = rule.max_requests_, .retry_after_ms_ = retry_after_ms, .reset_after_ms_ = reset_after_ms};
 }
 
+}  // namespace
+
 // Compare the weighted estimate against the limit in the scaled domain so
 // both admission and the optional remaining budget use the same window.
-[[nodiscard]] rate_limit_decision consume_decision(rate_limit_slot& slot, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, bool include_remaining) noexcept {
-    const auto window_ms = window_length_ms(rule);
-    roll_window(slot, rule, now);
-    const auto remaining_ms = window_ms - elapsed_ms(slot.window_start_, now);
+rate_limit_decision rate_limiter::consume_decision(rate_limit_slot& slot, const rate_limit_rule& rule, std::uint64_t window_ms, std::uint64_t remaining_ms, decision_detail detail) noexcept {
     const auto limit = static_cast<std::uint64_t>(rule.max_requests_);
     const auto previous = static_cast<std::uint64_t>(slot.previous_count_);
     const auto current = static_cast<std::uint64_t>(slot.current_count_);
@@ -244,7 +245,8 @@ void roll_window(rate_limit_slot& slot, const rate_limit_rule& rule, std::chrono
     if (current < limit && prev_weighted < multiply_wide(limit - current, window_ms)) {
         ++slot.current_count_;
         std::size_t remaining_requests = 0;
-        if (include_remaining) {
+        const bool report_counters = detail == decision_detail::full_counters;
+        if (report_counters) {
             const auto room_after_scaled = multiply_wide(limit - slot.current_count_, window_ms);
             if (prev_weighted < room_after_scaled) {
                 // Admission needs a positive margin, not a whole request's
@@ -263,13 +265,13 @@ void roll_window(rate_limit_slot& slot, const rate_limit_rule& rule, std::chrono
             .limit_ = rule.max_requests_,
             .remaining_ = remaining_requests,
             .retry_after_ms_ = 0,
-            .reset_after_ms_ = include_remaining ? saturating_add(remaining_ms, window_ms) : 0U,
+            .reset_after_ms_ = report_counters ? saturating_add(remaining_ms, window_ms) : 0U,
         };
     }
     return refusal(rule, previous, current, window_ms, remaining_ms);
 }
 
-[[nodiscard]] rate_limit_decision consume_new_key_decision(rate_limit_slot& slot, rate_limit_scope scope, std::string_view key, std::uint64_t hash, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, bool include_remaining) noexcept {
+rate_limit_decision rate_limiter::consume_new_key_decision(rate_limit_slot& slot, rate_limit_scope scope, std::string_view key, std::uint64_t hash, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept {
     slot.scope_ = scope;
     slot.key_hash_ = hash;
     slot.window_start_ = now;
@@ -279,8 +281,10 @@ void roll_window(rate_limit_slot& slot, const rate_limit_rule& rule, std::chrono
     slot.previous_count_ = 0;
     slot.key_size_ = static_cast<std::uint8_t>(key.size());
     std::ranges::copy(key, slot.key_.begin());
-    return consume_decision(slot, rule, now, include_remaining);
+    return consume_decision(slot, rule, window_ms, window_ms, detail);
 }
+
+namespace {
 
 [[nodiscard]] rate_limit_decision overflow_rate_limit_decision(const rate_limit_rule& rule) noexcept {
     if (rule.overflow_policy_ == rate_limit_overflow_policy::allow) {
@@ -343,21 +347,29 @@ void rate_limiter::adopt_route_storage(rate_limiter& prepared) noexcept {
 }
 
 std::optional<rate_limit_decision> rate_limiter::allow_default(std::string_view remote_address, std::chrono::steady_clock::time_point now) noexcept {
-    return rejection_for(decide_default(remote_address, now, false));
+    return rejection_for(decide_default(remote_address, now, decision_detail::admission_only));
 }
 
 std::optional<rate_limit_decision> rate_limiter::allow_route(std::uintptr_t route_scope, const void* rule_declaration, std::string_view remote_address, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
-    return rejection_for(decide_rule({.route_ = route_scope == 0 ? fallback_route_scope : route_scope, .rule_ = reinterpret_cast<std::uintptr_t>(rule_declaration)}, remote_address, rule, now, false));
+    return rejection_for(decide_rule({.route_ = route_scope == 0 ? fallback_route_scope : route_scope, .rule_ = reinterpret_cast<std::uintptr_t>(rule_declaration)}, remote_address, rule, now, decision_detail::admission_only));
 }
 
-rate_limit_decision rate_limiter::decide_default(std::string_view key, std::chrono::steady_clock::time_point now, bool include_remaining) noexcept {
+rate_limit_decision rate_limiter::decide_default(std::string_view key, std::chrono::steady_clock::time_point now) noexcept {
+    return decide_default(key, now, decision_detail::full_counters);
+}
+
+rate_limit_decision rate_limiter::decide_rule(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
+    return decide_rule(scope, key, rule, now, decision_detail::full_counters);
+}
+
+rate_limit_decision rate_limiter::decide_default(std::string_view key, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept {
     if (!default_rule_per_worker_.has_value()) {
         return rate_limit_decision{};
     }
-    return decide_rule(default_scope, key, *default_rule_per_worker_, now, include_remaining);
+    return decide_rule(default_scope, key, *default_rule_per_worker_, now, detail);
 }
 
-rate_limit_decision rate_limiter::decide_rule(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, bool include_remaining) noexcept {
+rate_limit_decision rate_limiter::decide_rule(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept {
     if (slots_.empty() || key.size() > rate_limit_max_key_bytes) {
         return overflow_rate_limit_decision(rule);
     }
@@ -372,17 +384,19 @@ rate_limit_decision rate_limiter::decide_rule(rate_limit_scope scope, std::strin
     for (std::size_t probe_value = 0; probe_value < probe_window; ++probe_value) {
         auto& slot = slots_[(start + probe_value) & mask];
         if (slot.key_hash_ == empty_hash) {
-            return consume_new_key_decision(reclaimable == nullptr ? slot : *reclaimable, scope, key, hash, rule, now, include_remaining);
+            return consume_new_key_decision(reclaimable == nullptr ? slot : *reclaimable, scope, key, hash, rule, now, detail);
         }
         if (key_equals(slot, scope, key, hash)) {
-            return consume_decision(slot, rule, now, include_remaining);
+            const auto window_ms = window_length_ms(rule);
+            const auto elapsed = roll_window(slot, rule, window_ms, now);
+            return consume_decision(slot, rule, window_ms, window_ms - elapsed, detail);
         }
         if (reclaimable == nullptr && stale(slot, now)) {
             reclaimable = &slot;
         }
     }
     if (reclaimable != nullptr) {
-        return consume_new_key_decision(*reclaimable, scope, key, hash, rule, now, include_remaining);
+        return consume_new_key_decision(*reclaimable, scope, key, hash, rule, now, detail);
     }
     return overflow_rate_limit_decision(rule);
 }
