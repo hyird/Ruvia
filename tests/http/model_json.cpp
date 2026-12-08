@@ -461,6 +461,17 @@ TEST(Ruvia, model_json_strict_fields_reject_unknown_names_recursively_in_one_par
     EXPECT_EQ(default_evaluations, std::size_t{0});
 }
 
+TEST(Ruvia, model_json_omits_incomplete_findings_after_syntax_or_budget_failure) {
+    constexpr ruvia::model_parse_options strict{.max_array_elements_ = 0, .reject_unknown_fields_ = true};
+    for (const auto body : {R"({"extra":null,)", R"({"extra":null} false)", R"({"extra":null,"over":[1]})"}) {
+        SCOPED_TRACE(body);
+        const auto result = ruvia::parse_json<codec_empty>(body, strict);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error().code(), ruvia::model_parse_error::code_type::invalid_format);
+        EXPECT_TRUE(result.error().issues().empty());
+    }
+}
+
 TEST(Ruvia, models_convert_directly_to_owned_dynamic_tokens_and_back_with_schema_diagnostics) {
     auto model = ruvia::parse_json<codec_presence>(R"({"required":"retained","nullable":null,"empty":""})").take_value();
     default_evaluations = 0;

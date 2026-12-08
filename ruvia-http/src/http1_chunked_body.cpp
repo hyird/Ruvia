@@ -155,7 +155,7 @@ std::optional<http_chunk_size_line> parse_http_chunk_size_line(std::string_view 
 // syntax errors and the budget fail the whole section. The visitor receives
 // views borrowing `block`.
 template <typename visitor_type>
-[[nodiscard]] bool visit_http1_trailer_block(std::string_view block, http1_trailer_obs_fold obs_fold, visitor_type&& visitor) {
+[[nodiscard]] tl::expected<void, http1_chunk_decode_error> visit_http1_trailer_block(std::string_view block, http1_trailer_obs_fold obs_fold, visitor_type&& visitor) {
     auto budget = http_trailer_section_budget();
     const auto line_at = [block](std::size_t begin, std::size_t end) noexcept {
         return end == std::string_view::npos ? block.substr(begin) : block.substr(begin, end - begin);
@@ -167,7 +167,7 @@ template <typename visitor_type>
         // Finding the separator also proves that the complete name is a token.
         const auto colon = http_token_prefix_size(line);
         if (colon == 0 || colon == line.size() || line[colon] != ':') {
-            return false;
+            return tl::unexpected(http1_chunk_decode_error::invalid_framing);
         }
         const auto name = line.substr(0, colon);
         // The unfolded value spans the first to the last non-empty piece, each
@@ -178,7 +178,7 @@ template <typename visitor_type>
         std::size_t pending_separators = 0;
         for (;;) {
             if (!is_valid_http_field_value_bytes(piece)) {
-                return false;
+                return tl::unexpected(http1_chunk_decode_error::invalid_framing);
             }
             if (!piece.empty()) {
                 if (value_bytes == 0) {
@@ -199,7 +199,7 @@ template <typename visitor_type>
             piece = http_trim_ows(line_at(piece_begin, line_end));
         }
         if (!budget.add_field(name.size(), value_bytes)) {
-            return false;
+            return tl::unexpected(http1_chunk_decode_error::framing_limit_exceeded);
         }
         visitor(name, value);
         if (line_end == std::string_view::npos) {
@@ -207,7 +207,7 @@ template <typename visitor_type>
         }
         cursor_value = line_end + 2;
     }
-    return true;
+    return {};
 }
 
 }  // namespace
@@ -357,8 +357,8 @@ http1_chunk_decode_result http1_chunked_body_decoder::decode(std::string_view av
                     return http1_chunk_decode_result(cursor, decode_need_input{});
                 }
                 const auto trailer_bytes = trailer_end + 4;
-                if (!publish_trailers(trailers.substr(0, trailer_end))) {
-                    return fail(cursor, http1_chunk_decode_error::invalid_framing);
+                if (const auto published = publish_trailers(trailers.substr(0, trailer_end)); !published) {
+                    return fail(cursor, published.error());
                 }
                 state_ = progress::complete;
                 return http1_chunk_decode_result(cursor + trailer_bytes, http1_chunk_decode_complete(trailers_));
@@ -383,7 +383,7 @@ http1_chunked_body_decoder::delimiter_status http1_chunked_body_decoder::consume
     return delimiter_status::consumed;
 }
 
-bool http1_chunked_body_decoder::publish_trailers(std::string_view trailers) {
+tl::expected<void, http1_chunk_decode_error> http1_chunked_body_decoder::publish_trailers(std::string_view trailers) {
     // Received fields that were not permitted as trailers are discarded, never
     // merged (RFC 9112 section 7.1.2), so framing validity depends only on
     // field syntax and the section budget.

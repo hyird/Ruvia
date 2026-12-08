@@ -84,3 +84,32 @@ find_package(ruvia CONFIG REQUIRED OPTIONAL_COMPONENTS core
 if(NOT ruvia_FOUND OR ruvia_core_FOUND OR ruvia_NOT_FOUND_MESSAGE)
     message(FATAL_ERROR "The missing dependency of optional core should not fail the package lookup")
 endif()
+
+# Configure an actual, no-PCH consumer of the installed export using the
+# producer's ABI/toolchain and existing dependency installation.
+set(cache_options CMAKE_TOOLCHAIN_FILE CMAKE_CXX_COMPILER CMAKE_MAKE_PROGRAM CMAKE_PREFIX_PATH
+    VCPKG_CHAINLOAD_TOOLCHAIN_FILE VCPKG_INSTALLED_DIR VCPKG_TARGET_TRIPLET RUVIA_MUSL_ROOT
+    asio_DIR mimalloc_DIR)
+load_cache("${build_dir}" READ_WITH_PREFIX producer_
+    CMAKE_GENERATOR CMAKE_GENERATOR_PLATFORM CMAKE_GENERATOR_TOOLSET ${cache_options})
+set(consumer_build "${prefix}/allocator-consumer")
+set(configure_args -S "${CMAKE_CURRENT_LIST_DIR}/allocator_consumer" -B "${consumer_build}"
+    -G "${producer_CMAKE_GENERATOR}" "-DCMAKE_BUILD_TYPE=${config}"
+    "-Druvia_DIR=${prefix}/${libdir}/cmake/ruvia" -DVCPKG_MANIFEST_MODE=OFF)
+if(producer_CMAKE_GENERATOR_PLATFORM)
+    list(APPEND configure_args -A "${producer_CMAKE_GENERATOR_PLATFORM}")
+endif()
+if(producer_CMAKE_GENERATOR_TOOLSET)
+    list(APPEND configure_args -T "${producer_CMAKE_GENERATOR_TOOLSET}")
+endif()
+foreach(option IN LISTS cache_options)
+    if(producer_${option})
+        string(REPLACE ";" "\\;" option_value "${producer_${option}}")
+        list(APPEND configure_args "-D${option}=${option_value}")
+    endif()
+endforeach()
+execute_process(COMMAND "${CMAKE_COMMAND}" ${configure_args} COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${consumer_build}" --config "${config}"
+    COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${consumer_build}" -C "${config}"
+    --no-tests=error --output-on-failure COMMAND_ERROR_IS_FATAL ANY)

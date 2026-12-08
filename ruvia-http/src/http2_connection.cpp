@@ -593,23 +593,20 @@ int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
             if (role_ == http_connection_role::server && (header.stream_id & 1) != 0) {
                 highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, static_cast<std::uint32_t>(header.stream_id));
             }
-            header_block_bytes_ = header.length;
-            header_block_in_progress_ = (header.flags & NGHTTP2_FLAG_END_HEADERS) == 0;
-            break;
+            [[fallthrough]];
         case NGHTTP2_PUSH_PROMISE:
-            header_block_bytes_ = header.length;
-            header_block_in_progress_ = (header.flags & NGHTTP2_FLAG_END_HEADERS) == 0;
-            break;
+            header_block_bytes_ = 0;
+            [[fallthrough]];
         case NGHTTP2_CONTINUATION: {
-            header_block_in_progress_ = (header.flags & NGHTTP2_FLAG_END_HEADERS) == 0;
-            const auto max_encoded_header_block_bytes = std::size_t{4} * local_settings_.max_header_list_size_;
-            if (header.length > max_encoded_header_block_bytes - header_block_bytes_) {
+            const auto max_encoded_header_block_bytes = std::uint64_t{4} * local_settings_.max_header_list_size_;
+            if (header_block_bytes_ > max_encoded_header_block_bytes || header.length > max_encoded_header_block_bytes - header_block_bytes_) {
                 // A partial block cannot be skipped without desynchronizing the
                 // connection-wide HPACK state (RFC 9113 §4.3).
                 fail_connection(http2_error_code::compression_error);
-                break;
+                return NGHTTP2_ERR_CALLBACK_FAILURE;
             }
             header_block_bytes_ += header.length;
+            header_block_in_progress_ = (header.flags & NGHTTP2_FLAG_END_HEADERS) == 0;
             break;
         }
         case static_cast<std::uint8_t>(http2_frame_type::alternative_service):

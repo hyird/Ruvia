@@ -289,35 +289,35 @@ ruvia::task<void> verify_task_and_operation_joins_with_mixed_siblings(ruvia::wor
     int failure_observations = 0;
     int result_deliveries = 0;
     std::unique_ptr<int> result;
-    auto consume_success = [&](ruvia::task<std::unique_ptr<int>> pending) -> ruvia::task<void> {
-        result = co_await std::move(pending);
-        ++result_deliveries;
+    const auto consume_success = [](ruvia::task<std::unique_ptr<int>> pending, std::unique_ptr<int>& destination, int& deliveries) -> ruvia::task<void> {
+        destination = co_await std::move(pending);
+        ++deliveries;
     };
-    auto join_operations = [&]() -> ruvia::task<void> {
-        co_await operations.close_and_join();
-        ++operation_joins;
-        EXPECT_FALSE(operations.has_pending_operations());
-        EXPECT_EQ(result_deliveries, 1);
+    const auto join_operations = [](ruvia::operation_scope& scope, int& joins, const int& deliveries) -> ruvia::task<void> {
+        co_await scope.close_and_join();
+        ++joins;
+        EXPECT_FALSE(scope.has_pending_operations());
+        EXPECT_EQ(deliveries, 1);
     };
-    auto join_children = [&]() -> ruvia::task<void> {
+    const auto join_children = [](ruvia::task_scope& scope, int& failures, const int& deliveries) -> ruvia::task<void> {
         try {
-            co_await children.join();
+            co_await scope.join();
         } catch (const std::runtime_error& error) {
             EXPECT_STREQ(error.what(), "gated child failed");
-            ++failure_observations;
+            ++failures;
         }
-        EXPECT_TRUE(children.empty());
-        EXPECT_EQ(result_deliveries, 1);
+        EXPECT_TRUE(scope.empty());
+        EXPECT_EQ(deliveries, 1);
     };
 
-    auto registration = children.token().register_callback([&] {
+    auto registration = children.token().register_callback([&failure_seen] {
         failure_seen.notify();
     });
     children.spawn(operations.attach(fail_after_wake(failure_gate)));
-    children.spawn(operations.attach(consume_success(operations.attach(return_after_wake(success_gate, std::make_unique<int>(29))))));
+    children.spawn(operations.attach(consume_success(operations.attach(return_after_wake(success_gate, std::make_unique<int>(29))), result, result_deliveries)));
     ruvia::task_scope observers(worker);
-    observers.spawn(join_operations());
-    observers.spawn(join_children());
+    observers.spawn(join_operations(operations, operation_joins, result_deliveries));
+    observers.spawn(join_children(children, failure_observations, result_deliveries));
     EXPECT_FALSE(operations.active());
 
     // Retire the failing child while the successful sibling is still suspended.

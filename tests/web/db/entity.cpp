@@ -851,6 +851,7 @@ TEST(Ruvia, db_stream_read_takes_its_own_operation_options) {
                 try {
                     (void)co_await std::move(read);
                 } catch (const db_error& error) {
+                    EXPECT_EQ(error.driver(), db_driver::postgresql);
                     co_return error.code();
                 }
                 co_return std::nullopt;
@@ -887,6 +888,7 @@ ruvia::task<void> expect_cancelled_db_operation(operation_type operation) {
     try {
         (void)co_await std::move(operation);
     } catch (const ruvia::db_error& error) {
+        EXPECT_EQ(error.driver(), ruvia::db_driver::postgresql);
         cancelled = error.code() == ruvia::backend_error_code::cancelled;
     }
     EXPECT_TRUE(cancelled);

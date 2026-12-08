@@ -181,6 +181,12 @@ TEST(RuviaHttp, ip_cidr_rejects_host_bits_and_scoped_networks) {
     }
 }
 
+TEST(RuviaHttp, ip_cidr_rejects_zero_padded_prefix_lengths) {
+    EXPECT_FALSE(ruvia::ip_cidr::try_parse("0.0.0.0/00"));
+    EXPECT_THROW((void)ruvia::ip_cidr("10.0.0.0/08"), std::invalid_argument);
+    EXPECT_FALSE(ruvia::ip_cidr::try_parse("2001:db8::/064"));
+}
+
 TEST(RuviaHttp, ip_prefix_parses_masks_detects_host_bits_and_matches_same_family) {
     const auto v4 = ruvia::ip_prefix::try_parse("192.0.2.5/24");
     ASSERT_TRUE(v4);

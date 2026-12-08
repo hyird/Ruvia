@@ -6,6 +6,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <future>
 #include <limits>
@@ -902,6 +903,38 @@ TEST(Ruvia, function_ref_forwards_by_value_once_and_rejects_rvalue_callables) {
     const ruvia::function_ref<int()> empty_ref(empty_owner);
     EXPECT_FALSE(static_cast<bool>(empty_ref));
     EXPECT_EQ(empty_ref, nullptr);
+}
+
+TEST(RuviaDeathTest, asio_completion_terminates_when_destroyed_in_flight) {
+    const auto destroy_pending_operation = [] {
+        asio::io_context io;
+        auto operation = ruvia::async_asio([&io](auto handler) {
+            asio::post(io, [handler] {
+                handler(std::error_code{});
+            });
+        });
+        ASSERT_TRUE(operation.await_suspend(std::noop_coroutine()));
+        std::set_terminate([] {
+            std::_Exit(EXIT_SUCCESS);
+        });
+    };
+    ASSERT_EXIT(
+        {
+            destroy_pending_operation();
+            std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+TEST(Ruvia, asio_completion_delivers_inline_partial_result_without_suspending) {
+    const auto error = std::make_error_code(std::errc::operation_canceled);
+    auto operation = ruvia::async_asio<int>([error](auto handler) {
+        handler(error, 17);
+    });
+    ASSERT_FALSE(operation.await_suspend(std::noop_coroutine()));
+    const auto result = operation.await_resume();
+    EXPECT_EQ(result.code(), error);
+    EXPECT_EQ(result.value(), 17);
 }
 
 TEST(Ruvia, asio_completion_propagates_deferred_result_construction_failure_to_waiter) {

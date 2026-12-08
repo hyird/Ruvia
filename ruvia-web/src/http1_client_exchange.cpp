@@ -630,7 +630,6 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
     auto& connection = connection_;
     auto& output = state_value.tunnel_->output_;
     const auto max_response_bytes = pool_.config().max_response_bytes_;
-    const bool secure = connection.transport_.secure();
     // Everything that can throw after the TLS writer starts runs inside the
     // receive try below, so the started writer is always joined before the
     // tunnel is destroyed; the scope and timer slots are allocated first.
@@ -702,8 +701,8 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
         output.stop();
     }
     co_await writers.join();
-    if (secure) {
-        co_await tunnel.join();
+    if (auto join = tunnel.join()) {
+        co_await *join;
     }
     stop_inactivity();
     lifetime_timer.cancel();

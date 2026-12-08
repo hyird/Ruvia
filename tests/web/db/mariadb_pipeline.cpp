@@ -312,7 +312,7 @@ TEST(Ruvia, db_mariadb_live_prepared_call_drains_multiple_row_sets) {
         (void)co_await db.execute("CREATE PROCEDURE " + procedure +
             "(IN item INT, OUT doubled INT) BEGIN "
             "IF item > 0 THEN SELECT item AS v, item + 1 AS v; END IF; "
-            "IF item > 1 THEN SELECT item + 2 AS v, item + 3 AS v; END IF; "
+            "IF item > 1 THEN SELECT item + 2 AS later_value; END IF; "
             "SET doubled = 2 * item; END");
         std::exception_ptr failure;
         try {

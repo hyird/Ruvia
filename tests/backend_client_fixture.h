@@ -110,6 +110,8 @@ public:
         bool first_row_before_hold_{false};
         // The statement completes, but implicit commit fails at Sync.
         bool sync_fails_{false};
+        // Lose the socket after sending the result but before ReadyForQuery.
+        bool disconnect_before_ready_{false};
     };
 
     // One extended-protocol Parse message: the statement text, the parameter
@@ -614,7 +616,9 @@ private:
                     if (!reply.error_.empty() && !reply.sync_fails_) {
                         // The server skips the rest of the flight up to Sync.
                         postgres_error(response, reply);
-                        message(response, 'Z', std::string_view(&reply.status_, 1));
+                        if (!reply.disconnect_before_ready_) {
+                            message(response, 'Z', std::string_view(&reply.status_, 1));
+                        }
                         return;
                     }
                     message(response, '2', {});
@@ -678,7 +682,9 @@ private:
                     if (reply.sync_fails_) {
                         postgres_error(response, reply);
                     }
-                    message(response, 'Z', std::string_view(&reply.status_, 1));
+                    if (!reply.disconnect_before_ready_) {
+                        message(response, 'Z', std::string_view(&reply.status_, 1));
+                    }
                     break;
                 default:
                     break;
@@ -764,6 +770,10 @@ private:
                 postgres_flight_response(response, messages, replies[next++]);
             }
             co_await asio::async_write(socket, asio::buffer(response.data() + written_prefix, response.size() - written_prefix), asio::use_awaitable);
+            if (reply.disconnect_before_ready_) {
+                socket.close();
+                co_return true;
+            }
             if (reply.close_after_) {
                 close_idle_connection(socket);
                 co_return true;

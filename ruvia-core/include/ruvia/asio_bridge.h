@@ -103,12 +103,20 @@ private:
 // by async_asio(). It owns the initiation and the completion state until the
 // operation finishes, and is neither copyable, movable, nor addressable; an
 // owner that keeps it beyond one await-expression constructs it in place
-// (for example std::optional::emplace) from the initiation.
+// (for example std::optional::emplace) from the initiation. Destroying it
+// while suspended awaiting completion terminates.
 template <typename result_type, typename initiate_type>
 class asio_completion_awaiter final {
 public:
     explicit asio_completion_awaiter(initiate_type initiate) noexcept(std::is_nothrow_move_constructible_v<initiate_type>) :
         initiate_(std::move(initiate)) {}
+
+    ~asio_completion_awaiter() {
+        if (phase_.load(std::memory_order_acquire) == phase::suspended) {
+            std::terminate();
+        }
+    }
+
     asio_completion_awaiter(const asio_completion_awaiter&) = delete;
     asio_completion_awaiter& operator=(const asio_completion_awaiter&) = delete;
     asio_completion_awaiter(asio_completion_awaiter&&) = delete;
@@ -181,7 +189,7 @@ private:
 // Adapts a completion-based Asio operation for a Ruvia coroutine. The
 // initiation receives one handler taking (std::error_code[, result_type]).
 template <typename result_type = void, typename initiate_type>
-[[nodiscard]] auto async_asio(initiate_type&& initiate) {
+[[nodiscard]] asio_completion_awaiter<result_type, std::decay_t<initiate_type>> async_asio(initiate_type&& initiate) {
     return asio_completion_awaiter<result_type, std::decay_t<initiate_type>>(std::forward<initiate_type>(initiate));
 }
 

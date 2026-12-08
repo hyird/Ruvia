@@ -1493,6 +1493,71 @@ TEST(Ruvia, http2_public_header_list_settings_changes_preserve_request_progress)
     }
 }
 
+TEST(Ruvia, http2_public_encoded_header_budget_applies_to_each_frame_of_a_block) {
+    constexpr std::uint32_t header_list_limit = 64;
+    constexpr std::size_t encoded_limit = 4 * header_list_limit;
+    constexpr std::uint8_t end_stream = 0x1;
+    constexpr std::uint8_t end_headers = 0x4;
+    constexpr std::uint8_t padded = 0x8;
+    std::string block;
+    ruvia::hpack_encoder::encode_header(block, ":status", "299");
+    ASSERT_GT(block.size(), 1U);
+
+    for (const bool fragmented : {false, true}) {
+        for (const std::size_t excess : {0U, 1U}) {
+            auto client = ruvia::http2_connection::client({.max_header_list_size_ = header_list_limit});
+            const auto stream = client.submit_request_head({.authority_ = "example.test"});
+            ASSERT_TRUE(stream);
+
+            const auto padding = encoded_limit + excess - block.size() - 1;
+            const auto first_fragment = fragmented ? block.size() - 1 : block.size();
+            std::string payload(1, static_cast<char>(padding));
+            payload.append(block, 0, first_fragment);
+            payload.append(padding, '\0');
+
+            std::string wire;
+            append_peer_settings(wire);
+            append_frame(wire, ruvia::http2_frame_type::headers, static_cast<std::uint8_t>(end_stream | padded | (fragmented ? 0 : end_headers)), *stream, payload);
+            if (fragmented) {
+                append_frame(wire, ruvia::http2_frame_type::continuation, end_headers, *stream, std::string_view(block).substr(first_fragment));
+            }
+            if (excess != 0) {
+                EXPECT_EQ(client.feed(wire), ruvia::http2_feed_status::protocol_failure);
+                EXPECT_EQ(client.connection_error(), ruvia::http2_error_code::compression_error);
+                EXPECT_FALSE(client.next_event());
+            } else {
+                ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
+                const auto response = client.next_event();
+                ASSERT_TRUE(response && response->response_head());
+                EXPECT_EQ(response->response_head()->head().status().value(), 299U);
+            }
+        }
+    }
+}
+
+TEST(Ruvia, http2_public_encoded_header_budget_applies_to_push_promises) {
+    constexpr std::uint32_t header_list_limit = 64;
+    auto client = ruvia::http2_connection::client({.enable_push_ = true, .max_header_list_size_ = header_list_limit});
+    const auto parent = client.submit_request_head({.authority_ = "example.test"});
+    ASSERT_TRUE(parent);
+
+    std::string payload("\0\0\0\0\2", 5);  // Pad Length and promised stream ID.
+    ruvia::hpack_encoder::encode_header(payload, ":method", "GET");
+    ruvia::hpack_encoder::encode_header(payload, ":scheme", "https");
+    ruvia::hpack_encoder::encode_header(payload, ":authority", "example.test");
+    ruvia::hpack_encoder::encode_header(payload, ":path", "/");
+    const auto padding = 4 * header_list_limit + 1 - payload.size();
+    payload.front() = static_cast<char>(padding);
+    payload.append(padding, '\0');
+
+    std::string wire;
+    append_peer_settings(wire);
+    append_frame(wire, ruvia::http2_frame_type::push_promise, 0xC, *parent, payload);
+    EXPECT_EQ(client.feed(wire), ruvia::http2_feed_status::protocol_failure);
+    EXPECT_EQ(client.connection_error(), ruvia::http2_error_code::compression_error);
+    EXPECT_FALSE(client.next_event());
+}
+
 TEST(Ruvia, http2_early_hints_keeps_ordered_links_separate_from_final_head) {
     ruvia::test::output_relay relay;
     auto client = ruvia::http2_connection::client();

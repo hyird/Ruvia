@@ -775,6 +775,22 @@ using cache_state = mariadb_statement_cache;
     return {field.name, static_cast<std::size_t>(field.name_length)};
 }
 
+void validate_result_metadata(MYSQL& connection, const MYSQL_STMT& statement, unsigned int count, mariadb_prepared_run& run) {
+    if (statement.fields == nullptr || connection.fields == nullptr || mysql_field_count(&connection) != count) {
+        throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB statement field metadata does not match the result");
+    }
+    for (unsigned int i = 0; i < count; ++i) {
+        if (statement.fields[i].name == nullptr || connection.fields[i].name == nullptr) {
+            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB statement result has an unnamed field");
+        }
+        // Later executions may omit metadata and reuse stale names. Retire
+        // only this handle after its results drain.
+        if (run.cached_entry_.has_value() && !run.names_changed_) {
+            run.names_changed_ = column_name(statement.fields[i]) != column_name(connection.fields[i]);
+        }
+    }
+}
+
 void materialize_rows(cache_state& cache, MYSQL_STMT& statement, db_rows& output) {
     const auto field_count = static_cast<std::size_t>(statement.field_count);
     const auto* fields = statement.fields;
@@ -1042,19 +1058,7 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     .insert_id_ = mysql_stmt_insert_id(&statement),
                 };
                 if (const auto count = mysql_stmt_field_count(&statement); count != 0) {
-                    if (statement.fields == nullptr || connection.fields == nullptr || mysql_field_count(&connection) != count) {
-                        throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB statement field metadata does not match the result");
-                    }
-                    // Later executions may omit metadata and reuse stale
-                    // names. Retire only this handle after its results drain.
-                    for (unsigned int i = 0; i < count; ++i) {
-                        if (statement.fields[i].name == nullptr || connection.fields[i].name == nullptr) {
-                            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB statement result has an unnamed field");
-                        }
-                        if (run.cached_entry_.has_value() && !run.names_changed_) {
-                            run.names_changed_ = column_name(statement.fields[i]) != column_name(connection.fields[i]);
-                        }
-                    }
+                    validate_result_metadata(connection, statement, count, run);
                     run.step_ = run_step::storing;
                     continue;
                 }
@@ -1117,7 +1121,8 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     }
                     continue;
                 }
-                if (mysql_stmt_field_count(&statement) != 0) {
+                if (const auto count = mysql_stmt_field_count(&statement); count != 0) {
+                    validate_result_metadata(connection, statement, count, run);
                     run.step_ = run_step::storing;
                     continue;
                 }

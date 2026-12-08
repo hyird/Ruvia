@@ -33,6 +33,46 @@ namespace {
     return cursor;
 }
 
+[[nodiscard]] constexpr unsigned max_prefix_bits(ip_address_family family) noexcept {
+    return family == ip_address_family::ipv4 ? 32U : 128U;
+}
+
+enum class prefix_length_policy : std::uint8_t { optional,
+    required };
+
+struct parsed_ip_prefix final {
+    ip_address address_;
+    std::uint8_t bits_;
+};
+
+[[nodiscard]] std::optional<parsed_ip_prefix> parse_ip_prefix(std::string_view text, prefix_length_policy length) noexcept {
+    const auto slash = text.find('/');
+    if (slash == std::string_view::npos && length == prefix_length_policy::required) {
+        return std::nullopt;
+    }
+    const auto address_text = text.substr(0, slash);
+    if (address_text.find('%') != std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto address = ip_address::try_parse(address_text);
+    if (!address) {
+        return std::nullopt;
+    }
+    const auto max_bits = max_prefix_bits(address->family());
+    if (slash == std::string_view::npos) {
+        return parsed_ip_prefix{*address, static_cast<std::uint8_t>(max_bits)};
+    }
+    const auto prefix_text = text.substr(slash + 1);
+    if (prefix_text.empty() || prefix_text.size() > 3 || (prefix_text.size() > 1 && prefix_text.front() == '0')) {
+        return std::nullopt;
+    }
+    const auto bits = parse_integer<unsigned>(prefix_text);
+    if (!bits || *bits > max_bits) {
+        return std::nullopt;
+    }
+    return parsed_ip_prefix{*address, static_cast<std::uint8_t>(*bits)};
+}
+
 }  // namespace
 
 std::optional<ip_address> ip_address::try_parse(std::string_view text) noexcept {
@@ -179,25 +219,15 @@ std::string ip_address::to_string() const {
 }
 
 std::optional<ip_cidr> ip_cidr::try_parse(std::string_view text) noexcept {
-    const auto slash = text.find('/');
-    const auto address_text = slash == std::string_view::npos ? text : text.substr(0, slash);
-    const auto parsed = ip_address::try_parse(address_text);
-    if (!parsed || address_text.find('%') != std::string_view::npos) {
+    const auto parsed = parse_ip_prefix(text, prefix_length_policy::optional);
+    if (!parsed) {
         return std::nullopt;
     }
-    const bool was_v4 = parsed->family() == ip_address_family::ipv4;
-    const unsigned max_bits = was_v4 ? 32U : 128U;
-    unsigned bits = max_bits;
-    if (slash != std::string_view::npos) {
-        const auto prefix_text = text.substr(slash + 1);
-        const auto prefix = prefix_text.size() > 3 ? std::nullopt : parse_integer<unsigned>(prefix_text);
-        if (!prefix || *prefix > max_bits) {
-            return std::nullopt;
-        }
-        bits = *prefix;
-    }
+    const auto family = parsed->address_.family();
+    const bool was_v4 = family == ip_address_family::ipv4;
+    const auto bits = parsed->bits_;
     ip_cidr result;
-    const auto bytes = parsed->bytes();
+    const auto bytes = parsed->address_.bytes();
     if (was_v4) {
         result.network_[10] = 0xff;
         result.network_[11] = 0xff;
@@ -210,8 +240,8 @@ std::optional<ip_cidr> ip_cidr::try_parse(std::string_view text) noexcept {
             return std::nullopt;
         }
     }
-    result.prefix_bits_ = static_cast<std::uint8_t>(bits);
-    result.family_ = parsed->family();
+    result.prefix_bits_ = bits;
+    result.family_ = family;
     return result;
 }
 
@@ -270,10 +300,6 @@ bool ip_cidr::contains(std::string_view address_text) const noexcept {
 
 namespace {
 
-[[nodiscard]] constexpr unsigned max_prefix_bits(ip_address_family family) noexcept {
-    return family == ip_address_family::ipv4 ? 32U : 128U;
-}
-
 [[nodiscard]] constexpr std::uint8_t host_bit_mask(std::size_t byte_index, unsigned prefix_bits) noexcept {
     const std::size_t boundary = prefix_bits / 8U;
     const unsigned remainder = prefix_bits % 8U;
@@ -289,24 +315,11 @@ namespace {
 }  // namespace
 
 std::optional<ip_prefix> ip_prefix::try_parse(std::string_view text) noexcept {
-    const auto slash = text.find('/');
-    if (slash == std::string_view::npos) {
+    const auto parsed = parse_ip_prefix(text, prefix_length_policy::required);
+    if (!parsed) {
         return std::nullopt;
     }
-    const auto address_text = text.substr(0, slash);
-    const auto parsed = ip_address::try_parse(address_text);
-    if (!parsed || address_text.find('%') != std::string_view::npos) {
-        return std::nullopt;
-    }
-    const auto prefix_text = text.substr(slash + 1);
-    if (prefix_text.empty() || prefix_text.size() > 3 || (prefix_text.size() > 1 && prefix_text.front() == '0')) {
-        return std::nullopt;
-    }
-    const auto prefix = parse_integer<unsigned>(prefix_text);
-    if (!prefix || *prefix > max_prefix_bits(parsed->family())) {
-        return std::nullopt;
-    }
-    return ip_prefix(*parsed, static_cast<std::uint8_t>(*prefix), checked_tag{});
+    return ip_prefix(parsed->address_, parsed->bits_, checked_tag{});
 }
 
 ip_prefix::ip_prefix(std::string_view text) {

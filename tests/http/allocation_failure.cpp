@@ -743,6 +743,24 @@ TEST(Ruvia, multipart_range_slicer_can_retry_after_an_allocation_failure) {
     EXPECT_EQ(output, before + "b\r\n--parts\r\nContent-Type: text/plain\r\nContent-Range: bytes 4-5/6\r\n\r\nef\r\n--parts--\r\n");
 }
 
+TEST(Ruvia, range_slicer_copy_assignment_preserves_in_progress_slice_on_allocation_failure) {
+    ruvia::http_byte_range_slicer destination(ruvia::resolve_http_byte_range_set("bytes=1-2", 4), 4);
+    const ruvia::http_byte_range_slicer source(ruvia::resolve_http_byte_range_set("bytes=0-1,4-5", 6), 6, "text/plain", "parts");
+    std::string output;
+    destination.write("ab", output);
+    ASSERT_EQ(output, "b");
+
+    const auto assign_with_failure = [&] {
+        const allocation_scope scope(0);
+        destination = source;
+    };
+    EXPECT_THROW(assign_with_failure(), std::bad_alloc);
+
+    destination.write("cd", output);
+    EXPECT_EQ(output, "bc");
+    EXPECT_TRUE(destination.complete());
+}
+
 TEST(Ruvia, multipart_range_slicer_reads_aliased_ranges_without_copying_the_chunk) {
     std::string output(1024, 'x');
     output[1] = 'a';

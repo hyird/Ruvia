@@ -167,7 +167,7 @@ public:
     http_byte_range_slicer(const http_byte_range_set& ranges, http_content_length representation_length, std::string_view media_type = {}, std::string_view boundary = {});
     http_byte_range_slicer(std::span<const http_byte_range> ranges, http_content_length representation_length, std::string_view media_type = {}, std::string_view boundary = {});
     http_byte_range_slicer(const http_byte_range_slicer&) = default;
-    http_byte_range_slicer& operator=(const http_byte_range_slicer&) = default;
+    http_byte_range_slicer& operator=(const http_byte_range_slicer& other);
     http_byte_range_slicer(http_byte_range_slicer&& other) noexcept;
     http_byte_range_slicer& operator=(http_byte_range_slicer&& other) noexcept;
 

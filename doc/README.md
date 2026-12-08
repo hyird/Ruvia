@@ -26,7 +26,7 @@
 | `RUVIA_BUILD_CORE` | `ON` | `ASIO_STANDALONE`、`ASIO_NO_DEPRECATED`、`ASIO_DISABLE_SMALL_BLOCK_RECYCLING`、`ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING`（`ruvia::core`） | 构建 `ruvia::core` |
 | `RUVIA_CORE_USE_SYSTEM_ALLOCATOR` | `OFF` | — | 用系统分配器替代 Core 默认的 mimalloc；可由最终链接目标覆盖，见下文 |
 | `RUVIA_BUILD_HTTP` | `ON` | — | 构建 `ruvia::http` |
-| `RUVIA_BUILD_WEB` | `ON` | `OPENSSL_API_COMPAT=30000`、`OPENSSL_NO_DEPRECATED`（`ruvia::web`） | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`；零 DB/Redis 依赖与宏） |
+| `RUVIA_BUILD_WEB` | `ON` | — | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`；零 DB/Redis 依赖与宏） |
 | `RUVIA_BUILD_DB` | `OFF` | — | 构建并安装可选 `ruvia::db`（安装 `"ruvia/entity_storage.h"` 及已启用驱动公开头）；开启任一 DB/Redis 驱动即构建此组件，不改写该缓存开关；需 `RUVIA_BUILD_WEB=ON` 且至少启用一个驱动 |
 | `RUVIA_BUILD_EXAMPLES` | `OFF` | — | 构建 `examples/` 下的示例程序（需开启 `WEB`） |
 | `RUVIA_BUILD_TESTS` | `OFF` | — | 构建 `tests/` 测试套件 |

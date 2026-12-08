@@ -353,7 +353,7 @@ template <typename t_type>
 // The value parameter accepts both lvalue and rvalue worker refs before
 // transferring the stable dispatcher endpoint into the one-shot state.
 // NOLINTNEXTLINE(performance-unnecessary-value-param)
-[[nodiscard]] auto make_one_shot(worker_ref worker_value) {
+[[nodiscard]] std::pair<one_shot_completion<t_type>, one_shot_receiver<t_type>> make_one_shot(worker_ref worker_value) {
     auto state_value = make_worker_wait_state<detail::one_shot_state<t_type>>(std::move(worker_value));
     auto completion = detail::one_shot_access::completion(state_value);
     return std::pair(std::move(completion), detail::one_shot_access::receiver(std::move(state_value)));

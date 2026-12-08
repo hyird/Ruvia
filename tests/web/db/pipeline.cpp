@@ -3117,6 +3117,7 @@ TEST(Ruvia, db_postgresql_stream_sql_errors_preserve_connection) {
                 (void)co_await stream.read();
                 ADD_FAILURE() << "stream ended without reporting the SQL error";
             } catch (const db_error& error) {
+                EXPECT_EQ(error.driver(), db_driver::postgresql);
                 EXPECT_TRUE(error.code() == backend_error_code::command_failed);
                 EXPECT_EQ(error.sql_state(), "23505");
             }
@@ -3127,6 +3128,36 @@ TEST(Ruvia, db_postgresql_stream_sql_errors_preserve_connection) {
         });
         EXPECT_EQ(peer.startups(), std::size_t{1});
     }
+}
+
+TEST(Ruvia, db_postgresql_stream_preserves_sql_error_if_connection_drops_before_ready) {
+    using namespace ruvia;
+    using pipeline_test::peer_type;
+    std::vector<peer_type::postgres_reply> replies{
+        {.error_ = "division by zero", .sql_state_ = "22012", .disconnect_before_ready_ = true},
+        {.rows_ = {"reconnected"}},
+    };
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::move(replies));
+    decltype(auto) context = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context);
+    db_client client(attachment.loop(), peer.config());
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        auto stream = co_await db.query_stream("SELECT 1 / 0");
+        try {
+            (void)co_await stream.read();
+            ADD_FAILURE() << "stream ended without reporting the SQL error";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::command_failed);
+            EXPECT_EQ(error.driver(), db_driver::postgresql);
+            EXPECT_EQ(error.sql_state(), "22012");
+        }
+        EXPECT_FALSE(stream.active());
+        pipeline_test::outcome result;
+        co_await pipeline_test::query(db, "SELECT v FROM records", result);
+        EXPECT_EQ(result.value_, "reconnected");
+    });
+    EXPECT_EQ(peer.startups(), std::size_t{2});
 }
 
 // A pending statement whose caller stops it, or whose timeout passes, leaves

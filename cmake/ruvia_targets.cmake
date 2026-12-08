@@ -33,10 +33,19 @@ function(ruvia_configure_development_target target)
     endif()
 endfunction()
 
+function(ruvia_configure_native_library target visibility)
+    target_compile_features(${target} ${visibility} cxx_std_20)
+    ruvia_apply_warnings(${target})
+    if(MSVC)
+        target_compile_definitions(${target} ${visibility} _WIN32_WINNT=0x0A00)
+        target_compile_options(${target} ${visibility} /utf-8 /Zc:preprocessor /permissive-)
+    endif()
+endfunction()
+
 function(ruvia_configure_library target component)
     add_library(ruvia::${component} ALIAS ${target})
     set_target_properties(${target} PROPERTIES EXPORT_NAME ${component})
-    target_compile_features(${target} PUBLIC cxx_std_20)
+    ruvia_configure_native_library(${target} PUBLIC)
     target_precompile_headers(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.h")
     target_include_directories(${target}
         PUBLIC
@@ -45,11 +54,6 @@ function(ruvia_configure_library target component)
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
-    ruvia_apply_warnings(${target})
-    if(MSVC)
-        target_compile_definitions(${target} PUBLIC _WIN32_WINNT=0x0A00)
-        target_compile_options(${target} PUBLIC /utf-8 /Zc:preprocessor /permissive-)
-    endif()
 endfunction()
 
 function(ruvia_install_component target component)

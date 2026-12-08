@@ -277,12 +277,6 @@ using redis_numeric_bound_buffer = std::array<char, redis_scalar_scratch_size + 
             require_redis_exact_number(static_cast<double>(value.unsigned_value()));
             number = encode_redis_number(value.unsigned_value(), scratch);
             break;
-        case redis_literal_kind::float32: {
-            const double real = value.float32_value();
-            require_redis_exact_number(real);
-            number = encode_redis_number(real, scratch);
-            break;
-        }
         case redis_literal_kind::real: {
             const double real = value.real_value();
             require_redis_exact_number(real);
@@ -332,9 +326,8 @@ using redis_numeric_bound_buffer = std::array<char, redis_scalar_scratch_size + 
                 throw std::invalid_argument("Redis integer primary key is invalid");
             }
             return encode_redis_number(value.unsigned_value(), scratch);
-        case redis_literal_kind::float32:
         case redis_literal_kind::real: {
-            const double number = value.kind() == redis_literal_kind::float32 ? static_cast<double>(value.float32_value()) : value.real_value();
+            const double number = value.real_value();
             if (!std::isfinite(number) || std::trunc(number) != number || std::fabs(number) > redis_max_exact_integer || (column_kind == redis_column_kind::unsigned_value && number < 0.0)) {
                 throw std::invalid_argument("Redis integer primary key is invalid");
             }
@@ -1054,10 +1047,6 @@ std::int64_t redis_literal::signed_value() const noexcept {
 
 std::uint64_t redis_literal::unsigned_value() const noexcept {
     return std::get<std::uint64_t>(storage_);
-}
-
-float redis_literal::float32_value() const noexcept {
-    return std::get<float>(storage_);
 }
 
 double redis_literal::real_value() const noexcept {

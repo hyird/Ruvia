@@ -248,11 +248,21 @@ TEST(Ruvia, http_priority_http2_frame_roundtrips_and_output_bounds) {
     EXPECT_EQ(bytes_value, written);
     EXPECT_FALSE(ruvia::encode_http2_priority_update(bytes_value, 0, {}).has_value());
 
-    std::array text_buf{'X', 'X', 'X'};
-    const auto field_too_small = ruvia::encode_http_priority(text_buf, {.urgency_ = 2, .incremental_ = false});
+    constexpr std::string_view expected = "u=2, i=?0";
+    constexpr ruvia::http_priority_fields fields{.urgency_ = 2, .incremental_ = false};
+    std::array<char, expected.size() - 1> text_buf;
+    text_buf.fill('X');
+    const auto untouched = text_buf;
+    const auto field_too_small = ruvia::encode_http_priority(text_buf, fields);
     ASSERT_FALSE(field_too_small.has_value());
     EXPECT_EQ(field_too_small.error(), ruvia::http_priority_error::output_too_small);
-    EXPECT_EQ(text_buf, (std::array{'X', 'X', 'X'}));
+    EXPECT_EQ(text_buf, untouched);
+
+    std::array<char, expected.size()> exact{};
+    const auto field = ruvia::encode_http_priority(exact, fields);
+    ASSERT_TRUE(field);
+    EXPECT_EQ(std::string_view(exact.data(), *field), expected);
+    EXPECT_EQ(ruvia::format_http_priority(fields), expected);
 }
 
 TEST(Ruvia, http_priority_http2_updates_preserve_target_and_reset_omitted_parameters) {
@@ -304,7 +314,10 @@ TEST(Ruvia, http_priority_http2_complete_dictionary_roundtrip_keeps_explicit_fal
     ASSERT_TRUE(encoded.has_value());
     ASSERT_GE(*encoded, ruvia::http2_frame_header_bytes);
     ASSERT_LE(*encoded, wire.size());
-    const auto roundtrip = ruvia::decode_http2_priority_update(std::span(wire).first(*encoded).subspan(ruvia::http2_frame_header_bytes));
+    const auto encoded_payload = std::span(wire).first(*encoded).subspan(ruvia::http2_frame_header_bytes);
+    ASSERT_GE(encoded_payload.size(), 4U);
+    EXPECT_EQ(ruvia::as_chars(encoded_payload.subspan(4)), "u=5, i=?0");
+    const auto roundtrip = ruvia::decode_http2_priority_update(encoded_payload);
     ASSERT_TRUE(roundtrip.has_value());
     EXPECT_EQ(roundtrip->fields_.urgency_, 5);
     EXPECT_EQ(roundtrip->fields_.incremental_, false);

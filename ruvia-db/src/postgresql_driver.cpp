@@ -346,6 +346,15 @@ task<void> wait_until_result_ready(postgresql_pool& pool, std::size_t index, con
     return db_error(backend_error_code::protocol_error, db_driver::postgresql, message);
 }
 
+void remember_sql_error(pg_conn& connection, const PGresult& result_value, std::optional<db_error>& failure, std::string_view operation) {
+    if (PQstatus(&connection) == CONNECTION_BAD) {
+        throw postgresql_error(connection, operation, backend_error_code::io_error, &result_value);
+    }
+    if (!failure.has_value()) {
+        failure.emplace(postgresql_error(connection, operation, backend_error_code::command_failed, &result_value));
+    }
+}
+
 // Sync can report an error of its own (e.g. a deferred constraint at implicit
 // commit). libpq returns that error and a null boundary before reporting the
 // same Sync's ReadyForQuery as PGRES_PIPELINE_SYNC.
@@ -360,12 +369,7 @@ task<void> wait_until_result_ready(postgresql_pool& pool, std::size_t index, con
             return true;
         }
         if (status == PGRES_FATAL_ERROR) {
-            if (PQstatus(&connection) == CONNECTION_BAD) {
-                throw postgresql_error(connection, operation, backend_error_code::io_error, result_value);
-            }
-            if (!failure.has_value()) {
-                failure.emplace(postgresql_error(connection, operation, backend_error_code::command_failed, result_value));
-            }
+            remember_sql_error(connection, *result_value, failure, operation);
             awaiting_error_boundary = true;
             return false;
         }
@@ -381,10 +385,7 @@ task<void> finish_stream_query(postgresql_pool& pool, std::size_t index, const P
     std::optional<db_error> failure;
     switch (PQresultStatus(&terminal)) {
         case PGRES_FATAL_ERROR:
-            if (PQstatus(connection) == CONNECTION_BAD) {
-                throw postgresql_error(*connection, "PostgreSQL stream", backend_error_code::io_error, &terminal);
-            }
-            failure.emplace(postgresql_error(*connection, "PostgreSQL stream", backend_error_code::command_failed, &terminal));
+            remember_sql_error(*connection, terminal, failure, "PostgreSQL stream");
             break;
         case PGRES_TUPLES_OK:
         case PGRES_COMMAND_OK:
@@ -394,24 +395,42 @@ task<void> finish_stream_query(postgresql_pool& pool, std::size_t index, const P
             throw postgresql_protocol_failure("PostgreSQL stream returned an unsupported result status");
     }
 
-    if (PQisBusy(connection) != 0) {
-        co_await wait_until_result_ready(pool, index, deadline_value);
-    }
-    if (postgresql_result_owner boundary(PQgetResult(connection)); boundary != nullptr) {
-        throw postgresql_protocol_failure("PostgreSQL stream command boundary is missing");
-    }
-    bool awaiting_sync_error_boundary = false;
-    for (;;) {
-        if (PQisBusy(connection) != 0) {
-            co_await wait_until_result_ready(pool, index, deadline_value);
+    try {
+        // Consume any remaining command errors up to the null boundary. Sync
+        // can then yield more errors before its own ReadyForQuery.
+        for (;;) {
+            if (PQisBusy(connection) != 0) {
+                co_await wait_until_result_ready(pool, index, deadline_value);
+            }
+            const postgresql_result_owner boundary(PQgetResult(connection));
+            if (boundary == nullptr) {
+                break;
+            }
+            if (PQresultStatus(boundary.get()) != PGRES_FATAL_ERROR) {
+                throw postgresql_protocol_failure("PostgreSQL stream command boundary is missing");
+            }
+            remember_sql_error(*connection, *boundary, failure, "PostgreSQL stream");
         }
-        postgresql_result_owner sync(PQgetResult(connection));
-        if (consume_sync_result(*connection, sync.get(), failure, awaiting_sync_error_boundary, "PostgreSQL stream")) {
-            break;
+        bool awaiting_sync_error_boundary = false;
+        for (;;) {
+            if (PQisBusy(connection) != 0) {
+                co_await wait_until_result_ready(pool, index, deadline_value);
+            }
+            const postgresql_result_owner sync(PQgetResult(connection));
+            if (consume_sync_result(*connection, sync.get(), failure, awaiting_sync_error_boundary, "PostgreSQL stream")) {
+                break;
+            }
         }
-    }
-    if (PQexitPipelineMode(connection) == 0) {
-        throw postgresql_error(*connection, "PQexitPipelineMode", backend_error_code::protocol_error);
+        if (PQexitPipelineMode(connection) == 0) {
+            throw postgresql_error(*connection, "PQexitPipelineMode", backend_error_code::protocol_error);
+        }
+    } catch (const db_error&) {
+        if (!failure.has_value()) {
+            throw;
+        }
+        // Keep the original SQL diagnostic, but never reuse a connection
+        // whose cleanup failed.
+        pool.close_slot(index);
     }
     if (failure.has_value()) {
         throw std::move(*failure);
@@ -896,19 +915,18 @@ task<void> postgresql_driver::connect(pool_type& pool, std::size_t index, const 
     // result text would be misinterpreted on a non-UTF-8 database (e.g. LATIN1,
     // SQL_ASCII). libpq accepts client_encoding as a connection keyword.
     const bool use_tls = config.tls_.mode_ == client_tls_mode::verify_identity;
+    const auto host = use_tls ? std::make_shared<const std::string>(tls_host) : nullptr;
+    const auto limit = config.tls_.max_outgoing_records_;
     using connection_owner = std::unique_ptr<PGconn, decltype(&PQfinish)>;
     pool.require_connecting(index, deadline_value);
     {
         auto resolved_hosts = make_postgresql_resolved_host_list(tls_host, co_await pool.resolve_host(index, deadline_value));
-        // run_connect_step joins before the pool can release its configuration.
-        auto connection = co_await pool.run_connect_step(index, deadline_value, [&config, step_hosts = std::move(resolved_hosts), tls_host, use_tls] {
-            const auto& identity = config.tls_.identity_;
-            const char* root = !use_tls ? "" : (config.tls_.ca_file_ ? tls_file_name_c_str(*config.tls_.ca_file_) : "system");
-            const auto port = format_db_port(config.port_);
-            const char* minimum_tls = config.tls_.minimum_version_ == tls_version::tls_1_3 ? "TLSv1.3" : "TLSv1.2";
+        auto connection = co_await pool.run_connect_step(index, deadline_value, [step_hosts = std::move(resolved_hosts), host, limit, port = format_db_port(config.port_), username = config.username_, password = config.password_, database = config.database_, ca_file = use_tls ? config.tls_.ca_file_ : std::nullopt, identity = use_tls ? config.tls_.identity_ : std::nullopt, minimum = config.tls_.minimum_version_] {
+            const char* root = !host ? "" : (ca_file ? tls_file_name_c_str(*ca_file) : "system");
+            const char* minimum_tls = minimum == tls_version::tls_1_3 ? "TLSv1.3" : "TLSv1.2";
             const std::array<const char*, 14> keywords{"host", "hostaddr", "port", "user", "password", "dbname", "client_encoding", "sslmode", "sslrootcert", "sslcert", "sslkey", "gssencmode", "ssl_min_protocol_version", nullptr};
-            const std::array<const char*, 14> values{step_hosts.hosts_.c_str(), step_hosts.addresses_.c_str(), port.data(), config.username_.c_str(), config.password_.c_str(), config.database_.c_str(), "UTF8", use_tls ? "verify-full" : "disable", root, identity ? tls_file_name_c_str(identity->certificate_chain_file_) : "", identity ? tls_file_name_c_str(identity->private_key_file_) : "", "disable", minimum_tls, nullptr};
-            native_tls_context_scope tls_scope(use_tls ? tls_host : std::string_view{}, config.tls_.max_outgoing_records_);
+            const std::array<const char*, 14> values{step_hosts.hosts_.c_str(), step_hosts.addresses_.c_str(), port.data(), username.c_str(), password.c_str(), database.c_str(), "UTF8", host ? "verify-full" : "disable", root, identity ? tls_file_name_c_str(identity->certificate_chain_file_) : "", identity ? tls_file_name_c_str(identity->private_key_file_) : "", "disable", minimum_tls, nullptr};
+            native_tls_context_scope tls_scope(host ? std::string_view(*host) : std::string_view{}, limit);
             connection_owner started_connection(PQconnectStartParams(keywords.data(), values.data(), 0), &PQfinish);
             tls_scope.rethrow_failure();
             return started_connection;
@@ -934,8 +952,8 @@ task<void> postgresql_driver::connect(pool_type& pool, std::size_t index, const 
         }
         pool.require_connecting(index, deadline_value);
         {
-            auto step = co_await pool.run_connect_step(index, deadline_value, [connection = connection_owner(std::exchange(slot.connection_, nullptr), &PQfinish), host = use_tls ? tls_host : std::string_view{}, limit = config.tls_.max_outgoing_records_]() mutable {
-                native_tls_context_scope tls_scope(host, limit);
+            auto step = co_await pool.run_connect_step(index, deadline_value, [connection = connection_owner(std::exchange(slot.connection_, nullptr), &PQfinish), host, limit]() mutable {
+                native_tls_context_scope tls_scope(host ? std::string_view(*host) : std::string_view{}, limit);
                 const auto poll_status = PQconnectPoll(connection.get());
                 tls_scope.rethrow_failure();
                 return std::pair(std::move(connection), poll_status);

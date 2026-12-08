@@ -18,7 +18,7 @@ namespace ruvia {
 
 namespace {
 using item_type = http_structured_item;
-constexpr std::size_t max_priority_text_bytes = std::string_view("u=0,i=?0").size();
+constexpr std::size_t max_priority_text_bytes = std::string_view("u=0, i=?0").size();
 constexpr std::size_t http2_priority_target_bytes = 4;
 
 template <typename input_type>
@@ -83,7 +83,7 @@ namespace {
         if (*fields.incremental_) {
             incremental = urgency_bytes != 0 ? ", i" : "i";
         } else {
-            incremental = urgency_bytes != 0 ? ",i=?0" : "i=?0";
+            incremental = urgency_bytes != 0 ? ", i=?0" : "i=?0";
         }
     }
     const auto size = urgency_bytes + incremental.size();

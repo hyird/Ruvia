@@ -492,7 +492,7 @@ TEST(Ruvia, chunked_body_decoder_counts_each_folded_trailer_as_one_field) {
     const auto rejected = over.decode(over_limit);
     EXPECT_TRUE(rejected.holds<http1_chunk_decode_failure>());
     if (const auto* failure = rejected.get_if<http1_chunk_decode_failure>()) {
-        EXPECT_TRUE(failure->error() == ruvia::http1_chunk_decode_error::invalid_framing);
+        EXPECT_TRUE(failure->error() == ruvia::http1_chunk_decode_error::framing_limit_exceeded);
     }
 }
 
@@ -734,6 +734,51 @@ TEST(Ruvia, chunked_body_decoder_bounds_trailers_independently_of_input_segmenta
                 EXPECT_TRUE(replay.holds<http1_chunk_decode_failure>());
                 EXPECT_EQ(replay.consumed_bytes(), std::size_t{0});
             }
+        }
+    }
+}
+
+TEST(Ruvia, chunked_body_decoder_distinguishes_the_trailer_field_count_limit) {
+    for (const std::size_t excess : {0U, 1U}) {
+        std::string wire = "0\r\n";
+        for (std::size_t index = 0; index < ruvia::max_http_header_fields + excess; ++index) {
+            wire.append("X-Trace: hop\r\n");
+        }
+        wire.append("\r\n");
+        http1_chunked_body_decoder decoder;
+        const auto result = decoder.decode(wire);
+        if (excess == 0) {
+            const auto* complete = result.get_if<http1_chunk_decode_complete>();
+            ASSERT_NE(complete, nullptr);
+            EXPECT_EQ(complete->trailers().size(), ruvia::max_http_header_fields);
+        } else {
+            const auto* failure = result.get_if<http1_chunk_decode_failure>();
+            ASSERT_NE(failure, nullptr);
+            EXPECT_EQ(failure->error(), ruvia::http1_chunk_decode_error::framing_limit_exceeded);
+        }
+    }
+}
+
+TEST(Ruvia, chunked_body_decoder_distinguishes_the_normalized_trailer_byte_limit) {
+    // Omitting SP after the colon saves one wire byte, not budget.
+    constexpr std::string_view prefix = "0\r\nX:";
+    constexpr std::string_view terminator = "\r\n\r\n";
+    const auto value_bytes = ruvia::max_http_header_bytes - std::string_view("X: \r\n\r\n").size();
+    for (const std::size_t excess : {0U, 1U}) {
+        std::string wire(prefix);
+        wire.append(value_bytes + excess, 'a');
+        wire.append(terminator);
+        http1_chunked_body_decoder decoder;
+        const auto result = decoder.decode(wire);
+        if (excess == 0) {
+            const auto* complete = result.get_if<http1_chunk_decode_complete>();
+            ASSERT_NE(complete, nullptr);
+            ASSERT_EQ(complete->trailers().size(), 1U);
+            EXPECT_EQ(complete->trailers().front().value(), std::string_view(wire).substr(prefix.size(), value_bytes));
+        } else {
+            const auto* failure = result.get_if<http1_chunk_decode_failure>();
+            ASSERT_NE(failure, nullptr);
+            EXPECT_EQ(failure->error(), ruvia::http1_chunk_decode_error::framing_limit_exceeded);
         }
     }
 }

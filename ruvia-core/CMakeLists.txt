@@ -36,7 +36,7 @@ foreach(_ruvia_allocator IN ITEMS system mimalloc)
     add_library(${_ruvia_allocator_target} STATIC src/task_allocator.cpp)
     add_library(ruvia::${_ruvia_allocator_export} ALIAS ${_ruvia_allocator_target})
     set_target_properties(${_ruvia_allocator_target} PROPERTIES EXPORT_NAME ${_ruvia_allocator_export})
-    ruvia_apply_warnings(${_ruvia_allocator_target})
+    ruvia_configure_native_library(${_ruvia_allocator_target} PRIVATE)
 endforeach()
 target_compile_definitions(ruvia-core-allocator-system PRIVATE RUVIA_CORE_SYSTEM_ALLOCATOR)
 

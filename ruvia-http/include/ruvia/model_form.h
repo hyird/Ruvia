@@ -157,20 +157,20 @@ private:
             } else {
                 slot.mark_invalid_type();
             }
-            return;
-        }
-        if (slot.is_present()) {
-            slot.mark_duplicate();
-            return;
-        }
-        if constexpr (is_form_scalar_or_text<value_type>) {
-            auto parsed_value = parse_form_value<value_type>(field_value, encoding, string_storage);
-            if (parsed_value) {
-                model_value_factory::emplace_parsed(slot, std::move(*parsed_value));
+        } else {
+            if (slot.is_present()) {
+                slot.mark_duplicate();
                 return;
             }
+            if constexpr (is_form_scalar_or_text<value_type>) {
+                auto parsed_value = parse_form_value<value_type>(field_value, encoding, string_storage);
+                if (parsed_value) {
+                    model_value_factory::emplace_parsed(slot, std::move(*parsed_value));
+                    return;
+                }
+            }
+            slot.mark_invalid_type();
         }
-        slot.mark_invalid_type();
     }
 
     template <typename model_type>

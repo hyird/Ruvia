@@ -129,18 +129,6 @@ void connection_scanner::entry::read_request_head(phase timeout_phase) noexcept 
     close_requested_ = false;
     sync_reusable();
 }
-void connection_scanner::entry::begin_keepalive_head_read() noexcept {
-    if (scanner_ == nullptr) {
-        return;
-    }
-    if (phase_ != phase::idle) {
-        read_request_head(phase::idle);
-        return;
-    }
-    reading_request_head_ = true;
-    close_requested_ = false;
-    sync_reusable();
-}
 connection_scanner::entry::phase_scope::~phase_scope() {
     if (entry_.scanner_ == nullptr) {
         return;

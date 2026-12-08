@@ -139,7 +139,7 @@ flowchart LR
 
 ### 构建、平台与 C API 边界
 
-- **ODR、宏卫生与静态链接**：头内非模板函数/变量标 `inline`/`constexpr`，`.cpp` 私有入匿名命名空间（协程夹具例外见 `STYLE.md`）；影响公开布局、模板或 `inline` 定义的宏须由 CMake `PUBLIC` 导出防 ODR 违约（[basic.def.odr](https://timsong-cpp.github.io/cppwp/n4861/basic.def.odr)）；公开宏统一 `RUVIA_`、`__VA_OPT__` 与 `::ruvia::`。CMake 禁 `GLOB`，源码/头与开关同源裁剪，`ruvia_find_package` 与 `ruviaConfig.cmake` 同源生成；静态库控制器经 `ruvia_link_controllers`（`WHOLE_ARCHIVE`/`OBJECT_LIBRARY`）防剥离；非 Windows `ruvia-core` 默认 `WHOLE_ARCHIVE` 链 `mimalloc-static`（Sanitizer 退回普通链接），Windows 用 MSVC 静态 CRT。
+- **ODR、宏卫生与静态链接**：头内非模板函数/变量标 `inline`/`constexpr`，`.cpp` 私有入匿名命名空间（协程夹具例外见 `STYLE.md`）；影响公开布局、模板或 `inline` 定义的宏须由 CMake `PUBLIC` 导出防 ODR 违约（[basic.def.odr](https://timsong-cpp.github.io/cppwp/n4861/basic.def.odr)）；公开宏统一 `RUVIA_`、`__VA_OPT__` 与 `::ruvia::`。CMake 禁 `GLOB`，源码/头与开关同源裁剪，`ruvia_find_package` 与 `ruviaConfig.cmake` 同源生成；静态库控制器经 `ruvia_link_controllers`（`WHOLE_ARCHIVE`/`OBJECT_LIBRARY`）防剥离；分配器选择与 Windows 静态 CRT 见 [构建与安装](doc/README.md)。
 - **跨平台编译与零警告**：锁定 C++20（`CMAKE_CXX_EXTENSIONS=OFF`），兼容 Linux（GCC/Clang，glibc/musl）与 Windows x64（MSVC `/utf-8` `/Zc:preprocessor` `/permissive-`），`(std::max)` 加括号防宏污染，ASCII 转换先转 `unsigned char`；`-Wall -Wextra -Wpedantic`（GCC `-Wshadow=local`）与 MSVC `/W4` 在 `-Werror` 及 CI Release LTO/LTCG 零警告，禁大范围 `#pragma` 压制告警。
 - Linux 与 Windows 的系统调用不同，不代表公开 API 应分叉。优先在已有平台实现中消化句柄、编码和系统错误的差异；只有共同契约无法表达真实差异时，才提出公开接口变更。
 - **原生 API 错误与句柄**：`memcpy`/`memcmp`/`string_view(const char*)` 零长须非空指针，C 句柄立即 RAII 接管，系统调用失败紧邻读 `errno`/`WSAGetLastError()`/`GetLastError()` 转 `error_code`。

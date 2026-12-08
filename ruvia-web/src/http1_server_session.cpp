@@ -739,11 +739,11 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
         std::optional<http_request_rejection> request_rejection;
         // Size of the request head once it is complete; zero until then.
         std::size_t request_head_bytes = 0;
-        // Request timing starts with the request's first bytes: buffered bytes
-        // are already present; an empty keepalive wait samples once bytes arrive.
-        const auto request_start = (!read_buffer.empty() && options_.access_log_.callback_) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        // The active request's first bytes have arrived, even if reserving
+        // space to retain them failed.
+        const auto request_start = options_.access_log_.callback_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (;;) {
-            if (input_limited) {
+            if (std::exchange(input_limited, false)) {
                 request_rejection = reject_input_limit();
                 break;
             }

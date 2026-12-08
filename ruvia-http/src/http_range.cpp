@@ -413,6 +413,13 @@ std::optional<std::uint64_t> compute_http_byte_range_content_length(const http_b
     return compute_http_byte_range_content_length(ranges.ranges(), representation_length, media_type, boundary);
 }
 
+http_byte_range_slicer& http_byte_range_slicer::operator=(const http_byte_range_slicer& other) {
+    if (this != &other) {
+        *this = http_byte_range_slicer(other);
+    }
+    return *this;
+}
+
 http_byte_range_slicer::http_byte_range_slicer(http_byte_range_slicer&& other) noexcept :
     single_range_(other.single_range_),
     ranges_(std::move(other.ranges_)),

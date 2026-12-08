@@ -932,7 +932,7 @@ IPv4 或 IPv6 CIDR 前缀块（或不带前缀的单个地址，视为全宽前�
 | 成员 | 语义 |
 | --- | --- |
 | 默认构造 | 网络全零、前缀 128 位，即只匹配 `::`。 |
-| `try_parse(text)` | 单遍解析 `address` 或 `address/prefix`；前缀不超过 32（IPv4）或 128（IPv6），必须全零主机位，拒绝全部 IPv6 zone 拼写（含 `%0`）。非法返回 `nullopt`。 |
+| `try_parse(text)` | 解析 `address` 或 `address/prefix`；前缀不超过 32（IPv4）或 128（IPv6），拒绝多位前缀的前导零、非零主机位及全部 IPv6 zone 拼写（含 `%0`）。非法返回 `nullopt`。 |
 | `contains(address)` | 是否落在块内；IPv6 块匹配时忽略对端 scope，IPv4 块保持上述映射规则。 |
 | `contains(address_text)` | 先 `ip_address::try_parse`；无法解析时返回 `false`。 |
 | `operator==` | 按保存的网络与前缀长度比较。 |
@@ -4757,6 +4757,7 @@ struct http_priority_update final {
 | `http_priority_update` | 解码的 PRIORITY_UPDATE：`element_id_` 被优先流号，`push_` 对偶数 ID（服务器推送流）为 `true`，`fields_` 为优先级参数。 |
 
 接收端按 RFC 9218 §4 忽略越界或类型不符的对端参数，不套用本地构造的异常规则。
+写出 `Priority` 字典时，成员之间以逗号和一个空格分隔。
 
 #### 8.8.2 自由函数
 
@@ -4790,14 +4791,14 @@ ruvia::http_priority_fields local{.urgency_ = 2, .incremental_ = true};
 ### 8.9 `"ruvia/http_uri.h"`
 <a id="api-http-uri-h"></a>
 
-DNS 名称原语、`host[:port]` 分隔符拆分与零拷贝 HTTP(S)/WS(S) URL 拆解。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_authority.h"`](#api-http-authority-h)（`http_authority_view`、`http_authority_policy`）、[`"ruvia/http_message.h"`](#api-http-message-h)。源码：[`ruvia-http/include/ruvia/http_uri.h`](../ruvia-http/include/ruvia/http_uri.h)
+DNS 名称原语、`host[:port]` 分隔符拆分与零拷贝 HTTP(S)/WS(S) URL 拆解。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_authority.h"`](#api-http-authority-h)（`http_authority_view`、`http_authority_policy`）。源码：[`ruvia-http/include/ruvia/http_uri.h`](../ruvia-http/include/ruvia/http_uri.h)
 
 ```cpp
 namespace ruvia {
 [[nodiscard]] bool is_valid_dns_domain_name(std::string_view name) noexcept;
 [[nodiscard]] constexpr bool is_dns_subdomain_of(std::string_view host, std::string_view domain) noexcept;
 
-[[nodiscard]] bool split_uri_host_port(borrowed_text value RUVIA_LIFETIMEBOUND, std::string_view& host, std::string_view& port, bool& has_port) noexcept;
+[[nodiscard]] bool split_uri_host_port(borrowed_text value, std::string_view& host, std::string_view& port, bool& has_port) noexcept;
 
 class http_url_view final {
 public:
@@ -5458,6 +5459,8 @@ public:
 
 流式字节范围切片器：接收按顺序到来的表示数据块（或从指定表示偏移开始的部分数据块），把属于所选区间的字节连同 multipart 分帧追加到调用方缓冲区。构造时复制区间、媒体类型与边界，此后不借用输入。
 
+拷贝保留区间及切片进度；拷贝赋值失败时，目标仍可从原来的位置继续切片。
+
 移动转移区间及切片进度。源对象不再报告完成，也不能继续 `write()` 或 `finish()`；重新赋值后才可复用，`reset()` 不恢复区间。
 
 `write()` 的输入块可以借用输出缓冲区，所选字节包含字符串原末尾的 NUL 时也会原样追加。
@@ -5533,7 +5536,7 @@ public:
 | 视图访问器 | 借用计划；右值重载 `= delete`；被移动后的对象返回空视图 |
 | `content_length()` | 正文总字节数；被移动后的对象为 `0` |
 | `clone()` | 深拷贝；被移动后的对象调用时抛出 `std::invalid_argument`；分配失败传播 `std::bad_alloc` |
-| `make_http_multipart_byte_range_plan(...)` | 各段写出 `Content-Range`；仅当表示提供 `Content-Type` 时写入各段（RFC 9110 §15.3.7.2）。各段不携带 `Content-Encoding`；编码表示的多范围请求由 [9.2.5](#api-http-representation-h) 规划为完整响应。集合 `ignored()` / `unsatisfiable()`、区间数小于 2 或大于 `http_byte_range_set::capacity`、表示长度为 `0`、非空 `media_type` 或 `boundary` 不合法、区间越界或长度为 `0` 均抛出 `std::invalid_argument`；大小溢出抛出 `std::length_error`。不要求区间升序 |
+| `make_http_multipart_byte_range_plan(...)` | 各段写出 `Content-Range`；仅当表示提供 `Content-Type` 时写入各段（RFC 9110 §15.3.7.2）。各段不携带 `Content-Encoding`；编码表示的多范围请求由 [9.2.5](#api-http-representation-h) 规划为完整响应。集合 `ignored()` / `unsatisfiable()`、区间数小于 2、表示长度为 `0`、非空 `media_type` 或 `boundary` 不合法、区间越界或长度为 `0` 均抛出 `std::invalid_argument`；大小溢出抛出 `std::length_error`。不要求区间升序 |
 
 出站长度参数统一使用 [`http_content_length`](#api-http-content-length-h)：非负整数可直接传入，负数在构造时抛出 `std::invalid_argument`；已解析或已计算的长度仍以 `std::uint64_t` 返回。
 
@@ -5817,8 +5820,8 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| 构造函数 | 固定源站的方案与主机；方括号包围的 IPv6 主机去掉括号保存。`http_origin_view` 重载取其 `scheme()` 与 `host()` |
-| `set_cookie(name, value)` | 追加或覆盖一个应用配置的 Cookie：路径 `/`、host-only、非 `Secure`、永不过期；不校验内容，不受 `max_cookies_` / `max_cookie_bytes_` 拒绝，但其字节计入 `storage_bytes()`。配置 Cookie 不会被接收的同名 Cookie 替换，且总会发送（与 `include_received` 无关） |
+| 构造函数 | 固定源站的方案与主机；IPv6 主机按地址值比较，不区分等价拼写。`http_origin_view` 重载取其 `scheme()` 与 `host()` |
+| `set_cookie(name, value)` | 追加或覆盖一个应用配置的 Cookie：路径 `/`、host-only、非 `Secure`、永不过期；名称或值非法时抛出 `std::invalid_argument`。不受 `max_cookies_` / `max_cookie_bytes_` 拒绝，但其字节计入 `storage_bytes()`。配置 Cookie 不会被接收的同名 Cookie 替换，且总会发送（与 `include_received` 无关） |
 | `apply_set_cookie(target, value, now)` | 吸收一个 `Set-Cookie` 值。先淘汰已过期条目；再以 `parse_set_cookie()` 解析；以下情形拒绝并返回 `false`：解析失败、非 `https` 源站收到 `Secure`、`Domain` 与主机不域匹配、`SameSite=None` 或 `Partitioned` 缺少 `Secure`、名称前缀约束不满足、新增或替换后超出容量。返回 `true` 表示已存储、已替换或已按删除处理 |
 | `apply_response_cookies(target, headers, now)` | 对首部块中每个 `Set-Cookie` 行（大小写不敏感）执行与 `apply_set_cookie` 相同的处理，被拒绝的行静默忽略 |
 | `format_cookie_header(target, include_received, now)` | 生成出站 `Cookie` 字段值（以 `"; "` 连接，经 `append_cookie_request_pair()` 写出）；没有匹配时返回空字符串 |
@@ -5826,7 +5829,7 @@ public:
 | `size()` / `empty()` | 条目数（含配置 Cookie） |
 | `storage_bytes()` | 全部条目名称、值、路径、域字节数之和 |
 | `clear()` | 删除全部条目（含配置 Cookie） |
-| `cookie_domain_matches(host, domain)` | RFC 6265 §5.1.3：`domain` 为空、或与 `host` 大小写不敏感相等时为真；`host` 为 IP 字面量时只允许相等；否则要求 `host` 是 `domain` 在标签边界上的 DNS 子域。不内置公共后缀列表 |
+| `cookie_domain_matches(host, domain)` | `domain` 为空、或与 `host` 大小写不敏感相等时为真。IPv6 可带方括号，不同拼写按地址精确比较。IP 字面量不匹配后缀；DNS 子域须在标签边界上匹配（RFC 6265 §5.1.3）。不内置公共后缀列表 |
 | `cookie_path_matches(request_path, cookie_path)` | RFC 6265 §5.1.4：Cookie 路径为空或 `/` 时匹配任何以 `/` 开头的路径；否则要求请求路径以 Cookie 路径开头，且二者相等、Cookie 路径以 `/` 结尾、或请求路径在该前缀之后紧接 `/` |
 | `request_path_only(target)` | 由绝对 URI 提取路径；普通路径截去第一个 `?` 或 `#` 及之后的部分；视图借用 `target` 或静态字面量 |
 | `default_cookie_path(target)` | RFC 6265 §5.1.4 default-path：路径为空、不以 `/` 开头或只有一个 `/` 时为 `"/"`，否则为最后一个 `/` 之前的部分（不含该 `/`）；视图借用 `target` 或静态字面量 |
@@ -5837,7 +5840,7 @@ public:
 
 - 路径取 `Set-Cookie` 的 `Path`，缺失或无效时取 `default_cookie_path(target)`。
 - **过期**：`Max-Age` 优先于 `Expires`，两者均缺省则为会话 Cookie。有效 `Max-Age` 在解析时封顶为 `max_cookie_age_seconds`；`Expires` 最晚为 `now + 400 天`。期限计算保留时钟精度，超出可表示范围时饱和到时钟上界。期限已到（包括饱和后等于 `now`）或 `Max-Age <= 0` 时只删除同一标识，不占配额；没有对应条目也返回 `true`。
-- 标识为（名称、路径、`Partitioned` 标志、域）：域为空时以源站主机代替，域比较大小写不敏感。命中时替换值、域、过期时间、`Secure` 与 `Partitioned`；值或域缩至原缓冲容量一半以下（含一半）时释放过大的堆缓冲。
+- 标识为（名称、路径、`Partitioned` 标志、域）：域为空时以源站主机代替；域比较大小写不敏感，等价的 IPv6 拼写属于同一标识。命中时替换值、域、过期时间、`Secure` 与 `Partitioned`；值或域缩至原缓冲容量一半以下（含一半）时释放过大的堆缓冲。
 - **发送顺序（RFC 6265 §5.4）**：路径更长者优先，同长度时按创建时间由早到晚排列；同一创建时间保持插入顺序。替换 Cookie 保留原创建时间。
 - 容量：新增条目在条目数已达 `max_cookies_` 时被拒绝；新增或替换后字节总数超过 `max_cookie_bytes_` 时被拒绝。容器不会为腾出空间而淘汰未过期的条目，过期条目在吸收或生成首部时惰性淘汰。
 
@@ -6544,7 +6547,7 @@ enum class http1_body_decode_error : std::uint8_t {
 | 成员 | 值 | 含义 | 请求侧映射（`make_http_protocol_error`） | 响应侧诊断（`http1_body_decode_error_message`） |
 |---|---|---|---|---|
 | `invalid_framing` | 0 | chunk 分帧或 Trailer 区段格式错误。 | `400`，code `invalid_chunked_body` | `invalid HTTP/1 response body framing` |
-| `framing_limit_exceeded` | 1 | chunk-size 行、chunk-ext 预算或 Trailer 区段超出 `max_http_header_bytes`。 | `413`，code `chunked_framing_too_large` | `invalid HTTP/1 response body framing` |
+| `framing_limit_exceeded` | 1 | chunk-size 行、chunk-ext 或 Trailer 区段超过各自预算。 | `413`，code `chunked_framing_too_large` | `invalid HTTP/1 response body framing` |
 | `body_limit_exceeded` | 2 | chunk 载荷或传输解码后内容超出 `http1_body_decoder_options::body_limit_`。 | `413`，code `request_body_too_large` | `HTTP/1 response body is too large` |
 | `invalid_transfer_coding` | 3 | 编码字节损坏、编码结束后仍有字节、或完整的 chunked 分帧留下未完成的编码。 | `400`，code `invalid_transfer_coding_body` | `invalid HTTP/1 response transfer coding` |
 | `incomplete_body` | 4 | 输入在分帧结束前结束（EOF）。 | `400`，code `incomplete_request_body` | `incomplete HTTP/1 response body` |
@@ -6710,7 +6713,7 @@ struct http1_chunked_body_decoder_options final {
 |---|---|---|
 | `invalid_framing` | 0 | 允许的前缀内 chunk 分帧或 Trailer 格式错误（含以裸 LF 结尾的行）。 |
 | `body_limit_exceeded` | 1 | chunk 载荷累计超出 `body_limit_`。 |
-| `framing_limit_exceeded` | 2 | 单个 chunk-size 行、Trailer 区段或每消息 chunk-ext 预算超出 `max_http_header_bytes`。 |
+| `framing_limit_exceeded` | 2 | 单个 chunk-size 行或每消息 chunk-ext 超出 `max_http_header_bytes`，或 Trailer 区段超出线面字节、规范化字段字节或字段数量预算。 |
 
 `http1_chunk_decode_complete` 表示 chunked 正文结束（含零长度 chunk 与 Trailer 区段），只由解码器构造；`trailers()` 是收到的 Trailer 区段（无则为空），字段借用产生它的解码器（有效期见下）。
 
@@ -8301,6 +8304,8 @@ struct http2_connection_options final {
 | `max_non_progress_frames_` | `1000` | 非推进帧预算（见 11.4.6）；为 0 时 `server()` / `client()` 抛 `std::invalid_argument` |
 | `header_table_size_`、`max_concurrent_streams_`、`initial_window_size_`、`max_frame_size_`、`max_header_list_size_`、`enable_connect_protocol_` | `4096` / `128` / `1 MiB` / `16 KiB` / `64 KiB` / `true` | 连接前言通告的本端 HTTP/2 SETTINGS（RFC 9113 §6.5.2） |
 | `request_target_policy_` | `strict_rfc3986` | 入站请求目标校验策略 |
+
+收到的 `HEADERS` / `PUSH_PROMISE` 与后续 `CONTINUATION` 的载荷字节累计不得超过 `max_header_list_size_` 的四倍；超限以 `COMPRESSION_ERROR` 关闭连接。
 
 #### 11.4.5 `class http2_connection`
 
@@ -10654,7 +10659,7 @@ struct signup final : ruvia::model_base<signup,
 | --- | --- |
 | `ruvia::tagged_variant<TagField, tagged_case<Tag, Model>...>` | 基于内嵌鉴别器字段 `TagField`（如 `"type"`）的单遍可辨识联合体：JSON 解析按鉴别器值路由到具体 `RUVIA_MODEL` 分支，序列化自动注入鉴别器字段（若模型自身未声明同名字段）；提供 `.clone()`、`index()`、`tag()`、`is<M>()`、`get_if<M>()`、`get<M>()`、`emplace<M>(...)`、`visit(fn)`（右值取引用重载已删除） |
 | `to_json(value)`、`append_json(std::string& out, value)` | 序列化模型、`tagged_variant`、标量、富值类型、`array`、`boxed_array`、`map`、`json_value`、`json_object` |
-| `parse_json<T>(std::string_view, model_parse_options = {})` | 拥有型解析：返回 `model_parse_result<T>`（所有字符串与动态 token 拥有独立存储；未知字段拒绝模式收集对象内**全部**未知字段路径） |
+| `parse_json<T>(std::string_view, model_parse_options = {})` | 拥有型解析：返回 `model_parse_result<T>`（所有字符串与动态 token 拥有独立存储；未知字段拒绝模式收集对象内**全部**未知字段路径）。遇到 JSON 语法错误或耗尽解析预算时，不返回中途收集的结构诊断 |
 | `parse_json_borrowed<T>(borrowed_text RUVIA_LIFETIMEBOUND, model_parse_options = {})` | 零拷贝解析：未转义 `ruvia::string` 与动态 `json_value` / `json_object` 直接借用输入缓冲区切片（编译期拒绝右值临时 `std::string`） |
 | `from_json<Model>(const json_value& \| const json_object&, options)` | 从动态 JSON token 解析声明式模型 |
 | `json_value::get<T>()`、`json_value::get<T>(field)`、`json_object::get<T>(field)` | 类型化提取模型字段类型（含嵌套 `RUVIA_MODEL` 并执行校验规则）；`decimal` 可精确提取可表示的指数形式 JSON 数字，不经浮点转换。 |

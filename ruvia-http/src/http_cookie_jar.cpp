@@ -20,17 +20,28 @@
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
-#include "ruvia/ip_address.h"
+#include "ruvia/http_uri.h"
 
 namespace ruvia {
 
 namespace {
 
-[[nodiscard]] bool is_cookie_ip_host(std::string_view host) noexcept {
-    if (!host.empty() && host.front() == '[' && host.back() == ']') {
+[[nodiscard]] auto parse_cookie_ipv6(std::string_view text) noexcept {
+    if (text.size() >= 2 && text.front() == '[' && text.back() == ']') {
+        text = text.substr(1, text.size() - 2);
+    }
+    return detail::parse_ipv6_address(text);
+}
+
+[[nodiscard]] bool cookie_domains_equal(std::string_view left, std::string_view right) noexcept {
+    if (http_ascii_equals_ignore_case(left, right)) {
         return true;
     }
-    return ip_address::try_parse(host).has_value();
+    if (left.find(':') == std::string_view::npos || right.find(':') == std::string_view::npos) {
+        return false;
+    }
+    const auto address = parse_cookie_ipv6(left);
+    return address && address == parse_cookie_ipv6(right);
 }
 
 [[nodiscard]] std::chrono::system_clock::time_point compute_cookie_expiration(std::chrono::system_clock::time_point now, std::int64_t max_age_seconds) noexcept {
@@ -74,13 +85,10 @@ void http_cookie_jar::normalize_host() {
 }
 
 bool http_cookie_jar::cookie_domain_matches(std::string_view host, std::string_view domain) noexcept {
-    if (domain.empty()) {
+    if (domain.empty() || cookie_domains_equal(host, domain)) {
         return true;
     }
-    if (http_ascii_equals_ignore_case(host, domain)) {
-        return true;
-    }
-    if (is_cookie_ip_host(host)) {
+    if (host.starts_with('[') || host.find(':') != std::string_view::npos || detail::parse_ipv4_address(host)) {
         return false;
     }
     return is_dns_subdomain_of(host, domain);
@@ -258,7 +266,7 @@ bool http_cookie_jar::store_received_cookie(const received_cookie& cookie, std::
         if (current->configured_) {
             continue;
         }
-        if (current->name_ == cookie.name_ && current->path_ == cookie.path_ && current->partitioned_ == cookie.partitioned_ && http_ascii_equals_ignore_case(identity_domain(current->domain_), cookie_domain)) {
+        if (current->name_ == cookie.name_ && current->path_ == cookie.path_ && current->partitioned_ == cookie.partitioned_ && cookie_domains_equal(identity_domain(current->domain_), cookie_domain)) {
             match = current;
             break;
         }

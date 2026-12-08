@@ -58,27 +58,11 @@ public:
     }
 };
 
-class mysql_thread_env final {
-public:
-    mysql_thread_env() {
-        if (mysql_thread_init() != 0) {
-            throw db_error(backend_error_code::connect_failed, db_driver::mariadb, "failed to initialize the MariaDB client thread");
-        }
-    }
-
-    mysql_thread_env(const mysql_thread_env&) = delete;
-    mysql_thread_env& operator=(const mysql_thread_env&) = delete;
-
-    ~mysql_thread_env() {
-        mysql_thread_end();
-    }
-};
-
-void ensure_mysql_thread_initialized() {
-    static mysql_library_env library_env;
-    static thread_local mysql_thread_env thread_env;
+// Connector/C's thread init/end APIs are no-ops. Initialize the library
+// before creating handles so their retirement never needs initialization.
+void ensure_mysql_library_initialized() {
+    static const mysql_library_env library_env;
     (void)library_env;
-    (void)thread_env;
 }
 
 [[nodiscard]] bool set_mysql_timeout(MYSQL& connection, mysql_option option, std::optional<timeout_duration> timeout) noexcept {
@@ -134,7 +118,6 @@ struct mysql_wait_deadline final {
 
 struct mysql_connection_deleter final {
     void operator()(MYSQL* connection) const noexcept {
-        ensure_mysql_thread_initialized();
         mariadb_driver::close_connection(*connection);
     }
 };
@@ -371,6 +354,9 @@ void materialize_mysql_rows(db_rows& output, MYSQL_RES& raw_result) {
     }
     while (auto* row = mysql_fetch_row(&raw_result)) {
         const auto* lengths = mysql_fetch_lengths(&raw_result);
+        if (lengths == nullptr) {
+            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB row is missing field lengths");
+        }
         const auto row_start = result_fields.size();
         for (std::size_t i = 0; i < field_count; ++i) {
             if (row[i] == nullptr) {
@@ -815,7 +801,7 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
     slot.session_.stream_ = {};
     auto resolved_hosts = make_mariadb_resolved_host_list(co_await pool.resolve_host(index, deadline_value));
 
-    ensure_mysql_thread_initialized();
+    ensure_mysql_library_initialized();
     mysql_connection_owner connection(mysql_init(nullptr));
     if (!connection) {
         throw db_error(backend_error_code::connect_failed, db_driver::mariadb, "mysql_init failed");
@@ -892,7 +878,6 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
     });
     {
         auto step = co_await pool.run_connect_step(index, deadline_value, [connection = std::move(connection), input = startup]() mutable {
-            ensure_mysql_thread_initialized();
             MYSQL* step_connected = nullptr;
             native_tls_context_scope tls_scope(input->tls_host_, input->tls_record_limit_);
             const auto step_status = mysql_real_connect_start(&step_connected, connection.get(), input->hosts_.c_str(), input->username_.c_str(), input->password_.c_str(), input->database_.empty() ? nullptr : input->database_.c_str(), input->port_, nullptr, input->flags_);
@@ -909,7 +894,6 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
         pool.require_connecting(index, deadline_value);
         {
             auto step = co_await pool.run_connect_step(index, deadline_value, [connection = mysql_connection_owner(std::exchange(slot.connection_, nullptr)), input = startup, ready]() mutable {
-                ensure_mysql_thread_initialized();
                 MYSQL* step_connected = nullptr;
                 native_tls_context_scope tls_scope(input->tls_host_, input->tls_record_limit_);
                 const auto step_status = mysql_real_connect_cont(&step_connected, connection.get(), ready);
@@ -1318,6 +1302,9 @@ task<db_stream_step> mariadb_driver::read_stream_row(pool_type& pool, std::size_
     }
     const auto field_count = static_cast<std::size_t>(mysql_num_fields(raw_result));
     const auto* lengths = mysql_fetch_lengths(raw_result);
+    if (lengths == nullptr) {
+        throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB row is missing field lengths");
+    }
     co_return db_result_access::materialize_stream_row(fields, column_names, field_count, [&](std::size_t i) -> std::optional<std::string_view> {
         return row[i] == nullptr ? std::nullopt : std::optional<std::string_view>(std::string_view(row[i], lengths[i]));
     });

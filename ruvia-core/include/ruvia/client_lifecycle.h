@@ -57,6 +57,9 @@ public:
         if (phase_.load(std::memory_order_acquire) != client_phase::closed || !close_complete_ || operations_.has_pending_operations()) {
             std::terminate();
         }
+        if (close_failure_ && !close_failure_observed_) {
+            report_unhandled_failure("client_lifecycle::close", std::move(close_failure_));
+        }
     }
 
     client_lifecycle(const client_lifecycle&) = delete;
@@ -135,6 +138,30 @@ public:
 private:
     enum class shutdown_mode : std::uint8_t { caller,
         retirement };
+
+    class caller_wait_guard final {
+    public:
+        caller_wait_guard(client_lifecycle& lifecycle, bool active) noexcept :
+            lifecycle_(lifecycle),
+            active_(active) {
+            if (active_) {
+                ++lifecycle_.caller_close_waiters_;
+            }
+        }
+
+        caller_wait_guard(const caller_wait_guard&) = delete;
+        caller_wait_guard& operator=(const caller_wait_guard&) = delete;
+
+        ~caller_wait_guard() {
+            if (active_) {
+                --lifecycle_.caller_close_waiters_;
+            }
+        }
+
+    private:
+        client_lifecycle& lifecycle_;
+        bool active_;
+    };
 
     [[nodiscard]] static std::string message(std::string_view suffix) {
         std::string result(owner_type::client_name);
@@ -216,9 +243,14 @@ private:
             // We may beat a foreign request_close()'s deferred callback even
             // if it already claimed the closing phase. Join the same close in
             // either order and preserve the startup error.
+            // A distinct close failure remains available to shutdown().
+            const caller_wait_guard waiter_guard(*this, true);
             start_close();
             while (!close_complete_) {
                 co_await close_signal_.wait();
+            }
+            if (close_failure_ && equivalent_failures(close_failure_, failure)) {
+                close_failure_observed_ = true;
             }
             std::rethrow_exception(failure);
         }
@@ -245,30 +277,14 @@ private:
         if (!lifecycle.loop_.worker().is_current()) {
             throw std::logic_error("client shutdown must run on its bound event loop");
         }
-        struct caller_wait_guard final {
-            client_lifecycle& lifecycle_;
-            bool active_;
-
-            caller_wait_guard(client_lifecycle& lifecycle, bool active) noexcept :
-                lifecycle_(lifecycle),
-                active_(active) {
-                if (active_) {
-                    ++lifecycle_.caller_close_waiters_;
-                }
-            }
-
-            ~caller_wait_guard() {
-                if (active_) {
-                    --lifecycle_.caller_close_waiters_;
-                }
-            }
-        } waiter_guard(lifecycle, mode == shutdown_mode::caller);
+        const caller_wait_guard waiter_guard(lifecycle, mode == shutdown_mode::caller);
         // The coroutine frame retains the client until its cleanup completes.
         lifecycle.start_close();
         while (!lifecycle.close_complete_) {
             co_await lifecycle.close_signal_.wait();
         }
         if (mode == shutdown_mode::caller && lifecycle.close_failure_) {
+            lifecycle.close_failure_observed_ = true;
             std::rethrow_exception(lifecycle.close_failure_);
         }
     }
@@ -330,6 +346,7 @@ private:
         publish_closed();
         close_signal_.notify();
         if (close_failure_ && caller_close_waiters_ == 0) {
+            close_failure_observed_ = true;
             loop_.report_failure(close_failure_);
         }
     }
@@ -347,6 +364,7 @@ private:
     bool close_started_{};
     bool close_complete_{};
     std::exception_ptr close_failure_;
+    bool close_failure_observed_{};
     std::size_t caller_close_waiters_{0};
     std::atomic<client_phase> phase_;
     bool connecting_{};

@@ -96,7 +96,7 @@ public:
         return std::holds_alternative<suspended_type>(state_) || std::holds_alternative<ready_after_suspend_type>(state_);
     }
 
-    [[nodiscard]] auto take_ready_before_suspend() & noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
+    [[nodiscard]] std::conditional_t<std::is_void_v<t_type>, bool, std::optional<t_type>> take_ready_before_suspend() & noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
         if constexpr (std::is_void_v<t_type>) {
             if (std::holds_alternative<ready_before_suspend_type>(state_)) {
                 state_.template emplace<consumed_type>();
@@ -112,7 +112,7 @@ public:
             return std::optional<t_type>{};
         }
     }
-    auto take_ready_before_suspend() && = delete;
+    std::conditional_t<std::is_void_v<t_type>, bool, std::optional<t_type>> take_ready_before_suspend() && = delete;
 
 private:
     struct pending_type final {};

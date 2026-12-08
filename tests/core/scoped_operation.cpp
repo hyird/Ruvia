@@ -898,18 +898,18 @@ TEST(Ruvia, scoped_operation_reuses_worker_timer_and_signal_across_scopes) {
         ruvia::worker_signal tick(worker);
         int ticks = 0;
         ruvia::worker_timer_registration timer;
-        const auto wait_for_tick = [&]() -> ruvia::task<int> {
+        const auto wait_for_tick = [](const ruvia::worker_ref& target, ruvia::worker_signal& completed, int& count, ruvia::worker_timer_registration& registration) -> ruvia::task<int> {
             // A due timer completes on a later worker turn, without a timed sleep.
-            const auto on_tick = [&](ruvia::worker_timer_status status) {
+            const auto on_tick = [&completed, &count](ruvia::worker_timer_status status) {
                 EXPECT_EQ(status, ruvia::worker_timer_status::expired);
-                ++ticks;
-                tick.notify();
+                ++count;
+                completed.notify();
             };
-            if (!timer.schedule(worker, std::chrono::steady_clock::now(), on_tick)) {
+            if (!registration.schedule(target, std::chrono::steady_clock::now(), on_tick)) {
                 throw std::runtime_error("worker rejected the timer");
             }
-            co_await tick.wait();
-            co_return ticks;
+            co_await completed.wait();
+            co_return count;
         };
 
         int first_expirations = 0;
@@ -917,7 +917,7 @@ TEST(Ruvia, scoped_operation_reuses_worker_timer_and_signal_across_scopes) {
         first.bind_worker(worker);
         test_scoped_capability first_capability(first, first_expirations);
         for (const int expected : {1, 2}) {
-            EXPECT_EQ(co_await first_capability.attach(wait_for_tick()), expected);
+            EXPECT_EQ(co_await first_capability.attach(wait_for_tick(worker, tick, ticks, timer)), expected);
             EXPECT_FALSE(first.has_pending_operations());
             EXPECT_EQ(first_expirations, 0);
         }
@@ -928,7 +928,7 @@ TEST(Ruvia, scoped_operation_reuses_worker_timer_and_signal_across_scopes) {
         ruvia::operation_scope second;
         second.bind_worker(worker);
         test_scoped_capability second_capability(second, second_expirations);
-        EXPECT_EQ(co_await second_capability.attach(wait_for_tick()), 3);
+        EXPECT_EQ(co_await second_capability.attach(wait_for_tick(worker, tick, ticks, timer)), 3);
         EXPECT_FALSE(second.has_pending_operations());
         EXPECT_EQ(second_expirations, 0);
         co_await second.close_and_join();
@@ -1017,27 +1017,27 @@ TEST(Ruvia, scoped_operation_publishes_one_owned_root_result_after_close) {
         ruvia::worker_signal started(worker);
         ruvia::worker_signal release(worker);
 
-        auto produce = [&](tracked_payload input) -> ruvia::task<owned_result> {
-            started.notify();
-            co_await release.wait();
-            EXPECT_FALSE(scope.active());
+        const auto produce = [](tracked_payload input, ruvia::worker_signal& entered, ruvia::worker_signal& resume, ruvia::operation_scope& operations, int& write_count, payload_counter& result_allocations) -> ruvia::task<owned_result> {
+            entered.notify();
+            co_await resume.wait();
+            EXPECT_FALSE(operations.active());
             EXPECT_EQ(input.size(), 1024U);
-            ++writes;
-            co_return owned_result(2048, 'r', &result_resource);
+            ++write_count;
+            co_return owned_result(2048, 'r', &result_allocations);
         };
-        auto pending = loop.submit(scope.attach(produce(tracked_payload(1024, 'p', &frame_resource)))).take_value();
-        auto close = [&]() -> ruvia::task<void> {
-            co_await started.wait();
-            EXPECT_FALSE(pending.ready());
+        auto pending = loop.submit(scope.attach(produce(tracked_payload(1024, 'p', &frame_resource), started, release, scope, writes, result_resource))).take_value();
+        const auto close = [](ruvia::worker_signal& entered, ruvia::worker_signal& resume, const ruvia::root_task<owned_result>& result, const ruvia::worker_ref& target, ruvia::operation_scope& operations, const payload_counter& frame_allocations) -> ruvia::task<void> {
+            co_await entered.wait();
+            EXPECT_FALSE(result.ready());
             // Post the release so close_and_join seals the running operation first.
-            asio::post(ruvia::asio_executor(worker), [&release] {
-                release.notify();
+            asio::post(ruvia::asio_executor(target), [&resume] {
+                resume.notify();
             });
-            co_await scope.close_and_join();
-            EXPECT_FALSE(scope.has_pending_operations());
-            EXPECT_EQ(frame_resource.live_allocations(), 0U);
+            co_await operations.close_and_join();
+            EXPECT_FALSE(operations.has_pending_operations());
+            EXPECT_EQ(frame_allocations.live_allocations(), 0U);
         };
-        ruvia::test::run_worker_tasks(attachment, close());
+        ruvia::test::run_worker_tasks(attachment, close(started, release, pending, worker, scope, frame_resource));
         return pending;
     }();
 
@@ -1074,12 +1074,12 @@ TEST(Ruvia, scoped_operation_join_waits_for_both_independently_ready_root_result
     auto early = loop.submit(operations.attach(produce(release_early, 17))).take_value();
     context.poll();
 
-    const auto close = [&]() -> ruvia::task<void> {
-        co_await operations.close_and_join();
-        EXPECT_FALSE(operations.has_pending_operations());
-        EXPECT_EQ(expired_count, 1);
+    const auto close = [](ruvia::operation_scope& scope, const int& expirations) -> ruvia::task<void> {
+        co_await scope.close_and_join();
+        EXPECT_FALSE(scope.has_pending_operations());
+        EXPECT_EQ(expirations, 1);
     };
-    auto joined = loop.submit(close()).take_value();
+    auto joined = loop.submit(close(operations, expired_count)).take_value();
     context.poll();
     EXPECT_FALSE(operations.active());
 
@@ -1124,18 +1124,15 @@ TEST(Ruvia, scoped_operation_can_swap_pending_root_results_during_join) {
         ruvia::operation_scope operations;
         operations.bind_worker(worker);
 
-        const auto produce = [&](std::size_t size, char fill) -> ruvia::task<owned_result> {
-            co_await release.wait();
-            co_return owned_result(size, fill, &result_resource);
+        const auto produce = [](ruvia::worker_signal& resume, payload_counter& result_allocations, std::size_t size, char fill) -> ruvia::task<owned_result> {
+            co_await resume.wait();
+            co_return owned_result(size, fill, &result_allocations);
         };
-        auto first = loop.submit(operations.attach(produce(1024, 'a'))).take_value();
-        auto second = loop.submit(operations.attach(produce(2048, 'b'))).take_value();
+        auto first = loop.submit(operations.attach(produce(release, result_resource, 1024, 'a'))).take_value();
+        auto second = loop.submit(operations.attach(produce(release, result_resource, 2048, 'b'))).take_value();
         context.poll();
 
-        const auto close = [&]() -> ruvia::task<void> {
-            co_await operations.close_and_join();
-        };
-        auto joined = loop.submit(close()).take_value();
+        auto joined = loop.submit(join_operation_scope(operations)).take_value();
         context.poll();
         EXPECT_FALSE(joined.ready());
         EXPECT_FALSE(first.ready());
@@ -1176,11 +1173,11 @@ TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {
         ruvia::worker_signal finish_consumer(worker);
         std::unique_ptr<int> result;
         bool consumer_finished = false;
-        auto consume = [&](ruvia::task<std::unique_ptr<int>> pending) -> ruvia::task<void> {
-            result = co_await std::move(pending);
-            result_received.notify();
-            co_await finish_consumer.wait();
-            consumer_finished = true;
+        const auto consume = [](ruvia::task<std::unique_ptr<int>> pending, std::unique_ptr<int>& destination, ruvia::worker_signal& received, ruvia::worker_signal& finish, bool& finished) -> ruvia::task<void> {
+            destination = co_await std::move(pending);
+            received.notify();
+            co_await finish.wait();
+            finished = true;
         };
         ruvia::task_scope children(worker);
         {
@@ -1190,7 +1187,7 @@ TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {
             operations.bind_worker(worker);
             test_scoped_capability capability(operations, expired_count);
             auto cold = capability.attach(cold_with_payload(tracked_payload(1024, 'c', &cold_resource)));
-            children.spawn(consume(capability.attach(use_capability_after_release(release_result, capability))));
+            children.spawn(consume(capability.attach(use_capability_after_release(release_result, capability)), result, result_received, finish_consumer, consumer_finished));
             EXPECT_GT(cold_resource.live_bytes(), 0U);
 
             ruvia::task_scope closer(worker);

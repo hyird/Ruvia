@@ -135,9 +135,10 @@ void connection_read_buffer::complete_request(http1_request_buffer_completion& c
                 storage_ = std::move(input.storage_);
                 reservation_ = std::move(input.reservation_);
             } else {
-                inbound_append(storage_, reservation_, input.storage_.view());
-                input.storage_ = {};
-                input.reservation_.clear();
+                inbound_append_retiring(storage_, reservation_, input.storage_.view(), input.reservation_, [&input](bool) noexcept {
+                    input.storage_ = {};
+                    input.reservation_.clear();
+                });
             }
         };
         append_input(restore->body_input_);

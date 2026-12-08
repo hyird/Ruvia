@@ -275,14 +275,13 @@ enum class redis_literal_kind : std::uint8_t { null,
     string,
     signed_integer,
     unsigned_integer,
-    float32,
     real,
     boolean };
 
 // Literals own their text immediately. Only Redis scalar values are accepted;
 // SQL expressions, statements and backend parameter types cannot enter this AST.
 class redis_literal final {
-    using storage_type = std::variant<std::monostate, std::string, std::int64_t, std::uint64_t, float, double, bool>;
+    using storage_type = std::variant<std::monostate, std::string, std::int64_t, std::uint64_t, double, bool>;
 
 public:
     redis_literal() noexcept = default;
@@ -304,13 +303,8 @@ public:
     }
     template <typename value_type>
         requires std::is_floating_point_v<value_type>
-    explicit redis_literal(value_type value) {
-        if constexpr (std::is_same_v<value_type, float>) {
-            storage_.emplace<float>(value);
-        } else {
-            storage_.emplace<double>(checked_model_float<double>(value));
-        }
-    }
+    explicit redis_literal(value_type value) :
+        storage_(checked_model_float<double>(value)) {}
     explicit redis_literal(const string& value);
     explicit redis_literal(const bytes& value);
     explicit redis_literal(byte_view value);
@@ -339,7 +333,6 @@ public:
     std::string_view text() const&& = delete;
     [[nodiscard]] std::int64_t signed_value() const noexcept;
     [[nodiscard]] std::uint64_t unsigned_value() const noexcept;
-    [[nodiscard]] float float32_value() const noexcept;
     [[nodiscard]] double real_value() const noexcept;
     [[nodiscard]] bool boolean_value() const noexcept;
 
@@ -603,9 +596,9 @@ struct redis_predicate_access;
 // An owning Redis filter. Literal text is copied into standard strings when
 // the filter is built, so the filter may outlive the strings used to build it.
 // Compilation produces a command that owns every argument independently.
-// NUMERIC predicates retain literal precision: float operands keep float's
-// stored encoding for float32 columns and widen for other numeric columns;
-// double operands never narrow. Cast explicitly when float rounding is intended.
+// NUMERIC indexes compare doubles. Float operands widen exactly before
+// encoding, like indexed float fields; double operands are never rounded to
+// float. Cast explicitly when float rounding is intended.
 class redis_predicate final {
 public:
     redis_predicate() noexcept = default;

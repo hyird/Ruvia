@@ -2,6 +2,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <new>
 #include <optional>
 #include <stdexcept>
@@ -26,6 +28,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/http_client.h"
 #include "ruvia/inbound_buffer.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/streaming.h"
 #include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
@@ -42,6 +45,22 @@ constexpr auto scan_interval = std::chrono::milliseconds(10);
 // occupies the connection's budget. Five ordinary heads fit on one Worker.
 constexpr std::size_t connection_budget = 8 * 1024;
 constexpr std::size_t worker_budget = 21000;
+
+constexpr auto no_overload_log = (std::numeric_limits<std::uint64_t>::max)();
+
+[[nodiscard]] std::atomic<std::uint64_t>& overload_duration() {
+    static std::atomic<std::uint64_t> value{no_overload_log};
+    return value;
+}
+
+[[maybe_unused]] const bool access_log_configured = [] {
+    ruvia::app().callbacks({.access_ = [](const ruvia::access_log_record& record) noexcept {
+        if (record.protocol_version() == ruvia::http_protocol_version::http11 && record.status() == ruvia::http_status::service_unavailable) {
+            overload_duration().store(record.duration_micros());
+        }
+    }});
+    return true;
+}();
 
 [[nodiscard]] ruvia::server_config inbound_memory_config() {
     return {
@@ -71,12 +90,22 @@ struct held_view_release final {
     }
 };
 
+#if defined(RUVIA_ENABLE_HTTP2)
+std::atomic<bool>& release_tunnel_read() {
+    static std::atomic<bool> released;
+    return released;
+}
+#endif
+
 class inbound_memory_routes final {
     RUVIA_ROUTES_BEGIN(inbound_memory_routes)
     RUVIA_POST("/inbound-buffered", buffered_body);
     RUVIA_POST("/inbound-stream", stream_body, ruvia::stream_body);
     RUVIA_POST("/inbound-held-view", held_view_body, ruvia::stream_body);
     RUVIA_CONNECT("inbound-tunnel.test:443", tunnel);
+#if defined(RUVIA_ENABLE_HTTP2)
+    RUVIA_CONNECT("inbound-budget.test:443", gated_echo_tunnel);
+#endif
     RUVIA_POST("/inbound-bounded", buffered_body, ruvia::body_limit<16>);
     RUVIA_GET("/inbound-hold", hold_head);
     RUVIA_GET("/inbound-stream-response", stream_response);
@@ -160,6 +189,21 @@ class inbound_memory_routes final {
         }
         co_await tunnel_value.write(limited ? "limited\n" : "end\n");
     }
+
+#if defined(RUVIA_ENABLE_HTTP2)
+    ruvia::task<void> gated_echo_tunnel(ruvia::context& context_value) {
+        while (!release_tunnel_read().load()) {
+            if (co_await ruvia::sleep_for(context_value.worker(), std::chrono::milliseconds(1), context_value.stop_token()) != ruvia::sleep_status::elapsed) {
+                co_return;
+            }
+        }
+        auto& stream = context_value.tunnel();
+        while (const auto chunk = co_await stream.read()) {
+            co_await stream.write(*chunk);
+        }
+        co_await stream.finish();
+    }
+#endif
 };
 
 class test_client final {
@@ -289,10 +333,14 @@ TEST(Ruvia, http1_active_request_heads_share_the_worker_inbound_budget) {
         ASSERT_TRUE(client->read_until("holding\r\n"));
     }
     test_client third(io, server.endpoint());
+    overload_duration().store(no_overload_log);
+    const auto requested_at = std::chrono::steady_clock::now();
     third.send(small_request);
     const auto rejected = third.read_to_end();
     EXPECT_TRUE(rejected.starts_with("HTTP/1.1 503 "));
     EXPECT_NE(rejected.find("inbound_buffer_limit"), std::string::npos);
+    const auto round_trip = std::chrono::ceil<std::chrono::microseconds>(std::chrono::steady_clock::now() - requested_at);
+    EXPECT_LE(overload_duration().load(), static_cast<std::uint64_t>(round_trip.count()));
 
     holding.front()->finish_sending();
     (void)holding.front()->read_to_end();
@@ -319,6 +367,28 @@ TEST(Ruvia, http1_stream_pipeline_hands_over_charged_input_at_the_connection_lim
     EXPECT_NE(response.find("last-stream-chunk\r\n"), std::string::npos);
     EXPECT_NE(response.find("HTTP/1.1 200 "), std::string::npos);
     EXPECT_TRUE(response.ends_with("\r\n\r\n1"));
+    server.finish();
+}
+
+TEST(Ruvia, http1_pipeline_merges_preread_and_monitored_input_within_budget) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(inbound_memory_config());
+    // With the short first head, the suffix outlasts the consumed prefix
+    // and the destination grows. With the long head, compaction suffices.
+    for (const auto [head_padding, suffix_prefix] : std::array<std::pair<std::size_t, std::size_t>, 2>{{{620, 2300}, {2650, 900}}}) {
+        SCOPED_TRACE(head_padding);
+        test_client client(io, server.endpoint());
+        client.send("GET /inbound-stream-response HTTP/1.1\r\nHost: localhost\r\nX-Padding: " + std::string(head_padding, 'p') +
+            "\r\n\r\nPOST /inbound-buffered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\nX-Padding: " +
+            std::string(suffix_prefix, 'q'));
+        ASSERT_TRUE(client.read_until("first-stream-chunk\r\n"));
+        client.send(std::string(1500, 'r') + "\r\n\r\nx");
+        client.finish_sending();
+        const auto response = client.read_to_end();
+        EXPECT_NE(response.find("last-stream-chunk\r\n"), std::string::npos);
+        EXPECT_NE(response.find("HTTP/1.1 200 "), std::string::npos);
+        EXPECT_TRUE(response.ends_with("\r\n\r\n1"));
+    }
     server.finish();
 }
 
@@ -452,6 +522,75 @@ TEST(Ruvia, inbound_buffer_accounts_charge_worker_and_connection_budgets) {
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
+TEST(Ruvia, http2_tunnel_read_transfers_the_queued_input_budget) {
+    release_tunnel_read() = false;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto config = inbound_memory_config();
+    constexpr std::size_t payload_size = connection_budget / 2;
+    // Either the receive queue or the read window fits, not both.
+    config.max_inbound_buffer_bytes_per_connection_ = 2 * payload_size - 1;
+    ruvia::test::http_server_fixture server(config);
+    asio::ip::tcp::socket socket(io);
+    socket.connect(server.endpoint());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::string wire(ruvia::http2_client_preface);
+    ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
+    asio::write(socket, asio::buffer(wire));
+    for (;;) {
+        const auto frame = ruvia::test::read_frame(socket, deadline);
+        if (frame.header_.type_ == static_cast<unsigned>(ruvia::http2_frame_type::settings) && (frame.header_.flags_ & 1U) == 0) {
+            break;
+        }
+    }
+    wire.clear();
+    ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 1, 0, {});
+    std::string block;
+    ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
+    ruvia::hpack_encoder::encode_header(block, ":authority", "inbound-budget.test:443");
+    ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 4, 1, block);
+    asio::write(socket, asio::buffer(wire));
+    for (;;) {
+        const auto frame = ruvia::test::read_frame(socket, deadline);
+        if (frame.header_.stream_id_ == 1) {
+            ASSERT_EQ(frame.header_.type_, static_cast<unsigned>(ruvia::http2_frame_type::headers));
+            ASSERT_EQ(frame.header_.flags_ & 1U, 0U);
+            break;
+        }
+    }
+
+    const std::string payload(payload_size, 't');
+    wire.clear();
+    ruvia::test::append_frame(wire, ruvia::http2_frame_type::data, 1, 1, payload);
+    ruvia::test::append_frame(wire, ruvia::http2_frame_type::ping, 0, 0, "budgeted");
+    asio::write(socket, asio::buffer(wire));
+    // The PING acknowledgement guarantees the entire input arrived before
+    // the handler starts reading, independently of TCP segmentation.
+    for (;;) {
+        const auto frame = ruvia::test::read_frame(socket, deadline);
+        ASSERT_NE(frame.header_.type_, static_cast<unsigned>(ruvia::http2_frame_type::rst_stream));
+        if (frame.header_.type_ == static_cast<unsigned>(ruvia::http2_frame_type::ping) && (frame.header_.flags_ & 1U) != 0) {
+            break;
+        }
+    }
+    release_tunnel_read() = true;
+    std::string echoed;
+    for (;;) {
+        const auto frame = ruvia::test::read_frame(socket, deadline);
+        if (frame.header_.stream_id_ != 1 || frame.header_.type_ == static_cast<unsigned>(ruvia::http2_frame_type::window_update)) {
+            continue;
+        }
+        ASSERT_EQ(frame.header_.type_, static_cast<unsigned>(ruvia::http2_frame_type::data));
+        echoed.append(frame.payload_);
+        if ((frame.header_.flags_ & 1U) != 0) {
+            break;
+        }
+    }
+    EXPECT_EQ(echoed, payload);
+    std::error_code ignored;
+    socket.close(ignored);
+    server.finish();
+}
+
 TEST(Ruvia, http2_request_body_inbound_budget_exhaustion_answers_with_503) {
     ruvia::test::http_server_fixture server(inbound_memory_config());
 

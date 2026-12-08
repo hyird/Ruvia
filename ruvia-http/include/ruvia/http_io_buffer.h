@@ -83,6 +83,11 @@ public:
         return capacity_;
     }
 
+    // Capacity after preparing or appending `bytes` more bytes, without
+    // moving the readable window or allocating. Throws std::length_error
+    // when the size exceeds the addressable range.
+    [[nodiscard]] std::size_t capacity_after_write(std::size_t bytes) const;
+
     // Exactly `bytes` uninitialized writable bytes after the readable ones.
     // Compacts when the consumed prefix covers the live bytes and makes room;
     // otherwise grows geometrically to amortize small read/write cycles.
@@ -130,7 +135,6 @@ public:
     void clear_retaining_small(std::size_t retained_bytes = http_retained_string_bytes) noexcept;
 
 private:
-    [[nodiscard]] std::size_t room_capacity(std::size_t bytes) const;
     void make_room(std::size_t bytes);
     void move_window_to_front() noexcept;
     void reallocate(std::size_t capacity, std::string_view tail = {});

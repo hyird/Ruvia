@@ -19,6 +19,7 @@
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
+#include "ruvia/http_authority.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_date.h"
@@ -184,6 +185,7 @@ TEST(Ruvia, cookie_domain_requires_dns_subdomain_syntax) {
     EXPECT_TRUE(!accepts_domain("-bad.example"));
     EXPECT_TRUE(!accepts_domain("bad-.example"));
     EXPECT_TRUE(!accepts_domain("bad..example"));
+    EXPECT_TRUE(!accepts_domain("[::1]"));
     EXPECT_TRUE(!accepts_domain("caf\xc3\xa9.example"));
     EXPECT_TRUE(!accepts_domain(std::string(64, 'a') + ".example"));
 }
@@ -508,6 +510,19 @@ TEST(RuviaHttpPublicApi, cookie_jar_distinguishes_ip_literals_from_dns_names) {
         EXPECT_TRUE(ipv6.apply_set_cookie("/", "sid=v6; Secure", now));
         EXPECT_EQ(ipv6.format_cookie_header("/", true, now), "sid=v6");
     }
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_matches_and_replaces_equivalent_ipv6_domains) {
+    const auto now = std::chrono::system_clock::time_point{};
+    const auto origin = ruvia::http_origin_view::https({.host_ = "[::ffff:192.0.2.1]"});
+    ruvia::http_cookie_jar jar(origin);
+    ASSERT_TRUE(jar.apply_set_cookie("/", "sid=first; Secure", now));
+    EXPECT_TRUE(jar.apply_set_cookie("/", "sid=second; Domain=0:0:0:0:0:FFFF:C000:0201; Secure", now));
+    EXPECT_EQ(jar.format_cookie_header("/", true, now), "sid=second");
+    EXPECT_FALSE(jar.apply_set_cookie("/", "sid=wrong; Domain=[::ffff:192.0.2.2]; Secure", now));
+    EXPECT_FALSE(jar.apply_set_cookie("/", "sid=wrong; Domain=0.2.1; Secure", now));
+    EXPECT_TRUE(jar.apply_set_cookie("/", "sid=; Domain=[::FFFF:C000:201]; Max-Age=0; Secure", now));
+    EXPECT_TRUE(jar.format_cookie_header("/", true, now).empty());
 }
 
 TEST(RuviaHttpPublicApi, cookie_jar_scopes_prefixes_and_deletes_by_max_age) {

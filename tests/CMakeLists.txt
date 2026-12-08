@@ -45,6 +45,13 @@ if(RUVIA_BUILD_CORE)
         set_tests_properties(ruvia_package_lookup PROPERTIES TIMEOUT 30)
     endif()
 
+    add_executable(ruvia_core_system_allocator_test core/system_allocator.cpp)
+    target_link_libraries(ruvia_core_system_allocator_test PRIVATE ruvia::core)
+    set_property(TARGET ruvia_core_system_allocator_test PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
+    ruvia_configure_development_target(ruvia_core_system_allocator_test)
+    add_test(NAME ruvia_core_system_allocator_test COMMAND ruvia_core_system_allocator_test)
+    set_tests_properties(ruvia_core_system_allocator_test PROPERTIES TIMEOUT 5)
+
     set(_ruvia_core_unit_sources
         core/blocking_pool.cpp
         core/channel.cpp

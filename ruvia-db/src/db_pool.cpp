@@ -339,7 +339,7 @@ void db_pool<driver_type>::enter_transaction_operation(std::size_t index) {
     enter_lease_operation(index);
     // A different connection cannot recover the transaction's server state.
     if (!slot(index).connected_) {
-        throw db_error(backend_error_code::io_error, std::nullopt, "database transaction connection is closed");
+        throw db_error(backend_error_code::io_error, driver_type::driver, "database transaction connection is closed");
     }
 }
 

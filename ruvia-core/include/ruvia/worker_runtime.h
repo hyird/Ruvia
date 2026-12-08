@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <condition_variable>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -10,6 +9,10 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#include <coroutine>
+#endif
 
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
@@ -280,6 +283,7 @@ private:
 // purge. Live allocations are untouched. A completely idle thread never runs
 // mimalloc's deferred collection by itself, so a worker that went quiet calls
 // this once on its own thread.
+// Does nothing when Core uses the system allocator.
 void collect_thread_heap() noexcept;
 
 }  // namespace ruvia

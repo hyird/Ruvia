@@ -33,7 +33,6 @@
 #include "context_access.h"
 #include "http3_endpoint.h"
 #include "http_request_admission.h"
-#include "inbound_buffer_ops.h"
 #include "multiplexed_session.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
@@ -222,7 +221,7 @@ private:
 class http3_tunnel_transport final : public multiplexed_tunnel_transport_base<http3_tunnel_transport> {
 public:
     http3_tunnel_transport(http3_session& session, http3_stream& stream, multiplexed_stream_signal& signal) noexcept :
-        multiplexed_tunnel_transport_base(signal),
+        multiplexed_tunnel_transport_base(signal, stream.body_queue()),
         session_(session),
         stream_(stream) {}
 
@@ -234,7 +233,7 @@ public:
         for (;;) {
             require_live();
             // Reliable input is not starved by a native datagram flood.
-            if (auto bytes = stream_.body_queue().take_queued(); !bytes.empty()) {
+            if (auto bytes = body_queue_.take_queued(); !bytes.empty()) {
                 session_.wake_writer();
                 co_return http_tunnel_input{std::move(bytes), false};
             }
@@ -294,22 +293,8 @@ private:
         }
     }
 
-    template <typename buffer_type>
-    [[nodiscard]] bool consume_tunnel_chunk(buffer_type& buffer, inbound_buffer_reservation* reservation) {
-        auto& queue = stream_.body_queue();
-        const auto chunk = queue.pop();
-        if (chunk.empty()) {
-            return false;
-        }
-        if (reservation != nullptr) {
-            inbound_append(buffer, *reservation, chunk);
-        } else {
-            buffer.append(chunk);
-        }
-        if (queue.release_active()) {
-            session_.wake_writer();
-        }
-        return true;
+    void wake_writer() noexcept {
+        session_.wake_writer();
     }
 
     [[nodiscard]] bool receive_ended() const noexcept {

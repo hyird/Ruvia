@@ -504,7 +504,7 @@ private:
         listener_control_list controls;
         build_worker_listener_controls(controls, worker_count, completion, [self = self.get(), &pin, connection_id, &closed](std::size_t worker_index) {
             if (self->close_worker_connection(pin, worker_index, connection_id)) {
-                closed.store(true, std::memory_order_relaxed);
+                closed.store(true, std::memory_order_release);
             }
         });
         std::exception_ptr posting_failure;
@@ -513,7 +513,7 @@ private:
         if (auto failure = listener_control_round_failure(completion, posted, worker_count, "the host began stopping before every worker accepted the connection control", posting_failure)) {
             std::rethrow_exception(failure);
         }
-        co_return closed.load(std::memory_order_relaxed);
+        co_return closed.load(std::memory_order_acquire);
     }
 
 #if !defined(_WIN32)

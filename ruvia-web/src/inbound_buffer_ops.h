@@ -2,11 +2,11 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_message.h"
@@ -81,67 +81,57 @@ inline void inbound_discard(std::string& target, inbound_buffer_reservation& res
     reservation.clear();
 }
 
-[[nodiscard]] inline std::span<char> inbound_prepare(http_io_buffer& buffer, inbound_buffer_reservation& reservation, std::size_t bytes) {
-    const auto spare = buffer.prepare_spare();
-    if (spare.size() >= bytes) {
-        return spare.first(bytes);
+template <typename write_type>
+inline decltype(auto) with_inbound_io_capacity(inbound_buffer_reservation& reservation, std::size_t capacity, write_type write) {
+    const auto previous = reservation.bytes();
+    if (capacity <= previous || reservation.account() == nullptr) {
+        return write();
     }
-    constexpr std::size_t max_bytes = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
-    if (bytes > max_bytes - buffer.size()) {
-        throw std::length_error("http_io_buffer size exceeds the addressable range");
-    }
-    const auto doubled = buffer.capacity() > max_bytes / 2 ? max_bytes : buffer.capacity() * 2;
-    const auto next_capacity = (std::max)(buffer.size() + bytes, doubled);
-    if (next_capacity > buffer.capacity()) {
-        reservation.resize_to(next_capacity);
-    }
+    reservation.resize_to(capacity);
     try {
-        const auto prepared = buffer.prepare(bytes);
-        reservation.resize_to(buffer.capacity());
-        return prepared;
+        return write();
     } catch (...) {
-        reservation.shrink_to(buffer.capacity());
+        reservation.shrink_to(previous);
         throw;
     }
+}
+
+[[nodiscard]] inline std::span<char> inbound_prepare(http_io_buffer& buffer, inbound_buffer_reservation& reservation, std::size_t bytes) {
+    return with_inbound_io_capacity(reservation, buffer.capacity_after_write(bytes), [&buffer, bytes] {
+        return buffer.prepare(bytes);
+    });
 }
 
 inline void inbound_reserve(http_io_buffer& buffer, inbound_buffer_reservation& reservation, std::size_t capacity) {
     if (capacity <= buffer.capacity()) {
         return;
     }
-    reservation.resize_to(capacity);
-    try {
+    with_inbound_io_capacity(reservation, capacity, [&buffer, capacity] {
         buffer.reserve(capacity);
-    } catch (...) {
-        reservation.shrink_to(buffer.capacity());
-        throw;
-    }
-    reservation.resize_to(buffer.capacity());
+    });
 }
 
 inline void inbound_append(http_io_buffer& buffer, inbound_buffer_reservation& reservation, std::string_view bytes) {
-    if (bytes.empty()) {
-        return;
-    }
-    const auto spare = buffer.prepare_spare();
-    if (spare.size() < bytes.size()) {
-        constexpr std::size_t max_bytes = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
-        if (bytes.size() > max_bytes - buffer.size()) {
-            throw std::length_error("http_io_buffer size exceeds the addressable range");
-        }
-        const auto doubled = buffer.capacity() > max_bytes / 2 ? max_bytes : buffer.capacity() * 2;
-        const auto next_capacity = (std::max)(buffer.size() + bytes.size(), doubled);
-        if (next_capacity > buffer.capacity()) {
-            reservation.resize_to(next_capacity);
-        }
-    }
-    try {
+    with_inbound_io_capacity(reservation, buffer.capacity_after_write(bytes.size()), [&buffer, bytes] {
         buffer.append(bytes);
-        reservation.resize_to(buffer.capacity());
-    } catch (...) {
-        reservation.shrink_to(buffer.capacity());
-        throw;
-    }
+    });
+}
+
+// A same-account source can fund the destination's growth. Its bytes and
+// charge stay intact if the append fails. After it succeeds, retire_source
+// must release the source storage and its charge if reclaim_source is true.
+template <typename retire_type>
+    requires std::is_nothrow_invocable_v<retire_type&, bool>
+inline void inbound_append_retiring(http_io_buffer& buffer, inbound_buffer_reservation& reservation, std::string_view bytes, inbound_buffer_reservation& source_reservation, retire_type retire_source) {
+    const auto capacity = buffer.capacity();
+    const auto next_capacity = buffer.capacity_after_write(bytes.size());
+    const auto reclaimed = reservation.account() == source_reservation.account() ? (std::min)(next_capacity - capacity, source_reservation.bytes()) : 0;
+    with_inbound_io_capacity(reservation, next_capacity - reclaimed, [&buffer, bytes] {
+        buffer.append(bytes);
+    });
+    retire_source(reclaimed != 0);
+    // The source just released at least the balance that wasn't prepaid.
+    reservation.resize_to(next_capacity);
 }
 
 inline void inbound_shrink_to(http_io_buffer& buffer, inbound_buffer_reservation& reservation, std::size_t bytes) {

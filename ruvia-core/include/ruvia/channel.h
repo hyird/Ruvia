@@ -42,6 +42,8 @@ enum class channel_send_status : std::uint8_t {
 template <typename t_type>
 class channel_sender;
 template <typename t_type>
+class channel_receiver;
+template <typename t_type>
 class channel_send_operation;
 
 struct channel_options final {
@@ -643,7 +645,7 @@ private:
 
     std::shared_ptr<detail::channel_state<t_type>> state_;
     template <typename u_type>
-    friend auto make_channel(worker_ref, channel_options);
+    friend std::pair<channel_sender<u_type>, channel_receiver<u_type>> make_channel(worker_ref, channel_options);
 };
 
 template <typename t_type>
@@ -768,14 +770,14 @@ private:
 
     std::shared_ptr<detail::channel_state<t_type>> state_;
     template <typename u_type>
-    friend auto make_channel(worker_ref, channel_options);
+    friend std::pair<channel_sender<u_type>, channel_receiver<u_type>> make_channel(worker_ref, channel_options);
 };
 
 template <typename t_type>
 // The value parameter accepts both lvalue and rvalue worker refs before
 // transferring the stable dispatcher endpoint into the channel state.
 // NOLINTNEXTLINE(performance-unnecessary-value-param)
-[[nodiscard]] auto make_channel(worker_ref worker_value, channel_options options) {
+[[nodiscard]] std::pair<channel_sender<t_type>, channel_receiver<t_type>> make_channel(worker_ref worker_value, channel_options options) {
     auto state_value = make_worker_wait_state<detail::channel_state<t_type>>(std::move(worker_value), options.capacity_);
     channel_sender<t_type> sender(state_value);
     return std::pair(std::move(sender), channel_receiver<t_type>(std::move(state_value)));

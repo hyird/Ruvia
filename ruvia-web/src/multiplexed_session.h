@@ -39,6 +39,7 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
@@ -529,6 +530,32 @@ public:
         return std::string_view(active_chunk_);
     }
     std::string_view pop() && = delete;
+
+    // Unlike pop(), copying into a tunnel's read window does not publish a
+    // view. Keep the bytes and their receive credit queued until it succeeds.
+    template <typename wake_writer_type>
+    [[nodiscard]] bool append_queued(http_io_buffer& buffer, inbound_buffer_reservation* reservation, wake_writer_type wake_writer) {
+        if (queued_chunk_.empty()) {
+            return false;
+        }
+        if (reservation != nullptr) {
+            inbound_append_retiring(buffer, *reservation, queued_chunk_, queued_reservation_, [this](bool reclaim_source) noexcept {
+                if (reclaim_source) {
+                    inbound_discard(queued_chunk_, queued_reservation_);
+                } else {
+                    inbound_clear_retaining_small(queued_chunk_, queued_reservation_);
+                }
+            });
+        } else {
+            buffer.append(queued_chunk_);
+            inbound_clear_retaining_small(queued_chunk_, queued_reservation_);
+        }
+        if (queued_credit_) {
+            queued_credit_.reset();
+            wake_writer();
+        }
+        return true;
+    }
 
     // Every queued byte as storage the consumer owns from here on; its credit
     // returns now.
@@ -1127,21 +1154,26 @@ private:
 template <typename derived_type>
 class multiplexed_tunnel_transport_base {
 public:
-    template <typename buffer_type>
-    [[nodiscard]] task<bool> read_more(buffer_type& buffer) {
+    [[nodiscard]] task<bool> read_more(http_io_buffer& buffer) {
         return read_more(buffer, []() noexcept {}, asio::cancellation_slot{});
     }
 
     // A cancellation emitted on `slot` wakes the wait; `check` runs before
     // every wait and may throw to abandon it. Input that has not been
     // consumed stays queued for the next read_more().
-    // Charge the retained read buffer before releasing the queued input.
-    template <typename buffer_type, typename check_type>
-    [[nodiscard]] task<bool> read_more(buffer_type& buffer, check_type check, asio::cancellation_slot slot, inbound_buffer_reservation* reservation = nullptr) {
+    template <typename check_type>
+    [[nodiscard]] task<bool> read_more(http_io_buffer& buffer, check_type check, asio::cancellation_slot slot, inbound_buffer_reservation* reservation = nullptr) {
         const wake_assignment assignment(signal_, slot);
         for (;;) {
             derived().require_live();
-            if (derived().consume_tunnel_chunk(buffer, reservation)) {
+            // Return any prior view's credit before an append can throw or
+            // the reader can wait for more input.
+            if (body_queue_.release_active()) {
+                derived().wake_writer();
+            }
+            if (body_queue_.append_queued(buffer, reservation, [this]() noexcept {
+                derived().wake_writer();
+            })) {
                 co_return true;
             }
             if (derived().receive_ended()) {
@@ -1154,8 +1186,9 @@ public:
     }
 
 protected:
-    explicit multiplexed_tunnel_transport_base(multiplexed_stream_signal& signal) noexcept :
-        signal_(signal) {}
+    multiplexed_tunnel_transport_base(multiplexed_stream_signal& signal, multiplexed_request_body_queue& body_queue) noexcept :
+        signal_(signal),
+        body_queue_(body_queue) {}
 
     // While assigned, a cancellation emitted on the slot wakes this stream's waits.
     class wake_assignment final {
@@ -1181,6 +1214,7 @@ protected:
     };
 
     multiplexed_stream_signal& signal_;
+    multiplexed_request_body_queue& body_queue_;
 
 private:
     [[nodiscard]] derived_type& derived() noexcept {

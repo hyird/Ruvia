@@ -13,7 +13,6 @@
 #include <variant>
 
 #include "context_access.h"
-#include "context_response_state.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
 #include "ruvia/function_ref.h"

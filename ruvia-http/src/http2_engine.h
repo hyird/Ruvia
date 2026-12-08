@@ -1260,7 +1260,7 @@ private:
     std::uint32_t highest_peer_stream_id_{0};
     std::uint32_t active_local_request_streams_{0};
     std::optional<http2_goaway_event> peer_goaway_;
-    std::size_t header_block_bytes_{0};
+    std::uint64_t header_block_bytes_{0};
 
     std::uint32_t malformed_request_streams_{0};
     std::uint64_t peer_reset_streams_{0};

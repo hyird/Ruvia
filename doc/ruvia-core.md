@@ -52,10 +52,10 @@ target_link_libraries(my_tool PRIVATE ruvia::core)
 | --- | --- | --- |
 | 公开依赖 | `asio::asio`（standalone Asio）、`Threads::Threads` | 使用方无需另行链接 |
 | Windows 链接 | PUBLIC `ws2_32`、`mswsock` | 静态 CRT（`MultiThreaded$<$<CONFIG:Debug>:Debug>`）与普通 mimalloc 依赖 |
-| 非 Windows 分配器 | 必须存在 `STATIC_LIBRARY` 类型的 `mimalloc-static` | 以 `WHOLE_ARCHIVE` 链接并启用 mimalloc `override`；缺失时配置失败 |
+| 非 Windows 分配器 | 必须存在 `STATIC_LIBRARY` 类型的 `mimalloc-static` | 默认以 `WHOLE_ARCHIVE` 链接并启用 mimalloc `override`；缺失时配置失败 |
 
 - **编译定义与选项**：语言标准、四个 `ASIO_*` 定义与 MSVC 选项见 [公开编译定义与选项](README.md#21-cmake-选项与条件编译宏)。
-- **Sanitizer 构建**：检测到 `-fsanitize=address|thread|memory|hwaddress` 时 mimalloc 以普通归档链接，由 sanitizer 接管分配。
+- **Sanitizer 构建**：在最终链接 Core 的目标上[显式选择系统分配器](README.md#22-在下游-cmake-项目中使用)；CMake 不会根据 Sanitizer 选项自动切换。
 - **公开宏**：`lifetimebound.h` 提供编译器诊断属性宏 [`RUVIA_LIFETIMEBOUND`](#api-lifetimebound-h)；唯一的平台条件编译是 `_WIN32` 下的 [`worker_runtime::prepare_thread_join`](#api-worker-runtime-h)。
 
 ### 1.3 最短接入
@@ -281,6 +281,8 @@ flowchart LR
 - **显式解包**：`timeout_duration` 读取计数用 `.value().count()`；与经过时长比较前必须 `.value()`，混合类型比较不可编译。
 
 ### 2.8 内存与分配器
+
+以下描述默认的 mimalloc 后端；显式选择系统分配器时，Core 的内部存储也使用系统分配器。
 
 - **原生分配**：全库使用标准容器，不设 `std::pmr` 包装层、`mi_heap_t`、Worker 级池、尺寸类、空闲块或协程帧缓存；分配直接落在调用线程的 mimalloc 线程堆，可在任意线程释放。
 - **协程帧**：调用协程时建立帧；编译器可省略独立的帧分配。控制块通常与帧共用一次分配，无法复用时单独分配。分配失败在返回 `task` 前抛 `std::bad_alloc`；支持过对齐结果类型。
@@ -715,7 +717,7 @@ flowchart LR
 - **上报**：`join` 返回的失败不在此上报；其余成员失败以 `"additional worker"` 上报，等价失败合并为一行并附计数；重复 join 返回首次结果，不重复退役与诊断。
 - **线程**：除 `request_stop()` 与 `stop_requested()` 外，所有调用属于同一个生命周期线程。
 
-**`void collect_thread_heap() noexcept;`**：收集调用线程的 mimalloc 线程堆并强制共享 arena 清理待回收范围，不影响存活分配；完全空闲的线程不会自行运行 mimalloc 的延迟收集，静默的 Worker 应在自身线程调用一次。Web 的空闲扫描调用时机见 [ruvia-web.md](ruvia-web.md)。
+**`void collect_thread_heap() noexcept;`**：使用 mimalloc 时，收集调用线程的线程堆并强制共享 arena 清理待回收范围，不影响存活分配；空闲 Worker 可在自身线程调用。使用系统分配器时无操作。Web 的空闲扫描调用时机见 [ruvia-web.md](ruvia-web.md)。
 
 <a id="api-failure-report-h"></a>
 ### 4.4 `failure_report.h`

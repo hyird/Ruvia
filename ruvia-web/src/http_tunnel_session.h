@@ -101,7 +101,10 @@ class client_tcp_tunnel final {
 public:
     explicit client_tcp_tunnel(client_tcp_transport& transport);
     [[nodiscard]] task<std::error_code> write_bytes(std::string_view bytes, http_stream_end end, std::size_t& completed_bytes);
-    [[nodiscard]] task_scope::join_operation join() {
+    [[nodiscard]] std::optional<task_scope::join_operation> join() {
+        if (!tls_) {
+            return std::nullopt;
+        }
         return tls_->join();
     }
 

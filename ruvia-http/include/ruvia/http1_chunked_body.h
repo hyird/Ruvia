@@ -10,6 +10,8 @@
 #include <variant>
 #include <vector>
 
+#include <tl/expected.hpp>
+
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decode_step.h"
@@ -118,11 +120,10 @@ struct http1_chunked_body_decoder_options final {
 // max_http_header_bytes (RFC 9112 section 7.1.1); exceeding it reports
 // framing_limit_exceeded. Malformed framing within the permitted prefix still
 // reports invalid_framing.
-// Trailer sections must also fit the http_field_section_budget byte rule
-// (name.size() + value.size() + 4 per field, plus 2 for the terminating empty
-// line; see http_trailer_section_budget()). obs-fold in the trailer section
-// follows http1_chunked_body_decoder_options::obs_fold_, and fields the sender
-// was not permitted to generate follow trailer_message_.
+// Trailer sections must also fit http_trailer_section_budget(): the field
+// count and normalized byte limits both report framing_limit_exceeded.
+// obs-fold follows http1_chunked_body_decoder_options::obs_fold_; fields the
+// sender was not permitted to generate follow trailer_message_.
 // The complete alternative publishes the remaining fields in received order,
 // names lowercase and values without surrounding OWS. The decoder owns them:
 // storage is allocated only for a section that keeps a field, and the view
@@ -169,7 +170,7 @@ private:
 
     [[nodiscard]] http1_chunk_decode_result fail(std::size_t consumed_bytes, http1_chunk_decode_error error) noexcept;
     [[nodiscard]] static delimiter_status consume_delimiter(std::string_view available, std::size_t& cursor) noexcept;
-    [[nodiscard]] bool publish_trailers(std::string_view trailers);
+    [[nodiscard]] tl::expected<void, http1_chunk_decode_error> publish_trailers(std::string_view trailers);
     void clear_trailers() noexcept;
 
     protocol_byte_limit body_limit_;

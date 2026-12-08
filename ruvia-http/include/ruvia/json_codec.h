@@ -176,20 +176,25 @@ constexpr bool append_quoted_json_string(output_type& output, std::string_view v
             output.append(value.substr(chunk_begin, i - chunk_begin));
         }
     };
+    const auto on_invalid_utf8 = [&] {
+        if constexpr (invalid_utf8 == json_invalid_utf8::reject) {
+            return [](std::size_t, std::size_t) noexcept {
+                return false;
+            };
+        } else {
+            return [&output, &append_unchanged, &chunk_begin](std::size_t i, std::size_t width) {
+                append_unchanged(i);
+                output.append(std::string_view("\xEF\xBF\xBD"));
+                chunk_begin = i + width;
+                return true;
+            };
+        }
+    }();
     const bool complete = visit_json_string_escapes(value, [&](std::size_t i, unsigned char byte) {
         append_unchanged(i);
         append_json_escape(output, byte);
         chunk_begin = i + 1;
-    }, [&](std::size_t i, std::size_t width) {
-        if constexpr (invalid_utf8 == json_invalid_utf8::reject) {
-            return false;
-        } else {
-            append_unchanged(i);
-            output.append(std::string_view("\xEF\xBF\xBD"));
-            chunk_begin = i + width;
-            return true;
-        }
-    });
+    }, on_invalid_utf8);
     if (!complete) {
         return false;
     }
@@ -347,11 +352,12 @@ template <typename number_t_type>
         if (input[0] == '-') {
             if constexpr (std::is_unsigned_v<number_t_type>) {
                 return false;
-            }
-            negative = true;
-            pos = 1;
-            if (pos >= input.size()) {
-                return false;
+            } else {
+                negative = true;
+                pos = 1;
+                if (pos >= input.size()) {
+                    return false;
+                }
             }
         }
         const unsigned char first = static_cast<unsigned char>(input[pos]);

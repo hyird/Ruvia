@@ -29,7 +29,6 @@
 #include "context_access.h"
 #include "http1_session_state.h"
 #include "http_request_admission.h"
-#include "inbound_buffer_ops.h"
 #include "multiplexed_session.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
@@ -915,11 +914,10 @@ private:
 class http2_sans_io_tunnel_transport final : public multiplexed_tunnel_transport_base<http2_sans_io_tunnel_transport> {
 public:
     http2_sans_io_tunnel_transport(http2_sans_io_session_engine& engine, ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_request_body_queue& body_queue, multiplexed_stream_signal& signal, worker_signal& write_signal, http2_data_output_budget& output_budget) noexcept :
-        multiplexed_tunnel_transport_base(signal),
+        multiplexed_tunnel_transport_base(signal, body_queue),
         engine_(engine),
         connection_(connection),
         stream_id_(stream_id),
-        body_queue_(body_queue),
         write_signal_(write_signal),
         output_budget_(output_budget) {}
 
@@ -968,41 +966,19 @@ private:
         }
     }
 
-    template <typename buffer_type>
-    [[nodiscard]] bool consume_tunnel_chunk(buffer_type& buffer, inbound_buffer_reservation* reservation) {
-        const auto chunk = body_queue_.pop();
-        // pop() returns the previous chunk's receive-window credit; flush
-        // the WINDOW_UPDATE even if this reader suspends below.
-        if (connection_.wants_write()) {
-            wake_writer();
-        }
-        if (chunk.empty()) {
-            return false;
-        }
-        if (reservation != nullptr) {
-            inbound_append(buffer, *reservation, std::string_view(chunk.data(), chunk.size()));
-        } else {
-            buffer.append(std::string_view(chunk.data(), chunk.size()));
-        }
-        (void)body_queue_.release_active();
-        if (connection_.wants_write()) {
-            wake_writer();
-        }
-        return true;
-    }
-
     [[nodiscard]] bool receive_ended() const noexcept {
         return body_queue_.ended();
     }
 
     void wake_writer() noexcept {
-        write_signal_.notify();
+        if (connection_.wants_write()) {
+            write_signal_.notify();
+        }
     }
 
     http2_sans_io_session_engine& engine_;
     ruvia::http2_connection& connection_;
     http_stream_id stream_id_;
-    multiplexed_request_body_queue& body_queue_;
     worker_signal& write_signal_;
     http2_data_output_budget& output_budget_;
     bool aborted_{false};

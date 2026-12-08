@@ -635,7 +635,7 @@ template <typename t_type>
         if (had_recorded_issues) {
             return model_parse_result<t_type>(make_model_validation_error(false, std::move(issues)));
         }
-        return model_parse_result<t_type>(model_parse_error(model_parse_error::code_type::invalid_format, "invalid JSON value", std::move(issues)));
+        return model_parse_result<t_type>(model_parse_error(model_parse_error::code_type::invalid_format, "invalid JSON value"));
     }
     return finish_model_parse(std::move(*parsed_value), std::move(issues), had_recorded_issues);
 }

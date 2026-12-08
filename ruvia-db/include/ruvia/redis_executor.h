@@ -1134,18 +1134,19 @@ public:
         // count from a server-supplied array and needs the size check below.
         if constexpr (mode == redis_batch_mode::pipeline && std::is_same_v<slot_type, redis_value>) {
             return std::move(*this).exec();
-        }
-        require_ready();
-        if constexpr (!std::is_same_v<slot_type, redis_value>) {
-            for (const auto& entry : decoders_) {
-                if (entry.result_type_key_ != type_key<slot_type>()) {
-                    throw std::invalid_argument("redis batch command result type does not match exec_each");
+        } else {
+            require_ready();
+            if constexpr (!std::is_same_v<slot_type, redis_value>) {
+                for (const auto& entry : decoders_) {
+                    if (entry.result_type_key_ != type_key<slot_type>()) {
+                        throw std::invalid_argument("redis batch command result type does not match exec_each");
+                    }
                 }
             }
+            auto payload_value = consume();
+            auto decoders = std::move(decoders_);
+            return registration_.attach(detail::map_redis_batch_vector<result_type>(execute_raw(std::move(payload_value)), std::move(decoders)));
         }
-        auto payload_value = consume();
-        auto decoders = std::move(decoders_);
-        return registration_.attach(detail::map_redis_batch_vector<result_type>(execute_raw(std::move(payload_value)), std::move(decoders)));
     }
 
 private:

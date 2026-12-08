@@ -36,8 +36,9 @@ template <typename guard_type>
     const bool replaces_user_stop = overrides.stop_token_.has_state();
     auto effective = override_operation_options(operation.lease().options_, std::move(overrides));
     if (effective.stop_token_.stop_requested() || (replaces_user_stop && request_stop.stop_requested())) {
+        const auto driver = detail::db_pool_driver(operation.lease().client_);
         operation.finish_active();
-        throw db_error(backend_error_code::cancelled, std::nullopt, "database operation cancelled");
+        throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
     }
     try {
         // 未替换用户token时，继承token已包含请求stop，不能重复分配链接。
