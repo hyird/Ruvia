@@ -2423,6 +2423,44 @@ TEST(Ruvia, http3_duplicate_request_preserves_live_upload_after_another_stream_r
     EXPECT_TRUE(server.ended(next_id));
 }
 
+TEST(Ruvia, http3_expect_continue_gates_data_and_fin_until_the_peer_answers) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    const ruvia::http_request_head_view upload{
+        .method_ = "POST",
+        .authority_ = "example.test",
+        .target_ = "/upload",
+        .content_ = ruvia::http_request_content_plan::streaming(4),
+        .expectation_ = ruvia::http_client_request_expectation::continue_,
+    };
+    ASSERT_EQ(peers.client_.submit_request_head(0, upload), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.client_.submit_request_head(4, upload), ruvia::http_submit_status::accepted);
+    const auto pending = peers.client_.submit_data(0, "held");
+    EXPECT_EQ(pending.status_, ruvia::http_data_submit_status::expectation_pending);
+    EXPECT_EQ(pending.consumed_bytes_, std::size_t{0});
+    EXPECT_THROW((void)peers.client_.finish_stream(0), std::logic_error);
+
+    http3_event_log server;
+    ASSERT_TRUE(peers.to_server(server));
+    EXPECT_TRUE(server.data(0).empty());
+    EXPECT_FALSE(server.ended(0));
+    ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::continue_)), ruvia::http_submit_status::accepted);
+    ruvia::http_response rejection;
+    rejection.status(ruvia::http_status::expectation_failed);
+    const auto rejection_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, rejection);
+    ASSERT_TRUE(peers.server_.submit_response_head(4, rejection, rejection_plan).has_value());
+    http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+
+    EXPECT_THROW((void)peers.client_.submit_data(4, "late"), std::logic_error);
+    EXPECT_THROW((void)peers.client_.finish_stream(4), std::logic_error);
+    ASSERT_EQ(peers.client_.submit_data(0, "body").consumed_bytes_, std::size_t{4});
+    ASSERT_EQ(peers.client_.finish_stream(0), ruvia::http_finish_status::accepted);
+    ASSERT_TRUE(peers.to_server(server));
+    EXPECT_EQ(server.data(0), "body");
+    EXPECT_TRUE(server.ended(0));
+}
+
 TEST(Ruvia, http3_typed_streaming_request_sends_validated_trailers_after_exact_content_length) {
     http3_peers peers;
     ASSERT_TRUE(peers.bind());

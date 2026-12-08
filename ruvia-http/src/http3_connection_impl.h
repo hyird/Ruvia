@@ -462,7 +462,12 @@ public:
     [[nodiscard]] static http_response_head_error head_error_from(http_submit_status status) noexcept;
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
     [[nodiscard]] std::optional<http_response_head_error> submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, head_content content, std::optional<std::time_t> generated_date);
-    [[nodiscard]] stream_state* open_content_stream(std::int64_t stream_id);
+    enum class content_submission_block : std::uint8_t {
+        closed,
+        expectation_pending,
+    };
+
+    [[nodiscard]] tl::expected<stream_state*, content_submission_block> content_submission_stream(std::int64_t stream_id);
     [[nodiscard]] tl::expected<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
     [[nodiscard]] http_finish_status finish_status_from(int result) noexcept;
     [[nodiscard]] int resume_body_stream(std::int64_t stream_id, const stream_state& stream) noexcept;

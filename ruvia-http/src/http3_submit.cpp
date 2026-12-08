@@ -188,33 +188,37 @@ std::optional<http_response_head_error> http3_connection::impl::submit_final_res
     return std::nullopt;
 }
 
-http3_connection::impl::stream_state* http3_connection::impl::open_content_stream(std::int64_t stream_id) {
+tl::expected<http3_connection::impl::stream_state*, http3_connection::impl::content_submission_block> http3_connection::impl::content_submission_stream(std::int64_t stream_id) {
     if (connection_error_) {
-        return nullptr;
+        return tl::unexpected(content_submission_block::closed);
     }
     auto* stream = find_stream(stream_id);
     if (stream == nullptr || stream->write_aborted_) {
-        return nullptr;
+        return tl::unexpected(content_submission_block::closed);
     }
     if (!stream->body_open()) {
         throw std::logic_error("HTTP/3 stream content is not open");
     }
-    return stream;
-}
-
-tl::expected<http3_connection::impl::stream_state*, http_finish_status> http3_connection::impl::finishable_stream(std::int64_t stream_id) {
-    auto* stream = open_content_stream(stream_id);
-    if (stream == nullptr) {
-        return tl::unexpected(http_finish_status::closed);
-    }
     if (role_ == http_connection_role::client && !stream->is_connect_request()) {
         if (stream->request_continue_gate_.pending()) {
-            throw std::logic_error("HTTP/3 stream is awaiting 100-continue");
+            return tl::unexpected(content_submission_block::expectation_pending);
         }
         if (stream->request_continue_gate_.canceled()) {
             throw std::logic_error("HTTP/3 request content was canceled");
         }
     }
+    return stream;
+}
+
+tl::expected<http3_connection::impl::stream_state*, http_finish_status> http3_connection::impl::finishable_stream(std::int64_t stream_id) {
+    const auto submission = content_submission_stream(stream_id);
+    if (!submission) {
+        if (submission.error() == content_submission_block::expectation_pending) {
+            throw std::logic_error("HTTP/3 stream is awaiting 100-continue");
+        }
+        return tl::unexpected(http_finish_status::closed);
+    }
+    auto* stream = *submission;
     if (!stream->local_content_.length_complete()) {
         return tl::unexpected(http_finish_status::invalid_message);
     }
@@ -371,18 +375,11 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
     if (!native_id) {
         return {.status_ = http_data_submit_status::closed};
     }
-    auto* stream = impl_->open_content_stream(*native_id);
-    if (stream == nullptr) {
-        return {.status_ = http_data_submit_status::closed};
+    const auto submission = impl_->content_submission_stream(*native_id);
+    if (!submission) {
+        return {.status_ = submission.error() == impl::content_submission_block::expectation_pending ? http_data_submit_status::expectation_pending : http_data_submit_status::closed};
     }
-    if (impl_->role_ == http_connection_role::client && !stream->is_connect_request()) {
-        if (stream->request_continue_gate_.pending()) {
-            return {.status_ = http_data_submit_status::expectation_pending};
-        }
-        if (stream->request_continue_gate_.canceled()) {
-            throw std::logic_error("HTTP/3 request content was canceled");
-        }
-    }
+    auto* stream = *submission;
     if (bytes.empty()) {
         return {};
     }
