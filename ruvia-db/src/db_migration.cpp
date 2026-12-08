@@ -380,10 +380,10 @@ public:
             interrupt.emplace(interrupts, loop.worker(), operation, &registry, &close_registry, "database migration");
         } catch (const std::system_error& error) {
             if (error.code() == std::errc::timed_out) {
-                throw db_error(backend_error_code::timeout, driver, "database migration timed out");
+                throw migration_interrupt_error(driver, operation_interrupt_cause::timed_out);
             }
             if (error.code() == std::errc::operation_canceled) {
-                throw db_error(backend_error_code::cancelled, driver, "database migration cancelled");
+                throw migration_interrupt_error(driver, operation_interrupt_cause::cancelled);
             }
             throw;
         }
@@ -394,21 +394,15 @@ public:
             ::ruvia::operation_scope operation_scope;
             auto executor = registry.get(operation_scope, nullptr);
             co_await acquire_lock(executor, driver, lock_name, options.lock_timeout_);
-            try {
-                co_await apply_migrations(executor, driver, migrations, options, report);
-            } catch (...) {
-                failure = std::current_exception();
-            }
+            co_await apply_migrations(executor, driver, migrations, options, report);
             // Release explicitly only after a clean run. After a failure the
             // session may already be gone, or still be inside a transaction a
             // failed statement left; closing it below releases the lock in
             // every case, since both lock flavours end with their session.
-            if (failure == nullptr) {
-                if (driver == db_driver::mariadb) {
-                    (void)co_await executor.execute("DO RELEASE_LOCK(?)", lock_name);
-                } else {
-                    (void)co_await executor.query("SELECT pg_advisory_unlock(hashtextextended($1 || current_database()::text, 0))", lock_name);
-                }
+            if (driver == db_driver::mariadb) {
+                (void)co_await executor.execute("DO RELEASE_LOCK(?)", lock_name);
+            } else {
+                (void)co_await executor.query("SELECT pg_advisory_unlock(hashtextextended($1 || current_database()::text, 0))", lock_name);
             }
         } catch (...) {
             failure = std::current_exception();
@@ -416,7 +410,7 @@ public:
 
         registry.close_now();
         if (const auto cause = interrupt->cause()) {
-            throw db_error(*cause == operation_interrupt_cause::timed_out ? backend_error_code::timeout : backend_error_code::cancelled, driver, *cause == operation_interrupt_cause::timed_out ? "database migration timed out" : "database migration cancelled");
+            throw migration_interrupt_error(driver, *cause);
         }
         if (failure != nullptr) {
             std::rethrow_exception(failure);
@@ -425,11 +419,17 @@ public:
     }
 
 private:
+    [[nodiscard]] static db_error migration_interrupt_error(db_driver driver, operation_interrupt_cause cause) {
+        if (cause == operation_interrupt_cause::timed_out) {
+            return db_error(backend_error_code::timeout, driver, "database migration timed out");
+        }
+        return db_error(backend_error_code::cancelled, driver, "database migration cancelled");
+    }
+
     static void close_registry(void* registry) noexcept {
         static_cast<detail::db_registry*>(registry)->close_now();
     }
 
-private:
     // Serializes concurrent deployers. Both locks are held by the session, so
     // losing the connection releases them -- including the migration's own
     // failure path, which closes it.

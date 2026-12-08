@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <initializer_list>
 #include <limits>
 #include <optional>
@@ -27,50 +28,57 @@ namespace {
 
 using encoder_stream = std::variant<detail::zlib_deflate_stream, detail::brotli_encoder_stream, detail::zstd_encoder_stream>;
 
-void emplace_encoder_stream(std::optional<encoder_stream>& target, http_content_coding coding, http_content_encoder_options options) {
+struct encoder_stream_options final {
+    std::size_t max_memory_bytes_;
+    http_codec_memory* memory_;
+    int compression_level_;
+};
+
+[[nodiscard]] std::optional<int> resolve_encoder_level(http_content_coding coding, std::optional<int> requested_level) {
     switch (coding) {
         case http_content_coding::gzip:
         case http_content_coding::deflate:
-            target.emplace(std::in_place_type<detail::zlib_deflate_stream>, options.compression_level_.value_or(Z_DEFAULT_COMPRESSION), coding == http_content_coding::gzip ? detail::zlib_gzip_window_bits : detail::zlib_deflate_window_bits, detail::zlib_default_mem_level, Z_DEFAULT_STRATEGY, options.max_memory_bytes_, options.memory_);
-            return;
-        case http_content_coding::brotli:
-            target.emplace(std::in_place_type<detail::brotli_encoder_stream>, detail::brotli_stream_window_bits, options.max_memory_bytes_, options.memory_, options.compression_level_.value_or(5));
-            return;
-        case http_content_coding::zstd:
-            target.emplace(std::in_place_type<detail::zstd_encoder_stream>, options.max_memory_bytes_, options.memory_, options.compression_level_.value_or(ZSTD_CLEVEL_DEFAULT));
-            return;
-        case http_content_coding::identity:
+            if (!requested_level || (*requested_level >= Z_DEFAULT_COMPRESSION && *requested_level <= Z_BEST_COMPRESSION)) {
+                return requested_level.value_or(Z_DEFAULT_COMPRESSION);
+            }
             break;
+        case http_content_coding::brotli:
+            if (!requested_level || (*requested_level >= BROTLI_MIN_QUALITY && *requested_level <= BROTLI_MAX_QUALITY)) {
+                return requested_level.value_or(5);
+            }
+            break;
+        case http_content_coding::zstd:
+            if (!requested_level || (*requested_level >= ZSTD_minCLevel() && *requested_level <= ZSTD_maxCLevel())) {
+                return requested_level.value_or(ZSTD_CLEVEL_DEFAULT);
+            }
+            break;
+        case http_content_coding::identity:
+            if (!requested_level) {
+                return std::nullopt;
+            }
+            break;
+        default:
+            throw std::invalid_argument("unsupported HTTP content coding");
     }
-    throw std::invalid_argument("unsupported HTTP content coding");
+    throw std::invalid_argument("invalid HTTP content compression level");
 }
 
-void validate_encoder_options(http_content_coding coding, http_content_encoder_options options) {
-    if (http_content_coding_token(coding).empty()) {
-        throw std::invalid_argument("unsupported HTTP content coding");
-    }
-    if (!options.compression_level_.has_value()) {
-        return;
-    }
-    const int level = *options.compression_level_;
-    bool valid = false;
+void emplace_encoder_stream(std::optional<encoder_stream>& target, http_content_coding coding, const encoder_stream_options& options) {
     switch (coding) {
         case http_content_coding::gzip:
         case http_content_coding::deflate:
-            valid = level >= Z_DEFAULT_COMPRESSION && level <= Z_BEST_COMPRESSION;
-            break;
+            target.emplace(std::in_place_type<detail::zlib_deflate_stream>, options.compression_level_, coding == http_content_coding::gzip ? detail::zlib_gzip_window_bits : detail::zlib_deflate_window_bits, detail::zlib_default_mem_level, Z_DEFAULT_STRATEGY, options.max_memory_bytes_, options.memory_);
+            return;
         case http_content_coding::brotli:
-            valid = level >= BROTLI_MIN_QUALITY && level <= BROTLI_MAX_QUALITY;
-            break;
+            target.emplace(std::in_place_type<detail::brotli_encoder_stream>, detail::brotli_stream_window_bits, options.max_memory_bytes_, options.memory_, options.compression_level_);
+            return;
         case http_content_coding::zstd:
-            valid = level >= ZSTD_minCLevel() && level <= ZSTD_maxCLevel();
-            break;
+            target.emplace(std::in_place_type<detail::zstd_encoder_stream>, options.max_memory_bytes_, options.memory_, options.compression_level_);
+            return;
         case http_content_coding::identity:
             break;
     }
-    if (!valid) {
-        throw std::invalid_argument("invalid HTTP content compression level");
-    }
+    std::terminate();
 }
 
 [[nodiscard]] const char* initialization_failure(const detail::zlib_deflate_stream&) noexcept {
@@ -118,7 +126,7 @@ enum class content_encode_step : std::uint8_t { append,
 // unwinds through the stream destructor, including an exception captured at
 // the C ABI.
 struct http_content_encoder::impl_type final {
-    impl_type(http_content_coding coding, http_content_encoder_options options) :
+    impl_type(http_content_coding coding, encoder_stream_options options) :
         coding_(coding),
         options_(options) {
         ensure_stream();
@@ -168,15 +176,19 @@ struct http_content_encoder::impl_type final {
     }
 
     std::optional<encoder_stream> stream_;
-    http_content_coding coding_;
-    http_content_encoder_options options_;
+    const http_content_coding coding_;
+    const encoder_stream_options options_;
 };
 
 http_content_encoder::http_content_encoder(http_content_coding coding, http_content_encoder_options options) :
     coding_(coding) {
-    validate_encoder_options(coding_, options);
-    if (coding_ != http_content_coding::identity) {
-        impl_ = std::make_unique<impl_type>(coding_, options);
+    if (const auto level = resolve_encoder_level(coding_, options.compression_level_)) {
+        const encoder_stream_options stream_options{
+            .max_memory_bytes_ = options.max_memory_bytes_,
+            .memory_ = options.memory_,
+            .compression_level_ = *level,
+        };
+        impl_ = std::make_unique<impl_type>(coding_, stream_options);
     }
 }
 
