@@ -880,7 +880,7 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
             throw;
         } catch (const http_client_error& error) {
             try {
-                failure = std::make_exception_ptr(http_client_error(error.code(), error.what(), error.status(), state_value->connection_info_.id_ != 0 ? &state_value->connection_info_ : nullptr, state_value->request_written_));
+                failure = std::make_exception_ptr(state_value->make_response_error(error.code(), error.what(), error.status()));
             } catch (...) {
                 failure = std::current_exception();
             }

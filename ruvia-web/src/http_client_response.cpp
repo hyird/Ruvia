@@ -680,7 +680,7 @@ void http_client_response::reprioritize(http_priority priority) & {
         return;
     }
     if (state_value.abandoned_ || state_value.pool_ == nullptr) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "response transport is retired", std::nullopt, state_value.connection_info_.id_ != 0 ? &state_value.connection_info_ : nullptr, state_value.request_written_);
+        throw state_value.make_response_error(make_error_code(http_client_errc::closing), "response transport is retired");
     }
     state_value.pool_->reprioritize(state_value, priority);
 }
@@ -789,7 +789,7 @@ task<void> detail::http_client_response_state::await_head(std::string_view head_
         rethrow_response_failure();
     }
     if (pool_closed_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), head_message, std::nullopt, connection_info_.id_ != 0 ? &connection_info_ : nullptr);
+        throw http_client_error(make_error_code(http_client_errc::closing), head_message, std::nullopt, bound_connection_info());
     }
     if ((tunnel_ && tunnel_->accepted_) || !body_decode_required_) {
         co_return;
@@ -804,14 +804,14 @@ task<void> detail::http_client_response_state::await_head(std::string_view head_
     }
     rethrow_response_failure();
     if (pool_closed_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client encoded response failed", std::nullopt, connection_info_.id_ != 0 ? &connection_info_ : nullptr);
+        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client encoded response failed", std::nullopt, bound_connection_info());
     }
 }
 
 namespace {
 [[noreturn]] void throw_interrupted(const detail::http_client_response_state& state_value, ruvia::operation_interrupt_cause cause, std::string_view timed_out, std::string_view cancelled) {
     const bool timeout = cause == ruvia::operation_interrupt_cause::timed_out;
-    throw http_client_error(timeout ? std::make_error_code(std::errc::timed_out) : std::make_error_code(std::errc::operation_canceled), timeout ? timed_out : cancelled, std::nullopt, state_value.connection_info_.id_ != 0 ? &state_value.connection_info_ : nullptr, state_value.request_written_);
+    throw state_value.make_response_error(timeout ? std::make_error_code(std::errc::timed_out) : std::make_error_code(std::errc::operation_canceled), timeout ? timed_out : cancelled);
 }
 }  // namespace
 
@@ -852,7 +852,7 @@ detail::http_client_operation_interruption::http_client_operation_interruption(h
     interrupt_(state.interrupt_source_, state.memory_domain().worker(), operation, &state, lane == http_client_operation_lane::read ? &wake_reader : &abort_output, lane == http_client_operation_lane::read ? "HTTP client read" : "HTTP client write") {
     (lane == http_client_operation_lane::read ? state.read_operation_ : state.output_operation_) = &interrupt_;
 } catch (const std::system_error& error) {
-    throw http_client_error(error.code(), lane == http_client_operation_lane::read ? "HTTP client read could not start" : "HTTP client write could not start", std::nullopt, state.connection_info_.id_ != 0 ? &state.connection_info_ : nullptr, state.request_written_);
+    throw state.make_response_error(error.code(), lane == http_client_operation_lane::read ? "HTTP client read could not start" : "HTTP client write could not start");
 }
 
 detail::http_client_operation_interruption::~http_client_operation_interruption() {
@@ -938,7 +938,7 @@ bool http_client_response_body::complete() const {
     }
     state_->rethrow_response_failure();
     if (state_->pool_closed_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP response body read failed", std::nullopt, state_->connection_info_.id_ != 0 ? &state_->connection_info_ : nullptr);
+        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP response body read failed", std::nullopt, state_->bound_connection_info());
     }
     return true;
 }
@@ -970,7 +970,7 @@ task<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>> detail
         if (state_value.offset_ == state_value.buffered_.size()) {
             state_value.rethrow_response_failure();
             if (state_value.pool_closed_) {
-                throw http_client_error(make_error_code(http_client_errc::closing), "HTTP response body read failed", std::nullopt, state_value.connection_info_.id_ != 0 ? &state_value.connection_info_ : nullptr, state_value.request_written_);
+                throw state_value.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body read failed");
             }
             state_value.discard_response_body();
             co_return std::nullopt;
@@ -1027,11 +1027,11 @@ result_type detail::http_client_response_state::finish_collection(std::size_t ef
     auto& state_value = *this;
     state_value.rethrow_response_failure();
     if (state_value.pool_closed_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP response body read failed", std::nullopt, state_value.connection_info_.id_ != 0 ? &state_value.connection_info_ : nullptr, state_value.request_written_);
+        throw state_value.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body read failed");
     }
     const auto remaining = state_value.buffered_.size() - state_value.offset_;
     if (state_value.exceeds_body_limit(effective_limit)) {
-        throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response body exceeds its collection byte limit", std::nullopt, state_value.connection_info_.id_ != 0 ? &state_value.connection_info_ : nullptr, state_value.request_written_);
+        throw state_value.make_response_error(make_error_code(http_client_errc::response_too_large), "HTTP response body exceeds its collection byte limit");
     }
     const auto total_remaining = remaining + state_value.pending_.size();
     if (total_remaining == 0) {
@@ -1045,7 +1045,7 @@ result_type detail::http_client_response_state::finish_collection(std::size_t ef
     }
     auto reservation = detail::http_client_result_budget_lease::try_acquire(state_value.memory_domain_.result_budget_domain_, total_remaining);
     if (!reservation) {
-        throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client retained result byte budget is exhausted", std::nullopt, state_value.connection_info_.id_ != 0 ? &state_value.connection_info_ : nullptr, state_value.request_written_);
+        throw state_value.make_response_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client retained result byte budget is exhausted");
     }
     const auto consume = [&state_value, total_remaining]() noexcept {
         state_value.consumed_body_bytes_ = saturating_add(state_value.consumed_body_bytes_, static_cast<std::uint64_t>(total_remaining));

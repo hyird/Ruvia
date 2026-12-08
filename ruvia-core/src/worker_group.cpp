@@ -33,19 +33,9 @@ void worker_group::add(worker_runtime& member) {
 }
 
 void worker_group::launch() {
-    {
-        const std::lock_guard lock(mutex_);
-        if (sealed_) {
-            throw std::logic_error("worker group can only be started once");
-        }
-        sealed_ = true;
-    }
+    seal();
     try {
-        for (auto* member : members_) {
-            if (!launch(*member)) {
-                return;
-            }
-        }
+        (void)launch_members();
     } catch (...) {
         const auto launch_failure = std::current_exception();
         (void)join(launch_failure);
@@ -54,18 +44,10 @@ void worker_group::launch() {
 }
 
 bool worker_group::start() {
-    {
-        const std::lock_guard lock(mutex_);
-        if (sealed_) {
-            throw std::logic_error("worker group can only be started once");
-        }
-        sealed_ = true;
-    }
+    seal();
     try {
-        for (auto* member : members_) {
-            if (!launch(*member)) {
-                return settle(false, startup_phase::ready);
-            }
+        if (!launch_members()) {
+            return settle(false, startup_phase::ready);
         }
         if (!wait_for_members(startup_phase::ready)) {
             return false;
@@ -252,16 +234,23 @@ std::exception_ptr worker_group::join_members(std::exception_ptr primary) noexce
     return join_failure_;
 }
 
-bool worker_group::launch(worker_runtime& member) {
-    {
-        const std::lock_guard lock(mutex_);
-        if (stopping_) {
+void worker_group::seal() {
+    const std::lock_guard lock(mutex_);
+    if (sealed_) {
+        throw std::logic_error("worker group can only be started once");
+    }
+    sealed_ = true;
+}
+
+bool worker_group::launch_members() {
+    for (auto* member : members_) {
+        // A concurrent stop can still win the runtime's launch transition
+        // after the group check; start() then returns false.
+        if (stop_requested() || !member->start()) {
             return false;
         }
     }
-    // A concurrent stop (group-wide or of this member) can win the runtime's
-    // launch transition; start() then reports it instead of launching.
-    return member.start();
+    return true;
 }
 
 void worker_group::wait_for_stop_dispatch() noexcept {

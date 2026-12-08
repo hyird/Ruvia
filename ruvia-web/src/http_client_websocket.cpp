@@ -109,7 +109,7 @@ public:
             if (response_.offset_ == response_.buffered_.size()) {
                 response_.rethrow_response_failure();
                 if (response_.pool_closed_) {
-                    throw http_client_error(make_error_code(http_client_errc::closing), "HTTP response body read failed", std::nullopt, response_.connection_info_.id_ != 0 ? &response_.connection_info_ : nullptr, response_.request_written_);
+                    throw response_.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body read failed");
                 }
                 response_.discard_response_body();
                 co_return false;

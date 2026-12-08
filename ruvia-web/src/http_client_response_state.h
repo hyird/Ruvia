@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -644,6 +645,12 @@ public:
     // still finish successfully before delivery.
     [[nodiscard]] task<void> await_head(std::string_view head_message);
     void rethrow_response_failure() const;
+    [[nodiscard]] const http_client_connection_info* bound_connection_info() const noexcept {
+        return connection_info_.id_ != 0 ? &connection_info_ : nullptr;
+    }
+    [[nodiscard]] http_client_error make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt) const {
+        return http_client_error(code, message, status, bound_connection_info(), request_written_);
+    }
     // The running consumer (body read or head receive) or output operation's
     // own interruption, reported as http_client_error timeout / cancelled.
     [[nodiscard]] bool read_interrupted() const noexcept {

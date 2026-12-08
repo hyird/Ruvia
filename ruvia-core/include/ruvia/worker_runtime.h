@@ -252,7 +252,8 @@ private:
 
     [[nodiscard]] const char* join_rejection() const noexcept;
     [[nodiscard]] std::exception_ptr join_members(std::exception_ptr primary) noexcept;
-    [[nodiscard]] bool launch(worker_runtime& member);
+    void seal();
+    [[nodiscard]] bool launch_members();
     [[nodiscard]] bool wait_for_members(startup_phase phase);
     [[nodiscard]] bool settle(bool reached, startup_phase phase);
     void member_failed(worker_runtime& member, std::exception_ptr failure) noexcept;

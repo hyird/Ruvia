@@ -289,7 +289,7 @@ task<void> http_client_response_state::consume_body<void>(operation_options oper
         if (state_value.offset_ == state_value.buffered_.size()) {
             state_value.rethrow_response_failure();
             if (state_value.pool_closed_) {
-                throw http_client_error(make_error_code(http_client_errc::closing), "HTTP response body forwarding failed", std::nullopt, state_value.connection_info_.id_ != 0 ? &state_value.connection_info_ : nullptr, state_value.request_written_);
+                throw state_value.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body forwarding failed");
             }
             state_value.discard_response_body();
             if (output.forwarded_) {
