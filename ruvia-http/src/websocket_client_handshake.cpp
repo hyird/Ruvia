@@ -337,19 +337,17 @@ tl::expected<websocket_client_negotiation_result_view, websocket_client_handshak
     encode_websocket_accept(expected, std::string_view(encoded_key.data(), encoded_key.size()));
     std::size_t accepts = 0;
     bool accept_matches = false;
-    bool upgrade_field = false;
-    bool websocket_upgraded = false;
+    bool websocket_found = false;
     http_upgrade_protocols upgrade_protocols;
     detail::http_connection_options connection_options;
     for (const auto& header : response.head().headers()) {
         switch (detail::classify_http_field(header.name())) {
             case detail::http_field_kind::upgrade:
-                upgrade_field = true;
-                if (upgrade_protocols.parse_field(header.value(), http_field_list_role::recipient, [&](const http_upgrade_protocol& protocol) noexcept {
-                    if (!protocol.version_.empty() || !http_ascii_equals_ignore_case(protocol.name_, "websocket") || websocket_upgraded) {
+                if (upgrade_protocols.parse_field(header.value(), http_field_list_role::recipient, [&websocket_found](const http_upgrade_protocol& protocol) noexcept {
+                    if (websocket_found || !detail::is_websocket_upgrade_protocol(protocol)) {
                         return false;
                     }
-                    websocket_upgraded = true;
+                    websocket_found = true;
                     return true;
                 }) != http_field_list_parse_status::ok) {
                     return tl::unexpected(websocket_client_handshake_error::upgrade);
@@ -373,7 +371,7 @@ tl::expected<websocket_client_negotiation_result_view, websocket_client_handshak
     if (accepts != 1 || !accept_matches) {
         return tl::unexpected(websocket_client_handshake_error::accept);
     }
-    if (!upgrade_field || !upgrade_protocols.has_protocol() || !websocket_upgraded) {
+    if (!websocket_found) {
         return tl::unexpected(websocket_client_handshake_error::upgrade);
     }
     if (!connection_options.contains(detail::http_connection_option::upgrade)) {

@@ -485,7 +485,7 @@ websocket_handshake_validation_result validate_http1_websocket_handshake(const h
     detail::websocket_request_header_validator websocket_headers(http_field_list_role::recipient);
     std::string_view key;
     std::size_t key_count = 0;
-    bool websocket_upgrade = false;
+    bool websocket_found = false;
 
     const auto headers = request.headers();
     for (std::size_t i = 0; i < headers.size(); ++i) {
@@ -496,10 +496,8 @@ websocket_handshake_validation_result validate_http1_websocket_handshake(const h
                 return tl::unexpected(websocket_handshake_error::invalid_request);
             }
         } else if (kind == detail::http_field_kind::upgrade) {
-            if (upgrade_protocols.parse_field(header_value.value(), http_field_list_role::recipient, [&websocket_upgrade](const http_upgrade_protocol& protocol) noexcept {
-                if (protocol.version_.empty() && http_ascii_equals_ignore_case(protocol.name_, "websocket")) {
-                    websocket_upgrade = true;
-                }
+            if (upgrade_protocols.parse_field(header_value.value(), http_field_list_role::recipient, [&websocket_found](const http_upgrade_protocol& protocol) noexcept {
+                websocket_found = websocket_found || detail::is_websocket_upgrade_protocol(protocol);
                 return true;
             }) != http_field_list_parse_status::ok) {
                 return tl::unexpected(websocket_handshake_error::invalid_request);
@@ -512,7 +510,7 @@ websocket_handshake_validation_result validate_http1_websocket_handshake(const h
         }
     }
 
-    if (!connection_options.upgrade() || !upgrade_protocols.has_protocol() || !websocket_upgrade || key_count != 1 || !detail::decode_websocket_key(key).has_value()) {
+    if (!connection_options.upgrade() || !websocket_found || key_count != 1 || !detail::decode_websocket_key(key).has_value()) {
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     return websocket_headers.finish(options);

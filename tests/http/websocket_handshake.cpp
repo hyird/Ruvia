@@ -576,6 +576,37 @@ bool rejects_configuration(std::span<const ruvia::http_header_view> headers = {}
 
 }  // namespace
 
+TEST(Ruvia, http1_websocket_upgrade_does_not_take_a_protocol_version_suffix) {
+    const auto with_upgrade_version = [](std::string wire) {
+        constexpr std::string_view upgrade = "Upgrade: websocket";
+        wire.insert(wire.find(upgrade) + upgrade.size(), "/13");
+        return wire;
+    };
+    const auto request = with_upgrade_version(std::string(valid_handshake()));
+    EXPECT_TRUE(rejects_request(request));
+
+    // Generic HTTP can offer a versioned protocol; the WebSocket validator
+    // must still reject it after the matching HTTP exchange accepts the 101.
+    constexpr std::array fields{
+        ruvia::http_header_view{"Connection", "Upgrade"},
+        ruvia::http_header_view{"Upgrade", "websocket/13"},
+    };
+    std::array<char, 1024> buffer{};
+    const auto origin = ruvia::http_origin_view::https({.host_ = "example.com"});
+    auto preparation = ruvia::prepare_http1_client_request(origin, {.method_ = "GET", .target_ = "/", .headers_ = fields}, buffer);
+    auto* prepared = std::get_if<ruvia::prepared_http1_client_request>(&preparation);
+    ASSERT_NE(prepared, nullptr);
+    ruvia::http1_client_response_parser parser(std::move(*prepared).take_exchange_state());
+    const auto response_wire = with_upgrade_version(valid_response());
+    const auto response = parser.parse(response_wire);
+    const auto* head = response.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(head, nullptr);
+    const client_handshake handshake;
+    const auto result = handshake.validate(*head);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ruvia::websocket_client_handshake_error::upgrade);
+}
+
 TEST(Ruvia, ws_rfc7692_server_preserves_offer_order_across_extension_fields) {
     // Both offers are valid, but their takeover and window preferences differ.
     // Ruvia selects the first acceptable offer without merging the alternatives.
