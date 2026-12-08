@@ -700,6 +700,14 @@ TEST(Ruvia, db_mariadb_live_prepared_affected_rows_and_empty_selects) {
         EXPECT_EQ(mariadb_statement_test::values(rows), (std::vector<std::optional<std::string>>{"3", "10"}));
         const auto status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
         EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "12", "Com_stmt_prepare", "3"}));
+
+        (void)co_await db.execute("CREATE TEMPORARY TABLE insert_metadata (id INT AUTO_INCREMENT PRIMARY KEY, v INT NOT NULL) AUTO_INCREMENT=40");
+        const auto text_insert = co_await db.execute("INSERT INTO insert_metadata (v) VALUES (20), (21)");
+        EXPECT_EQ(text_insert.affected_rows(), 2U);
+        EXPECT_EQ(text_insert.last_insert_id(), 40U);
+        const auto prepared_insert = co_await db.execute("INSERT INTO insert_metadata (v) VALUES (?)", 22);
+        EXPECT_EQ(prepared_insert.affected_rows(), 1U);
+        EXPECT_EQ(prepared_insert.last_insert_id(), 42U);
     });
 }
 

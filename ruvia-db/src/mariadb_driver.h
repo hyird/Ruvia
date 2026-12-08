@@ -155,6 +155,29 @@ inline constexpr auto mariadb_session_tracking_storage = [] {
 }();
 inline constexpr std::string_view mariadb_session_tracking_setup(mariadb_session_tracking_storage.data(), mariadb_session_tracking_storage.size());
 
+enum class mariadb_row_set_shape : std::uint8_t {
+    none,
+    single,
+    extra,  // At least one row set beyond the one the caller can consume.
+};
+
+struct mariadb_exec_summary final {
+    std::uint64_t affected_rows_{0};
+    std::uint64_t insert_id_{0};
+};
+
+struct mariadb_statement_result final {
+    std::exception_ptr command_failure_{};
+    std::exception_ptr output_failure_{};
+    mariadb_exec_summary execution_{};
+    mariadb_row_set_shape row_sets_{mariadb_row_set_shape::none};
+
+    [[nodiscard]] mariadb_row_set_shape record_row_set() noexcept {
+        row_sets_ = row_sets_ == mariadb_row_set_shape::none ? mariadb_row_set_shape::single : mariadb_row_set_shape::extra;
+        return row_sets_;
+    }
+};
+
 struct mariadb_prepared_run final {
     enum class step : std::uint8_t {
         verifying,
@@ -178,12 +201,7 @@ struct mariadb_prepared_run final {
     step step_{step::done};
     bool started_{false};
     st_mysql_stmt* closing_{nullptr};
-    std::exception_ptr failure_{};
-    std::exception_ptr output_failure_{};
-    std::uint64_t affected_rows_{0};
-    std::uint64_t insert_id_{0};
-    bool returned_rows_{false};
-    bool extra_row_set_{false};
+    mariadb_statement_result result_{};
     bool names_changed_{false};
     bool stale_{false};
     // Only set when a parameterless cached candidate falls back to COM_QUERY.
@@ -195,7 +213,6 @@ struct mariadb_prepared_run final {
 [[nodiscard]] int resume_mariadb_prepared(st_mysql& connection, mariadb_prepared_run& run, int ready);
 void take_mariadb_prepared_rows(mariadb_prepared_run& run, db_rows* output);
 void abandon_mariadb_prepared(mariadb_prepared_run& run) noexcept;
-[[nodiscard]] std::exception_ptr mariadb_statement_failure(const std::exception_ptr& failure, bool extra_row_set, const std::exception_ptr& output_failure, bool returns_rows, bool returned_rows);
 
 // Shared helpers for unbuffered parameterized streaming (MYSQL_STMT).
 [[nodiscard]] std::exception_ptr bind_mariadb_stmt_params(mariadb_statement_cache& cache, st_mysql_stmt& statement, std::span<const db_value> params);
@@ -249,12 +266,7 @@ struct mariadb_pipeline_io final {
         std::size_t bytes_in_flight_{0};
         bool batched_{false};
         std::string send_buffer_;
-        std::exception_ptr head_failure_{};
-        std::exception_ptr head_output_failure_{};
-        std::uint64_t head_affected_rows_{0};
-        std::uint64_t head_insert_id_{0};
-        bool head_returned_rows_{false};
-        bool head_extra_row_set_{false};
+        mariadb_statement_result head_result_{};
         mariadb_prepared_run prepared_{};
     };
 

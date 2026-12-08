@@ -507,25 +507,6 @@ std::optional<mariadb_statement_cache::entry_ref> mariadb_statement_cache::find(
     return found.statement_;
 }
 
-std::exception_ptr mariadb_statement_failure(const std::exception_ptr& failure, bool extra_row_set, const std::exception_ptr& output_failure, bool returns_rows, bool returned_rows) {
-    if (failure != nullptr) {
-        return failure;
-    }
-    if (extra_row_set) {
-        return std::make_exception_ptr(std::invalid_argument("SQL must not return more than one result set"));
-    }
-    if (output_failure != nullptr) {
-        return output_failure;
-    }
-    if (returns_rows && !returned_rows) {
-        return std::make_exception_ptr(std::invalid_argument("query() requires row-producing SQL"));
-    }
-    if (!returns_rows && returned_rows) {
-        return std::make_exception_ptr(std::invalid_argument("execute() does not accept row-producing SQL"));
-    }
-    return nullptr;
-}
-
 mariadb_prepared_run start_mariadb_prepared(mariadb_statement_cache& cache, mariadb_statement_cache::entry_ref statement, std::span<const db_value> params) noexcept {
     mariadb_prepared_run run;
     run.cache_ = &cache;
@@ -856,18 +837,15 @@ void downgrade_to_transient_or_text(cache_state& cache, mariadb_prepared_run& ru
 void take_mariadb_prepared_rows(mariadb_prepared_run& run, db_rows* output) {
     auto& cache = *run.cache_;
     auto& statement = *current_statement(cache, run);
-    if (run.returned_rows_) {
-        run.extra_row_set_ = true;
-    } else if (output != nullptr) {
+    if (run.result_.record_row_set() == mariadb_row_set_shape::single && output != nullptr) {
         try {
             materialize_rows(cache, statement, *output);
         } catch (...) {
             db_result_access::clear(*output);
-            run.output_failure_ = std::current_exception();
+            run.result_.output_failure_ = std::current_exception();
         }
     }
     cache.release_wide_column_buffers();
-    run.returned_rows_ = true;
     (void)mysql_stmt_free_result(&statement);
     run.step_ = mysql_stmt_more_results(&statement) != 0 ? run_step::next_result : finish_run_step(cache, run);
 }
@@ -999,7 +977,7 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                         run.step_ = run_step::done;
                         return 0;
                     }
-                    run.failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_prepare"));
+                    run.result_.command_failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_prepare"));
                     (void)mysql_stmt_close(std::exchange(stmt_slot, nullptr));
                     if (run.cached_entry_.has_value()) {
                         (void)cache.statements_.forget(*run.cached_entry_, false);
@@ -1016,7 +994,7 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 auto& statement = *stmt_slot;
                 if (run.step_ == run_step::execute) {
                     if (auto failure = bind_mariadb_stmt_params(cache, statement, run.params_); failure != nullptr) {
-                        run.failure_ = std::move(failure);
+                        run.result_.command_failure_ = std::move(failure);
                         run.step_ = finish_run_step(cache, run);
                         if (run.step_ == run_step::done) {
                             return 0;
@@ -1036,7 +1014,7 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 if (failed != 0) {
                     const auto code = mysql_stmt_errno(&statement);
                     if (code == CR_NEW_STMT_METADATA) {
-                        run.failure_ = std::make_exception_ptr(mariadb_error("mysql_stmt_execute", code, mysql_stmt_sqlstate(&statement),
+                        run.result_.command_failure_ = std::make_exception_ptr(mariadb_error("mysql_stmt_execute", code, mysql_stmt_sqlstate(&statement),
                             "the statement's result changed shape since it was prepared; it is prepared anew on its next use",
                             backend_error_code::command_failed));
                         start_draining(cache, run);
@@ -1045,7 +1023,7 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     if (connection_failure(statement)) {
                         throw_connection_failure(connection, statement, "mysql_stmt_execute");
                     }
-                    run.failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_execute"));
+                    run.result_.command_failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_execute"));
                     if (run.cached_entry_.has_value() && (code == ER_NEED_REPREPARE || code == ER_UNKNOWN_STMT_HANDLER)) {
                         cache.reserve_retired();
                         cache.retire(std::exchange(stmt_slot, nullptr));
@@ -1058,8 +1036,10 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     }
                     continue;
                 }
-                run.affected_rows_ = mysql_stmt_affected_rows(&statement);
-                run.insert_id_ = mysql_stmt_insert_id(&statement);
+                run.result_.execution_ = {
+                    .affected_rows_ = mysql_stmt_affected_rows(&statement),
+                    .insert_id_ = mysql_stmt_insert_id(&statement),
+                };
                 if (const auto count = mysql_stmt_field_count(&statement); count != 0) {
                     if (statement.fields == nullptr || connection.fields == nullptr || mysql_field_count(&connection) != count) {
                         throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB statement field metadata does not match the result");
@@ -1097,8 +1077,8 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     if (connection_failure(statement)) {
                         throw_connection_failure(connection, statement, "mysql_stmt_store_result");
                     }
-                    if (run.failure_ == nullptr) {
-                        run.failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_store_result"));
+                    if (run.result_.command_failure_ == nullptr) {
+                        run.result_.command_failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_store_result"));
                     }
                     run.step_ = run_step::resetting;
                     continue;
@@ -1120,8 +1100,8 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                     if (connection_failure(statement)) {
                         throw_connection_failure(connection, statement, "mysql_stmt_next_result");
                     }
-                    if (run.failure_ == nullptr) {
-                        run.failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_next_result"));
+                    if (run.result_.command_failure_ == nullptr) {
+                        run.result_.command_failure_ = std::make_exception_ptr(mariadb_stmt_error(statement, "mysql_stmt_next_result"));
                     }
                     run.step_ = finish_run_step(cache, run);
                     if (run.step_ == run_step::done) {
