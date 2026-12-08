@@ -40,6 +40,29 @@ namespace {
     return storage;
 }
 
+template <typename normalize_type>
+[[nodiscard]] std::string normalize_owned_proxy_target(normalize_type normalize) {
+    std::string storage;
+    const auto view = normalize(storage);
+    if (view.data() != storage.data() || view.size() != storage.size()) {
+        storage.assign(view);
+    }
+    return storage;
+}
+
+template <typename next_output_type>
+void write_non_standard_connection_options(std::span<const std::string_view> tokens, next_output_type next_output) {
+    for (const auto token : tokens) {
+        if (is_http_standard_connection_option(token)) {
+            continue;
+        }
+        auto& output = next_output(token.size());
+        for (const auto ch : token) {
+            output.push_back(static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(ch))));
+        }
+    }
+}
+
 }  // namespace
 
 std::string_view normalize_http_proxy_request_target(http_known_method method, borrowed_text target_text, std::string& storage) {
@@ -94,12 +117,9 @@ std::string_view normalize_http_proxy_request_target(std::string_view method, bo
 }
 
 std::string normalize_http_proxy_request_target(http_known_method method, std::string_view target) {
-    std::string storage;
-    const auto view = normalize_http_proxy_request_target(method, target, storage);
-    if (!storage.empty() && view.data() == storage.data() && view.size() == storage.size()) {
-        return storage;
-    }
-    return std::string(view);
+    return normalize_owned_proxy_target([method, target](std::string& storage) {
+        return normalize_http_proxy_request_target(method, target, storage);
+    });
 }
 
 std::string normalize_http_proxy_request_target(std::string_view method, std::string_view target) {
@@ -107,12 +127,9 @@ std::string normalize_http_proxy_request_target(std::string_view method, std::st
 }
 
 std::string normalize_http_proxy_request_target(const http_request& request) {
-    std::string storage;
-    const auto view = normalize_http_proxy_request_target(request, storage);
-    if (!storage.empty() && view.data() == storage.data() && view.size() == storage.size()) {
-        return storage;
-    }
-    return std::string(view);
+    return normalize_owned_proxy_target([&request](std::string& storage) {
+        return normalize_http_proxy_request_target(request, storage);
+    });
 }
 
 std::string http_max_forwards_result::format_decremented() const {
@@ -234,11 +251,11 @@ bool http_connection_nominated_fields::contains(std::string_view field_name) con
 
 std::vector<std::string> http_connection_nominated_fields::non_standard_options() const {
     std::vector<std::string> result;
-    for (const auto token : tokens()) {
-        if (!is_http_standard_connection_option(token)) {
-            result.emplace_back(http_ascii_lowercase(token));
-        }
-    }
+    write_non_standard_connection_options(tokens(), [&result](std::size_t size) -> std::string& {
+        auto& option = result.emplace_back();
+        option.reserve(size);
+        return option;
+    });
     return result;
 }
 
@@ -248,17 +265,12 @@ std::string http_connection_nominated_fields::rebuild_connection_field(bool reta
         output.append("Upgrade");
     }
     if (include_non_standard) {
-        for (const auto token : tokens()) {
-            if (is_http_standard_connection_option(token)) {
-                continue;
-            }
+        write_non_standard_connection_options(tokens(), [&output](std::size_t) -> std::string& {
             if (!output.empty()) {
                 output.append(", ");
             }
-            for (const auto ch : token) {
-                output.push_back(static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(ch))));
-            }
-        }
+            return output;
+        });
     }
     return output;
 }
@@ -283,6 +295,6 @@ bool is_http_hop_by_hop_or_nominated_field(std::string_view field_name, const ht
 }
 
 bool is_http_hop_by_hop_trailer_field(std::string_view field_name, const http_connection_nominated_fields& nominated) noexcept {
-    return is_http_hop_by_hop_field_name(field_name) || nominated.contains(field_name);
+    return is_http_hop_by_hop_or_nominated_field(field_name, nominated, false);
 }
 }  // namespace ruvia

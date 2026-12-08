@@ -47,6 +47,30 @@
 
 namespace ruvia {
 
+namespace {
+
+[[nodiscard]] bool is_retryable_io_error(const std::error_code& error) noexcept {
+    return error == asio::error::would_block || error == asio::error::try_again || error == asio::error::interrupted;
+}
+
+#if defined(_WIN32)
+constexpr std::size_t max_plain_write_bytes = std::size_t{64} * 1024;
+#endif
+
+template <typename buffers_type, typename handler_type>
+void async_write_plain(asio::ip::tcp::socket& socket, const buffers_type& buffers, handler_type&& handler) {
+#if defined(_WIN32)
+    const auto limit_next_write = [](const std::error_code& error, std::size_t) noexcept {
+        return error ? std::size_t{} : max_plain_write_bytes;
+    };
+    asio::async_write(socket, buffers, limit_next_write, std::forward<handler_type>(handler));
+#else
+    asio::async_write(socket, buffers, std::forward<handler_type>(handler));
+#endif
+}
+
+}  // namespace
+
 class client_tls_socket;
 
 template <typename handler_type>
@@ -147,7 +171,7 @@ public:
         if (writes_ == 0 && socket_.non_blocking()) {
             std::error_code error;
             const auto written = socket_.write_some(buffers, error);
-            if (error != asio::error::would_block && error != asio::error::try_again && error != asio::error::interrupted) {
+            if (!is_retryable_io_error(error)) {
                 if (error) {
                     write_failed_ = true;
                     asio::post(socket_.get_executor(), asio::append(std::forward<handler_type>(handler), error, written));
@@ -606,7 +630,7 @@ task<client_transport_result> client_tcp_transport::read_bytes(std::span<char> b
                 }
                 co_return sync_read == 0 ? client_transport_result{.status_ = client_transport_status::eof} : client_transport_result{.bytes_ = sync_read};
             }
-            if (sync_error != asio::error::would_block && sync_error != asio::error::try_again && sync_error != asio::error::interrupted) {
+            if (!is_retryable_io_error(sync_error)) {
                 co_return finish(read_, timeout, sync_error, 0, client_transport_status::io_failed);
             }
         }
@@ -658,8 +682,7 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
         ++buffer_count;
     }
 #if defined(_WIN32)
-    constexpr std::size_t max_sync_write_bytes = std::size_t{64} * 1024;
-    const bool allow_sync_write = !secure() && remaining_inline_io_ != 0 && buffer_count <= remaining_buffers.size() && total_bytes <= max_sync_write_bytes;
+    const bool allow_sync_write = !secure() && remaining_inline_io_ != 0 && buffer_count <= remaining_buffers.size() && total_bytes <= max_plain_write_bytes;
 #else
     const bool allow_sync_write = !secure() && remaining_inline_io_ != 0 && buffer_count <= remaining_buffers.size();
 #endif
@@ -696,7 +719,7 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
                     }
                     remaining_buffers[remaining_count++] = piece;
                 }
-            } else if (sync_error != asio::error::would_block && sync_error != asio::error::try_again && sync_error != asio::error::interrupted) {
+            } else if (!is_retryable_io_error(sync_error)) {
                 auto result_value = finish(write_, timeout, sync_error, 0, client_transport_status::io_failed);
                 if (result_value.status_ == client_transport_status::eof) {
                     result_value.status_ = client_transport_status::io_failed;
@@ -721,35 +744,16 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
             writing_ = false;
         }
     } guard(writing_);
-    const auto completion = secure()
-        ? co_await async_asio<std::size_t>([this, buffers](auto handler) mutable {
-        asio::async_write(stream_->handle_, buffers, std::move(handler));
-    })
-        : (sync_written != 0
-                  ? co_await async_asio<std::size_t>([this, tail = std::span<const asio::const_buffer>(remaining_buffers.data(), remaining_count)](auto handler) mutable {
-#if defined(_WIN32)
-        asio::async_write(
-            stream_->socket(), tail,
-            [](const std::error_code& error, std::size_t) noexcept -> std::size_t {
-            return error ? 0 : std::size_t{64} * 1024;
-        },
-            std::move(handler));
-#else
-        asio::async_write(stream_->socket(), tail, std::move(handler));
-#endif
-    })
-                  : co_await async_asio<std::size_t>([this, buffers](auto handler) mutable {
-#if defined(_WIN32)
-        asio::async_write(
-            stream_->socket(), buffers,
-            [](const std::error_code& error, std::size_t) noexcept -> std::size_t {
-            return error ? 0 : std::size_t{64} * 1024;
-        },
-            std::move(handler));
-#else
-        asio::async_write(stream_->socket(), buffers, std::move(handler));
-#endif
-    }));
+    const auto tail = std::span<const asio::const_buffer>(remaining_buffers.data(), sync_written != 0 ? remaining_count : 0);
+    const auto completion = co_await async_asio<std::size_t>([this, &buffers, tail](auto handler) {
+        if (secure()) {
+            asio::async_write(stream_->handle_, buffers, std::move(handler));
+        } else if (!tail.empty()) {
+            async_write_plain(stream_->socket(), tail, std::move(handler));
+        } else {
+            async_write_plain(stream_->socket(), buffers, std::move(handler));
+        }
+    });
     remaining_inline_io_ = max_inline_io;
     if (completion.code()) {
         tls_close_ready_ = false;

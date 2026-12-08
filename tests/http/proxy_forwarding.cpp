@@ -55,7 +55,7 @@ std::vector<std::string_view> via_lines(const ruvia::http_header_range_view& hea
 TEST(RuviaHttpPublicApi, hop_by_hop_fields_and_connection_nomination) {
     const std::array<ruvia::http_header_view, 2> headers{{
         {"Connection", "keep-alive, X-Custom-Hop, Upgrade"},
-        {"Connection", "close, X-Second-Hop"},
+        {"Connection", "close, X-Second-Hop, x-custom-hop"},
     }};
     const auto nominated = ruvia::parse_http_connection_nominated_fields(headers);
     EXPECT_TRUE(nominated.has_keep_alive());
@@ -69,9 +69,14 @@ TEST(RuviaHttpPublicApi, hop_by_hop_fields_and_connection_nomination) {
     EXPECT_TRUE(ruvia::is_http_hop_by_hop_or_nominated_field("X-Custom-Hop", nominated));
     EXPECT_TRUE(ruvia::is_http_hop_by_hop_or_nominated_field("Upgrade", nominated, false));
     EXPECT_FALSE(ruvia::is_http_hop_by_hop_or_nominated_field("Upgrade", nominated, true));
+    EXPECT_TRUE(ruvia::is_http_hop_by_hop_trailer_field("Upgrade", nominated));
+    EXPECT_TRUE(ruvia::is_http_hop_by_hop_trailer_field("x-second-hop", nominated));
+    EXPECT_FALSE(ruvia::is_http_hop_by_hop_trailer_field("X-End-To-End", nominated));
 
     EXPECT_EQ(nominated.rebuild_connection_field(true, true), "Upgrade, x-custom-hop, x-second-hop");
     EXPECT_EQ(nominated.rebuild_connection_field(true, false), "Upgrade");
+    EXPECT_EQ(nominated.rebuild_connection_field(false, true), "x-custom-hop, x-second-hop");
+    EXPECT_EQ(nominated.non_standard_options(), (std::vector<std::string>{"x-custom-hop", "x-second-hop"}));
 }
 
 TEST(RuviaHttpPublicApi, proxy_target_and_max_forwards) {
