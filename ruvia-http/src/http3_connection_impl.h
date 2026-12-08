@@ -416,14 +416,19 @@ public:
     void reset_drained_events(bool preserve_packet_events = false) noexcept;
 
     // --- inbound decoding & callbacks (http3_inbound.cpp) ---------------------
+    struct open_stream_halves final {
+        bool read_{false};
+        bool write_{false};
+    };
+
     void observe_field(std::int64_t stream_id, const stream_state& stream, http3_field_observation_phase phase, std::size_t index, std::string_view name = {}, std::string_view value = {}) const noexcept;
     void observe_frames(std::int64_t stream_id, std::span<const std::byte> bytes);
     void reject_received_message(std::int64_t stream_id, stream_state& stream);
-    void report_unprocessed(std::int64_t stream_id, stream_state& stream, bool read_open, bool write_open);
+    void report_unprocessed(std::int64_t stream_id, stream_state& stream, open_stream_halves open_halves);
     [[nodiscard]] bool publish_received_response_head(std::int64_t stream_id, stream_state& stream, std::vector<http_header>& fields, std::optional<http_received_status> status, bool status_invalid, bool stream_ended);
     void receive_request_head_section(std::int64_t stream_id, stream_state& stream, std::string storage, std::vector<http3_request_head::field_slice> slices, bool stream_ended);
     void report_goaway_unprocessed(std::int64_t goaway_id);
-    [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, bool read_open, bool write_open);
+    [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, open_stream_halves remaining_open);
 
     static int recv_settings_callback(nghttp3_conn*, const nghttp3_proto_settings* settings, void* user_data) noexcept;
     static int recv_data_callback(nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* data, std::size_t size, void* user_data, void* stream_user_data) noexcept;
@@ -445,14 +450,19 @@ public:
     static int acked_stream_data_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t bytes, void* user_data, void* stream_user_data) noexcept;
     static nghttp3_ssize read_body_callback(nghttp3_conn*, std::int64_t, nghttp3_vec* vectors, std::size_t vector_count, std::uint32_t* flags, void*, void* stream_user_data) noexcept;
 
-    [[nodiscard]] http_submit_status submit_head(std::int64_t stream_id, const nghttp3_nv* fields, std::size_t field_count, bool end_stream, bool request, std::optional<std::uint64_t> content_length = std::nullopt);
+    struct head_content final {
+        bool ends_with_head_;
+        std::optional<std::uint64_t> content_length_{};
+    };
+
+    [[nodiscard]] http_submit_status submit_head(std::int64_t stream_id, std::span<const nghttp3_nv> fields, http_connection_role sender, head_content content);
     [[nodiscard]] http_submit_status submit_regular_request(std::int64_t stream_id, const http_request_head_view& request);
     [[nodiscard]] http_submit_status submit_connect_request(std::int64_t stream_id, std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source);
     [[nodiscard]] http_submit_status submit_extended_connect_request(std::int64_t stream_id, const http_request_head_view& request, std::string_view authority);
     [[nodiscard]] std::optional<http_response_head_error> response_head_admission_error(std::int64_t stream_id, std::optional<http_status_code> final_status = std::nullopt) noexcept;
     [[nodiscard]] static http_response_head_error head_error_from(http_submit_status status) noexcept;
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
-    [[nodiscard]] std::optional<http_response_head_error> submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, bool end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date);
+    [[nodiscard]] std::optional<http_response_head_error> submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, head_content content, std::optional<std::time_t> generated_date);
     [[nodiscard]] stream_state* open_content_stream(std::int64_t stream_id);
     [[nodiscard]] tl::expected<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
     [[nodiscard]] http_finish_status finish_status_from(int result) noexcept;

@@ -604,7 +604,7 @@ http3_transport_status http3_connection::shutdown_stream_read(http_stream_id str
     if (result != 0) {
         return impl_->transport_status_from(result);
     }
-    return impl_->publish_peer_termination(*native_id, peer_error, http3_transport_action::reset_stream, false, write_open);
+    return impl_->publish_peer_termination(*native_id, peer_error, http3_transport_action::reset_stream, {.write_ = write_open});
 }
 
 http3_transport_status http3_connection::shutdown_stream_write(http_stream_id stream_id, std::optional<http3_error_code> peer_error) {
@@ -627,7 +627,7 @@ http3_transport_status http3_connection::shutdown_stream_write(http_stream_id st
     }
     nghttp3_conn_shutdown_stream_write(impl_->connection_.get(), *native_id);
     impl_->rethrow_callback_error();
-    return impl_->publish_peer_termination(*native_id, peer_error, http3_transport_action::stop_sending, read_open, false);
+    return impl_->publish_peer_termination(*native_id, peer_error, http3_transport_action::stop_sending, {.read_ = read_open});
 }
 
 void http3_connection::set_max_client_streams_bidi(std::uint64_t max_streams) noexcept {

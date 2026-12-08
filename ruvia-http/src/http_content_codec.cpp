@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <limits>
 #include <optional>
@@ -84,8 +85,12 @@ void validate_encoder_options(http_content_coding coding, http_content_encoder_o
     return "failed to initialize Zstd content encoder";
 }
 
-[[nodiscard]] bool encode_stream(detail::zlib_deflate_stream& deflater, std::string_view input, std::string& output, bool flush, bool finish_value, std::size_t max_encoded_bytes) {
-    const int operation = finish_value ? Z_FINISH : (flush ? Z_SYNC_FLUSH : Z_NO_FLUSH);
+enum class content_encode_step : std::uint8_t { append,
+    flush,
+    finish };
+
+[[nodiscard]] bool encode_stream(detail::zlib_deflate_stream& deflater, std::string_view input, std::string& output, content_encode_step step, std::size_t max_encoded_bytes) {
+    const int operation = step == content_encode_step::finish ? Z_FINISH : (step == content_encode_step::flush ? Z_SYNC_FLUSH : Z_NO_FLUSH);
     std::array<char, 16384> scratch;
     const auto status = deflater.encode(input, output, scratch, operation, max_encoded_bytes);
     if (status == detail::zlib_encode_status::stream_error) {
@@ -97,13 +102,13 @@ void validate_encoder_options(http_content_coding coding, http_content_encoder_o
     return status == detail::zlib_encode_status::complete;
 }
 
-[[nodiscard]] bool encode_stream(detail::brotli_encoder_stream& encoder, std::string_view input, std::string& output, bool flush, bool finish_value, std::size_t max_encoded_bytes) {
-    const auto operation = finish_value ? BROTLI_OPERATION_FINISH : (flush ? BROTLI_OPERATION_FLUSH : BROTLI_OPERATION_PROCESS);
+[[nodiscard]] bool encode_stream(detail::brotli_encoder_stream& encoder, std::string_view input, std::string& output, content_encode_step step, std::size_t max_encoded_bytes) {
+    const auto operation = step == content_encode_step::finish ? BROTLI_OPERATION_FINISH : (step == content_encode_step::flush ? BROTLI_OPERATION_FLUSH : BROTLI_OPERATION_PROCESS);
     return encoder.encode(input, output, operation, max_encoded_bytes);
 }
 
-[[nodiscard]] bool encode_stream(detail::zstd_encoder_stream& encoder, std::string_view input, std::string& output, bool flush, bool finish_value, std::size_t max_encoded_bytes) {
-    const auto operation = finish_value ? ZSTD_e_end : (flush ? ZSTD_e_flush : ZSTD_e_continue);
+[[nodiscard]] bool encode_stream(detail::zstd_encoder_stream& encoder, std::string_view input, std::string& output, content_encode_step step, std::size_t max_encoded_bytes) {
+    const auto operation = step == content_encode_step::finish ? ZSTD_e_end : (step == content_encode_step::flush ? ZSTD_e_flush : ZSTD_e_continue);
     return encoder.encode(input, output, operation, max_encoded_bytes);
 }
 
@@ -120,10 +125,10 @@ struct http_content_encoder::impl_type final {
     }
 
     // False means output would exceed `max_output_bytes` in total.
-    [[nodiscard]] bool encode(std::string_view input, std::string& output, bool flush, bool finish_value, std::size_t max_output_bytes) {
+    [[nodiscard]] bool encode(std::string_view input, std::string& output, content_encode_step step, std::size_t max_output_bytes) {
         ensure_stream();
         return std::visit([&](auto& stream) {
-            return encode_stream(stream, input, output, flush, finish_value, max_output_bytes);
+            return encode_stream(stream, input, output, step, max_output_bytes);
         }, *stream_);
     }
 
@@ -190,14 +195,15 @@ void http_content_encoder::write(std::string_view input, std::string& output, bo
             detail::http_append_text_source(input, output).append(output);
         } else {
             // An unlimited cap cannot be exceeded.
+            const auto step = flush ? content_encode_step::flush : content_encode_step::append;
             if (detail::http_text_aliases_string(input, output)) {
                 // Appending codec output can reallocate the caller's string
                 // before all input has been consumed. Own only this aliasing
                 // case; independent input keeps the direct encoding path.
                 const std::string owned_input(input);
-                (void)impl_->encode(owned_input, output, flush, false, (std::numeric_limits<std::size_t>::max)());
+                (void)impl_->encode(owned_input, output, step, (std::numeric_limits<std::size_t>::max)());
             } else {
-                (void)impl_->encode(input, output, flush, false, (std::numeric_limits<std::size_t>::max)());
+                (void)impl_->encode(input, output, step, (std::numeric_limits<std::size_t>::max)());
             }
         }
     } catch (...) {
@@ -215,7 +221,7 @@ void http_content_encoder::finish(std::string& output) {
     }
     try {
         if (impl_ != nullptr) {
-            (void)impl_->encode({}, output, false, true, (std::numeric_limits<std::size_t>::max)());
+            (void)impl_->encode({}, output, content_encode_step::finish, (std::numeric_limits<std::size_t>::max)());
         }
         phase_ = phase::finished;
     } catch (...) {
@@ -240,7 +246,7 @@ std::optional<std::string> http_content_encoder::encode(std::string_view input, 
             if (!input.empty() && options.max_encoded_bytes_ != 0) {
                 output.reserve((std::min)(options.max_encoded_bytes_, (std::min)(std::size_t{65536}, (std::max)(std::size_t{64}, input.size() / 2))));
             }
-            fits = impl_->encode(input, output, false, true, options.max_encoded_bytes_);
+            fits = impl_->encode(input, output, content_encode_step::finish, options.max_encoded_bytes_);
         }
     } catch (...) {
         phase_ = phase::failed;

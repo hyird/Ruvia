@@ -92,15 +92,15 @@ void http3_connection::impl::reject_received_message(std::int64_t stream_id, str
     publish_action(stream_id, http3_transport_action::reset_stream, http3_error_code::message_error, http3_transport_action_origin::local);
 }
 
-void http3_connection::impl::report_unprocessed(std::int64_t stream_id, stream_state& stream, bool read_open, bool write_open) {
+void http3_connection::impl::report_unprocessed(std::int64_t stream_id, stream_state& stream, open_stream_halves open_halves) {
     stream.unprocessed_ = true;
     stream.read_aborted_ = true;
     abandon_header_block(stream);
     publish(detail::http_stream_event_access::make<http_stream_request_unprocessed_event>(static_cast<http_stream_id>(stream_id)));
-    if (read_open) {
+    if (open_halves.read_) {
         publish_action(stream_id, http3_transport_action::stop_sending, http3_error_code::request_cancelled, http3_transport_action_origin::local);
     }
-    if (write_open) {
+    if (open_halves.write_) {
         stream.write_aborted_ = true;
         stream.body_.clear();
         stream.pending_bytes_ = 0;
@@ -482,7 +482,7 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
     // Reporting queues events without erasing any stream.
     for (const auto& entry : candidates) {
         auto& stream = *entry.state_;
-        report_unprocessed(entry.id_, stream, !stream.read_aborted_, !stream.write_aborted_);
+        report_unprocessed(entry.id_, stream, {.read_ = !stream.read_aborted_, .write_ = !stream.write_aborted_});
     }
 }
 
@@ -560,7 +560,7 @@ int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t f
     });
 }
 
-http3_transport_status http3_connection::impl::publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, bool read_open, bool write_open) {
+http3_transport_status http3_connection::impl::publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, open_stream_halves remaining_open) {
     if (!peer_error.has_value()) {
         return http3_transport_status::accepted;
     }
@@ -571,7 +571,7 @@ http3_transport_status http3_connection::impl::publish_peer_termination(std::int
             return http3_transport_status::accepted;
         }
         if (role_ == http_connection_role::client && stream != nullptr && *peer_error == http3_error_code::request_rejected && stream->head_submitted() && !stream->received_head_) {
-            report_unprocessed(stream_id, *stream, read_open && action == http3_transport_action::stop_sending, write_open && action == http3_transport_action::reset_stream);
+            report_unprocessed(stream_id, *stream, remaining_open);
             return http3_transport_status::accepted;
         }
         publish_action(stream_id, action, *peer_error, http3_transport_action_origin::peer);
