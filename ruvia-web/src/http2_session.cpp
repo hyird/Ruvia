@@ -1217,7 +1217,12 @@ void http2_sans_io_session_engine::peer_input_ended() noexcept {
 }
 
 void http2_sans_io_session_engine::set_inactivity_phase() noexcept {
-    const auto next_phase = multiplexed_inactivity_phase(connection_.peer_settings().has_value(), connection_.header_block_in_progress(), stream_runtimes_.size() != 0 || active_handler_tasks_ != 0, stream_runtimes_.tunnel_count() != 0);
+    const auto next_phase = multiplexed_inactivity_phase({
+        .peer_settings_received_ = connection_.peer_settings().has_value(),
+        .header_block_in_progress_ = connection_.header_block_in_progress(),
+        .stream_active_ = stream_runtimes_.size() != 0 || active_handler_tasks_ != 0,
+        .tunnel_active_ = stream_runtimes_.tunnel_count() != 0,
+    });
     if (inactivity_phase_ == next_phase) {
         return;
     }
@@ -1612,9 +1617,16 @@ void http2_sans_io_session_engine::on_message_head(http2_request_head_event& mes
         stream_runtimes_.mark_request_body_open(stream_id, session_.scanner_entry().last_active_ms());
     }
     const bool resolved_route = !connect_request && stream_runtime->route_selected() && stream_runtime->resolution().resolved() != nullptr;
-    // A request that ended with its head is dispatched at its END_STREAM
-    // event (on_message_end), never from its head.
-    const auto plan = plan_multiplexed_request_head(*stream_runtime, admission_policy_, expectation_plan, resolved_route, snapshot.declared_content_length_, snapshot.body_open_, false);
+    // A request that ended with its head does not by itself trigger dispatch
+    // here; on_message_end can dispatch it at the END_STREAM event.
+    const multiplexed_request_head_admission head_admission{
+        .expectation_ = expectation_plan,
+        .resolved_route_ = resolved_route,
+        .declared_content_length_ = snapshot.declared_content_length_,
+        .body_open_ = snapshot.body_open_,
+        .dispatch_with_head_ = false,
+    };
+    const auto plan = plan_multiplexed_request_head(*stream_runtime, admission_policy_, head_admission);
     if (plan.send_continue_) {
         const auto status = connection_.submit_interim_response_head(stream_id, http_interim_response_head(ruvia::http_status::continue_));
         if (status == http_submit_status::accepted) {

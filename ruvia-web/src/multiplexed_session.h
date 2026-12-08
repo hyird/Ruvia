@@ -107,16 +107,23 @@ private:
     bool started_{false};
 };
 
+struct multiplexed_inactivity_state final {
+    bool peer_settings_received_;
+    bool header_block_in_progress_;
+    bool stream_active_;
+    bool tunnel_active_;
+};
+
 // Inactivity belongs to the connection; request bodies and output waits have
 // independent per-stream deadlines.
-[[nodiscard]] inline connection_scanner::phase multiplexed_inactivity_phase(bool peer_settings_received, bool header_block_in_progress, bool stream_active, bool tunnel_active) noexcept {
-    if (!peer_settings_received || header_block_in_progress) {
+[[nodiscard]] inline connection_scanner::phase multiplexed_inactivity_phase(multiplexed_inactivity_state state) noexcept {
+    if (!state.peer_settings_received_ || state.header_block_in_progress_) {
         return connection_scanner::phase::reading_initial;
     }
-    if (tunnel_active) {
+    if (state.tunnel_active_) {
         return connection_scanner::phase::long_lived;
     }
-    return stream_active ? connection_scanner::phase::idle : connection_scanner::phase::awaiting_stream;
+    return state.stream_active_ ? connection_scanner::phase::idle : connection_scanner::phase::awaiting_stream;
 }
 
 class multiplexed_request_body_deadline final {
@@ -1209,6 +1216,14 @@ private:
     return respond_http_request_rejection(routes, request, http_request_rejection::error(make_http_protocol_error(failure)), services);
 }
 
+struct multiplexed_request_head_admission final {
+    http_server_expectation_plan expectation_;
+    bool resolved_route_;
+    std::optional<std::uint64_t> declared_content_length_;
+    bool body_open_;
+    bool dispatch_with_head_;
+};
+
 // What a request head decides before any content arrives, alike for HTTP/2
 // and HTTP/3.
 struct multiplexed_request_head_plan final {
@@ -1218,27 +1233,27 @@ struct multiplexed_request_head_plan final {
     bool admit_{false};
 };
 
-// Same policy as HTTP/1. `resolved_route` names a resolved route of a
+// Same policy as HTTP/1. `resolved_route_` names a resolved route of a
 // request that is not CONNECT; its declared length past the body limit is
 // recorded as the stream's body failure. 100 Continue is sent when the server
 // starts consuming the content -- now for a buffered route, at the first read
 // for a streaming one -- and never for a request answered from its head alone
 // (RFC 9110 §10.1.1): an unresolved, CONNECT, oversized or
-// rejected-expectation request, or one `dispatch_with_head` names, waiting
+// rejected-expectation request, or one `dispatch_with_head_` names, waiting
 // for content the client may withhold would stall it. A streaming route
 // whose body is still open is dispatched now to read it.
-[[nodiscard]] inline multiplexed_request_head_plan plan_multiplexed_request_head(multiplexed_request_stream_state& stream, const http_request_admission_policy& policy, http_server_expectation_plan expectation, bool resolved_route, std::optional<std::uint64_t> declared_content_length, bool body_open, bool dispatch_with_head) noexcept {
+[[nodiscard]] inline multiplexed_request_head_plan plan_multiplexed_request_head(multiplexed_request_stream_state& stream, const http_request_admission_policy& policy, const multiplexed_request_head_admission& admission) noexcept {
     bool body_limit_exceeded = false;
-    if (resolved_route && declared_content_length.has_value()) {
-        if (const auto failure = http_request_body_size_failure(*declared_content_length, http_request_body_limit(stream.resolution(), stream.body_mode(), policy))) {
+    if (admission.resolved_route_ && admission.declared_content_length_.has_value()) {
+        if (const auto failure = http_request_body_size_failure(*admission.declared_content_length_, http_request_body_limit(stream.resolution(), stream.body_mode(), policy))) {
             stream.mark_body_failure(*failure);
             body_limit_exceeded = true;
         }
     }
-    const bool answered_from_head = !resolved_route || body_limit_exceeded || dispatch_with_head || expectation == http_server_expectation_plan::reject_unsupported;
+    const bool answered_from_head = !admission.resolved_route_ || body_limit_exceeded || admission.dispatch_with_head_ || admission.expectation_ == http_server_expectation_plan::reject_unsupported;
     return {
-        .send_continue_ = expectation == http_server_expectation_plan::send_continue && !answered_from_head && stream.body_mode() == request_body_mode::buffered,
-        .admit_ = answered_from_head || (stream.body_mode() == request_body_mode::stream && body_open),
+        .send_continue_ = admission.expectation_ == http_server_expectation_plan::send_continue && !answered_from_head && stream.body_mode() == request_body_mode::buffered,
+        .admit_ = answered_from_head || (stream.body_mode() == request_body_mode::stream && admission.body_open_),
     };
 }
 

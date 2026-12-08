@@ -704,7 +704,14 @@ void http3_session::on_request_head(http3_request_head_event& event) {
     }
     // A request that ended with its head, or a replay-unsafe early one, is
     // dispatched with its head.
-    const auto plan = plan_multiplexed_request_head(stream, admission_policy_, expectation_plan, resolved_route, stream.head().declared_content_length(), !ended, ended || reject_early_request(stream.head()));
+    const multiplexed_request_head_admission head_admission{
+        .expectation_ = expectation_plan,
+        .resolved_route_ = resolved_route,
+        .declared_content_length_ = stream.head().declared_content_length(),
+        .body_open_ = !ended,
+        .dispatch_with_head_ = ended || reject_early_request(stream.head()),
+    };
+    const auto plan = plan_multiplexed_request_head(stream, admission_policy_, head_admission);
     if (plan.send_continue_) {
         if (!base_services_.has_value()) {
             stream.defer_continue();
@@ -877,7 +884,12 @@ void http3_session::set_inactivity_phase() noexcept {
     if (lifecycle_ != lifecycle_type::open) {
         return;
     }
-    const auto next_phase = multiplexed_inactivity_phase(base_services_.has_value() && codec().peer_settings().has_value(), base_services_.has_value() && codec().header_block_in_progress(), !streams_.empty() || active_handler_tasks_ != 0, tunnel_streams_ != 0);
+    const auto next_phase = multiplexed_inactivity_phase({
+        .peer_settings_received_ = base_services_.has_value() && codec().peer_settings().has_value(),
+        .header_block_in_progress_ = base_services_.has_value() && codec().header_block_in_progress(),
+        .stream_active_ = !streams_.empty() || active_handler_tasks_ != 0,
+        .tunnel_active_ = tunnel_streams_ != 0,
+    });
     if (inactivity_phase_ == next_phase) {
         return;
     }
