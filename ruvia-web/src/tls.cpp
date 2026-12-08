@@ -777,9 +777,23 @@ tls_trust_store tls_trust_store::load_default() {
             for (const auto& entry : entries) {
                 const auto filename = entry.path().filename().u8string();
                 const std::string_view name(reinterpret_cast<const char*>(filename.data()), filename.size());
-                if (name.size() < 10 || name[8] != '.' || !std::all_of(name.begin(), name.begin() + 8, [](char value) {
-                    return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
-                })) {
+                if (name.size() < 10 || name[8] != '.') {
+                    continue;
+                }
+                unsigned long expected_hash{};
+                const char* digit = name.data();
+                const char* const hash_end = digit + 8;
+                for (; digit != hash_end; ++digit) {
+                    const char value = *digit;
+                    if (value >= '0' && value <= '9') {
+                        expected_hash = (expected_hash << 4) | static_cast<unsigned long>(value - '0');
+                    } else if (value >= 'a' && value <= 'f') {
+                        expected_hash = (expected_hash << 4) | static_cast<unsigned long>(value - 'a' + 10);
+                    } else {
+                        break;
+                    }
+                }
+                if (digit != hash_end) {
                     continue;
                 }
                 std::string_view suffix(name.data() + 9, name.size() - 9);
@@ -787,17 +801,13 @@ tls_trust_store tls_trust_store::load_default() {
                 if (crl) {
                     suffix.remove_prefix(1);
                 }
-                if (suffix.empty() || !std::all_of(suffix.begin(), suffix.end(), [](char value) {
-                    return value >= '0' && value <= '9';
-                })) {
-                    continue;
-                }
                 if (suffix.size() > 1 && suffix.front() == '0') {
                     continue;
                 }
-                unsigned long expected_hash{};
                 unsigned long sequence{};
-                if (std::from_chars(name.data(), name.data() + 8, expected_hash, 16).ec != std::errc{} || std::from_chars(suffix.data(), suffix.data() + suffix.size(), sequence).ec != std::errc{}) {
+                const char* const sequence_end = suffix.data() + suffix.size();
+                const auto [parsed_end, parse_error] = std::from_chars(suffix.data(), sequence_end, sequence);
+                if (parse_error != std::errc{} || parsed_end != sequence_end) {
                     continue;
                 }
                 bool contiguous = true;
