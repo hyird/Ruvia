@@ -262,6 +262,10 @@ private:
         cancelled,
         closing,
     };
+    enum class shared_join_role : std::uint8_t {
+        new_slot,
+        existing_group,
+    };
     enum class shared_write_start : std::uint8_t {
         immediate,
         scheduled,
@@ -286,9 +290,10 @@ private:
     [[nodiscard]] bool may_share(std::uint64_t arrival) const noexcept;
     [[nodiscard]] std::optional<std::size_t> roomiest_shared_slot() const noexcept;
     [[nodiscard]] bool admit_shared_member(shared_member& member);
-    void join_shared_slot(shared_member& member, std::size_t slot, bool founder);
+    void join_shared_slot(shared_member& member, std::size_t slot, shared_join_role role);
     void park_shared_member(shared_member& member, const operation_deadline& admission_deadline);
     void unpark_shared_member(shared_member& member) noexcept;
+    bool try_join_parked_member(shared_member& member, std::size_t slot, shared_join_role role) noexcept;
     [[nodiscard]] shared_member* next_waiter() noexcept;
     void dispatch_shareable() noexcept;
     void release_slot(std::size_t slot) noexcept;

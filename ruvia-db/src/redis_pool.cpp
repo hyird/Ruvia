@@ -507,13 +507,13 @@ std::optional<std::size_t> redis_pool::roomiest_shared_slot() const noexcept {
     return best;
 }
 
-void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, bool founder) {
+void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, shared_join_role role) {
     auto& group = *shared_groups_[slot];
     const auto idx = (group.head_ + group.pending_) % pipeline_depth;
     try {
         group.staging_buffer_.append(command_wire_view(member.wire_));
     } catch (...) {
-        if (founder) {
+        if (role == shared_join_role::new_slot) {
             slots_.release(slot);
         }
         throw;
@@ -527,7 +527,7 @@ void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, bool 
     member.record_index_ = idx;
     member.phase_ = shared_phase::in_flight;
 
-    if (founder) {
+    if (role == shared_join_role::new_slot) {
         group.active_ = true;
         group.closing_ = false;
         group.failure_ = nullptr;
@@ -586,11 +586,11 @@ bool redis_pool::admit_shared_member(shared_member& member) {
         return false;
     }
     if (const auto free_slot = slots_.try_acquire()) {
-        join_shared_slot(member, *free_slot, true);
+        join_shared_slot(member, *free_slot, shared_join_role::new_slot);
         return true;
     }
     if (const auto shared_slot = roomiest_shared_slot()) {
-        join_shared_slot(member, *shared_slot, false);
+        join_shared_slot(member, *shared_slot, shared_join_role::existing_group);
         return true;
     }
     return false;
@@ -637,6 +637,19 @@ void redis_pool::unpark_shared_member(shared_member& member) noexcept {
     member.next_parked_ = nullptr;
 }
 
+bool redis_pool::try_join_parked_member(shared_member& member, std::size_t slot, shared_join_role role) noexcept {
+    unpark_shared_member(member);
+    try {
+        join_shared_slot(member, slot, role);
+        return true;
+    } catch (...) {
+        member.failure_ = std::current_exception();
+        member.phase_ = shared_phase::settled;
+        settle_shared_member(member, shared_event::failed);
+        return false;
+    }
+}
+
 redis_pool::shared_member* redis_pool::next_waiter() noexcept {
     while (parked_head_ != nullptr) {
         auto& head = *parked_head_;
@@ -657,24 +670,12 @@ void redis_pool::dispatch_shareable() noexcept {
         if (waiting == nullptr || !may_share(waiting->arrival_)) {
             return;
         }
-        auto& head = *waiting;
-        std::optional<std::size_t> target_slot;
-        bool founder = false;
         if (const auto free_slot = slots_.try_acquire()) {
-            target_slot = *free_slot;
-            founder = true;
+            (void)try_join_parked_member(*waiting, *free_slot, shared_join_role::new_slot);
         } else if (const auto shared_slot = roomiest_shared_slot()) {
-            target_slot = *shared_slot;
+            (void)try_join_parked_member(*waiting, *shared_slot, shared_join_role::existing_group);
         } else {
             return;
-        }
-        unpark_shared_member(head);
-        try {
-            join_shared_slot(head, *target_slot, founder);
-        } catch (...) {
-            head.failure_ = std::current_exception();
-            head.phase_ = shared_phase::settled;
-            settle_shared_member(head, shared_event::failed);
         }
     }
 }
@@ -682,18 +683,10 @@ void redis_pool::dispatch_shareable() noexcept {
 void redis_pool::release_slot(std::size_t slot) noexcept {
     auto* waiting = allow_sharing_ && !slots_.closing() ? next_waiter() : nullptr;
     if (waiting != nullptr && may_share(waiting->arrival_)) {
-        auto& head = *waiting;
-        unpark_shared_member(head);
-        try {
-            join_shared_slot(head, slot, true);
-            return;
-        } catch (...) {
-            head.failure_ = std::current_exception();
-            head.phase_ = shared_phase::settled;
-            settle_shared_member(head, shared_event::failed);
+        if (!try_join_parked_member(*waiting, slot, shared_join_role::new_slot)) {
             dispatch_shareable();
-            return;
         }
+        return;
     }
     slots_.release(slot);
 }

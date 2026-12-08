@@ -170,24 +170,22 @@ TEST(Ruvia, multipart_parser_commits_an_eof_close_only_after_finish_input) {
 }
 
 TEST(Ruvia, multipart_parser_reports_typed_incomplete_body) {
-    ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("BOUNDARY")});
-    parser.feed(
-        "--BOUNDARY\r\n"
-        "Content-Disposition: form-data; name=\"field\"\r\n"
-        "\r\n"
-        "truncated");
-    parser.finish_input();
+    for (const std::string_view wire : {
+             "--BOUNDA",
+             "--BOUNDARY\r\nContent-Disposition: form-data; name=\"field\"\r\n",
+             "--BOUNDARY\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\ntruncated",
+         }) {
+        SCOPED_TRACE(wire);
+        ruvia::multipart_parser parser({.boundary_ = ruvia::test::make_multipart_boundary("BOUNDARY")});
+        parser.feed(wire);
+        ASSERT_TRUE(parser.poll().holds<ruvia::decode_need_input>());
+        parser.finish_input();
 
-    const auto result_value = parser.poll();
-    const auto* failure = result_value.get_if<ruvia::multipart_parse_failure>();
-    EXPECT_TRUE(failure != nullptr);
-    EXPECT_TRUE(!result_value.holds<ruvia::decode_need_input>());
-    EXPECT_TRUE(!result_value.holds<ruvia::multipart_stream_part>());
-    EXPECT_TRUE(!result_value.holds<ruvia::decode_complete>());
-    if (failure != nullptr) {
-        const auto error = ruvia::make_http_protocol_error(failure->error());
-        EXPECT_EQ(error.status(), ruvia::http_status::bad_request);
-        EXPECT_EQ(std::string_view(error.what()), std::string_view("incomplete multipart body"));
+        const auto result = parser.poll();
+        const auto* failure = result.get_if<ruvia::multipart_parse_failure>();
+        ASSERT_NE(failure, nullptr);
+        EXPECT_EQ(failure->error(), ruvia::multipart_parse_error::incomplete_body);
+        EXPECT_EQ(ruvia::make_http_protocol_error(failure->error()).status(), ruvia::http_status::bad_request);
     }
 }
 

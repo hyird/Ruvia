@@ -784,28 +784,14 @@ multipart_poll_result multipart_parser::poll() & {
     }
     for (;;) {
         compact_pending();
-        switch (std::get<0>(state_)) {
-            case progress_state_type::boundary: {
-                const auto step = consume_boundary();
-                if ((step.index() != 0)) {
-                    return fail(std::get<1>(step));
-                }
-                const auto progress_value = std::get<0>(step);
-                if (progress_value == step_progress_type::need_input) {
-                    if (input_eof_) {
-                        return fail(multipart_parse_error::incomplete_body);
-                    }
-                    return multipart_poll_result(0, decode_need_input{});
-                }
-                break;
-            }
+        switch (const auto progress = std::get<0>(state_); progress) {
+            case progress_state_type::boundary:
             case progress_state_type::headers: {
-                const auto step = consume_headers();
-                if ((step.index() != 0)) {
-                    return fail(std::get<1>(step));
+                const auto step = progress == progress_state_type::boundary ? consume_boundary() : consume_headers();
+                if (const auto* error = std::get_if<multipart_parse_error>(&step)) {
+                    return fail(*error);
                 }
-                const auto progress_value = std::get<0>(step);
-                if (progress_value == step_progress_type::need_input) {
+                if (std::get<step_progress_type>(step) == step_progress_type::need_input) {
                     if (input_eof_) {
                         return fail(multipart_parse_error::incomplete_body);
                     }
@@ -828,19 +814,22 @@ multipart_poll_result multipart_parser::poll() & {
 }
 
 multipart_parser::step_result_type multipart_parser::consume_boundary() {
+    using delimiter_kind = detail::http_multipart_delimiter_kind;
+    auto buffer = buffer_view();
+    detail::http_multipart_delimiter_result delimiter;
+
     // RFC 2046 section 5.1.1: the first boundary may be preceded by a preamble that
     // is ignored. Skip it once, reusing the buffered parser's boundary finder so
     // the streaming and buffered paths accept exactly the same bodies.
     if (first_boundary_) {
-        const auto buffer = buffer_view();
         const detail::http_multipart_scan_state scan{
             .search_ = detail::http_multipart_delimiter_search::preamble,
             .input_finished_ = input_eof_,
             .search_offset_ = delimiter_scan_offset_,
             .padding_offset_ = delimiter_padding_offset_,
         };
-        const auto delimiter = detail::http_find_multipart_delimiter(buffer, boundary_, scan);
-        if (delimiter.kind_ == detail::http_multipart_delimiter_kind::no_match) {
+        delimiter = detail::http_find_multipart_delimiter(buffer, boundary_, scan);
+        if (delimiter.kind_ == delimiter_kind::no_match) {
             if (buffer.size() > max_multipart_preamble_bytes) {
                 // In [preamble CRLF], the separating CRLF is not preamble.
                 // A trailing CR or CRLF can still start the opening delimiter.
@@ -858,44 +847,31 @@ multipart_parser::step_result_type multipart_parser::consume_boundary() {
         if (preamble_bytes > max_multipart_preamble_bytes) {
             return multipart_parse_error::preamble_too_large;
         }
-        if (delimiter.kind_ == detail::http_multipart_delimiter_kind::need_input) {
-            if (buffer.size() - delimiter.offset_ > max_multipart_delimiter_line_bytes) {
-                return multipart_parse_error::delimiter_line_too_large;
-            }
-            return step_progress_type::need_input;
+    } else {
+        if (buffer.starts_with("\r\n")) {
+            consume(2);
+            reset_scan_cursors();
+            buffer = buffer_view();
         }
-        if (delimiter.line_bytes_ > max_multipart_delimiter_line_bytes) {
-            return multipart_parse_error::delimiter_line_too_large;
-        }
-        consume(delimiter.offset_ + delimiter.line_bytes_);
-        reset_scan_cursors();
-        first_boundary_ = false;
-        state_ = delimiter.kind_ == detail::http_multipart_delimiter_kind::part ? progress_state_type::headers : progress_state_type::done;
-        return step_progress_type::continue_;
+        delimiter = detail::http_match_multipart_delimiter_line(buffer, boundary_, input_eof_, delimiter_padding_offset_);
     }
 
-    if (buffer_view().starts_with("\r\n")) {
-        consume(2);
-        reset_scan_cursors();
+    if (delimiter.kind_ == delimiter_kind::no_match || delimiter.kind_ == delimiter_kind::invalid) {
+        return multipart_parse_error::invalid_delimiter;
     }
-
-    const auto delimiter = detail::http_match_multipart_delimiter_line(buffer_view(), boundary_, input_eof_, delimiter_padding_offset_);
-    if (delimiter.kind_ == detail::http_multipart_delimiter_kind::need_input) {
-        if (buffer_view().size() > max_multipart_delimiter_line_bytes) {
-            return multipart_parse_error::delimiter_line_too_large;
-        }
+    const bool partial = delimiter.kind_ == delimiter_kind::need_input;
+    const auto line_bytes = partial ? buffer.size() - delimiter.offset_ : delimiter.line_bytes_;
+    if (line_bytes > max_multipart_delimiter_line_bytes) {
+        return multipart_parse_error::delimiter_line_too_large;
+    }
+    if (partial) {
         return step_progress_type::need_input;
     }
-    if (delimiter.kind_ == detail::http_multipart_delimiter_kind::part || delimiter.kind_ == detail::http_multipart_delimiter_kind::close) {
-        if (delimiter.line_bytes_ > max_multipart_delimiter_line_bytes) {
-            return multipart_parse_error::delimiter_line_too_large;
-        }
-        consume(delimiter.line_bytes_);
-        reset_scan_cursors();
-        state_ = delimiter.kind_ == detail::http_multipart_delimiter_kind::part ? progress_state_type::headers : progress_state_type::done;
-        return step_progress_type::continue_;
-    }
-    return multipart_parse_error::invalid_delimiter;
+    consume(delimiter.offset_ + line_bytes);
+    reset_scan_cursors();
+    first_boundary_ = false;
+    state_ = delimiter.kind_ == delimiter_kind::part ? progress_state_type::headers : progress_state_type::done;
+    return step_progress_type::continue_;
 }
 
 multipart_parser::step_result_type multipart_parser::consume_headers() {
