@@ -252,6 +252,30 @@ TEST(Ruvia, model_floating_assignment_rejects_overflow_without_replacing_values_
     }
 }
 
+TEST(Ruvia, form_and_json_preserve_distinct_floating_point_syntax) {
+    const auto leading_zeros = ruvia::parse_form<floating_nullable>("real=001.5");
+    ASSERT_TRUE(leading_zeros.has_value());
+    EXPECT_EQ(leading_zeros.value().get<"real">(), 1.5);
+    EXPECT_FALSE(ruvia::parse_json<double>("001.5").has_value());
+
+    const auto no_integral_part = ruvia::parse_form<floating_nullable>("real=-.5");
+    ASSERT_TRUE(no_integral_part.has_value());
+    EXPECT_EQ(no_integral_part.value().get<"real">(), -0.5);
+    EXPECT_FALSE(ruvia::parse_json<double>("-.5").has_value());
+
+    const auto signed_zero = ruvia::parse_form<floating_nullable>("real=-00.0e9999");
+    ASSERT_TRUE(signed_zero.has_value());
+    ASSERT_TRUE(signed_zero.value().get<"real">().has_value());
+    EXPECT_EQ(*signed_zero.value().get<"real">(), 0.0);
+    EXPECT_TRUE(std::signbit(*signed_zero.value().get<"real">()));
+
+    for (const std::string_view invalid : {"1.", "1e-", "1.5x"}) {
+        SCOPED_TRACE(invalid);
+        EXPECT_FALSE(ruvia::parse_form<floating_nullable>(std::string("real=").append(invalid)).has_value());
+        EXPECT_FALSE(ruvia::parse_json<double>(invalid).has_value());
+    }
+}
+
 TEST(Ruvia, model_floating_construction_and_assignment_preserve_explicit_nonfinite_inputs) {
     const auto infinity = std::numeric_limits<double>::infinity();
     const auto nan = std::numeric_limits<double>::quiet_NaN();

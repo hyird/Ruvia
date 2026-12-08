@@ -23,29 +23,47 @@
 
 namespace ruvia::detail {
 
-bool scan_decimal_number(std::string_view text, bool& saw_non_zero) noexcept {
-    const bool negative = text.starts_with('-');
-    std::size_t index = negative ? 1 : 0;
-    saw_non_zero = false;
-    const auto consume_digits = [&] {
+namespace {
+
+enum class decimal_grammar : bool {
+    json,
+    form,
+};
+
+template <decimal_grammar grammar>
+json_number_token scan_number(std::string_view text) noexcept {
+    json_number_token token;
+    std::size_t index = text.starts_with('-') ? 1 : 0;
+    const auto is_digit = [](char c) noexcept {
+        return c >= '0' && c <= '9';
+    };
+    const auto consume_significand = [&] {
         const auto begin = index;
-        while (index < text.size() && text[index] >= '0' && text[index] <= '9') {
-            saw_non_zero = saw_non_zero || text[index] != '0';
+        while (index < text.size() && is_digit(text[index])) {
+            token.nonzero_significand_ = token.nonzero_significand_ || text[index] != '0';
             ++index;
         }
-        return index - begin;
+        return index != begin;
     };
-    const auto integral_digits = consume_digits();
-    std::size_t fractional_digits = 0;
+
+    if constexpr (grammar == decimal_grammar::json) {
+        if (index < text.size() && text[index] == '0') {
+            ++index;
+            if (index < text.size() && is_digit(text[index])) {
+                return {};
+            }
+        } else if (!consume_significand()) {
+            return {};
+        }
+    } else if (!consume_significand() && (index == text.size() || text[index] != '.')) {
+        return {};
+    }
+
     if (index < text.size() && text[index] == '.') {
         ++index;
-        fractional_digits = consume_digits();
-        if (fractional_digits == 0) {
-            return false;
+        if (!consume_significand()) {
+            return {};
         }
-    }
-    if (integral_digits == 0 && fractional_digits == 0) {
-        return false;
     }
     if (index < text.size() && (text[index] == 'e' || text[index] == 'E')) {
         ++index;
@@ -53,14 +71,23 @@ bool scan_decimal_number(std::string_view text, bool& saw_non_zero) noexcept {
             ++index;
         }
         const auto exponent_begin = index;
-        while (index < text.size() && text[index] >= '0' && text[index] <= '9') {
+        while (index < text.size() && is_digit(text[index])) {
             ++index;
         }
         if (index == exponent_begin) {
-            return false;
+            return {};
         }
     }
-    return index == text.size();
+    token.length_ = index;
+    return token;
+}
+
+}  // namespace
+
+bool scan_decimal_number(std::string_view text, bool& saw_non_zero) noexcept {
+    const auto token = scan_number<decimal_grammar::form>(text);
+    saw_non_zero = token.nonzero_significand_;
+    return token.length_ != 0 && token.length_ == text.size();
 }
 
 }  // namespace ruvia::detail
@@ -372,54 +399,7 @@ std::optional<json_string_token> parse_json_string(std::string_view& input, std:
 }
 
 json_number_token scan_json_number_token(std::string_view input) noexcept {
-    json_number_token token;
-    std::size_t index = 0;
-    const auto consume_digits = [&] {
-        const auto begin = index;
-        while (index < input.size() && input[index] >= '0' && input[index] <= '9') {
-            token.nonzero_significand_ = token.nonzero_significand_ || input[index] != '0';
-            ++index;
-        }
-        return index - begin;
-    };
-    if (index < input.size() && input[index] == '-') {
-        ++index;
-    }
-    if (index >= input.size()) {
-        return {};
-    }
-    if (input[index] == '0') {
-        ++index;
-        if (index < input.size() && input[index] >= '0' && input[index] <= '9') {
-            return {};
-        }
-    } else if (input[index] >= '1' && input[index] <= '9') {
-        (void)consume_digits();
-    } else {
-        return {};
-    }
-
-    if (index < input.size() && input[index] == '.') {
-        ++index;
-        if (consume_digits() == 0) {
-            return {};
-        }
-    }
-    if (index < input.size() && (input[index] == 'e' || input[index] == 'E')) {
-        ++index;
-        if (index < input.size() && (input[index] == '+' || input[index] == '-')) {
-            ++index;
-        }
-        const auto exponent_begin = index;
-        while (index < input.size() && input[index] >= '0' && input[index] <= '9') {
-            ++index;
-        }
-        if (index == exponent_begin) {
-            return {};
-        }
-    }
-    token.length_ = index;
-    return token;
+    return detail::scan_number<detail::decimal_grammar::json>(input);
 }
 
 bool skip_json_number_token(std::string_view& input) noexcept {
