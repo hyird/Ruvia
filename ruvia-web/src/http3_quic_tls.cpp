@@ -19,6 +19,7 @@
 
 #include "ruvia/client_tls.h"
 #include "ruvia/crypto.h"
+#include "tls.h"
 
 namespace ruvia {
 namespace {
@@ -61,7 +62,7 @@ constexpr std::array<unsigned char, 3> h3_alpn{2, 'h', '3'};
 // RFC 9114 §3.1: an HTTP/3 connection negotiates "h3", and RFC 9001 §8.1
 // requires the handshake to fail when ALPN agrees on nothing.
 int select_h3(SSL*, const unsigned char** out, unsigned char* out_length, const unsigned char* in, unsigned int in_length, void*) noexcept {
-    return SSL_select_next_proto(const_cast<unsigned char**>(out), out_length, h3_alpn.data(), static_cast<unsigned int>(h3_alpn.size()), in, in_length) == OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_ALERT_FATAL;
+    return detail::select_server_alpn(h3_alpn, out, out_length, in, in_length);
 }
 
 int resumption_context_index() noexcept {

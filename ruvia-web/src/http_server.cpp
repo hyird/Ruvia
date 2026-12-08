@@ -244,16 +244,8 @@ public:
         }
     }
     void bind_stop() {
-        std::weak_ptr<http_server_state> weak = shared_from_this();
-        stop_registration_ = loop_.on_stop([weak = std::move(weak)]() -> task<void> {
-            if (auto state = weak.lock()) {
-                state->require_current();
-                state->request_close();
-                runtime_control_completion completion(state->worker_);
-                state->subscribe_closed(completion.make_receipt());
-                co_await completion.wait();
-                (void)completion.failure();
-            }
+        stop_registration_ = loop_.on_stop([weak = weak_from_this()] {
+            return close_on_loop_stop(weak);
         });
     }
     void adopt(const listener_endpoint& endpoint, native_socket socket, adopt_options options) {
@@ -464,6 +456,16 @@ private:
         self->changed_.notify();
         if (failure) {
             std::rethrow_exception(failure);
+        }
+    }
+    static task<void> close_on_loop_stop(std::weak_ptr<http_server_state> owner) {
+        if (auto state = owner.lock()) {
+            state->require_current();
+            state->request_close();
+            runtime_control_completion completion(state->worker_);
+            state->subscribe_closed(completion.make_receipt());
+            co_await completion.wait();
+            (void)completion.failure();
         }
     }
     void finish_closed() noexcept {

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,6 +24,19 @@
 #include "ruvia/http_target_origin.h"
 
 namespace ruvia::detail {
+
+// OpenSSL shares this selector with NPN, which supplies a fallback on no
+// match. ALPN (RFC 7301 §3.2) must fail instead of publishing that fallback.
+[[nodiscard]] inline int select_server_alpn(std::span<const unsigned char> protocols, const unsigned char** out, unsigned char* out_length, const unsigned char* offered, unsigned int offered_length) noexcept {
+    unsigned char* selected = nullptr;
+    unsigned char length = 0;
+    if (SSL_select_next_proto(&selected, &length, protocols.data(), static_cast<unsigned int>(protocols.size()), offered, offered_length) != OPENSSL_NPN_NEGOTIATED) {
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    *out = selected;
+    *out_length = length;
+    return SSL_TLSEXT_ERR_OK;
+}
 
 [[nodiscard]] inline std::string_view tls_selected_alpn(SSL& ssl) noexcept {
     const unsigned char* selected = nullptr;

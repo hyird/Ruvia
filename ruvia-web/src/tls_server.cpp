@@ -385,12 +385,6 @@ void observe_quic_messages(int writing, int, int content_type, const void* bytes
     deliver_client_hello(writing, content_type, bytes, size, ssl);
 }
 
-// Picks the first of `protocols` (ALPN wire format, server preference) that
-// the client offered.
-int select_server_alpn(std::span<const unsigned char> protocols, const unsigned char** out, unsigned char* out_length, const unsigned char* in, unsigned int in_length) noexcept {
-    return SSL_select_next_proto(const_cast<unsigned char**>(out), out_length, protocols.data(), static_cast<unsigned int>(protocols.size()), in, in_length) == OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_ALERT_FATAL;
-}
-
 // Every HTTP version this server speaks over TLS on TCP, in preference order;
 // RFC 7301 §3.2 reserves the alert for offers naming none of them.
 int select_tcp_alpn_protocol(SSL*, const unsigned char** out, unsigned char* out_length, const unsigned char* in, unsigned int in_length, void*) noexcept {
