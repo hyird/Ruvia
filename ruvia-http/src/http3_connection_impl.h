@@ -184,7 +184,6 @@ public:
         std::string building_request_storage_;
         std::size_t building_field_count_{0};
         std::optional<http_received_status> building_status_;
-        bool building_status_invalid_{false};
         bool building_trailers_invalid_{false};
         http_field_section_budget building_trailer_budget_{http_trailer_section_budget()};
         // The received trailer section, published with the message end.
@@ -425,7 +424,7 @@ public:
     void observe_frames(std::int64_t stream_id, std::span<const std::byte> bytes);
     void reject_received_message(std::int64_t stream_id, stream_state& stream);
     void report_unprocessed(std::int64_t stream_id, stream_state& stream, open_stream_halves open_halves);
-    [[nodiscard]] bool publish_received_response_head(std::int64_t stream_id, stream_state& stream, std::vector<http_header>& fields, std::optional<http_received_status> status, bool status_invalid, bool stream_ended);
+    [[nodiscard]] bool publish_received_response_head(std::int64_t stream_id, stream_state& stream, std::vector<http_header>& fields, std::optional<http_received_status> status, bool stream_ended);
     void receive_request_head_section(std::int64_t stream_id, stream_state& stream, std::string storage, std::vector<http3_request_head::field_slice> slices, bool stream_ended);
     void report_goaway_unprocessed(std::int64_t goaway_id);
     [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, open_stream_halves remaining_open);

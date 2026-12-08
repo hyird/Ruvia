@@ -108,8 +108,8 @@ void http3_connection::impl::report_unprocessed(std::int64_t stream_id, stream_s
     }
 }
 
-bool http3_connection::impl::publish_received_response_head(std::int64_t stream_id, stream_state& stream, std::vector<http_header>& fields, std::optional<http_received_status> status, bool status_invalid, bool stream_ended) {
-    if (stream.received_head_ || status_invalid || !status || fields.size() > max_http_header_fields) {
+bool http3_connection::impl::publish_received_response_head(std::int64_t stream_id, stream_state& stream, std::vector<http_header>& fields, std::optional<http_received_status> status, bool stream_ended) {
+    if (stream.received_head_ || !status || fields.size() > max_http_header_fields) {
         return false;
     }
     const auto response_status = status->status();
@@ -252,7 +252,6 @@ int http3_connection::impl::begin_section(impl& self, nghttp3_conn* connection, 
             stream.building_trailer_budget_ = http_trailer_section_budget();
         }
         stream.building_status_.reset();
-        stream.building_status_invalid_ = false;
         ++self.active_header_blocks_;
         self.observe_field(stream_id, stream, http3_field_observation_phase::begin, 0);
     });
@@ -311,13 +310,8 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
             return;
         }
         if (self.role_ == http_connection_role::client && field_index == 0) {
-            if (name_view != ":status") {
-                stream->building_status_invalid_ = true;
-                return;
-            }
-            stream->building_status_ = http_received_status::try_parse(value_view);
-            if (!stream->building_status_) {
-                stream->building_status_invalid_ = true;
+            if (name_view == ":status") {
+                stream->building_status_ = http_received_status::try_parse(value_view);
             }
             return;
         }
@@ -382,7 +376,6 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
         }
         auto fields = std::move(*stream->building_fields_);
         const auto status = stream->building_status_;
-        const bool status_invalid = stream->building_status_invalid_;
         const bool trailers_invalid = stream->building_trailers_invalid_;
         const bool trailers = stream->building_trailers_;
         self.abandon_header_block(*stream);
@@ -394,7 +387,7 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
                 return;
             }
             stream->received_trailers_ = std::move(fields);
-        } else if (!self.publish_received_response_head(stream_id, *stream, fields, status, status_invalid, fin != 0)) {
+        } else if (!self.publish_received_response_head(stream_id, *stream, fields, status, fin != 0)) {
             self.reject_received_message(stream_id, *stream);
             return;
         }

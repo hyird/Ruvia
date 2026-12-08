@@ -196,7 +196,6 @@ void http3_connection::impl::abandon_header_block(stream_state& stream) noexcept
         stream.building_request_storage_.clear();
         stream.building_field_count_ = 0;
         stream.building_status_.reset();
-        stream.building_status_invalid_ = false;
         stream.building_header_size_ = detail::binary_field_section_size(max_field_section_size_);
         --active_header_blocks_;
     }
