@@ -8,6 +8,7 @@
 #include <exception>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -343,15 +344,11 @@ void append_json_value(output_type& output, const value_type& value) {
             });
         }
     } else if constexpr (is_ruvia_uuid<t_type>) {
-        output.push_back('"');
-        if constexpr (std::same_as<output_type, std::string>) {
-            value.append_to(output);
-        } else {
-            output.append_via_string([&](std::string& scratch) {
-                value.append_to(scratch);
-            });
-        }
-        output.push_back('"');
+        std::array<char, uuid::text_size + 2> token;
+        token.front() = '"';
+        (void)value.format_to(std::span<char, uuid::text_size>(token.data() + 1, uuid::text_size));
+        token.back() = '"';
+        output.append(token.data(), token.size());
     } else if constexpr (is_ruvia_decimal<t_type>) {
         if constexpr (!decimal_num) {
             output.push_back('"');
