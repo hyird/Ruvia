@@ -195,11 +195,7 @@ void worker_connections::adopt_socket(std::size_t listener_index, windows_accept
     socket.assign(listeners_[listener_index]->endpoint_.protocol(), accepted.get(), error);
     if (error) {
         // The acceptor's socket closes with `accepted`.
-        try {
-            throw std::system_error(error, "failed to bind an accepted TCP socket to its worker");
-        } catch (...) {
-            report_accept_failure(std::current_exception(), false);
-        }
+        report_recoverable_accept_error(accept_failures_, error, "failed to bind an accepted TCP socket to its worker");
         return;
     }
     // The socket now owns the handle.
@@ -664,35 +660,21 @@ task<void> worker_connections::run_accept_loop(std::size_t index) {
             if (action == accept_error_action::retry) {
                 continue;
             }
-            try {
-                throw std::system_error(error, "recoverable TCP accept error");
-            } catch (...) {
-                report_accept_failure(std::current_exception(), false);
-            }
+            report_recoverable_accept_error(accept_failures_, error, "recoverable TCP accept error");
             if (co_await sleep_for(worker_, std::chrono::milliseconds(25), stop_token_) == sleep_status::stop_requested) {
                 break;
             }
         }
     } catch (...) {
-        report_accept_failure(std::current_exception(), true);
+        accept_failures_.fetch_add(1, std::memory_order_relaxed);
+        close_listeners();
+        failure_.notify(std::current_exception());
     }
     // A removal waits for this loop to exit.
     configured.accepting_ = false;
     configured.removal_receipt_.reset();
 }
 #endif
-
-void worker_connections::report_accept_failure(std::exception_ptr failure, bool fatal) noexcept {
-    accept_failures_.fetch_add(1, std::memory_order_relaxed);
-    if (fatal) {
-#if !defined(_WIN32)
-        close_listeners();
-#endif
-        failure_.notify(std::move(failure));
-    } else {
-        ruvia::report_unhandled_failure("web accept", std::move(failure));
-    }
-}
 
 // Plain and TLS sessions are separate coroutines so a plain connection's frame
 // carries none of the TLS stream, handshake and certificate state. Both keep

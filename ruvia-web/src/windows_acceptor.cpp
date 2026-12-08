@@ -837,15 +837,11 @@ void windows_acceptor::report_accept_error(const std::error_code& error) {
     if (action == accept_error_action::retry) {
         return;
     }
-    accept_failures_.fetch_add(1, std::memory_order_relaxed);
     if (action == accept_error_action::fail) {
+        accept_failures_.fetch_add(1, std::memory_order_relaxed);
         throw std::system_error(error, "fatal TCP AcceptEx error");
     }
-    try {
-        throw std::system_error(error, "recoverable TCP AcceptEx error");
-    } catch (...) {
-        ruvia::report_unhandled_failure("web accept", std::current_exception());
-    }
+    report_recoverable_accept_error(accept_failures_, error, "recoverable TCP AcceptEx error");
 }
 
 void windows_acceptor::dispatch(std::size_t listener_index, windows_accepted_socket accepted) {

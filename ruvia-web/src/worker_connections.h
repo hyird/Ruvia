@@ -264,7 +264,6 @@ private:
     void close_listeners() noexcept;
     task<void> run_accept_loop(std::size_t index);
 #endif
-    void report_accept_failure(std::exception_ptr failure, bool fatal) noexcept;
     task<void> rotate_tls_ticket_keys();
     class pending_preparation_lease final {
     public:

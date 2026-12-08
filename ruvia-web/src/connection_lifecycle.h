@@ -26,6 +26,7 @@
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/connection_transport.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_server.h"
@@ -304,6 +305,18 @@ enum class accept_error_action : std::uint8_t { retry,
     }
 #endif
     return accept_error_action::fail;
+}
+
+inline void report_recoverable_accept_error(std::atomic<std::size_t>& failures, std::error_code error, const char* message) noexcept {
+    failures.fetch_add(1, std::memory_order_relaxed);
+    std::exception_ptr failure;
+    try {
+        failure = std::make_exception_ptr(std::system_error(error, message));
+    } catch (...) {
+        // Failure to construct the diagnostic must not stop the listener.
+        failure = std::current_exception();
+    }
+    ruvia::report_unhandled_failure("web accept", std::move(failure));
 }
 
 // Intrusive, worker-affine registry. No lock is held while invoking user code
