@@ -701,8 +701,9 @@ tls_trust_store tls_trust_store::load_pem(std::string_view pem) {
     if (store == nullptr) {
         throw_tls_credential_error("X509_STORE_new");
     }
+    char empty_password[] = "";
     const std::unique_ptr<STACK_OF(X509_INFO), x509_info_stack_deleter> infos(
-        PEM_X509_INFO_read_bio(input.get(), nullptr, nullptr, const_cast<char*>("")));
+        PEM_X509_INFO_read_bio(input.get(), nullptr, nullptr, empty_password));
     if (infos == nullptr) {
         throw_tls_credential_error("load_verify_pem");
     }
