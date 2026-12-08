@@ -298,59 +298,66 @@ void append_column_core(std::string& sql, const column_render_input& column, con
     }
 }
 
-void append_constraint_core(std::string& sql, std::string_view name, db_constraint_kind kind, std::span<const borrowed_text> columns, std::string_view referenced_table, std::span<const borrowed_text> referenced_columns, db_referential_action on_delete, db_referential_action on_update, const db_expr& check, db_driver driver) {
-    if (kind != db_constraint_kind::check && columns.empty()) {
+struct constraint_render_input final {
+    std::string_view name_;
+    db_constraint_kind kind_;
+    std::span<const borrowed_text> columns_;
+    std::string_view referenced_table_;
+    std::span<const borrowed_text> referenced_columns_;
+    db_referential_action on_delete_;
+    db_referential_action on_update_;
+    const db_expr& check_;
+};
+
+void append_constraint_columns(std::string& sql, std::span<const borrowed_text> columns, db_driver driver) {
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        if (i != 0) {
+            sql += ',';
+        }
+        append_db_identifier(sql, columns[i], driver);
+    }
+}
+
+void append_constraint_core(std::string& sql, const constraint_render_input& constraint, db_driver driver) {
+    const auto kind = constraint.kind_;
+    if (kind != db_constraint_kind::check && constraint.columns_.empty()) {
         throw std::invalid_argument("constraint requires columns");
     }
-    if (kind == db_constraint_kind::foreign_key && columns.size() != referenced_columns.size()) {
+    if (kind == db_constraint_kind::foreign_key && constraint.columns_.size() != constraint.referenced_columns_.size()) {
         throw std::invalid_argument("foreign key column counts differ");
     }
-    if (kind == db_constraint_kind::foreign_key && driver == db_driver::mariadb && (on_delete == db_referential_action::set_default || on_update == db_referential_action::set_default)) {
+    if (kind == db_constraint_kind::foreign_key && driver == db_driver::mariadb &&
+        (constraint.on_delete_ == db_referential_action::set_default || constraint.on_update_ == db_referential_action::set_default)) {
         // InnoDB accepts this syntax but silently drops the requested action.
         throw std::invalid_argument("MariaDB foreign keys do not support SET DEFAULT");
     }
-    if (name.empty()) {
+    if (constraint.name_.empty()) {
         throw std::invalid_argument("constraint name is required");
     }
-    append_db_identifier(sql, name, driver);
+    append_db_identifier(sql, constraint.name_, driver);
     sql += ' ';
     if (kind == db_constraint_kind::check) {
         sql += "CHECK (";
-        append_required_expression(sql, check, driver);
+        append_required_expression(sql, constraint.check_, driver);
         sql += ')';
     } else if (kind == db_constraint_kind::primary_key || kind == db_constraint_kind::unique) {
         sql += (kind == db_constraint_kind::primary_key ? "PRIMARY KEY (" : "UNIQUE (");
-        for (std::size_t i = 0; i < columns.size(); ++i) {
-            if (i != 0) {
-                sql += ',';
-            }
-            append_db_identifier(sql, columns[i], driver);
-        }
+        append_constraint_columns(sql, constraint.columns_, driver);
         sql += ')';
     } else {
-        if (columns.empty() || referenced_table.empty() || referenced_columns.empty()) {
+        if (constraint.columns_.empty() || constraint.referenced_table_.empty() || constraint.referenced_columns_.empty()) {
             throw std::invalid_argument("foreign key fields are required");
         }
         sql += "FOREIGN KEY (";
-        for (std::size_t i = 0; i < columns.size(); ++i) {
-            if (i != 0) {
-                sql += ',';
-            }
-            append_db_identifier(sql, columns[i], driver);
-        }
+        append_constraint_columns(sql, constraint.columns_, driver);
         sql += ") REFERENCES ";
-        append_db_qualified_identifier(sql, referenced_table, driver);
+        append_db_qualified_identifier(sql, constraint.referenced_table_, driver);
         sql += " (";
-        for (std::size_t i = 0; i < referenced_columns.size(); ++i) {
-            if (i != 0) {
-                sql += ',';
-            }
-            append_db_identifier(sql, referenced_columns[i], driver);
-        }
+        append_constraint_columns(sql, constraint.referenced_columns_, driver);
         sql += ") ON DELETE ";
-        sql += referential_action_name(on_delete);
+        sql += referential_action_name(constraint.on_delete_);
         sql += " ON UPDATE ";
-        sql += referential_action_name(on_update);
+        sql += referential_action_name(constraint.on_update_);
     }
 }
 
@@ -602,7 +609,17 @@ void db_schema::append_column(std::string& sql, const db_schema_column& column) 
 }
 
 void db_schema::append_constraint(std::string& sql, const db_schema_constraint& constraint) const {
-    append_constraint_core(sql, constraint.name_, constraint.kind_, constraint.columns_, constraint.referenced_table_, constraint.referenced_columns_, constraint.on_delete_, constraint.on_update_, constraint.check_, driver_);
+    const constraint_render_input input{
+        .name_ = constraint.name_,
+        .kind_ = constraint.kind_,
+        .columns_ = constraint.columns_,
+        .referenced_table_ = constraint.referenced_table_,
+        .referenced_columns_ = constraint.referenced_columns_,
+        .on_delete_ = constraint.on_delete_,
+        .on_update_ = constraint.on_update_,
+        .check_ = constraint.check_,
+    };
+    append_constraint_core(sql, input, driver_);
 }
 
 void db_schema::do_create_schema(std::string_view name, bool if_not_exists) {
@@ -891,7 +908,17 @@ void pg_schema::append_pg_constraint(std::string& sql, const pg_schema_constrain
     if (constraint.not_valid_ && constraint.kind_ != db_constraint_kind::check && constraint.kind_ != db_constraint_kind::foreign_key) {
         throw std::invalid_argument("NOT VALID requires a CHECK or foreign key constraint");
     }
-    append_constraint_core(sql, constraint.name_, constraint.kind_, constraint.columns_, constraint.referenced_table_, constraint.referenced_columns_, constraint.on_delete_, constraint.on_update_, constraint.check_, pg_driver);
+    const constraint_render_input input{
+        .name_ = constraint.name_,
+        .kind_ = constraint.kind_,
+        .columns_ = constraint.columns_,
+        .referenced_table_ = constraint.referenced_table_,
+        .referenced_columns_ = constraint.referenced_columns_,
+        .on_delete_ = constraint.on_delete_,
+        .on_update_ = constraint.on_update_,
+        .check_ = constraint.check_,
+    };
+    append_constraint_core(sql, input, pg_driver);
     if (constraint.deferrable_) {
         sql += " DEFERRABLE";
     }
