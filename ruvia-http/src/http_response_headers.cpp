@@ -467,22 +467,32 @@ void write_allow_header_value(http_response_header& header_value, std::uint32_t 
     }
 }
 
-[[nodiscard]] bool set_cookie_wire_name_matches(std::string_view value, std::string_view wire_prefix, std::string_view cookie_name) noexcept {
-    if (value.size() != wire_prefix.size() + cookie_name.size()) {
-        return false;
+[[nodiscard]] std::optional<http_set_cookie_view> parse_set_cookie_for_storage(std::string_view value) noexcept {
+    auto parsed = parse_set_cookie(value);
+    if (!parsed || !is_valid_http_header_name(parsed->name())) {
+        return std::nullopt;
     }
-    if (!value.starts_with(wire_prefix)) {
-        return false;
-    }
-    return value.substr(wire_prefix.size()) == cookie_name;
-}
-
-[[nodiscard]] bool set_cookie_value_matches_storage_key(std::string_view value, std::string_view wire_prefix, std::string_view cookie_name, bool has_path, std::string_view path, std::string_view domain, bool partitioned) noexcept {
-    const auto parsed_value = parse_set_cookie(value);
-    return parsed_value.has_value() && is_valid_http_header_name(parsed_value->name()) && set_cookie_wire_name_matches(parsed_value->name(), wire_prefix, cookie_name) && !parsed_value->path().empty() == has_path && parsed_value->has(http_set_cookie_attribute::partitioned) == partitioned && (!has_path || parsed_value->path() == path) && http_ascii_equals_ignore_case(parsed_value->domain(), domain);
+    return parsed;
 }
 
 }  // namespace
+
+struct http_response_headers::set_cookie_storage_key final {
+    std::string_view wire_prefix_{};
+    std::string_view name_;
+    std::string_view path_;  // Empty selects the default path.
+    std::string_view domain_;
+    bool partitioned_;
+
+    [[nodiscard]] bool matches(std::string_view value) const noexcept {
+        const auto parsed = parse_set_cookie_for_storage(value);
+        if (!parsed) {
+            return false;
+        }
+        const auto wire_name = parsed->name();
+        return wire_name.size() == wire_prefix_.size() + name_.size() && wire_name.starts_with(wire_prefix_) && wire_name.substr(wire_prefix_.size()) == name_ && parsed->has(http_set_cookie_attribute::partitioned) == partitioned_ && parsed->path() == path_ && http_ascii_equals_ignore_case(parsed->domain(), domain_);
+    }
+};
 
 void http_response_headers::allow_methods(std::uint32_t method_mask, std::span<const std::string_view> extension_methods) {
     const auto value_size = allow_header_value_size(method_mask, extension_methods);
@@ -562,7 +572,13 @@ void http_response_headers::set_cookie(const set_cookie_plan& plan) {
     // RFC 6265 section 5.2.4 treats an omitted or non-absolute Path as
     // the default-path. Keep the wire value, but look up its parsed scope.
     const bool has_path = plan.path().starts_with('/');
-    auto* retained = find_set_cookie_header(plan.wire_prefix(), plan.name(), has_path, plan.path(), plan.domain(), plan.partitioned_);
+    auto* retained = find_set_cookie_header({
+        .wire_prefix_ = plan.wire_prefix(),
+        .name_ = plan.name(),
+        .path_ = has_path ? plan.path() : std::string_view{},
+        .domain_ = plan.domain(),
+        .partitioned_ = plan.partitioned_,
+    });
     if (retained == nullptr) {
         auto& header_value = append_header_uninitialized_value("Set-Cookie", plan.size(), detail::response_header_set_cookie);
         plan.write(detail::http_response_header_access::value_begin(header_value));
@@ -581,54 +597,71 @@ void http_response_headers::set_cookie(const set_cookie_plan& plan) {
         written = plan.write_fields(detail::http_response_header_access::value_begin(*retained));
     }
     detail::http_response_header_access::set_append(*retained);
-    erase_later_set_cookie_headers(*retained, written.wire_name_, has_path, written.path_, written.domain_, plan.partitioned_);
+    const set_cookie_storage_key retained_key{
+        .name_ = written.wire_name_,
+        .path_ = has_path ? written.path_ : std::string_view{},
+        .domain_ = written.domain_,
+        .partitioned_ = plan.partitioned_,
+    };
+    erase_later_set_cookie_headers(*retained, retained_key);
 }
 
 void http_response_headers::upsert_set_cookie_header_validated(std::string_view value) {
-    const auto parsed_value = parse_set_cookie(value);
-    const auto cookie_name = parsed_value.has_value() && is_valid_http_header_name(parsed_value->name()) ? parsed_value->name() : std::string_view{};
-    if (cookie_name.empty()) {
+    const auto parsed_value = parse_set_cookie_for_storage(value);
+    if (!parsed_value) {
         append_header_validated("Set-Cookie", value, detail::response_header_set_cookie);
         return;
     }
 
-    const auto has_path = !parsed_value->path().empty();
-    const auto partitioned = parsed_value->has(http_set_cookie_attribute::partitioned);
-    auto* retained = find_set_cookie_header({}, cookie_name, has_path, parsed_value->path(), parsed_value->domain(), partitioned);
+    const set_cookie_storage_key key{
+        .name_ = parsed_value->name(),
+        .path_ = parsed_value->path(),
+        .domain_ = parsed_value->domain(),
+        .partitioned_ = parsed_value->has(http_set_cookie_attribute::partitioned),
+    };
+    auto* retained = find_set_cookie_header(key);
     if (retained == nullptr) {
         append_header_validated("Set-Cookie", value, detail::response_header_set_cookie);
         return;
     }
 
-    const auto name_size = cookie_name.size();
-    const auto path_size = parsed_value->path().size();
-    const auto domain_size = parsed_value->domain().size();
-    const auto name_offset = static_cast<std::size_t>(cookie_name.data() - value.data());
-    const auto path_offset = parsed_value->path().empty() ? std::size_t{0} : static_cast<std::size_t>(parsed_value->path().data() - value.data());
-    const auto domain_offset = parsed_value->domain().empty() ? std::size_t{0} : static_cast<std::size_t>(parsed_value->domain().data() - value.data());
+    // The input may borrow the retained header. Save offsets before replacing
+    // it and use only the published copy to compare against later headers.
+    const auto name_size = key.name_.size();
+    const auto path_size = key.path_.size();
+    const auto domain_size = key.domain_.size();
+    const auto name_offset = static_cast<std::size_t>(key.name_.data() - value.data());
+    const auto path_offset = path_size == 0 ? std::size_t{0} : static_cast<std::size_t>(key.path_.data() - value.data());
+    const auto domain_offset = domain_size == 0 ? std::size_t{0} : static_cast<std::size_t>(key.domain_.data() - value.data());
     assign(*retained, "Set-Cookie", value, detail::response_header_set_cookie);
     detail::http_response_header_access::set_append(*retained);
     const auto copied_value = retained->value();
-    erase_later_set_cookie_headers(*retained, copied_value.substr(name_offset, name_size), has_path, copied_value.substr(path_offset, path_size), copied_value.substr(domain_offset, domain_size), partitioned);
+    const set_cookie_storage_key retained_key{
+        .name_ = copied_value.substr(name_offset, name_size),
+        .path_ = copied_value.substr(path_offset, path_size),
+        .domain_ = copied_value.substr(domain_offset, domain_size),
+        .partitioned_ = key.partitioned_,
+    };
+    erase_later_set_cookie_headers(*retained, retained_key);
 }
 
-http_response_header* http_response_headers::find_set_cookie_header(std::string_view wire_prefix, std::string_view cookie_name, bool has_path, std::string_view path, std::string_view domain, bool partitioned) noexcept {
+http_response_header* http_response_headers::find_set_cookie_header(const set_cookie_storage_key& key) noexcept {
     if ((known_header_bits_ & detail::response_header_set_cookie) == 0) {
         return nullptr;
     }
     const auto slot = detail::response_known_header_slot(detail::response_header_set_cookie);
     const auto start = slot < known_header_indexes_.size() && known_header_indexes_[slot] > 0 ? static_cast<std::size_t>(known_header_indexes_[slot] - 1) : std::size_t{0};
     for (auto* header = mutable_begin() + start; header != mutable_end(); ++header) {
-        if (detail::http_response_header_access::known_bit(*header) == detail::response_header_set_cookie && set_cookie_value_matches_storage_key(header->value(), wire_prefix, cookie_name, has_path, path, domain, partitioned)) {
+        if (detail::http_response_header_access::known_bit(*header) == detail::response_header_set_cookie && key.matches(header->value())) {
             return header;
         }
     }
     return nullptr;
 }
 
-void http_response_headers::erase_later_set_cookie_headers(http_response_header& retained, std::string_view cookie_name, bool has_path, std::string_view path, std::string_view domain, bool partitioned) noexcept {
-    erase_headers_if(&retained + 1, [=](const http_response_header& header) noexcept {
-        return detail::http_response_header_access::known_bit(header) == detail::response_header_set_cookie && set_cookie_value_matches_storage_key(header.value(), {}, cookie_name, has_path, path, domain, partitioned);
+void http_response_headers::erase_later_set_cookie_headers(http_response_header& retained, const set_cookie_storage_key& key) noexcept {
+    erase_headers_if(&retained + 1, [&key](const http_response_header& header) noexcept {
+        return detail::http_response_header_access::known_bit(header) == detail::response_header_set_cookie && key.matches(header.value());
     });
 }
 

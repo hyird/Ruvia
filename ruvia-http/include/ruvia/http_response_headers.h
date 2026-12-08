@@ -202,8 +202,9 @@ private:
     template <typename predicate_type>
     bool erase_headers_if(iterator first, predicate_type matches) noexcept;
     void upsert_set_cookie_header_validated(std::string_view value);
-    [[nodiscard]] http_response_header* find_set_cookie_header(std::string_view wire_prefix, std::string_view cookie_name, bool has_path, std::string_view path, std::string_view domain, bool partitioned) noexcept;
-    void erase_later_set_cookie_headers(http_response_header& retained, std::string_view cookie_name, bool has_path, std::string_view path, std::string_view domain, bool partitioned) noexcept;
+    struct set_cookie_storage_key;
+    [[nodiscard]] http_response_header* find_set_cookie_header(const set_cookie_storage_key& key) noexcept;
+    void erase_later_set_cookie_headers(http_response_header& retained, const set_cookie_storage_key& key) noexcept;
     // Descriptor storage.
     [[nodiscard]] http_response_header* data() noexcept;
     [[nodiscard]] const http_response_header* data() const noexcept;
