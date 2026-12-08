@@ -335,25 +335,34 @@ enum class http_multipart_delimiter_search : std::uint8_t {
     body_continuation,
 };
 
-// Cursors belong to one retained input prefix and must be reset after consume.
-// Searches keep at most the three-byte delimiter prefix overlap; a candidate's
-// transport padding resumes at its last inspected byte.
-[[nodiscard]] inline http_multipart_delimiter_result http_find_multipart_delimiter_from_cursor(std::string_view input, const multipart_boundary& boundary, bool input_finished, http_multipart_delimiter_search search, std::size_t& search_cursor, std::size_t& padding_cursor) noexcept {
-    const bool in_preamble = search == http_multipart_delimiter_search::preamble;
+// The search offset is relative to the buffer; the padding offset is relative
+// to the candidate's leading "--". Consuming bytes before a retained candidate
+// rebases only the search offset.
+struct http_multipart_scan_state final {
+    http_multipart_delimiter_search search_;
+    bool input_finished_;
+    std::size_t& search_offset_;
+    std::size_t& padding_offset_;
+};
+
+[[nodiscard]] inline http_multipart_delimiter_result http_find_multipart_delimiter(std::string_view input, const multipart_boundary& boundary, http_multipart_scan_state scan) noexcept {
+    const bool in_preamble = scan.search_ == http_multipart_delimiter_search::preamble;
     const std::size_t rebase_crlf_offset = in_preamble ? 2 : 0;
     const auto match_candidate = [&](std::string_view line) {
-        auto match = http_match_multipart_delimiter_line(line, boundary, input_finished, padding_cursor);
+        auto match = http_match_multipart_delimiter_line(line, boundary, scan.input_finished_, scan.padding_offset_);
         // RFC 2046 §5.1.1 reserves dash-boundary at the start of lines in
         // body parts, not in the preamble's discard-text.
         if (in_preamble && match.kind_ == http_multipart_delimiter_kind::invalid) {
             match = http_multipart_delimiter_result::make_no_match();
         }
         if (match.kind_ == http_multipart_delimiter_kind::no_match) {
-            padding_cursor = 0;
+            scan.padding_offset_ = 0;
         }
         return match;
     };
-    if (search != http_multipart_delimiter_search::body_continuation && search_cursor == 0 && !input.empty() && input.front() == '-') {
+    // RFC 2046 §5.1.1: a part may end immediately after its header block,
+    // whose final CRLF then serves as the next delimiter's leading CRLF.
+    if (scan.search_ != http_multipart_delimiter_search::body_continuation && scan.search_offset_ == 0 && !input.empty() && input.front() == '-') {
         const auto match = match_candidate(input);
         if (match.kind_ != http_multipart_delimiter_kind::no_match) {
             return match;
@@ -361,7 +370,7 @@ enum class http_multipart_delimiter_search : std::uint8_t {
     }
     const auto boundary_value = boundary.value();
     const std::size_t needle_size = 4 + boundary_value.size();
-    std::size_t cursor = search_cursor;
+    std::size_t cursor = scan.search_offset_;
     if (input.size() > cursor && input.size() - cursor >= (std::max)(std::size_t{128}, needle_size * 2) && needle_size <= 74) {
         std::array<char, 74> needle;
         needle[0] = '\r';
@@ -381,7 +390,7 @@ enum class http_multipart_delimiter_search : std::uint8_t {
             if (tail_byte == last_needle_byte && std::memcmp(input.data() + cursor, needle.data(), needle_size - 1) == 0) {
                 const auto match = match_candidate(input.substr(cursor + 2));
                 if (match.kind_ != http_multipart_delimiter_kind::no_match) {
-                    search_cursor = cursor;
+                    scan.search_offset_ = cursor;
                     return match.rebased(cursor + rebase_crlf_offset);
                 }
             }
@@ -393,33 +402,17 @@ enum class http_multipart_delimiter_search : std::uint8_t {
         if (match.kind_ == http_multipart_delimiter_kind::no_match) {
             continue;
         }
-        search_cursor = prefix;
+        scan.search_offset_ = prefix;
         return match.rebased(prefix + rebase_crlf_offset);
     }
-    search_cursor = input.size() > 3 ? input.size() - 3 : 0;
-    return http_multipart_delimiter_result::make_no_match();
-}
-
-[[nodiscard]] inline http_multipart_delimiter_result http_find_initial_multipart_delimiter(std::string_view input, const multipart_boundary& boundary, bool input_finished, std::size_t& search_cursor, std::size_t& padding_cursor) noexcept {
-    auto match = http_find_multipart_delimiter_from_cursor(input, boundary, input_finished, http_multipart_delimiter_search::preamble, search_cursor, padding_cursor);
-    if (match.kind_ != http_multipart_delimiter_kind::no_match) {
-        return match;
-    }
-    // The first marker byte may still become a delimiter. Retain its offset
-    // so the leading CRLF and the ambiguous byte stay out of the preamble quota.
-    if (!input_finished && input.ends_with("\r\n-")) {
+    // Keep at most three bytes of overlap for a split "\r\n--" prefix.
+    scan.search_offset_ = input.size() > 3 ? input.size() - 3 : 0;
+    // Keep the separating CRLF and the ambiguous first marker byte out of
+    // the preamble quota until the rest of the marker arrives.
+    if (in_preamble && !scan.input_finished_ && input.ends_with("\r\n-")) {
         return http_multipart_delimiter_result::make_need_input(input.size() - 1);
     }
-    return match;
-}
-
-// RFC 2046 section 5.1.1: body-part = MIME-part-headers [CRLF *OCTET], so a part
-// may end right after its header block and the next delimiter's CRLF is the one
-// that closed the headers. Body lines cannot start with the dash-boundary, so at
-// the body start a delimiter line at offset 0 is a delimiter, not content.
-[[nodiscard]] inline http_multipart_delimiter_result http_find_multipart_body_delimiter(std::string_view input, const multipart_boundary& boundary, bool input_finished, bool at_body_start, std::size_t& search_cursor, std::size_t& padding_cursor) noexcept {
-    const auto search = at_body_start ? http_multipart_delimiter_search::body_start : http_multipart_delimiter_search::body_continuation;
-    return http_find_multipart_delimiter_from_cursor(input, boundary, input_finished, search, search_cursor, padding_cursor);
+    return http_multipart_delimiter_result::make_no_match();
 }
 
 struct http_multipart_part_headers final {
@@ -840,7 +833,13 @@ multipart_parser::step_result_type multipart_parser::consume_boundary() {
     // the streaming and buffered paths accept exactly the same bodies.
     if (first_boundary_) {
         const auto buffer = buffer_view();
-        const auto delimiter = detail::http_find_initial_multipart_delimiter(buffer, boundary_, input_eof_, delimiter_scan_offset_, delimiter_padding_offset_);
+        const detail::http_multipart_scan_state scan{
+            .search_ = detail::http_multipart_delimiter_search::preamble,
+            .input_finished_ = input_eof_,
+            .search_offset_ = delimiter_scan_offset_,
+            .padding_offset_ = delimiter_padding_offset_,
+        };
+        const auto delimiter = detail::http_find_multipart_delimiter(buffer, boundary_, scan);
         if (delimiter.kind_ == detail::http_multipart_delimiter_kind::no_match) {
             if (buffer.size() > max_multipart_preamble_bytes) {
                 // In [preamble CRLF], the separating CRLF is not preamble.
@@ -971,7 +970,13 @@ multipart_stream_part multipart_parser::make_part(std::string_view body, bool pa
 
 multipart_poll_result multipart_parser::read_body_chunk() {
     const auto buffer = buffer_view();
-    const auto delimiter = detail::http_find_multipart_body_delimiter(buffer, boundary_, input_eof_, next_chunk_is_first_, delimiter_scan_offset_, delimiter_padding_offset_);
+    const detail::http_multipart_scan_state scan{
+        .search_ = next_chunk_is_first_ ? detail::http_multipart_delimiter_search::body_start : detail::http_multipart_delimiter_search::body_continuation,
+        .input_finished_ = input_eof_,
+        .search_offset_ = delimiter_scan_offset_,
+        .padding_offset_ = delimiter_padding_offset_,
+    };
+    const auto delimiter = detail::http_find_multipart_delimiter(buffer, boundary_, scan);
     if (delimiter.kind_ == detail::http_multipart_delimiter_kind::invalid) {
         return fail(multipart_parse_error::invalid_delimiter);
     }

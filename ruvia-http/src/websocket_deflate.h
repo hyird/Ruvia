@@ -112,7 +112,22 @@ enum class websocket_fragment_position : std::uint8_t {
 // deflater (validate_websocket_zlib_options) and windows (8-15).
 class websocket_deflate final {
 public:
-    websocket_deflate(websocket_deflate_codecs* shared, websocket_zlib_options deflater, bool send_takeover, bool receive_takeover, int send_window, int receive_window) noexcept;
+    static constexpr int min_window_bits = 8;
+    static constexpr int max_window_bits = 15;
+
+    struct direction_options final {
+        bool context_takeover_{true};
+        int window_bits_{max_window_bits};
+    };
+
+    struct options final {
+        websocket_deflate_codecs* shared_{nullptr};
+        websocket_zlib_options deflater_{};
+        direction_options send_{};
+        direction_options receive_{};
+    };
+
+    explicit websocket_deflate(options config) noexcept;
     ~websocket_deflate();
 
     websocket_deflate(const websocket_deflate&) = delete;
@@ -132,14 +147,9 @@ public:
     void discard_compression();
 
 private:
-    websocket_deflate_codecs* shared_;
+    options options_;
     std::unique_ptr<zlib_deflate_stream> deflater_;
     std::unique_ptr<zlib_inflate_stream> inflater_;
-    websocket_zlib_options deflater_config_;
-    int send_window_;
-    int receive_window_;
-    bool send_takeover_;
-    bool receive_takeover_;
 };
 
 }  // namespace ruvia::detail

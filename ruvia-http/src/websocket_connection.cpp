@@ -48,6 +48,7 @@ enum class websocket_payload_storage : std::uint8_t {
     return websocket_termination::protocol_error;
 }
 
+using detail::websocket_deflate;
 using detail::websocket_fragment_position;
 
 // UTF-8 of a text message submitted in fragments: a code point may straddle
@@ -160,7 +161,15 @@ public:
         if (role_ != websocket_connection_role::server && role_ != websocket_connection_role::client) {
             throw std::invalid_argument("invalid WebSocket connection role");
         }
-        if (compression.server_max_window_bits_.value_or(15) < 8 || compression.server_max_window_bits_.value_or(15) > 15 || compression.client_max_window_bits_.value_or(15) < 8 || compression.client_max_window_bits_.value_or(15) > 15) {
+        const websocket_deflate::direction_options server{
+            .context_takeover_ = !compression.server_no_context_takeover_,
+            .window_bits_ = compression.server_max_window_bits_.value_or(websocket_deflate::max_window_bits),
+        };
+        const websocket_deflate::direction_options client{
+            .context_takeover_ = !compression.client_no_context_takeover_,
+            .window_bits_ = compression.client_max_window_bits_.value_or(websocket_deflate::max_window_bits),
+        };
+        if (server.window_bits_ < websocket_deflate::min_window_bits || server.window_bits_ > websocket_deflate::max_window_bits || client.window_bits_ < websocket_deflate::min_window_bits || client.window_bits_ > websocket_deflate::max_window_bits) {
             throw std::invalid_argument("invalid WebSocket compression window");
         }
         if (role_ == websocket_connection_role::client && mask_key_generator_ == nullptr) {
@@ -168,12 +177,13 @@ public:
         }
         validate_websocket_zlib_options(options.deflater_);
         if (compression.enabled_) {
-            const bool server = role_ == websocket_connection_role::server;
-            const bool send_takeover = !(server ? compression.server_no_context_takeover_ : compression.client_no_context_takeover_);
-            const bool receive_takeover = !(server ? compression.client_no_context_takeover_ : compression.server_no_context_takeover_);
-            const int send_window = (server ? compression.server_max_window_bits_ : compression.client_max_window_bits_).value_or(15);
-            const int receive_window = (server ? compression.client_max_window_bits_ : compression.server_max_window_bits_).value_or(15);
-            deflate_.emplace(options.shared_deflate_, options.deflater_, send_takeover, receive_takeover, send_window, receive_window);
+            const bool local_is_server = role_ == websocket_connection_role::server;
+            deflate_.emplace(websocket_deflate::options{
+                .shared_ = options.shared_deflate_,
+                .deflater_ = options.deflater_,
+                .send_ = local_is_server ? server : client,
+                .receive_ = local_is_server ? client : server,
+            });
         }
     }
 
@@ -430,7 +440,7 @@ public:
     detail::websocket_inbound_assembler assembler_;
     detail::websocket_receive_storage receive_storage_;
 
-    std::optional<detail::websocket_deflate> deflate_;
+    std::optional<websocket_deflate> deflate_;
     std::string inbound_inflated_;
     std::string outbound_deflated_;
     std::optional<websocket_outbound_fragments> outbound_fragments_;

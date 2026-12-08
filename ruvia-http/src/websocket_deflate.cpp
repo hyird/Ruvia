@@ -134,38 +134,33 @@ namespace {
 
 }  // namespace
 
-websocket_deflate::websocket_deflate(websocket_deflate_codecs* shared, websocket_zlib_options deflater, bool send_takeover, bool receive_takeover, int send_window, int receive_window) noexcept :
-    shared_(shared),
-    deflater_config_(deflater),
-    send_window_(send_window),
-    receive_window_(receive_window),
-    send_takeover_(send_takeover),
-    receive_takeover_(receive_takeover) {}
+websocket_deflate::websocket_deflate(options config) noexcept :
+    options_(config) {}
 
 websocket_deflate::~websocket_deflate() = default;
 
 bool websocket_deflate::compress(std::string_view input, websocket_fragment_position position, std::string& out) {
     const bool whole = position == websocket_fragment_position::whole;
-    if (whole && !send_takeover_ && shared_ != nullptr) {
-        return shared_->deflate_message(input, out, deflater_config_.compression_level_, send_window_);
+    if (whole && !options_.send_.context_takeover_ && options_.shared_ != nullptr) {
+        return options_.shared_->deflate_message(input, out, options_.deflater_.compression_level_, options_.send_.window_bits_);
     }
-    if (deflater_ && !send_takeover_ && (whole || position == websocket_fragment_position::first) && !deflater_->reset()) {
+    if (deflater_ && !options_.send_.context_takeover_ && (whole || position == websocket_fragment_position::first) && !deflater_->reset()) {
         return false;
     }
-    auto* const codec = acquire_codec(deflater_, deflater_config_.compression_level_, websocket_deflate_zlib_window_bits(send_window_), deflater_config_.mem_level_, websocket_deflate_zlib_strategy(send_window_));
+    auto* const codec = acquire_codec(deflater_, options_.deflater_.compression_level_, websocket_deflate_zlib_window_bits(options_.send_.window_bits_), options_.deflater_.mem_level_, websocket_deflate_zlib_strategy(options_.send_.window_bits_));
     return codec != nullptr && websocket_deflate_message(*codec, input, out, whole || position == websocket_fragment_position::last);
 }
 
 websocket_inflate_status websocket_deflate::decompress(std::string_view input, std::string& out, protocol_byte_limit message_limit, websocket_receive_storage& storage) {
-    if (!receive_takeover_ && shared_ != nullptr) {
+    if (!options_.receive_.context_takeover_ && options_.shared_ != nullptr) {
         // The shared inflater has a 15-bit window, which also inflates
         // every smaller negotiated window.
-        return inflate_shared_message(shared_->inflater_, websocket_deflate_codecs::max_window_bits, input, out, message_limit, &storage);
+        return inflate_shared_message(options_.shared_->inflater_, websocket_deflate_codecs::max_window_bits, input, out, message_limit, &storage);
     }
-    if (inflater_ && !receive_takeover_ && !inflater_->reset()) {
+    if (inflater_ && !options_.receive_.context_takeover_ && !inflater_->reset()) {
         return websocket_inflate_status::error;
     }
-    auto* const codec = acquire_codec(inflater_, -receive_window_);
+    auto* const codec = acquire_codec(inflater_, -options_.receive_.window_bits_);
     return codec == nullptr ? websocket_inflate_status::error : websocket_inflate_message(*codec, input, out, message_limit, &storage);
 }
 
