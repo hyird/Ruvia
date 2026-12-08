@@ -83,43 +83,46 @@ void skip_json_whitespace(std::string_view& input) noexcept;
     }
 }
 
+namespace detail {
+
+template <typename escape_type, typename replace_type>
+constexpr void visit_json_string_escapes(std::string_view value, const escape_type& escape, const replace_type& replace) {
+    std::size_t i = 0;
+    while (i < value.size()) {
+        if (!std::is_constant_evaluated()) {
+            i = find_json_string_token_byte(value, i);
+            if (i == std::string_view::npos) {
+                return;
+            }
+        }
+        const auto byte = static_cast<unsigned char>(value[i]);
+        if (byte >= 0x80) {
+            const auto sequence = ::ruvia::scan_utf8_sequence(value, i);
+            if (!sequence.well_formed_) {
+                replace(i, sequence.length_);
+            }
+            i += sequence.length_;
+            continue;
+        }
+        if (!std::is_constant_evaluated() || json_byte_needs_escape(byte)) {
+            escape(i, byte);
+        }
+        ++i;
+    }
+}
+
+}  // namespace detail
+
 // Exact encoded byte size of append_json_string(output, value), including
 // surrounding quotes, RFC 8259 escapes, and U+FFFD replacement bytes for each
 // maximal ill-formed UTF-8 subpart (Unicode 3.9 D93b).
 [[nodiscard]] constexpr std::size_t json_encoded_string_size(std::string_view value) noexcept {
     std::size_t size = value.size() + 2;
-    std::size_t i = 0;
-    if (!std::is_constant_evaluated()) {
-        while ((i = find_json_string_token_byte(value, i)) != std::string_view::npos) {
-            const auto byte = static_cast<unsigned char>(value[i]);
-            if (byte >= 0x80) {
-                const auto sequence = ::ruvia::scan_utf8_sequence(value, i);
-                if (!sequence.well_formed_) {
-                    size = size - sequence.length_ + 3;
-                }
-                i += sequence.length_;
-                continue;
-            }
-            size += json_escaped_byte_size(byte) - 1;
-            ++i;
-        }
-        return size;
-    }
-    while (i < value.size()) {
-        const auto byte = static_cast<unsigned char>(value[i]);
-        if (byte >= 0x80) {
-            const auto sequence = ::ruvia::scan_utf8_sequence(value, i);
-            if (!sequence.well_formed_) {
-                size = size - sequence.length_ + 3;
-            }
-            i += sequence.length_;
-            continue;
-        }
-        if (json_byte_needs_escape(byte)) {
-            size += json_escaped_byte_size(byte) - 1;
-        }
-        ++i;
-    }
+    detail::visit_json_string_escapes(value, [&size](std::size_t, unsigned char byte) noexcept {
+        size += json_escaped_byte_size(byte) - 1;
+    }, [&size](std::size_t, std::size_t width) noexcept {
+        size = size - width + 3;
+    });
     return size;
 }
 
@@ -171,31 +174,21 @@ inline void append_json_string(string_t_type& output, std::string_view value) {
     constexpr std::string_view replacement_character = "\xEF\xBF\xBD";
     output.push_back('"');
     std::size_t chunk_begin = 0;
-    std::size_t i = 0;
-    while ((i = find_json_string_token_byte(value, i)) != std::string_view::npos) {
-        const auto c = static_cast<unsigned char>(value[i]);
-        if (c >= 0x80) {
-            const auto sequence = ::ruvia::scan_utf8_sequence(value, i);
-            if (!sequence.well_formed_) {
-                if (i > chunk_begin) {
-                    output.append(value.data() + chunk_begin, i - chunk_begin);
-                }
-                output.append(replacement_character.data(), replacement_character.size());
-                chunk_begin = i + sequence.length_;
-            }
-            i += sequence.length_;
-            continue;
-        }
+    const auto append_unchanged = [&output, value, &chunk_begin](std::size_t i) {
         if (i > chunk_begin) {
             output.append(value.data() + chunk_begin, i - chunk_begin);
         }
-        append_json_escape(output, c);
+    };
+    detail::visit_json_string_escapes(value, [&](std::size_t i, unsigned char byte) {
+        append_unchanged(i);
+        append_json_escape(output, byte);
         chunk_begin = i + 1;
-        ++i;
-    }
-    if (chunk_begin < value.size()) {
-        output.append(value.data() + chunk_begin, value.size() - chunk_begin);
-    }
+    }, [&](std::size_t i, std::size_t width) {
+        append_unchanged(i);
+        output.append(replacement_character.data(), replacement_character.size());
+        chunk_begin = i + width;
+    });
+    append_unchanged(value.size());
     output.push_back('"');
 }
 
