@@ -2854,6 +2854,19 @@ TEST(Ruvia, ws_receive_storage_budget_bounds_inflated_messages) {
     }
 }
 
+TEST(Ruvia, ws_rfc7692_stored_message_appends_and_preserves_aliased_input) {
+    websocket_deflate_codecs codecs;
+    const std::string payload(20 * 1024, 'z');
+    std::string wire = payload;
+    ASSERT_TRUE(codecs.deflate_message(std::string_view(wire), wire, 0, 15));
+    EXPECT_EQ(std::string_view(wire).substr(0, payload.size()), payload);
+
+    std::string decoded;
+    const auto compressed = std::string_view(wire).substr(payload.size());
+    ASSERT_EQ(codecs.inflate_message(compressed, decoded, protocol_byte_limit::limited(payload.size())), websocket_inflate_status::ok);
+    EXPECT_EQ(decoded, payload);
+}
+
 TEST(Ruvia, websocket_client_handshake_rejects_extra_upgrade_lines_and_tiny_frame_preserves_takeover_window) {
     const client_handshake handshake;
     const auto duplicate_upgrade = handshake.parse(valid_response("Upgrade: websocket\r\n"));

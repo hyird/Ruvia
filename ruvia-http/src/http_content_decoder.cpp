@@ -27,10 +27,9 @@ struct native_decode_step final {
 [[nodiscard]] native_decode_step decode_native(detail::zlib_inflate_stream& decoder, std::string_view input, std::span<char> output) {
     auto& stream = decoder.native();
     const detail::zlib_borrow_scope borrow(stream);
-    const auto input_bytes = (std::min)(input.size(), static_cast<std::size_t>((std::numeric_limits<uInt>::max)()));
+    std::size_t supplied = 0;
+    detail::zlib_refill_input(stream, input, supplied);
     const auto output_bytes = (std::min)(output.size(), static_cast<std::size_t>((std::numeric_limits<uInt>::max)()));
-    stream.next_in = input_bytes == 0 ? Z_NULL : reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
-    stream.avail_in = static_cast<uInt>(input_bytes);
     stream.next_out = reinterpret_cast<Bytef*>(output.data());
     stream.avail_out = static_cast<uInt>(output_bytes);
     const int status = inflate(&stream, Z_NO_FLUSH);
@@ -39,7 +38,7 @@ struct native_decode_step final {
         throw http_content_codec_error("zlib content decoding failed");
     }
     const auto failure = status == Z_DATA_ERROR || status == Z_NEED_DICT ? invalid_native_content : std::nullopt;
-    return {input_bytes - stream.avail_in, output_bytes - stream.avail_out, status == Z_STREAM_END, failure};
+    return {supplied - stream.avail_in, output_bytes - stream.avail_out, status == Z_STREAM_END, failure};
 }
 
 [[nodiscard]] native_decode_step decode_native(detail::brotli_decoder_stream& decoder, std::string_view input, std::span<char> output) {

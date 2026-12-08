@@ -86,7 +86,15 @@ void validate_encoder_options(http_content_coding coding, http_content_encoder_o
 
 [[nodiscard]] bool encode_stream(detail::zlib_deflate_stream& deflater, std::string_view input, std::string& output, bool flush, bool finish_value, std::size_t max_encoded_bytes) {
     const int operation = finish_value ? Z_FINISH : (flush ? Z_SYNC_FLUSH : Z_NO_FLUSH);
-    return deflater.encode(input, output, operation, max_encoded_bytes);
+    std::array<char, 16384> scratch;
+    const auto status = deflater.encode(input, output, scratch, operation, max_encoded_bytes);
+    if (status == detail::zlib_encode_status::stream_error) {
+        throw http_content_codec_error("zlib content encoding failed");
+    }
+    if (status == detail::zlib_encode_status::no_progress) {
+        throw http_content_codec_error("zlib content encoder made no progress");
+    }
+    return status == detail::zlib_encode_status::complete;
 }
 
 [[nodiscard]] bool encode_stream(detail::brotli_encoder_stream& encoder, std::string_view input, std::string& output, bool flush, bool finish_value, std::size_t max_encoded_bytes) {

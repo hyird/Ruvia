@@ -1,17 +1,14 @@
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <limits>
-#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
-#include <variant>
 
 #include <zlib.h>
 
 #include "http_c_library_memory.h"
 #include "http_compression_codec.h"
-#include "ruvia/http_content_codec.h"
 
 namespace ruvia::detail {
 
@@ -79,14 +76,12 @@ bool zlib_deflate_stream::reset() noexcept {
     return initialized() && deflateReset(&stream_) == Z_OK;
 }
 
-bool zlib_deflate_stream::encode(std::string_view input, std::string& output, int flush, std::size_t max_encoded_bytes) {
+zlib_encode_status zlib_deflate_stream::encode(std::string_view input, std::string& output, std::span<char> scratch, int flush, std::size_t max_encoded_bytes) {
     if (output.size() > max_encoded_bytes) {
-        return false;
+        return zlib_encode_status::output_limit;
     }
     const zlib_borrow_scope borrow(stream_);
     std::size_t supplied = 0;
-    // Uninitialized scratch: only the bytes zlib produced are copied out.
-    std::array<char, 16384> buffer;
     for (;;) {
         zlib_refill_input(stream_, input, supplied);
         // The requested flush applies once the last input window is handed
@@ -97,34 +92,34 @@ bool zlib_deflate_stream::encode(std::string_view input, std::string& output, in
         // "more output pending" without letting a byte past the cap through.
         const auto room = max_encoded_bytes - output.size();
         const bool probing = room == 0;
-        const auto writable = probing ? std::size_t{1} : (std::min)(buffer.size(), room);
+        const auto writable = probing ? uInt{1} : static_cast<uInt>((std::min)({scratch.size(), room, static_cast<std::size_t>((std::numeric_limits<uInt>::max)())}));
         const auto before_input = stream_.avail_in;
-        stream_.next_out = reinterpret_cast<Bytef*>(buffer.data());
-        stream_.avail_out = static_cast<uInt>(writable);
+        stream_.next_out = reinterpret_cast<Bytef*>(scratch.data());
+        stream_.avail_out = writable;
         const int status = deflate(&stream_, operation);
         allocation_.rethrow_if_failed();
         const bool input_consumed = last_window && stream_.avail_in == 0;
         // Repeating a completed flush has no work left; zlib reports
         // Z_BUF_ERROR without invalidating the stream.
         if (status == Z_BUF_ERROR && operation != Z_FINISH && input_consumed) {
-            return true;
+            return zlib_encode_status::complete;
         }
         if (status != Z_OK && status != Z_STREAM_END) {
-            throw http_content_codec_error("zlib content encoding failed");
+            return zlib_encode_status::stream_error;
         }
         const auto produced = writable - stream_.avail_out;
         if (probing && produced != 0) {
-            return false;
+            return zlib_encode_status::output_limit;
         }
-        output.append(buffer.data(), produced);
+        output.append(scratch.data(), produced);
         if (status == Z_STREAM_END || (operation != Z_FINISH && input_consumed && stream_.avail_out != 0)) {
-            return true;
+            return zlib_encode_status::complete;
         }
         if (probing) {
-            return false;
+            return zlib_encode_status::output_limit;
         }
         if (produced == 0 && stream_.avail_in == before_input) {
-            throw http_content_codec_error("zlib content encoder made no progress");
+            return zlib_encode_status::no_progress;
         }
     }
 }

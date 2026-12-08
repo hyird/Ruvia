@@ -20,10 +20,8 @@ namespace ruvia::detail {
 
 namespace {
 
-// The one RFC 7692 whole-message deflate and inflate loop, shared by
-// per-connection codecs and the shared no-context-takeover codec set. Context
-// takeover is the owner's decision: these functions neither reset nor keep the
-// state between messages.
+// RFC 7692 framing shared by per-connection codecs and the shared codec set.
+// The owner decides when to reset the codec between messages.
 
 // zlib cannot emit an 8-bit raw window, so an 8-bit sender window uses zlib's
 // 9-bit window restricted to Huffman coding, which never refers back at all.
@@ -44,30 +42,10 @@ namespace {
     if (http_text_aliases_string(input, out)) {
         input = owned_input.emplace(input);
     }
-    auto& stream = deflater.native();
-    const zlib_borrow_scope borrow(stream);
     const auto start = out.size();
-    stream.avail_in = 0;
-    std::size_t supplied = 0;
-    std::array<char, 4096> buffer;
-    for (;;) {
-        zlib_refill_input(stream, input, supplied);
-        const auto before_input = stream.avail_in;
-        stream.next_out = reinterpret_cast<Bytef*>(buffer.data());
-        stream.avail_out = static_cast<uInt>(buffer.size());
-        const int status = deflate(&stream, supplied == input.size() ? Z_SYNC_FLUSH : Z_NO_FLUSH);
-        if (status != Z_OK && status != Z_BUF_ERROR) {
-            deflater.rethrow_allocation_failure();
-            return false;
-        }
-        const auto produced = buffer.size() - stream.avail_out;
-        out.append(buffer.data(), produced);
-        if (stream.avail_out != 0 && stream.avail_in == 0 && supplied == input.size()) {
-            break;
-        }
-        if (produced == 0 && stream.avail_in == before_input && !(stream.avail_in == 0 && supplied < input.size())) {
-            return false;
-        }
+    std::array<char, 4096> scratch;
+    if (deflater.encode(input, out, scratch, Z_SYNC_FLUSH) != zlib_encode_status::complete) {
+        return false;
     }
     if (!message_end) {
         return true;
@@ -81,16 +59,16 @@ namespace {
     return true;
 }
 
-// One inflate pass over `data`; the message limit covers everything appended
+// One inflate pass over input; the message limit covers everything appended
 // to `out` since `start`. A null `storage` grows `out` uncharged.
-[[nodiscard]] inline websocket_inflate_status websocket_inflate_chunk(zlib_inflate_stream& inflater, const char* data, std::size_t size, std::string& out, std::size_t start, protocol_byte_limit message_limit, websocket_receive_storage* storage) {
+[[nodiscard]] inline websocket_inflate_status websocket_inflate_chunk(zlib_inflate_stream& inflater, std::string_view input, std::string& out, std::size_t start, protocol_byte_limit message_limit, websocket_receive_storage* storage) {
     auto& stream = inflater.native();
     const zlib_borrow_scope borrow(stream);
     stream.avail_in = 0;
     std::size_t supplied = 0;
     std::array<char, 8192> buffer;
     for (;;) {
-        zlib_refill_input(stream, std::string_view(data, size), supplied);
+        zlib_refill_input(stream, input, supplied);
         const auto before_input = stream.avail_in;
         stream.next_out = reinterpret_cast<Bytef*>(buffer.data());
         stream.avail_out = static_cast<uInt>(buffer.size());
@@ -113,10 +91,10 @@ namespace {
         if (status == Z_STREAM_END && inflateResetKeep(&stream) != Z_OK) {
             return websocket_inflate_status::error;
         }
-        if (stream.avail_out != 0 && stream.avail_in == 0 && supplied == size) {
+        if (stream.avail_out != 0 && stream.avail_in == 0 && supplied == input.size()) {
             break;
         }
-        if (produced == 0 && stream.avail_in == before_input && !(stream.avail_in == 0 && supplied < size)) {
+        if (produced == 0 && stream.avail_in == before_input && !(stream.avail_in == 0 && supplied < input.size())) {
             return websocket_inflate_status::error;
         }
     }
@@ -134,10 +112,10 @@ namespace {
         input = owned_input.emplace(input);
     }
     const auto start = out.size();
-    if (const auto result_value = websocket_inflate_chunk(inflater, input.data(), input.size(), out, start, message_limit, storage); result_value != websocket_inflate_status::ok) {
+    if (const auto result_value = websocket_inflate_chunk(inflater, input, out, start, message_limit, storage); result_value != websocket_inflate_status::ok) {
         return result_value;
     }
-    if (const auto result_value = websocket_inflate_chunk(inflater, reinterpret_cast<const char*>(flush_marker.data()), flush_marker.size(), out, start, message_limit, storage); result_value != websocket_inflate_status::ok) {
+    if (const auto result_value = websocket_inflate_chunk(inflater, {reinterpret_cast<const char*>(flush_marker.data()), flush_marker.size()}, out, start, message_limit, storage); result_value != websocket_inflate_status::ok) {
         return result_value;
     }
     // zlib reports bit 128 only at a complete DEFLATE block boundary.

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -97,6 +98,7 @@ inline void zlib_refill_input(z_stream& stream, std::string_view input, std::siz
         return;
     }
     const auto count = static_cast<uInt>((std::min<std::size_t>)(input.size() - supplied, (std::numeric_limits<uInt>::max)()));
+    // The legacy API advances next_in but does not write the input bytes.
     stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data() + supplied));
     stream.avail_in = count;
     supplied += count;
@@ -145,6 +147,11 @@ private:
     z_stream stream_;
 };
 
+enum class zlib_encode_status : std::uint8_t { complete,
+    output_limit,
+    stream_error,
+    no_progress };
+
 class zlib_deflate_stream final {
 public:
     zlib_deflate_stream(int level, int window_bits, int mem_level, int strategy, std::size_t max_memory_bytes = (std::numeric_limits<std::size_t>::max)(), http_codec_memory* memory = nullptr);
@@ -155,19 +162,11 @@ public:
     [[nodiscard]] bool initialized() const noexcept {
         return stream_.state != nullptr;
     }
-    [[nodiscard]] z_stream& native() noexcept {
-        return stream_;
-    }
-    void rethrow_allocation_failure() const {
-        allocation_.rethrow_if_failed();
-    }
     [[nodiscard]] bool reset() noexcept;
-    // The single content-coding deflate loop, shared by whole-buffer and
-    // streaming coding: consumes the input and drains `flush` (Z_NO_FLUSH,
-    // Z_SYNC_FLUSH or Z_FINISH) into output. False means output would exceed
-    // `max_encoded_bytes` in total; no byte past that cap is appended. After
-    // false or an exception, the owner must reset or discard this stream.
-    [[nodiscard]] bool encode(std::string_view input, std::string& output, int flush, std::size_t max_encoded_bytes);
+    // Consume input and drain the requested flush (Z_NO_FLUSH, Z_SYNC_FLUSH
+    // or Z_FINISH) using nonempty scratch. Never append past max_encoded_bytes.
+    // After a non-complete result or exception, reset or discard this stream.
+    [[nodiscard]] zlib_encode_status encode(std::string_view input, std::string& output, std::span<char> scratch, int flush, std::size_t max_encoded_bytes = (std::numeric_limits<std::size_t>::max)());
 
 private:
     http_c_library_memory allocation_;
