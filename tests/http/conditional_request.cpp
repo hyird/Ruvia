@@ -3,6 +3,7 @@
 #include <ctime>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -353,6 +354,23 @@ TEST(RuviaHttpPublicApi, conditional_entity_tags_compare_weak_matches_across_fie
         };
         const auto request = ruvia::make_http_request("PUT", "/", if_match, {}).value();
         EXPECT_EQ(ruvia::plan_http_representation_response(request, representation).status(), status) << tag;
+    }
+}
+
+TEST(RuviaHttpPublicApi, entity_tag_scanning_preserves_opaque_bytes_and_checks_the_full_field) {
+    constexpr std::string_view empty_tag = R"("")";
+    constexpr std::string_view opaque_tag = "\"a,\x80\\\"";
+    EXPECT_TRUE(ruvia::is_valid_http_entity_tag(empty_tag));
+    EXPECT_TRUE(ruvia::is_valid_http_entity_tag(opaque_tag));
+    EXPECT_FALSE(ruvia::is_valid_http_entity_tag(R"("" )"));
+
+    for (const auto& [field, matches] : {
+             std::pair{" \t\"\" , W/\"a,\x80\\\" \t", true},
+             std::pair{"W/\"a,\x80\\\", \"unfinished", false},
+         }) {
+        const std::array headers{ruvia::http_header_view{"If-None-Match", field}};
+        const auto conditions = ruvia::get_http_etag_preconditions(std::span<const ruvia::http_header_view>(headers), opaque_tag);
+        EXPECT_EQ(conditions.if_none_match_.matches(), matches);
     }
 }
 

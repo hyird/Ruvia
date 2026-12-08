@@ -1,6 +1,5 @@
 #include "ruvia/http_representation.h"
 
-#include <cstddef>
 #include <ctime>
 #include <optional>
 #include <stdexcept>
@@ -113,7 +112,7 @@ bool http_if_range_allows(std::string_view header_value, std::string_view etag, 
         return false;
     }
     const auto value = http_trim_ows(header_value);
-    if (!value.empty() && (value.front() == '"' || value.starts_with("W/"))) {
+    if (!value.empty() && (value.front() == '"' || detail::http_is_weak_etag(value))) {
         return http_strong_etag_equals(value, etag);
     }
     if (!date_validator_strong || !modified_seconds) {
@@ -124,27 +123,16 @@ bool http_if_range_allows(std::string_view header_value, std::string_view etag, 
 }
 
 bool is_valid_http_entity_tag(std::string_view value) noexcept {
-    if (value.starts_with("W/")) {
-        value.remove_prefix(2);
-    }
-    if (value.size() < 2U || value.front() != '"' || value.back() != '"') {
-        return false;
-    }
-    for (std::size_t i = 1U; i + 1U < value.size(); ++i) {
-        const auto byte = static_cast<unsigned char>(value[i]);
-        if (byte == '"' || (byte != 0x21U && !(byte >= 0x23U && byte <= 0x7eU) && byte < 0x80U)) {
-            return false;
-        }
-    }
-    return true;
+    const auto length = detail::http_scan_etag_prefix(value);
+    return length != 0 && length == value.size();
 }
 
 bool is_weak_http_entity_tag(std::string_view value) noexcept {
-    return value.starts_with("W/") && is_valid_http_entity_tag(value);
+    return detail::http_is_weak_etag(value) && is_valid_http_entity_tag(value);
 }
 
 bool is_strong_http_entity_tag(std::string_view value) noexcept {
-    return !value.starts_with("W/") && is_valid_http_entity_tag(value);
+    return !detail::http_is_weak_etag(value) && is_valid_http_entity_tag(value);
 }
 
 bool http_strong_etag_equals(std::string_view left, std::string_view right) noexcept {

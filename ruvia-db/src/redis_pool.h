@@ -394,6 +394,7 @@ private:
 
     void throw_if_closed() const;
     void fail() noexcept;
+    [[nodiscard]] bool accept_reply(redis_value&& reply);
     // Idle probe of one read(); `ping_writes` is that read's scope and
     // `read_timeout` its overall deadline, both borrowed until
     // end_idle_probe().

@@ -110,8 +110,12 @@ private:
     std::uint32_t known_bits_{0};
 };
 
+[[nodiscard]] inline bool http_is_weak_etag(std::string_view value) noexcept {
+    return value.starts_with("W/");
+}
+
 [[nodiscard]] inline std::string_view http_trim_weak_etag_prefix(std::string_view value) noexcept {
-    if (value.size() >= 2 && value[0] == 'W' && value[1] == '/') {
+    if (http_is_weak_etag(value)) {
         value.remove_prefix(2);
     }
     return value;
@@ -120,8 +124,22 @@ private:
 template <http_temporary_owning_char_string value_type>
 std::string_view http_trim_weak_etag_prefix(value_type&&) = delete;
 
-[[nodiscard]] inline bool http_is_weak_etag(std::string_view value) noexcept {
-    return value.size() >= 2 && value[0] == 'W' && value[1] == '/';
+// RFC 9110 §8.8.3: return the prefix length, including both quotes, or zero on failure.
+[[nodiscard]] inline std::size_t http_scan_etag_prefix(std::string_view value) noexcept {
+    const std::size_t quote = http_is_weak_etag(value) ? 2 : 0;
+    if (quote >= value.size() || value[quote] != '"') {
+        return 0;
+    }
+    for (std::size_t i = quote + 1; i < value.size(); ++i) {
+        const auto byte = static_cast<unsigned char>(value[i]);
+        if (byte == '"') {
+            return i + 1;
+        }
+        if (byte != 0x21 && !(byte >= 0x23 && byte <= 0x7e) && byte < 0x80) {
+            return 0;
+        }
+    }
+    return 0;
 }
 
 [[nodiscard]] inline bool http_strong_etag_equals(std::string_view left, std::string_view right) noexcept {
@@ -149,26 +167,12 @@ struct http_etag_list_match_result final {
             break;
         }
 
-        const std::size_t begin = offset;
-        if (values.substr(offset).starts_with("W/")) {
-            offset += 2;
-        }
-        if (offset == values.size() || values[offset] != '"') {
+        const auto length = http_scan_etag_prefix(values.substr(offset));
+        if (length == 0) {
             return {false, false};
         }
-        ++offset;
-        while (offset < values.size() && values[offset] != '"') {
-            const auto byte = static_cast<unsigned char>(values[offset]);
-            if (byte != 0x21 && !(byte >= 0x23 && byte <= 0x7e) && byte < 0x80) {
-                return {false, false};
-            }
-            ++offset;
-        }
-        if (offset == values.size()) {
-            return {false, false};
-        }
-        ++offset;
-        const auto entity_tag = values.substr(begin, offset - begin);
+        const auto entity_tag = values.substr(offset, length);
+        offset += length;
         matched = matched || (strong ? http_strong_etag_equals(entity_tag, expected) : http_weak_etag_equals(entity_tag, expected));
 
         while (offset < values.size() && is_http_ows_char(values[offset])) {

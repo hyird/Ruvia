@@ -111,6 +111,15 @@ task<void> redis_subscription_connection::send(redis_owned_command command) {
     }
 }
 
+bool redis_subscription_connection::accept_reply(redis_value&& reply) {
+    if (pending_pings_ != 0 && is_redis_subscription_pong(reply)) {
+        --pending_pings_;
+        return false;
+    }
+    current_reply_ = std::move(reply);
+    return true;
+}
+
 task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(operation_options operation) {
     auto lease = claim_operation_lane(read_active_, "redis subscription read is already in progress");
     if (closed_) {
@@ -134,12 +143,12 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
         throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
     }
     const operation_deadline timeout_value(override_operation_options(options_, {.timeout_ = operation.timeout_}).timeout_);
+    // Release the previous event's storage before checking the deadline or
+    // attempting to receive another reply.
+    current_reply_ = redis_types_access::null_value();
     bool buffered_reply = false;
     try {
         for (;;) {
-            // The previous event's views end here; its storage returns to the
-            // pool before the next reply is allocated.
-            current_reply_ = redis_types_access::null_value();
             if (timeout_value.expired()) {
                 throw redis_error(backend_error_code::timeout, "redis subscription read timed out");
             }
@@ -147,12 +156,10 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
             if (!buffered) {
                 break;
             }
-            current_reply_ = std::move(*buffered);
-            if (pending_pings_ == 0 || !is_redis_subscription_pong(current_reply_)) {
+            if (accept_reply(std::move(*buffered))) {
                 buffered_reply = true;
                 break;
             }
-            --pending_pings_;
         }
     } catch (...) {
         fail();
@@ -164,14 +171,9 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
         begin_idle_probe(ping_writes, timeout_value);
         try {
             for (;;) {
-                // The previous event's views end here; its storage returns to the
-                // pool before the next reply is allocated.
-                current_reply_ = redis_types_access::null_value();
-                current_reply_ = co_await connection_.read_reply(timeout_value, &last_input_);
-                if (pending_pings_ == 0 || !is_redis_subscription_pong(current_reply_)) {
+                if (accept_reply(co_await connection_.read_reply(timeout_value, &last_input_))) {
                     break;
                 }
-                --pending_pings_;
             }
         } catch (...) {
             failure = std::current_exception();
