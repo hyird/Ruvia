@@ -294,15 +294,13 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
     if (role_ != http_connection_role::server || stream->local_send().head_pending() == nullptr || !http2_websocket_connect_ready(*stream) || !validation.has_value()) {
         return tl::unexpected(http_response_head_error::invalid_state);
     }
-    const auto subprotocol = choose_websocket_subprotocol(request, options.supported_subprotocols_);
-    const auto compression = websocket_negotiate_permessage_deflate(request, options.deflate_);
-    const websocket_compression_extension extensions(compression);
-    if (!append_http_binary_websocket_response_fields(fields_, subprotocol, extensions.view(), options.response_headers_, max_http_header_bytes, generated_date)) {
+    const binary_websocket_response_preparation preparation(request, options);
+    if (!append_http_binary_websocket_response_fields(fields_, preparation, max_http_header_bytes, generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    std::string owned_subprotocol(subprotocol);
+    std::string owned_subprotocol(preparation.subprotocol());
     commit_connect_response_head(*stream, http2_remote_peer_half_closed(*stream));
-    return websocket_extended_connect_negotiation(std::move(owned_subprotocol), compression);
+    return websocket_extended_connect_negotiation(std::move(owned_subprotocol), preparation.compression());
 }
 
 http_finish_status http2_engine::finish_request(std::uint32_t stream_id, std::span<const http_header_view> trailers) {

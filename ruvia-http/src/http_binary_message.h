@@ -823,8 +823,42 @@ void apply_http_binary_response_priority(native_priority_type& priority, const h
     return !response_has_known_header(response, response_header_content_length | response_header_transfer_encoding);
 }
 
+class binary_websocket_response_preparation final {
+public:
+    explicit binary_websocket_response_preparation(const http_request& request, const websocket_server_handshake_options& options) :
+        subprotocol_(choose_websocket_subprotocol(request, options.supported_subprotocols_)),
+        compression_(websocket_negotiate_permessage_deflate(request, options.deflate_)),
+        extensions_(compression_),
+        response_fields_(options.response_headers_) {}
+
+    [[nodiscard]] std::string_view subprotocol() const noexcept {
+        return subprotocol_;
+    }
+    [[nodiscard]] websocket_compression compression() const noexcept {
+        return compression_;
+    }
+    [[nodiscard]] std::string_view extensions() const& noexcept RUVIA_LIFETIMEBOUND {
+        return extensions_.view();
+    }
+    std::string_view extensions() const&& = delete;
+    [[nodiscard]] std::span<const http_header_view> response_fields() const noexcept {
+        return response_fields_;
+    }
+
+private:
+    std::string_view subprotocol_;
+    websocket_compression compression_;
+    websocket_compression_extension extensions_;
+    std::span<const http_header_view> response_fields_;
+};
+
+// The sink borrows the inline extension text; keep the preparation alive
+// until the transport has consumed the fields.
 template <typename sink_type>
-[[nodiscard]] inline bool append_http_binary_websocket_response_fields(sink_type& fields, std::string_view subprotocol, std::string_view extensions, std::span<const http_header_view> response_fields, std::uint64_t limit, std::optional<std::time_t> generated_date = std::nullopt) {
+[[nodiscard]] inline bool append_http_binary_websocket_response_fields(sink_type& fields, const binary_websocket_response_preparation& preparation, std::uint64_t limit, std::optional<std::time_t> generated_date = std::nullopt) {
+    const auto subprotocol = preparation.subprotocol();
+    const auto extensions = preparation.extensions();
+    const auto response_fields = preparation.response_fields();
     binary_field_section_size section_size(limit);
     if (response_fields.size() > max_http_header_fields || !section_size.add(":status", "200") || (!subprotocol.empty() && !section_size.add("sec-websocket-protocol", subprotocol)) || (!extensions.empty() && !section_size.add("sec-websocket-extensions", extensions))) {
         return false;

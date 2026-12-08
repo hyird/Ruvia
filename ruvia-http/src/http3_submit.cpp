@@ -632,19 +632,17 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
     if (!stream->received_head_ || !stream->websocket_requested_ || !validation.has_value()) {
         return tl::unexpected(http_response_head_error::invalid_state);
     }
-    const auto subprotocol = detail::choose_websocket_subprotocol(request, options.supported_subprotocols_);
-    const auto compression = detail::websocket_negotiate_permessage_deflate(request, options.deflate_);
-    const detail::websocket_compression_extension extensions(compression);
+    const detail::binary_websocket_response_preparation preparation(request, options);
     impl::field_release_guard guard{impl_->fields_};
-    if (!detail::append_http_binary_websocket_response_fields(impl_->fields_, subprotocol, extensions.view(), options.response_headers_, impl_->outbound_field_limit(), generated_date)) {
+    if (!detail::append_http_binary_websocket_response_fields(impl_->fields_, preparation, impl_->outbound_field_limit(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    std::string owned_subprotocol(subprotocol);
+    std::string owned_subprotocol(preparation.subprotocol());
     const auto status = impl_->submit_head(*native_id, impl_->fields_.nv(), http_connection_role::server, {.ends_with_head_ = false});
     if (status != http_submit_status::accepted) {
         return tl::unexpected(impl::head_error_from(status));
     }
-    return websocket_extended_connect_negotiation(std::move(owned_subprotocol), compression);
+    return websocket_extended_connect_negotiation(std::move(owned_subprotocol), preparation.compression());
 }
 
 std::optional<http3_datagram_prefix> http3_connection::datagram_prefix(http_stream_id stream_id) const noexcept {

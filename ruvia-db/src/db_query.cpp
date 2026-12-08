@@ -87,8 +87,8 @@ void reserve_append(vector_type& values, std::size_t extra) {
     const auto doubled = values.capacity() > values.max_size() / 2 ? values.max_size() : values.capacity() * 2;
     values.reserve((std::max)(values.size() + extra, doubled));
 }
-template <class column_range>
-void validate_cte(const db_query_storage& s, std::string_view name, const column_range& columns) {
+template <class column_type, class acquire_query>
+void append_cte(db_query_storage& s, std::string_view name, bool recursive, db_materialization materialization, std::span<const column_type> columns, acquire_query&& acquire) {
     require_unqualified_name(name);
     if (std::ranges::any_of(s.ctes_, [&](const auto& existing) {
         return existing.name_ == name;
@@ -98,13 +98,15 @@ void validate_cte(const db_query_storage& s, std::string_view name, const column
     for (const auto& column : columns) {
         require_name(std::string_view(column));
     }
-}
-template <class column_range>
-db_stored_cte prepare_cte(db_query_storage& s, std::string_view name, bool recursive, db_materialization materialization, const column_range& columns) {
-    db_stored_cte prepared(name, s.queries_.size(), recursive, materialization, columns);
+    db_stored_cte cte(name, s.queries_.size(), recursive, materialization, columns);
     reserve_append(s.queries_, 1);
     reserve_append(s.ctes_, 1);
-    return prepared;
+
+    // A self-reference must be cloned before either append becomes visible.
+    auto query = std::forward<acquire_query>(acquire)();
+    // Both slots are reserved and both moves are nonthrowing.
+    s.queries_.push_back(std::move(query));
+    s.ctes_.push_back(std::move(cte));
 }
 
 struct node_index_map final {
@@ -2156,21 +2158,19 @@ void db_query::do_clear_lock() {
     storage().lock_.reset();
 }
 void db_query::do_with(std::string_view name, const db_query& query, const db_cte_options& options) {
-    do_with(name, query.clone(), options);
+    detail::append_cte(storage(), name, options.recursive_, options.materialization_, options.columns_.view(), [&query] {
+        return query.clone();
+    });
 }
 void db_query::do_with(std::string_view name, db_query&& query, const db_cte_options& options) {
-    auto& s = storage();
-    detail::validate_cte(s, name, options.columns_.view());
-    auto cte = detail::prepare_cte(s, name, options.recursive_, options.materialization_, options.columns_.view());
-    s.queries_.push_back(adopt(std::move(query)));
-    s.ctes_.push_back(std::move(cte));
+    detail::append_cte(storage(), name, options.recursive_, options.materialization_, options.columns_.view(), [this, &query] {
+        return adopt(std::move(query));
+    });
 }
 void db_query::with_columns(std::string_view name, const db_query& query, db_materialization materialization, std::span<const std::string> columns) {
-    auto& s = storage();
-    detail::validate_cte(s, name, columns);
-    auto cte = detail::prepare_cte(s, name, false, materialization, columns);
-    s.queries_.push_back(query.clone());
-    s.ctes_.push_back(std::move(cte));
+    detail::append_cte(storage(), name, false, materialization, columns, [&query] {
+        return query.clone();
+    });
 }
 void db_query::do_combine(db_set_operation operation, const db_query& query) {
     do_combine(operation, query.clone());

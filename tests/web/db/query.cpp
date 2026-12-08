@@ -2661,10 +2661,14 @@ TEST(Ruvia, db_query_lock_cte_and_set_operation_enumerations_cover_supported_and
         (void)recursive.compile(db_driver::mariadb);
     }));
     db_query duplicate_cte;
-    duplicate_cte.with("one", cte_body);
-    EXPECT_TRUE(testing::throws_on([&] {
-        duplicate_cte.with("one", cte_body);
-    }));
+    duplicate_cte.with("one", cte_body).select(db_selection::star()).from("one");
+    const auto before_rejection = duplicate_cte.compile(db_driver::postgresql, db_parameter_mode::literal);
+    const auto source_before_rejection = cte_body.compile(db_driver::postgresql, db_parameter_mode::literal);
+    EXPECT_THROW(duplicate_cte.with("one", std::move(cte_body)), std::invalid_argument);
+    const auto after_rejection = duplicate_cte.compile(db_driver::postgresql, db_parameter_mode::literal);
+    const auto source_after_rejection = cte_body.compile(db_driver::postgresql, db_parameter_mode::literal);
+    EXPECT_EQ(after_rejection.sql(), before_rejection.sql());
+    EXPECT_EQ(source_after_rejection.sql(), source_before_rejection.sql());
 
     struct set_case final {
         db_set_operation operation_;
