@@ -3461,17 +3461,20 @@ TEST(Ruvia, worker_attachment_concurrent_retirement_and_current_lookup) {
     asio::io_context idle_io;
     ruvia::event_loop_attachment idle_attachment(idle_io, {.queue_capacity_ = 4, .blocking_pool_ = nullptr});
     asio::io_context reader_io;
-    ruvia::event_loop_attachment reader_attachment(reader_io, {.queue_capacity_ = 8});
+    ruvia::event_loop_attachment reader_attachment(reader_io, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
     const auto reader_loop = reader_attachment.loop();
     const auto reader_id = reader_loop.worker().id();
+    asio::io_context nested_io;
+    ruvia::event_loop_attachment nested_attachment(nested_io, {.queue_capacity_ = 4, .blocking_pool_ = nullptr});
+    const auto nested_loop = nested_attachment.loop();
     EXPECT_FALSE(ruvia::worker_ref::current().valid());
     std::atomic<bool> churn_done{false};
     std::atomic<bool> lookup_ok{true};
 
-    std::thread churn_thread([&] {
+    std::jthread churn_thread([&churn_done, &lookup_ok] {
         for (int iteration = 0; iteration < 80; ++iteration) {
             asio::io_context peer_io;
-            ruvia::event_loop_attachment peer_attachment(peer_io, {.queue_capacity_ = 4});
+            ruvia::event_loop_attachment peer_attachment(peer_io, {.queue_capacity_ = 4, .blocking_pool_ = nullptr});
             const auto peer_loop = peer_attachment.loop();
             const auto peer_id = peer_loop.worker().id();
             asio::post(peer_io, [&peer_attachment, peer_id, &lookup_ok] {
@@ -3481,7 +3484,7 @@ TEST(Ruvia, worker_attachment_concurrent_retirement_and_current_lookup) {
                 }
                 peer_attachment.request_stop();
             });
-            peer_attachment.run();
+            peer_io.run();
         }
         churn_done.store(true, std::memory_order_release);
     });
@@ -3489,15 +3492,25 @@ TEST(Ruvia, worker_attachment_concurrent_retirement_and_current_lookup) {
     int reader_iterations = 0;
     while (!churn_done.load(std::memory_order_acquire) || reader_iterations < 16) {
         ++reader_iterations;
-        asio::post(reader_io, [reader_id, &lookup_ok] {
+        asio::post(reader_io, [reader_id, &lookup_ok, &nested_io, &nested_loop] {
             const auto current = ruvia::worker_ref::current();
             if (!current.valid() || current.id() != reader_id) {
                 lookup_ok.store(false, std::memory_order_relaxed);
             }
+            // Both native contexts are running on this thread. The earlier
+            // registration wins even inside the inner context's handler.
+            asio::post(nested_io, [reader_id, &lookup_ok, &nested_loop] {
+                if (!nested_loop.worker().is_current() || ruvia::worker_ref::current().id() != reader_id) {
+                    lookup_ok.store(false, std::memory_order_relaxed);
+                }
+            });
+            nested_io.run_one();
         });
         reader_io.run_one();
     }
     churn_thread.join();
+    nested_attachment.request_stop();
+    nested_io.run();
     reader_attachment.request_stop();
     reader_attachment.run();
     EXPECT_TRUE(lookup_ok.load(std::memory_order_acquire));

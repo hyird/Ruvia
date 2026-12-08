@@ -5,6 +5,7 @@
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -13,7 +14,6 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
-#include <vector>
 
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
@@ -37,89 +37,107 @@ worker_shutdown_registration::~worker_shutdown_registration() {
 }  // namespace ruvia
 
 namespace ruvia::detail {
+
+class external_runner_registry final {
+public:
+    [[nodiscard]] bool link(worker_dispatcher& dispatcher) {
+        const std::scoped_lock lock(mutex_);
+        if (last_sequence_ == (std::numeric_limits<std::uint64_t>::max)()) {
+            return false;
+        }
+        auto& link = dispatcher.external_runner_link_;
+        link.sequence_ = ++last_sequence_;
+        link.previous_ = tail_;
+        dispatcher.external_runner_.store(true, std::memory_order_release);
+        if (tail_ == nullptr) {
+            head_ = &link;
+            has_runners_.store(true, std::memory_order_release);
+        } else {
+            tail_->next_ = &link;
+        }
+        tail_ = &link;
+        return true;
+    }
+
+    void unlink(worker_dispatcher& dispatcher) noexcept {
+        auto& link = dispatcher.external_runner_link_;
+        {
+            const std::scoped_lock lock(mutex_);
+            if (link.previous_ == nullptr) {
+                head_ = link.next_;
+            } else {
+                link.previous_->next_ = link.next_;
+            }
+            if (link.next_ == nullptr) {
+                tail_ = link.previous_;
+            } else {
+                link.next_->previous_ = link.previous_;
+            }
+            link.previous_ = nullptr;
+            link.next_ = nullptr;
+            dispatcher.external_runner_.store(false, std::memory_order_release);
+            if (head_ == nullptr) {
+                has_runners_.store(false, std::memory_order_release);
+            }
+        }
+        link.owner_.reset();
+    }
+
+    [[nodiscard]] std::shared_ptr<worker_dispatcher> find_current() noexcept {
+        if (!has_runners_.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        std::shared_ptr<worker_dispatcher> candidate;
+        do {
+            advance_candidate(candidate);
+        } while (candidate && !candidate->is_current());
+        return candidate;
+    }
+
+private:
+    void advance_candidate(std::shared_ptr<worker_dispatcher>& candidate) noexcept {
+        // Keep the previous pin until the registry mutex is released.
+        std::shared_ptr<worker_dispatcher> previous;
+        const std::scoped_lock lock(mutex_);
+        const auto* link = head_;
+        if (candidate) {
+            const auto& cursor = candidate->external_runner_link_;
+            if (candidate->external_runner_.load(std::memory_order_relaxed)) {
+                link = cursor.next_;
+            } else {
+                // The pin keeps the detached cursor's sequence alive, not its links.
+                while (link != nullptr && link->sequence_ <= cursor.sequence_) {
+                    link = link->next_;
+                }
+            }
+        }
+        candidate.swap(previous);
+        for (; link != nullptr; link = link->next_) {
+            if (auto next = link->owner_.lock()) {
+                candidate.swap(next);
+                return;
+            }
+        }
+    }
+
+    // Guards the links, sequence assignment and membership changes.
+    std::mutex mutex_;
+    worker_dispatcher::external_runner_link* head_{nullptr};
+    worker_dispatcher::external_runner_link* tail_{nullptr};
+    std::uint64_t last_sequence_{0};
+    std::atomic_bool has_runners_{false};
+};
+
 namespace {
 
 std::atomic<worker_id_type> g_next_worker_id{1};
 thread_local const worker_dispatcher* g_current_worker = nullptr;
-std::atomic<std::size_t> g_external_runner_count{0};
 
-struct external_runner_entry final {
-    std::weak_ptr<worker_dispatcher> weak_;
-    const worker_dispatcher* raw_{nullptr};
-    std::uint64_t seq_{0};
-};
-
-std::mutex& external_runner_mutex() noexcept {
-    static std::mutex mutex;
-    return mutex;
-}
-
-std::vector<external_runner_entry>& external_runners() noexcept {
-    static std::vector<external_runner_entry> runners;
+// A native Asio run does not install g_current_worker. Current-worker
+// discovery there needs the registry of attached contexts.
+external_runner_registry& external_runners() noexcept {
+    static constinit external_runner_registry runners;
     return runners;
-}
-
-std::uint64_t g_next_external_runner_seq{0};
-
-void register_external_runner(const std::shared_ptr<worker_dispatcher>& dispatcher) {
-    const std::lock_guard lock(external_runner_mutex());
-    if (g_next_external_runner_seq == (std::numeric_limits<std::uint64_t>::max)()) {
-        throw std::length_error("external worker registration sequence exhausted");
-    }
-    auto& runners = external_runners();
-    const auto* const raw = dispatcher.get();
-    std::erase_if(runners, [raw](const external_runner_entry& entry) noexcept {
-        return entry.weak_.expired() || entry.raw_ == raw;
-    });
-    // Erasure preserves order and registration only appends.
-    const auto sequence = g_next_external_runner_seq + 1;
-    runners.push_back(external_runner_entry{.weak_ = dispatcher, .raw_ = raw, .seq_ = sequence});
-    g_next_external_runner_seq = sequence;
-    g_external_runner_count.store(runners.size(), std::memory_order_release);
-}
-
-void unregister_external_runner(const worker_dispatcher* dispatcher) noexcept {
-    if (g_external_runner_count.load(std::memory_order_acquire) == 0) {
-        return;
-    }
-    const std::lock_guard lock(external_runner_mutex());
-    auto& runners = external_runners();
-    std::erase_if(runners, [dispatcher](const external_runner_entry& entry) noexcept {
-        return entry.weak_.expired() || entry.raw_ == dispatcher;
-    });
-    g_external_runner_count.store(runners.size(), std::memory_order_release);
-}
-
-[[nodiscard]] std::shared_ptr<worker_dispatcher> find_external_current_worker() noexcept {
-    if (g_external_runner_count.load(std::memory_order_acquire) == 0) {
-        return nullptr;
-    }
-    std::uint64_t after_seq = 0;
-    for (;;) {
-        std::shared_ptr<worker_dispatcher> candidate;
-        {
-            const std::lock_guard lock(external_runner_mutex());
-            const auto& runners = external_runners();
-            // Concurrent detach can shift indices. Resume by sequence instead
-            // of rescanning previously rejected entries under the lock.
-            auto entry = std::ranges::upper_bound(runners, after_seq, {}, &external_runner_entry::seq_);
-            for (; entry != runners.end(); ++entry) {
-                candidate = entry->weak_.lock();
-                if (candidate) {
-                    after_seq = entry->seq_;
-                    break;
-                }
-            }
-        }
-        if (!candidate) {
-            return nullptr;
-        }
-        if (candidate->is_current()) {
-            return candidate;
-        }
-        // Destroy candidate outside external_runner_mutex() if the owning
-        // thread released its last shared_ptr concurrently.
-    }
 }
 
 class current_worker_guard final {
@@ -173,9 +191,7 @@ worker_dispatcher::worker_dispatcher(asio::io_context& io_context, std::size_t c
 }
 
 worker_dispatcher::~worker_dispatcher() {
-    if (external_runner_.exchange(false, std::memory_order_acq_rel)) {
-        unregister_external_runner(this);
-    }
+    disable_external_runner();
     notify_waiters(idle_waiters_.take_all(), false);
     notify_waiters(shutdown_notification_waiters_.take_all(), false);
 }
@@ -652,9 +668,7 @@ void worker_dispatcher::detach_context() noexcept {
     // Worker timer activity is serialized with detachment. Destroy any
     // remaining closures outside the mutex without invoking them.
     stop_timers(timer_cancel_delivery::discard);
-    if (external_runner_.exchange(false, std::memory_order_acq_rel)) {
-        unregister_external_runner(this);
-    }
+    disable_external_runner();
     abandon_queued();
     // An attached worker can retire while its caller-owned io_context keeps
     // running. Release its identity before that context can host a new worker.
@@ -779,8 +793,17 @@ bool worker_dispatcher::is_current() const noexcept {
 
 void worker_dispatcher::enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> failure_handler) {
     attached_failure_handler_ = std::move(failure_handler);
-    external_runner_.store(true, std::memory_order_release);
-    register_external_runner(shared_from_this());
+    external_runner_link_.owner_ = weak_from_this();
+    if (!external_runners().link(*this)) {
+        throw std::length_error("external worker registration sequence exhausted");
+    }
+}
+
+void worker_dispatcher::disable_external_runner() noexcept {
+    // The first detach, or destruction as its fallback, owns the unlink.
+    if (external_runner_.load(std::memory_order_acquire)) {
+        external_runners().unlink(*this);
+    }
 }
 
 bool worker_dispatcher::accepting() const noexcept {
@@ -943,7 +966,7 @@ worker_ref worker_ref::current() noexcept {
         }
         return detail::worker_dispatcher::make_ref(std::const_pointer_cast<detail::worker_dispatcher>(dispatcher->shared_from_this()));
     }
-    if (auto external = detail::find_external_current_worker()) {
+    if (auto external = detail::external_runners().find_current()) {
         return detail::worker_dispatcher::make_ref(std::move(external));
     }
     return {};

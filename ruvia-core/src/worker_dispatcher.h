@@ -167,6 +167,15 @@ public:
 
 private:
     friend class ::ruvia::worker_shutdown_registration;
+    friend class external_runner_registry;
+
+    struct external_runner_link final {
+        std::weak_ptr<worker_dispatcher> owner_;
+        external_runner_link* previous_{nullptr};
+        external_runner_link* next_{nullptr};
+        std::uint64_t sequence_{0};
+    };
+
     static constexpr std::size_t no_node = no_dispatcher_node;
     using waiter_node_type = dispatcher_waiter_node;
     using waiter_list_type = intrusive_fifo<waiter_node_type>;
@@ -213,6 +222,7 @@ private:
     void release_abandoned_node(std::size_t index) noexcept;
     void release_abandoned_chain(std::size_t index) noexcept;
     void finish_defer() noexcept;
+    void disable_external_runner() noexcept;
     void drain();
     void arm_timer();
     void fire_timers();
@@ -256,6 +266,7 @@ private:
     std::atomic_bool accepting_{true};
     std::atomic_bool context_attached_{true};
     std::atomic_bool external_runner_{false};
+    external_runner_link external_runner_link_;
     move_only_function<void(std::exception_ptr) noexcept> attached_failure_handler_;
     bool drain_scheduled_{false};
     bool abandon_drain_{false};
