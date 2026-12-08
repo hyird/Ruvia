@@ -836,6 +836,32 @@ TEST(Ruvia, json_append_of_borrowed_tokens_reuses_capacity_and_survives_failed_g
     });
 }
 
+TEST(Ruvia, json_append_of_owned_scalars_reuses_capacity_and_survives_failed_growth) {
+    const auto check = [](const auto& value, std::string_view suffix) {
+        std::string output(128, 'p');
+        output.resize(output.capacity(), 'p');
+        const std::string before = output;
+        const auto append_without_allocating = [&] {
+            const allocation_scope scope(0);
+            ruvia::append_json(output, value);
+        };
+        EXPECT_THROW(append_without_allocating(), std::bad_alloc);
+        ASSERT_EQ(output, before);
+        output.reserve(before.size() + suffix.size());
+        append_without_allocating();
+        EXPECT_TRUE(output.starts_with(before));
+        EXPECT_EQ(std::string_view(output).substr(before.size()), suffix);
+    };
+    check(ruvia::uuid("017F22E2-79B0-7CC3-98C4-DC0C0C07398F"), R"("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")");
+    check(ruvia::decimal("-0.0000000000000000000000000001"), R"("-0.0000000000000000000000000001")");
+    check(ruvia::utc_microseconds(std::chrono::microseconds{-1}), R"("1969-12-31T23:59:59.999999Z")");
+    check(ruvia::civil_date{std::chrono::year{2024}, std::chrono::February, std::chrono::day{29}}, R"("2024-02-29")");
+    std::string binary_suffix(402, 'A');
+    binary_suffix.front() = '"';
+    binary_suffix.back() = '"';
+    check(ruvia::bytes(std::vector<std::byte>(300, std::byte{0})), binary_suffix);
+}
+
 TEST(Ruvia, json_uuid_serialization_only_allocates_for_the_owned_result) {
     const ruvia::uuid value("017F22E2-79B0-7CC3-98C4-DC0C0C07398F");
     const auto encoded = [&value] {

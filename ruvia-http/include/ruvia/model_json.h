@@ -647,7 +647,7 @@ namespace ruvia {
 template <typename t_type>
     requires detail::is_model_json_value<t_type>
 inline void append_json(std::string& output, const t_type& value) {
-    if constexpr (detail::is_model_scalar<t_type>) {
+    if constexpr (detail::is_model_scalar<t_type> || detail::is_ruvia_bytes<t_type> || detail::is_ruvia_uuid<t_type> || detail::is_ruvia_decimal<t_type> || detail::is_chrono_timestamp<t_type> || detail::is_civil_date<t_type>) {
         detail::append_json_value(output, value);
     } else if (!output.empty()) {
         // Materialize first when appending to non-empty storage, because reallocation
