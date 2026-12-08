@@ -262,6 +262,10 @@ private:
         cancelled,
         closing,
     };
+    enum class shared_write_start : std::uint8_t {
+        immediate,
+        scheduled,
+    };
 
     struct shared_member;
     struct shared_slot_group;
@@ -293,8 +297,7 @@ private:
     void abandon_shared_member(shared_member& member, client_abort_reason abort_if_empty) noexcept;
     void retire_shared_member(shared_member& member) noexcept;
     void fail_shared_group(std::size_t slot, const std::exception_ptr& failure) noexcept;
-    task<void> write_shared_batches(std::size_t slot);
-    task<void> flush_shared_writes(std::size_t slot, bool coalesce_turn);
+    task<void> flush_shared_writes(std::size_t slot, shared_write_start start);
     task<void> run_shared_slot(std::size_t slot);
 
     // Every deadline belongs to a connection's transport; the slot pool only
