@@ -42,19 +42,14 @@ void validate_db_sql_text(std::string_view sql);
 [[nodiscard]] prepared_db_statement prepare_db_notify(std::string_view channel, std::string_view payload);
 
 class db_query_cache_state;
+struct db_transaction_statement;
 
-// Where a plan's statements run: a pooled connection, or the slot an open
-// transaction holds. A value adapter, not a lease owner.
+// Where a plan is compiled and runs. The transaction's slot and lease state
+// are supplied only during execution, not to the cold plan or cache.
 struct db_query_backend final {
     db_pool_ref_type pool_;
-    std::optional<std::size_t> slot_;
     // The request's counter block; null outside a request.
     request_io_metrics* io_metrics_{nullptr};
-    // Set when the database statement itself failed: a transaction statement
-    // failure has already retired the transaction's lease unless lease_kept_ is set.
-    bool* backend_failed_{nullptr};
-    bool keep_on_command_failure_{false};
-    bool* lease_kept_{nullptr};
     // Pooled backends only: a transaction's reads may include its own
     // uncommitted writes, which the shared cache must never see or replace.
     db_query_cache_state* cache_{nullptr};
@@ -77,12 +72,12 @@ struct db_query_plan final {
 };
 
 template <bool with_count>
-[[nodiscard]] task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_query_backend backend, operation_options options);
+[[nodiscard]] task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction = nullptr);
 
-// Runs one statement on the backend without a cache. `options` is owned by the
-// awaiting frame, which must outlive the returned task; a pooled statement
-// takes it over, a transaction statement borrows it.
-[[nodiscard]] task<db_rows> query_db_backend(const db_query_backend& backend, std::string sql, std::vector<db_value> params, operation_options& options);
+// Runs one statement without a cache. The awaiting frame owns the options
+// and any transaction statement state; a pooled statement takes the options
+// over, whereas a transaction statement borrows both.
+[[nodiscard]] task<db_rows> query_db_backend(const db_query_backend& backend, std::string sql, std::vector<db_value> params, operation_options& options, db_transaction_statement* transaction = nullptr);
 
 [[nodiscard]] inline operation_options db_remaining_options(const operation_options& base, const operation_deadline& timeout) {
     auto result_value = base;

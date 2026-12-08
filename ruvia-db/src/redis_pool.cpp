@@ -54,15 +54,15 @@ void release_redis_source_storage(container_type& source) noexcept {
     source.swap(empty);
 }
 
-void gather_redis_pipeline(std::string& write_buffer, std::vector<redis_owned_command>& source, bool wrap_transaction) {
-    if (!wrap_transaction && source.size() == 1) {
+void gather_redis_pipeline(std::string& write_buffer, std::vector<redis_owned_command>& source, redis_batch_mode mode) {
+    if (mode == redis_batch_mode::pipeline && source.size() == 1) {
         redis_pool::prepare_write_buffer(write_buffer, source.front());
         release_redis_source_storage(source);
         return;
     }
 
     constexpr std::string_view exec_command = "*1\r\n$4\r\nEXEC\r\n";
-    std::size_t serialized_bytes = wrap_transaction ? exec_command.size() : 0U;
+    std::size_t serialized_bytes = mode == redis_batch_mode::transaction ? exec_command.size() : 0U;
     for (const auto& command : source) {
         const auto wire = command.view();
         if (wire.empty()) {
@@ -78,7 +78,7 @@ void gather_redis_pipeline(std::string& write_buffer, std::vector<redis_owned_co
     for (const auto& command : source) {
         write_buffer.append(command.view());
     }
-    if (wrap_transaction) {
+    if (mode == redis_batch_mode::transaction) {
         write_buffer.append(exec_command);
     }
     release_redis_source_storage(source);
@@ -1007,9 +1007,9 @@ task<redis_value> redis_pool::execute_wire(redis_request_wire wire, const operat
     return execute_exclusive_wire(std::move(wire), deadline, reply_timeout, std::move(stop));
 }
 
-task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, bool wrap_transaction) {
+task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode) {
     scoped_request_io_timer timer(io_metrics, "redis");
-    const auto reply_count = commands.size() + (wrap_transaction ? 2U : 0U);
+    const auto reply_count = commands.size() + (mode == redis_batch_mode::transaction ? 2U : 0U);
     std::vector<redis_value> result;
     if (reply_count == 0) {
         co_return result;
@@ -1037,7 +1037,7 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_ow
 
         const auto deadline_value = operation_timeout_value.constrained_by(command_timeout_);
         result.reserve(reply_count);
-        if (wrap_transaction) {
+        if (mode == redis_batch_mode::transaction) {
             // Redis executes commands normally if MULTI is rejected (for
             // example by an ACL). Do not send the body until MULTI succeeds.
             auto& write_buffer = connection.write_buffer();
@@ -1055,7 +1055,7 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_ow
             }
         }
 
-        gather_redis_pipeline(connection.write_buffer(), commands, wrap_transaction);
+        gather_redis_pipeline(connection.write_buffer(), commands, mode);
 
         co_await connection.write_request(deadline_value);
         while (result.size() < reply_count) {

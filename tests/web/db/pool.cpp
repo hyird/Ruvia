@@ -31,6 +31,7 @@
 #include "ruvia/context.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_migration.h"
+#include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/stop_token.h"
@@ -679,6 +680,21 @@ TEST(Ruvia, db_postgresql_live_nested_savepoints_recover_and_reuse_the_connectio
         EXPECT_TRUE(transaction.active());
         co_await transaction.rollback_to_savepoint(stage);
         expect_rows(co_await transaction.query(select), {1});
+
+        db_query selected;
+        selected.select(db_expr::column("id")).from("ruvia_savepoint_items");
+        db_query failing_count;
+        failing_count.select(db_expr::column("missing_column").as("count")).from("ruvia_savepoint_items");
+        try {
+            (void)co_await transaction.query_and_count(selected, failing_count);
+            ADD_FAILURE() << "PostgreSQL accepted an unknown count column";
+        } catch (const db_error& failure) {
+            EXPECT_EQ(failure.code(), backend_error_code::command_failed);
+            EXPECT_EQ(failure.sql_state(), "42703");
+        }
+        EXPECT_TRUE(transaction.active());
+        co_await transaction.rollback_to_savepoint(stage);
+
         (void)co_await transaction.execute(insert, 7);
         co_await transaction.release_savepoint(stage);
         (void)co_await transaction.execute(insert, 8);
@@ -688,6 +704,38 @@ TEST(Ruvia, db_postgresql_live_nested_savepoints_recover_and_reuse_the_connectio
         auto fresh = co_await db.begin_transaction();
         expect_rows(co_await fresh.query(select), {1, 7, 8});
         co_await fresh.commit();
+
+        auto ended = co_await db.begin_transaction();
+        co_await ended.savepoint(stage);
+        try {
+            (void)co_await ended.query("COMMIT");
+            ADD_FAILURE() << "query accepted a control command without rows";
+        } catch (const std::invalid_argument&) {
+        }
+        EXPECT_FALSE(ended.active());
+        if (ended.active()) {
+            co_return;
+        }
+        expect_rows(co_await db.query(select), {1, 7, 8});
+
+        auto malformed_result = co_await db.begin_transaction();
+        co_await malformed_result.savepoint(stage);
+        db_query multiple_counts;
+        multiple_counts.select(db_expr::column("id").as("count")).from("ruvia_savepoint_items");
+        try {
+            (void)co_await malformed_result.query_and_count(selected, multiple_counts);
+            ADD_FAILURE() << "query accepted multiple count rows";
+        } catch (const conversion_error& failure) {
+            EXPECT_EQ(failure.code(), conversion_error::code_type::unexpected_row_count);
+        }
+        EXPECT_FALSE(malformed_result.active());
+        if (malformed_result.active()) {
+            co_return;
+        }
+        auto replacement = co_await db.begin_transaction();
+        const auto replacement_backend = co_await replacement.query("SELECT pg_backend_pid() AS pid");
+        EXPECT_NE(replacement_backend.front().find("pid").value_->as<int>(), pid);
+        co_await replacement.commit();
     });
 }
 

@@ -941,7 +941,24 @@ void postgresql_driver::close_connection(connection_type& connection) noexcept {
 }
 
 bool postgresql_driver::reusable_connection(connection_type& connection) noexcept {
-    return PQstatus(&connection) == CONNECTION_OK && PQtransactionStatus(&connection) == PQTRANS_IDLE;
+    return transaction_open(connection) == false;
+}
+
+std::optional<bool> postgresql_driver::transaction_open(connection_type& connection) noexcept {
+    if (PQstatus(&connection) != CONNECTION_OK) {
+        return std::nullopt;
+    }
+    switch (PQtransactionStatus(&connection)) {
+        case PQTRANS_IDLE:
+            return false;
+        case PQTRANS_INTRANS:
+        case PQTRANS_INERROR:
+            return true;
+        case PQTRANS_ACTIVE:
+        case PQTRANS_UNKNOWN:
+            return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 // An idle session may legitimately receive asynchronous messages (NOTIFY,

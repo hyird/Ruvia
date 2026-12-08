@@ -666,11 +666,10 @@ task<void> db_pool<driver_type>::retire_failed_transaction_slot(std::size_t inde
 // still has a transaction that ROLLBACK TO SAVEPOINT can recover.
 template <typename driver_type>
 template <typename result_type>
-task<result_type> db_pool<driver_type>::run_on_transaction_slot(std::size_t index, std::string sql, std::vector<db_value> params, const operation_options& options, statement_hook_type<result_type> statement, bool keep_on_command_failure, bool* lease_kept) {
+task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, statement_hook_type<result_type> statement) {
+    const auto index = transaction.slot_;
     require_slot_index(index);
-    if (lease_kept != nullptr) {
-        *lease_kept = false;
-    }
+    transaction.on_failure_ = db_transaction_failure_action::abort_lease;
     const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
     typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
     std::exception_ptr failure;
@@ -686,18 +685,21 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(std::size_t inde
     }
     std::string().swap(sql);
     std::vector<db_value>().swap(params);
-    if (keep_on_command_failure && slot(index).connected_ && db_slot_reusable_after(failure) && !leases_.closing() && !slot(index).close_requested_) {
-        std::optional<bool> transaction_open = true;
+    if (transaction.recovery_ == db_transaction_recovery::recover_at_savepoint && slot(index).connected_ && db_slot_reusable_after(failure) && !leases_.closing() && !slot(index).close_requested_) {
+        std::optional<bool> transaction_open;
         try {
             if constexpr (driver_type::driver == db_driver::mariadb) {
                 // ERR packets do not report transaction status. InnoDB can
                 // roll back the entire transaction on a deadlock or timeout.
-                transaction_open.reset();
                 if (!command_timeout.expired()) {
                     leases_.throw_if_aborted(index);
                     const auto rows = co_await driver_type::query(*this, index, "SELECT @@in_transaction", {}, command_timeout);
                     transaction_open = db_result_access::single_field(rows).template as<bool>();
                 }
+            } else {
+                // A result shape error can follow a successful control command
+                // that ended the transaction; local savepoints then no longer exist.
+                transaction_open = driver_type::transaction_open(*slot(index).connection_);
             }
             if (transaction_open.has_value()) {
                 leave_lease_operation(index);
@@ -709,9 +711,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(std::size_t inde
             transaction_open.reset();
         }
         if (transaction_open.value_or(false)) {
-            if (lease_kept != nullptr) {
-                *lease_kept = true;
-            }
+            transaction.on_failure_ = db_transaction_failure_action::retain_lease;
             std::rethrow_exception(failure);
         }
         if (!transaction_open.has_value()) {
@@ -726,6 +726,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(std::size_t inde
     }
     cancellation.finish();
     release_slot(index);
+    transaction.on_failure_ = db_transaction_failure_action::lease_returned;
     std::rethrow_exception(failure);
 }
 
@@ -740,13 +741,13 @@ task<db_exec_result> db_pool<driver_type>::execute(std::string sql, std::vector<
 }
 
 template <typename driver_type>
-task<db_rows> db_pool<driver_type>::query_on_transaction_slot(std::size_t slot, std::string sql, std::vector<db_value> params, const operation_options& options, bool keep_on_command_failure, bool* lease_kept) {
-    return run_on_transaction_slot<db_rows>(slot, std::move(sql), std::move(params), options, &driver_type::query, keep_on_command_failure, lease_kept);
+task<db_rows> db_pool<driver_type>::query_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options) {
+    return run_on_transaction_slot<db_rows>(transaction, std::move(sql), std::move(params), options, &driver_type::query);
 }
 
 template <typename driver_type>
-task<db_exec_result> db_pool<driver_type>::execute_on_transaction_slot(std::size_t slot, std::string sql, std::vector<db_value> params, const operation_options& options, bool keep_on_command_failure, bool* lease_kept) {
-    return run_on_transaction_slot<db_exec_result>(slot, std::move(sql), std::move(params), options, &driver_type::execute, keep_on_command_failure, lease_kept);
+task<db_exec_result> db_pool<driver_type>::execute_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options) {
+    return run_on_transaction_slot<db_exec_result>(transaction, std::move(sql), std::move(params), options, &driver_type::execute);
 }
 
 // Starting a transaction transfers the acquired lease to the transaction

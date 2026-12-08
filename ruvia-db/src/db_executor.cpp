@@ -133,9 +133,7 @@ db_driver db_executor::query_driver() const {
 }
 
 detail::db_query_backend db_executor::query_backend() const {
-    detail::db_query_backend backend{client_, std::nullopt, io_metrics_};
-    backend.cache_ = cache_;
-    return backend;
+    return detail::db_query_backend{client_, io_metrics_, cache_};
 }
 
 task<db_rows> db_executor::query_task(const db_query& query) const {
@@ -401,10 +399,10 @@ db_query_plan db_query_plan::prepare(const db_query& query, const db_query* coun
     return plan;
 }
 
-task<db_rows> query_db_backend(const db_query_backend& backend, std::string sql, std::vector<db_value> params, operation_options& options) {
+task<db_rows> query_db_backend(const db_query_backend& backend, std::string sql, std::vector<db_value> params, operation_options& options, db_transaction_statement* transaction) {
     return visit_db_pool(backend.pool_, [&](auto& pool) {
-        if (backend.slot_.has_value()) {
-            return pool.query_on_transaction_slot(*backend.slot_, std::move(sql), std::move(params), options, backend.keep_on_command_failure_, backend.lease_kept_);
+        if (transaction != nullptr) {
+            return pool.query_on_transaction_slot(*transaction, std::move(sql), std::move(params), options);
         }
         return pool.query(std::move(sql), std::move(params), std::move(options), backend.io_metrics_);
     });
@@ -413,7 +411,7 @@ task<db_rows> query_db_backend(const db_query_backend& backend, std::string sql,
 // One deadline and one execution chain for direct, cached, and mixed sequences.
 // A statement without a cache key goes straight to the pool.
 template <bool with_count>
-task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_query_backend backend, operation_options options) {
+task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction) {
     const auto driver = db_pool_driver(backend.pool_);
     const operation_deadline deadline_value(options.timeout_);
     std::array<std::optional<db_rows>, with_count ? 2 : 1> results;
@@ -428,16 +426,8 @@ task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_q
             // carries one.
             results[index].emplace(co_await backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), db_cache_query(backend, std::move(step.sql_), std::move(step.params_)), std::move(step_options), deadline_value));
         } else {
-            scoped_request_io_timer timer(backend.slot_.has_value() ? backend.io_metrics_ : nullptr, "db");
-            auto query_task = query_db_backend(backend, std::move(step.sql_), std::move(step.params_), step_options);
-            try {
-                results[index].emplace(co_await std::move(query_task));
-            } catch (...) {
-                if (backend.backend_failed_ != nullptr) {
-                    *backend.backend_failed_ = true;
-                }
-                throw;
-            }
+            scoped_request_io_timer timer(transaction != nullptr ? backend.io_metrics_ : nullptr, "db");
+            results[index].emplace(co_await query_db_backend(backend, std::move(step.sql_), std::move(step.params_), step_options, transaction));
         }
         if (deadline_value.expired()) {
             throw_db_plan_timeout(driver);
@@ -451,8 +441,8 @@ task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_q
     }
 }
 
-template task<db_query_result<false>> execute_db_query_plan<false>(db_query_plan plan, db_query_backend backend, operation_options options);
-template task<db_query_result<true>> execute_db_query_plan<true>(db_query_plan plan, db_query_backend backend, operation_options options);
+template task<db_query_result<false>> execute_db_query_plan<false>(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction);
+template task<db_query_result<true>> execute_db_query_plan<true>(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction);
 
 }  // namespace detail
 

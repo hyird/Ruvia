@@ -84,7 +84,7 @@ namespace {
 task<std::vector<redis_value>> execute_redis_transaction(request_io_metrics* io_metrics, redis_command_payload payload) {
     scoped_request_io_timer timer(io_metrics, "redis");
     const linked_operation_options linked(payload.options_, payload.request_stop_);
-    auto replies = co_await payload.pool_.get().execute_pipeline(std::move(payload.commands_), linked.options(), nullptr, true);
+    auto replies = co_await payload.pool_.get().execute_pipeline(std::move(payload.commands_), linked.options(), nullptr, redis_batch_mode::transaction);
     if (replies.empty()) {
         throw redis_error(backend_error_code::protocol_error, "redis transaction returned no replies");
     }
@@ -569,7 +569,7 @@ template <redis_batch_mode mode>
 task<std::vector<redis_value>> redis_batch<mode>::execute_raw(detail::redis_command_payload&& payload_value) const {
     if constexpr (mode == redis_batch_mode::pipeline) {
         return start_linked_operation(payload_value.options_, payload_value.request_stop_, [pool = &payload_value.pool_.get(), commands = std::move(payload_value.commands_), io_metrics = io_metrics_](const operation_options& options) mutable {
-            return pool->execute_pipeline(std::move(commands), options, io_metrics);
+            return pool->execute_pipeline(std::move(commands), options, io_metrics, redis_batch_mode::pipeline);
         });
     } else {
         return detail::execute_redis_transaction(io_metrics_, std::move(payload_value));

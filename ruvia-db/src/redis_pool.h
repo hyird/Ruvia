@@ -240,7 +240,7 @@ public:
     // A borrowed command must stay alive and unchanged until this task
     // completes. Only pool-owned buffers are passed to transport writes.
     task<redis_value> execute_wire(redis_request_wire wire, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt);
-    task<std::vector<redis_value>> execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, bool wrap_transaction = false);
+    task<std::vector<redis_value>> execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode);
     static void prepare_write_buffer(std::string& write_buffer, redis_owned_command& source);
 
     void cancel_operation_by_id(std::uint64_t cancellation_id) noexcept;

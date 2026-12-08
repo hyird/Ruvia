@@ -85,6 +85,26 @@ enum class db_stream_end : std::uint8_t {
 // One read of a stream: its next row, or how it ended.
 using db_stream_step = std::variant<db_row, db_stream_end>;
 
+enum class db_transaction_recovery : bool {
+    retire_lease,
+    recover_at_savepoint,
+};
+
+// The transaction operation owns this state; a statement borrows it until
+// completion. A locally failed operation must not return a lease the pool has
+// already returned.
+enum class db_transaction_failure_action : std::uint8_t {
+    retain_lease,
+    abort_lease,
+    lease_returned,
+};
+
+struct db_transaction_statement final {
+    std::size_t slot_;
+    db_transaction_recovery recovery_;
+    db_transaction_failure_action on_failure_{db_transaction_failure_action::abort_lease};
+};
+
 // The configured port as a NUL-terminated buffer, the form both asio's
 // resolver and libpq take it in.
 [[nodiscard]] std::array<char, 6> format_db_port(std::uint16_t port);
@@ -152,6 +172,8 @@ struct postgresql_driver final {
     static task<void> connect(pool_type& pool, std::size_t slot, const operation_deadline& deadline);
     static void close_connection(connection_type& connection) noexcept;
     [[nodiscard]] static bool reusable_connection(connection_type& connection) noexcept;
+    // nullopt if libpq cannot attest to the session's transaction state.
+    [[nodiscard]] static std::optional<bool> transaction_open(connection_type& connection) noexcept;
     [[nodiscard]] static bool idle_connection_alive(connection_type& connection) noexcept;
     static task<db_rows> query(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline);
     static task<db_exec_result> execute(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline);
@@ -276,8 +298,8 @@ public:
     task<std::optional<db_row>> read_stream_row(std::size_t slot, std::vector<db_field>& fields, std::vector<std::string>& column_names, const operation_options& options);
     task<void> close_stream(std::size_t slot, const operation_options& options);
     void abort_stream(std::size_t slot) noexcept;
-    task<db_rows> query_on_transaction_slot(std::size_t slot, std::string sql, std::vector<db_value> params, const operation_options& options, bool keep_on_command_failure = false, bool* lease_kept = nullptr);
-    task<db_exec_result> execute_on_transaction_slot(std::size_t slot, std::string sql, std::vector<db_value> params, const operation_options& options, bool keep_on_command_failure = false, bool* lease_kept = nullptr);
+    task<db_rows> query_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options);
+    task<db_exec_result> execute_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options);
     task<db_transaction> begin_transaction(operation_options operation_options_value, db_transaction_options transaction_options);
     task<void> commit_transaction(std::size_t slot, const operation_options& options);
     task<void> rollback_transaction(std::size_t slot, const operation_options& options);
@@ -491,7 +513,7 @@ private:
     };
 
     template <typename result_type>
-    task<result_type> run_on_transaction_slot(std::size_t index, std::string sql, std::vector<db_value> params, const operation_options& options, statement_hook_type<result_type> statement, bool keep_on_command_failure, bool* lease_kept);
+    task<result_type> run_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, statement_hook_type<result_type> statement);
     template <bool commit>
     task<void> finish_transaction(std::size_t index, const operation_options& options);
     task<void> retire_failed_transaction_slot(std::size_t index, const operation_deadline& timeout, const std::exception_ptr& failure);

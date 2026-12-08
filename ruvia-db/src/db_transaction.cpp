@@ -48,6 +48,20 @@ template <typename guard_type>
     }
 }
 
+void fail_transaction_statement(auto& operation, detail::db_transaction_failure_action action) noexcept {
+    switch (action) {
+        case detail::db_transaction_failure_action::retain_lease:
+            operation.finish_active();
+            return;
+        case detail::db_transaction_failure_action::abort_lease:
+            operation.lease().abort();
+            break;
+        case detail::db_transaction_failure_action::lease_returned:
+            break;
+    }
+    operation.finish_failed();
+}
+
 }  // namespace
 
 db_transaction::lease_type::lease_type(detail::db_pool_ref_type client, std::size_t slot, operation_options options) noexcept :
@@ -113,7 +127,7 @@ db_driver db_transaction::query_driver() const {
 // own uncommitted writes, which must neither be published nor be replaced by
 // rows cached outside the transaction.
 detail::db_query_backend db_transaction::query_backend(const lease_type& lease) const {
-    return detail::db_query_backend{lease.client_, lease.slot_, io_metrics_};
+    return detail::db_query_backend{lease.client_, io_metrics_};
 }
 
 task<db_rows> db_transaction::query_task(const db_query& query, operation_options options) {
@@ -137,24 +151,15 @@ task<detail::db_query_result<with_count>> db_transaction::query_plan_prepared(de
     operation_guard_type operation(std::move(pending));
     operation.start();
     auto linked = admit_db_operation(operation, std::move(options), request_stop);
-    auto& lease_value = operation.lease();
-    bool backend_failed = false;
-    bool lease_kept = false;
-    backend.backend_failed_ = &backend_failed;
-    backend.keep_on_command_failure_ = !lease_value.savepoints_.empty();
-    backend.lease_kept_ = &lease_kept;
+    const auto& lease_value = operation.lease();
+    const auto recovery = lease_value.savepoints_.empty() ? detail::db_transaction_recovery::retire_lease : detail::db_transaction_recovery::recover_at_savepoint;
+    detail::db_transaction_statement transaction{lease_value.slot_, recovery};
     try {
-        auto result_value = co_await detail::execute_db_query_plan<with_count>(std::move(plan), backend, linked.options());
+        auto result_value = co_await detail::execute_db_query_plan<with_count>(std::move(plan), backend, linked.options(), &transaction);
         operation.finish_active();
         co_return result_value;
     } catch (...) {
-        // SQL failures retire the lease in the backend unless a savepoint kept it open.
-        // Deadline failures outside the backend must retire it here while owned.
-        if (backend_failed && lease_kept) {
-            operation.finish_active();
-        } else if (!backend_failed) {
-            lease_value.abort();
-        }
+        fail_transaction_statement(operation, transaction.on_failure_);
         throw;
     }
 }
@@ -212,15 +217,15 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
     operation.start();
     auto linked = admit_db_operation(operation, std::move(options), request_stop);
     auto& lease_value = operation.lease();
-    const bool keep_on_failure = !lease_value.savepoints_.empty();
-    bool lease_kept = true;
+    const auto recovery = lease_value.savepoints_.empty() ? detail::db_transaction_recovery::retire_lease : detail::db_transaction_recovery::recover_at_savepoint;
+    detail::db_transaction_statement transaction{lease_value.slot_, recovery, detail::db_transaction_failure_action::retain_lease};
     try {
         if constexpr (exec_statement) {
             auto driver = db_driver::unspecified;
             std::optional<operation_options> savepoint_budget;
             if (sp_op != savepoint_op::none) {
                 driver = detail::db_pool_driver(lease_value.client_);
-                if (driver == db_driver::mariadb && (sp_op == savepoint_op::create || keep_on_failure)) {
+                if (driver == db_driver::mariadb && (sp_op == savepoint_op::create || recovery == detail::db_transaction_recovery::recover_at_savepoint)) {
                     if (std::ranges::any_of(savepoint_name, [](unsigned char ch) {
                         return ch >= 0x80;
                     })) {
@@ -229,29 +234,23 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
                         key_params.emplace_back(std::string_view(savepoint_name));
                         savepoint_budget.emplace(detail::db_remaining_options(linked.options(), deadline));
                         const auto keys = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-                            return client.query_on_transaction_slot(lease_value.slot_, std::string(maria_savepoint_key_sql), std::move(key_params), *savepoint_budget, keep_on_failure, &lease_kept);
+                            return client.query_on_transaction_slot(transaction, std::string(maria_savepoint_key_sql), std::move(key_params), *savepoint_budget);
                         });
-                        try {
-                            const auto key = detail::db_result_access::single_field(keys).value();
-                            if (!key) {
-                                throw conversion_error(conversion_error::code_type::unexpected_null, "database savepoint sort key is NULL");
-                            }
-                            savepoint_name.assign(*key);
-                            if (savepoint_budget->stop_token_.stop_requested()) {
-                                throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
-                            }
-                            if (deadline.expired()) {
-                                throw db_error(backend_error_code::timeout, driver, "database operation timed out");
-                            }
-                            savepoint_budget->timeout_ = deadline.timeout();
-                        } catch (...) {
-                            lease_kept = false;
-                            lease_value.abort();
-                            throw;
+                        const auto key = detail::db_result_access::single_field(keys).value();
+                        if (!key) {
+                            throw conversion_error(conversion_error::code_type::unexpected_null, "database savepoint sort key is NULL");
                         }
-                        // The lookup succeeded. Until the next statement starts,
-                        // a failure creating its task still leaves this lease owned.
-                        lease_kept = true;
+                        savepoint_name.assign(*key);
+                        if (savepoint_budget->stop_token_.stop_requested()) {
+                            throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
+                        }
+                        if (deadline.expired()) {
+                            throw db_error(backend_error_code::timeout, driver, "database operation timed out");
+                        }
+                        savepoint_budget->timeout_ = deadline.timeout();
+                        // The lookup did not change the transaction; failure to
+                        // start the next statement can still leave the lease active.
+                        transaction.on_failure_ = detail::db_transaction_failure_action::retain_lease;
                     } else {
                         for (char& ch : savepoint_name) {
                             if (ch >= 'a' && ch <= 'z') {
@@ -262,15 +261,10 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
                 }
             }
             auto result_value = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-                return client.execute_on_transaction_slot(lease_value.slot_, std::move(sql), std::move(params), savepoint_budget ? *savepoint_budget : linked.options(), keep_on_failure, &lease_kept);
+                return client.execute_on_transaction_slot(transaction, std::move(sql), std::move(params), savepoint_budget ? *savepoint_budget : linked.options());
             });
             if (sp_op != savepoint_op::none) {
-                try {
-                    apply_savepoint_transition(lease_value.savepoints_, std::move(savepoint_name), sp_op, driver);
-                } catch (...) {
-                    lease_value.abort();
-                    throw;
-                }
+                apply_savepoint_transition(lease_value.savepoints_, std::move(savepoint_name), sp_op, driver);
             }
             operation.finish_active();
             if constexpr (!std::is_void_v<result_type>) {
@@ -280,20 +274,15 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
             }
         } else {
             auto rows = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-                return client.query_on_transaction_slot(lease_value.slot_, std::move(sql), std::move(params), linked.options(), keep_on_failure, &lease_kept);
+                return client.query_on_transaction_slot(transaction, std::move(sql), std::move(params), linked.options());
             });
             if constexpr (std::is_same_v<result_type, bool>) {
-                try {
-                    const auto result = detail::db_result_access::single_field(rows).template as<bool>();
-                    if (!result) {
-                        throw conversion_error(conversion_error::code_type::unexpected_null, "database boolean scalar is NULL");
-                    }
-                    operation.finish_active();
-                    co_return *result;
-                } catch (...) {
-                    lease_value.abort();
-                    throw;
+                const auto result = detail::db_result_access::single_field(rows).template as<bool>();
+                if (!result) {
+                    throw conversion_error(conversion_error::code_type::unexpected_null, "database boolean scalar is NULL");
                 }
+                operation.finish_active();
+                co_return *result;
             } else {
                 operation.finish_active();
                 if constexpr (!std::is_void_v<result_type>) {
@@ -304,9 +293,7 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
             }
         }
     } catch (...) {
-        if (lease_kept) {
-            operation.finish_active();
-        }
+        fail_transaction_statement(operation, transaction.on_failure_);
         throw;
     }
 }
