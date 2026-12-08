@@ -198,6 +198,9 @@ TEST(Ruvia, db_entity_numeric_set_accepts_representable_boundaries_and_scalar_wr
     value.set<"real_values">(std::vector<std::int64_t>({-7, 9}));
     EXPECT_EQ(value.get<"real_values">()[0], -7.0F);
     EXPECT_EQ(value.get<"real_values">()[1], 9.0F);
+    const auto json = ruvia::to_json(value);
+    EXPECT_NE(json.find(R"("real_value":null)"), std::string::npos);
+    EXPECT_NE(json.find(R"("real_values":[-7,9])"), std::string::npos);
 }
 
 TEST(Ruvia, db_entity_set_owns_nested_values_and_supports_reset) {
@@ -2332,6 +2335,9 @@ TEST(Ruvia, orm_rich_types_json_serialization_transactional_patch_and_field_comp
     EXPECT_NE(json_out.find(R"("department":{"id":7,"title":"Platform"})"), std::string_view::npos);
     EXPECT_NE(json_out.find(R"("balance":"12345.67")"), std::string_view::npos);
     EXPECT_NE(json_out.find(R"("avatar":"AQL/")"), std::string_view::npos);
+    EXPECT_NE(json_out.find(R"("id":"018f3b5c-7d8e-7000-8000-aabbccddeeff")"), std::string::npos);
+    EXPECT_NE(json_out.find(R"("joined_on":"2026-05-19")"), std::string::npos);
+    EXPECT_NE(json_out.find(R"("updated_at":"2026-05-19T12:00:00.000500Z")"), std::string::npos);
 
     ruvia::entity_rows<surface_account_summary> summaries;
     surface_account_summary sum;

@@ -25,7 +25,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/checked_integer.h"
-#include "ruvia/decimal_text.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/json_value.h"
@@ -996,32 +995,6 @@ void append_entity_json_scalar_or_array(std::string& output, const value_type& v
         append_json_string(output, value);
     } else if constexpr (std::is_same_v<value_type, bytes>) {
         append_model_binary(output, value.view(), binary_encoding);
-    } else if constexpr (std::is_same_v<value_type, bool>) {
-        output.append(value ? "true" : "false");
-    } else if constexpr (is_model_integer<value_type>) {
-        append_decimal(output, value);
-    } else if constexpr (is_model_floating<value_type>) {
-        if (!std::isfinite(value)) {
-            output.append("null");
-            return;
-        }
-        append_number(output, value, "JSON number cannot be formatted");
-    } else if constexpr (is_ruvia_uuid<value_type> || is_ruvia_decimal<value_type>) {
-        output.push_back('"');
-        value.append_to(output);
-        output.push_back('"');
-    } else if constexpr (is_chrono_timestamp<value_type>) {
-        output.push_back('"');
-        append_rfc3339(output, value);
-        output.push_back('"');
-    } else if constexpr (is_civil_date<value_type>) {
-        output.push_back('"');
-        append_civil_date(output, value);
-        output.push_back('"');
-    } else if constexpr (is_ruvia_enum<value_type>) {
-        append_json_string(output, require_enum_name(value));
-    } else if constexpr (is_ruvia_string<value_type>) {
-        append_json_string(output, value.view());
     } else if constexpr (is_ruvia_json_value<value_type> || is_ruvia_json_object<value_type>) {
         output.append(value.view());
     } else if constexpr (is_optional<value_type>::value) {
@@ -1039,14 +1012,14 @@ void append_entity_json_scalar_or_array(std::string& output, const value_type& v
             }
             first = false;
             if constexpr (std::is_same_v<typename is_std_vector<value_type>::value_type, bool>) {
-                output.append(static_cast<bool>(item) ? "true" : "false");
+                append_json_scalar(output, static_cast<bool>(item));
             } else {
                 append_entity_json_scalar_or_array(output, item, binary_encoding);
             }
         }
         output.push_back(']');
     } else {
-        static_assert(always_false<value_type>, "unsupported entity JSON column type");
+        append_json_scalar(output, value);
     }
 }
 

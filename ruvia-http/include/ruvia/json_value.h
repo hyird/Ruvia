@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -449,6 +450,74 @@ private:
     std::string overflow_;
     bool spilled_{false};
 };
+
+template <bool stringify_i64 = false, bool decimal_num = false, typename output_type, typename value_type>
+void append_json_scalar(output_type& output, const value_type& value) {
+    using t_type = std::remove_cvref_t<value_type>;
+    if constexpr (std::same_as<t_type, bool>) {
+        output.append(value ? std::string_view("true") : std::string_view("false"));
+    } else if constexpr (is_model_integer<t_type>) {
+        if constexpr (stringify_i64) {
+            output.push_back('"');
+        }
+        if constexpr (requires { output.append_integer(value); }) {
+            output.append_integer(value);
+        } else {
+            append_decimal(output, value);
+        }
+        if constexpr (stringify_i64) {
+            output.push_back('"');
+        }
+    } else if constexpr (is_model_floating<t_type>) {
+        if (!std::isfinite(value)) {
+            output.append(std::string_view("null"));
+            return;
+        }
+        constexpr const char* error = "JSON number cannot be formatted";
+        if constexpr (requires { output.append_floating(value, error); }) {
+            output.append_floating(value, error);
+        } else {
+            append_number(output, value, error);
+        }
+    } else if constexpr (is_ruvia_uuid<t_type>) {
+        std::array<char, uuid::text_size + 2> token;
+        token.front() = '"';
+        (void)value.format_to(std::span<char, uuid::text_size>(token.data() + 1, uuid::text_size));
+        token.back() = '"';
+        output.append(token.data(), token.size());
+    } else if constexpr (is_ruvia_decimal<t_type>) {
+        constexpr std::size_t quote_width = decimal_num ? 0 : 1;
+        constexpr auto max_size = decimal_format_access::text_size;
+        std::array<char, max_size + 2 * quote_width> token;
+        const auto formatted = decimal_format_access::format_to(value, std::span<char, max_size>(token.data() + quote_width, max_size));
+        if constexpr (decimal_num) {
+            output.append(formatted);
+        } else {
+            char* const start = token.data() + max_size - formatted.size();
+            *start = '"';
+            token.back() = '"';
+            output.append(start, formatted.size() + 2);
+        }
+    } else if constexpr (is_chrono_timestamp<t_type>) {
+        std::array<char, rfc3339_utc_max_size + 2> token;
+        const auto formatted = format_model_timestamp(value, std::span<char, rfc3339_utc_max_size>(token.data() + 1, rfc3339_utc_max_size));
+        token.front() = '"';
+        token[formatted.size() + 1] = '"';
+        output.append(token.data(), formatted.size() + 2);
+    } else if constexpr (is_civil_date<t_type>) {
+        std::array<char, civil_date_wire_size + 2> token;
+        token.front() = '"';
+        format_model_civil_date(value, std::span<char, civil_date_wire_size>(token.data() + 1, civil_date_wire_size));
+        token.back() = '"';
+        output.append(token.data(), token.size());
+    } else if constexpr (is_ruvia_enum<t_type>) {
+        append_json_string(output, require_enum_name(value));
+    } else if constexpr (is_ruvia_string<t_type>) {
+        append_json_string(output, value.view());
+    } else {
+        static_assert(always_false<t_type>, "unsupported JSON scalar type");
+    }
+}
 
 [[nodiscard]] inline std::optional<std::string_view> consume_json_view_token(std::string_view& input, std::size_t depth, bool require_object, json_parse_budget& budget) {
     auto remaining = input;

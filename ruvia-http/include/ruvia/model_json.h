@@ -1,13 +1,11 @@
 #pragma once
 
 #include <array>
-#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,7 +15,6 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/decimal_text.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/json_value.h"
@@ -223,73 +220,12 @@ void append_json_map(output_type& output, const map_type& value) {
 template <typename value_type, bytes_encoding bin_encoding, bool stringify_i64, bool decimal_num, typename output_type>
 void append_json_value(output_type& output, const value_type& value) {
     using t_type = std::remove_cvref_t<value_type>;
-    if constexpr (std::is_same_v<t_type, bool>) {
-        output.append(value ? std::string_view("true") : std::string_view("false"));
-    } else if constexpr (is_model_integer<t_type>) {
-        if constexpr (stringify_i64) {
-            output.push_back('"');
-            if constexpr (requires { output.append_integer(value); }) {
-                output.append_integer(value);
-            } else {
-                append_decimal(output, value);
-            }
-            output.push_back('"');
-        } else if constexpr (requires { output.append_integer(value); }) {
-            output.append_integer(value);
-        } else {
-            append_decimal(output, value);
-        }
-    } else if constexpr (is_model_floating<t_type>) {
-        if (!std::isfinite(value)) {
-            output.append(std::string_view("null"));
-            return;
-        }
-        if constexpr (requires { output.append_floating(value, ""); }) {
-            output.append_floating(value, "JSON number cannot be formatted");
-        } else {
-            append_number(output, value, "JSON number cannot be formatted");
-        }
-    } else if constexpr (is_ruvia_bytes<t_type>) {
+    if constexpr (is_ruvia_bytes<t_type>) {
         if constexpr (std::same_as<output_type, std::string>) {
             append_model_binary(output, value.view(), bin_encoding);
         } else {
             output.append_binary(value.view(), bin_encoding);
         }
-    } else if constexpr (is_ruvia_uuid<t_type>) {
-        std::array<char, uuid::text_size + 2> token;
-        token.front() = '"';
-        (void)value.format_to(std::span<char, uuid::text_size>(token.data() + 1, uuid::text_size));
-        token.back() = '"';
-        output.append(token.data(), token.size());
-    } else if constexpr (is_ruvia_decimal<t_type>) {
-        constexpr std::size_t quote_width = decimal_num ? 0 : 1;
-        constexpr auto max_size = decimal_format_access::text_size;
-        std::array<char, max_size + 2 * quote_width> token;
-        const auto formatted = decimal_format_access::format_to(value, std::span<char, max_size>(token.data() + quote_width, max_size));
-        if constexpr (decimal_num) {
-            output.append(formatted);
-        } else {
-            char* const start = token.data() + max_size - formatted.size();
-            *start = '"';
-            token.back() = '"';
-            output.append(start, formatted.size() + 2);
-        }
-    } else if constexpr (is_chrono_timestamp<t_type>) {
-        std::array<char, rfc3339_utc_max_size + 2> token;
-        const auto formatted = format_model_timestamp(value, std::span<char, rfc3339_utc_max_size>(token.data() + 1, rfc3339_utc_max_size));
-        token.front() = '"';
-        token[formatted.size() + 1] = '"';
-        output.append(token.data(), formatted.size() + 2);
-    } else if constexpr (is_civil_date<t_type>) {
-        std::array<char, civil_date_wire_size + 2> token;
-        token.front() = '"';
-        format_model_civil_date(value, std::span<char, civil_date_wire_size>(token.data() + 1, civil_date_wire_size));
-        token.back() = '"';
-        output.append(token.data(), token.size());
-    } else if constexpr (is_ruvia_enum<t_type>) {
-        append_json_string(output, require_enum_name(value));
-    } else if constexpr (is_ruvia_string<t_type>) {
-        append_json_string(output, value.view());
     } else if constexpr (is_model<t_type>) {
         model_json_access::append(output, value);
     } else if constexpr (is_tagged_variant<t_type>) {
@@ -301,7 +237,7 @@ void append_json_value(output_type& output, const value_type& value) {
     } else if constexpr (is_ruvia_map<t_type>) {
         append_json_map(output, value);
     } else {
-        static_assert(always_false<t_type>, "JSON output must use Ruvia model types");
+        append_json_scalar<stringify_i64, decimal_num>(output, value);
     }
 }
 
