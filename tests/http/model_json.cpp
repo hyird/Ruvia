@@ -247,6 +247,14 @@ TEST(Ruvia, model_json_member_keys_escape_controls_and_keep_utf8) {
     EXPECT_TRUE(reparsed == value);
 }
 
+TEST(Ruvia, json_member_key_rejection_restores_output_after_escaping_prefix) {
+    std::string invalid_name(65, 'a');
+    invalid_name += "\t\xE2\x82";
+    std::string output = R"({"saved":1)";
+    EXPECT_FALSE(ruvia::append_json_member_key(output, invalid_name));
+    EXPECT_EQ(output, R"({"saved":1)");
+}
+
 TEST(Ruvia, model_json_codec_rejects_nested_wrong_null_and_duplicate_fields) {
     EXPECT_FALSE(ruvia::parse_json<codec_root_types>(R"({"child":{"name":null,"values":[]},"flag":true})").has_value());
     EXPECT_FALSE(ruvia::parse_json<codec_root_types>(R"({"child":{"name":"x","values":[1]},"flag":true})").has_value());

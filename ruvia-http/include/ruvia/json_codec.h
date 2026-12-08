@@ -85,21 +85,21 @@ void skip_json_whitespace(std::string_view& input) noexcept;
 
 namespace detail {
 
-template <typename escape_type, typename replace_type>
-constexpr void visit_json_string_escapes(std::string_view value, const escape_type& escape, const replace_type& replace) {
+template <typename escape_type, typename malformed_type>
+constexpr bool visit_json_string_escapes(std::string_view value, const escape_type& escape, const malformed_type& on_malformed) {
     std::size_t i = 0;
     while (i < value.size()) {
         if (!std::is_constant_evaluated()) {
             i = find_json_string_token_byte(value, i);
             if (i == std::string_view::npos) {
-                return;
+                break;
             }
         }
         const auto byte = static_cast<unsigned char>(value[i]);
         if (byte >= 0x80) {
             const auto sequence = ::ruvia::scan_utf8_sequence(value, i);
-            if (!sequence.well_formed_) {
-                replace(i, sequence.length_);
+            if (!sequence.well_formed_ && !on_malformed(i, sequence.length_)) {
+                return false;
             }
             i += sequence.length_;
             continue;
@@ -109,6 +109,7 @@ constexpr void visit_json_string_escapes(std::string_view value, const escape_ty
         }
         ++i;
     }
+    return true;
 }
 
 }  // namespace detail
@@ -118,10 +119,11 @@ constexpr void visit_json_string_escapes(std::string_view value, const escape_ty
 // maximal ill-formed UTF-8 subpart (Unicode 3.9 D93b).
 [[nodiscard]] constexpr std::size_t json_encoded_string_size(std::string_view value) noexcept {
     std::size_t size = value.size() + 2;
-    detail::visit_json_string_escapes(value, [&size](std::size_t, unsigned char byte) noexcept {
+    (void)detail::visit_json_string_escapes(value, [&size](std::size_t, unsigned char byte) noexcept {
         size += json_escaped_byte_size(byte) - 1;
     }, [&size](std::size_t, std::size_t width) noexcept {
         size = size - width + 3;
+        return true;
     });
     return size;
 }
@@ -158,38 +160,60 @@ constexpr void append_json_escape(output_type& output, unsigned char byte) {
     }
 }
 
-// Escapes and appends a JSON string (RFC 8259 §7-8), substituting U+FFFD for
-// each maximal ill-formed UTF-8 subpart (Unicode 3.9 D93b).
-template <typename string_t_type>
-inline void append_json_string(string_t_type& output, std::string_view value) {
-    if constexpr (std::same_as<string_t_type, std::string>) {
-        if (!value.empty() && !std::less<const char*>{}(value.data(), output.data()) && std::less_equal<const char*>{}(value.data(), output.data() + output.size())) {
-            std::string staged;
-            staged.reserve(value.size() + 2);
-            append_json_string(staged, value);
-            output.append(staged);
-            return;
-        }
-    }
-    constexpr std::string_view replacement_character = "\xEF\xBF\xBD";
+namespace detail {
+
+enum class json_invalid_utf8 : bool {
+    replace,
+    reject,
+};
+
+template <json_invalid_utf8 invalid_utf8, typename output_type>
+constexpr bool append_quoted_json_string(output_type& output, std::string_view value) {
     output.push_back('"');
     std::size_t chunk_begin = 0;
     const auto append_unchanged = [&output, value, &chunk_begin](std::size_t i) {
         if (i > chunk_begin) {
-            output.append(value.data() + chunk_begin, i - chunk_begin);
+            output.append(value.substr(chunk_begin, i - chunk_begin));
         }
     };
-    detail::visit_json_string_escapes(value, [&](std::size_t i, unsigned char byte) {
+    const bool complete = visit_json_string_escapes(value, [&](std::size_t i, unsigned char byte) {
         append_unchanged(i);
         append_json_escape(output, byte);
         chunk_begin = i + 1;
     }, [&](std::size_t i, std::size_t width) {
-        append_unchanged(i);
-        output.append(replacement_character.data(), replacement_character.size());
-        chunk_begin = i + width;
+        if constexpr (invalid_utf8 == json_invalid_utf8::reject) {
+            return false;
+        } else {
+            append_unchanged(i);
+            output.append(std::string_view("\xEF\xBF\xBD"));
+            chunk_begin = i + width;
+            return true;
+        }
     });
+    if (!complete) {
+        return false;
+    }
     append_unchanged(value.size());
     output.push_back('"');
+    return true;
+}
+
+}  // namespace detail
+
+// Escapes and appends a JSON string (RFC 8259 §7-8), substituting U+FFFD for
+// each maximal ill-formed UTF-8 subpart (Unicode 3.9 D93b).
+template <typename output_type>
+inline void append_json_string(output_type& output, std::string_view value) {
+    if constexpr (std::same_as<output_type, std::string>) {
+        if (!value.empty() && detail::address_within_closed_range(value.data(), output.data(), output.size())) {
+            std::string staged;
+            staged.reserve(value.size() + 2);
+            (void)detail::append_quoted_json_string<detail::json_invalid_utf8::replace>(staged, value);
+            output.append(staged);
+            return;
+        }
+    }
+    (void)detail::append_quoted_json_string<detail::json_invalid_utf8::replace>(output, value);
 }
 
 namespace detail {
@@ -203,58 +227,13 @@ template <typename output_type>
             return std::size_t{0};
         }
     }();
-    const auto fail = [&]() constexpr {
+    output.push_back(',');
+    if (!append_quoted_json_string<json_invalid_utf8::reject>(output, name)) {
         if constexpr (requires { output.resize(initial_size); }) {
             output.resize(initial_size);
         }
         return false;
-    };
-    output.push_back(',');
-    output.push_back('"');
-    if (!std::is_constant_evaluated()) {
-        std::size_t chunk_begin = 0;
-        std::size_t i = 0;
-        while ((i = find_json_string_token_byte(name, i)) != std::string_view::npos) {
-            const auto byte = static_cast<unsigned char>(name[i]);
-            if (byte >= 0x80) {
-                const auto sequence = ::ruvia::scan_utf8_sequence(name, i);
-                if (!sequence.well_formed_) {
-                    return fail();
-                }
-                i += sequence.length_;
-                continue;
-            }
-            if (i > chunk_begin) {
-                output.append(name.substr(chunk_begin, i - chunk_begin));
-            }
-            append_json_escape(output, byte);
-            chunk_begin = i + 1;
-            ++i;
-        }
-        if (chunk_begin < name.size()) {
-            output.append(name.substr(chunk_begin));
-        }
-    } else {
-        for (std::size_t i = 0; i < name.size();) {
-            const auto byte = static_cast<unsigned char>(name[i]);
-            if (byte >= 0x80) {
-                const auto sequence = ::ruvia::scan_utf8_sequence(name, i);
-                if (!sequence.well_formed_) {
-                    return fail();
-                }
-                output.append(name.substr(i, sequence.length_));
-                i += sequence.length_;
-                continue;
-            }
-            if (json_byte_needs_escape(byte)) {
-                append_json_escape(output, byte);
-            } else {
-                output.push_back(name[i]);
-            }
-            ++i;
-        }
     }
-    output.push_back('"');
     output.push_back(':');
     return true;
 }
