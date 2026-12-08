@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string_view>
 
@@ -55,6 +56,12 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
     return index == 0 ? http_field_kind_count : index - 1;
 }
 
+// Only known kinds have a bit. Skipping `other` leaves all 32 slots usable.
+[[nodiscard]] inline constexpr std::uint32_t http_field_kind_known_bit(http_field_kind kind) noexcept {
+    static_assert(http_field_kind_count - 1 <= std::numeric_limits<std::uint32_t>::digits);
+    return std::uint32_t{1} << http_field_kind_known_slot(kind);
+}
+
 [[nodiscard]] inline constexpr std::uint32_t singleton_request_header_bit(http_field_kind kind) noexcept {
     switch (kind) {
         case http_field_kind::access_control_request_method:
@@ -68,7 +75,7 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::sec_websocket_key:
         case http_field_kind::sec_websocket_version:
         case http_field_kind::user_agent:
-            return 1U << static_cast<std::uint32_t>(kind);
+            return http_field_kind_known_bit(kind);
         case http_field_kind::other:
         case http_field_kind::accept:
         case http_field_kind::accept_encoding:

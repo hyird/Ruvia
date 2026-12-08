@@ -42,17 +42,17 @@ constexpr std::uintptr_t fallback_route_scope = 2;
     return key;
 }
 
-[[nodiscard]] std::uint64_t load_little_endian(const unsigned char* bytes, std::size_t size) noexcept {
+[[nodiscard]] std::uint64_t load_little_endian(std::span<const std::byte> bytes) noexcept {
     if constexpr (std::endian::native == std::endian::little) {
-        if (size == 8) {
+        if (bytes.size() == 8) {
             std::uint64_t value = 0;
-            std::memcpy(&value, bytes, 8);
+            std::memcpy(&value, bytes.data(), 8);
             return value;
         }
     }
     std::uint64_t value = 0;
-    for (std::size_t index = 0; index < size; ++index) {
-        value |= std::uint64_t{bytes[index]} << (8 * index);
+    for (std::size_t index = 0; index < bytes.size(); ++index) {
+        value |= std::to_integer<std::uint64_t>(bytes[index]) << (8 * index);
     }
     return value;
 }
@@ -99,13 +99,13 @@ struct siphash_state final {
     };
     state.compress(static_cast<std::uint64_t>(scope.route_));
     state.compress(static_cast<std::uint64_t>(scope.rule_));
-    const auto* const key_bytes = reinterpret_cast<const unsigned char*>(key.data());
+    const auto key_bytes = std::as_bytes(std::span(key));
     const auto whole_words = key.size() - key.size() % 8;
     for (std::size_t offset = 0; offset < whole_words; offset += 8) {
-        state.compress(load_little_endian(key_bytes + offset, 8));
+        state.compress(load_little_endian(key_bytes.subspan(offset, 8)));
     }
     const auto total_size = 16U + key.size();
-    state.compress((static_cast<std::uint64_t>(total_size) << 56) | load_little_endian(key_bytes + whole_words, key.size() - whole_words));
+    state.compress((static_cast<std::uint64_t>(total_size) << 56) | load_little_endian(key_bytes.subspan(whole_words)));
     state.v2_ ^= 0xff;
     state.round();
     state.round();

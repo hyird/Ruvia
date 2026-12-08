@@ -166,10 +166,7 @@ public:
 
 private:
     class storage_type;
-    struct storage_deleter_type final {
-        void operator()(storage_type* storage) const noexcept;
-    };
-    using storage_owner_type = std::unique_ptr<storage_type, storage_deleter_type>;
+    using storage_owner_type = std::unique_ptr<storage_type>;
 
     [[nodiscard]] static storage_owner_type make_storage(event_loop loop, const db_config& config, const db_migrator_options& options);
 

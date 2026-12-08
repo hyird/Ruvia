@@ -22,6 +22,7 @@
 #include "http_message_access.h"
 #include "http_message_framing_fields.h"
 #include "ruvia/http_client_response_head.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_protocol.h"
@@ -105,34 +106,6 @@ void http3_connection::impl::report_unprocessed(std::int64_t stream_id, stream_s
         stream.pending_bytes_ = 0;
         publish_action(stream_id, http3_transport_action::reset_stream, http3_error_code::request_cancelled, http3_transport_action_origin::local);
     }
-}
-
-bool http3_connection::impl::validate_received_response_trailers(stream_state& stream, std::vector<http_header>& fields) {
-    if (!stream.received_head_ || !stream.remote_content_.length_complete()) {
-        return false;
-    }
-    auto budget = http_trailer_section_budget();
-    for (const auto& field : fields) {
-        if (!detail::is_valid_binary_field_name(field.name()) || !is_valid_http_header_value(field.value()) || detail::is_forbidden_http_binary_response_field(field.name()) || !budget.add_field(field.name(), field.value())) {
-            return false;
-        }
-    }
-    std::erase_if(fields, [](const http_header& field) {
-        return is_forbidden_http_response_trailer_field_name(field.name());
-    });
-    return true;
-}
-
-bool http3_connection::impl::validate_received_request_trailers(stream_state& stream, const std::vector<http_header>& fields) noexcept {
-    if (!stream.received_head_ || stream.is_connect_request() || fields.size() > max_http_header_fields) {
-        return false;
-    }
-    for (const auto& field : fields) {
-        if (!detail::is_valid_binary_field_name(field.name()) || !is_valid_http_header_value(field.value()) || detail::is_forbidden_http_binary_connection_field(field.name())) {
-            return false;
-        }
-    }
-    return true;
 }
 
 bool http3_connection::impl::publish_received_response_head(std::int64_t stream_id, stream_state& stream, std::vector<http_header>& fields, std::optional<http_received_status> status, bool status_invalid, bool stream_ended) {
@@ -269,9 +242,15 @@ int http3_connection::impl::begin_section(impl& self, nghttp3_conn* connection, 
             stream.building_request_storage_.reserve(256);
         } else {
             stream.building_fields_.emplace();
-            stream.building_fields_->reserve(trailers ? 4 : 16);
+            if (!trailers) {
+                stream.building_fields_->reserve(16);
+            }
         }
         stream.building_trailers_ = trailers;
+        if (trailers) {
+            stream.building_trailers_invalid_ = false;
+            stream.building_trailer_budget_ = http_trailer_section_budget();
+        }
         stream.building_status_.reset();
         stream.building_status_invalid_ = false;
         ++self.active_header_blocks_;
@@ -316,7 +295,22 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
         }
     }
     return callback_guard(self, [&] {
-        if (!stream->building_trailers_ && self.role_ == http_connection_role::client && field_index == 0) {
+        if (stream->building_trailers_) {
+            if (!stream->building_trailers_invalid_) {
+                switch (detail::classify_received_binary_trailer(stream->building_trailer_budget_, self.role_, name_view, value_view)) {
+                    case detail::binary_trailer_field_disposition::retain:
+                        stream->building_fields_->emplace_back(name_view, value_view);
+                        break;
+                    case detail::binary_trailer_field_disposition::discard:
+                        break;
+                    case detail::binary_trailer_field_disposition::reject:
+                        stream->building_trailers_invalid_ = true;
+                        break;
+                }
+            }
+            return;
+        }
+        if (self.role_ == http_connection_role::client && field_index == 0) {
             if (name_view != ":status") {
                 stream->building_status_invalid_ = true;
                 return;
@@ -345,30 +339,6 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
         }
         stream->building_fields_->emplace_back(name_view, value_view);
     });
-}
-
-void http3_connection::impl::receive_section(std::int64_t stream_id, stream_state& stream, std::vector<http_header> fields, std::optional<http_received_status> status, bool status_invalid, bool trailers, bool stream_ended) {
-    if (stream.read_aborted_) {
-        return;
-    }
-    if (role_ == http_connection_role::client) {
-        const bool valid = trailers ? validate_received_response_trailers(stream, fields) : publish_received_response_head(stream_id, stream, fields, status, status_invalid, stream_ended);
-        if (!valid) {
-            reject_received_message(stream_id, stream);
-        } else {
-            ++received_stream_progress_;
-            if (trailers) {
-                stream.received_trailers_ = std::move(fields);
-            }
-        }
-        return;
-    }
-    if (!validate_received_request_trailers(stream, fields)) {
-        reject_received_message(stream_id, stream);
-        return;
-    }
-    ++received_stream_progress_;
-    stream.received_trailers_ = std::move(fields);
 }
 
 void http3_connection::impl::receive_request_head_section(std::int64_t stream_id, stream_state& stream, std::string storage, std::vector<http3_request_head::field_slice> slices, bool stream_ended) {
@@ -413,9 +383,22 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
         auto fields = std::move(*stream->building_fields_);
         const auto status = stream->building_status_;
         const bool status_invalid = stream->building_status_invalid_;
+        const bool trailers_invalid = stream->building_trailers_invalid_;
         const bool trailers = stream->building_trailers_;
         self.abandon_header_block(*stream);
-        self.receive_section(stream_id, *stream, std::move(fields), status, status_invalid, trailers, fin != 0);
+        if (trailers) {
+            // A failed CONNECT can have a normal response body; the successful
+            // tunnel and the CONNECT request itself cannot carry trailers.
+            if (trailers_invalid || !stream->received_head_ || stream->tunnel_active_ || (self.role_ == http_connection_role::client && !stream->remote_content_.length_complete())) {
+                self.reject_received_message(stream_id, *stream);
+                return;
+            }
+            stream->received_trailers_ = std::move(fields);
+        } else if (!self.publish_received_response_head(stream_id, *stream, fields, status, status_invalid, fin != 0)) {
+            self.reject_received_message(stream_id, *stream);
+            return;
+        }
+        ++self.received_stream_progress_;
     });
 }
 

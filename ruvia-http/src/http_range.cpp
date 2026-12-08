@@ -140,9 +140,30 @@ struct range_decimal final {
 
 }  // namespace
 
+http_byte_range_set::http_byte_range_set(http_byte_range_set&& other) noexcept {
+    *this = std::move(other);
+}
+
+http_byte_range_set& http_byte_range_set::operator=(http_byte_range_set&& other) noexcept {
+    if (this != &other) {
+        if (other.overflow_.empty()) {
+            std::copy_n(other.ranges_.begin(), other.count_, ranges_.begin());
+        }
+        overflow_ = std::move(other.overflow_);
+        other.overflow_.clear();
+        count_ = std::exchange(other.count_, 0);
+        ignored_ = std::exchange(other.ignored_, true);
+    }
+    return *this;
+}
+
+http_multipart_byte_range_plan::storage::storage(std::size_t segment_count) :
+    overflow_(segment_count > inline_segments ? std::make_unique<segment[]>(segment_count) : nullptr),
+    segment_count_(segment_count) {}
+
 http_multipart_byte_range_plan make_http_multipart_byte_range_plan(const http_byte_range_set& ranges, http_content_length representation_length_value, std::string_view media_type, std::string_view boundary) {
     const auto representation_length = representation_length_value.value();
-    if (ranges.ignored() || ranges.unsatisfiable() || ranges.size() < 2 || ranges.size() > http_byte_range_set::capacity || representation_length == 0 || !valid_range_media_type(media_type) || !multipart_boundary::try_parse(boundary).has_value()) {
+    if (ranges.ignored() || ranges.unsatisfiable() || ranges.size() < 2 || representation_length == 0 || !valid_range_media_type(media_type) || !multipart_boundary::try_parse(boundary).has_value()) {
         throw std::invalid_argument("invalid multipart byte-range plan input");
     }
 
@@ -159,16 +180,20 @@ http_multipart_byte_range_plan make_http_multipart_byte_range_plan(const http_by
     if (!std::in_range<std::size_t>(size.metadata_)) {
         throw std::length_error("multipart response metadata size overflows size_t");
     }
+    if (ranges.size() > ((std::numeric_limits<std::size_t>::max)() - 1) / 2) {
+        throw std::length_error("multipart response segment count overflows size_t");
+    }
 
-    http_multipart_byte_range_plan plan;
+    http_multipart_byte_range_plan plan(ranges.size() * 2 + 1);
     auto& storage = *plan.state_;
+    auto* next_segment = storage.segment_data();
     auto& metadata = storage.metadata_;
     write_multipart_range_type(storage.content_type_, boundary);
     metadata.reserve(static_cast<std::size_t>(size.metadata_));
     std::size_t metadata_offset = 0;
-    const auto record_metadata = [&storage, &metadata, &metadata_offset]() noexcept {
+    const auto record_metadata = [&next_segment, &metadata, &metadata_offset]() noexcept {
         const auto end = metadata.size();
-        storage.segments_[storage.segment_count_++] = {http_multipart_byte_range_plan::segment_kind::metadata, metadata_offset, end - metadata_offset, 0, 0};
+        *next_segment++ = {http_multipart_byte_range_plan::segment_kind::metadata, metadata_offset, end - metadata_offset, 0, 0};
         metadata_offset = end;
     };
 
@@ -177,7 +202,7 @@ http_multipart_byte_range_plan make_http_multipart_byte_range_plan(const http_by
         append_range_part_head(metadata, boundary, media_type, range, representation_length);
         record_metadata();
 
-        storage.segments_[storage.segment_count_++] = {http_multipart_byte_range_plan::segment_kind::file, 0, 0, range.offset_, range.length_};
+        *next_segment++ = {http_multipart_byte_range_plan::segment_kind::file, 0, 0, range.offset_, range.length_};
         // The trailing CRLF begins the next metadata fragment.
         metadata.append(part_end);
     }
@@ -192,11 +217,10 @@ http_multipart_byte_range_plan http_multipart_byte_range_plan::clone() const {
     if (state_ == nullptr) {
         throw std::invalid_argument("multipart response plan must contain segments");
     }
-    http_multipart_byte_range_plan copy;
+    http_multipart_byte_range_plan copy(state_->segment_count_);
     copy.state_->content_type_.assign(state_->content_type_);
     copy.state_->metadata_.assign(state_->metadata_);
-    std::ranges::copy(segments(), copy.state_->segments_.begin());
-    copy.state_->segment_count_ = state_->segment_count_;
+    std::ranges::copy(segments(), copy.state_->segment_data());
     copy.state_->content_length_ = state_->content_length_;
     return copy;
 }
@@ -540,7 +564,7 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
     range_progress_ = progress;
 }
 
-void http_byte_range_slicer::finish(std::string&) {
+void http_byte_range_slicer::finish() const {
     if (!complete()) {
         throw std::logic_error("HTTP byte-range slicer finished before all ranges completed");
     }

@@ -46,11 +46,16 @@ namespace ruvia::detail {
     return false;
 }
 
+enum class uri_component_kind : std::uint8_t { path,
+    query_or_fragment };
+enum class uri_encoded_nul : std::uint8_t { allow,
+    reject };
+
 // Validate a percent-encoded component: unreserved / sub-delims / pct-encoded,
 // plus ':' and '@', with '/' and '?' admitted only where the component allows them.
 // Under proxy_preserve_utf8, visible ASCII (excluding '#', '\\', disallowed
 // delimiters) and well-formed UTF-8 sequences are also admitted.
-[[nodiscard]] bool is_valid_uri_component(std::string_view value, bool allow_slash, bool allow_question, bool reject_encoded_nul = false, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
+[[nodiscard]] bool is_valid_uri_component(std::string_view value, uri_component_kind kind, uri_encoded_nul encoded_nul, http_request_target_policy target_policy) noexcept;
 
 // Address octets/groups in wire order; no allocation or platform IP parser.
 // IPv6 and IPvFuture literals are supplied without surrounding brackets.

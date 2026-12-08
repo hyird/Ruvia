@@ -85,15 +85,10 @@ target_link_libraries(ruvia-web
     PUBLIC
         ruvia::core
         ruvia::http
-        OpenSSL::SSL
-        OpenSSL::Crypto
     PRIVATE
-        # Public headers (client_tcp_transport.h via asio/ssl) include OpenSSL
-        # headers, so OpenSSL::SSL and OpenSSL::Crypto propagate publicly;
-        # QUIC TLS crypto targets stay private implementation details.
         ${RUVIA_WEB_DEPENDENCIES}
 )
-target_compile_definitions(ruvia-web PUBLIC ${RUVIA_OPENSSL_DEFINITIONS})
+target_compile_definitions(ruvia-web PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
 
 ruvia_install_component(ruvia-web web)
 include("${PROJECT_SOURCE_DIR}/cmake/ruvia_link_controllers.cmake")

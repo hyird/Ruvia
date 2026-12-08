@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -25,7 +26,7 @@ namespace ruvia {
 // A failed claim leaves the lane untouched; the caller supplies its domain error.
 class operation_lane_lease final {
 public:
-    explicit operation_lane_lease(bool& active) noexcept :
+    explicit operation_lane_lease(bool& active RUVIA_LIFETIMEBOUND) noexcept :
         active_(active ? nullptr : &active) {
         if (active_ != nullptr) {
             *active_ = true;
@@ -52,7 +53,7 @@ private:
     bool* active_;
 };
 
-[[nodiscard]] inline operation_lane_lease claim_operation_lane(bool& active, const char* in_progress_message) {
+[[nodiscard]] inline operation_lane_lease claim_operation_lane(bool& active RUVIA_LIFETIMEBOUND, const char* in_progress_message) {
     operation_lane_lease lease(active);
     if (!lease) {
         throw std::logic_error(in_progress_message);
@@ -109,9 +110,10 @@ template <typename start_type>
 class operation_interrupt;
 
 // Routes stop requests to the running operations of one I/O owner on its
-// worker. The owner keeps it at a stable address until those operations have
-// completed. The first stoppable operation creates the shared target; it is
-// detached on destruction, so a stop delivered later reaches no owner.
+// worker. The first operation binds the source to that worker. The owner
+// keeps the source at a stable address until all operations have completed.
+// Only stoppable operations use the shared target and running list. The
+// target is detached on destruction, so a later stop reaches no owner.
 class operation_interrupt_source final {
 public:
     operation_interrupt_source() noexcept = default;
@@ -128,6 +130,15 @@ public:
 private:
     friend class operation_interrupt;
 
+    static void require_worker(worker_id_type bound, worker_id_type current) {
+        if (bound != 0 && bound != current) {
+            throw std::logic_error("operation interrupt source belongs to another worker");
+        }
+    }
+
+    // The first caller publishes the identity before accessing worker state,
+    // so competing attempts from another worker never touch the target/list.
+    std::atomic<worker_id_type> worker_id_{0};
     std::shared_ptr<worker_cancellation_target<operation_interrupt_source>> target_;
     operation_interrupt* running_{};
 };
@@ -145,7 +156,7 @@ class operation_interrupt final {
 public:
     using interrupt_type = void (*)(void*) noexcept;
 
-    operation_interrupt(operation_interrupt_source& source RUVIA_LIFETIMEBOUND, const worker_ref& worker_value RUVIA_LIFETIMEBOUND, const operation_options& options, void* target, interrupt_type interrupt, const char* operation_name) :
+    operation_interrupt(operation_interrupt_source& source RUVIA_LIFETIMEBOUND, const worker_ref& worker_value RUVIA_LIFETIMEBOUND, const operation_options& options, void* target RUVIA_LIFETIMEBOUND, interrupt_type interrupt, const char* operation_name RUVIA_LIFETIMEBOUND) :
         source_(source),
         target_(target),
         interrupt_(interrupt),
@@ -153,19 +164,32 @@ public:
         if (!worker_value.is_current()) {
             throw std::logic_error("operation interrupt must be armed on its worker");
         }
+        const auto current = worker_value.id();
+        auto bound = source_.worker_id_.load(std::memory_order_relaxed);
+        operation_interrupt_source::require_worker(bound, current);
+        if (interrupt_ == nullptr || operation_name_ == nullptr) {
+            throw std::invalid_argument("operation interrupt requires a callback and operation name");
+        }
         if (options.stop_token_.stop_requested()) {
             throw_cause(operation_interrupt_cause::cancelled, operation_name_);
         }
-        if (options.stop_token_.stoppable() && !source_.target_) {
-            source_.target_ = make_worker_cancellation_target(source_, worker_value);
-        }
+        std::optional<std::chrono::steady_clock::time_point> deadline;
         if (options.timeout_.has_value()) {
             const auto now = std::chrono::steady_clock::now();
-            const auto deadline = options.timeout_->deadline_from(now);
-            if (deadline <= now) {
+            deadline = options.timeout_->deadline_from(now);
+            if (*deadline <= now) {
                 throw_cause(operation_interrupt_cause::timed_out, operation_name_);
             }
-            if (!timer_.schedule(worker_value, deadline, [this](worker_timer_status outcome) noexcept {
+        }
+        if (bound == 0 && !source_.worker_id_.compare_exchange_strong(bound, current, std::memory_order_relaxed)) {
+            operation_interrupt_source::require_worker(bound, current);
+        }
+        const bool stoppable = options.stop_token_.stoppable();
+        if (stoppable && !source_.target_) {
+            source_.target_ = make_worker_cancellation_target(source_, worker_value);
+        }
+        if (deadline.has_value()) {
+            if (!timer_.schedule(worker_value, *deadline, [this](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
                     fire(operation_interrupt_cause::timed_out);
                 } else if (outcome == worker_timer_status::cancelled) {
@@ -175,10 +199,10 @@ public:
                 throw_cause(operation_interrupt_cause::cancelled, operation_name_);
             }
         }
-        // Linked before arming: a stop requested meanwhile is delivered inline.
-        next_ = source_.running_;
-        source_.running_ = this;
-        if (options.stop_token_.stoppable()) {
+        if (stoppable) {
+            // Linked before arming: a stop requested meanwhile is delivered inline.
+            next_ = source_.running_;
+            source_.running_ = this;
             try {
                 cancellation_.emplace(source_.target_, id_);
                 cancellation_->arm(options.stop_token_);
@@ -197,9 +221,11 @@ public:
     operation_interrupt& operator=(const operation_interrupt&) = delete;
 
     ~operation_interrupt() {
-        // Joins a stop callback before this operation leaves the source.
-        cancellation_.reset();
-        unlink();
+        if (cancellation_.has_value()) {
+            // Joins a stop callback before this operation leaves the source.
+            cancellation_.reset();
+            unlink();
+        }
     }
 
     [[nodiscard]] bool interrupted() const noexcept {
@@ -254,8 +280,11 @@ private:
 };
 
 inline void operation_interrupt_source::cancel_operation_by_id(std::uint64_t id) noexcept {
+    if (id == 0) {
+        return;
+    }
     for (auto* running = running_; running != nullptr; running = running->next_) {
-        if (id != 0 && running->id_ == id) {
+        if (running->id_ == id) {
             running->fire(operation_interrupt_cause::cancelled);
             return;
         }

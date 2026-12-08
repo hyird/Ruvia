@@ -336,7 +336,7 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
     slot_(std::move(slot)),
     connection_lifecycle_(std::move(lifecycle)),
     connection_id_(connection_lifecycle_.connection_id()),
-    local_(to_asio_address(connection_lifecycle_.endpoints().local().address()), connection_lifecycle_.endpoints().local().port().value()),
+    local_(to_asio_udp_endpoint(connection_lifecycle_.local())),
     tls_local_address_(local_.address()),
     remote_(remote),
     path_remote_(remote),
@@ -356,7 +356,7 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
     assign_peer_address(remote_address_, remote.address());
     bind_tls_local_address(tls_.native(), tls_local_address_);
     if (const auto callback = services_.options_.tls_client_hello_; callback || tls_certificate_selection_enabled(endpoint.session_config())) {
-        client_hello_.emplace(tls_client_hello_observation{.callback_ = callback, .fields_ = {.endpoints_ = connection_lifecycle_.endpoints(), .quic_ = true, .message_ = {}}});
+        client_hello_.emplace(tls_client_hello_observation{.callback_ = callback, .fields_ = {.endpoints_ = connection_lifecycle_.endpoint_snapshot(), .quic_ = true, .message_ = {}}});
         observe_tls_client_hello(tls_.native(), *client_hello_);
     }
 

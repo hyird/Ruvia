@@ -487,6 +487,17 @@ ruvia::task<void> complete_immediately() {
     co_return;
 }
 
+ruvia::task<std::unique_ptr<int>> use_capability_after_release(
+    ruvia::worker_signal& release, test_scoped_capability& capability) {
+    co_await release.wait();
+    capability.use();
+    co_return std::make_unique<int>(42);
+}
+
+ruvia::task<void> join_operation_scope(ruvia::operation_scope& operations) {
+    co_await operations.close_and_join();
+}
+
 struct reentrant_retirement_stats final {
     bool child_spawned_{};
     bool pending_operations_at_spawn_{};
@@ -1179,19 +1190,11 @@ TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {
             operations.bind_worker(worker);
             test_scoped_capability capability(operations, expired_count);
             auto cold = capability.attach(cold_with_payload(tracked_payload(1024, 'c', &cold_resource)));
-            auto produce = [&]() -> ruvia::task<std::unique_ptr<int>> {
-                co_await release_result.wait();
-                capability.use();
-                co_return std::make_unique<int>(42);
-            };
-            children.spawn(consume(capability.attach(produce())));
+            children.spawn(consume(capability.attach(use_capability_after_release(release_result, capability))));
             EXPECT_GT(cold_resource.live_bytes(), 0U);
 
-            auto close_operations = [&]() -> ruvia::task<void> {
-                co_await operations.close_and_join();
-            };
             ruvia::task_scope closer(worker);
-            closer.spawn(close_operations());
+            closer.spawn(join_operation_scope(operations));
             EXPECT_FALSE(operations.active());
             EXPECT_TRUE(operations.has_pending_operations());
             EXPECT_EQ(cold_resource.live_bytes(), 0U);

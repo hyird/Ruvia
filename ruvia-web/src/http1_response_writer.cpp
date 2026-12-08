@@ -68,13 +68,11 @@ constexpr asio::socket_base::message_flags final_plain_tcp_send_flags = MSG_MORE
 constexpr asio::socket_base::message_flags final_plain_tcp_send_flags = 0;
 #endif
 
-// Asio's TLS write_some copies a gather sequence into this much stack
-// scratch before SSL_write, so a larger gathered frame leaves as two or
-// more records; a single buffer is passed through without that copy.
-constexpr std::size_t tls_gather_scratch_bytes = asio::detail::buffer_sequence_adapter<asio::const_buffer, std::array<asio::const_buffer, 3>>::linearisation_storage_size;
-// A frame larger than the scratch never takes coalesce_tls_frame()'s
-// head_ branch, which resets head_ and so cannot take head_ as input.
-static_assert(response_head_retained_heap_bytes < tls_gather_scratch_bytes);
+// Leave small gathers to the transport. Coalesce larger first frames that
+// still fit a single TLS record. The threshold is a local tuning choice.
+constexpr std::size_t tls_gather_coalesce_threshold = 8192;
+// The coalescing path cannot use head_ as both source and scratch.
+static_assert(response_head_retained_heap_bytes < tls_gather_coalesce_threshold);
 
 #if defined(_WIN32)
 // On Windows plain TCP a single file range longer than this leaves through an
@@ -454,7 +452,7 @@ void response_stream_sink::arm_peer_monitor() {
     if (peer_monitor_ || peer_monitor_retired_ || state_.ended() || state_.aborted() || request_body_.consumption() != http1_request_body_consumption::complete) {
         return;
     }
-    peer_monitor_.emplace(stream_, worker_, request_stop_, request_pipelined_, request_body_.pipeline_size());
+    peer_monitor_.emplace(stream_, worker_, request_stop_, request_pipelined_, request_body_.pipeline_size(), request_body_.inbound_buffers());
     try {
         peer_monitor_->start();
     } catch (...) {
@@ -644,12 +642,8 @@ task<void> response_stream_sink::write_encoded(std::string_view chunk) {
         head_held = !head_.view().empty();
         if (head_held) {
             buffers = {asio::buffer(head_.view()), asio::buffer(chunk), asio::const_buffer{}};
-            // A first frame that fits one TLS record but not Asio's
-            // gather scratch leaves as one record from tls_frame_; a
-            // smaller one already does from the scratch, and a larger
-            // one keeps the gather. Later body bytes are a lone buffer.
             const auto first_frame_bytes = head_.view().size() + chunk.size();
-            if (first_frame_bytes > tls_gather_scratch_bytes && first_frame_bytes <= server_tls_max_record_plaintext_bytes) {
+            if (first_frame_bytes > tls_gather_coalesce_threshold && first_frame_bytes <= server_tls_max_record_plaintext_bytes) {
                 coalesce_tls_frame(buffers, head_.view(), chunk, {});
             }
         }
@@ -739,7 +733,7 @@ task<void> response_stream_sink::end(std::vector<http_header> trailers) {
     state_.mark_ended();
 }
 
-task<http1_session_request_completion> dispatch_http_response_stream_route(http1_route_dispatch d, http_response_head_buffer& response_head, std::size_t head_bytes, const resolved_route& resolved, std::string_view request_bytes, protocol_byte_limit body_limit_value, std::string& pipeline_stash) {
+task<http1_session_request_completion> dispatch_http_response_stream_route(http1_route_dispatch d, http_response_head_buffer& response_head, std::size_t head_bytes, const resolved_route& resolved, std::string_view request_bytes, protocol_byte_limit body_limit_value) {
     const auto body_and_pipeline = http_body_and_pipeline(head_bytes, request_bytes);
     http_lazy_buffered_body_route_state body_state;
     const auto body_setup_failure = try_prepare_http_lazy_buffered_body_route(body_state, d, body_limit_value, body_and_pipeline);
@@ -811,7 +805,12 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
     }
     if (escaped_failure != nullptr) {
         if (!response_sink.committed()) {
-            std::rethrow_exception(escaped_failure);
+            try {
+                std::rethrow_exception(escaped_failure);
+            } catch (const inbound_buffer_limit_error&) {
+                // The peer monitor could not retain more input before commit.
+            }
+            co_return co_await complete_failed_http_route(d.scanner_entry_, escaped_failure, d.parsed_, d.routes_, d.base_route_services_, d.response_);
         }
         dispatched.emplace(response_stream_dispatch_result::make_failed_after_commit(committed_response_stream_status(response_sink), escaped_failure));
     }
@@ -844,8 +843,8 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
     if (auto* route_response = result_value.route_response()) {
         d.response_ = std::move(*route_response).take_response();
         d.scanner_entry_.touch();
-        co_return complete_successful_http_body_route(d.scanner_entry_, d.response_, d.parsed_.connection_plan(), d.request_sequence_, body_reader_value.consumption(), request_bytes.size(), pipeline_stash, [&body_reader_value, &response_sink](std::string& stash) {
-            return body_reader_value.take_pipeline(stash, response_sink.monitored_pipeline());
+        co_return complete_successful_http_body_route(d.scanner_entry_, d.response_, d.parsed_.connection_plan(), d.request_sequence_, body_reader_value.consumption(), [&] {
+            return body_reader_value.take_pipeline(request_bytes.size(), response_sink.take_monitored_pipeline());
         });
     }
 
@@ -865,11 +864,11 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
     }
     // What followed the body is the next request, in the read buffer or in
     // the reader's own over-read.
-    const auto pipeline = body_reader_value.take_pipeline(pipeline_stash, response_sink.monitored_pipeline());
-    if (!pipeline.stashed_.empty()) {
-        co_return http1_session_request_completion::make_committed_stream_pipeline_restore(connection_plan, *committed_status, pipeline.stashed_);
+    auto pipeline = body_reader_value.take_pipeline(request_bytes.size(), response_sink.take_monitored_pipeline());
+    if (pipeline.owned_input_) {
+        co_return http1_session_request_completion::make_committed_stream_pipeline_restore(connection_plan, *committed_status, std::move(*pipeline.owned_input_));
     }
-    co_return http1_session_request_completion::make_committed_stream(connection_plan, *committed_status, request_bytes.size() - pipeline.read_buffer_suffix_bytes_);
+    co_return http1_session_request_completion::make_committed_stream(connection_plan, *committed_status, pipeline.consumed_bytes_);
 }
 
 }  // namespace ruvia::detail

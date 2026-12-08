@@ -506,10 +506,7 @@ public:
 
 #if defined(_WIN32)
     std::uintptr_t prepare_thread_join() {
-        if (worker_.is_current()) {
-            throw std::logic_error("cannot join a worker runtime from its owner");
-        }
-        request_stop();
+        // await_ready() already checked join dependencies and requested stop.
         const std::lock_guard lock(mutex_);
         if (joining_ || stop_dispatching_) {
             throw std::logic_error("cannot prepare a worker thread wait while joining or dispatching its stop hooks");
@@ -532,7 +529,7 @@ public:
     }
 #endif
 
-    void join() {
+    void check_join_dependencies() const {
         if (worker_.is_current()) {
             throw std::logic_error("cannot join a worker runtime from its owner");
         }
@@ -542,14 +539,19 @@ public:
         if (detail::join_dependency<detail::worker_dispatcher>::contains(*dispatcher_)) {
             throw std::logic_error("cannot join a worker runtime while posting to it");
         }
+        const std::lock_guard lock(mutex_);
+        if (stop_dispatching_ && stop_dispatch_thread_ == std::this_thread::get_id()) {
+            throw std::logic_error("cannot join a worker runtime while dispatching its stop hooks");
+        }
+    }
+
+    void join() {
+        check_join_dependencies();
         request_stop();
         detail::runtime_thread joining_thread;
         bool drain_unstarted = false;
         {
             std::unique_lock lock(mutex_);
-            if (stop_dispatching_ && stop_dispatch_thread_ == std::this_thread::get_id()) {
-                throw std::logic_error("cannot join a worker runtime while dispatching its stop hooks");
-            }
             // Wait for an external stop dispatch before establishing an owner
             // and draining its work, even when our stop lost its transition.
             condition_.wait(lock, [this] {
@@ -725,13 +727,11 @@ bool worker_runtime::thread_join_operation::await_ready() {
     if (!caller_.is_current()) {
         throw std::logic_error("worker thread join preparation must run on its caller worker");
     }
-    if (owner_->worker().is_current()) {
-        throw std::logic_error("cannot join a worker runtime from its owner");
-    }
+    owner_->impl_->check_join_dependencies();
     owner_->request_stop();
     const std::lock_guard lock(owner_->impl_->mutex_);
-    if (owner_->impl_->joining_ || (owner_->impl_->stop_dispatching_ && owner_->impl_->stop_dispatch_thread_ == std::this_thread::get_id())) {
-        throw std::logic_error("cannot prepare a worker thread wait during join or its own stop dispatch");
+    if (owner_->impl_->joining_) {
+        throw std::logic_error("cannot prepare a worker thread wait during join");
     }
     started_ = true;
     return !owner_->impl_->stop_dispatching_;

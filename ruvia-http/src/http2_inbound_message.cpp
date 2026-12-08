@@ -94,19 +94,6 @@ namespace {
     return stream.append_remote_header(name, value, kind);
 }
 
-[[nodiscard]] bool http2_on_decoded_response_trailer(http2_header_decode_context& context_value, std::string_view name, std::string_view value) {
-    if (!context_value.decoded_header_list_size_.add(name, value)) {
-        return false;
-    }
-    // Pseudo-header, connection-specific and TE fields are malformed (RFC 9113
-    // §8.1, §8.2.2). A field the response trailer table does not permit binds
-    // only the sender (RFC 9110 §6.5.1) and is discarded.
-    if (!http2_is_valid_decoded_response_header(name, value)) {
-        return false;
-    }
-    return is_forbidden_http_response_trailer_field_name(name) || context_value.stream_.append_remote_trailer(name, value);
-}
-
 [[nodiscard]] http_client_response_head response_head_from_stream(const http2_stream_state& stream) {
     const auto* status = stream.response_status();
     if (status == nullptr) {
@@ -277,11 +264,11 @@ bool http2_engine::accept_header_field(std::string_view name, std::string_view v
         case header_block_kind::push_promise:
             return http2_on_decoded_initial_header(block.context_, name, value, request_target_policy_);
         case header_block_kind::request_trailers:
-            return http2_on_decoded_request_trailer(block.context_, name, value);
+            return http2_on_decoded_trailer(block.context_, http_connection_role::server, name, value);
         case header_block_kind::response:
             return accept_response_header(block.context_, block.informational_fields_, block.status_, block.content_semantics_, block.saw_regular_, name, value);
         case header_block_kind::response_trailers:
-            return http2_on_decoded_response_trailer(block.context_, name, value);
+            return http2_on_decoded_trailer(block.context_, http_connection_role::client, name, value);
     }
     return false;
 }

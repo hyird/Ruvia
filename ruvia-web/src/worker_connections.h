@@ -98,15 +98,6 @@ private:
     connection_lifecycle lifecycle_;
 };
 
-// What serve_requests hands back to run_stream when the connection stays open:
-// no input is left buffered (the next request is awaited without a work set),
-// or a complete prior-knowledge HTTP/2 preface is pending in the work set's
-// read buffer (RFC 9113 §3.3).
-enum class http1_serve_handoff : std::uint8_t {
-    await_request,
-    cleartext_http2,
-};
-
 #if !defined(_WIN32)
 // One worker's dup()s of a listener's sockets; udp_ is invalid without an
 // HTTP/3 service.
@@ -316,7 +307,7 @@ private:
     // local endpoint, which this reads from `socket`.
     template <typename stream_type>
     task<void> serve_connection(stream_type& stream, tcp_socket_type& socket, server_connection_fields fields);
-    task<std::variant<http1_serve_handoff, http_connection_close>> serve_requests(http1_connection_session& session, connection_work_set& work_set);
+    task<std::optional<http_connection_close>> serve_requests(http1_connection_session& session, connection_work_set& work_set, std::string_view initial_input);
     asio::io_context& io_;
     const worker_ref& worker_;
     const route_table& routes_;
@@ -341,6 +332,7 @@ private:
             count_(&total) {}
         asio::ip::tcp::endpoint endpoint_;
         connection_count count_;
+        // Worker admission publishes these flags to endpoint lookups and stats.
         std::atomic<bool> serving_{false};
         std::atomic<bool> published_{false};
     };

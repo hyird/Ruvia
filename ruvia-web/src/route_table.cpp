@@ -15,27 +15,22 @@
 
 #include "context_access.h"
 #include "fnv1a.h"
-#include "rate_limit.h"
 #include "route_path_segment.h"
-#include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_connect_udp.h"
-#include "ruvia/http_content_coding.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/url_encoding.h"
 #include "static_root_index.h"
-#include "transport_stream_end.h"
 
 namespace ruvia {
 
@@ -876,83 +871,6 @@ task<http_response> detail::route_table::dispatch_bound_buffered(const resolved_
     co_return co_await finalize_failure(context_value, exception);
 }
 
-// Turning a failed request into a response: the error a thrown exception really
-// carries, the metadata that survives onto the response, and the scoped error /
-// not-found handlers that get the last word.
-
-namespace {
-
-// The error a thrown exception really carries, owned by the request arena so
-// an application error handler may suspend while it is read.
-struct classified_error final {
-    http_error error_;
-    std::string_view accepted_codings_{};
-    std::optional<rate_limit_decision> rate_limit_rejection_{};
-    // Not an HTTP-mapped failure: answered with a generic 500.
-    bool unexpected_{false};
-};
-
-[[nodiscard]] classified_error classify_exception(const std::exception_ptr& exception) {
-    try {
-        if (exception != nullptr) {
-            std::rethrow_exception(exception);
-        }
-        return {.error_ = http_error({.status_ = ruvia::http_status::internal_server_error, .message_ = "unhandled exception"})};
-    } catch (const detail::inbound_transport_error&) {
-        throw;
-    } catch (const detail::unsupported_request_content_coding& error) {
-        return {.error_ = http_error({.status_ = http_unsupported_content_coding::status(), .code_ = "unsupported_content_coding", .message_ = error.what()}), .accepted_codings_ = error.accepted_codings()};
-    } catch (const detail::rate_limit_rejected& rejected) {
-        const auto error = detail::rate_limit_rejection_error();
-        return {.error_ = http_error({.status_ = error.status(), .code_ = error.code(), .message_ = error.message()}), .rate_limit_rejection_ = rejected.rejection()};
-    } catch (const http_error& error) {
-        return {.error_ = http_error(error)};
-    } catch (const http_protocol_error& error) {
-        return {.error_ = http_error({.status_ = error.status(), .code_ = error.code(), .message_ = error.what()})};
-    } catch (const ruvia::inbound_buffer_limit_error&) {
-        return {.error_ = http_error({.status_ = ruvia::http_status::service_unavailable, .code_ = "inbound_buffer_limit", .message_ = "inbound buffer capacity exhausted"})};
-    } catch (const blocking_operation_rejected& error) {
-        // The blocking pool refused the work or the worker is going away. That
-        // is capacity, not a bug in the request: answer it like any other
-        // overload instead of a 500. The message is the framework's own and
-        // names no application internals.
-        return {.error_ = http_error({.status_ = ruvia::http_status::service_unavailable, .code_ = "blocking_pool_unavailable", .message_ = error.what()})};
-    } catch (...) {
-        // An unexpected exception (e.g. a database/library error) may carry
-        // internal detail -- table names, query fragments, file paths. Do NOT echo
-        // what() to the client: an info without a message renders the generic
-        // "Internal Server Error" body. The exception_ptr is still set on the context, so an on_error
-        // handler can log or inspect the full detail server-side; without one it
-        // is reported to stderr (report_unexpected_failure).
-        return {.error_ = http_error({.status_ = ruvia::http_status::internal_server_error}), .unexpected_ = true};
-    }
-}
-
-// An unexpected exception answered without an application error handler would
-// otherwise leave no server-side trace at all.
-void report_unexpected_failure(const classified_error& error_info, const std::exception_ptr& exception, detail::http_error_handler_ref error_handler) noexcept {
-    if (error_info.unexpected_ && error_handler == nullptr) {
-        ruvia::report_unhandled_failure("request handler", exception);
-    }
-}
-
-void apply_exception_response_metadata(http_response& response, const classified_error& error_info) {
-    if (!error_info.accepted_codings_.empty()) {
-        response.header("Accept-Encoding", error_info.accepted_codings_);
-    } else if (error_info.rate_limit_rejection_.has_value()) {
-        apply_rate_limit_headers(response, *error_info.rate_limit_rejection_);
-    }
-}
-
-}  // namespace
-
-detail::default_exception_response detail::make_default_exception_response(const std::exception_ptr& exception) {
-    const auto error_info = classify_exception(exception);
-    auto response = make_default_error_response(error_info.error_.info());
-    apply_exception_response_metadata(response, error_info);
-    return {.response_ = std::move(response), .unexpected_ = error_info.unexpected_};
-}
-
 task<http_response> detail::route_table::respond_error(const http_request& request, http_error_info error, const context_services& services) const {
     // A request stream request reaches neither the error handler nor the
     // unmatched middleware: its listener serves no application route.
@@ -1034,14 +952,7 @@ task<http_response> detail::route_table::respond_exception(context& context_valu
 }
 
 task<http_response> detail::route_table::respond_exception(context& context_value, std::exception_ptr exception, http_error_handler_ref error_handler) const {
-    detail::rethrow_if_inbound_request_cancellation(exception, detail::context_access::services(context_value));
-    const auto error_info = classify_exception(exception);
-    detail::context_access::set_error(context_value, exception);
-    report_unexpected_failure(error_info, exception, error_handler);
-
-    auto response = co_await invoke_error_handler(context_value, error_info.error_.info(), error_handler);
-    apply_exception_response_metadata(response, error_info);
-    co_return response;
+    return invoke_error_handler(context_value, std::move(exception), error_handler);
 }
 
 // Which handler answers a failure on a given path: the most specific prefix

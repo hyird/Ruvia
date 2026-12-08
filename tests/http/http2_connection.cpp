@@ -1673,6 +1673,39 @@ TEST(Ruvia, http2_public_header_list_budget_rejects_oversized_trailers_without_e
     EXPECT_FALSE(client.next_event());
 }
 
+TEST(Ruvia, http2_received_response_trailer_count_is_bounded) {
+    for (const bool over_limit : {false, true}) {
+        SCOPED_TRACE(over_limit);
+        const auto count = ruvia::max_http_header_fields + static_cast<std::size_t>(over_limit);
+        auto client = prepared_client();
+        std::string wire;
+        append_peer_settings(wire);
+        std::string block;
+        ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+        append_header_section(wire, 1, block, false, false);
+        block.clear();
+        for (std::size_t i = 0; i < count; ++i) {
+            ruvia::hpack_encoder::encode_header(block, "server-timing", "db;dur=5");
+        }
+        append_header_section(wire, 1, block, true, false);
+        ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
+
+        bool ended = false;
+        bool reset = false;
+        while (auto event = client.next_event()) {
+            if (const auto* end = event->message_end()) {
+                ended = true;
+                EXPECT_EQ(end->trailers().size(), count);
+            } else if (const auto* closed = event->stream_closed()) {
+                reset = closed->error_as<ruvia::http2_error_code>() == ruvia::http2_error_code::protocol_error;
+            }
+        }
+        EXPECT_EQ(ended, !over_limit);
+        EXPECT_EQ(reset, over_limit);
+        EXPECT_FALSE(client.connection_error());
+    }
+}
+
 TEST(Ruvia, http2_public_output_drain_enforces_undrained_control_frame_limits) {
     for (const auto type : {ruvia::http2_frame_type::ping, ruvia::http2_frame_type::settings}) {
         // A budget above 2000 isolates the undrained-output bound from the

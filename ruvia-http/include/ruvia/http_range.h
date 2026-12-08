@@ -51,6 +51,11 @@ public:
     using range = http_byte_range;
 
     http_byte_range_set() noexcept = default;
+    http_byte_range_set(const http_byte_range_set&) = default;
+    http_byte_range_set& operator=(const http_byte_range_set&) = default;
+    // Moving leaves the source ignored and empty. Self-move is a no-op.
+    http_byte_range_set(http_byte_range_set&& other) noexcept;
+    http_byte_range_set& operator=(http_byte_range_set&& other) noexcept;
 
     [[nodiscard]] constexpr bool ignored() const noexcept {
         return ignored_;
@@ -189,7 +194,8 @@ public:
 
     void write(std::string_view chunk, std::string& output);
     void write(std::uint64_t chunk_offset, std::string_view chunk, std::string& output);
-    void finish(std::string& output);
+    // Verifies completion; write() already emitted any closing boundary.
+    void finish() const;
     void reset(std::uint64_t start_offset = 0) noexcept;
 
 private:
@@ -248,7 +254,7 @@ public:
     /// Ordered wire fragments, not multipart parts. Adjacent metadata may share a
     /// descriptor; consumers must not assume a fixed segment count per range.
     [[nodiscard]] std::span<const segment> segments() const& noexcept RUVIA_LIFETIMEBOUND {
-        return state_ == nullptr ? std::span<const segment>{} : std::span<const segment>(state_->segments_.data(), state_->segment_count_);
+        return state_ == nullptr ? std::span<const segment>{} : std::span<const segment>(state_->segment_data(), state_->segment_count_);
     }
     [[nodiscard]] std::span<const segment> segments() const&& = delete;
     [[nodiscard]] std::uint64_t content_length() const noexcept {
@@ -260,19 +266,27 @@ private:
     friend http_multipart_byte_range_plan make_http_multipart_byte_range_plan(const http_byte_range_set&, http_content_length, std::string_view, std::string_view);
 
     struct storage final {
-        static constexpr std::size_t max_segments = http_byte_range_set::capacity * 2 + 1;
+        static constexpr std::size_t inline_segments = http_byte_range_set::capacity * 2 + 1;
 
-        storage() = default;
+        explicit storage(std::size_t segment_count);
+
+        [[nodiscard]] segment* segment_data() noexcept {
+            return overflow_ == nullptr ? segments_.data() : overflow_.get();
+        }
+        [[nodiscard]] const segment* segment_data() const noexcept {
+            return overflow_ == nullptr ? segments_.data() : overflow_.get();
+        }
 
         std::string content_type_;
         std::string metadata_;
-        std::array<segment, max_segments> segments_{};
-        std::size_t segment_count_{};
+        std::array<segment, inline_segments> segments_{};
+        std::unique_ptr<segment[]> overflow_;
+        std::size_t segment_count_;
         std::uint64_t content_length_{};
     };
 
-    http_multipart_byte_range_plan() :
-        state_(std::make_unique<storage>()) {}
+    explicit http_multipart_byte_range_plan(std::size_t segment_count) :
+        state_(std::make_unique<storage>(segment_count)) {}
 
     std::unique_ptr<storage> state_;
 };

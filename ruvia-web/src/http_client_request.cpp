@@ -235,10 +235,13 @@ void http_client_request_storage::resolve_route(const http_client_config_storage
 }
 
 client_request_policy::client_request_policy(const http_client_config_storage& config) :
-    config_(config),
-    jar_(config.scheme_, config.host_, {.max_cookies_ = config.max_cookies_, .max_cookie_bytes_ = config.max_cookie_bytes_}) {
+    config_(config) {
+    if (!config.fixed_origin_) {
+        return;
+    }
+    jar_.emplace(config.origin(), http_cookie_jar_options{.max_cookies_ = config.max_cookies_, .max_cookie_bytes_ = config.max_cookie_bytes_});
     for (const auto& cookie : config.cookies_) {
-        jar_.set_cookie(cookie.name(), cookie.value());
+        jar_->set_cookie(cookie.name(), cookie.value());
     }
 }
 
@@ -307,9 +310,9 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
     // Stored cookies belong to the fixed origin (RFC 6265 §5.4): a tunnel to
     // another authority carries none. Empty jars have no expiry or path
     // constraints to inspect.
-    if (!jar_.empty() && request.method() != "TRACE" && addresses_origin(request)) {
+    if (jar_ && !jar_->empty() && request.method() != "TRACE" && addresses_origin(request)) {
         const bool include_received = config_.received_cookies_ != http_client_received_cookie_policy::ignore;
-        jar_.visit_matching_cookies(request.target(), include_received, std::chrono::system_clock::now(), [&](std::string_view name, std::string_view value) {
+        jar_->visit_matching_cookies(request.target(), include_received, std::chrono::system_clock::now(), [&](std::string_view name, std::string_view value) {
             const auto pair_size = cookie_request_pair_size(name, value);
             (void)write_cookie_request_pair(ensure_cookie_space(pair_size), name, value);
         });
@@ -333,10 +336,10 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
 }
 
 void client_request_policy::retain_response_cookies(std::string_view request_target, std::span<const http_header> headers) {
-    if (config_.received_cookies_ == http_client_received_cookie_policy::ignore) {
+    if (!jar_ || config_.received_cookies_ == http_client_received_cookie_policy::ignore) {
         return;
     }
-    jar_.apply_response_cookies(request_target, headers, std::chrono::system_clock::now());
+    jar_->apply_response_cookies(request_target, headers, std::chrono::system_clock::now());
 }
 
 }  // namespace detail

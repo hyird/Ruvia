@@ -1,8 +1,11 @@
 #include "ruvia/websocket_frame.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -14,6 +17,12 @@
 #include "ruvia/websocket_connection.h"
 #include "websocket_deflate.h"
 #include "websocket_inbound_assembler.h"
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace ruvia {
 
@@ -57,6 +66,37 @@ std::optional<websocket_protocol_failure> websocket_close_payload_failure(byte_v
 }
 
 namespace detail {
+
+void mask_websocket_payload_to(std::byte* dst, const std::byte* src, std::size_t payload_size, std::span<const std::byte, 4> mask_key) noexcept {
+    std::array<std::byte, 8> key_bytes;
+    std::memcpy(key_bytes.data(), mask_key.data(), 4);
+    std::memcpy(key_bytes.data() + 4, mask_key.data(), 4);
+    std::uint64_t key = 0;
+    std::memcpy(&key, key_bytes.data(), sizeof(key));
+    std::size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    const auto wide_key = _mm_set1_epi64x(static_cast<long long>(key));
+    for (; payload_size - i >= 16; i += 16) {
+        const auto chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(chunk, wide_key));
+    }
+#elif defined(__ARM_NEON)
+    const auto wide_key = vreinterpretq_u8_u64(vdupq_n_u64(key));
+    for (; payload_size - i >= 16; i += 16) {
+        const auto chunk = vld1q_u8(reinterpret_cast<const std::uint8_t*>(src + i));
+        vst1q_u8(reinterpret_cast<std::uint8_t*>(dst + i), veorq_u8(chunk, wide_key));
+    }
+#endif
+    for (; payload_size - i >= sizeof(key); i += sizeof(key)) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, src + i, sizeof(word));
+        word ^= key;
+        std::memcpy(dst + i, &word, sizeof(word));
+    }
+    for (; i < payload_size; ++i) {
+        dst[i] = src[i] ^ mask_key[i & 3U];
+    }
+}
 
 void websocket_inbound_assembler::release_completed(websocket_receive_storage& storage) noexcept {
     if (std::holds_alternative<websocket_inbound_idle>(state_)) {

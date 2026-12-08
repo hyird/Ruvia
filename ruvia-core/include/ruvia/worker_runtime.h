@@ -155,7 +155,9 @@ public:
     // Wait asynchronously for that HANDLE, close it, and call join() to reap
     // the exited thread. Zero means already joined. Runtime must outlive the
     // operation; concurrent join() is not permitted.
-    [[nodiscard]] thread_join_operation prepare_thread_join(worker_ref caller) & noexcept;
+    // Like join(), rejects the owner, its shutdown notifications, or a
+    // caller still holding an unfinished admission for this runtime.
+    [[nodiscard]] thread_join_operation prepare_thread_join(worker_ref caller) & noexcept RUVIA_LIFETIMEBOUND;
     thread_join_operation prepare_thread_join(worker_ref) && = delete;
 #endif
     // Takes reporting ownership of the first failure, if any: destruction no

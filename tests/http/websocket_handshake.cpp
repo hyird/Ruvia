@@ -546,6 +546,12 @@ private:
     std::vector<ruvia::http_header> headers_;
 };
 
+template <typename head_type>
+concept ws_client_negotiation_accepts_response_head = requires(const ruvia::websocket_client_negotiation& negotiation, head_type&& head) { ruvia::validate_extended_connect_websocket_client_response(negotiation, std::forward<head_type>(head), true); };
+
+static_assert(ws_client_negotiation_accepts_response_head<const ruvia::http_client_response_head&>);
+static_assert(!ws_client_negotiation_accepts_response_head<ruvia::http_client_response_head>);
+
 std::string valid_response(std::string_view extra = {}) {
     std::string wire =
         "HTTP/1.1 101 Switching Protocols\r\n"
@@ -1027,7 +1033,7 @@ std::string window_probe_prefix(std::size_t size) {
     return prefix;
 }
 
-void expect_eight_bit_window_output(websocket_connection& sender, bool masked) {
+void expect_eight_bit_window_output(websocket_connection& sender, websocket_frame_masking masking) {
     // A wider-window deflater can encode the repeated block by referring
     // back 1024 bytes. A peer retaining just 256 bytes must still decode it.
     const auto prefix = window_probe_prefix(1024);
@@ -1039,7 +1045,7 @@ void expect_eight_bit_window_output(websocket_connection& sender, bool masked) {
     http_io_buffer input;
     input.append(drain(sender));
     std::size_t pending = 0;
-    const auto parsed = websocket_try_read_frame(input, pending, protocol_byte_limit::unlimited(), true, masked);
+    const auto parsed = websocket_try_read_frame(input, pending, protocol_byte_limit::unlimited(), {.permessage_deflate_ = true, .masking_ = masking});
     const auto* frame = parsed.frame();
     ASSERT_TRUE(frame && frame->compressed());
 
@@ -1231,7 +1237,7 @@ TEST(Ruvia, ws_rfc7692_server_negotiates_minimum_send_window_with_optional_clien
             (websocket_compression{.enabled_ = true, .server_no_context_takeover_ = no_takeover, .client_no_context_takeover_ = false, .server_max_window_bits_ = 8}));
 
         server_endpoint server({.compression_ = handshake.compression(), .shared_deflate_ = &shared});
-        expect_eight_bit_window_output(server.protocol_, false);
+        expect_eight_bit_window_output(server.protocol_, websocket_frame_masking::unmasked);
 
         // With no client bound in the response, the opposite direction may
         // retain a dictionary larger than 16 KiB between messages.
@@ -1276,7 +1282,7 @@ TEST(Ruvia, ws_rfc7692_client_uses_minimum_send_window_with_maximum_server_windo
         ASSERT_EQ(accepted->compression_.client_max_window_bits_, 8);
 
         client_endpoint client(accepted->compression_);
-        expect_eight_bit_window_output(client.protocol_, true);
+        expect_eight_bit_window_output(client.protocol_, websocket_frame_masking::masked);
     }
 }
 
@@ -2616,7 +2622,7 @@ TEST(Ruvia, ws_public_receive_windows_accept_legal_zlib_back_references) {
             SCOPED_TRACE(no_takeover);
             client_endpoint client({.enabled_ = true, .server_no_context_takeover_ = no_takeover, .server_max_window_bits_ = window});
             websocket_frame_header_bytes header;
-            const auto header_size = encode_websocket_frame_header(header, static_cast<std::uint8_t>(websocket_opcode::binary), true, compressed.size(), true);
+            const auto header_size = encode_websocket_frame_header(header, static_cast<std::uint8_t>(websocket_opcode::binary), compressed.size(), {.final_ = true, .rsv1_ = true});
             client.input_.append(as_chars(std::span(header).first(header_size)));
             client.input_.append(compressed);
             const auto event = client.protocol_.next_event();
@@ -2886,4 +2892,24 @@ TEST(Ruvia, websocket_client_handshake_rejects_extra_upgrade_lines_and_tiny_fram
     client_in.append(second_wire);
     const auto second_msg = client.next_event();
     ASSERT_TRUE(second_msg && second_msg->message() && second_msg->message()->payload() == pattern);
+}
+
+TEST(Ruvia, websocket_extended_connect_rejects_connection_specific_response_fields) {
+    // RFC 9113 section 8.2.2: these fields are forbidden in HTTP/2 responses.
+    const client_handshake handshake;
+    const ruvia::websocket_client_negotiation negotiation({});
+    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::string_view>, 6>{{
+             {"connection", "keep-alive"},
+             {"upgrade", "websocket"},
+             {"keep-alive", "timeout=5"},
+             {"proxy-connection", "keep-alive"},
+             {"transfer-encoding", "chunked"},
+             {"te", "trailers"},
+         }}) {
+        SCOPED_TRACE(name);
+        const auto response = handshake.parse("HTTP/1.1 200 OK\r\n" + std::string(name) + ": " + std::string(value) + "\r\n\r\n");
+        const auto selected = ruvia::validate_extended_connect_websocket_client_response(negotiation, response.head(), true);
+        ASSERT_FALSE(selected.has_value());
+        EXPECT_EQ(selected.error(), ruvia::websocket_client_handshake_error::forbidden_field);
+    }
 }

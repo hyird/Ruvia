@@ -8,7 +8,6 @@
 #include <limits>
 #include <ratio>
 #include <type_traits>
-#include <utility>
 
 namespace ruvia {
 namespace detail {
@@ -25,29 +24,12 @@ template <typename target_type, typename rep_type, typename period_type>
         }
     }
     using factor = std::ratio_divide<period_type, typename target_type::period>;
-    if constexpr (std::is_integral_v<rep_type> && std::numeric_limits<rep_type>::digits <= std::numeric_limits<std::uintmax_t>::digits && (factor::num == 1 || factor::den == 1)) {
-        using count_type = std::conditional_t<std::is_signed_v<rep_type>, std::intmax_t, std::uintmax_t>;
-        const auto raw = static_cast<count_type>(value.count());
-        auto count = raw / factor::den;
-        if constexpr (factor::den > 1) {
-            if (raw > 0 && raw % factor::den != 0) {
-                if (std::cmp_greater_equal(count, (target_type::max)().count() / factor::num)) {
-                    return (target_type::max)();
-                }
-                ++count;
-            }
-        }
-        if (std::cmp_greater(count, (target_type::max)().count() / factor::num)) {
-            return (target_type::max)();
-        }
-        if (std::cmp_less(count, (target_type::min)().count() / factor::num)) {
-            return (target_type::min)();
-        }
-        return target_type(static_cast<typename target_type::rep>(count) * factor::num);
-    } else if constexpr (std::is_integral_v<rep_type> && std::numeric_limits<rep_type>::digits <= std::numeric_limits<std::uintmax_t>::digits) {
-        using count_type = std::conditional_t<std::is_signed_v<rep_type>, std::intmax_t, std::uintmax_t>;
+    if constexpr (std::is_integral_v<rep_type> && std::numeric_limits<rep_type>::digits <= std::numeric_limits<std::uintmax_t>::digits) {
         using target_rep = typename target_type::rep;
-        const bool negative = std::cmp_less(static_cast<count_type>(value.count()), 0);
+        bool negative = false;
+        if constexpr (std::is_signed_v<rep_type>) {
+            negative = value.count() < 0;
+        }
         const auto raw = static_cast<std::uintmax_t>(value.count());
         const auto magnitude = negative ? std::uintmax_t{0} - raw : raw;
         const auto limit = negative ? std::uintmax_t{0} - static_cast<std::uintmax_t>((target_type::min)().count()) : static_cast<std::uintmax_t>((target_type::max)().count());
@@ -58,34 +40,40 @@ template <typename target_type, typename rep_type, typename period_type>
             return negative ? (target_type::min)() : (target_type::max)();
         }
         const auto integral = whole * numerator;
-        const auto remainder = magnitude % denominator;
         std::uintmax_t fraction = 0;
-        std::uintmax_t residue = 0;
-        if (remainder <= (std::numeric_limits<std::uintmax_t>::max)() / numerator) {
-            const auto product = remainder * numerator;
-            fraction = product / denominator;
-            residue = product % denominator;
-        } else {
-            // Divide the remainder product bitwise instead of overflowing it.
-            // Each residue addition is below 2 * denominator <= UINTMAX_MAX.
-            for (auto bit = std::bit_floor(numerator); bit != 0; bit >>= 1) {
-                fraction *= 2;
-                residue *= 2;
-                if (residue >= denominator) {
-                    residue -= denominator;
-                    ++fraction;
-                }
-                if ((numerator & bit) != 0) {
-                    residue += remainder;
-                    if (residue >= denominator) {
-                        residue -= denominator;
-                        ++fraction;
+        if constexpr (denominator > 1) {
+            const auto remainder = magnitude % denominator;
+            if constexpr (numerator == 1) {
+                fraction = !negative && remainder != 0 ? std::uintmax_t{1} : std::uintmax_t{0};
+            } else {
+                std::uintmax_t residue = 0;
+                if (remainder <= (std::numeric_limits<std::uintmax_t>::max)() / numerator) {
+                    const auto product = remainder * numerator;
+                    fraction = product / denominator;
+                    residue = product % denominator;
+                } else {
+                    // Divide the remainder product bitwise instead of overflowing it.
+                    // Each residue addition is below 2 * denominator <= UINTMAX_MAX.
+                    for (auto bit = std::bit_floor(numerator); bit != 0; bit >>= 1) {
+                        fraction *= 2;
+                        residue *= 2;
+                        if (residue >= denominator) {
+                            residue -= denominator;
+                            ++fraction;
+                        }
+                        if ((numerator & bit) != 0) {
+                            residue += remainder;
+                            if (residue >= denominator) {
+                                residue -= denominator;
+                                ++fraction;
+                            }
+                        }
                     }
                 }
+                if (!negative && residue != 0) {
+                    ++fraction;
+                }
             }
-        }
-        if (!negative && residue != 0) {
-            ++fraction;
         }
         if (fraction >= limit - integral) {
             return negative ? (target_type::min)() : (target_type::max)();

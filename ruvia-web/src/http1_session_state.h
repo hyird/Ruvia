@@ -28,7 +28,6 @@
 #include "connection_scanner.h"
 #include "route_table.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/borrowed_text.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_request.h"
@@ -36,6 +35,7 @@
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_request.h"
+#include "ruvia/inbound_buffer.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/server_observation.h"
@@ -201,12 +201,22 @@ inline constexpr std::size_t initial_read_buffer_bytes = std::size_t{4} * 1024;
 // connection to save one immediately-completing read per such request.
 inline constexpr std::size_t idle_resident_read_bytes = 512;
 
+// Storage and its charge always move together, including between readers.
+struct http1_inbound_input final {
+    inbound_buffer_reservation reservation_;
+    http_io_buffer storage_;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return storage_.empty();
+    }
+};
+
 // A connection's buffered request input with its growth and trim policy.
 // Consumption advances the window; reads use the writable tail first and
 // compact only when the consumed prefix covers the remaining bytes.
 class connection_read_buffer final {
 public:
-    connection_read_buffer();
+    explicit connection_read_buffer(inbound_buffer_account& account) noexcept;
 
     // Unconsumed bytes, starting with the current request.
     [[nodiscard]] std::string_view pending() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -222,26 +232,25 @@ public:
     // Empty when pending bytes already fill the header limit.
     [[nodiscard]] std::span<char> prepare_read() & RUVIA_LIFETIMEBOUND;
     std::span<char> prepare_read() && = delete;
-    // Appends `bytes` read into the span prepare_read() returned.
+    // Existing room only, for opportunistic drains that needn't grow input.
+    [[nodiscard]] std::span<char> prepare_spare() & noexcept RUVIA_LIFETIMEBOUND;
+    // Appends bytes read into the prepared span.
     void commit_read(std::size_t bytes) noexcept {
         storage_.commit(bytes);
     }
 
     // Drops the first `bytes` pending bytes (a served request).
     void consume(std::size_t bytes) noexcept;
-    // Replaces the pending bytes with a copy of `bytes`, which never aliases
-    // this buffer (an idle landing pad or a body runtime's over-read stash).
-    void assign(std::string_view bytes);
-    // Applies a reusable request's buffer completion. Installing a handed-over
-    // pipeline can grow the storage, so this is the one completion step that
-    // may allocate.
-    void complete_request(const http1_request_buffer_completion& completion);
+    // Installs the first bytes read into the idle landing pad.
+    void assign_initial(std::string_view bytes);
+    void complete_request(http1_request_buffer_completion& completion);
 
     // Gives storage that a handed-over pipeline grew past max_http_header_bytes
     // back once the pending bytes fit the initial size.
     void trim();
 
 private:
+    inbound_buffer_reservation reservation_;
     http_io_buffer storage_;
 };
 
@@ -283,7 +292,7 @@ private:
 // A pipelined burst reuses it; idle connections retain only their session frame.
 // The work set and its configured initial arena block share one allocation.
 struct connection_work_set final {
-    explicit connection_work_set(http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986);
+    connection_work_set(inbound_buffer_account& account, http_request_target_policy target_policy);
 
     connection_read_buffer read_buffer_;
     http_response_head_buffer response_head_;
@@ -291,8 +300,6 @@ struct connection_work_set final {
     http1_server_request_parser parsed_;
     route_resolution route_resolution_;
 };
-
-[[nodiscard]] std::unique_ptr<connection_work_set> make_connection_work_set(http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986);
 
 // The connection is closing, so no bytes from this request can be reused.
 class http1_request_buffer_discarded final {
@@ -319,25 +326,21 @@ private:
     std::size_t consumed_bytes_;
 };
 
-// A request-body runtime over-read the next pipelined request into its own
-// buffer, which dies with the route, and handed those bytes over in
-// request-scoped storage that outlives the completion. The session installs
-// them at its single buffer-cleanup point, once the response is written and
-// the access log is recorded. A suffix still in the read buffer is a
-// compaction instead.
+// The connection suffix (if any) is followed by the body reader's over-read
+// and then the peer monitor's look-ahead. The latter two carry their charge
+// until the session can retire the request's views and take over the input.
 class http1_request_buffer_pipeline_restore final {
 public:
-    [[nodiscard]] constexpr std::string_view pipeline() const noexcept {
-        return pipeline_;
-    }
+    http1_request_buffer_pipeline_restore(std::size_t consumed_bytes, http1_inbound_input body_input, http1_inbound_input peer_input) noexcept :
+        consumed_bytes_(consumed_bytes),
+        body_input_(std::move(body_input)),
+        peer_input_(std::move(peer_input)) {}
 
 private:
-    friend class http1_session_request_completion;
-
-    explicit constexpr http1_request_buffer_pipeline_restore(std::string_view pipeline) noexcept :
-        pipeline_(pipeline) {}
-
-    std::string_view pipeline_;
+    friend class connection_read_buffer;
+    std::size_t consumed_bytes_;
+    http1_inbound_input body_input_;
+    http1_inbound_input peer_input_;
 };
 
 class http1_request_buffer_completion final {
@@ -356,6 +359,9 @@ public:
         return std::get_if<http1_request_buffer_pipeline_restore>(&value_);
     }
     [[nodiscard]] constexpr const http1_request_buffer_pipeline_restore* pipeline_restore() const&& = delete;
+    [[nodiscard]] http1_request_buffer_pipeline_restore* pipeline_restore() & noexcept {
+        return std::get_if<http1_request_buffer_pipeline_restore>(&value_);
+    }
 
 private:
     friend class http1_session_request_completion;
@@ -363,7 +369,7 @@ private:
     using value_type = std::variant<http1_request_buffer_discarded, http1_request_buffer_compaction, http1_request_buffer_pipeline_restore>;
 
     template <typename alternative_type>
-    explicit constexpr http1_request_buffer_completion(alternative_type alternative) noexcept :
+    explicit http1_request_buffer_completion(alternative_type alternative) noexcept :
         value_(std::move(alternative)) {}
 
     value_type value_;
@@ -456,22 +462,22 @@ public:
         return http1_session_request_completion(http1_buffered_response_ready{}, connection_plan, unshifted_buffer_completion(connection_plan, consumed_bytes));
     }
 
-    [[nodiscard]] static http1_session_request_completion make_buffered_pipeline_restore(http1_request_connection_plan connection_plan, borrowed_text pipeline) noexcept {
+    [[nodiscard]] static http1_session_request_completion make_buffered_pipeline_restore(http1_request_connection_plan connection_plan, http1_request_buffer_pipeline_restore pipeline) noexcept {
         if (connection_plan.close_policy() != http1_close_policy::allow_reuse) {
             std::terminate();
         }
-        return http1_session_request_completion(http1_buffered_response_ready{}, connection_plan, http1_request_buffer_completion(http1_request_buffer_pipeline_restore(pipeline.view())));
+        return http1_session_request_completion(http1_buffered_response_ready{}, connection_plan, http1_request_buffer_completion(std::move(pipeline)));
     }
 
     [[nodiscard]] static http1_session_request_completion make_committed_stream(http1_request_connection_plan connection_plan, http_status_code status, std::size_t consumed_bytes) noexcept {
         return http1_session_request_completion(http1_committed_stream_response(status, false), connection_plan, unshifted_buffer_completion(connection_plan, consumed_bytes));
     }
 
-    [[nodiscard]] static http1_session_request_completion make_committed_stream_pipeline_restore(http1_request_connection_plan connection_plan, http_status_code status, borrowed_text pipeline) noexcept {
+    [[nodiscard]] static http1_session_request_completion make_committed_stream_pipeline_restore(http1_request_connection_plan connection_plan, http_status_code status, http1_request_buffer_pipeline_restore pipeline) noexcept {
         if (connection_plan.close_policy() != http1_close_policy::allow_reuse) {
             std::terminate();
         }
-        return http1_session_request_completion(http1_committed_stream_response(status, false), connection_plan, http1_request_buffer_completion(http1_request_buffer_pipeline_restore(pipeline.view())));
+        return http1_session_request_completion(http1_committed_stream_response(status, false), connection_plan, http1_request_buffer_completion(std::move(pipeline)));
     }
 
     [[nodiscard]] static http1_session_request_completion make_truncated_stream(http1_request_connection_plan connection_plan, http_status_code status) noexcept {
@@ -505,12 +511,15 @@ public:
         return buffer_completion_;
     }
     [[nodiscard]] constexpr const http1_request_buffer_completion& buffer_completion() const&& = delete;
+    [[nodiscard]] http1_request_buffer_completion& buffer_completion() & noexcept {
+        return buffer_completion_;
+    }
 
     // A buffered response can be replaced by a pre-commit policy error after
     // representation preparation (for example a forbidden identity fallback).
     // Rebind the final response plan without losing the exact read-buffer
     // cleanup alternative already established by request-body dispatch.
-    [[nodiscard]] http1_session_request_completion with_buffered_connection_plan(http1_request_connection_plan connection_plan) const& noexcept {
+    [[nodiscard]] http1_session_request_completion with_buffered_connection_plan(http1_request_connection_plan connection_plan) && noexcept {
         if (std::get_if<http1_buffered_response_ready>(&value_) == nullptr) {
             std::terminate();
         }
@@ -520,11 +529,11 @@ public:
         if (const auto* compaction = buffer_completion_.compaction()) {
             return make_buffered_unrestored(connection_plan, compaction->consumed_bytes());
         }
-        if (const auto* pipeline = buffer_completion_.pipeline_restore()) {
+        if (auto* pipeline = buffer_completion_.pipeline_restore()) {
             if (connection_plan.close_policy() == http1_close_policy::close_after_response) {
                 return make_buffered_closing(connection_plan);
             }
-            return make_buffered_pipeline_restore(connection_plan, pipeline->pipeline());
+            return make_buffered_pipeline_restore(connection_plan, std::move(*pipeline));
         }
         std::terminate();
     }

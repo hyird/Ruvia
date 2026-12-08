@@ -22,6 +22,7 @@
 #include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
@@ -1969,6 +1970,37 @@ TEST(Ruvia, nested_groups_rate_limit_ws_connect_and_editor_429_cache_control) {
     EXPECT_EQ(ok_200.status(), ruvia::http_status::ok);
     EXPECT_FALSE(ok_200.header("Cache-Control").has_value());
     EXPECT_EQ(ok_200.header("Retry-After"), std::string_view("1"));
+}
+
+TEST(Ruvia, testing_facade_error_handler_coding_failure_replaces_route_rejection) {
+    ruvia::test_app app;
+    app.controllers<nested_group_ws_connect_and_rate_limit_controller>();
+    int calls = 0;
+    app.on_error([counter = &calls](ruvia::context& c, ruvia::http_error_info error) -> ruvia::task<ruvia::http_response> {
+        ++*counter;
+        EXPECT_EQ(error.status(), ruvia::http_status::too_many_requests);
+        EXPECT_NE(c.exception(), nullptr);
+        (void)co_await c.request().body_text();
+        co_return c.text("rate limited", {.status_ = error.status()});
+    });
+
+    const auto arrival = std::chrono::steady_clock::time_point{} + std::chrono::minutes(1);
+    constexpr std::string_view path = "/g1/g2/limited";
+    ASSERT_EQ(app.dispatch(ruvia::test_request::get(path).arrival(arrival)).status(), ruvia::http_status::ok);
+    const auto unsupported = app.dispatch(ruvia::test_request::get(path).arrival(arrival).header("Content-Encoding", "example").body("sample"));
+    EXPECT_EQ(unsupported.status(), ruvia::http_status::unsupported_media_type);
+    EXPECT_EQ(unsupported.header("Accept-Encoding"), ruvia::http_supported_request_content_codings());
+    EXPECT_NE(unsupported.body().find("\"unsupported_content_coding\""), std::string_view::npos);
+    EXPECT_FALSE(unsupported.header("Retry-After").has_value());
+    EXPECT_FALSE(unsupported.header("X-RateLimit-Limit").has_value());
+    EXPECT_EQ(calls, 1);
+
+    const auto limited = app.dispatch(ruvia::test_request::get(path).arrival(arrival));
+    EXPECT_EQ(limited.status(), ruvia::http_status::too_many_requests);
+    EXPECT_TRUE(limited.header("Retry-After").has_value());
+    EXPECT_EQ(limited.header("X-RateLimit-Limit"), "1");
+    EXPECT_EQ(limited.header("Cache-Control"), "no-store");
+    EXPECT_EQ(calls, 2);
 }
 
 }  // namespace testing_facade_extension_tests

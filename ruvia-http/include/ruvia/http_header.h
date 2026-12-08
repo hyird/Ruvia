@@ -497,7 +497,8 @@ struct http_upgrade_protocol final {
     std::string_view version_;
 };
 
-[[nodiscard]] inline bool http_parse_upgrade_protocol(borrowed_text value RUVIA_LIFETIMEBOUND, http_upgrade_protocol& output) noexcept {
+// On success, output borrows value. On failure, output is unchanged.
+[[nodiscard]] inline bool http_parse_upgrade_protocol(borrowed_text value, http_upgrade_protocol& output) noexcept {
     const auto text = value.view();
     const auto slash = text.find('/');
     const auto name = slash == std::string_view::npos ? text : text.substr(0, slash);
@@ -593,11 +594,7 @@ namespace ruvia {
 class http_header final {
 public:
     http_header(std::string_view name, std::string_view value) :
-        http_header(uninitialized_value_t{}, name, value.size()) {
-        if (!value.empty()) {
-            std::memcpy(bytes_ + name_size_, value.data(), value_size_);
-        }
-    }
+        http_header(name, value, name_case::preserve) {}
 
     http_header(const http_header& other) :
         bytes_(!other.owned_ ? other.bytes_ : nullptr),
@@ -646,11 +643,7 @@ public:
     // Owning boundaries that normalize field names lower-case them while
     // copying, so the field still costs one allocation.
     [[nodiscard]] static http_header with_lowercase_name(std::string_view name, std::string_view value) {
-        auto result = http_header(name, value);
-        for (std::size_t index = 0; index < result.name_size_; ++index) {
-            result.bytes_[index] = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(result.bytes_[index])));
-        }
-        return result;
+        return http_header(name, value, name_case::lowercase);
     }
 
     [[nodiscard]] std::string_view name() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -670,15 +663,21 @@ private:
     constexpr http_header() noexcept = default;
 
     constexpr http_header(const char* static_bytes, std::size_t name_size, std::size_t value_size) noexcept :
-        bytes_(const_cast<char*>(static_bytes)),
+        bytes_(static_bytes),
         name_size_(name_size),
         value_size_(value_size),
         owned_(false) {}
 
-    // The caller fills the owned value before publishing the field.
-    struct uninitialized_value_t final {};
+    enum class name_case : std::uint8_t { preserve,
+        lowercase };
 
-    http_header(uninitialized_value_t, std::string_view name, std::size_t value_size) :
+    http_header(std::string_view name, std::string_view value, name_case casing) :
+        http_header(name, value.size(), casing, [value](char* output) noexcept {
+            std::memcpy(output, value.data(), value.size());
+        }) {}
+
+    template <typename fill_type>
+    http_header(std::string_view name, std::size_t value_size, name_case casing, fill_type fill) :
         name_size_(name.size()),
         value_size_(value_size),
         owned_(true) {
@@ -688,8 +687,15 @@ private:
         const auto size = name_size_ + value_size_;
         if (size != 0) {
             auto owned = std::make_unique_for_overwrite<char[]>(size);
-            if (!name.empty()) {
+            if (casing == name_case::lowercase) {
+                for (std::size_t index = 0; index < name_size_; ++index) {
+                    owned[index] = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(name[index])));
+                }
+            } else if (!name.empty()) {
                 std::memcpy(owned.get(), name.data(), name_size_);
+            }
+            if (value_size_ != 0) {
+                fill(owned.get() + name_size_);
             }
             bytes_ = owned.release();
         }
@@ -700,7 +706,7 @@ private:
         name_size_ = 0;
         value_size_ = 0;
         if (std::exchange(owned_, false) && bytes != nullptr) {
-            const std::unique_ptr<char[]> retired(bytes);
+            const std::unique_ptr<const char[]> retired(bytes);
         }
     }
 
@@ -711,7 +717,7 @@ private:
         std::swap(owned_, other.owned_);
     }
 
-    char* bytes_{nullptr};
+    const char* bytes_{nullptr};
     std::size_t name_size_{};
     std::size_t value_size_{};
     bool owned_{false};

@@ -1042,7 +1042,7 @@ struct runtime final {
 };
 
 ruvia::task<void> identify(ruvia::request_stream& stream) {
-    const auto remote = stream.connection().remote();
+    const auto remote = stream.connection().endpoint_snapshot().remote();
     const auto text = remote.address().to_string();
     std::string body(text.data(), text.size());
     body += ":" + std::to_string(remote.port().value());
@@ -1111,21 +1111,21 @@ TEST(Ruvia, proxy_listener_requires_preface_and_uses_source_for_every_peer_fact)
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
     std::mutex mutex;
-    std::vector<ruvia::ip_endpoint> admitted;
+    std::vector<ruvia::connection_endpoints> admitted;
     std::vector<std::string> logged;
     ruvia::http_server server(runtime.loop_, {.request_stream_ = &identify, .access_ = [&](const ruvia::access_log_record& record) noexcept {
         std::lock_guard lock(mutex);
         logged.emplace_back(record.remote_address().to_string());
     }, .connection_admission_ = [&](const ruvia::connection_event& event) noexcept {
         std::lock_guard lock(mutex);
-        admitted.push_back(event.remote());
+        admitted.push_back(event.endpoint_snapshot());
         return true;
     }});
     ruvia::trusted_proxy_config trusted;
     trusted.cidrs_.emplace_back("203.0.113.0/24");
     runtime.loop_.submit(configure_and_start_proxy_server(server, std::move(trusted), {.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .proxy_protocol_ = true})).take_value().take_value();
     const auto request = head(port.endpoint().port(), "X-Forwarded-For: 192.0.2.77\r\n");
-    auto response = ruvia::test::exchange(io, port.endpoint(), "PROXY TCP4 203.0.113.9 127.0.0.1 4567 " + std::to_string(port.endpoint().port()) + "\r\n" + request);
+    auto response = ruvia::test::exchange(io, port.endpoint(), "PROXY TCP4 203.0.113.9 192.0.2.55 4567 9\r\n" + request);
     // The socket peer 127.0.0.1 is not trusted, so its claimed source cannot
     // grant forwarding trust.
     EXPECT_NE(response.find("203.0.113.9:4567:203.0.113.9:direct"), std::string::npos);
@@ -1144,9 +1144,10 @@ TEST(Ruvia, proxy_listener_requires_preface_and_uses_source_for_every_peer_fact)
     runtime.loop_.submit(server.shutdown()).take_value().take_value();
     std::lock_guard lock(mutex);
     ASSERT_EQ(admitted.size(), 3u);
-    EXPECT_EQ(admitted[0], ruvia::ip_endpoint(*ruvia::ip_address::try_parse("203.0.113.9"), 4567));
-    EXPECT_EQ(admitted[1], ruvia::ip_endpoint(*ruvia::ip_address::try_parse("198.51.100.23"), 4660));
-    EXPECT_EQ(admitted[2].address(), *ruvia::ip_address::try_parse("127.0.0.1"));
+    EXPECT_EQ(admitted[0].remote(), ruvia::ip_endpoint(*ruvia::ip_address::try_parse("203.0.113.9"), 4567));
+    EXPECT_EQ(admitted[1].remote(), ruvia::ip_endpoint(*ruvia::ip_address::try_parse("198.51.100.23"), 4660));
+    EXPECT_EQ(admitted[2].remote().address(), *ruvia::ip_address::try_parse("127.0.0.1"));
+    EXPECT_EQ(admitted[0].local(), ruvia::ip_endpoint(*ruvia::ip_address::try_parse("127.0.0.1"), port.endpoint().port()));
     EXPECT_EQ(logged, (std::vector<std::string>{"203.0.113.9", "198.51.100.23", "127.0.0.1"}));
 }
 

@@ -228,7 +228,11 @@ public:
         const bool borrow = storage == websocket_payload_storage::borrow && !masked;
         const bool continuation = position == websocket_fragment_position::middle || position == websocket_fragment_position::last;
         const bool final = position == websocket_fragment_position::whole || position == websocket_fragment_position::last;
-        const auto header_size = encode_websocket_frame_header(header, continuation ? std::uint8_t{0} : static_cast<std::uint8_t>(opcode), final, payload_value.size(), rsv1, masked);
+        const auto header_size = encode_websocket_frame_header(header, continuation ? std::uint8_t{0} : static_cast<std::uint8_t>(opcode), payload_value.size(), {
+                                                                                                                                                                     .final_ = final,
+                                                                                                                                                                     .rsv1_ = rsv1,
+                                                                                                                                                                     .masking_ = masked ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
+                                                                                                                                                                 });
         const auto mask_size = masked ? mask.size() : std::size_t{0};
         std::size_t additional_size = 0;
         for (const auto size : {borrowed_output_.size(), header_size, mask_size, borrow ? 0 : payload_value.size()}) {
@@ -507,8 +511,12 @@ std::optional<websocket_event> websocket_connection::next_event() & {
             return websocket_event::protocol_error(close_code);
         };
 
+        const websocket_frame_read_options frame_options{
+            .permessage_deflate_ = impl_->deflate_.has_value(),
+            .masking_ = impl_->role_ == websocket_connection_role::server ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
+        };
         for (;;) {
-            const auto read = websocket_try_read_frame(*impl_->input_, impl_->pending_consume_, impl_->receive_message_limit_, impl_->deflate_.has_value(), impl_->role_ == websocket_connection_role::server);
+            const auto read = websocket_try_read_frame(*impl_->input_, impl_->pending_consume_, impl_->receive_message_limit_, frame_options);
             if (const auto* need_input = read.need_input()) {
                 if (impl_->eof_received_) {
                     impl_->finish_at_eof();

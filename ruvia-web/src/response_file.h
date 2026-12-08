@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -241,87 +240,12 @@ struct native_directory_identity final {
     return native_directory_identity_of(status, ec);
 }
 
-// Opens `relative` ('/'-separated, as an index records it) below `directory`
-// one component at a time, refusing a symlink, "." or ".." in any component.
-[[nodiscard]] inline native_file_descriptor open_native_file_beneath_by_components(int directory, std::string_view relative, std::error_code& ec) noexcept {
-    // NAME_MAX of every supported filesystem; a longer component cannot exist.
-    constexpr std::size_t max_component_bytes = 255;
-    std::array<char, max_component_bytes + 1> component{};
-    native_file_descriptor parent;
-    for (;;) {
-        const auto separator = relative.find('/');
-        const auto name = relative.substr(0, separator);
-        if (name.empty() || name == "." || name == "..") {
-            ec = std::make_error_code(std::errc::permission_denied);
-            return native_file_descriptor();
-        }
-        if (name.size() > max_component_bytes) {
-            ec = std::make_error_code(std::errc::filename_too_long);
-            return native_file_descriptor();
-        }
-        std::memcpy(component.data(), name.data(), name.size());
-        component[name.size()] = '\0';
-        const int at = parent ? parent.get() : directory;
-        if (separator == std::string_view::npos) {
-            native_file_descriptor input(::openat(at, component.data(), native_file_open_flags | O_NOFOLLOW));
-            ec = input ? std::error_code{} : last_native_file_error();
-            return input;
-        }
-        // O_DIRECTORY | O_NOFOLLOW fails on a symlink rather than opening it.
-        native_file_descriptor next(::openat(at, component.data(), native_directory_open_flags | O_NOFOLLOW));
-        if (!next) {
-            ec = last_native_file_error();
-            return native_file_descriptor();
-        }
-        parent = std::move(next);
-        relative.remove_prefix(separator + 1);
-    }
-}
-
-#if defined(__linux__) && defined(SYS_openat2)
-// struct open_how and its resolve flags from the kernel ABI
-// (include/uapi/linux/openat2.h), declared here so the build needs only the
-// syscall number from the libc headers.
-struct native_open_how final {
-    std::uint64_t flags_;
-    std::uint64_t mode_;
-    std::uint64_t resolve_;
-};
-inline constexpr std::uint64_t native_resolve_no_magiclinks = 0x02;
-inline constexpr std::uint64_t native_resolve_no_symlinks = 0x04;
-inline constexpr std::uint64_t native_resolve_beneath = 0x08;
-
-// Cleared once the kernel reports openat2 missing; the component walk then
-// serves every later open in the process.
-inline std::atomic<bool> native_openat2_available{true};
-#endif
-
 // Opens `relative` below `directory` without following a symlink in any
 // component and without leaving `directory`: an index never records a
 // symlink, so a path that now resolves through one was swapped after it was
 // indexed and is refused. The handle is not validated here: the caller
 // snapshots it (index) or checks it against the indexed identity (response).
-[[nodiscard]] inline native_file_descriptor open_native_file_beneath(int directory, const http_native_path_char_type* relative, std::error_code& ec) noexcept {
-#if defined(__linux__) && defined(SYS_openat2)
-    if (native_openat2_available.load(std::memory_order_relaxed)) {
-        const native_open_how how{.flags_ = static_cast<std::uint64_t>(native_file_open_flags | O_NOFOLLOW), .mode_ = 0, .resolve_ = native_resolve_beneath | native_resolve_no_symlinks | native_resolve_no_magiclinks};
-        const auto opened = ::syscall(SYS_openat2, directory, relative, &how, sizeof(how));
-        if (opened >= 0) {
-            ec = {};
-            return native_file_descriptor(static_cast<int>(opened));
-        }
-        // ENOSYS: kernel before 5.6; EPERM: a seccomp filter that refuses the
-        // syscall. The component walk enforces the same rule.
-        if (errno == ENOSYS) {
-            native_openat2_available.store(false, std::memory_order_relaxed);
-        } else if (errno != EPERM) {
-            ec = last_native_file_error();
-            return native_file_descriptor();
-        }
-    }
-#endif
-    return open_native_file_beneath_by_components(directory, relative, ec);
-}
+[[nodiscard]] native_file_descriptor open_native_file_beneath(int directory, const http_native_path_char_type* relative, std::error_code& ec) noexcept;
 
 // Reads exactly `size` bytes at `offset` without moving the descriptor's file
 // position, so a handle shared by several ranges needs no seek. A file that

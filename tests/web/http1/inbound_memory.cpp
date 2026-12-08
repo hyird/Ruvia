@@ -33,16 +33,15 @@
 #include "ruvia/http2_frame.h"
 #include "ruvia/http2_hpack.h"
 #endif
-// Inbound buffer budgets on the streamed request body and CONNECT tunnel
-// paths. This executable owns its application with small inbound budgets.
+// Inbound buffer budgets exercised through HTTP/1 routes and raw clients.
 
 namespace inbound_memory_tests {
 
 constexpr auto scan_interval = std::chrono::milliseconds(10);
-// One tunnel read window fits the connection budget and two fit the worker
-// budget, but three do not. A streamed body's 8 KiB read buffer fits neither.
-constexpr std::size_t connection_budget = 6000;
-constexpr std::size_t worker_budget = 10000;
+// An ordinary head and one more read window fit together; a grown head
+// occupies the connection's budget. Five ordinary heads fit on one Worker.
+constexpr std::size_t connection_budget = 8 * 1024;
+constexpr std::size_t worker_budget = 21000;
 
 [[nodiscard]] ruvia::server_config inbound_memory_config() {
     return {
@@ -79,6 +78,8 @@ class inbound_memory_routes final {
     RUVIA_POST("/inbound-held-view", held_view_body, ruvia::stream_body);
     RUVIA_CONNECT("inbound-tunnel.test:443", tunnel);
     RUVIA_POST("/inbound-bounded", buffered_body, ruvia::body_limit<16>);
+    RUVIA_GET("/inbound-hold", hold_head);
+    RUVIA_GET("/inbound-stream-response", stream_response);
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> buffered_body(ruvia::context& context_value) {
@@ -116,6 +117,25 @@ class inbound_memory_routes final {
         // The body failed meanwhile: this read reports the exhausted budget.
         (void)co_await reader.read();
         co_return context_value.text("unreachable");
+    }
+
+    ruvia::task<void> hold_head(ruvia::context& context_value) {
+        auto& writer = context_value.stream();
+        if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
+            co_return;
+        }
+        co_await writer.write("holding");
+        (void)co_await ruvia::sleep_for(context_value.worker(), std::chrono::seconds(5), context_value.stop_token());
+    }
+
+    ruvia::task<void> stream_response(ruvia::context& context_value) {
+        auto& writer = context_value.stream();
+        if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
+            co_return;
+        }
+        co_await writer.write("first-stream-chunk");
+        (void)co_await ruvia::sleep_for(context_value.worker(), std::chrono::seconds(1), context_value.stop_token());
+        co_await writer.write("last-stream-chunk");
     }
 
     // Acknowledges each borrowed chunk and reports inbound budget exhaustion.
@@ -235,6 +255,90 @@ TEST(Ruvia, http1_head_rejections_answer_with_their_complete_error_text) {
         EXPECT_NE(response.find(R"("detail":"unsupported Expect header","code":"unsupported_expectation")"), std::string::npos);
         client.close();
     }
+    server.finish();
+}
+
+constexpr std::string_view small_request =
+    "POST /inbound-buffered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
+
+TEST(Ruvia, http1_request_head_growth_uses_the_connection_inbound_budget) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(inbound_memory_config());
+    test_client client(io, server.endpoint());
+    client.send("POST /inbound-buffered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\nX-Example: " +
+        std::string(9000, 'x') + "\r\n\r\nx");
+    const auto rejected = client.read_to_end();
+    EXPECT_TRUE(rejected.starts_with("HTTP/1.1 503 "));
+    EXPECT_NE(rejected.find("inbound_buffer_limit"), std::string::npos);
+
+    test_client next(io, server.endpoint());
+    next.send(small_request);
+    const auto response = next.read_to_end();
+    EXPECT_TRUE(response.starts_with("HTTP/1.1 200 "));
+    EXPECT_TRUE(response.ends_with("\r\n\r\n1"));
+    server.finish();
+}
+
+TEST(Ruvia, http1_active_request_heads_share_the_worker_inbound_budget) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(inbound_memory_config());
+    std::array<std::optional<test_client>, 5> holding;
+    for (auto& client : holding) {
+        client.emplace(io, server.endpoint());
+        client->send("GET /inbound-hold HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        ASSERT_TRUE(client->read_until("holding\r\n"));
+    }
+    test_client third(io, server.endpoint());
+    third.send(small_request);
+    const auto rejected = third.read_to_end();
+    EXPECT_TRUE(rejected.starts_with("HTTP/1.1 503 "));
+    EXPECT_NE(rejected.find("inbound_buffer_limit"), std::string::npos);
+
+    holding.front()->finish_sending();
+    (void)holding.front()->read_to_end();
+    test_client next(io, server.endpoint());
+    next.send(small_request);
+    const auto response = next.read_to_end();
+    EXPECT_TRUE(response.starts_with("HTTP/1.1 200 "));
+    EXPECT_TRUE(response.ends_with("\r\n\r\n1"));
+    for (auto& client : holding) {
+        client->close();
+    }
+    server.finish();
+}
+
+TEST(Ruvia, http1_stream_pipeline_hands_over_charged_input_at_the_connection_limit) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(inbound_memory_config());
+    test_client client(io, server.endpoint());
+    client.send("GET /inbound-stream-response HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    ASSERT_TRUE(client.read_until("first-stream-chunk\r\n"));
+    client.send(small_request);
+    client.finish_sending();
+    const auto response = client.read_to_end();
+    EXPECT_NE(response.find("last-stream-chunk\r\n"), std::string::npos);
+    EXPECT_NE(response.find("HTTP/1.1 200 "), std::string::npos);
+    EXPECT_TRUE(response.ends_with("\r\n\r\n1"));
+    server.finish();
+}
+
+TEST(Ruvia, http1_peer_lookahead_uses_the_inbound_budget_after_stream_commit) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server(inbound_memory_config());
+    test_client client(io, server.endpoint());
+    client.send("GET /inbound-stream-response HTTP/1.1\r\nHost: localhost\r\nX-Large: " + std::string(4500, 'x') + "\r\n\r\n");
+    ASSERT_TRUE(client.read_until("first-stream-chunk\r\n"));
+    client.send(small_request);
+    const auto truncated = client.read_to_end();
+    EXPECT_EQ(truncated.find("last-stream-chunk\r\n"), std::string::npos);
+    EXPECT_EQ(truncated.find("HTTP/1.1 503 "), std::string::npos);
+    EXPECT_EQ(truncated.find("\r\n0\r\n\r\n"), std::string::npos);
+
+    test_client next(io, server.endpoint());
+    next.send(small_request);
+    const auto response = next.read_to_end();
+    EXPECT_TRUE(response.starts_with("HTTP/1.1 200 "));
+    EXPECT_TRUE(response.ends_with("\r\n\r\n1"));
     server.finish();
 }
 

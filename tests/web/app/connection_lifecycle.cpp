@@ -12,6 +12,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -24,6 +25,7 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop.h"
@@ -37,6 +39,20 @@
 
 namespace connection_lifecycle_test {
 using namespace std::chrono_literals;
+
+template <typename description_type>
+concept endpoint_snapshot_source = !std::is_base_of_v<ruvia::connection_endpoints, description_type> &&
+    !std::is_constructible_v<ruvia::connection_endpoints, const description_type&> &&
+    !std::is_convertible_v<const description_type&, const ruvia::connection_endpoints&> &&
+    !std::is_convertible_v<description_type*, ruvia::connection_endpoints*> &&
+    requires(const description_type& description) {
+        { description.endpoint_snapshot() } noexcept -> std::same_as<ruvia::connection_endpoints>;
+    };
+
+static_assert(endpoint_snapshot_source<ruvia::connection_info>);
+static_assert(endpoint_snapshot_source<ruvia::connection_event>);
+static_assert(endpoint_snapshot_source<ruvia::tls_client_hello_record>);
+static_assert(endpoint_snapshot_source<ruvia::server_connection>);
 
 struct loops final {
     asio::io_context first_, second_;
@@ -99,22 +115,25 @@ struct payload final {
     }
 };
 
+ruvia::task<void> record_unexpected_handler(std::atomic<unsigned>& handlers) {
+    ++handlers;
+    co_return;
+}
+
 TEST(Ruvia, connection_admission_rejects_before_tcp_tls_or_quic_handshake) {
     loops runtime;
     asio::io_context io;
     ruvia::test::tcp_port_reservation plain(io), tls(io);
     const ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
     std::atomic<unsigned> admissions{}, quic_admissions{}, opens{}, closes{}, hellos{}, handlers{};
-    ruvia::http_server_group server(runtime.connections_, [&](const ruvia::worker_ref&) {
-        return ruvia::http_server_callbacks{.request_stream_ = [&](ruvia::request_stream&) -> ruvia::task<void> {
-            ++handlers;
-            co_return;
-        }, .connection_ = [&](ruvia::server_connection&) -> ruvia::task<void> {
-            ++handlers;
-            co_return;
-        }, .tls_client_hello_ = [&](const ruvia::tls_client_hello_record&) noexcept {
+    ruvia::http_server_group server(runtime.connections_, [&admissions, &quic_admissions, &opens, &closes, &hellos, &handlers](const ruvia::worker_ref&) {
+        return ruvia::http_server_callbacks{.request_stream_ = [&handlers](ruvia::request_stream&) {
+            return record_unexpected_handler(handlers);
+        }, .connection_ = [&handlers](ruvia::server_connection&) {
+            return record_unexpected_handler(handlers);
+        }, .tls_client_hello_ = [&hellos](const ruvia::tls_client_hello_record&) noexcept {
             ++hellos;
-        }, .connection_admission_ = [&](const ruvia::connection_event& event) noexcept {
+        }, .connection_admission_ = [&admissions, &quic_admissions](const ruvia::connection_event& event) noexcept {
             EXPECT_NE(event.connection_id(), 0u);
             EXPECT_EQ(event.local().address(), *ruvia::ip_address::try_parse("127.0.0.1"));
             EXPECT_EQ(event.remote().address(), *ruvia::ip_address::try_parse("127.0.0.1"));
@@ -124,10 +143,10 @@ TEST(Ruvia, connection_admission_rejects_before_tcp_tls_or_quic_handshake) {
                 ++quic_admissions;
             }
             return false;
-        }, .connection_open_ = [&](const ruvia::connection_event&) -> std::shared_ptr<void> {
+        }, .connection_open_ = [&opens](const ruvia::connection_event&) -> std::shared_ptr<void> {
             ++opens;
             return {};
-        }, .connection_close_ = [&](const ruvia::connection_event&, const std::shared_ptr<void>&, const ruvia::connection_close_info&) noexcept {
+        }, .connection_close_ = [&closes](const ruvia::connection_event&, const std::shared_ptr<void>&, const ruvia::connection_close_info&) noexcept {
             ++closes;
         }};
     });
@@ -234,7 +253,7 @@ TEST(Ruvia, connection_registry_closes_adopted_and_accepted_ids_and_retains_owne
     EXPECT_EQ(failures.load(), 1u);
 }
 
-TEST(Ruvia, connection_descriptions_report_the_event_endpoints) {
+TEST(Ruvia, connection_endpoint_snapshots_outlive_request_and_listener_callbacks) {
     loops runtime;
     asio::io_context io;
     ruvia::test::tcp_port_reservation raw_port(io), stream_port(io);
@@ -245,7 +264,7 @@ TEST(Ruvia, connection_descriptions_report_the_event_endpoints) {
         return ruvia::http_server_callbacks{.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
             {
                 const std::scoped_lock lock(mutex);
-                served.push_back(stream.connection());
+                served.push_back(stream.connection().endpoint_snapshot());
             }
             if (co_await stream.stream().commit() == ruvia::stream_commit_result::body) {
                 co_await stream.stream().finish();
@@ -254,13 +273,13 @@ TEST(Ruvia, connection_descriptions_report_the_event_endpoints) {
         }, .connection_ = [&](ruvia::server_connection& connection) -> ruvia::task<void> {
             {
                 const std::scoped_lock lock(mutex);
-                served.push_back(connection);
+                served.push_back(connection.endpoint_snapshot());
             }
             handled.release();
             co_return;
         }, .connection_open_ = [&](const ruvia::connection_event& event) -> std::shared_ptr<void> {
             const std::scoped_lock lock(mutex);
-            opened.push_back(event);
+            opened.push_back(event.endpoint_snapshot());
             return {};
         }};
     });
@@ -270,19 +289,22 @@ TEST(Ruvia, connection_descriptions_report_the_event_endpoints) {
     asio::ip::tcp::socket raw_peer(io), stream_peer(io);
     raw_peer.connect(raw_port.endpoint());
     stream_peer.connect(stream_port.endpoint());
+    const std::array destinations{ruvia::to_ip_endpoint(raw_peer.remote_endpoint()), ruvia::to_ip_endpoint(stream_peer.remote_endpoint())};
+    const std::array sources{ruvia::to_ip_endpoint(raw_peer.local_endpoint()), ruvia::to_ip_endpoint(stream_peer.local_endpoint())};
     asio::write(stream_peer, asio::buffer(std::string_view("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")));
     ASSERT_TRUE(handled.try_acquire_for(5s));
     ASSERT_TRUE(handled.try_acquire_for(5s));
     EXPECT_TRUE(closed(raw_peer));
     EXPECT_TRUE(closed(stream_peer));
     runtime.connections_[0].submit(server.shutdown(runtime.connections_[0].worker())).take_value().take_value();
-    const std::array peer_ports{raw_peer.local_endpoint().port(), stream_peer.local_endpoint().port()};
     ASSERT_EQ(served.size(), 2u);
-    for (const auto& description : served) {
-        EXPECT_NE(description.connection_id(), 0u);
-        EXPECT_TRUE(std::ranges::find(opened, description) != opened.end());
-        EXPECT_TRUE(std::ranges::find(peer_ports, description.remote().port()) != peer_ports.end());
-        EXPECT_EQ(description.local().address(), *ruvia::ip_address::try_parse("127.0.0.1"));
+    ASSERT_EQ(opened.size(), served.size());
+    for (std::size_t i = 0; i < destinations.size(); ++i) {
+        const auto found = std::ranges::find(served, destinations[i], &ruvia::connection_endpoints::local);
+        ASSERT_NE(found, served.end());
+        EXPECT_NE(found->connection_id(), 0u);
+        EXPECT_EQ(found->remote(), sources[i]);
+        EXPECT_NE(std::ranges::find(opened, *found), opened.end());
     }
 }
 
@@ -292,6 +314,7 @@ TEST(Ruvia, single_owner_connection_close_event_can_reenter_retired_id_control) 
     ruvia::test::tcp_port_reservation port(io);
     std::atomic<std::uint64_t> id{};
     std::binary_semaphore opened{0}, ended{0};
+    ruvia::connection_endpoints opened_endpoints;
     ruvia::http_server* owner{};
     std::optional<ruvia::root_task<bool>> reentered;
     ruvia::http_server server(runtime.connections_[0], {.connection_ = [&](ruvia::server_connection& connection) -> ruvia::task<void> {
@@ -303,8 +326,10 @@ TEST(Ruvia, single_owner_connection_close_event_can_reenter_retired_id_control) 
         }
     }, .connection_open_ = [&](const ruvia::connection_event& event) -> std::shared_ptr<void> {
         id = event.connection_id();
+        opened_endpoints = event.endpoint_snapshot();
         return std::make_shared<int>(42);
     }, .connection_close_ = [&](const ruvia::connection_event& event, const std::shared_ptr<void>& state, const ruvia::connection_close_info&) noexcept {
+        EXPECT_EQ(event.endpoint_snapshot(), opened_endpoints);
         reentered.emplace(runtime.connections_[0].submit(owner->close_connection(event.connection_id())).take_value());
         EXPECT_EQ(*std::static_pointer_cast<int>(state), 42);
         ended.release();

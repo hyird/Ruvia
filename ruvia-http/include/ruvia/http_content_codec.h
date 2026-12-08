@@ -52,10 +52,10 @@ struct http_content_decode_options final {
 
 // Decodes the listed codings in reverse order. gzip members and zstd frames are
 // consumed through the end of their input; Brotli trailing bytes are rejected.
-// An empty coded representation decodes to empty content. The exact
-// decoded-size cap applies to every intermediate representation, and each one
-// is released before the next stage completes. Codec failures throw
-// http_content_codec_error.
+// An empty wire representation decodes to empty content; otherwise every
+// compressed layer must contain its own coded bytes. The exact decoded-size
+// cap applies to every intermediate representation, and each one is released
+// before the next stage completes. Codec failures throw http_content_codec_error.
 [[nodiscard]] tl::expected<std::string, http_content_decode_error> decode_http_content(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options);
 
 using http_content_decode_failure = decode_failure<http_content_decode_error>;
@@ -180,10 +180,10 @@ private:
 
 class http_content_codecs;
 
-// RAII lease for a pooled encoder from http_content_codecs. Destroying a
-// non-discarded lease resets and returns the encoder to the pool, unless the
-// scope is unwinding an exception: failed native state never crosses
-// representations. discard() destroys a failed encoder instead of pooling it.
+// RAII lease for a pooled encoder from http_content_codecs. Destruction
+// resets and returns the encoder unless it has failed or destruction occurs
+// while unwinding an exception thrown since acquisition. discard() explicitly
+// destroys an encoder without returning it to the pool.
 class http_content_encoder_lease final {
 public:
     http_content_encoder_lease(const http_content_encoder_lease&) = delete;
@@ -192,6 +192,7 @@ public:
         codecs_(std::exchange(other.codecs_, nullptr)),
         encoder_(std::move(other.encoder_)),
         uncaught_exceptions_(other.uncaught_exceptions_) {}
+    http_content_encoder_lease& operator=(http_content_encoder_lease&&) = delete;
     ~http_content_encoder_lease() {
         if (std::uncaught_exceptions() != uncaught_exceptions_) {
             discard();
@@ -231,6 +232,8 @@ public:
     ~http_content_codecs();
     http_content_codecs(const http_content_codecs&) = delete;
     http_content_codecs& operator=(const http_content_codecs&) = delete;
+    http_content_codecs(http_content_codecs&&) = delete;
+    http_content_codecs& operator=(http_content_codecs&&) = delete;
 
     // identity has no encoder and throws std::logic_error.
     [[nodiscard]] http_content_encoder_lease acquire_encoder(http_content_coding coding) & RUVIA_LIFETIMEBOUND;

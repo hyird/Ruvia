@@ -1294,10 +1294,7 @@ class http1_interim_routes final {
         link_value.assign("changed before starting the operation");
         if (context_value.request().protocol_version() == ruvia::http_protocol_version::http11) {
             ruvia::task_scope output(context_value.worker());
-            const auto send_first = [&]() -> ruvia::task<void> {
-                co_await std::move(first);
-            };
-            output.spawn(send_first());
+            output.spawn(std::move(first));
             unsigned rejected = 0;
             for (unsigned attempt = 0; attempt < 2; ++attempt) {
                 try {

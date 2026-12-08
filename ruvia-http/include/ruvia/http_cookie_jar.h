@@ -28,6 +28,8 @@ struct http_cookie_jar_options final {
 // count and byte budgets.
 class http_cookie_jar final {
 public:
+    // An HTTP(S) scheme and nonempty host without a port are required;
+    // an invalid origin throws std::invalid_argument.
     explicit http_cookie_jar(const http_origin_view& origin, http_cookie_jar_options options = {});
     http_cookie_jar(http_scheme scheme, std::string_view host, http_cookie_jar_options options = {});
     template <std::same_as<std::string> string_type>
@@ -142,7 +144,7 @@ private:
         bool expired_{false};
     };
 
-    void normalize_host() noexcept;
+    void normalize_host();
     void set_cookie_impl(std::string_view name, std::string_view value, std::string* owned_name, std::string* owned_value);
     [[nodiscard]] std::optional<received_cookie> accept_set_cookie_view(std::string_view set_cookie_value, std::chrono::system_clock::time_point now) const;
     bool store_received_cookie(const received_cookie& cookie, std::chrono::system_clock::time_point now);

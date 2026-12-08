@@ -1,3 +1,5 @@
+#include "ruvia/client_tls.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -227,6 +229,25 @@ TEST(Ruvia, http1_tls_close_delimited_response_requires_close_notify) {
     }
 }
 
+TEST(Ruvia, native_tls_scope_rejects_invalid_hosts) {
+    constexpr std::array hosts{std::string_view{"."}, std::string_view{"bad..example"}, std::string_view{"host\0.invalid", 13}};
+    for (const auto host : hosts) {
+        EXPECT_THROW((ruvia::native_tls_context_scope{host, ruvia::max_outgoing_tls_records}), std::invalid_argument);
+    }
+}
+
+TEST(Ruvia, client_tls_stream_rejects_invalid_hosts) {
+    const std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_client_method()), &SSL_CTX_free);
+    ASSERT_TRUE(context);
+    const std::unique_ptr<SSL, decltype(&SSL_free)> stream(SSL_new(context.get()), &SSL_free);
+    ASSERT_TRUE(stream);
+
+    constexpr std::array hosts{std::string_view{}, std::string_view{"."}, std::string_view{"bad..example"}, std::string_view{"host\0.invalid", 13}};
+    for (const auto host : hosts) {
+        EXPECT_EQ(ruvia::prepare_client_tls_stream(*stream, host, {}), ruvia::client_tls_setup_error::sni_failed);
+    }
+}
+
 // RFC 9110 §4.3.4 and RFC 9525 §6.3: a DNS name is authenticated only by a
 // DNS-ID subjectAltName. A certificate naming the host only in its subject
 // Common Name, or through a wildcard that is not a whole left-most label,
@@ -241,7 +262,7 @@ TEST(Ruvia, http_client_tls_matches_dns_names_only_against_dns_id_subject_alt_na
     const std::array cases{
         identity_case{"localhost", std::string(), "localhost", false},
         identity_case{"www.example.com", std::string("DNS:w*.example.com"), "www.example.com", false},
-        identity_case{"www.example.com", std::string("DNS:*.example.com"), "www.example.com", true},
+        identity_case{"www.example.com", std::string("DNS:*.example.com"), "www.example.com.", true},
     };
     for (const auto& identity_value : cases) {
         decltype(auto) io = ruvia::test::new_test_io_context();

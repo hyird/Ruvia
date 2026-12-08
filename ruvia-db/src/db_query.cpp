@@ -1385,12 +1385,8 @@ std::string escape_like_pattern(std::string_view input) {
     return pattern;
 }
 
-void db_query::storage_deleter_type::operator()(detail::db_query_storage* storage) const noexcept {
-    std::default_delete<detail::db_query_storage>{}(storage);
-}
-
 db_query::db_query() :
-    storage_(std::make_unique<detail::db_query_storage>().release(), storage_deleter_type{}) {}
+    storage_(std::make_unique<detail::db_query_storage>()) {}
 db_query::db_query(storage_owner_type storage) noexcept :
     storage_(std::move(storage)) {}
 db_query::db_query(db_query&&) noexcept = default;
@@ -1480,7 +1476,7 @@ detail::db_query_storage::db_query_storage(const db_query_storage& source) :
 }
 
 db_query::storage_owner_type db_query::copy_storage(const detail::db_query_storage& source) {
-    return storage_owner_type(std::make_unique<detail::db_query_storage>(source).release(), storage_deleter_type{});
+    return std::make_unique<detail::db_query_storage>(source);
 }
 db_query db_query::clone() const {
     return db_query(copy_storage(storage()));
@@ -1980,7 +1976,7 @@ void db_query::do_insert_from(db_query&& query) {
     s.queries_.push_back(adopt(std::move(query)));
     s.insert_query_ = index;
 }
-db_query& db_query::on_conflict(const db_conflict_options& conflict) {
+db_query& db_query::on_conflict(const db_conflict_options& conflict) & {
     auto& s = storage();
     if (s.kind_ != db_query_kind::insert) {
         throw std::invalid_argument("ON CONFLICT requires an INSERT");
@@ -2197,7 +2193,7 @@ db_statement& db_statement::operator=(db_statement&& other) noexcept {
     return *this;
 }
 
-pg_query& pg_query::on_conflict(const pg_conflict_options& conflict) {
+pg_query& pg_query::on_conflict(const pg_conflict_options& conflict) & {
     query_.on_conflict({
         .conflict_target_ = conflict.conflict_target_,
         .constraint_ = conflict.constraint_,

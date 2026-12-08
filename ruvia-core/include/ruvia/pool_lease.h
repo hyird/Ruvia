@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/suspend_race.h"
@@ -34,7 +35,7 @@ public:
     pool_lease_scheduler& operator=(pool_lease_scheduler&&) = delete;
     ~pool_lease_scheduler();
 
-    [[nodiscard]] pool_lease_acquire_operation acquire(operation_options options = {}) & noexcept;
+    [[nodiscard]] pool_lease_acquire_operation acquire(operation_options options = {}) & noexcept RUVIA_LIFETIMEBOUND;
     pool_lease_acquire_operation acquire(operation_options = {}) && = delete;
     [[nodiscard]] std::optional<std::size_t> try_acquire() noexcept;
 

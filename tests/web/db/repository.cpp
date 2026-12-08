@@ -3,6 +3,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -21,6 +22,7 @@
 
 #include "backend_client_fixture.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/event_loop.h"
@@ -2401,6 +2403,59 @@ static_assert(db_cache_allows_const_clear<ruvia::db_query_result_cache>);
 static_assert(db_command_set_allows_query<ruvia::db_command_set<ruvia::db_executor>, std::span<const ruvia::db_value>>);
 static_assert(!db_command_set_allows_query<ruvia::db_command_set<ruvia::db_executor>, std::initializer_list<ruvia::db_value>>);
 static_assert(!db_command_set_allows_execute<ruvia::db_command_set<ruvia::db_executor>, std::initializer_list<ruvia::db_value>>);
+
+using contract_entity = db_repository_test::entity_type;
+using field_reference = ruvia::db_field_reference<contract_entity, "id">;
+static_assert(std::default_initializable<field_reference>);
+static_assert(std::constructible_from<field_reference, ruvia::borrowed_text>);
+static_assert(!std::convertible_to<ruvia::borrowed_text, field_reference>);
+
+template <typename builder_type>
+concept borrows_values_columns = requires(builder_type&& builder) {
+    std::forward<builder_type>(builder).row({}).columns();
+};
+
+template <typename builder_type>
+concept borrows_values_query = requires(builder_type&& builder) {
+    { std::forward<builder_type>(builder).row({}).query() } -> std::same_as<const ruvia::db_query&>;
+};
+
+template <typename builder_type>
+concept borrows_read_query = requires(builder_type&& builder) {
+    { std::forward<builder_type>(builder).select({"id"}).limit(1).query() } -> std::same_as<const ruvia::db_query&>;
+};
+
+template <typename builder_type>
+concept borrows_write_query = requires(builder_type&& builder) {
+    { std::forward<builder_type>(builder).where(contract_entity::column<"id">() == 1).returning().query() } -> std::same_as<const ruvia::db_query&>;
+};
+
+template <typename builder_type>
+concept borrows_pg_query = requires(builder_type&& builder) {
+    { std::forward<builder_type>(builder).from("items").distinct_on({ruvia::db_expr::column("id")}).query() } -> std::same_as<const ruvia::db_query&>;
+};
+
+using read_builder = ruvia::db_query_builder<contract_entity>;
+using write_builder = ruvia::db_write_query_builder<contract_entity>;
+static_assert(borrows_values_columns<ruvia::db_values_builder&>);
+static_assert(!borrows_values_columns<ruvia::db_values_builder>);
+static_assert(borrows_values_query<ruvia::db_values_builder&>);
+static_assert(!borrows_values_query<ruvia::db_values_builder>);
+static_assert(borrows_read_query<read_builder&>);
+static_assert(!borrows_read_query<read_builder>);
+static_assert(borrows_write_query<write_builder&>);
+static_assert(!borrows_write_query<write_builder>);
+static_assert(borrows_pg_query<ruvia::pg_query&>);
+static_assert(!borrows_pg_query<ruvia::pg_query>);
+static_assert(requires {
+    { ruvia::db_values_builder({"id"}).row({ruvia::db_expr::value(1)}).take_query() } -> std::same_as<ruvia::db_query>;
+    { ruvia::pg_query{}.select({ruvia::db_expr::column("id")}).from("items").limit(1).take_query() } -> std::same_as<ruvia::db_query>;
+    { ruvia::db_values_builder({"id"}).row({ruvia::db_expr::value(1)}).take_columns() } -> std::same_as<std::vector<std::string>>;
+});
+static_assert(requires(read_builder&& read, write_builder&& write) {
+    { std::move(read).select({"id"}).limit(1) } -> std::same_as<read_builder&&>;
+    { std::move(write).where(contract_entity::column<"id">() == 1).returning() } -> std::same_as<write_builder&&>;
+});
 }  // namespace
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
@@ -2502,10 +2557,10 @@ TEST(Ruvia, db_exception_and_values_builder_noexcept_contracts) {
     EXPECT_FALSE(empty_details.sql_state().has_value());
     EXPECT_FALSE(empty_details.constraint_name().has_value());
 
-    ruvia::db_values_builder values({"id", "name"});
-    values.row({ruvia::db_expr::value(1), ruvia::db_expr::value("alice")});
-    static_assert(noexcept(std::move(values).take_query()));
-    const auto query = std::move(values).take_query();
+    static_assert(noexcept(std::declval<ruvia::db_values_builder&&>().take_query()));
+    const auto query = ruvia::db_values_builder({"id", "name"})
+                           .row({ruvia::db_expr::value(1), ruvia::db_expr::value("alice")})
+                           .take_query();
 #ifdef RUVIA_ENABLE_POSTGRESQL
     const auto compiled = query.compile(ruvia::db_driver::postgresql);
     EXPECT_NE(compiled.sql().find("VALUES"), std::string_view::npos);

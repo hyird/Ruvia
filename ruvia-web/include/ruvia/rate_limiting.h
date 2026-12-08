@@ -171,7 +171,7 @@ public:
 
     static constexpr bool ruvia_uses_route_rate_limit = true;
 
-    task<void> invoke(context& context_value, next& next_value) {
+    [[nodiscard]] task<void> invoke(context& context_value, next& next_value) {
         detail::enforce_route_rate_limit(context_value, this, rule_);
         co_await next_value();
     }

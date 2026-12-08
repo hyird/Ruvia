@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -38,6 +39,7 @@
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/task_scope.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
@@ -169,6 +171,9 @@ public:
 
     [[nodiscard]] const worker_ref& worker() const& noexcept {
         return worker_;
+    }
+    [[nodiscard]] bool active() const noexcept {
+        return phase_ == phase_type::active;
     }
 
     [[nodiscard]] bool try_charge_in_flight(std::size_t bytes_value) noexcept;
@@ -658,22 +663,10 @@ public:
     [[nodiscard]] bool informational_active() const noexcept {
         return informational_phase_ == informational_delivery_phase::active;
     }
-    void begin_informational() noexcept {
-        informational_phase_ = informational_delivery_phase::active;
-    }
     void request_informational_stop() noexcept {
         informational_stop_requested_ = informational_stop_requested_ || informational_active();
         if (informational_abort_) {
             informational_abort_->request_stop();
-        }
-    }
-    // The informational callbacks of an HTTP/2 or HTTP/3 response, run
-    // outside its connection's event dispatch, returned: their failure, if
-    // any, becomes the response's.
-    void finish_informational(const std::exception_ptr& failure) noexcept {
-        informational_phase_ = failure ? informational_delivery_phase::failed : informational_delivery_phase::idle;
-        if (failure) {
-            failure_ = failure;
         }
     }
     [[nodiscard]] static constexpr std::size_t saturating_mul(std::size_t left, std::size_t right) noexcept {
@@ -754,6 +747,7 @@ public:
         trailers_reservation_.shrink_to(headers_heap_bytes(trailers_, trailers_.capacity()));
         informational_.clear();
         informational_budget_ = {};
+        informational_delivered_ = 0;
         informational_reservation_.shrink_to(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)));
     }
 #ifdef RUVIA_ENABLE_HTTP3
@@ -960,6 +954,93 @@ inline void retain_http_client_trailers(http_client_response_state& state_value,
     }
     state_value.trailers_reservation_.resize_to(http_client_response_state::headers_heap_bytes(replacement, replacement.capacity()));
     state_value.trailers_ = std::move(replacement);
+}
+
+// task_scope::spawn starts its child immediately. Yield before running user
+// code so informational callbacks cannot reenter the transport's event pump.
+struct http_client_informational_dispatch_turn final {
+    const worker_ref& worker_;
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        return false;
+    }
+    void await_suspend(std::coroutine_handle<> continuation) const noexcept {
+        worker_.defer_resume(continuation);
+    }
+    void await_resume() const noexcept {}
+};
+
+template <typename settle_type>
+void settle_multiplexed_client_informational(http_client_response_state& response, std::exception_ptr failure, const settle_type& settle_stream) noexcept {
+    // Rearming read inactivity must see the delivery as no longer active.
+    response.informational_phase_ = http_client_response_state::informational_delivery_phase::idle;
+    settle_stream(response, failure);
+    if (failure) {
+        response.informational_phase_ = http_client_response_state::informational_delivery_phase::failed;
+        response.failure_ = std::move(failure);
+    }
+    response.head_signal_.notify();
+    response.body_signal_.notify();
+}
+
+template <typename release_type, typename settle_type>
+[[nodiscard]] task<void> deliver_multiplexed_client_informational(std::unique_ptr<http_client_response_state, release_type> borrow, operation_deadline timeout, settle_type settle_stream) {
+    auto response = std::move(borrow);
+    co_await http_client_informational_dispatch_turn{response->memory_domain().worker()};
+    std::exception_ptr failure;
+    try {
+        co_await response->dispatch_informational(timeout);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    settle_multiplexed_client_informational(*response, std::move(failure), settle_stream);
+}
+
+template <typename release_type, typename settle_type>
+void queue_multiplexed_client_informational(task_scope& tasks, http_client_response_state& response, http_client_stream_timer& timer, const operation_deadline& timeout, std::size_t& borrowed_operations, release_type release, settle_type settle_stream) {
+    if (!response.informational_callback_ || response.informational_active()) {
+        return;
+    }
+    response.informational_phase_ = http_client_response_state::informational_delivery_phase::active;
+    timer.read_deadline_.reset();
+    response.retain_reference();
+    ++borrowed_operations;
+    // Own both borrows before constructing or spawning the cold task.
+    auto release_borrow = [release](http_client_response_state* value) noexcept {
+        value->release_reference();
+        release();
+    };
+    try {
+        tasks.spawn(deliver_multiplexed_client_informational(std::unique_ptr<http_client_response_state, decltype(release_borrow)>(&response, release_borrow), timeout, settle_stream));
+    } catch (...) {
+        settle_multiplexed_client_informational(response, std::current_exception(), settle_stream);
+    }
+}
+
+enum class http_client_data_receive_status : std::uint8_t {
+    progress,
+    waiting_for_credit,
+    too_large,
+};
+
+[[nodiscard]] inline http_client_data_receive_status receive_multiplexed_client_data(http_client_response_state& response, http_client_stream_timer& timer, std::string_view bytes, http_received_data_credit&& credit, std::size_t max_bytes) {
+    if (!response.append_received_body(bytes, max_bytes)) {
+        return http_client_data_receive_status::too_large;
+    }
+    if (!response.retain_data_credit(std::move(credit))) {
+        return http_client_data_receive_status::progress;
+    }
+    // A consumer must return credit before the peer can make more progress.
+    timer.read_deadline_.reset();
+    return http_client_data_receive_status::waiting_for_credit;
+}
+
+inline void finish_multiplexed_client_body(http_client_response_state& response, const http_stream_message_end_event& end, const operation_deadline& timeout, std::size_t max_decoded_bytes) {
+    if (!end.trailers().empty()) {
+        retain_http_client_trailers(response, end.trailers());
+    }
+    finish_http_client_response_body(response, timeout, end.content_semantics() == http_message_content_semantics::content, max_decoded_bytes);
+    response.complete_ = true;
 }
 
 enum class http_client_operation_lane : std::uint8_t {

@@ -485,6 +485,31 @@ TEST(Ruvia, response_cookie_plan_replaces_default_paths_without_merging_explicit
     }
 }
 
+TEST(RuviaHttpPublicApi, cookie_jar_rejects_invalid_fixed_origins) {
+    using ruvia::http_cookie_jar;
+    using ruvia::http_scheme;
+
+    EXPECT_THROW((http_cookie_jar(static_cast<http_scheme>(2), "example.test")), std::invalid_argument);
+    EXPECT_THROW((http_cookie_jar(http_scheme::http, "")), std::invalid_argument);
+    EXPECT_THROW((http_cookie_jar(http_scheme::http, "example.test:443")), std::invalid_argument);
+    EXPECT_THROW((http_cookie_jar(http_scheme::https, std::string{"[not-an-ip]"})), std::invalid_argument);
+    EXPECT_THROW((http_cookie_jar(http_scheme::https, std::string_view("example.test\0", 13))), std::invalid_argument);
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_distinguishes_ip_literals_from_dns_names) {
+    const auto now = std::chrono::system_clock::time_point{};
+    ruvia::http_cookie_jar future(ruvia::http_scheme::https, "[v1.example.test]");
+    EXPECT_FALSE(future.apply_set_cookie("/", "sid=domain; Domain=example.test", now));
+    EXPECT_TRUE(future.apply_set_cookie("/", "sid=host-only; Secure", now));
+    EXPECT_EQ(future.format_cookie_header("/", true, now), "sid=host-only");
+
+    for (std::string_view host : {"[::1]", "::1"}) {
+        ruvia::http_cookie_jar ipv6(ruvia::http_scheme::https, host);
+        EXPECT_TRUE(ipv6.apply_set_cookie("/", "sid=v6; Secure", now));
+        EXPECT_EQ(ipv6.format_cookie_header("/", true, now), "sid=v6");
+    }
+}
+
 TEST(RuviaHttpPublicApi, cookie_jar_scopes_prefixes_and_deletes_by_max_age) {
     const auto now = std::chrono::system_clock::now();
     ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "sub.example.com", {.max_cookies_ = 8, .max_cookie_bytes_ = 1024});

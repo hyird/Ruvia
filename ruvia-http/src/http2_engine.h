@@ -34,6 +34,7 @@
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_client_response_head.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_protocol.h"
@@ -60,6 +61,7 @@ struct http2_header_decode_context final {
 
     http2_stream_state& stream_;
     binary_field_section_size decoded_header_list_size_;
+    http_field_section_budget trailer_budget_{http_trailer_section_budget()};
     request_field_state request_fields_{request_field_framing::binary};
 };
 
@@ -159,19 +161,21 @@ struct http2_header_decode_context final {
     return stream.append_remote_header(name, value, kind);
 }
 
-[[nodiscard]] inline bool http2_on_decoded_request_trailer(http2_header_decode_context& context_value, std::string_view name, std::string_view value) {
+[[nodiscard]] inline bool http2_on_decoded_trailer(http2_header_decode_context& context_value, http_connection_role receiver, std::string_view name, std::string_view value) {
     if (!context_value.decoded_header_list_size_.add(name, value)) {
         return false;
     }
 
-    // Pseudo-header and connection-specific fields, including a TE value other
-    // than "trailers", are malformed (RFC 9113 sections 8.1 and 8.2.2). A field
-    // merely not permitted as a trailer binds only the sender (RFC 9110 section
-    // 6.5.1) and is discarded.
-    if (!http2_is_valid_regular_header(name, value) || (name == "te" && !is_valid_binary_http_te_field_value(value, http_field_list_role::recipient))) {
-        return false;
+    switch (classify_received_binary_trailer(context_value.trailer_budget_, receiver, name, value)) {
+        case binary_trailer_field_disposition::retain:
+            context_value.stream_.append_remote_trailer(name, value);
+            return true;
+        case binary_trailer_field_disposition::discard:
+            return true;
+        case binary_trailer_field_disposition::reject:
+            return false;
     }
-    return is_forbidden_http_request_trailer_field_name(name) || context_value.stream_.append_remote_trailer(name, value);
+    return false;
 }
 
 [[nodiscard]] inline bool http2_is_pending_websocket_connect(const http2_stream_state& stream) noexcept {

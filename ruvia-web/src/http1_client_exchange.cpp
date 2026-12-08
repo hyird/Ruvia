@@ -16,7 +16,6 @@
 
 #include <asio/buffer.hpp>
 #include <asio/ssl/error.hpp>
-#include <asio/ssl/stream.hpp>
 
 #include "connection_lifecycle.h"
 #include "http_client_connection.h"
@@ -578,15 +577,9 @@ void http1_client_exchange::expire_tunnel() noexcept {
     connection_.close();
 }
 
-task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& output, const operation_deadline& timeout, tls_tunnel_output* tls, std::exception_ptr& failure) {
+task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& output, const operation_deadline& timeout, client_tcp_tunnel& tunnel, std::exception_ptr& failure) {
     const bool secure = connection_.transport_.secure();
-    auto& stream = connection_.transport_.stream();
     try {
-        std::optional<http_socket_tunnel_transport<asio::ssl::stream<client_tls_socket>>> tls_transport;
-        if (tls != nullptr) {
-            tls_transport.emplace(stream, tls, nullptr);
-        }
-        http_socket_tunnel_transport plain_transport(stream.next_layer().socket(), nullptr, nullptr);
         while (!output.ended_ && !output.stopped_) {
             if (!output.chunk_ready_ && !output.end_requested_) {
                 co_await output.chunk_signal_.wait();
@@ -611,7 +604,7 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
             {
                 const http_client_output_queue::chunk_lease chunk(output);
                 const auto bytes_value = output.chunk_ready_ ? chunk.view() : std::string_view{};
-                error = tls_transport.has_value() ? co_await tls_transport->write_bytes(bytes_value, ending, &completed_bytes) : co_await plain_transport.write_bytes(bytes_value, ending, &completed_bytes);
+                error = co_await tunnel.write_bytes(bytes_value, ending, completed_bytes);
             }
             pool_.wire_counters().sent_ += completed_bytes;
             write_timer.cancel();
@@ -638,17 +631,12 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
     auto& output = state_value.tunnel_->output_;
     const auto max_response_bytes = pool_.config().max_response_bytes_;
     const bool secure = connection.transport_.secure();
-    auto& stream = connection.transport_.stream();
     // Everything that can throw after the TLS writer starts runs inside the
-    // receive try below, so the started writer is always joined before `tls`
-    // is destroyed; the scope and timer slots are allocated first.
+    // receive try below, so the started writer is always joined before the
+    // tunnel is destroyed; the scope and timer slots are allocated first.
     task_scope writers(pool_.worker());
     worker_timer_registration lifetime_timer;
-    std::optional<tls_tunnel_output> tls;
-    if (secure) {
-        tls.emplace(*stream.native_handle(), stream.next_layer().socket(), pool_.worker());
-        tls->start();
-    }
+    client_tcp_tunnel tunnel(connection.transport_);
     std::exception_ptr writer_failure;
     std::exception_ptr receive_failure;
     try {
@@ -665,7 +653,7 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
         }
         inactivity_bound_ = websocket ? std::nullopt : state_value.tunnel_->config_.idle_timeout_;
         restart_inactivity();
-        writers.spawn(write_tunnel_output(output, timeout, tls ? &*tls : nullptr, writer_failure));
+        writers.spawn(write_tunnel_output(output, timeout, tunnel, writer_failure));
         auto& read_buffer = connection.read_buffer_;
         constexpr std::size_t read_chunk_bytes = 4096;
         for (;;) {
@@ -714,8 +702,8 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
         output.stop();
     }
     co_await writers.join();
-    if (tls) {
-        co_await tls->join();
+    if (secure) {
+        co_await tunnel.join();
     }
     stop_inactivity();
     lifetime_timer.cancel();

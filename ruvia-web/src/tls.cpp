@@ -72,9 +72,6 @@ struct tls_context_policy final {
                 original_info_ = previous->original_info_;
             }
         }
-        if (!is_client_ip_address(host_) && host_.ends_with('.')) {
-            host_.pop_back();
-        }
     }
     std::string host_;
     std::uint64_t record_limit_;
@@ -139,8 +136,16 @@ int copy_record_state(CRYPTO_EX_DATA*, const CRYPTO_EX_DATA*, void** value, int,
     }
 }
 
-int context_index = -1;
-int record_index = -1;
+int tls_record_state_index() {
+    static const int index = [] {
+        const int allocated = SSL_get_ex_new_index(0, nullptr, nullptr, copy_record_state, free_record_state);
+        if (allocated < 0) {
+            throw std::runtime_error("failed to register TLS record storage");
+        }
+        return allocated;
+    }();
+    return index;
+}
 
 void guard_native_handshake(const SSL* ssl, int where, int result) noexcept {
     if ((where & SSL_CB_HANDSHAKE_START) != 0) {
@@ -148,7 +153,7 @@ void guard_native_handshake(const SSL* ssl, int where, int result) noexcept {
         // connection is initialized and before any handshake is processed.
         SSL_set_options(const_cast<SSL*>(ssl), SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
     }
-    const auto* policy = static_cast<const tls_context_policy*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), context_index));
+    const auto* policy = static_cast<const tls_context_policy*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), tls_context_policy_index()));
     if (policy && policy->original_info_) {
         policy->original_info_(ssl, where, result);
     }
@@ -184,9 +189,10 @@ void count_tls_records(int writing, int, int content_type, const void*, std::siz
         return;
     }
     try {
-        auto* state = static_cast<tls_record_state*>(SSL_get_ex_data(ssl, record_index));
+        const int index = tls_record_state_index();
+        auto* state = static_cast<tls_record_state*>(SSL_get_ex_data(ssl, index));
         if (!state) {
-            const auto* policy = static_cast<const tls_context_policy*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), context_index));
+            const auto* policy = static_cast<const tls_context_policy*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), tls_context_policy_index()));
             if (!policy) {
                 if (auto* bio = SSL_get_wbio(ssl)) {
                     BIO_set_callback_ex(bio, deny_output);
@@ -194,7 +200,7 @@ void count_tls_records(int writing, int, int content_type, const void*, std::siz
                 return;
             }
             auto owner = std::make_unique<tls_record_state>(tls_record_state{policy->record_limit_});
-            if (SSL_set_ex_data(ssl, record_index, owner.get()) != 1) {
+            if (SSL_set_ex_data(ssl, index, owner.get()) != 1) {
                 throw std::bad_alloc();
             }
             state = owner.release();
@@ -260,16 +266,15 @@ void install_context_callbacks(SSL_CTX& context, tls_context_policy* policy) noe
 
 }  // namespace
 
-void register_tls_policy_indexes() {
-    static const bool registered = [] {
-        context_index = SSL_CTX_get_ex_new_index(0, nullptr, native_tls_context_scope::new_context, nullptr, free_context_policy);
-        record_index = SSL_get_ex_new_index(0, nullptr, nullptr, copy_record_state, free_record_state);
-        if (context_index < 0 || record_index < 0) {
-            throw std::runtime_error("failed to register TLS policy storage");
+int tls_context_policy_index() {
+    static const int index = [] {
+        const int allocated = SSL_CTX_get_ex_new_index(0, nullptr, native_tls_context_scope::new_context, nullptr, free_context_policy);
+        if (allocated < 0) {
+            throw std::runtime_error("failed to register TLS context policy storage");
         }
-        return true;
+        return allocated;
     }();
-    (void)registered;
+    return index;
 }
 
 }  // namespace detail
@@ -281,8 +286,15 @@ native_tls_context_scope::native_tls_context_scope(borrowed_text host, std::uint
     record_limit_(record_limit),
     previous_(current_) {
     validate_tls_record_limit(record_limit_);
+    if (!host_.empty()) {
+        validate_client_origin_host(host_, "TLS host must not be empty", "TLS host is invalid");
+        if (host_.ends_with('.')) {
+            host_.remove_suffix(1);
+        }
+    }
     // 构造通知只安装回调和 ex_data；不查询未初始化的 context 参数或 SSL 状态。
-    detail::register_tls_policy_indexes();
+    (void)detail::tls_record_state_index();
+    (void)detail::tls_context_policy_index();
     current_ = host_.empty() ? nullptr : this;
 }
 
@@ -325,10 +337,11 @@ void validate_tls_record_limit(std::uint64_t limit) {
 void apply_tls_protocol_policy(SSL_CTX& context, std::uint64_t record_limit) {
     using namespace detail;
     validate_tls_record_limit(record_limit);
-    register_tls_policy_indexes();
+    (void)tls_record_state_index();
+    const int index = tls_context_policy_index();
     auto owner = std::make_unique<tls_context_policy>(context, std::string_view{}, record_limit);
-    auto* previous = static_cast<tls_context_policy*>(SSL_CTX_get_ex_data(&context, context_index));
-    if (SSL_CTX_set_ex_data(&context, context_index, owner.get()) != 1) {
+    auto* previous = static_cast<tls_context_policy*>(SSL_CTX_get_ex_data(&context, index));
+    if (SSL_CTX_set_ex_data(&context, index, owner.get()) != 1) {
         throw std::bad_alloc();
     }
     const std::unique_ptr<tls_context_policy> previous_owner(previous);

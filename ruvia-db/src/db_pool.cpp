@@ -335,6 +335,15 @@ void db_pool<driver_type>::enter_lease_operation(std::size_t index) {
 }
 
 template <typename driver_type>
+void db_pool<driver_type>::enter_transaction_operation(std::size_t index) {
+    enter_lease_operation(index);
+    // A different connection cannot recover the transaction's server state.
+    if (!slot(index).connected_) {
+        throw db_error(backend_error_code::io_error, std::nullopt, "database transaction connection is closed");
+    }
+}
+
+template <typename driver_type>
 void db_pool<driver_type>::leave_lease_operation(std::size_t index) {
     auto& leased = slot(index);
     leased.lease_busy_ = false;
@@ -667,10 +676,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(std::size_t inde
     std::exception_ptr failure;
     operation_deadline command_timeout;
     try {
-        enter_lease_operation(index);
-        if (!slot(index).connected_) {
-            co_await connect_slot(index, timeout);
-        }
+        enter_transaction_operation(index);
         command_timeout = timeout.constrained_by(config_.command_timeout_);
         auto result_value = co_await statement(*this, index, sql, std::span<const db_value>(params), command_timeout);
         leave_lease_operation(index);
@@ -789,11 +795,7 @@ task<void> db_pool<driver_type>::finish_transaction(std::size_t index, const ope
     typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
     std::exception_ptr failure;
     try {
-        enter_lease_operation(index);
-        leases_.throw_if_aborted(index);
-        if (!slot(index).connected_) {
-            co_await connect_slot(index, timeout);
-        }
+        enter_transaction_operation(index);
         const auto command_timeout = timeout.constrained_by(config_.command_timeout_);
         if constexpr (commit && driver_type::driver == db_driver::postgresql) {
             (void)co_await driver_type::commit(*this, index, command_timeout);
@@ -842,9 +844,12 @@ void db_pool<driver_type>::require_slot_index(std::size_t index) const noexcept 
 }
 
 template <typename driver_type>
-void db_pool<driver_type>::fail_stream(std::size_t index, typename leases_type::cancellation_guard& cancellation) noexcept {
-    driver_type::discard_stream(std::exchange(slot(index).stream_result_, nullptr));
-    close_slot(index);
+void db_pool<driver_type>::fail_stream(std::size_t index, typename leases_type::cancellation_guard& cancellation, stream_retirement retirement) noexcept {
+    auto& failed = slot(index);
+    driver_type::discard_stream(std::exchange(failed.stream_result_, nullptr));
+    if (retirement == stream_retirement::close_connection || failed.close_requested_ || leases_.closing()) {
+        close_slot(index);
+    }
     cancellation.finish();
     release_slot(index);
 }
@@ -900,6 +905,14 @@ task<std::optional<db_row>> db_pool<driver_type>::read_stream_row(std::size_t in
         if (std::holds_alternative<db_row>(*step)) {
             leave_lease_operation(index);
         }
+    } catch (const db_error& error) {
+        // PostgreSQL reports command_failed here only after consuming Sync
+        // and exiting pipeline mode. An uncertain protocol state still closes.
+        const auto retirement = driver_type::driver == db_driver::postgresql && error.code() == backend_error_code::command_failed
+            ? stream_retirement::drained_server_error
+            : stream_retirement::close_connection;
+        fail_stream(index, cancellation, retirement);
+        throw;
     } catch (...) {
         fail_stream(index, cancellation);
         throw;

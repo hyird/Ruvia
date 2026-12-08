@@ -479,7 +479,7 @@ void finish_http_client_response_body(http_client_response_state& state_value, c
 namespace ruvia {
 
 http_client_response_bytes::http_client_response_bytes(std::span<const char> buffered, std::span<const char> pending, detail::http_client_result_budget_lease&& lease_value) :
-    data_(std::make_unique_for_overwrite<std::byte[]>(lease_value.size())),
+    data_(std::make_unique_for_overwrite<char[]>(lease_value.size())),
     size_(lease_value.size()) {
     if (!buffered.empty()) {
         std::memcpy(data_.get(), buffered.data(), buffered.size());

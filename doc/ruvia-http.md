@@ -3454,7 +3454,7 @@ encode_http_content(http_content_coding coding, std::string_view input, http_con
 | 函数 | 语义 |
 | --- | --- |
 | `decode_http_content(coding, input, options)` | 解码一个完整表示。gzip 多成员与 zstd 多帧一直消费到输入末尾；Brotli 尾随字节被拒绝（`invalid_content`）。精确解码上限 `max_decoded_bytes_` 适用于整个表示；超过上限的 identity 表示在分配前即被拒绝（`decoded_size_exceeded`）。空表示对任何 coding 都解码为空内容。 |
-| `decode_http_content(codings, input, options)` | 按 `codings`（应用顺序，即 `Content-Encoding` 顺序）逆序逐层解码；上述规则逐层适用，精确上限约束每个中间表示，每个中间表示在下一级完成前释放。 |
+| `decode_http_content(codings, input, options)` | 按 `codings`（应用顺序，即 `Content-Encoding` 顺序）逆序逐层解码。仅原始输入为空时允许省略编码帧；否则任何压缩层未收到编码字节都返回 `invalid_content`。精确上限约束每个中间表示，每个中间表示在下一级完成前释放。 |
 | `encode_http_content(coding, input, options, encoder_options = {})` | 等价于新建 `http_content_encoder(coding, encoder_options)` 并调用一次 `encode(input, options)`；构造与编码异常同 `http_content_encoder`。 |
 
 解码器工作内存同样受解码上限约束：`br` 声明的环形缓冲超过该上限可容纳的大小时（约为上限的三倍加 3 MiB 固定表空间）直接返回 `decoded_size_exceeded`，不按对端声明的窗口分配；若显式 `max_memory_bytes_` 比该推导上限更紧，则按上表抛 `std::bad_alloc`。`zstd` 解码器按 RFC 9659 接受最大 8 MiB 窗口（协议要求的下限）。编码侧 Brotli 一律使用 19 位窗口，zstd 编码窗口不超过 RFC 9659 的 8 MiB。
@@ -3503,6 +3503,7 @@ public:
     http_content_encoder_lease(const http_content_encoder_lease&) = delete;
     http_content_encoder_lease& operator=(const http_content_encoder_lease&) = delete;
     http_content_encoder_lease(http_content_encoder_lease&& other) noexcept;
+    http_content_encoder_lease& operator=(http_content_encoder_lease&&) = delete;
     ~http_content_encoder_lease();
     [[nodiscard]] http_content_encoder& encoder() & noexcept RUVIA_LIFETIMEBOUND;
     http_content_encoder& encoder() && = delete;
@@ -3515,6 +3516,8 @@ public:
     ~http_content_codecs();
     http_content_codecs(const http_content_codecs&) = delete;
     http_content_codecs& operator=(const http_content_codecs&) = delete;
+    http_content_codecs(http_content_codecs&&) = delete;
+    http_content_codecs& operator=(http_content_codecs&&) = delete;
     [[nodiscard]] http_content_encoder_lease acquire_encoder(http_content_coding coding) & RUVIA_LIFETIMEBOUND;
     http_content_encoder_lease acquire_encoder(http_content_coding) && = delete;
 };
@@ -3527,8 +3530,8 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | `encoder() &` | 借用租用的编码器，有效至租约销毁、`discard()` 或被移动；右值重载删除，防止从临时租约取得悬垂引用。 |
-| `discard() noexcept` | 销毁编码器而不归还（用于失败的编码器）；之后租约为空。 |
-| `~http_content_encoder_lease()` | 非空且未处于异常展开中时，重置编码器并归还池；若析构发生于异常展开期间（`std::uncaught_exceptions()` 与创建时不同），则销毁编码器而不归还，失败的原生状态绝不跨表示复用。 |
+| `discard() noexcept` | 主动销毁编码器而不归还；之后租约为空。 |
+| `~http_content_encoder_lease()` | 空租约无操作。若编码器处于 `failed`，即使异常已被捕获也直接销毁；若相较于取得租约时正在展开新的异常，也直接销毁。其余情况重置后归还池。 |
 
 ```cpp
 ruvia::http_content_codecs codecs;
@@ -5448,7 +5451,7 @@ public:
 
     void write(std::string_view chunk, std::string& output);
     void write(std::uint64_t chunk_offset, std::string_view chunk, std::string& output);
-    void finish(std::string& output);
+    void finish() const;
     void reset(std::uint64_t start_offset = 0) noexcept;
 };
 ```
@@ -5470,7 +5473,7 @@ public:
 | `complete()` | 所有区间已输出完毕（多区间时包括结尾边界） |
 | `write(chunk, output)` | 等价于 `write(current_offset(), chunk, output)` |
 | `write(chunk_offset, chunk, output)` | `chunk_offset < current_offset()`、数据块越出表示、或 `chunk_offset` 跳过了尚未输出的区间字节时抛出 `std::invalid_argument`。数据块可以从当前偏移之后、下一个所需字节之前的任意位置开始。每个部分首次输出前追加 `--boundary\r\nContent-Type: ...\r\nContent-Range: bytes a-b/len\r\n\r\n`，部分结束追加 `\r\n`，最后追加 `--boundary--\r\n`。完成后再写入只推进 `current_offset()` |
-| `finish(output)` | 未完成时抛出 `std::logic_error`；完成时不追加任何字节 |
+| `finish()` | 只确认所有区间已经输出，未完成时抛出 `std::logic_error`；multipart 的结尾边界由 `write()` 输出 |
 | `reset(start_offset)` | 回到第一个区间的起点，`current_offset()` 设为 `start_offset`，`complete()` 复位 |
 
 - **输入别名**：`chunk` 可借用 `output` 的存储。多段输出先保全借用的字节，再追加分段首部和边界。
@@ -8710,7 +8713,7 @@ using http2_header_observer_type = void (*)(void*, const http2_header_metadata&)
 
 ## 12. HTTP/3 与 QUIC
 
-本章前四个头仅在 CMake 选项 `RUVIA_ENABLE_HTTP3` 开启时安装（`ruvia/quic_varint.h` 无条件安装），并以 `PUBLIC` 编译定义 `RUVIA_ENABLE_HTTP3` 传播给使用方；关闭时不编译其源码、不安装这些头，也不引入 nghttp3 / ngtcp2 依赖。`RUVIA_ENABLE_HTTP3` 与 `RUVIA_ENABLE_HTTP2` 相互独立。`ruvia::http` 本身只链接 nghttp3 与 ngtcp2 core；QUIC-TLS 适配（`ngtcp2_crypto_ossl`）与 OpenSSL 依赖属于 ruvia-web 的公开头 [`"ruvia/http3_quic_tls.h"`](ruvia-web.md#api-http3-quic-tls-h)，自路由连接 ID 与无状态重置令牌见 [`"ruvia/quic_connection_id.h"`](ruvia-web.md#api-quic-connection-id-h)。
+本章前四个头仅在 CMake 选项 `RUVIA_ENABLE_HTTP3` 开启时安装（`ruvia/quic_varint.h` 无条件安装），并以 `PUBLIC` 编译定义 `RUVIA_ENABLE_HTTP3` 传播给使用方；关闭时不编译其源码、不安装这些头，也不引入 nghttp3 / ngtcp2 依赖。`RUVIA_ENABLE_HTTP3` 与 `RUVIA_ENABLE_HTTP2` 相互独立。`ruvia::http` 本身只链接 nghttp3 与 ngtcp2 core；`ruvia::web` 私有链接 QUIC-TLS 适配库（`ngtcp2_crypto_ossl`）与 OpenSSL。自行驱动 QUIC-TLS 的调用方见 [`"ruvia/http3_quic_tls.h"`](ruvia-web.md#api-http3-quic-tls-h)，自路由连接 ID 与无状态重置令牌见 [`"ruvia/quic_connection_id.h"`](ruvia-web.md#api-quic-connection-id-h)。
 
 两层关系：
 
@@ -10504,12 +10507,15 @@ RFC 6455 §5.2–§5.5 底层帧头编解码、SSE2/NEON 加速原地掩码、Cl
 | `websocket_max_frame_header_bytes = 10`、`using websocket_frame_header_bytes = std::array<std::byte, 10>;` | 未掩码帧头最大编码尺寸 |
 | `enum class websocket_protocol_failure : std::uint16_t { protocol_error = 1002, invalid_payload_data = 1007, message_too_large = 1009 };` | 线上帧错误及对应应答 Close 码（`websocket_protocol_failure_close_code` 解包） |
 | `enum class websocket_frame_kind : std::uint8_t { continuation = 0x0, text = 0x1, binary = 0x2, close = 0x8, ping = 0x9, pong = 0xA };` | 含续帧的原始帧种类（`is_websocket_control_frame_kind` 判定控制帧） |
-| `decode_websocket_frame_start(first_byte, second_byte, allow_rsv1, expect_masked) noexcept -> std::optional<websocket_frame_start>` | 校验 RSV1/RSV2/RSV3、掩码标志与 opcode 组合 |
-| `encode_websocket_frame_header(mutable_byte_view output, std::uint8_t opcode_bits, bool final, std::size_t payload_size, bool rsv1 = false, bool masked = false) noexcept -> std::size_t` | 写出 2 / 4 / 10 字节帧头，空间不足返回 0 |
+| `enum class websocket_frame_masking : std::uint8_t { unmasked, masked };` | 收帧时选择预期掩码，写帧时选择 MASK 位；客户端发送的帧必须掩码，服务端发送的帧不得掩码 |
+| `websocket_frame_read_options` | `.permessage_deflate_`（默认 `false`）选择是否接收压缩帧；`.masking_`（默认 `unmasked`）独立选择预期掩码 |
+| `websocket_frame_header_options` | `.final_`（默认 `true`）、`.rsv1_`（默认 `false`）及 `.masking_`（默认 `unmasked`）分别设置 FIN、RSV1 及 MASK 位 |
+| `decode_websocket_frame_start(first_byte, second_byte, websocket_frame_read_options options) noexcept -> std::optional<websocket_frame_start>` | 校验 RSV1/RSV2/RSV3、掩码标志与 opcode 组合 |
+| `encode_websocket_frame_header(mutable_byte_view output, std::uint8_t opcode_bits, std::size_t payload_size, websocket_frame_header_options options) noexcept -> std::size_t` | 写出 2 / 4 / 10 字节帧头，空间不足返回 0；选择掩码时由调用方追加 4 字节掩码键及已掩码的载荷 |
 | `mask_websocket_payload(mutable_byte_view payload, std::span<const std::byte, 4> mask_key) noexcept` | 原地异或掩码/解掩码（x86/x64 自动启用 SSE2、ARM64 自动启用 NEON 16 字节批处理） |
 | `encode_websocket_close_payload(websocket_close_code code, std::string_view reason = {}) noexcept -> websocket_close_payload_encode_result` | 编码 2 字节大端状态码 + 可选 UTF-8 原因（上限 125 字节） |
 | `websocket_close_payload_failure(byte_view payload_value) noexcept -> std::optional<websocket_protocol_failure>` | 校验对端发来的 Close 载荷状态码与 UTF-8 原因 |
-| `websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, bool permessage_deflate, bool expect_masked) noexcept -> websocket_frame_read_result` | 先由 `consume_websocket_read_frame` 消费上一帧并按水位线收缩缓冲，再单遍解析并原地解掩码下一帧，产出 `need_input()`（带 `missing_bytes()`）、借用 `buffer` 的 `frame()`（`websocket_frame_view`）或 `failure()` |
+| `websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept -> websocket_frame_read_result` | 先由 `consume_websocket_read_frame` 消费上一帧并按水位线收缩缓冲，再单遍解析并原地解掩码下一帧，产出 `need_input()`（带 `missing_bytes()`）、借用 `buffer` 的 `frame()`（`websocket_frame_view`）或 `failure()` |
 
 ---
 
@@ -10540,7 +10546,7 @@ RFC 6455 §5.2–§5.5 底层帧头编解码、SSE2/NEON 加速原地掩码、Cl
 | `ruvia::bytes` + `enum class bytes_encoding : std::uint8_t { base64, base64url, hex }` | `std::byte` 二进制序列（仅移动，显式 `.clone()` 深拷贝）：隐式接受 `byte_view`（复制）与精确 `std::vector<std::byte>&&`（O(1) 接管），提供 `view() const& -> byte_view`、`take_bytes() && -> std::vector<std::byte>`；默认标准填充 Base64，字段可配 `RUVIA_BYTES_BASE64`、`RUVIA_BYTES_BASE64URL` 或 `RUVIA_BYTES_HEX` |
 | `ruvia::uuid` | 16 字节 RFC 9562 UUID 值类型：默认零 UUID，`explicit uuid(std::string_view)` / `uuid::try_parse(text)`（大小写不敏感 36 字符规范格式，统一格式化为小写），`explicit constexpr uuid(std::span<const std::byte, 16>) noexcept`、`static std::optional<uuid> try_from_value(byte_view) noexcept`（长度非 16 返回 `std::nullopt`）、`bytes() const&`、`is_nil()`、`version()`、`format_to(span<char, 36>)`、`to_string()`、`<=>`；JSON 与 Form 均为 36 字符字符串 |
 | `ruvia::decimal` | 128 位定点十进制值类型（最高 28 位有效数字，标度 `0..28`）：`explicit decimal(std::string_view)` / `decimal::try_parse(text)`、`decimal(integer)`、`from_scaled(unscaled, scale)`（转换前校验 `unscaled` 可表示为 `int64_t`、`scale` 在 `0..28`，否则抛 `std::out_of_range`）、`is_zero()`、`is_negative()`、`scale()`、`to_string()`、`<=>`（比较时正规化尾随零）；JSON 输出规范十进制字符串（可选 `RUVIA_DECIMAL_NUMBER` 输出数字）并同时接受 JSON 字符串或无精度损失的 JSON 数字字面量，Form 接受十进制字符串 |
-| `civil_date`（`std::chrono::year_month_day`）、`utc_seconds`、`utc_milliseconds`、`utc_microseconds`（`std::chrono::sys_time<...>`） | RFC 3339 / ISO-8601 日期（`YYYY-MM-DD`，年份限 `0000..9999`）与 UTC 时间戳（接受 `Z` 或 `±HH:MM` 偏移并换算为 UTC，序列化固定 `Z` 结尾）。小数秒无固定位数上限，解析时向下截断至微秒。JSON 与 Form 均支持 |
+| `civil_date`（`std::chrono::year_month_day`）、`utc_seconds`、`utc_milliseconds`、`utc_microseconds`（`std::chrono::sys_time<...>`） | RFC 3339 / ISO-8601 日期（`YYYY-MM-DD`）与 UTC 时间戳。Model 的日期及按偏移换算后的 UTC 年份须在 `0000..9999` 内，超界输入在 JSON/Form 解析时拒绝；时间戳序列化固定以 `Z` 结尾。小数秒位数不限，解析时向下截断至微秒。 |
 | `RUVIA_ENUM(EnumType, RUVIA_ENUM_VALUE(EnumType::kVal, "wire"), ...)` | 非侵入式 ADL 枚举字符串映射：提供 `try_parse_enum<E>(text)`、`try_format_enum(val)`（未映射值返回 `std::nullopt`）；JSON、Form、SQL ORM 与 Redis ORM 统一按映射名读写 |
 | `ruvia::array<T>`、`ruvia::boxed_array<T>` | 仅移动（提供 `.clone()` 与事务性移动赋值，检测自包含防 UB）：`array<T>` 支持 `std::vector<T>&&` 零拷贝接管与 `take_items() &&`；除 `bool` 外连续存储并可用 `items()` 取得只读 span。`array<bool>` 使用位代理写入，const 下标、`front()`、`back()` 返回 `bool` 值；可迭代但不提供 `items()`。`boxed_array<T>` 支持未完成类型的自引用递归模型；Form / Query / Header 中标量 `array<T>` 自动按出现顺序聚合同名重复键 |
 | `ruvia::map<V>` | 保序唯一键映射（JSON 对象动态键值字典，仅移动，提供 `.clone()`、`reserve()`、`clear()`、`begin()`/`end()`）：`find(key)`、`at(key)`、`contains(key)`、`insert_or_assign(key, ...)`、`erase(key)` |

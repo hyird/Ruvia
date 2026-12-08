@@ -1137,9 +1137,8 @@ public:
     [[nodiscard]] bool append_remote_header(std::string_view name, std::string_view value, http_field_kind kind) {
         return headers_.append(name, value, kind);
     }
-    [[nodiscard]] bool append_remote_trailer(std::string_view name, std::string_view value) {
+    void append_remote_trailer(std::string_view name, std::string_view value) {
         trailers_.emplace_back(name, value);
-        return true;
     }
     [[nodiscard]] std::vector<http_header> take_remote_trailers() & noexcept {
         return std::move(trailers_);

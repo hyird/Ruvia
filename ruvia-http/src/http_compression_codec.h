@@ -323,17 +323,26 @@ private:
     bool frame_started_{false};
 };
 
+enum class empty_coded_input {
+    allow,
+    reject,
+};
+
 // Shared pinned state for content and transfer decoding. Transfer stages embed
 // this directly in their stack allocation; only the public opaque owner needs
 // a separate allocation. There is exactly one incremental decode loop.
 class http_content_decoder_stream final {
 public:
+    // The caller has already validated the coding.
     http_content_decoder_stream(http_content_coding coding, http_content_decode_options options);
+    ~http_content_decoder_stream() = default;
     http_content_decoder_stream(const http_content_decoder_stream&) = delete;
     http_content_decoder_stream& operator=(const http_content_decoder_stream&) = delete;
+    http_content_decoder_stream(http_content_decoder_stream&&) = delete;
+    http_content_decoder_stream& operator=(http_content_decoder_stream&&) = delete;
     // Callers supply nonempty output, disjoint from compressed input.
     [[nodiscard]] http_content_decode_result decode(std::string_view input, std::span<char> output);
-    [[nodiscard]] http_content_decode_result finish_input() noexcept;
+    [[nodiscard]] http_content_decode_result finish_input(empty_coded_input empty_input) noexcept;
     [[nodiscard]] decoder_state state() const noexcept {
         return phase_;
     }

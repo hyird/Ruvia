@@ -84,7 +84,7 @@ public:
     // rethrows the first child failure; each later child failure not
     // equivalent to it (see equivalent_failures) is routed to
     // report_unhandled_failure when that child completes.
-    [[nodiscard]] join_operation join() &;
+    [[nodiscard]] join_operation join() & RUVIA_LIFETIMEBOUND;
     join_operation join() && = delete;
 
 private:

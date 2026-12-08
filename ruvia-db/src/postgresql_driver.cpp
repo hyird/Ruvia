@@ -30,7 +30,13 @@
 #include "ruvia/dns_resolver.h"
 
 namespace ruvia::detail {
+
 namespace {
+
+[[nodiscard]] std::uint64_t postgresql_affected_rows(pg_result& result_value) noexcept {
+    const std::string_view count = PQcmdTuples(&result_value);
+    return parse_integer<std::uint64_t>(count).value_or(0);
+}
 
 using postgresql_pool = db_pool<postgresql_driver>;
 
@@ -71,9 +77,21 @@ void validate_postgresql_double_param(double value) {
     }
 }
 
+[[nodiscard]] std::size_t postgresql_field_count(const PGresult& result_value) {
+    const int field_count = PQnfields(&result_value);
+    if (field_count < 0) {
+        throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL result reported negative field count");
+    }
+    return static_cast<std::size_t>(field_count);
+}
+
 void populate_postgresql_column_names(std::vector<std::string>& column_names, PGresult& result_value, std::size_t field_count) {
     for (std::size_t field = 0; field < field_count; ++field) {
-        column_names.emplace_back(PQfname(&result_value, static_cast<int>(field)));
+        const char* name = PQfname(&result_value, static_cast<int>(field));
+        if (name == nullptr) {
+            throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL result has an unnamed field");
+        }
+        column_names.emplace_back(name);
     }
 }
 
@@ -91,12 +109,11 @@ using postgresql_result_owner = std::unique_ptr<PGresult, postgresql_result_dele
 
 void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
     const int raw_rows = PQntuples(&result_value);
-    const int raw_fields = PQnfields(&result_value);
-    if (raw_rows < 0 || raw_fields < 0) {
-        throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL result reported negative dimensions");
+    if (raw_rows < 0) {
+        throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL result reported negative row count");
     }
     const auto row_count = static_cast<std::size_t>(raw_rows);
-    const auto field_count = static_cast<std::size_t>(raw_fields);
+    const auto field_count = postgresql_field_count(result_value);
     auto& fields_value = db_result_access::fields(output);
     auto& column_names = db_result_access::column_names(output);
     db_result_access::reserve_result(output, row_count, field_count);
@@ -150,14 +167,9 @@ void materialize_borrowed_result(db_rows& output, PGresult& result_value) {
 }
 
 [[nodiscard]] db_row materialize_stream_single_row(PGresult& result_value, std::vector<db_field>& fields_value, std::vector<std::string>& column_names) {
-    const int raw_fields = PQnfields(&result_value);
-    if (raw_fields < 0) {
-        throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL stream row reported negative field count");
-    }
-    const auto field_count = static_cast<std::size_t>(raw_fields);
-    if (column_names.empty()) {
-        column_names.reserve(field_count);
-        populate_postgresql_column_names(column_names, result_value, field_count);
+    const auto field_count = postgresql_field_count(result_value);
+    if (PQntuples(&result_value) != 1 || column_names.size() != field_count) {
+        throw db_error(backend_error_code::protocol_error, db_driver::postgresql, "PostgreSQL stream row does not match its result metadata");
     }
     fields_value.reserve(field_count);
     while (fields_value.size() < field_count) {
@@ -251,10 +263,10 @@ task<void> wait_until_result_ready(postgresql_pool& pool, std::size_t index, con
         throw postgresql_error(*connection, "PQenterPipelineMode", backend_error_code::io_error);
     }
     if (PQsendQueryParams(connection, sql.data(), encoded.count(), encoded.types(), encoded.values(), encoded.lengths(), encoded.formats(), 0) == 0) {
-        throw postgresql_error(*connection, "PQsendQueryParams", backend_error_code::command_failed);
+        throw postgresql_error(*connection, "PQsendQueryParams", backend_error_code::io_error);
     }
     if (PQsetSingleRowMode(connection) == 0) {
-        throw postgresql_error(*connection, "PQsetSingleRowMode", backend_error_code::command_failed);
+        throw postgresql_error(*connection, "PQsetSingleRowMode", backend_error_code::io_error);
     }
     if (PQsendPipelineSync(connection) == 0) {
         throw postgresql_error(*connection, "PQsendPipelineSync", backend_error_code::io_error);
@@ -359,6 +371,51 @@ task<void> wait_until_result_ready(postgresql_pool& pool, std::size_t index, con
         }
     }
     throw postgresql_protocol_failure("PostgreSQL pipeline ended without its Sync");
+}
+
+// Finish a stream's single command and its Sync before reporting any ordinary
+// SQL error. A missing boundary, connection loss, or unsupported status
+// leaves its lease unsafe to reuse.
+task<void> finish_stream_query(postgresql_pool& pool, std::size_t index, const PGresult& terminal, const operation_deadline& deadline_value) {
+    auto* connection = pool.slot(index).connection_;
+    std::optional<db_error> failure;
+    switch (PQresultStatus(&terminal)) {
+        case PGRES_FATAL_ERROR:
+            if (PQstatus(connection) == CONNECTION_BAD) {
+                throw postgresql_error(*connection, "PostgreSQL stream", backend_error_code::io_error, &terminal);
+            }
+            failure.emplace(postgresql_error(*connection, "PostgreSQL stream", backend_error_code::command_failed, &terminal));
+            break;
+        case PGRES_TUPLES_OK:
+        case PGRES_COMMAND_OK:
+        case PGRES_EMPTY_QUERY:
+            break;
+        default:
+            throw postgresql_protocol_failure("PostgreSQL stream returned an unsupported result status");
+    }
+
+    if (PQisBusy(connection) != 0) {
+        co_await wait_until_result_ready(pool, index, deadline_value);
+    }
+    if (postgresql_result_owner boundary(PQgetResult(connection)); boundary != nullptr) {
+        throw postgresql_protocol_failure("PostgreSQL stream command boundary is missing");
+    }
+    bool awaiting_sync_error_boundary = false;
+    for (;;) {
+        if (PQisBusy(connection) != 0) {
+            co_await wait_until_result_ready(pool, index, deadline_value);
+        }
+        postgresql_result_owner sync(PQgetResult(connection));
+        if (consume_sync_result(*connection, sync.get(), failure, awaiting_sync_error_boundary, "PostgreSQL stream")) {
+            break;
+        }
+    }
+    if (PQexitPipelineMode(connection) == 0) {
+        throw postgresql_error(*connection, "PQexitPipelineMode", backend_error_code::protocol_error);
+    }
+    if (failure.has_value()) {
+        throw std::move(*failure);
+    }
 }
 
 // Feeds the next PQgetResult() of a flight into its results; true once the
@@ -708,11 +765,6 @@ postgresql_params::postgresql_params(std::span<const db_value> params) :
     }
 }
 
-std::uint64_t postgresql_affected_rows(const pg_result& result_value) noexcept {
-    const std::string_view count = PQcmdTuples(const_cast<PGresult*>(&result_value));
-    return parse_integer<std::uint64_t>(count).value_or(0);
-}
-
 postgresql_pipeline_io::statement_type postgresql_pipeline_io::prepare(std::string_view sql, std::span<const db_value> params) {
     return {sql, params};
 }
@@ -828,15 +880,15 @@ task<void> postgresql_driver::connect(pool_type& pool, std::size_t index, const 
     pool.require_connecting(index, deadline_value);
     {
         auto resolved_hosts = make_postgresql_resolved_host_list(tls_host, co_await pool.resolve_host(index, deadline_value));
-        auto connection = co_await pool.run_connect_step(index, deadline_value, [step_config = db_config_storage(config), step_hosts = std::move(resolved_hosts)] {
-            const bool step_use_tls = step_config.tls_.mode_ == client_tls_mode::verify_identity;
-            const auto& identity = step_config.tls_.identity_;
-            const char* root = !step_use_tls ? "" : (step_config.tls_.ca_file_ ? tls_file_name_c_str(*step_config.tls_.ca_file_) : "system");
-            const auto port = format_db_port(step_config.port_);
-            const char* minimum_tls = step_config.tls_.minimum_version_ == tls_version::tls_1_3 ? "TLSv1.3" : "TLSv1.2";
+        // run_connect_step joins before the pool can release its configuration.
+        auto connection = co_await pool.run_connect_step(index, deadline_value, [&config, step_hosts = std::move(resolved_hosts), tls_host, use_tls] {
+            const auto& identity = config.tls_.identity_;
+            const char* root = !use_tls ? "" : (config.tls_.ca_file_ ? tls_file_name_c_str(*config.tls_.ca_file_) : "system");
+            const auto port = format_db_port(config.port_);
+            const char* minimum_tls = config.tls_.minimum_version_ == tls_version::tls_1_3 ? "TLSv1.3" : "TLSv1.2";
             const std::array<const char*, 14> keywords{"host", "hostaddr", "port", "user", "password", "dbname", "client_encoding", "sslmode", "sslrootcert", "sslcert", "sslkey", "gssencmode", "ssl_min_protocol_version", nullptr};
-            const std::array<const char*, 14> values{step_hosts.hosts_.c_str(), step_hosts.addresses_.c_str(), port.data(), step_config.username_.c_str(), step_config.password_.c_str(), step_config.database_.c_str(), "UTF8", step_use_tls ? "verify-full" : "disable", root, identity ? tls_file_name_c_str(identity->certificate_chain_file_) : "", identity ? tls_file_name_c_str(identity->private_key_file_) : "", "disable", minimum_tls, nullptr};
-            native_tls_context_scope tls_scope(step_use_tls ? step_config.tls_.tls_host(step_config.host_) : std::string_view{}, step_config.tls_.max_outgoing_records_);
+            const std::array<const char*, 14> values{step_hosts.hosts_.c_str(), step_hosts.addresses_.c_str(), port.data(), config.username_.c_str(), config.password_.c_str(), config.database_.c_str(), "UTF8", use_tls ? "verify-full" : "disable", root, identity ? tls_file_name_c_str(identity->certificate_chain_file_) : "", identity ? tls_file_name_c_str(identity->private_key_file_) : "", "disable", minimum_tls, nullptr};
+            native_tls_context_scope tls_scope(use_tls ? tls_host : std::string_view{}, config.tls_.max_outgoing_records_);
             connection_owner started_connection(PQconnectStartParams(keywords.data(), values.data(), 0), &PQfinish);
             tls_scope.rethrow_failure();
             return started_connection;
@@ -862,7 +914,7 @@ task<void> postgresql_driver::connect(pool_type& pool, std::size_t index, const 
         }
         pool.require_connecting(index, deadline_value);
         {
-            auto step = co_await pool.run_connect_step(index, deadline_value, [connection = connection_owner(std::exchange(slot.connection_, nullptr), &PQfinish), host = std::string(use_tls ? tls_host : std::string_view{}), limit = config.tls_.max_outgoing_records_]() mutable {
+            auto step = co_await pool.run_connect_step(index, deadline_value, [connection = connection_owner(std::exchange(slot.connection_, nullptr), &PQfinish), host = use_tls ? tls_host : std::string_view{}, limit = config.tls_.max_outgoing_records_]() mutable {
                 native_tls_context_scope tls_scope(host, limit);
                 const auto poll_status = PQconnectPoll(connection.get());
                 tls_scope.rethrow_failure();
@@ -942,7 +994,7 @@ task<db_stream_start> postgresql_driver::start_stream(pool_type& pool, std::size
     db_stream_start result;
     const auto status = PQresultStatus(first.get());
     if (status == PGRES_SINGLE_TUPLE || status == PGRES_TUPLES_OK) {
-        const auto count = static_cast<std::size_t>(PQnfields(first.get()));
+        const auto count = postgresql_field_count(*first);
         result.column_names_.reserve(count);
         populate_postgresql_column_names(result.column_names_, *first, count);
     }
@@ -966,31 +1018,10 @@ task<db_stream_step> postgresql_driver::read_stream_row(pool_type& pool, std::si
     if (status == PGRES_SINGLE_TUPLE) {
         co_return materialize_stream_single_row(*result_value, fields, column_names);
     }
-    if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK && status != PGRES_EMPTY_QUERY) {
-        throw postgresql_error(*connection, "PostgreSQL stream", backend_error_code::command_failed, result_value.get());
+    if (status == PGRES_TUPLES_OK && postgresql_field_count(*result_value) != column_names.size()) {
+        throw postgresql_protocol_failure("PostgreSQL stream result does not match its column metadata");
     }
-    result_value.reset();
-    if (PQisBusy(connection) != 0) {
-        co_await wait_until_result_ready(pool, index, deadline_value);
-    }
-    result_value.reset(PQgetResult(connection));
-    if (result_value.get() != nullptr) {
-        throw postgresql_protocol_failure("PostgreSQL stream command boundary is missing");
-    }
-    std::optional<db_error> sync_failure;
-    bool awaiting_sync_error_boundary = false;
-    do {
-        if (PQisBusy(connection) != 0) {
-            co_await wait_until_result_ready(pool, index, deadline_value);
-        }
-        result_value.reset(PQgetResult(connection));
-    } while (!consume_sync_result(*connection, result_value.get(), sync_failure, awaiting_sync_error_boundary, "PostgreSQL stream"));
-    if (PQexitPipelineMode(connection) == 0) {
-        throw postgresql_error(*connection, "PQexitPipelineMode", backend_error_code::protocol_error);
-    }
-    if (sync_failure.has_value()) {
-        throw std::move(*sync_failure);
-    }
+    co_await finish_stream_query(pool, index, *result_value, deadline_value);
     co_return status == PGRES_TUPLES_OK ? db_stream_end::exhausted : db_stream_end::no_row_set;
 }
 

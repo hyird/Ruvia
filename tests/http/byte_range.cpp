@@ -1,4 +1,3 @@
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -87,9 +86,10 @@ TEST(RuviaHttpPublicApi, strict_byte_ranges_content_range_and_streaming_slicer) 
     // Feed starting from offset 2 in two partial segments, skipping the gap 15..29!
     slicer.write(2, payload.substr(2, 13), sliced);
     EXPECT_FALSE(slicer.complete());
+    EXPECT_THROW(slicer.finish(), std::logic_error);
     slicer.write(30, payload.substr(30, 6), sliced);
     EXPECT_TRUE(slicer.complete());
-    slicer.finish(sliced);
+    slicer.finish();
     EXPECT_EQ(sliced, expected);
 }
 
@@ -148,7 +148,7 @@ TEST(RuviaHttpPublicApi, moved_range_slicer_cannot_write_or_finish_until_reassig
     EXPECT_TRUE(destination.complete());
     EXPECT_EQ(destination.current_offset(), 4U);
     EXPECT_FALSE(source.complete());
-    EXPECT_THROW(source.finish(output), std::logic_error);
+    EXPECT_THROW(source.finish(), std::logic_error);
     EXPECT_THROW(source.write("", output), std::logic_error);
     EXPECT_EQ(output, "bc");
 
@@ -198,7 +198,7 @@ TEST(RuviaHttpPublicApi, suffix_and_open_ended_ranges_emit_single_range_wire_met
         std::string body;
         slicer.write(payload.substr(0, 8), body);
         slicer.write(payload.substr(8), body);
-        slicer.finish(body);
+        slicer.finish();
 
         EXPECT_EQ(body, "789");
         EXPECT_EQ(slicer.content_length(), body.size());
@@ -231,7 +231,7 @@ TEST(RuviaHttpPublicApi, open_ended_and_suffix_ranges_keep_partial_response_meta
         ruvia::http_byte_range_slicer slicer({range, 1}, payload.size(), media_type);
         std::string body;
         slicer.write(payload, body);
-        slicer.finish(body);
+        slicer.finish();
         EXPECT_EQ(slicer.content_length(), payload.size());
 
         ruvia::http_response response;
@@ -294,7 +294,7 @@ TEST(RuviaHttpPublicApi, oversized_closed_range_end_clamps_before_slicing_at_the
     std::string body;
     slicer.write(length - 3, "xy", body);
     slicer.write("z", body);
-    slicer.finish(body);
+    slicer.finish();
     EXPECT_EQ(slicer.current_offset(), length);
     EXPECT_EQ(slicer.content_length(), body.size());
     EXPECT_EQ(slicer.content_range(), "bytes 18446744073709551612-18446744073709551614/18446744073709551615");
@@ -448,7 +448,7 @@ TEST(Ruvia, multipart_ranges_preserve_framing_without_a_representation_content_t
     ruvia::http_byte_range_slicer slicer(ranges, payload.size(), {}, "parts");
     std::string body;
     slicer.write(payload, body);
-    slicer.finish(body);
+    slicer.finish();
     EXPECT_EQ(slicer.content_type(), "multipart/byteranges; boundary=parts");
     EXPECT_TRUE(slicer.content_range().empty());
     EXPECT_EQ(body, expected);
@@ -467,7 +467,7 @@ TEST(Ruvia, multipart_range_writes_full_width_decimal_bounds_and_measures_the_sa
     std::string body;
     slicer.write(0, "a", body);
     slicer.write(length - 1, "z", body);
-    slicer.finish(body);
+    slicer.finish();
     EXPECT_EQ(body, expected);
     EXPECT_EQ(slicer.content_length(), expected.size());
 
@@ -475,29 +475,87 @@ TEST(Ruvia, multipart_range_writes_full_width_decimal_bounds_and_measures_the_sa
     EXPECT_EQ(plan.content_length(), expected.size());
 }
 
-TEST(Ruvia, multipart_range_plan_preserves_all_ranges_across_metadata_growth) {
-    std::string field = "bytes=";
-    std::string expected;
-    constexpr std::string_view payload_value = "0123456789abcdefghijklmnopqrstuv";
-    for (std::size_t index = 0; index < ruvia::http_byte_range_set::capacity; ++index) {
-        char offset_buffer[20];
-        const auto offset_end = std::to_chars(offset_buffer, offset_buffer + sizeof(offset_buffer), index * 2).ptr;
-        const std::string_view offset(offset_buffer, offset_end);
-        if (index != 0) {
-            field.push_back(',');
+TEST(Ruvia, multipart_range_plan_preserves_all_ranges_at_and_above_inline_capacity) {
+    const std::string payload_value = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefgh";
+    for (const std::size_t count : {ruvia::http_byte_range_set::capacity, ruvia::http_byte_range_set::capacity + 1, payload_value.size() / 2}) {
+        SCOPED_TRACE(count);
+        std::string field = "bytes=";
+        std::string expected;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto offset = std::to_string(index * 2);
+            if (index != 0) {
+                field.push_back(',');
+            }
+            field.append(offset).append("-").append(offset);
+            expected.append("--all_ranges\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes ");
+            expected.append(offset).append("-").append(offset).append("/").append(std::to_string(payload_value.size())).append("\r\n\r\n");
+            expected.push_back(payload_value[index * 2]);
+            expected.append("\r\n");
         }
-        field.append(offset).append("-").append(offset);
-        expected.append("--all_ranges\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes ");
-        expected.append(offset).append("-").append(offset).append("/32\r\n\r\n");
-        expected.push_back(payload_value[index * 2]);
-        expected.append("\r\n");
+        expected.append("--all_ranges--\r\n");
+
+        auto clone = [&] {
+            const auto plan = [&] {
+                auto ranges = ruvia::resolve_http_byte_range_set(field, payload_value.size(), {.max_ranges_ = count});
+                EXPECT_EQ(ranges.size(), count);
+                auto moved = std::move(ranges);
+                return ruvia::make_http_multipart_byte_range_plan(moved, payload_value.size(), "application/octet-stream", "all_ranges");
+            }();
+            EXPECT_EQ(materialize_multipart(plan, payload_value), expected);
+            return plan.clone();
+        }();
+        const auto moved = std::move(clone);
+        EXPECT_TRUE(clone.segments().empty());
+        EXPECT_EQ(materialize_multipart(moved, payload_value), expected);
+        EXPECT_EQ(moved.content_length(), expected.size());
     }
-    expected.append("--all_ranges--\r\n");
-    const auto ranges = ruvia::resolve_http_byte_range_set(field, payload_value.size());
-    EXPECT_EQ(ranges.size(), ruvia::http_byte_range_set::capacity);
-    const auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, payload_value.size(), "application/octet-stream", "all_ranges");
-    EXPECT_EQ(materialize_multipart(plan, payload_value), expected);
-    EXPECT_EQ(plan.content_length(), expected.size());
+}
+
+TEST(RuviaHttpPublicApi, spilled_byte_range_set_can_be_moved_copied_and_reassigned) {
+    constexpr std::size_t count = ruvia::http_byte_range_set::capacity + 1;
+    std::string field = "bytes=0-0";
+    for (std::size_t index = 1; index < count; ++index) {
+        const auto offset = std::to_string(index * 2);
+        field.append(",").append(offset).append("-").append(offset);
+    }
+    constexpr auto length = count * 2;
+    EXPECT_TRUE(ruvia::resolve_http_byte_range_set(field, length, {.max_ranges_ = count - 1}).ignored());
+    auto source = ruvia::resolve_http_byte_range_set(field, length, {.max_ranges_ = count});
+    ASSERT_EQ(source.size(), count);
+    auto copy = source;
+    auto moved = std::move(source);
+    auto& alias = moved;
+    moved = std::move(alias);
+
+    EXPECT_TRUE(source.ignored());
+    EXPECT_FALSE(source.unsatisfiable());
+    EXPECT_EQ(source.size(), 0U);
+    EXPECT_TRUE(source.ranges().empty());
+    EXPECT_EQ(source.begin(), source.end());
+    EXPECT_THROW((void)source[0], std::out_of_range);
+
+    source = std::move(moved);
+    EXPECT_TRUE(moved.ignored());
+    EXPECT_TRUE(moved.ranges().empty());
+    ASSERT_EQ(source.ranges().size(), count);
+    ASSERT_EQ(copy.ranges().size(), count);
+    std::size_t index = 0;
+    for (const auto& range : source) {
+        EXPECT_EQ(range.offset(), index * 2);
+        EXPECT_EQ(range.length(), 1U);
+        EXPECT_EQ(copy[index].offset(), range.offset());
+        EXPECT_EQ(copy[index].length(), range.length());
+        ++index;
+    }
+    EXPECT_THROW((void)source[count], std::out_of_range);
+
+    source = ruvia::resolve_http_byte_range_set("bytes=1-2", length);
+    ASSERT_EQ(source.ranges().size(), 1U);
+    EXPECT_EQ(source[0].offset(), 1U);
+    EXPECT_EQ(source[0].length(), 2U);
+    moved = copy;
+    ASSERT_EQ(moved.size(), count);
+    EXPECT_EQ(moved[count - 1].offset(), length - 2);
 }
 
 TEST(Ruvia, multipart_range_plan_moved_from_and_empty_file_path_are_rejected_cleanly) {
@@ -560,7 +618,7 @@ TEST(RuviaHttpPublicApi, representation_range_plan_slices_binary_octets_with_exa
     std::string single_body;
     single.write(payload.substr(0, 2), single_body);
     single.write(payload.substr(2), single_body);
-    single.finish(single_body);
+    single.finish();
     EXPECT_EQ(single.content_type(), media_type);
     EXPECT_EQ(single.content_range(), "bytes 1-2/8");
     EXPECT_EQ(single_body, "\0\xff"sv);
@@ -581,7 +639,7 @@ TEST(RuviaHttpPublicApi, representation_range_plan_slices_binary_octets_with_exa
     multipart.write(payload.substr(0, 2), multipart_body);
     multipart.write(payload.substr(2, 4), multipart_body);
     multipart.write(payload.substr(6), multipart_body);
-    multipart.finish(multipart_body);
+    multipart.finish();
     EXPECT_EQ(multipart.content_type(), "multipart/byteranges; boundary=binary-parts");
     EXPECT_TRUE(multipart.content_range().empty());
     EXPECT_EQ(multipart_body, expected);
@@ -667,7 +725,7 @@ TEST(RuviaHttpPublicApi, matching_range_serializes_final_octets_of_maximum_repre
     ruvia::http_byte_range_slicer slicer({plan.partial(), 1}, size);
     std::string body;
     slicer.write(size - 3, "wxy", body);
-    slicer.finish(body);
+    slicer.finish();
     ASSERT_EQ(body, "xy");
 
     ruvia::http_response response;

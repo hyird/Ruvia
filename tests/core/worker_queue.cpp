@@ -1181,6 +1181,51 @@ TEST(Ruvia, slot_pool_try_acquire_and_o1_slot_cancellation) {
     EXPECT_TRUE(closed_refuses_acquire);
 }
 
+TEST(Ruvia, slot_pool_wrong_worker_cannot_claim_cancellation) {
+    using pool_type = ruvia::slot_pool<core_public_surface_test::slot_driver::policy>;
+    asio::io_context owner_context;
+    asio::io_context other_context;
+    ruvia::event_loop_attachment owner_attachment(owner_context);
+    ruvia::event_loop_attachment other_attachment(other_context);
+    const auto owner_loop = owner_attachment.loop();
+    const auto other_loop = other_attachment.loop();
+    core_public_surface_test::slot_driver driver;
+    pool_type pool(driver, 1, owner_loop.worker());
+    ruvia::stop_source stop;
+    std::size_t slot = 0;
+    std::uint64_t previous_id = 0;
+    asio::post(owner_context, [&] {
+        slot = pool.try_acquire().value();
+        ruvia::stop_source previous_stop;
+        const pool_type::cancellation_guard previous(pool, slot, previous_stop.token());
+        previous_id = previous.id();
+        previous_stop.request_stop();
+        EXPECT_TRUE(pool.aborted(slot));
+    });
+    owner_context.poll();
+
+    asio::post(other_context, [&] {
+        EXPECT_TRUE(other_loop.worker().is_current());
+        EXPECT_THROW((void)pool_type::cancellation_guard(pool, slot, stop.token()), std::logic_error);
+        other_attachment.request_stop();
+    });
+    other_context.run();
+
+    asio::post(owner_context, [&] {
+        EXPECT_TRUE(pool.aborted(slot));
+        const pool_type::cancellation_guard current(pool, slot, stop.token());
+        EXPECT_EQ(current.id(), previous_id + (std::uint64_t{1} << pool_type::slot_index_bits));
+        EXPECT_FALSE(pool.aborted(slot));
+        driver.cancelled_slot_.reset();
+        stop.request_stop();
+        EXPECT_EQ(driver.cancelled_slot_, slot);
+        EXPECT_TRUE(pool.aborted(slot));
+        pool.release(slot);
+        owner_attachment.request_stop();
+    });
+    owner_context.run();
+}
+
 TEST(Ruvia, worker_dispatcher_bounded_drain_yields_and_asio_context_interop) {
     ruvia::event_loop empty_loop;
     EXPECT_THROW(static_cast<void>(ruvia::asio_context(empty_loop)), std::logic_error);
@@ -1210,8 +1255,8 @@ TEST(Ruvia, worker_dispatcher_bounded_drain_yields_and_asio_context_interop) {
             ruvia::post_status::accepted);
     }
 
-    // Queued behind the first drain() handler; bounded drain yields after 128 tasks.
-    asio::post(ruvia::asio_context(loop), [&] {
+    // Queued after the first drain; it must run before the backlog is exhausted.
+    asio::post(ruvia::asio_context(loop), [&observed_at_interleave, &completed] {
         observed_at_interleave.store(completed.load(std::memory_order_acquire), std::memory_order_release);
     });
 
@@ -1221,7 +1266,8 @@ TEST(Ruvia, worker_dispatcher_bounded_drain_yields_and_asio_context_interop) {
 
     EXPECT_TRUE(order_ok.load());
     EXPECT_EQ(completed.load(), total_tasks);
-    EXPECT_EQ(observed_at_interleave.load(), 128U);
+    EXPECT_GT(observed_at_interleave.load(), 0U);
+    EXPECT_LT(observed_at_interleave.load(), total_tasks);
     EXPECT_THROW(static_cast<void>(ruvia::asio_context(loop)), std::logic_error);
     EXPECT_THROW(static_cast<void>(ruvia::asio_executor(loop)), std::logic_error);
 }

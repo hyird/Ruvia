@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -238,18 +239,17 @@ websocket_client_negotiation::websocket_client_negotiation(websocket_client_nego
     const auto plan = make_client_offer_plan(config);
     fields_[field_count_++] = http_header(version_storage.data(), version_header_name.size(), 2);
     if (plan.subprotocol_bytes_ != 0) {
-        http_header field(http_header::uninitialized_value_t{}, protocol_header_name, plan.subprotocol_bytes_);
-        auto* const start = field.bytes_ + field.name_size_;
-        auto* output = start;
-        for (const auto protocol : config.subprotocols_) {
-            if (output != start) {
-                *output++ = ',';
-                *output++ = ' ';
+        fields_[field_count_] = http_header(protocol_header_name, plan.subprotocol_bytes_, http_header::name_case::preserve, [protocols = config.subprotocols_](char* start) noexcept {
+            auto* output = start;
+            for (const auto protocol : protocols) {
+                if (output != start) {
+                    *output++ = ',';
+                    *output++ = ' ';
+                }
+                std::memcpy(output, protocol.data(), protocol.size());
+                output += protocol.size();
             }
-            std::memcpy(output, protocol.data(), protocol.size());
-            output += protocol.size();
-        }
-        fields_[field_count_] = std::move(field);
+        });
         offered_subprotocols_ = fields_[field_count_++].value();
     }
     if (config.deflate_.compression_.enabled_) {
@@ -305,11 +305,11 @@ void validate_websocket_client_handshake_headers(std::span<const http_header_vie
             throw std::invalid_argument("invalid or reserved WebSocket handshake header");
         }
         if (!detail::analyze_http1_client_request_field(header, kind, facts, error)) {
-            throw std::invalid_argument(http1_client_request_prepare_error_message(error).data());
+            throw std::invalid_argument(std::string(http1_client_request_prepare_error_message(error)));
         }
     }
     if (!detail::finish_http1_client_request_fields(facts, error)) {
-        throw std::invalid_argument(http1_client_request_prepare_error_message(error).data());
+        throw std::invalid_argument(std::string(http1_client_request_prepare_error_message(error)));
     }
 }
 

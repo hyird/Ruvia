@@ -44,7 +44,7 @@
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
-namespace {
+namespace db_entity_fixture {
 
 RUVIA_DB_ENTITY(entity, "users", ruvia::db_column<ruvia::fixed_string{"id"}, int>, ruvia::db_column<ruvia::fixed_string{"name"}, std::string, ruvia::db_column_options{.nullable_ = true}>)
 
@@ -221,7 +221,9 @@ TEST(Ruvia, db_entity_set_owns_nested_values_and_supports_reset) {
     EXPECT_FALSE(entity.is_set<"values">());
 }
 
-}  // namespace
+}  // namespace db_entity_fixture
+
+using db_entity_fixture::entity;
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
 RUVIA_DB_ENTITY(numeric_decode_entity, "numeric_decode", ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>, ruvia::db_column<"ratio", double>, ruvia::db_column<"ratios", std::vector<double>>, ruvia::db_column<"counts", std::vector<std::int64_t>>)

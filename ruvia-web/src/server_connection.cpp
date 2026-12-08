@@ -153,7 +153,7 @@ private:
 namespace ruvia {
 
 server_connection::server_connection(const detail::server_connection_fields& fields, const ::ruvia::stop_token& stop_token_value, const worker_ref& worker_value, void* target, read_type read, write_type write, finish_type finish_value, abort_type abort_value) :
-    connection_endpoints(fields.endpoints_),
+    endpoints_(fields.endpoints_),
     worker_(worker_value),
     target_(target),
     read_(read),

@@ -11,7 +11,9 @@
 #include "http_binary_message.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
+#include "http_field_validation.h"
 #include "http_message_framing_fields.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response_stream.h"
@@ -137,8 +139,9 @@ public:
     // Raw request trailers still need syntax and permission checks (RFC 9110
     // §6.5.1). The response section type already proves both.
     [[nodiscard]] bool prepare_trailers(std::span<const http_header_view> trailers, std::uint64_t limit) {
-        return prepare_trailer_fields(trailers, limit, [](const http_header_view& field) noexcept {
-            return http_binary_is_valid_outbound_regular_header(field.name(), field.value()) && !is_forbidden_http_request_trailer_field_name(field.name());
+        auto budget = http_trailer_section_budget();
+        return prepare_trailer_fields(trailers, limit, [&budget](const http_header_view& field) noexcept {
+            return charge_http_request_trailer_field(budget, field.name(), field.value()) == http_request_trailer_status::accepted;
         });
     }
 

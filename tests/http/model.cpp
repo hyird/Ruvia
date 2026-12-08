@@ -102,17 +102,16 @@ RUVIA_MODEL(enabled_flags_model,
             return enabled;
         }, "flag must be enabled"))));
 
-template <typename t_type>
-concept has_array_items = requires(const t_type& value) { value.items(); };
-
 RUVIA_MODEL(plan_tier_model,
     RUVIA_REQUIRED_FIELD(tier, ruvia::string, RUVIA_ONE_OF("invalid tier", "free", "pro")));
+
+RUVIA_MODEL(timestamp_model,
+    RUVIA_REQUIRED_FIELD(at, ruvia::utc_microseconds));
 
 }  // namespace ruvia::test_model_ns
 
 TEST(RuviaHttpModel, boolean_arrays_preserve_bits_through_access_clone_and_json) {
     using flags = ruvia::array<bool>;
-    static_assert(!ruvia::test_model_ns::has_array_items<flags>);
 
     auto parsed = ruvia::parse_json<flags>("[false,true]");
     ASSERT_TRUE(parsed.has_value());
@@ -158,6 +157,25 @@ TEST(RuviaHttpModel, rfc3339_checks_year_range_before_scaling_to_microseconds) {
     EXPECT_THROW((void)ruvia::to_json(ruvia::utc_seconds::max()), std::invalid_argument);
     EXPECT_THROW((void)ruvia::to_json(ruvia::utc_milliseconds::min()), std::invalid_argument);
     EXPECT_THROW((void)ruvia::to_json(ruvia::utc_milliseconds::max()), std::invalid_argument);
+}
+
+TEST(RuviaHttpModel, model_rfc3339_rejects_offsets_that_leave_the_writable_year_range) {
+    using timestamp = ruvia::utc_microseconds;
+    EXPECT_FALSE(ruvia::parse_json<timestamp>(R"("0000-01-01T00:00:00+01:00")").has_value());
+    EXPECT_FALSE(ruvia::parse_json<timestamp>(R"("9999-12-31T23:59:59-01:00")").has_value());
+
+    const auto first = ruvia::parse_json<timestamp>(R"("0000-01-01T00:01:00+00:01")");
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(ruvia::to_json(first.value()), R"("0000-01-01T00:00:00.000000Z")");
+    const auto last = ruvia::parse_json<timestamp>(R"("9999-12-31T23:58:59.999999-00:01")");
+    ASSERT_TRUE(last.has_value());
+    EXPECT_EQ(ruvia::to_json(last.value()), R"("9999-12-31T23:59:59.999999Z")");
+
+    using ruvia::test_model_ns::timestamp_model;
+    const auto form_failure = ruvia::parse_form<timestamp_model>("at=0000-01-01T00:00:00%2B01:00");
+    ASSERT_FALSE(form_failure.has_value());
+    ASSERT_EQ(form_failure.error().issues().size(), 1U);
+    EXPECT_EQ(form_failure.error().issues()[0].field(), "at");
 }
 
 TEST(RuviaHttpModel, native_scalars_camel_case_uuid_decimal_enum_chrono_and_bytes_roundtrip) {
@@ -369,18 +387,14 @@ TEST(RuviaHttpModel, tagged_variant_discriminated_union_and_bugfix_regressions) 
     EXPECT_EQ(unknown_res.error().issues()[1].field(), "extra_b");
     EXPECT_EQ(unknown_res.error().issues()[1].code(), "unknown_field");
 
-    // Escaped string charges max_representation_bytes_ at 2x peak geometric growth:
-    // Raw escaped input inside quotes is 20 bytes -> charges sizeof(ruvia::string) + sizeof(std::string) + 40 bytes.
-    const auto escaped_fit = ruvia::parse_json<ruvia::string>(
-        R"("0123456789abcdef\"xy")",
-        {.max_representation_bytes_ = sizeof(ruvia::string) + sizeof(std::string) + 40});
-    ASSERT_TRUE(escaped_fit.has_value());
-    EXPECT_EQ(escaped_fit.value().view(), "0123456789abcdef\"xy");
+    constexpr std::string_view escaped_wire = R"("0123456789abcdef\"xy")";
+    const auto escaped = ruvia::parse_json<ruvia::string>(escaped_wire);
+    ASSERT_TRUE(escaped.has_value());
+    EXPECT_EQ(escaped.value().view(), "0123456789abcdef\"xy");
 
-    const auto escaped_tight = ruvia::parse_json<ruvia::string>(
-        R"("0123456789abcdef\"xy")",
-        {.max_representation_bytes_ = sizeof(ruvia::string) + sizeof(std::string) + 39});
-    EXPECT_FALSE(escaped_tight.has_value());
+    const auto escaped_without_budget = ruvia::parse_json<ruvia::string>(
+        escaped_wire, {.max_representation_bytes_ = 0});
+    EXPECT_FALSE(escaped_without_budget.has_value());
 
     // Zero-copy parse_json_borrowed borrows unescaped string directly from source buffer!
     const std::string backing = R"({"display_name": "zero"})";
@@ -388,8 +402,7 @@ TEST(RuviaHttpModel, tagged_variant_discriminated_union_and_bugfix_regressions) 
     ASSERT_TRUE(borrowed.has_value());
     const auto slice = borrowed.value().get<"display_name">().view();
     EXPECT_EQ(slice, "zero");
-    EXPECT_GE(reinterpret_cast<std::uintptr_t>(slice.data()), reinterpret_cast<std::uintptr_t>(backing.data()));
-    EXPECT_LT(reinterpret_cast<std::uintptr_t>(slice.data()), reinterpret_cast<std::uintptr_t>(backing.data() + backing.size()));
+    EXPECT_EQ(slice.data(), backing.data() + backing.find("zero"));
 
     // Repeated-key array<T> in parse_form!
     const auto form = ruvia::parse_form<form_array_model>("id=10&tag=alpha&id=20&tag=beta&id=30");

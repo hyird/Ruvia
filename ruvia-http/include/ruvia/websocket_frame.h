@@ -3,19 +3,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
 #include <variant>
-
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <emmintrin.h>
-#elif defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
 
 #include <tl/expected.hpp>
 
@@ -57,6 +50,20 @@ enum class websocket_frame_kind : std::uint8_t {
     return static_cast<std::uint8_t>(kind) >= 0x8;
 }
 
+enum class websocket_frame_masking : std::uint8_t { unmasked,
+    masked };
+
+struct websocket_frame_read_options final {
+    bool permessage_deflate_{false};
+    websocket_frame_masking masking_{websocket_frame_masking::unmasked};
+};
+
+struct websocket_frame_header_options final {
+    bool final_{true};
+    bool rsv1_{false};
+    websocket_frame_masking masking_{websocket_frame_masking::unmasked};
+};
+
 // Validated first-byte semantics. The raw continuation opcode is preserved as
 // its own kind instead of being normalized to Text plus an independent boolean;
 // compression is likewise admitted only where RFC 7692 permits RSV1.
@@ -75,7 +82,7 @@ public:
     }
 
 private:
-    friend constexpr std::optional<websocket_frame_start> decode_websocket_frame_start(std::byte, std::byte, bool, bool) noexcept;
+    friend constexpr std::optional<websocket_frame_start> decode_websocket_frame_start(std::byte, std::byte, websocket_frame_read_options) noexcept;
 
     constexpr websocket_frame_start(websocket_frame_kind kind, bool final, bool compressed) noexcept :
         kind_(kind),
@@ -128,40 +135,42 @@ namespace detail {
 
 }  // namespace detail
 
-// allow_rsv1 enables the RSV1 (compressed) bit when permessage-deflate is
-// negotiated; it is valid only on the first frame of a data message, never on a
-// continuation or control frame (RFC 7692 §6.1). RSV2/RSV3 are always rejected.
-[[nodiscard]] constexpr std::optional<websocket_frame_start> decode_websocket_frame_start(std::byte first_byte, std::byte second_byte, bool allow_rsv1, bool expect_masked) noexcept {
+// Negotiated permessage-deflate allows the RSV1 (compressed) bit only on the
+// first frame of a data message, never on a continuation or control frame
+// (RFC 7692 §6.1). RSV2/RSV3 are always rejected.
+[[nodiscard]] constexpr std::optional<websocket_frame_start> decode_websocket_frame_start(std::byte first_byte, std::byte second_byte, websocket_frame_read_options options) noexcept {
     const auto first = std::to_integer<unsigned int>(first_byte);
     const auto second = std::to_integer<unsigned int>(second_byte);
     const auto raw_opcode = static_cast<std::uint8_t>(first & 0x0FU);
     const bool rsv1 = (first & 0x40U) != 0;
-    if ((first & 0x30U) != 0 || ((second & 0x80U) != 0) != expect_masked || detail::is_invalid_websocket_raw_opcode(raw_opcode)) {
+    if ((first & 0x30U) != 0 || ((second & 0x80U) != 0) != (options.masking_ == websocket_frame_masking::masked) || detail::is_invalid_websocket_raw_opcode(raw_opcode)) {
         return std::nullopt;
     }
-    if (rsv1 && (!allow_rsv1 || raw_opcode == 0 || raw_opcode >= 0x8)) {
+    if (rsv1 && (!options.permessage_deflate_ || raw_opcode == 0 || raw_opcode >= 0x8)) {
         return std::nullopt;
     }
     return websocket_frame_start(static_cast<websocket_frame_kind>(raw_opcode), (first & 0x80U) != 0, rsv1);
 }
 
-// Encodes an unmasked frame header (excluding any 4-byte masking key).
+// Encodes a frame header without the masking key. When masking is selected,
+// the caller must append the 4-byte key and the masked payload.
 // `opcode_bits` is 0 for a continuation frame (RFC 6455 section 5.4).
 // Returns 0 when `output` is smaller than the required 2, 4 or 10 bytes.
-[[nodiscard]] constexpr std::size_t encode_websocket_frame_header(mutable_byte_view output, std::uint8_t opcode_bits, bool final, std::size_t payload_size, bool rsv1 = false, bool masked = false) noexcept {
+[[nodiscard]] constexpr std::size_t encode_websocket_frame_header(mutable_byte_view output, std::uint8_t opcode_bits, std::size_t payload_size, websocket_frame_header_options options) noexcept {
     const std::size_t required = payload_size <= 125 ? 2 : (payload_size <= 0xFFFFU ? 4 : 10);
     if (output.size() < required) {
         return 0;
     }
-    output[0] = static_cast<std::byte>((final ? 0x80U : 0U) | (rsv1 ? 0x40U : 0U) | (opcode_bits & 0x0FU));
+    output[0] = static_cast<std::byte>((options.final_ ? 0x80U : 0U) | (options.rsv1_ ? 0x40U : 0U) | (opcode_bits & 0x0FU));
+    const auto mask_bit = options.masking_ == websocket_frame_masking::masked ? 0x80U : 0U;
     if (payload_size <= 125) {
-        output[1] = static_cast<std::byte>((masked ? 0x80U : 0U) | payload_size);
+        output[1] = static_cast<std::byte>(mask_bit | payload_size);
     } else if (payload_size <= 0xFFFFU) {
-        output[1] = static_cast<std::byte>((masked ? 0x80U : 0U) | 126U);
+        output[1] = static_cast<std::byte>(mask_bit | 126U);
         output[2] = static_cast<std::byte>((payload_size >> 8) & 0xFFU);
         output[3] = static_cast<std::byte>(payload_size & 0xFFU);
     } else {
-        output[1] = static_cast<std::byte>((masked ? 0x80U : 0U) | 127U);
+        output[1] = static_cast<std::byte>(mask_bit | 127U);
         const auto size = static_cast<std::uint64_t>(payload_size);
         std::size_t cursor = 2;
         for (int shift = 56; shift >= 0; shift -= 8) {
@@ -173,36 +182,7 @@ namespace detail {
 
 namespace detail {
 
-inline void mask_websocket_payload_to(std::byte* dst, const std::byte* src, std::size_t payload_size, std::span<const std::byte, 4> mask_key) noexcept {
-    std::array<std::byte, 8> key_bytes;
-    std::memcpy(key_bytes.data(), mask_key.data(), 4);
-    std::memcpy(key_bytes.data() + 4, mask_key.data(), 4);
-    std::uint64_t key = 0;
-    std::memcpy(&key, key_bytes.data(), sizeof(key));
-    std::size_t i = 0;
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-    const auto wide_key = _mm_set1_epi64x(static_cast<long long>(key));
-    for (; payload_size - i >= 16; i += 16) {
-        const auto chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(chunk, wide_key));
-    }
-#elif defined(__ARM_NEON)
-    const auto wide_key = vreinterpretq_u8_u64(vdupq_n_u64(key));
-    for (; payload_size - i >= 16; i += 16) {
-        const auto chunk = vld1q_u8(reinterpret_cast<const std::uint8_t*>(src + i));
-        vst1q_u8(reinterpret_cast<std::uint8_t*>(dst + i), veorq_u8(chunk, wide_key));
-    }
-#endif
-    for (; payload_size - i >= sizeof(key); i += sizeof(key)) {
-        std::uint64_t word = 0;
-        std::memcpy(&word, src + i, sizeof(word));
-        word ^= key;
-        std::memcpy(dst + i, &word, sizeof(word));
-    }
-    for (; i < payload_size; ++i) {
-        dst[i] = src[i] ^ mask_key[i & 3U];
-    }
-}
+void mask_websocket_payload_to(std::byte* dst, const std::byte* src, std::size_t payload_size, std::span<const std::byte, 4> mask_key) noexcept;
 
 }  // namespace detail
 
@@ -413,7 +393,7 @@ public:
     const websocket_frame_read_failure* failure() const&& = delete;
 
 private:
-    friend websocket_frame_read_result websocket_try_read_frame(http_io_buffer&, std::size_t&, protocol_byte_limit, bool, bool) noexcept;
+    friend websocket_frame_read_result websocket_try_read_frame(http_io_buffer&, std::size_t&, protocol_byte_limit, websocket_frame_read_options) noexcept;
 
     using value_type = std::variant<websocket_frame_need_input, websocket_frame_view, websocket_frame_read_failure>;
 
@@ -442,7 +422,7 @@ private:
 // It never performs I/O and never throws for peer bytes; callers append transport
 // input after need_input(), while failure() carries the Close reason. A returned
 // frame stays in the buffer, counted by `pending_consume`, until the next call.
-[[nodiscard]] inline websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, bool permessage_deflate, bool expect_masked) noexcept {
+[[nodiscard]] inline websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept {
     consume_websocket_read_frame(buffer, pending_consume);
     const auto raw = buffer.mutable_bytes();
     const auto available = raw.size();
@@ -452,7 +432,7 @@ private:
     std::uint64_t length = std::to_integer<unsigned int>(raw[1]) & 0x7FU;
     std::size_t header_size = 2;
 
-    const auto frame_start = decode_websocket_frame_start(raw[0], raw[1], permessage_deflate, expect_masked);
+    const auto frame_start = decode_websocket_frame_start(raw[0], raw[1], options);
     if (!frame_start.has_value()) {
         return websocket_frame_read_result::make_failure(websocket_protocol_failure::protocol_error);
     }
@@ -483,7 +463,8 @@ private:
     if (detail::websocket_frame_exceeds_message_limit(frame_start->kind(), length, message_limit)) {
         return websocket_frame_read_result::make_failure(websocket_protocol_failure::message_too_large);
     }
-    const auto mask_bytes = expect_masked ? std::size_t{4} : std::size_t{0};
+    const bool masked = options.masking_ == websocket_frame_masking::masked;
+    const auto mask_bytes = masked ? std::size_t{4} : std::size_t{0};
     // header_size is at most 10, so only the payload length can overflow.
     if (length > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)() - header_size - mask_bytes)) {
         return websocket_frame_read_result::make_failure(websocket_protocol_failure::protocol_error);
@@ -497,7 +478,7 @@ private:
     const auto payload_offset = mask_offset + mask_bytes;
     const auto payload_size = static_cast<std::size_t>(length);
     const auto payload_slice = raw.subspan(payload_offset, payload_size);
-    if (expect_masked) {
+    if (masked) {
         mask_websocket_payload(payload_slice, std::span<const std::byte, 4>(raw.data() + mask_offset, 4));
     }
     if (frame_start->kind() == websocket_frame_kind::close) {

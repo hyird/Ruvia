@@ -291,8 +291,8 @@ void worker_connections::open_admission() noexcept {
 void worker_connections::start_listener(std::size_t index) noexcept {
     auto& configured = *listeners_[index];
     configured.admitting_ = true;
-    gauges_[index]->serving_.store(true, std::memory_order_relaxed);
-    gauges_[index]->published_.store(true, std::memory_order_relaxed);
+    gauges_[index]->serving_.store(true, std::memory_order_release);
+    gauges_[index]->published_.store(true, std::memory_order_release);
     configured.activated_.notify();
 #if defined(RUVIA_ENABLE_HTTP3)
     if (configured.http3_index_) {
@@ -326,9 +326,10 @@ void worker_connections::prepare_listener(std::size_t index, [[maybe_unused]] st
     if (listeners_.size() <= index) {
         listeners_.resize(index + 1);
     }
-    listeners_[index] = std::make_unique<listener>(io_, worker_, definition, std::move(session));
+    auto configured = std::make_unique<listener>(io_, worker_, definition, std::move(session));
     prepare_listener_gauge(index, definition.endpoint_);
-    listeners_[index]->externally_accepted_ = externally_accepted;
+    configured->externally_accepted_ = externally_accepted;
+    listeners_[index] = std::move(configured);
     try {
 #if defined(RUVIA_ENABLE_HTTP3)
         if (http3_index.has_value()) {
@@ -373,7 +374,8 @@ void worker_connections::discard_listener(std::size_t index, std::shared_ptr<voi
     auto& configured = *listeners_[index];
     configured.retirement_receipt_ = std::move(receipt);
     configured.admission_stop_.request_stop();
-    gauges_[index]->serving_.store(false, std::memory_order_relaxed);
+    gauges_[index]->serving_.store(false, std::memory_order_release);
+    gauges_[index]->published_.store(false, std::memory_order_release);
     registry_.close_listener(&configured.session_);
     close_listener_sockets(configured);
     configured.retired_.notify();
@@ -387,7 +389,7 @@ void worker_connections::remove_listener(std::size_t index, [[maybe_unused]] std
     auto& configured = *listeners_[index];
     configured.admitting_ = false;
     configured.admission_stop_.request_stop();
-    gauges_[index]->serving_.store(false, std::memory_order_relaxed);
+    gauges_[index]->serving_.store(false, std::memory_order_release);
     if (options.close_connections_) {
         registry_.close_listener(&configured.session_);
     }
@@ -457,7 +459,7 @@ void worker_connections::stop() noexcept {
         std::lock_guard lock(gauges_mutex_);
         for (const auto& gauge : gauges_) {
             if (gauge) {
-                gauge->serving_.store(false, std::memory_order_relaxed);
+                gauge->serving_.store(false, std::memory_order_release);
             }
         }
     }
@@ -540,11 +542,13 @@ task<void> worker_connections::rotate_tls_ticket_keys() {
                 // This worker issues no tickets until a copy succeeds; retry
                 // soon rather than waiting out the epoch, since another worker
                 // may already have generated the shared key.
+                std::exception_ptr failure;
                 try {
-                    throw std::runtime_error("failed to generate TLS session ticket keys");
+                    failure = std::make_exception_ptr(std::runtime_error("failed to generate TLS session ticket keys"));
                 } catch (...) {
-                    ruvia::report_unhandled_failure("TLS session ticket key rotation", std::current_exception());
+                    failure = std::current_exception();
                 }
+                ruvia::report_unhandled_failure("TLS session ticket key rotation", std::move(failure));
                 next = (std::min)(next, deadline_after(now, tls_ticket_key_retry_delay));
             }
             next = (std::min)(next, ring.next_rotation(now));
@@ -582,7 +586,7 @@ std::shared_ptr<connection_count> worker_connections::listener_connections(const
     {
         std::lock_guard lock(gauges_mutex_);
         for (auto it = gauges_.rbegin(); it != gauges_.rend(); ++it) {
-            if (*it && (*it)->published_.load(std::memory_order_relaxed) && (*it)->endpoint_ == endpoint) {
+            if (*it && (*it)->published_.load(std::memory_order_acquire) && (*it)->endpoint_ == endpoint) {
                 found = std::shared_ptr<connection_count>(*it, &(*it)->count_);
                 break;
             }
@@ -609,8 +613,9 @@ http_server_stats worker_connections::stats() const {
                     if (!gauge) {
                         continue;
                     }
+                    const bool serving = gauge->serving_.load(std::memory_order_acquire);
                     const auto active = gauge->count_.active();
-                    if (gauge->serving_.load(std::memory_order_relaxed) || active != 0) {
+                    if (serving || active != 0) {
                         result.listeners_.push_back({.address_ = to_ip_address(gauge->endpoint_.address()), .port_ = gauge->endpoint_.port(), .active_connections_ = active});
                     }
                 }
@@ -705,7 +710,7 @@ task<void> worker_connections::run_session(http_server_session_config& listener_
             co_return;
         }
         if (listener_value.connection_.has_value()) {
-            co_await serve_connection(input, socket, server_connection_fields{.endpoints_ = lifecycle.endpoints(), .tls_ = std::nullopt, .state_ = &lifecycle.state(), .lifecycle_ = &lifecycle});
+            co_await serve_connection(input, socket, server_connection_fields{.endpoints_ = lifecycle.endpoint_snapshot(), .tls_ = std::nullopt, .state_ = &lifecycle.state(), .lifecycle_ = &lifecycle});
             ruvia::close_socket(socket);
             co_return;
         }
@@ -764,10 +769,10 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
         // Declared before the TLS stream: its SSL borrows them while it lives.
         // Identity selection matches the local address; the ClientHello
         // observer names it.
-        const auto local_address = to_asio_address(lifecycle.endpoints().local().address());
+        const auto local_address = to_asio_address(lifecycle.local().address());
         std::optional<tls_client_hello_observation> client_hello;
         if (options_.tls_client_hello_ || tls_certificate_selection_enabled(listener_value)) {
-            client_hello.emplace(tls_client_hello_observation{.callback_ = options_.tls_client_hello_, .fields_ = {.endpoints_ = lifecycle.endpoints(), .quic_ = false, .message_ = {}}});
+            client_hello.emplace(tls_client_hello_observation{.callback_ = options_.tls_client_hello_, .fields_ = {.endpoints_ = lifecycle.endpoint_snapshot(), .quic_ = false, .message_ = {}}});
         }
         server_tls_stream tls_stream(input, *listener_value.tls_context_);
         // Fill the existing bounded BIO before flushing, rather than forcing
@@ -796,7 +801,7 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
         const auto alpn = tls_selected_alpn(native_tls);
         const auto server_name = tls_server_name(native_tls);
         if (listener_value.connection_.has_value()) {
-            co_await serve_connection(tls_stream, socket, server_connection_fields{.endpoints_ = lifecycle.endpoints(), .tls_ = tls_connection_transport(client_subject, alpn, server_name), .state_ = &lifecycle.state(), .lifecycle_ = &lifecycle});
+            co_await serve_connection(tls_stream, socket, server_connection_fields{.endpoints_ = lifecycle.endpoint_snapshot(), .tls_ = tls_connection_transport(client_subject, alpn, server_name), .state_ = &lifecycle.state(), .lifecycle_ = &lifecycle});
             ruvia::close_socket(socket);
             co_return;
         }

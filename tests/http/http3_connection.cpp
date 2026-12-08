@@ -29,6 +29,7 @@
 #include "content_decoding_fixture.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_client_response_head.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
@@ -3434,6 +3435,38 @@ TEST(Ruvia, http3_client_rejects_invalid_trailer_sections_without_publishing_par
         EXPECT_EQ(client.headers_.size(), std::size_t{1});
         EXPECT_FALSE(client.ended(0));
         EXPECT_TRUE(rejected_http3_message(result, peers.client_, client, 0));
+    }
+}
+
+TEST(Ruvia, http3_received_request_trailers_obey_shared_byte_budget) {
+    for (const bool over_limit : {false, true}) {
+        SCOPED_TRACE(over_limit);
+        // The negotiated limit allows more than the shared trailer quota.
+        http3_peers peers({.max_field_section_size_ = 2 * ruvia::max_http_header_bytes});
+        ASSERT_TRUE(peers.bind());
+        http3_event_log server;
+        ASSERT_TRUE(peers.send_request(0, ruvia::http_request_head_view{.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()}, false, server));
+
+        constexpr std::string_view first_name = "x-first";
+        constexpr std::string_view last_name = "x-final";
+        constexpr auto value_bytes = ruvia::max_http_header_bytes - first_name.size() - last_name.size() - 2 * ruvia::http_field_line_overhead - 2;
+        const std::string first_value(value_bytes / 2, 'a');
+        const std::string last_value(value_bytes - first_value.size() + static_cast<std::size_t>(over_limit), 'b');
+        const std::array trailers{http3_wire_field{first_name, first_value}, http3_wire_field{last_name, last_value}};
+        std::string wire;
+        append_http3_wire_headers(wire, trailers);
+        ASSERT_EQ(receive_http3_wire(peers.server_, 0, wire, true, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
+        const auto* end = server.end(0);
+        if (over_limit) {
+            EXPECT_EQ(end, nullptr);
+            EXPECT_TRUE(has_local_message_error(server, 0));
+        } else {
+            ASSERT_NE(end, nullptr);
+            ASSERT_EQ(end->trailers_.size(), trailers.size());
+            EXPECT_EQ(end->field(first_name), first_value);
+            EXPECT_EQ(end->field(last_name), last_value);
+        }
+        EXPECT_FALSE(peers.server_.connection_error());
     }
 }
 

@@ -688,10 +688,12 @@ TEST(Ruvia, client_response_body_collectors_return_public_results) {
         auto collected = co_await response.collect_body();
         EXPECT_TRUE(response.body().complete());
         EXPECT_EQ(collected.size(), expected.size());
+        EXPECT_TRUE(std::ranges::equal(collected.bytes(), std::as_bytes(std::span(expected))));
         const std::string_view collected_view = collected.text();
         EXPECT_EQ(collected_view, expected);
         const auto remaining = co_await response.collect_body();
         EXPECT_TRUE(remaining.empty());
+        EXPECT_TRUE(remaining.bytes().empty());
         EXPECT_TRUE(!(co_await std::move(cold_read)));
         EXPECT_TRUE(!(co_await std::move(cold_text)));
         EXPECT_TRUE(!(co_await response.body().read_text()));

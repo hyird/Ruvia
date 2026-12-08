@@ -1,3 +1,5 @@
+option(RUVIA_CORE_USE_SYSTEM_ALLOCATOR "Default Core executables and shared libraries to the sanitizer-compatible system allocator" OFF)
+
 set(ruvia_core_sources
     src/blocking_pool.cpp
     src/event_loop.cpp
@@ -24,8 +26,32 @@ target_link_libraries(ruvia-core
     PUBLIC
         ${RUVIA_CORE_DEPENDENCIES}
 )
+
+# A prebuilt Core must not have references to mi_*: mimalloc's static archive
+# can define these and the allocator overrides in the same object file.
+# Only the final link chooses which backend resolves Core's allocator calls.
+foreach(_ruvia_allocator IN ITEMS system mimalloc)
+    set(_ruvia_allocator_target "ruvia-core-allocator-${_ruvia_allocator}")
+    set(_ruvia_allocator_export "detail_core_allocator_${_ruvia_allocator}")
+    add_library(${_ruvia_allocator_target} STATIC src/task_allocator.cpp)
+    add_library(ruvia::${_ruvia_allocator_export} ALIAS ${_ruvia_allocator_target})
+    set_target_properties(${_ruvia_allocator_target} PROPERTIES EXPORT_NAME ${_ruvia_allocator_export})
+    ruvia_apply_warnings(${_ruvia_allocator_target})
+endforeach()
+target_compile_definitions(ruvia-core-allocator-system PRIVATE RUVIA_CORE_SYSTEM_ALLOCATOR)
+
+# This property belongs to the executable/shared library performing the link,
+# not to an intermediate static library. CMake cannot infer it from all the
+# consumer's compiler and linker options.
+set(_ruvia_system_allocator "$<TARGET_PROPERTY:RUVIA_CORE_USE_SYSTEM_ALLOCATOR>")
+set(_ruvia_use_system_allocator
+    "$<IF:$<STREQUAL:${_ruvia_system_allocator},>,$<BOOL:${RUVIA_CORE_USE_SYSTEM_ALLOCATOR}>,$<BOOL:${_ruvia_system_allocator}>>")
+target_link_libraries(ruvia-core PRIVATE
+    "$<${_ruvia_use_system_allocator}:ruvia::detail_core_allocator_system>"
+    "$<$<NOT:${_ruvia_use_system_allocator}>:ruvia::detail_core_allocator_mimalloc>"
+)
 if(WIN32)
-    target_link_libraries(ruvia-core PRIVATE $<IF:$<TARGET_EXISTS:mimalloc-static>,mimalloc-static,mimalloc>)
+    target_link_libraries(ruvia-core-allocator-mimalloc PRIVATE "$<IF:$<TARGET_EXISTS:mimalloc-static>,mimalloc-static,mimalloc>")
     target_link_libraries(ruvia-core PUBLIC ws2_32 mswsock PRIVATE Advapi32 Bcrypt)
 else()
     if(NOT TARGET mimalloc-static)
@@ -35,13 +61,7 @@ else()
     if(NOT _ruvia_mimalloc_type STREQUAL "STATIC_LIBRARY")
         message(FATAL_ERROR "Ruvia non-Windows core requires a real mimalloc-static STATIC_LIBRARY")
     endif()
-    # Sanitizers interpose malloc themselves; whole-archive mimalloc would override them, so link it as an ordinary archive.
-    set(_ruvia_sanitizer_flags "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_DEBUG} ${CMAKE_CXX_FLAGS_RELEASE} ${CMAKE_CXX_FLAGS_RELWITHDEBINFO} ${CMAKE_CXX_FLAGS_MINSIZEREL} ${CMAKE_EXE_LINKER_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS}")
-    if(_ruvia_sanitizer_flags MATCHES "-fsanitize=([^ ]*address|[^ ]*thread|[^ ]*memory|[^ ]*hwaddress)")
-        target_link_libraries(ruvia-core PRIVATE mimalloc-static)
-    else()
-        target_link_libraries(ruvia-core PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,mimalloc-static>")
-    endif()
+    target_link_libraries(ruvia-core-allocator-mimalloc PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,mimalloc-static>")
 endif()
 # Allocation reuse belongs to mimalloc alone: Asio's per-thread handler and
 # awaitable-frame caches would be a second cache layer over it. PUBLIC because
@@ -52,7 +72,7 @@ target_compile_definitions(ruvia-core PUBLIC
     ASIO_DISABLE_SMALL_BLOCK_RECYCLING
     ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING)
 
-ruvia_install_component(ruvia-core core)
+ruvia_install_component(ruvia-core core ruvia-core-allocator-system ruvia-core-allocator-mimalloc)
 
 ruvia_install_public_headers(core
     include/ruvia/asio_bridge.h

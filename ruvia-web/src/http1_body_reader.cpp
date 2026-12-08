@@ -84,9 +84,13 @@ private:
 
 }  // namespace
 
-// Reserve the initial capacity before exposing the active work set.
-connection_read_buffer::connection_read_buffer() {
-    storage_.reserve(initial_read_buffer_bytes);
+connection_read_buffer::connection_read_buffer(inbound_buffer_account& account) noexcept :
+    reservation_(&account) {}
+
+std::span<char> connection_read_buffer::prepare_spare() & noexcept {
+    const auto remaining = max_http_header_bytes - (std::min)(max_http_header_bytes, storage_.size());
+    const auto space = storage_.prepare_spare();
+    return space.first((std::min)(space.size(), remaining));
 }
 
 std::span<char> connection_read_buffer::prepare_read() & {
@@ -98,7 +102,7 @@ std::span<char> connection_read_buffer::prepare_read() & {
     if (space.empty()) {
         // Storage may outgrow the protocol window to amortize a short consumed
         // prefix; only the bytes still allowed in that window are writable.
-        (void)storage_.prepare((std::min)(initial_read_buffer_bytes, remaining));
+        (void)inbound_prepare(storage_, reservation_, (std::min)(initial_read_buffer_bytes, remaining));
         space = storage_.prepare_spare();
     }
     return space.first((std::min)(space.size(), remaining));
@@ -111,18 +115,33 @@ void connection_read_buffer::consume(std::size_t bytes) noexcept {
     storage_.consume(bytes);
 }
 
-void connection_read_buffer::assign(std::string_view bytes) {
-    storage_.clear();
-    storage_.append(bytes);
+void connection_read_buffer::assign_initial(std::string_view bytes) {
+    inbound_reserve(storage_, reservation_, initial_read_buffer_bytes);
+    inbound_append(storage_, reservation_, bytes);
 }
 
-void connection_read_buffer::complete_request(const http1_request_buffer_completion& completion) {
+void connection_read_buffer::complete_request(http1_request_buffer_completion& completion) {
     if (const auto* compaction = completion.compaction()) {
         consume(compaction->consumed_bytes());
         return;
     }
-    if (const auto* restore = completion.pipeline_restore()) {
-        assign(restore->pipeline());
+    if (auto* restore = completion.pipeline_restore()) {
+        consume(restore->consumed_bytes_);
+        auto append_input = [this](http1_inbound_input& input) {
+            if (input.empty()) {
+                return;
+            }
+            if (empty()) {
+                storage_ = std::move(input.storage_);
+                reservation_ = std::move(input.reservation_);
+            } else {
+                inbound_append(storage_, reservation_, input.storage_.view());
+                input.storage_ = {};
+                input.reservation_.clear();
+            }
+        };
+        append_input(restore->body_input_);
+        append_input(restore->peer_input_);
         return;
     }
     // A discarded buffer is valid only when the connection plan closes. The
@@ -132,16 +151,13 @@ void connection_read_buffer::complete_request(const http1_request_buffer_complet
 
 void connection_read_buffer::trim() {
     if (storage_.capacity() > read_buffer_shrink_capacity_bytes && storage_.size() <= initial_read_buffer_bytes) {
-        storage_.shrink_to(initial_read_buffer_bytes);
+        inbound_shrink_to(storage_, reservation_, initial_read_buffer_bytes);
     }
 }
 
-connection_work_set::connection_work_set(http_request_target_policy target_policy) :
+connection_work_set::connection_work_set(inbound_buffer_account& account, http_request_target_policy target_policy) :
+    read_buffer_(account),
     parsed_(http1_server_request_parser_options{.request_target_policy_ = target_policy}) {}
-
-std::unique_ptr<connection_work_set> make_connection_work_set(http_request_target_policy target_policy) {
-    return std::make_unique<connection_work_set>(target_policy);
-}
 
 bool skip_buffered_body(http1_body_decoder& decoder, std::string_view input, std::size_t& cursor) {
     decoder.discard_content();
@@ -209,24 +225,16 @@ void stream_body_reader::consume_buffered_body() {
     }
 }
 
-body_pipeline_handover stream_body_reader::take_pipeline(std::string& stash, std::string_view additional_pipeline) {
-    // The body reader's suffix is either the tail of the connection read
-    // buffer or its own over-read. A passive reader can add a later suffix:
-    // in that case all three sources must outlive their readers, in order.
-    const auto initial_pipeline = initial_pipeline_remainder();
-    const auto buffered_pipeline = buffered_pipeline_remainder();
-    body_pipeline_handover handover;
-    if (buffered_pipeline.empty() && additional_pipeline.empty()) {
-        handover.read_buffer_suffix_bytes_ = initial_pipeline.size();
-    } else {
-        stash.clear();
-        stash.reserve(initial_pipeline.size() + buffered_pipeline.size() + additional_pipeline.size());
-        stash.append(initial_pipeline);
-        stash.append(buffered_pipeline);
-        stash.append(additional_pipeline);
-        handover.stashed_ = stash;
+body_pipeline_handover stream_body_reader::take_pipeline(std::size_t request_bytes, http1_inbound_input peer_input) noexcept {
+    body_pipeline_handover handover{.consumed_bytes_ = request_bytes - initial_pipeline_remainder().size(), .owned_input_ = {}};
+    http1_inbound_input body_input;
+    if (!buffered_pipeline_remainder().empty()) {
+        buffer_.consume(read_cursor_);
+        body_input = {std::move(buffer_reservation_), std::move(buffer_)};
     }
-    reset_pipeline_state();
+    if (!body_input.empty() || !peer_input.empty()) {
+        handover.owned_input_.emplace(handover.consumed_bytes_, std::move(body_input), std::move(peer_input));
+    }
     return handover;
 }
 
@@ -458,12 +466,6 @@ std::string_view stream_body_reader::buffered_pipeline_remainder() const noexcep
     return std::string_view(buffer_.data() + read_cursor_, buffer_.size() - read_cursor_);
 }
 
-void stream_body_reader::reset_pipeline_state() noexcept {
-    buffer_.clear();
-    initial_body_and_pipeline_ = {};
-    read_cursor_ = 0;
-}
-
 void stream_body_reader::materialize_initial_remainder(std::size_t extra_reserve) {
     if (initial_body_and_pipeline_.empty()) {
         return;
@@ -596,10 +598,11 @@ task<void> lazy_buffered_body::discard(operation_options operation) {
     }
 }
 
-http1_peer_eof_monitor::http1_peer_eof_monitor(server_byte_stream& stream, const worker_ref& worker, stop_source& request_stop, bool request_pipelined, std::size_t existing_pipeline_bytes) :
+http1_peer_eof_monitor::http1_peer_eof_monitor(server_byte_stream& stream, const worker_ref& worker, stop_source& request_stop, bool request_pipelined, std::size_t existing_pipeline_bytes, inbound_buffer_account* inbound_buffers) :
     stream_(stream),
     request_stop_(request_stop),
     tasks_(worker),
+    input_{inbound_buffer_reservation(inbound_buffers), {}},
     allowance_(max_http_header_bytes - (std::min)(max_http_header_bytes, existing_pipeline_bytes)),
     pipelined_(request_pipelined || existing_pipeline_bytes != 0) {}
 
@@ -640,19 +643,21 @@ task<void> http1_peer_eof_monitor::join() {
 
 task<void> http1_peer_eof_monitor::read_peer() {
     try {
+        auto& storage = input_.storage_;
+        auto& reservation = input_.reservation_;
         // Stop once this bounded look-ahead is full. No input is discarded;
         // a reset behind that many pipelined bytes then surfaces only once
         // the handler finishes and the session consumes those requests.
-        while (!closing_ && input_.size() < allowance_) {
+        while (!closing_ && storage.size() < allowance_) {
             // A quiet SSE needs no look-ahead allocation. After the first
             // application byte, grow like the connection read buffer
             // instead of reserving the full 64 KiB header allowance.
             char first_byte;
-            const bool first_read = input_.capacity() == 0;
-            if (!first_read && input_.size() == input_.capacity()) {
-                input_.reserve((std::min)(allowance_, (std::max)(initial_read_buffer_bytes, input_.capacity() * 2)));
+            const bool first_read = storage.capacity() == 0;
+            if (!first_read && storage.size() == storage.capacity()) {
+                inbound_reserve(storage, reservation, (std::min)(allowance_, storage.capacity() * 2));
             }
-            const auto space = first_read ? std::span<char>(&first_byte, 1) : input_.prepare_spare();
+            const auto space = first_read ? std::span<char>(&first_byte, 1) : storage.prepare_spare();
             // Cancel this operation, not the socket's concurrent writer.
             // Asio's SSL io_op feeds received encrypted input into its
             // engine before honoring read cancellation; it remains there
@@ -662,11 +667,11 @@ task<void> http1_peer_eof_monitor::read_peer() {
             // every returned byte before inspecting the shutdown state.
             if (first_read) {
                 if (completion.value() != 0) {
-                    input_.reserve((std::min)(initial_read_buffer_bytes, allowance_));
-                    input_.append(std::string_view(&first_byte, completion.value()));
+                    inbound_reserve(storage, reservation, (std::min)(initial_read_buffer_bytes, allowance_));
+                    inbound_append(storage, reservation, std::string_view(&first_byte, completion.value()));
                 }
             } else {
-                input_.commit(completion.value());
+                storage.commit(completion.value());
             }
             const auto error = completion.code();
             if (error) {
@@ -681,7 +686,7 @@ task<void> http1_peer_eof_monitor::read_peer() {
                     // That no longer depends on when the FIN arrives. A
                     // request that arrived alone, a reset, and a TLS stream
                     // truncated without close_notify end the response.
-                    if (error == asio::error::eof && (pipelined_ || input_.size() != 0)) {
+                    if (error == asio::error::eof && (pipelined_ || !storage.empty())) {
                         request_input_ended_ = true;
                         co_return;
                     }

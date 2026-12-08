@@ -203,9 +203,12 @@ bool http3_request_head::validate(http_request_target_policy target_policy) {
     if ((stream_ended_ || connect_method) && declared_content_length_.value_or(0) != 0) {
         return false;
     }
-    const bool synthesize_host = detail::binary_request_synthesizes_host(host_ != absent, has_authority, scheme_value, authority_value);
+    const auto synthesized_host = detail::synthesized_binary_request_host(scheme_value, {
+                                                                                            .authority_ = has_authority ? std::optional(authority_value) : std::nullopt,
+                                                                                            .host_ = host_ != absent ? std::optional(host_value) : std::nullopt,
+                                                                                        });
     const bool has_cookie = first_cookie_ != absent;
-    if (regular_.size() + static_cast<std::size_t>(synthesize_host) + static_cast<std::size_t>(has_cookie) > max_http_header_fields) {
+    if (regular_.size() + static_cast<std::size_t>(synthesized_host.has_value()) + static_cast<std::size_t>(has_cookie) > max_http_header_fields) {
         return false;
     }
     return true;
@@ -218,15 +221,15 @@ http_request http3_request_head::build_request(borrowed_text body) const& {
         .target_form_ = http_request_target_form::http3,
         .method_ = method(),
         .scheme_ = scheme(),
-        .authority_ = authority(),
-        .host_ = field_value(host_),
+        .authority_fields_ = {
+            .authority_ = authority_ != absent ? std::optional(authority()) : std::nullopt,
+            .host_ = host_ != absent ? std::optional(field_value(host_)) : std::nullopt,
+        },
         .path_ = path(),
         .protocol_ = protocol(),
         .cookie_ = cookie_value,
         .body_ = body.view(),
         .regular_header_count_ = regular_.size(),
-        .has_authority_ = authority_ != absent,
-        .has_host_ = host_ != absent,
         .has_path_ = path_ != absent,
         .has_cookie_ = !cookie_value.empty(),
         .standard_connect_ = connect() && protocol_ == absent,

@@ -7,8 +7,6 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_authority.h"
-#include "ruvia/http_header.h"
-#include "ruvia/http_message.h"
 
 namespace ruvia {
 
@@ -36,14 +34,18 @@ struct http_url_parse_options final {
 // Proper subdomain at a label boundary, ASCII case-insensitive. Inputs are
 // already validated DNS names; equality is not a proper subdomain.
 [[nodiscard]] constexpr bool is_dns_subdomain_of(std::string_view host, std::string_view domain) noexcept {
-    return host.size() > domain.size() && host[host.size() - domain.size() - 1] == '.' && http_ascii_ends_with_ignore_case(host, domain);
+    if (host.size() <= domain.size()) {
+        return false;
+    }
+    const auto suffix_offset = host.size() - domain.size();
+    return host[suffix_offset - 1] == '.' && http_ascii_equals_ignore_case(host.substr(suffix_offset), domain);
 }
 
 // Split RFC 3986 host [ ":" port ], preserving IP-literal brackets. This only
 // checks delimiters, not host/port syntax. Rejects unbalanced brackets, bytes
 // after ']' other than ':', and colons in port. Outputs are unspecified on
 // failure and otherwise borrow value; an empty host/port is representable.
-[[nodiscard]] bool split_uri_host_port(borrowed_text value RUVIA_LIFETIMEBOUND, std::string_view& host, std::string_view& port, bool& has_port) noexcept;
+[[nodiscard]] bool split_uri_host_port(borrowed_text value, std::string_view& host, std::string_view& port, bool& has_port) noexcept;
 
 // A complete HTTP(S)/WS(S) URL, without userinfo or IPv6 zones. All non-default
 // text borrows the input without decoding or normalization. Scheme case and

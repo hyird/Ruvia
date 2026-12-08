@@ -284,6 +284,9 @@ http_content_encoder_lease http_content_codecs::acquire_encoder(http_content_cod
 }
 
 void http_content_codecs::release_encoder(std::unique_ptr<http_content_encoder> encoder) noexcept {
+    if (encoder->state() == decoder_state::failed) {
+        return;
+    }
     auto& encoders = pool(encoder->coding());
     if (encoders.count_ < encoders.free_.size()) {
         try {
@@ -301,13 +304,7 @@ void http_content_codecs::release_encoder(std::unique_ptr<http_content_encoder> 
 namespace {
 
 [[nodiscard]] tl::expected<std::string, http_content_decode_error> decode_content_stage(http_content_coding coding, std::string_view input, http_content_decode_options options) {
-    if (http_content_coding_token(coding).empty()) {
-        return tl::unexpected(http_content_decode_error::unsupported_coding);
-    }
-    // Keep the empty-representation exception allocation-free.
-    if (input.empty()) {
-        return std::string{};
-    }
+    // The caller validates the coding and handles empty input before allocating.
     detail::http_content_decoder_stream decoder(coding, options);
     std::string output;
     std::array<char, 16384> scratch;
@@ -328,7 +325,7 @@ namespace {
         if (!input.empty()) {
             continue;
         }
-        const auto end = decoder.finish_input();
+        const auto end = decoder.finish_input(detail::empty_coded_input::reject);
         if (const auto* failure = end.get_if<http_content_decode_failure>()) {
             return tl::unexpected(failure->error());
         }
@@ -355,6 +352,16 @@ tl::expected<std::string, http_content_decode_error> decode_http_content(std::sp
         if (*coding == http_content_coding::identity) {
             if (source_value.size() > options.max_decoded_bytes_) {
                 return tl::unexpected(http_content_decode_error::decoded_size_exceeded);
+            }
+            continue;
+        }
+        if (http_content_coding_token(*coding).empty()) {
+            return tl::unexpected(http_content_decode_error::unsupported_coding);
+        }
+        if (source_value.empty()) {
+            // Only a genuinely empty wire representation may omit coding frames.
+            if (!input.empty()) {
+                return tl::unexpected(http_content_decode_error::invalid_content);
             }
             continue;
         }

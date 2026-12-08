@@ -369,6 +369,26 @@ ruvia::task<void> verify_stop_callback_starts_child(ruvia::worker_ref worker) {
     EXPECT_TRUE(children.empty());
 }
 
+struct unjoined_scope_holder final {
+    explicit unjoined_scope_holder(const ruvia::worker_ref& worker, bool& clean) :
+        clean_(clean),
+        scope_(worker) {}
+    ~unjoined_scope_holder() {
+        if (!scope_.empty()) {
+            clean_ = false;
+        }
+    }
+    bool& clean_;
+    ruvia::task_scope scope_;
+};
+
+ruvia::task<void> child_with_holder(ruvia::worker_ref worker, std::shared_ptr<unjoined_scope_holder> owned, int delay_ms) {
+    if (delay_ms > 0) {
+        static_cast<void>(co_await ruvia::sleep_for(worker, std::chrono::milliseconds(delay_ms)));
+    }
+    static_cast<void>(owned);
+}
+
 ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
     {
         ruvia::task_scope empty_scope(worker_value);
@@ -544,28 +564,9 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
     }
     {
         bool scope_clean_on_retire = true;
-        struct unjoined_scope_holder final {
-            explicit unjoined_scope_holder(const ruvia::worker_ref& w, bool& clean) :
-                clean_(clean),
-                scope_(w) {}
-            ~unjoined_scope_holder() {
-                if (!scope_.empty()) {
-                    clean_ = false;
-                }
-            }
-            bool& clean_;
-            ruvia::task_scope scope_;
-        };
         auto holder = std::make_shared<unjoined_scope_holder>(worker_value, scope_clean_on_retire);
-        auto child_with_holder = [worker_value](std::shared_ptr<unjoined_scope_holder> owned, int delay_ms) -> ruvia::task<void> {
-            if (delay_ms > 0) {
-                static_cast<void>(co_await ruvia::sleep_for(worker_value, std::chrono::milliseconds(delay_ms)));
-            }
-            static_cast<void>(owned);
-            co_return;
-        };
         for (int index = 0; index < 16; ++index) {
-            holder->scope_.spawn(child_with_holder(holder, index % 3));
+            holder->scope_.spawn(child_with_holder(worker_value, holder, index % 3));
         }
         std::weak_ptr<unjoined_scope_holder> weak_holder = holder;
         holder.reset();

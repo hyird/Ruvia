@@ -242,7 +242,7 @@ public:
 
 private:
     const http_client_config_storage& config_;
-    http_cookie_jar jar_;
+    std::optional<http_cookie_jar> jar_;
 };
 
 }  // namespace ruvia::detail

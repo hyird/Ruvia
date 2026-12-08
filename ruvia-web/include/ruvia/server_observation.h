@@ -314,16 +314,31 @@ private:
 // 空函数指针与目标析构重入的契约同 access_log_callback。
 using connection_failure_callback = move_only_function<void(const connection_failure_record&) noexcept>;
 
-class connection_event final : public connection_endpoints {
+class connection_event final {
 public:
     constexpr connection_event(std::uint64_t id, ip_endpoint local, ip_endpoint remote, bool quic) noexcept :
-        connection_endpoints(id, local, remote),
+        endpoints_(id, local, remote),
         quic_(quic) {}
+
+    [[nodiscard]] constexpr std::uint64_t connection_id() const noexcept {
+        return endpoints_.connection_id();
+    }
+    [[nodiscard]] constexpr ip_endpoint local() const noexcept {
+        return endpoints_.local();
+    }
+    [[nodiscard]] constexpr ip_endpoint remote() const noexcept {
+        return endpoints_.remote();
+    }
+    [[nodiscard]] constexpr connection_endpoints endpoint_snapshot() const noexcept {
+        return endpoints_;
+    }
+
     [[nodiscard]] constexpr bool quic() const noexcept {
         return quic_;
     }
 
 private:
+    connection_endpoints endpoints_;
     bool quic_;
 };
 
@@ -370,8 +385,21 @@ struct server_observation_access;
 // One ClientHello a server TLS connection received, passed to
 // tls_client_hello_ before the server selects its certificate. The record
 // and every view are valid only for the callback.
-class tls_client_hello_record final : public connection_endpoints {
+class tls_client_hello_record final {
 public:
+    [[nodiscard]] constexpr std::uint64_t connection_id() const noexcept {
+        return endpoints_.connection_id();
+    }
+    [[nodiscard]] constexpr ip_endpoint local() const noexcept {
+        return endpoints_.local();
+    }
+    [[nodiscard]] constexpr ip_endpoint remote() const noexcept {
+        return endpoints_.remote();
+    }
+    [[nodiscard]] constexpr connection_endpoints endpoint_snapshot() const noexcept {
+        return endpoints_;
+    }
+
     // True for the TLS of an HTTP/3 (QUIC) connection, false for TLS over TCP.
     [[nodiscard]] constexpr bool quic() const noexcept {
         return quic_;
@@ -395,10 +423,11 @@ private:
     };
 
     explicit constexpr tls_client_hello_record(const fields_type& fields) noexcept :
-        connection_endpoints(fields.endpoints_),
+        endpoints_(fields.endpoints_),
         message_(fields.message_),
         quic_(fields.quic_) {}
 
+    connection_endpoints endpoints_;
     std::span<const std::byte> message_;
     bool quic_;
 };

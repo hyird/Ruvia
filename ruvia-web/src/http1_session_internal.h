@@ -44,7 +44,6 @@
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
-#include "ruvia/suspend_race.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_ref.h"
@@ -138,17 +137,11 @@ private:
     bool request_input_ended_{false};
 };
 
-// Where a body reader leaves the pipelined suffix -- the bytes of the next
-// request that arrived together with this one. The suffix normally still sits
-// at the tail of the connection read buffer, where the session compacts it in
-// place once the views borrowing that buffer are dead. Only bytes the reader
-// over-read into its own buffer, which dies with the route, are copied into
-// request-scoped storage.
+// The pipelined suffix either remains in the connection buffer or also
+// includes charged storage moved from the readers.
 struct body_pipeline_handover final {
-    // Length of the suffix still at the tail of the connection read buffer;
-    // zero when `stashed_` holds the pipeline.
-    std::size_t read_buffer_suffix_bytes_{};
-    std::string_view stashed_;
+    std::size_t consumed_bytes_;
+    std::optional<http1_request_buffer_pipeline_restore> owned_input_;
 };
 
 // Advances `decoder` over the framed body in `input` from `cursor`, skipping
@@ -192,13 +185,13 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-        continuation_ = continuation;
-        stream_.async_write_after(buffers_, written_.bytes_, server_byte_stream_completion{this, &complete});
+        started_async_ = true;
+        stream_.async_write_after(buffers_, written_.bytes_, state_.callback());
         return state_.suspend(continuation);
     }
 
     [[nodiscard]] connection_write_outcome await_resume() {
-        if (continuation_) {
+        if (started_async_) {
             const auto completion = state_.take_value();
             written_.error_ = completion.code();
             written_.bytes_ += completion.value();
@@ -207,19 +200,11 @@ public:
     }
 
 private:
-    static void complete(void* raw, std::error_code ec, std::size_t bytes) {
-        auto* self = static_cast<server_byte_stream_gather_write*>(raw);
-        const auto continuation = self->continuation_;
-        if (self->state_.complete(asio_completion<std::size_t>(ec, bytes))) {
-            continuation.resume();
-        }
-    }
-
     server_byte_stream& stream_;
     std::array<asio::const_buffer, buffer_count> buffers_;
     connection_write_outcome written_;
-    std::coroutine_handle<> continuation_{};
-    suspend_race_state<asio_completion<std::size_t>> state_;
+    bool started_async_{false};
+    worker_io_completion state_;
 };
 
 class stream_body_reader final {
@@ -245,13 +230,13 @@ public:
     // read failed, stays incomplete.
     void consume_buffered_body();
 
-    // Hands the pipelined suffix over and drops this reader's claim on it. The
-    // connection read buffer is deliberately untouched: every view in the
-    // request being served still borrows it. `stash` receives bytes when the
-    // suffix lives in this reader's own buffer or a later reader supplies
-    // `additional_pipeline`; those later bytes follow both existing sources.
-    [[nodiscard]] body_pipeline_handover take_pipeline(std::string& stash, std::string_view additional_pipeline = {});
+    // Moves any owned over-read without invalidating views of the connection
+    // buffer. Input read by the peer monitor follows the body's over-read.
+    [[nodiscard]] body_pipeline_handover take_pipeline(std::size_t request_bytes, http1_inbound_input peer_input = {}) noexcept;
     [[nodiscard]] std::size_t pipeline_size() const noexcept;
+    [[nodiscard]] inbound_buffer_account* inbound_buffers() const noexcept {
+        return buffer_reservation_.account();
+    }
 
     // Runs `observer(target)` once, when a read completes the body, before that
     // read returns; its exception fails the read. Once the body is complete no
@@ -284,7 +269,6 @@ private:
     void require_not_failed() const;
     [[nodiscard]] std::string_view initial_pipeline_remainder() const noexcept;
     [[nodiscard]] std::string_view buffered_pipeline_remainder() const noexcept;
-    void reset_pipeline_state() noexcept;
     void materialize_initial_remainder(std::size_t extra_reserve = 0);
     task<void> read_more();
     task<std::optional<std::span<const std::byte>>> read_chunked();
@@ -296,10 +280,10 @@ private:
     void mark_finished();
 
     server_byte_stream& stream_;
-    http_io_buffer buffer_;
     inbound_buffer_reservation buffer_reservation_;
-    std::string transfer_output_;
+    http_io_buffer buffer_;
     inbound_buffer_reservation transfer_output_reservation_;
+    std::string transfer_output_;
     asio::cancellation_signal read_cancellation_;
     std::string_view initial_body_and_pipeline_;
     http1_request_body_plan body_plan_;
@@ -343,14 +327,17 @@ public:
     [[nodiscard]] std::size_t pipeline_size() const noexcept {
         return reader_.pipeline_size();
     }
+    [[nodiscard]] inbound_buffer_account* inbound_buffers() const noexcept {
+        return reader_.inbound_buffers();
+    }
 
     [[nodiscard]] task<std::string_view> read_all(operation_options operation);
     [[nodiscard]] task<void> discard(operation_options operation);
 
 private:
     stream_body_reader reader_;
-    std::string body_;
     inbound_buffer_reservation body_reservation_;
+    std::string body_;
 };
 
 // HTTP/1 流式响应的读侧终止检测：请求体完整消费后由 route 自动启动（同 Go
@@ -363,8 +350,8 @@ class http1_peer_eof_monitor final {
 public:
     // `request_stop` is the request's own source; it outlives the monitor.
     // `request_pipelined`: the request itself arrived behind another one.
-    http1_peer_eof_monitor(server_byte_stream& stream, const worker_ref& worker, stop_source& request_stop, bool request_pipelined, std::size_t existing_pipeline_bytes);
-    http1_peer_eof_monitor(server_byte_stream&, worker_ref&&, stop_source&, bool, std::size_t) = delete;
+    http1_peer_eof_monitor(server_byte_stream& stream, const worker_ref& worker, stop_source& request_stop, bool request_pipelined, std::size_t existing_pipeline_bytes, inbound_buffer_account* inbound_buffers);
+    http1_peer_eof_monitor(server_byte_stream&, worker_ref&&, stop_source&, bool, std::size_t, inbound_buffer_account*) = delete;
 
     void start();
 
@@ -379,8 +366,8 @@ public:
         return request_input_ended_;
     }
 
-    [[nodiscard]] std::string_view pipeline() const noexcept {
-        return input_.view();
+    [[nodiscard]] http1_inbound_input take_pipeline() noexcept {
+        return std::move(input_);
     }
 
     void ensure_writable() const;
@@ -396,7 +383,7 @@ private:
     server_byte_stream& stream_;
     stop_source& request_stop_;
     task_scope tasks_;
-    http_io_buffer input_;
+    http1_inbound_input input_;
     asio::cancellation_signal cancellation_;
     std::size_t allowance_;
     std::exception_ptr failure_;
@@ -546,24 +533,21 @@ inline task<http1_session_request_completion> complete_failed_http_route(connect
 }
 
 // `request_bytes` is the connection's buffered input at dispatch, from the
-// start of this request, the suffix included. A suffix still in that buffer
-// becomes a consumed prefix; only bytes the body reader over-read go through
-// `pipeline_stash`, request-scoped storage that outlives the returned
-// completion. The read buffer is not touched here -- the response has not been
-// written and the access log not recorded yet, and both still read views that
-// borrow it.
+// start of this request, the suffix included.
+// Any owned pipeline input moves into the completion. The connection buffer
+// is untouched until the response is written and the access log recorded.
 template <typename take_pipeline_type>
-[[nodiscard]] inline http1_session_request_completion complete_successful_http_body_route(connection_scanner::entry& scanner_entry, http_response& response, http1_request_connection_plan connection_plan, http1_request_sequence& request_sequence, http1_request_body_consumption body_consumption, std::size_t request_bytes, std::string& pipeline_stash, take_pipeline_type take_pipeline) {
+[[nodiscard]] inline http1_session_request_completion complete_successful_http_body_route(connection_scanner::entry& scanner_entry, http_response& response, http1_request_connection_plan connection_plan, http1_request_sequence& request_sequence, http1_request_body_consumption body_consumption, take_pipeline_type take_pipeline) {
     connection_plan = apply_request_body_consumption(connection_plan, body_consumption);
     connection_plan = request_sequence.complete_uncommitted_response(connection_plan);
     scanner_entry.touch();
     return commit_http1_route_response(response, connection_plan, [&](http1_request_connection_plan committed) {
         if (committed.close_policy() == http1_close_policy::allow_reuse) {
-            const auto pipeline = take_pipeline(pipeline_stash);
-            if (!pipeline.stashed_.empty()) {
-                return http1_session_request_completion::make_buffered_pipeline_restore(committed, pipeline.stashed_);
+            auto pipeline = take_pipeline();
+            if (pipeline.owned_input_) {
+                return http1_session_request_completion::make_buffered_pipeline_restore(committed, std::move(*pipeline.owned_input_));
             }
-            return http1_session_request_completion::make_buffered_unrestored(committed, request_bytes - pipeline.read_buffer_suffix_bytes_);
+            return http1_session_request_completion::make_buffered_unrestored(committed, pipeline.consumed_bytes_);
         }
         return http1_session_request_completion::make_buffered_closing(committed);
     });
@@ -571,10 +555,10 @@ template <typename take_pipeline_type>
 
 // A body the route left unread costs no reuse when it arrived in full with
 // its head: it is consumed here without I/O.
-[[nodiscard]] inline http1_session_request_completion complete_successful_http_body_route(connection_scanner::entry& scanner_entry, http_response& response, http1_request_connection_plan connection_plan, http1_request_sequence& request_sequence, std::size_t request_bytes, std::string& pipeline_stash, stream_body_reader& reader) {
+[[nodiscard]] inline http1_session_request_completion complete_successful_http_body_route(connection_scanner::entry& scanner_entry, http_response& response, http1_request_connection_plan connection_plan, http1_request_sequence& request_sequence, std::size_t request_bytes, stream_body_reader& reader) {
     reader.consume_buffered_body();
-    return complete_successful_http_body_route(scanner_entry, response, connection_plan, request_sequence, reader.consumption(), request_bytes, pipeline_stash, [&reader](std::string& stash) {
-        return reader.take_pipeline(stash);
+    return complete_successful_http_body_route(scanner_entry, response, connection_plan, request_sequence, reader.consumption(), [&reader, request_bytes] {
+        return reader.take_pipeline(request_bytes);
     });
 }
 
@@ -682,8 +666,7 @@ public:
         }
 
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            continuation_ = continuation;
-            owner_.write_remaining(server_byte_stream_completion{this, &complete});
+            owner_.write_remaining(state_.callback());
             return state_.suspend(continuation);
         }
 
@@ -692,17 +675,8 @@ public:
         }
 
     private:
-        static void complete(void* raw, std::error_code ec, std::size_t bytes) {
-            auto* self = static_cast<write_remaining_awaiter*>(raw);
-            const auto continuation = self->continuation_;
-            if (self->state_.complete(asio_completion<std::size_t>(ec, bytes))) {
-                continuation.resume();
-            }
-        }
-
         http1_response_output& owner_;
-        std::coroutine_handle<> continuation_{};
-        suspend_race_state<asio_completion<std::size_t>> state_;
+        worker_io_completion state_;
     };
 
     http1_response_output(server_byte_stream& stream, http_response_head_buffer& output, http1_deferred_access_log& deferred_access, const access_log_sink& access_log, ip_address remote_address, connection_scanner::entry& progress) noexcept :
@@ -836,8 +810,8 @@ public:
 
     [[nodiscard]] task<void> join_peer_monitor();
 
-    [[nodiscard]] std::string_view monitored_pipeline() const noexcept {
-        return peer_monitor_ ? peer_monitor_->pipeline() : std::string_view{};
+    [[nodiscard]] http1_inbound_input take_monitored_pipeline() noexcept {
+        return peer_monitor_ ? peer_monitor_->take_pipeline() : http1_inbound_input{};
     }
 
     [[nodiscard]] task<stream_commit_result> commit();
@@ -897,6 +871,6 @@ private:
     operation_interrupt_source output_interrupts_;
 };
 
-[[nodiscard]] task<http1_session_request_completion> dispatch_http_response_stream_route(http1_route_dispatch d, http_response_head_buffer& response_head, std::size_t head_bytes, const resolved_route& resolved, std::string_view request_bytes, protocol_byte_limit body_limit_value, std::string& pipeline_stash);
+[[nodiscard]] task<http1_session_request_completion> dispatch_http_response_stream_route(http1_route_dispatch d, http_response_head_buffer& response_head, std::size_t head_bytes, const resolved_route& resolved, std::string_view request_bytes, protocol_byte_limit body_limit_value);
 
 }  // namespace ruvia::detail

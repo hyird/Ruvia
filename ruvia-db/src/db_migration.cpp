@@ -584,10 +584,6 @@ public:
     db_migrator_options_storage options_;
 };
 
-void db_migrator::storage_deleter_type::operator()(storage_type* storage) const noexcept {
-    std::default_delete<storage_type>{}(storage);
-}
-
 db_migrator::storage_owner_type db_migrator::make_storage(event_loop loop, const db_config& config, const db_migrator_options& options) {
     if (!loop.valid()) {
         throw std::invalid_argument("database migrator requires a valid event loop");
@@ -595,7 +591,7 @@ db_migrator::storage_owner_type db_migrator::make_storage(event_loop loop, const
     const auto validated_config = detail::validated_db_config(config);
     validate_db_migrator_options(options, validated_config.get().driver_);
     require_client_host_lookup(validated_config.get().host_, loop.worker());
-    return storage_owner_type(std::make_unique<storage_type>(std::move(loop), validated_config, options).release(), storage_deleter_type{});
+    return std::make_unique<storage_type>(std::move(loop), validated_config, options);
 }
 
 db_migrator::db_migrator(event_loop loop, const db_config& config, const db_migrator_options& options) :

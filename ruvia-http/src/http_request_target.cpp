@@ -13,7 +13,8 @@ namespace {
     const auto separator = target.find('?');
     path = separator == std::string_view::npos ? target : target.substr(0, separator);
     query = separator == std::string_view::npos ? std::string_view{} : target.substr(separator + 1);
-    return is_valid_uri_component(path, true, false, true, policy) && is_valid_uri_component(query, true, true, false, policy);
+    return is_valid_uri_component(path, uri_component_kind::path, uri_encoded_nul::reject, policy) &&
+        is_valid_uri_component(query, uri_component_kind::query_or_fragment, uri_encoded_nul::allow, policy);
 }
 
 }  // namespace

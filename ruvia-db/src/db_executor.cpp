@@ -171,7 +171,7 @@ task<db_exec_result> db_executor::start_execute(std::string sql, std::vector<db_
 
 task<db_stream_result> db_executor::query_stream(std::string_view sql, std::span<const db_value> params) const {
     registration_.require_active();
-    auto statement = prepare_db_statement(sql, params);
+    auto statement = detail::prepare_db_statement(sql, params);
     auto& scope = registration_.scope();
     return registration_.attach(query_stream_prepared(client_, std::move(statement.sql_), std::move(statement.params_), scope, io_metrics_, options_, request_stop_));
 }
@@ -210,7 +210,7 @@ task<void> db_executor::notify(std::string_view channel, std::string_view payloa
     if (query_driver() != db_driver::postgresql) {
         throw std::invalid_argument("database notify requires PostgreSQL");
     }
-    auto statement = prepare_db_notify(channel, payload);
+    auto statement = detail::prepare_db_notify(channel, payload);
     return registration_.attach(discard_rows_task(start_db_statement<false>(options_, request_stop_, client_, std::move(statement.sql_), std::move(statement.params_), io_metrics_)));
 }
 
@@ -228,28 +228,28 @@ db_executor db_executor::bind_caller_scope(::ruvia::operation_scope& scope, requ
 template <typename surface_type>
 task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params) {
     receiver.registration_.require_active();
-    auto statement = prepare_db_statement(sql, params);
+    auto statement = detail::prepare_db_statement(sql, params);
     return receiver.start_query(std::move(statement.sql_), std::move(statement.params_));
 }
 
 template <typename surface_type>
 task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params) {
     receiver.registration_.require_active();
-    auto statement = prepare_db_statement(sql, params);
+    auto statement = detail::prepare_db_statement(sql, params);
     return receiver.start_query(std::move(statement.sql_), std::move(statement.params_));
 }
 
 template <typename surface_type>
 task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params) {
     receiver.registration_.require_active();
-    auto statement = prepare_db_statement(sql, params);
+    auto statement = detail::prepare_db_statement(sql, params);
     return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_));
 }
 
 template <typename surface_type>
 task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params) {
     receiver.registration_.require_active();
-    auto statement = prepare_db_statement(sql, params);
+    auto statement = detail::prepare_db_statement(sql, params);
     return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_));
 }
 
@@ -339,8 +339,10 @@ task<std::pair<db_rows, std::uint64_t>> db_statement_runner::start_query_and_cou
     });
 }
 
+namespace detail {
+
 void validate_db_sql_text(std::string_view sql) {
-    if (std::ranges::all_of(sql, detail::is_sql_whitespace)) {
+    if (std::ranges::all_of(sql, is_sql_whitespace)) {
         throw std::invalid_argument("SQL must not be empty");
     }
     if (sql.find('\0') != std::string_view::npos) {
@@ -350,7 +352,7 @@ void validate_db_sql_text(std::string_view sql) {
 
 prepared_db_statement prepare_db_statement(std::string_view sql, std::span<const db_value> params) {
     validate_db_sql_text(sql);
-    return prepared_db_statement{std::string(sql), detail::clone_db_values(params)};
+    return prepared_db_statement{std::string(sql), clone_db_values(params)};
 }
 
 prepared_db_statement prepare_db_statement(std::string_view sql, std::span<db_value> params) {
@@ -358,7 +360,7 @@ prepared_db_statement prepare_db_statement(std::string_view sql, std::span<db_va
     std::vector<db_value> owned;
     owned.reserve(params.size());
     for (auto& value : params) {
-        owned.push_back(detail::db_value_access::own(std::move(value)));
+        owned.push_back(db_value_access::own(std::move(value)));
     }
     return prepared_db_statement{std::string(sql), std::move(owned)};
 }
@@ -368,10 +370,9 @@ prepared_db_statement prepare_db_notify(std::string_view channel, std::string_vi
         throw std::invalid_argument("database notify channel must not be empty");
     }
     const std::array<db_value, 2> params{db_value(channel), db_value(payload)};
-    return prepared_db_statement{"SELECT \"pg_notify\"($1::text, $2::text)", detail::clone_db_values(params)};
+    return prepared_db_statement{"SELECT \"pg_notify\"($1::text, $2::text)", clone_db_values(params)};
 }
 
-namespace detail {
 namespace {
 
 [[noreturn]] void throw_db_plan_timeout(db_driver driver) {

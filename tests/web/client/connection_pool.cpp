@@ -45,6 +45,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
+#include "ruvia/worker_runtime.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
@@ -110,6 +111,17 @@ private:
     std::exception_ptr failure_;
     bool complete_{false};
 };
+
+TEST(Ruvia, http_client_construction_on_stopping_worker_rejects_stop_registration) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
+    const auto loop = attachment.loop();
+    attachment.request_stop();
+
+    const ruvia::http_client_config config{.base_url_ = "http://127.0.0.1:1"};
+    EXPECT_THROW((void)ruvia::http_client(loop, config), std::runtime_error);
+    attachment.run();
+}
 
 // A response on a connection that is not reused completes even when trailing
 // bytes arrive with it: they are discarded with the connection, not parsed.

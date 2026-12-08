@@ -1,13 +1,25 @@
 #include "response_file.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <new>
 #include <string_view>
 #include <system_error>
 #include <utility>
+
+#if defined(__unix__)
+#include <fcntl.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+#endif
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/http_error.h"
@@ -19,6 +31,45 @@ namespace ruvia::detail {
 
 namespace {
 
+#if defined(__unix__)
+// Opens `relative` ('/'-separated, as an index records it) below `directory`
+// one component at a time, refusing a symlink, "." or ".." in any component.
+[[nodiscard]] native_file_descriptor open_native_file_beneath_by_components(int directory, std::string_view relative, std::error_code& ec) noexcept {
+    // NAME_MAX of every supported filesystem; a longer component cannot exist.
+    constexpr std::size_t max_component_bytes = 255;
+    std::array<char, max_component_bytes + 1> component{};
+    native_file_descriptor parent;
+    for (;;) {
+        const auto separator = relative.find('/');
+        const auto name = relative.substr(0, separator);
+        if (name.empty() || name == "." || name == "..") {
+            ec = std::make_error_code(std::errc::permission_denied);
+            return native_file_descriptor();
+        }
+        if (name.size() > max_component_bytes) {
+            ec = std::make_error_code(std::errc::filename_too_long);
+            return native_file_descriptor();
+        }
+        std::memcpy(component.data(), name.data(), name.size());
+        component[name.size()] = '\0';
+        const int at = parent ? parent.get() : directory;
+        if (separator == std::string_view::npos) {
+            native_file_descriptor input(::openat(at, component.data(), native_file_open_flags | O_NOFOLLOW));
+            ec = input ? std::error_code{} : last_native_file_error();
+            return input;
+        }
+        // O_DIRECTORY | O_NOFOLLOW fails on a symlink rather than opening it.
+        native_file_descriptor next(::openat(at, component.data(), native_directory_open_flags | O_NOFOLLOW));
+        if (!next) {
+            ec = last_native_file_error();
+            return native_file_descriptor();
+        }
+        parent = std::move(next);
+        relative.remove_prefix(separator + 1);
+    }
+}
+#endif
+
 // A file removed, replaced or rewritten since its response was framed: a
 // deployment race the client sees as an error response, not a server fault.
 [[nodiscard]] bool is_file_changed_since_framing(std::error_code error) noexcept {
@@ -26,6 +77,43 @@ namespace {
 }
 
 }  // namespace
+
+#if defined(__unix__)
+native_file_descriptor open_native_file_beneath(int directory, const http_native_path_char_type* relative, std::error_code& ec) noexcept {
+#if defined(__linux__) && defined(SYS_openat2)
+    // The kernel ABI (include/uapi/linux/openat2.h) defined here so the build
+    // only needs the syscall number from the libc headers.
+    struct native_open_how final {
+        std::uint64_t flags_;
+        std::uint64_t mode_;
+        std::uint64_t resolve_;
+    };
+    constexpr std::uint64_t native_resolve_no_magiclinks = 0x02;
+    constexpr std::uint64_t native_resolve_no_symlinks = 0x04;
+    constexpr std::uint64_t native_resolve_beneath = 0x08;
+    // ENOSYS disables later probes; this is only a hint, not a publication
+    // barrier for any other data. Both paths enforce the same restrictions.
+    static constinit std::atomic<bool> native_openat2_available{true};
+    if (native_openat2_available.load(std::memory_order_relaxed)) {
+        const native_open_how how{.flags_ = static_cast<std::uint64_t>(native_file_open_flags | O_NOFOLLOW), .mode_ = 0, .resolve_ = native_resolve_beneath | native_resolve_no_symlinks | native_resolve_no_magiclinks};
+        const auto opened = ::syscall(SYS_openat2, directory, relative, &how, sizeof(how));
+        if (opened >= 0) {
+            ec = {};
+            return native_file_descriptor(static_cast<int>(opened));
+        }
+        // ENOSYS: kernel before 5.6; EPERM: a seccomp filter that refuses the
+        // syscall.
+        if (errno == ENOSYS) {
+            native_openat2_available.store(false, std::memory_order_relaxed);
+        } else if (errno != EPERM) {
+            ec = last_native_file_error();
+            return native_file_descriptor();
+        }
+    }
+#endif
+    return open_native_file_beneath_by_components(directory, relative, ec);
+}
+#endif
 
 response_file_failure response_file_failure::read_failed(std::error_code error) {
     if (is_file_changed_since_framing(error)) {

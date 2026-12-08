@@ -161,39 +161,15 @@ constexpr std::array<unsigned char, 9> http11_alpn = {8, 'h', 't', 't', 'p', '/'
 constexpr std::array<unsigned char, 3> http2_alpn = {2, 'h', '2'};
 constexpr std::array<unsigned char, 12> negotiated_http_alpn = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
 
-[[nodiscard]] bool configure_client_tls_peer_identity(SSL& connection, const char* host, bool ip_address) noexcept {
+[[nodiscard]] bool configure_client_tls_peer_identity(SSL& connection, std::string_view host, bool ip_address) noexcept {
     X509_VERIFY_PARAM* const parameters = SSL_get0_param(&connection);
     if (ip_address) {
-        return X509_VERIFY_PARAM_set1_host(parameters, nullptr, 0) == 1 && X509_VERIFY_PARAM_set1_ip_asc(parameters, host) == 1;
+        return X509_VERIFY_PARAM_set1_host(parameters, nullptr, 0) == 1 && X509_VERIFY_PARAM_set1_ip_asc(parameters, host.data()) == 1;
     }
     // RFC 9110 §4.3.4 / RFC 9525 §6.3: DNS-ID only, never the subject Common
     // Name, and a wildcard only as the complete left-most label.
     X509_VERIFY_PARAM_set_hostflags(parameters, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-    return X509_VERIFY_PARAM_set1_ip(parameters, nullptr, 0) == 1 && X509_VERIFY_PARAM_set1_host(parameters, host, 0) == 1;
-}
-
-// Prepares SNI and the expected peer identity; TLS always authenticates the peer.
-[[nodiscard]] client_tls_setup_error prepare_client_tls_session(SSL& ssl, std::string_view host) noexcept {
-    const bool is_ip_address = is_client_ip_address(host);
-    if (!is_ip_address && host.ends_with('.')) {
-        host.remove_suffix(1);
-    }
-    std::array<char, 256> tls_host_buffer;
-    if (host.size() >= tls_host_buffer.size()) {
-        return client_tls_setup_error::sni_failed;
-    }
-    std::ranges::copy(host, tls_host_buffer.begin());
-    tls_host_buffer[host.size()] = '\0';
-    // RFC 6066 HostName carries a DNS host_name, never an IPv4/IPv6 literal.
-    // Host verification still receives IP literals so OpenSSL can validate IP
-    // subjectAltName entries.
-    if (!is_ip_address && SSL_set_tlsext_host_name(&ssl, tls_host_buffer.data()) != 1) {
-        return client_tls_setup_error::sni_failed;
-    }
-    if (!configure_client_tls_peer_identity(ssl, tls_host_buffer.data(), is_ip_address)) {
-        return client_tls_setup_error::peer_identity_failed;
-    }
-    return client_tls_setup_error::none;
+    return X509_VERIFY_PARAM_set1_ip(parameters, nullptr, 0) == 1 && X509_VERIFY_PARAM_set1_host(parameters, host.data(), host.size()) == 1;
 }
 
 [[nodiscard]] std::string_view client_tls_setup_error_message(client_tls_setup_error error) noexcept {
@@ -369,11 +345,26 @@ void configure_client_tls_context(SSL_CTX& context_value, const client_tls_confi
 }
 
 client_tls_setup_error prepare_client_tls_stream(SSL& ssl, std::string_view host, std::span<const unsigned char> protocols) {
+    const bool is_ip_address = is_client_ip_address(host);
+    if (!is_ip_address && !is_valid_dns_host(host)) {
+        return client_tls_setup_error::sni_failed;
+    }
+    if (!is_ip_address && host.ends_with('.')) {
+        host.remove_suffix(1);
+    }
     if (SSL_clear(&ssl) != 1) {
         return client_tls_setup_error::reset_failed;
     }
-    if (const auto prepared = prepare_client_tls_session(ssl, host); prepared != client_tls_setup_error::none) {
-        return prepared;
+    // SNI is DNS-only. The SNI setter and OpenSSL's textual IP parser both
+    // require a terminated string, unlike the DNS identity setter.
+    std::array<char, 254> tls_host_buffer;
+    std::ranges::copy(host, tls_host_buffer.begin());
+    tls_host_buffer[host.size()] = '\0';
+    if (!is_ip_address && SSL_set_tlsext_host_name(&ssl, tls_host_buffer.data()) != 1) {
+        return client_tls_setup_error::sni_failed;
+    }
+    if (!configure_client_tls_peer_identity(ssl, {tls_host_buffer.data(), host.size()}, is_ip_address)) {
+        return client_tls_setup_error::peer_identity_failed;
     }
     if (protocols.size() > 65535U || !std::in_range<unsigned int>(protocols.size())) {
         return client_tls_setup_error::alpn_failed;

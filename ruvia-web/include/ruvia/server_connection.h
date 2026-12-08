@@ -52,12 +52,25 @@ struct server_connection_fields final {
 // for that long, and host shutdown closes it at once and requests its
 // stop_token(). A closed connection fails its pending and later operations
 // with std::system_error.
-class server_connection final : public connection_endpoints {
+class server_connection final {
 public:
     server_connection(const server_connection&) = delete;
     server_connection& operator=(const server_connection&) = delete;
     server_connection(server_connection&&) = delete;
     server_connection& operator=(server_connection&&) = delete;
+
+    [[nodiscard]] constexpr std::uint64_t connection_id() const noexcept {
+        return endpoints_.connection_id();
+    }
+    [[nodiscard]] constexpr ip_endpoint local() const noexcept {
+        return endpoints_.local();
+    }
+    [[nodiscard]] constexpr ip_endpoint remote() const noexcept {
+        return endpoints_.remote();
+    }
+    [[nodiscard]] constexpr connection_endpoints endpoint_snapshot() const noexcept {
+        return endpoints_;
+    }
 
     // Null for a cleartext listener.
     [[nodiscard]] constexpr const tls_connection_transport* tls() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -118,6 +131,7 @@ private:
     server_connection(const detail::server_connection_fields& fields, const ::ruvia::stop_token& stop_token_value, const worker_ref& worker_value, void* target, read_type read, write_type write, finish_type finish_value, abort_type abort_value);
     void require_active() const;
 
+    connection_endpoints endpoints_;
     const worker_ref& worker_;
     void* target_;
     read_type read_;

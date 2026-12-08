@@ -78,9 +78,6 @@ namespace detail {
 http_content_decoder_stream::http_content_decoder_stream(http_content_coding coding, http_content_decode_options options) :
     coding_(coding),
     options_(options) {
-    if (http_content_coding_token(coding).empty()) {
-        throw std::invalid_argument("unsupported HTTP content coding");
-    }
     initialize();
 }
 
@@ -207,11 +204,11 @@ http_content_decode_result http_content_decoder_stream::decode(std::string_view 
     }
 }
 
-http_content_decode_result http_content_decoder_stream::finish_input() noexcept {
+http_content_decode_result http_content_decoder_stream::finish_input(empty_coded_input empty_input) noexcept {
     if (phase_ == decoder_state::failed) {
         return {0, http_content_decode_failure(failure_)};
     }
-    if (phase_ == decoder_state::finished || coding_ == http_content_coding::identity || boundary_ || !received_input_) {
+    if (phase_ == decoder_state::finished || coding_ == http_content_coding::identity || boundary_ || (!received_input_ && empty_input == empty_coded_input::allow)) {
         phase_ = decoder_state::finished;
         return {0, decode_complete{}};
     }
@@ -250,8 +247,12 @@ struct http_content_decoder::impl_type final {
     detail::http_content_decoder_stream stream_;
 };
 
-http_content_decoder::http_content_decoder(http_content_coding coding, http_content_decode_options options) :
-    impl_(std::make_unique<impl_type>(coding, options)) {}
+http_content_decoder::http_content_decoder(http_content_coding coding, http_content_decode_options options) {
+    if (http_content_coding_token(coding).empty()) {
+        throw std::invalid_argument("unsupported HTTP content coding");
+    }
+    impl_ = std::make_unique<impl_type>(coding, options);
+}
 
 http_content_decoder::~http_content_decoder() = default;
 
@@ -271,7 +272,7 @@ http_content_decode_result http_content_decoder::decode(std::string_view input, 
 }
 
 http_content_decode_result http_content_decoder::finish_input() & noexcept {
-    return impl_->stream_.finish_input();
+    return impl_->stream_.finish_input(detail::empty_coded_input::allow);
 }
 
 decoder_state http_content_decoder::state() const noexcept {

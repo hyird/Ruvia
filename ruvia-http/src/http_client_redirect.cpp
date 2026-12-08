@@ -55,7 +55,8 @@ void normalize_http_client_absolute_path(std::string& path) {
     const auto reference_path = has_reference_query ? reference.substr(0, query_at) : reference;
     const auto reference_query = has_reference_query ? reference.substr(query_at + 1) : std::string_view{};
     // Dot-segment removal must not hide malformed bytes in discarded segments.
-    if (!detail::is_valid_uri_component(reference_path, true, false, false, target_policy) || !detail::is_valid_uri_component(reference_query, true, true, false, target_policy)) {
+    if (!detail::is_valid_uri_component(reference_path, detail::uri_component_kind::path, detail::uri_encoded_nul::allow, target_policy) ||
+        !detail::is_valid_uri_component(reference_query, detail::uri_component_kind::query_or_fragment, detail::uri_encoded_nul::allow, target_policy)) {
         return std::nullopt;
     }
 
@@ -164,7 +165,7 @@ tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_erro
 
     location = http_trim_ows(location);
     if (const auto hash = location.find('#'); hash != std::string_view::npos) {
-        if (!detail::is_valid_uri_component(location.substr(hash + 1), true, true, false, target_policy)) {
+        if (!detail::is_valid_uri_component(location.substr(hash + 1), detail::uri_component_kind::query_or_fragment, detail::uri_encoded_nul::allow, target_policy)) {
             return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
         }
         location = location.substr(0, hash);

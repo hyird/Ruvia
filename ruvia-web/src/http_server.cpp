@@ -186,9 +186,9 @@ void fail_server_group(const std::weak_ptr<http_server_group_state>& group, cons
 
 class http_server_state final : public std::enable_shared_from_this<http_server_state> {
     struct service final {
-        http_server_listener_definition definition_;
-        bool external_;
-        bool active_{true};
+        http_server_listener_definition definition_{{}};
+        bool external_{};
+        bool active_{};
         std::optional<std::size_t> http3_slot_;
         bool published_{false};
     };
@@ -991,37 +991,10 @@ private:
         for (const auto& definition : candidate.definitions_) {
             slots.http3_slots_.push_back(definition.http3_ ? std::optional<std::size_t>(next_http3++) : std::nullopt);
         }
-        auto staged = std::make_shared<std::vector<std::vector<http_server_state::service>>>();
-        staged->reserve(workers_.size());
-        for (std::size_t worker = 0; worker != workers_.size(); ++worker) {
-            auto& entries = staged->emplace_back();
-            entries.reserve(candidate.definitions_.size());
-            for (std::size_t index = 0; index != candidate.definitions_.size(); ++index) {
-                entries.push_back({candidate.definitions_[index].clone(), external, true, slots.http3_slots_[index]});
-            }
-        }
+        // Reserve IDs only. Install each worker's entries in its prepare round
+        // so the shared discard round also covers partial worker installation.
         if (!caller.accepting()) {
             throw std::logic_error("HTTP server caller is stopping");
-        }
-        std::exception_ptr append_failure;
-        try {
-            for (std::size_t index = 0; index != workers_.size(); ++index) {
-                co_await control(caller, workers_[index], [staged, index, next_http3](http_server_state& state) {
-                    state.require_open();
-                    state.services_.reserve(state.services_.size() + (*staged)[index].size());
-                    for (auto& entry : (*staged)[index]) {
-                        state.services_.push_back(std::move(entry));
-                    }
-                    state.http3_slots_ = next_http3;
-                });
-            }
-        } catch (...) {
-            append_failure = std::current_exception();
-        }
-        if (append_failure) {
-            close();
-            co_await join_closed(caller);
-            std::rethrow_exception(append_failure);
         }
         listener_slots_ += candidate.definitions_.size();
         http3_slot_count_ = next_http3;
@@ -1031,16 +1004,18 @@ private:
     void prepare_worker_listener(empty_pin, std::size_t worker_index, std::size_t slot, std::optional<std::size_t> http3_slot, listener_candidate& candidate, std::size_t definition_index, bool external) const {
         auto& state = *workers_[worker_index];
         state.require_open();
-        auto& configured = state.services_[slot];
-        if (!configured.active_) {
-            return;
+        auto definition = candidate.definitions_[definition_index].clone();
+        // A failed batch can leave gaps on workers that did not prepare it.
+        if (state.services_.size() <= slot) {
+            state.services_.resize(slot + 1);
         }
 #if defined(RUVIA_ENABLE_HTTP3)
-        state.connections_.prepare_listener(slot, http3_slot, configured.definition_, external, std::move(candidate.sessions_[worker_index][definition_index]), directory_.get());
+        state.connections_.prepare_listener(slot, http3_slot, definition, external, std::move(candidate.sessions_[worker_index][definition_index]), directory_.get());
 #else
-        state.connections_.prepare_listener(slot, http3_slot, configured.definition_, external, std::move(candidate.sessions_[worker_index][definition_index]));
+        state.connections_.prepare_listener(slot, http3_slot, definition, external, std::move(candidate.sessions_[worker_index][definition_index]));
 #endif
-        configured.definition_.inherited_sockets_.reset();
+        definition.inherited_sockets_.reset();
+        state.services_[slot] = {std::move(definition), external, true, http3_slot};
     }
 
     void open_worker_listener(empty_pin, std::size_t worker_index, std::size_t slot) const noexcept {
@@ -1056,8 +1031,7 @@ private:
         auto& state = *workers_[worker_index];
         state.connections_.discard_listener(slot, std::move(receipt));
         if (slot < state.services_.size()) {
-            state.services_[slot].active_ = false;
-            state.services_[slot].definition_.inherited_sockets_.reset();
+            state.services_[slot] = {};
         }
     }
 
@@ -1399,7 +1373,8 @@ private:
             }
         }
 #if defined(RUVIA_ENABLE_HTTP3) && !defined(_WIN32)
-        for (std::size_t index = 0; index != workers_.front()->http3_slots_; ++index) {
+        const auto http3_slots = (std::max)(http3_slot_count_, workers_.front()->http3_slots_);
+        for (std::size_t index = 0; index != http3_slots; ++index) {
             directory_->close_unclaimed_listener_sockets(index);
         }
 #endif

@@ -389,7 +389,7 @@ task<result_type> db_transaction::run_advisory_lock(std::string_view sql, std::s
 
 task<void> db_transaction::notify(std::string_view channel, std::string_view payload, operation_options options) & {
     require_postgresql_transaction("database notify");
-    auto statement = prepare_db_notify(channel, payload);
+    auto statement = detail::prepare_db_notify(channel, payload);
     return run_statement<void, false>(std::move(statement.sql_), std::move(statement.params_), std::move(options));
 }
 
@@ -425,7 +425,7 @@ task<bool> db_transaction::try_advisory_lock(std::string_view key, std::int64_t 
 
 task<void> db_transaction::declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params, bool scroll, operation_options options) & {
     require_postgresql_transaction("declare_cursor");
-    validate_db_sql_text(sql);
+    detail::validate_db_sql_text(sql);
     constexpr const auto& policy = detail::postgresql_dialect_policy;
     detail::validate_db_identifier(name, policy);
     const std::string_view mode = scroll ? " SCROLL CURSOR FOR " : " NO SCROLL CURSOR FOR ";

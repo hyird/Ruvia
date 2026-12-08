@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -21,6 +22,7 @@
 #include "redis_pool.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
@@ -77,6 +79,8 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     co_return co_await pool.execute_wire(std::move(eval_wire), deadline, std::move(options.stop_token_));
 }
 
+namespace {
+
 task<std::vector<redis_value>> execute_redis_transaction(request_io_metrics* io_metrics, redis_command_payload payload) {
     scoped_request_io_timer timer(io_metrics, "redis");
     const linked_operation_options linked(payload.options_, payload.request_stop_);
@@ -93,8 +97,6 @@ task<std::vector<redis_value>> execute_redis_transaction(request_io_metrics* io_
     }
     co_return std::move(redis_types_access::elements(exec_reply));
 }
-
-namespace {
 
 [[nodiscard]] bool is_redis_token(std::string_view value, std::string_view token) {
     return http_ascii_equals_ignore_case(value, token);

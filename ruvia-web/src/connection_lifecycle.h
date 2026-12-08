@@ -4,58 +4,38 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <charconv>
-#include <chrono>
-#include <concepts>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <ctime>
 #include <exception>
-#include <filesystem>
-#include <functional>
-#include <initializer_list>
-#include <limits>
 #include <memory>
 #include <mutex>
-#include <new>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
-#include <asio.hpp>
-#include <asio/buffer.hpp>
-#include <asio/cancellation_signal.hpp>
-#include <asio/completion_condition.hpp>
-#include <asio/detail/socket_ops.hpp>
 #include <asio/error.hpp>
 #include <asio/ip/address.hpp>
-#include <asio/ip/tcp.hpp>
+#include <asio/ssl/error.hpp>
 
 #include "connection_scanner.h"
 #include "ruvia/asio_ip_endpoint.h"
-#include "ruvia/blocking_pool.h"
-#include "ruvia/borrowed_text.h"
-#include "ruvia/event_loop.h"
-#include "ruvia/http1_server_response.h"
+#include "ruvia/connection_transport.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_error.h"
-#include "ruvia/http_header.h"
-#include "ruvia/http_request.h"
-#include "ruvia/http_response.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_server.h"
+#include "ruvia/ip_address.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "server_options.h"
@@ -63,15 +43,6 @@
 
 #if defined(_WIN32)
 #include <winerror.h>
-#endif
-#if defined(__linux__)
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#endif
-#if defined(_WIN32)
-#include <mswsock.h>
-
-#include <asio/windows/overlapped_ptr.hpp>
 #endif
 
 namespace ruvia::detail {
@@ -450,8 +421,11 @@ public:
     [[nodiscard]] std::string_view local_address() const noexcept {
         return std::string_view(local_text_.data(), local_text_size_);
     }
-    [[nodiscard]] const connection_endpoints& endpoints() const noexcept {
-        return event_;
+    [[nodiscard]] ip_endpoint local() const noexcept {
+        return event_.local();
+    }
+    [[nodiscard]] connection_endpoints endpoint_snapshot() const noexcept {
+        return event_.endpoint_snapshot();
     }
     // On a PROXY protocol listener the event's remote is self-reported by the
     // socket peer; forwarding trust must also hold for that nearest hop.

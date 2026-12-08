@@ -93,8 +93,6 @@ struct postgresql_params final {
     std::vector<int> heap_formats_;
 };
 
-[[nodiscard]] std::uint64_t postgresql_affected_rows(const pg_result& result_value) noexcept;
-
 // Named server-side statements prepared on one PostgreSQL connection, so a
 // repeated statement skips the server's parse and analysis
 // (db_statement_cache: keyed by SQL and the parameter types it declares,

@@ -179,7 +179,7 @@ public:
     session_middleware(session_middleware&&) = delete;
     session_middleware& operator=(session_middleware&&) = delete;
 
-    task<void> invoke(context& c, next& next);
+    [[nodiscard]] task<void> invoke(context& c, next& next);
 
 private:
     session_cookie_policy cookie_policy_;

@@ -137,13 +137,10 @@ namespace ruvia::detail {
 namespace {
 
 inline constexpr std::uint8_t uri_mask_strict_pchar = 1U << 0;
-inline constexpr std::uint8_t uri_mask_strict_slash = 1U << 1;
-inline constexpr std::uint8_t uri_mask_strict_slash_question = 1U << 2;
-inline constexpr std::uint8_t uri_mask_strict_question = 1U << 3;
-inline constexpr std::uint8_t uri_mask_proxy_base = 1U << 4;
-inline constexpr std::uint8_t uri_mask_proxy_slash = 1U << 5;
-inline constexpr std::uint8_t uri_mask_proxy_slash_question = 1U << 6;
-inline constexpr std::uint8_t uri_mask_proxy_question = 1U << 7;
+inline constexpr std::uint8_t uri_mask_strict_path = 1U << 1;
+inline constexpr std::uint8_t uri_mask_strict_query_or_fragment = 1U << 2;
+inline constexpr std::uint8_t uri_mask_proxy_path = 1U << 3;
+inline constexpr std::uint8_t uri_mask_proxy_query_or_fragment = 1U << 4;
 
 inline constexpr std::array<std::uint8_t, 256> uri_component_mask_table = [] {
     std::array<std::uint8_t, 256> table_value{};
@@ -152,19 +149,16 @@ inline constexpr std::array<std::uint8_t, 256> uri_component_mask_table = [] {
         std::uint8_t bits = 0;
         const bool pchar = reg_name_char_table[value] || byte == ':' || byte == '@';
         if (pchar) {
-            bits |= uri_mask_strict_pchar | uri_mask_strict_slash | uri_mask_strict_slash_question | uri_mask_strict_question;
+            bits |= uri_mask_strict_pchar | uri_mask_strict_path | uri_mask_strict_query_or_fragment;
         } else if (byte == '/') {
-            bits |= uri_mask_strict_slash | uri_mask_strict_slash_question;
+            bits |= uri_mask_strict_path | uri_mask_strict_query_or_fragment;
         } else if (byte == '?') {
-            bits |= uri_mask_strict_slash_question | uri_mask_strict_question;
+            bits |= uri_mask_strict_query_or_fragment;
         }
         if (byte > 0x20 && byte < 0x7f && byte != '%' && byte != '#' && byte != '\\') {
-            if (byte == '/') {
-                bits |= uri_mask_proxy_slash | uri_mask_proxy_slash_question;
-            } else if (byte == '?') {
-                bits |= uri_mask_proxy_slash_question | uri_mask_proxy_question;
-            } else {
-                bits |= uri_mask_proxy_base | uri_mask_proxy_slash | uri_mask_proxy_slash_question | uri_mask_proxy_question;
+            bits |= uri_mask_proxy_query_or_fragment;
+            if (byte != '?') {
+                bits |= uri_mask_proxy_path;
             }
         }
         table_value[value] = bits;
@@ -178,12 +172,13 @@ inline constexpr std::array<std::uint8_t, 256> uri_component_mask_table = [] {
     return (uri_component_mask_table[byte] & uri_mask_strict_pchar) != 0;
 }
 
-[[nodiscard]] bool is_valid_uri_component(std::string_view value, bool allow_slash, bool allow_question, bool reject_encoded_nul, http_request_target_policy target_policy) noexcept {
+[[nodiscard]] bool is_valid_uri_component(std::string_view value, uri_component_kind kind, uri_encoded_nul encoded_nul, http_request_target_policy target_policy) noexcept {
+    const bool is_path = kind == uri_component_kind::path;
     std::uint8_t mask = 0;
     if (target_policy == http_request_target_policy::strict_rfc3986) {
-        mask = allow_slash ? (allow_question ? uri_mask_strict_slash_question : uri_mask_strict_slash) : (allow_question ? uri_mask_strict_question : uri_mask_strict_pchar);
+        mask = is_path ? uri_mask_strict_path : uri_mask_strict_query_or_fragment;
     } else if (target_policy == http_request_target_policy::proxy_preserve_utf8) {
-        mask = allow_slash ? (allow_question ? uri_mask_proxy_slash_question : uri_mask_proxy_slash) : (allow_question ? uri_mask_proxy_question : uri_mask_proxy_base);
+        mask = is_path ? uri_mask_proxy_path : uri_mask_proxy_query_or_fragment;
     } else {
         return false;
     }
@@ -206,7 +201,7 @@ inline constexpr std::array<std::uint8_t, 256> uri_component_mask_table = [] {
         }
         if (byte == '%') {
             const auto decoded = decode_percent_byte(value, index);
-            if (!decoded || (reject_encoded_nul && *decoded == 0)) {
+            if (!decoded || (encoded_nul == uri_encoded_nul::reject && *decoded == 0)) {
                 return false;
             }
             index += 3;
@@ -480,14 +475,15 @@ std::optional<http_url_view> parse_http_url(borrowed_text input, http_url_parse_
     if (const auto hash = target.find('#'); hash != std::string_view::npos) {
         fragment = target.substr(hash + 1);
         target = target.substr(0, hash);
-        if (!detail::is_valid_uri_component(*fragment, true, true, false, options.request_target_policy_)) {
+        if (!detail::is_valid_uri_component(*fragment, detail::uri_component_kind::query_or_fragment, detail::uri_encoded_nul::allow, options.request_target_policy_)) {
             return std::nullopt;
         }
     }
     const auto question = target.find('?');
     const auto path = target.substr(0, question);
     const auto query = question == std::string_view::npos ? std::nullopt : std::optional(target.substr(question + 1));
-    if (!detail::is_valid_uri_component(path, true, false, true, options.request_target_policy_) || (query && !detail::is_valid_uri_component(*query, true, true, false, options.request_target_policy_))) {
+    if (!detail::is_valid_uri_component(path, detail::uri_component_kind::path, detail::uri_encoded_nul::reject, options.request_target_policy_) ||
+        (query && !detail::is_valid_uri_component(*query, detail::uri_component_kind::query_or_fragment, detail::uri_encoded_nul::allow, options.request_target_policy_))) {
         return std::nullopt;
     }
     return http_url_view(scheme, authority_text, *authority, path, query, fragment, target);

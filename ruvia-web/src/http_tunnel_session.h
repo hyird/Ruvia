@@ -41,6 +41,10 @@
 #include "server_options.h"
 #include "transport_stream_end.h"
 
+namespace ruvia {
+class client_tcp_transport;
+}  // namespace ruvia
+
 namespace ruvia::detail {
 
 class connection_lifecycle;
@@ -88,6 +92,22 @@ private:
     worker_signal available_;
     worker_signal flushed_;
     task_scope tasks_;
+};
+
+// An outbound CONNECT/Upgrade borrows its established transport and drains TLS
+// output through the same bounded ciphertext writer used by inbound tunnels.
+// The HTTP exchange joins the writer before retiring the binding.
+class client_tcp_tunnel final {
+public:
+    explicit client_tcp_tunnel(client_tcp_transport& transport);
+    [[nodiscard]] task<std::error_code> write_bytes(std::string_view bytes, http_stream_end end, std::size_t& completed_bytes);
+    [[nodiscard]] task_scope::join_operation join() {
+        return tls_->join();
+    }
+
+private:
+    client_tcp_transport& transport_;
+    std::optional<tls_tunnel_output> tls_;
 };
 
 template <typename stream_type>
@@ -166,25 +186,29 @@ public:
     // `completed_bytes` receives the plaintext prefix accepted by the stream,
     // including progress reported with the terminal error.
     [[nodiscard]] task<std::error_code> write_bytes(std::string_view bytes_value, http_stream_end end, std::size_t* completed_bytes = nullptr) {
+        return write_to(stream_, tls_output_, write_scanner_entry_, bytes_value, end, completed_bytes);
+    }
+
+    [[nodiscard]] static task<std::error_code> write_to(stream_type& stream, tls_tunnel_output* tls_output, connection_scanner::entry* write_scanner_entry, std::string_view bytes_value, http_stream_end end, std::size_t* completed_bytes) {
         if (completed_bytes != nullptr) {
             *completed_bytes = 0;
         }
         std::optional<connection_scanner::entry::write_scope> write_stall_clock;
-        if (write_scanner_entry_ != nullptr) {
-            write_stall_clock.emplace(*write_scanner_entry_);
+        if (write_scanner_entry != nullptr) {
+            write_stall_clock.emplace(*write_scanner_entry);
         }
-        if constexpr (!requires { stream_.next_layer(); }) {
+        if constexpr (!requires { stream.next_layer(); }) {
             if (!bytes_value.empty()) {
                 const auto result_value = co_await async_asio<std::size_t>([&](auto handler) {
 #if defined(_WIN32)
                     asio::async_write(
-                        stream_, asio::buffer(bytes_value),
+                        stream, asio::buffer(bytes_value),
                         [](const std::error_code& error, std::size_t) noexcept -> std::size_t {
                         return error ? 0 : std::size_t{64} * 1024;
                     },
                         std::move(handler));
 #else
-                    asio::async_write(stream_, asio::buffer(bytes_value), std::move(handler));
+                    asio::async_write(stream, asio::buffer(bytes_value), std::move(handler));
 #endif
                 });
                 if (completed_bytes != nullptr) {
@@ -200,7 +224,7 @@ public:
             while (!bytes_value.empty()) {
                 const auto chunk = bytes_value.substr(0, 4096);
                 const auto result_value = co_await async_asio<std::size_t>([&](auto handler) {
-                    asio::async_write(stream_, asio::buffer(chunk), std::move(handler));
+                    asio::async_write(stream, asio::buffer(chunk), std::move(handler));
                 });
                 if (completed_bytes != nullptr) {
                     *completed_bytes += result_value.value();
@@ -208,21 +232,21 @@ public:
                 if (result_value.code()) {
                     co_return result_value.code();
                 }
-                if (const auto error = co_await tls_output_->flush()) {
+                if (const auto error = co_await tls_output->flush()) {
                     co_return error;
                 }
-                if (write_scanner_entry_ != nullptr) {
-                    write_scanner_entry_->note_write_progress();
+                if (write_scanner_entry != nullptr) {
+                    write_scanner_entry->note_write_progress();
                 }
                 bytes_value.remove_prefix(chunk.size());
             }
         }
         if (end == http_stream_end::end) {
-            if constexpr (requires { stream_.next_layer(); }) {
-                co_return co_await tls_output_->finish();
+            if constexpr (requires { stream.next_layer(); }) {
+                co_return co_await tls_output->finish();
             } else {
                 std::error_code error;
-                stream_.shutdown(asio::ip::tcp::socket::shutdown_send, error);
+                stream.shutdown(asio::ip::tcp::socket::shutdown_send, error);
                 co_return error;
             }
         }

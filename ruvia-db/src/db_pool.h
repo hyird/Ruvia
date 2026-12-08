@@ -502,6 +502,7 @@ private:
     // Starts one operation on a transaction or stream lease: reports an
     // aborted slot, then a lease whose deadline has passed.
     void enter_lease_operation(std::size_t index);
+    void enter_transaction_operation(std::size_t index);
     // Leaves the lease held and idle after an operation succeeded; throws
     // timeout when the lease deadline passed meanwhile, so the operation fails
     // and its caller retires the lease.
@@ -513,9 +514,9 @@ private:
     // lease.
     void expire_idle_lease(std::size_t index) noexcept;
     [[nodiscard]] db_error lease_timed_out() const;
-    // Discards what a failed stream left, closes its connection and gives its
-    // lease back.
-    void fail_stream(std::size_t index, typename leases_type::cancellation_guard& cancellation) noexcept;
+    enum class stream_retirement : bool { close_connection,
+        drained_server_error };
+    void fail_stream(std::size_t index, typename leases_type::cancellation_guard& cancellation, stream_retirement retirement = stream_retirement::close_connection) noexcept;
     // Every lease names a slot of this pool; any other index breaks the lease
     // lifecycle, which nothing can unwind from.
     void require_slot_index(std::size_t index) const noexcept;

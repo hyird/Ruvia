@@ -53,6 +53,9 @@ target_link_libraries(ruvia-db
         ${RUVIA_DB_DEPENDENCIES}
 )
 target_compile_definitions(ruvia-db PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
+if(RUVIA_ENABLE_REDIS)
+    target_link_libraries(ruvia-db PRIVATE OpenSSL::SSL)
+endif()
 
 foreach(_ruvia_feature IN ITEMS MARIADB POSTGRESQL REDIS)
     if(RUVIA_ENABLE_${_ruvia_feature})

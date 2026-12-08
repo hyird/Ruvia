@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -57,8 +58,16 @@ http_cookie_jar::http_cookie_jar(http_scheme scheme, std::string_view host, http
     normalize_host();
 }
 
-void http_cookie_jar::normalize_host() noexcept {
-    if (!host_.empty() && host_.front() == '[' && host_.back() == ']') {
+void http_cookie_jar::normalize_host() {
+    if (scheme_ != http_scheme::http && scheme_ != http_scheme::https) {
+        throw std::invalid_argument("invalid HTTP cookie jar scheme");
+    }
+    if (!detail::is_valid_http_host(host_) && !is_valid_http_ipv6_literal(host_)) {
+        throw std::invalid_argument("invalid HTTP cookie jar host");
+    }
+    // Normalize bracketed IPv6, but keep IPvFuture marked as an IP literal
+    // so that its contents are never treated as a DNS name.
+    if (host_.front() == '[' && host_[1] != 'v' && host_[1] != 'V') {
         host_.erase(host_.size() - 1, 1);
         host_.erase(0, 1);
     }

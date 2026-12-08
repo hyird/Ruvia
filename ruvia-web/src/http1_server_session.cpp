@@ -2,7 +2,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -36,8 +35,8 @@
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http2_connection.h"
+#include "ruvia/http2_frame.h"
 #include "ruvia/http_authority.h"
-#include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
@@ -56,26 +55,7 @@
 namespace ruvia::detail {
 namespace {
 
-#if defined(RUVIA_ENABLE_HTTP2)
-// Reads more of a cleartext connection's first bytes, which so far match the
-// prior-knowledge client preface (RFC 9113 §3.4), under the request-header
-// deadlines. Returns false when the read ends the connection. Once the preface
-// is complete, the HTTP/1 connection hands its pending bytes to the HTTP/2
-// session and returns its working memory first.
-task<bool> read_more_cleartext_http2_preface(server_byte_stream& stream, connection_scanner::entry& scanner_entry, connection_read_buffer& read_buffer) {
-    scanner_entry.read_request_head(connection_scanner::phase::reading_initial);
-    const auto space = read_buffer.prepare_read();
-    auto read_completion = co_await stream.read_some(space);
-    if (read_completion.code()) {
-        co_return false;
-    }
-    read_buffer.commit_read(read_completion.value());
-    scanner_entry.touch();
-    co_return true;
-}
-#endif
-
-task<http1_session_request_completion> dispatch_http_stream_body_route(http1_route_dispatch d, std::size_t head_bytes, const route_resolution& route_resolution_value, protocol_byte_limit body_limit, std::string_view request_bytes, std::string& pipeline_stash) {
+task<http1_session_request_completion> dispatch_http_stream_body_route(http1_route_dispatch d, std::size_t head_bytes, const route_resolution& route_resolution_value, protocol_byte_limit body_limit, std::string_view request_bytes) {
     const auto body_and_pipeline = http_body_and_pipeline(head_bytes, request_bytes);
 
     std::exception_ptr exception;
@@ -101,7 +81,7 @@ task<http1_session_request_completion> dispatch_http_stream_body_route(http1_rou
         co_return co_await complete_failed_http_route(d.scanner_entry_, exception, d.parsed_, d.routes_, exception_services, d.response_);
     }
 
-    co_return complete_successful_http_body_route(d.scanner_entry_, d.response_, d.parsed_.connection_plan(), d.request_sequence_, request_bytes.size(), pipeline_stash, body_reader->reader());
+    co_return complete_successful_http_body_route(d.scanner_entry_, d.response_, d.parsed_.connection_plan(), d.request_sequence_, request_bytes.size(), body_reader->reader());
 }
 
 // Admission already validated a CONNECT-UDP head (`udp`). HTTP/1 framing adds
@@ -395,19 +375,19 @@ http_response make_auto_https_redirect_response(const http_request& request, std
     };
 }
 
-[[nodiscard]] task<http1_session_request_completion> dispatch_http1_lazy_body_route(http1_route_dispatch dispatch, const resolved_route& resolved, protocol_byte_limit body_limit, std::size_t request_bytes, std::string_view body_and_pipeline, std::string& pipeline_stash) {
+[[nodiscard]] task<http1_session_request_completion> dispatch_http1_lazy_body_route(http1_route_dispatch dispatch, const resolved_route& resolved, protocol_byte_limit body_limit, std::size_t request_bytes, std::string_view body_and_pipeline) {
     http_lazy_buffered_body_route_state body_state;
     if (const auto body_setup_exception = try_prepare_http_lazy_buffered_body_route(body_state, dispatch, body_limit, body_and_pipeline)) {
         co_return co_await complete_failed_http_route(dispatch.scanner_entry_, body_setup_exception, dispatch.parsed_, dispatch.routes_, dispatch.base_route_services_, dispatch.response_);
     }
     const auto route_services = body_state.with_loader(dispatch.base_route_services_);
     (void)co_await dispatch.routes_.dispatch_resolved_route(dispatch.parsed_.request(), resolved, route_services, nullptr, dispatch.response_);
-    co_return complete_successful_http_body_route(dispatch.scanner_entry_, dispatch.response_, dispatch.parsed_.connection_plan(), dispatch.request_sequence_, request_bytes, pipeline_stash, body_state.body().reader());
+    co_return complete_successful_http_body_route(dispatch.scanner_entry_, dispatch.response_, dispatch.parsed_.connection_plan(), dispatch.request_sequence_, request_bytes, body_state.body().reader());
 }
 
 using http1_unbuffered_dispatch_outcome = std::variant<http1_session_request_completion, http_connection_close>;
 
-[[nodiscard]] task<http1_unbuffered_dispatch_outcome> dispatch_http1_unbuffered_request(http1_connection_session& session, connection_work_set& work_set, const route_table& routes_value, const http_server_options& options, http_request_admission& admission, http_response& response, std::string& pipeline_stash, std::string_view buffer_view, std::size_t request_head_bytes, bool request_pipelined) {
+[[nodiscard]] task<http1_unbuffered_dispatch_outcome> dispatch_http1_unbuffered_request(http1_connection_session& session, connection_work_set& work_set, const route_table& routes_value, const http_server_options& options, http_request_admission& admission, http_response& response, std::string_view buffer_view, std::size_t request_head_bytes, bool request_pipelined) {
     const auto& parsed_value = work_set.parsed_;
     const auto* resolved = admission.resolved();
     if (resolved == nullptr) {
@@ -416,7 +396,7 @@ using http1_unbuffered_dispatch_outcome = std::variant<http1_session_request_com
         // dispatch selected a document-root file, 404, 405, or OPTIONS response.
         auto completion = finalize_unread_body_response(response, parsed_value, request_head_bytes, buffer_view, session.request_sequence_, admission.body_limit());
         session.scanner_entry_.touch();
-        co_return completion;
+        co_return std::move(completion);
     }
 
     auto route_dispatch = make_http1_route_dispatch(session, parsed_value, admission, routes_value, options, response, request_pipelined);
@@ -430,16 +410,16 @@ using http1_unbuffered_dispatch_outcome = std::variant<http1_session_request_com
         co_return std::move(*completion);
     }
     if (endpoint_kind == http_request_endpoint::response_stream) {
-        auto completion = co_await dispatch_http_response_stream_route(std::move(route_dispatch), work_set.response_head_, request_head_bytes, *resolved, buffer_view, admission.body_limit(), pipeline_stash);
+        auto completion = co_await dispatch_http_response_stream_route(std::move(route_dispatch), work_set.response_head_, request_head_bytes, *resolved, buffer_view, admission.body_limit());
         // The stream serialized its own head into the (then empty) output
         // buffer; it is not response output to keep.
         work_set.response_head_.reset();
-        co_return completion;
+        co_return std::move(completion);
     }
     if (endpoint_kind == http_request_endpoint::stream_body) {
-        co_return co_await dispatch_http_stream_body_route(std::move(route_dispatch), request_head_bytes, work_set.route_resolution_, admission.body_limit(), buffer_view, pipeline_stash);
+        co_return co_await dispatch_http_stream_body_route(std::move(route_dispatch), request_head_bytes, work_set.route_resolution_, admission.body_limit(), buffer_view);
     }
-    co_return co_await dispatch_http1_lazy_body_route(std::move(route_dispatch), *resolved, admission.body_limit(), buffer_view.size(), http_body_and_pipeline(request_head_bytes, buffer_view), pipeline_stash);
+    co_return co_await dispatch_http1_lazy_body_route(std::move(route_dispatch), *resolved, admission.body_limit(), buffer_view.size(), http_body_and_pipeline(request_head_bytes, buffer_view));
 }
 
 [[nodiscard]] task<http1_session_request_completion> recover_http1_request_failure(http1_connection_session& session, connection_work_set& work_set, const route_table& routes_value, std::optional<http_request_admission>& admission, const std::optional<http_request_rejection>& request_rejection, std::optional<http1_session_request_completion>& request_completion, std::size_t request_head_bytes, http_response& response) {
@@ -527,7 +507,7 @@ struct slow_http1_buffered_write final {
                     throw make_http1_response_head_exception(committed.error());
                 }
                 connection_plan = *committed;
-                request_completion.emplace(request_completion->with_buffered_connection_plan(connection_plan));
+                request_completion.emplace(std::move(*request_completion).with_buffered_connection_plan(connection_plan));
                 connection_plan = request_completion->connection_plan();
             }
             planned_response.emplace(plan_http1_buffered_response_head(prepared.write_plan_, connection_plan));
@@ -652,54 +632,47 @@ task<http_connection_close> worker_connections::run_stream(http_server_session_c
         scanner_entry.read_request_head(session.served_keepalive_request_ ? connection_scanner::phase::idle : connection_scanner::phase::reading_initial);
         auto idle_completion = co_await stream.read_some(idle_read_buffer);
         const auto idle_ec = idle_completion.code();
-        const auto idle_bytes = idle_completion.value();
+        auto idle_bytes = idle_completion.value();
         // A clean peer end or timeout is answered as in the request read loop.
         if (idle_ec) {
             co_return http1_request_head_read_close(idle_ec, scanner_entry);
         }
-        auto work_set = make_connection_work_set(options_.server_.request_target_policy_);
-        static_assert(idle_resident_read_bytes <= initial_read_buffer_bytes);
-        work_set->read_buffer_.assign(std::string_view(idle_read_buffer.data(), idle_bytes));
-        if (idle_bytes == idle_read_buffer.size()) {
-            auto prepare = [&] {
-                return work_set->read_buffer_.prepare_read();
-            };
-            auto commit = [&](std::size_t extra_bytes) noexcept {
-                work_set->read_buffer_.commit_read(extra_bytes);
-            };
-            if (!stream.is_tls()) {
-                (void)stream.drain_non_blocking_into(prepare, commit);
-            } else {
-                (void)stream.drain_buffered_into(prepare, commit);
+        scanner_entry.touch();
+#if defined(RUVIA_ENABLE_HTTP2)
+        if (!stream.is_tls() && !session.served_keepalive_request_ && listener_value.redirect() == nullptr) {
+            // Prior knowledge is decided in the landing pad before charging an
+            // HTTP/1 head window. More preface bytes cannot outgrow this pad.
+            static_assert(http2_client_preface.size() <= idle_resident_read_bytes);
+            auto probe = probe_http2_cleartext_preface(std::string_view(idle_read_buffer.data(), idle_bytes));
+            while (probe == http2_cleartext_preface_probe::need_input) {
+                scanner_entry.read_request_head(connection_scanner::phase::reading_initial);
+                const auto completion = co_await stream.read_some(std::span<char>(idle_read_buffer).subspan(idle_bytes, http2_client_preface.size() - idle_bytes));
+                if (completion.code() || completion.value() == 0) {
+                    co_return http_connection_close::abort;
+                }
+                idle_bytes += completion.value();
+                scanner_entry.touch();
+                probe = probe_http2_cleartext_preface(std::string_view(idle_read_buffer.data(), idle_bytes));
+            }
+            if (probe == http2_cleartext_preface_probe::complete_preface) {
+                co_return co_await run_http2_sans_io_session(stream.plain(), routes_, http2_sans_io_session_context(base_route_services, options_, scanner_entry), std::string_view(idle_read_buffer.data(), idle_bytes));
+            }
+            if (probe == http2_cleartext_preface_probe::drop_connection) {
+                base_route_services.set_connection_close_reason(connection_close_reason::protocol_error);
+                co_return http_connection_close::abort;
             }
         }
-        scanner_entry.touch();
-        const auto served = co_await serve_requests(session, *work_set);
-        if (const auto* close_mode = std::get_if<http_connection_close>(&served)) {
+#endif
+        auto work_set = std::make_unique<connection_work_set>(connection_buffers, options_.server_.request_target_policy_);
+        if (const auto close_mode = co_await serve_requests(session, *work_set, std::string_view(idle_read_buffer.data(), idle_bytes))) {
             co_return *close_mode;
         }
-#if defined(RUVIA_ENABLE_HTTP2)
-        if (std::get<http1_serve_handoff>(served) == http1_serve_handoff::cleartext_http2) {
-            // The session consumes the buffered input in its first feed, before
-            // it suspends, and reads into its own buffer afterwards: the HTTP/1
-            // working memory is released before entering the HTTP/2 session.
-            const std::string pending_input(work_set->read_buffer_.pending());
-            work_set.reset();
-            // The HTTP/1 request channels pointed into serve_requests' frame.
-            auto http2_services = base_route_services;
-            http2_services.bind_request_channels({});
-            co_return co_await run_http2_sans_io_session(stream.plain(), routes_, http2_sans_io_session_context(std::move(http2_services), options_, scanner_entry), pending_input);
-        }
-#endif
     }
 }
 
-// Serves the connection's requests while it has input, and returns
-// await_request once it holds no buffered bytes (run_stream then destroys the
-// work set and waits for the next request), cleartext_http2 on a complete
-// prior-knowledge preface, or how the connection closes. One frame per active
-// period: a pipelined burst stays in it.
-task<std::variant<http1_serve_handoff, http_connection_close>> worker_connections::serve_requests(http1_connection_session& session, connection_work_set& work_set) {
+// One frame per active period: a pipelined burst stays in it. With no input
+// buffered, return no close mode so run_stream releases the work set and waits.
+task<std::optional<http_connection_close>> worker_connections::serve_requests(http1_connection_session& session, connection_work_set& work_set, std::string_view initial_input) {
     auto& stream = session.stream_;
     auto& listener_value = session.listener_;
     auto& scanner_entry = session.scanner_entry_;
@@ -716,7 +689,25 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
     // The first request of an active period arrived alone; every later one was
     // already (at least partly) buffered behind its predecessor: pipelined.
     bool request_pipelined = false;
-    bool release_after_idle_request = false;
+    bool input_limited = false;
+    try {
+        read_buffer.assign_initial(initial_input);
+    } catch (const inbound_buffer_limit_error&) {
+        input_limited = true;
+    }
+    if (!input_limited && initial_input.size() == idle_resident_read_bytes) {
+        auto prepare = [&]() noexcept {
+            return read_buffer.prepare_spare();
+        };
+        auto commit = [&](std::size_t extra_bytes) noexcept {
+            read_buffer.commit_read(extra_bytes);
+        };
+        if (plain_tcp) {
+            (void)stream.drain_non_blocking_into(prepare, commit);
+        } else {
+            (void)stream.drain_buffered_into(prepare, commit);
+        }
+    }
     for (;;) {
         // Pipelined responses held back for one coalesced write. Bound to the
         // work set, which keeps any held output until it is written.
@@ -732,11 +723,9 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
             }
         } header_lifetime{parsed_value};
         http_response response;
-        // Holds the next pipelined request when a body reader over-read it into
-        // its own buffer, which dies with the route, until the read buffer is
-        // cleaned up below. Declared before request_completion, which borrows
-        // it; a suffix still in the read buffer is compacted in place instead.
-        std::string pipeline_stash;
+        const auto reject_input_limit = [] {
+            return http_request_rejection::error(make_http_protocol_error(http_request_body_failure::buffer_limit));
+        };
         http1_interim_response_sink interim_sink(stream, parsed_value.request(), response_output, scanner_entry);
         base_route_services.bind_interim_output(interim_sink.output());
         std::optional<http_request_admission> admission;
@@ -751,32 +740,13 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
         std::size_t request_head_bytes = 0;
         // Request timing starts with the request's first bytes: buffered bytes
         // are already present; an empty keepalive wait samples once bytes arrive.
-        auto request_start = (!read_buffer.empty() && options_.access_log_.callback_) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto request_start = (!read_buffer.empty() && options_.access_log_.callback_) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (;;) {
+            if (input_limited) {
+                request_rejection = reject_input_limit();
+                break;
+            }
             if (!read_buffer.empty()) {
-#if defined(RUVIA_ENABLE_HTTP2)
-                if (plain_tcp) {
-                    // The client preface must be the first bytes of the connection
-                    // (RFC 9113 section 3.4). auto_https reserves the cleartext
-                    // listener for HTTP/1 redirects, and a connection that already
-                    // completed an HTTP/1 exchange stays HTTP/1, so both refuse
-                    // prior-knowledge HTTP/2.
-                    const auto preface_probe = session.served_keepalive_request_ || redirect != nullptr ? http2_cleartext_preface_probe::http1 : probe_http2_cleartext_preface(read_buffer.pending());
-                    if (preface_probe == http2_cleartext_preface_probe::complete_preface) {
-                        co_return http1_serve_handoff::cleartext_http2;
-                    }
-                    if (preface_probe == http2_cleartext_preface_probe::drop_connection) {
-                        base_route_services.set_connection_close_reason(connection_close_reason::protocol_error);
-                        co_return http_connection_close::abort;
-                    }
-                    if (preface_probe == http2_cleartext_preface_probe::need_input) {
-                        if (!co_await read_more_cleartext_http2_preface(stream, scanner_entry, read_buffer)) {
-                            co_return http_connection_close::abort;
-                        }
-                        continue;
-                    }
-                }
-#endif
                 const auto buffer_view = read_buffer.pending();
                 const auto head = parsed_value.parse(buffer_view);
                 const bool head_ready = head.holds<decode_complete>();
@@ -866,7 +836,7 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                     }
 
                     if (resolved == nullptr || admission->endpoint() != http_request_endpoint::buffered || (has_body && !preread_known_body)) {
-                        auto outcome = co_await dispatch_http1_unbuffered_request(session, work_set, routes_value, options_, *admission, response, pipeline_stash, buffer_view, request_head_bytes, request_pipelined);
+                        auto outcome = co_await dispatch_http1_unbuffered_request(session, work_set, routes_value, options_, *admission, response, buffer_view, request_head_bytes, request_pipelined);
                         if (const auto* close_mode = std::get_if<http_connection_close>(&outcome)) {
                             co_return *close_mode;
                         }
@@ -901,9 +871,8 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
                 }
             }
 
-            // With no request bytes yet on a reused connection this read is the
-            // keepalive idle wait (idle_timeout); once any header bytes are
-            // buffered, or on the first request, request_header_timeout governs.
+            // With no bytes buffered, the outer session waits in its resident
+            // landing pad. Here a partial request is waiting for its head.
             // Either way no request is admitted yet, and a stopping worker
             // (which already closed the connection) starts no read for one.
             if (!http_server_worker_running(state_)) {
@@ -914,14 +883,14 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
             if (request_sequence.request_input_ended()) {
                 co_return http_connection_close::notify;
             }
-            const bool keepalive_idle_wait = read_buffer.empty() && session.served_keepalive_request_;
-            const auto idle_wait_started_ms = keepalive_idle_wait ? scanner_entry.last_active_ms() : std::int64_t{0};
-            if (keepalive_idle_wait) {
-                scanner_entry.begin_keepalive_head_read();
-            } else {
-                scanner_entry.read_request_head(connection_scanner::phase::reading_initial);
+            scanner_entry.read_request_head(connection_scanner::phase::reading_initial);
+            std::span<char> read_space;
+            try {
+                read_space = read_buffer.prepare_read();
+            } catch (const inbound_buffer_limit_error&) {
+                request_rejection = reject_input_limit();
+                break;
             }
-            const auto read_space = read_buffer.prepare_read();
             if (read_space.empty()) {
                 // The buffer only fills at max_http_header_bytes, where
                 // parse() has already classified and rejected the head.
@@ -939,14 +908,6 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
             }
             read_buffer.commit_read(bytes_read);
             scanner_entry.touch();
-            if (keepalive_idle_wait) {
-                if (options_.access_log_.callback_) {
-                    request_start = std::chrono::steady_clock::now();
-                }
-                if (scanner_entry.last_active_ms() - idle_wait_started_ms >= 1000) {
-                    release_after_idle_request = true;
-                }
-            }
         }
 
         if (request_rejection || !request_completion || request_completion->rejected_final_response() != nullptr) [[unlikely]] {
@@ -997,32 +958,35 @@ task<std::variant<http1_serve_handoff, http_connection_close>> worker_connection
         if (connection_plan.close_policy() == http1_close_policy::close_after_response || !http_server_worker_running(state_)) {
             co_return http_connection_close::linger;
         }
-        read_buffer.complete_request(request_completion->buffer_completion());
-        read_buffer.trim();
+        try {
+            read_buffer.complete_request(request_completion->buffer_completion());
+        } catch (const inbound_buffer_limit_error&) {
+            // The prior response was already delivered. Reject the next
+            // request rather than parsing an incomplete pipeline.
+            input_limited = true;
+        }
         // A request completed and the connection is being reused: the next
         // wait with no buffered bytes is a keepalive idle wait.
         session.served_keepalive_request_ = true;
+        if (input_limited) {
+            continue;
+        }
         if (read_buffer.empty()) {
             if (!request_sequence.request_input_ended()) {
                 const auto drained = stream.drain_buffered_into([&] {
-                    return read_buffer.prepare_read();
+                    return read_buffer.prepare_spare();
                 }, [&](std::size_t extra_bytes) noexcept {
                     read_buffer.commit_read(extra_bytes);
                 });
                 if (drained != 0) {
                     scanner_entry.touch();
-                    release_after_idle_request = false;
                     request_pipelined = false;
                     continue;
                 }
             }
-            if (release_after_idle_request) {
-                co_return http1_serve_handoff::await_request;
-            }
-            request_pipelined = false;
-            continue;
+            co_return std::nullopt;
         }
-        release_after_idle_request = false;
+        read_buffer.trim();
         request_pipelined = true;
     }
 }

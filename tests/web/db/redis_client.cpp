@@ -1797,6 +1797,9 @@ private:
             while (take_command(input, args)) {
                 commands_.push_back(args);
                 const std::string reply(next_reply < replies_.size() ? replies_[next_reply++] : std::string("-ERR unscripted\r\n"));
+                if (reply.empty()) {
+                    return;  // A scripted EOF instead of the reply.
+                }
                 asio::write(socket, asio::buffer(reply), error);
                 if (error) {
                     return;
@@ -1811,6 +1814,37 @@ private:
     asio::ip::tcp::acceptor acceptor_;
     std::thread thread_;
 };
+
+TEST(Ruvia, redis_disconnect_during_auth_is_a_connection_failure) {
+    using namespace std::chrono_literals;
+    scripted_redis_peer peer({std::string{}});
+    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    const ruvia::redis_config config{
+        .host_ = "127.0.0.1",
+        .port_ = peer.port(),
+        .password_ = "secret",
+        .tls_ = {.mode_ = ruvia::client_tls_mode::disabled},
+        .pool_size_per_worker_ = 1,
+        .connect_timeout_ = 2s,
+    };
+    ruvia::redis_client client(pool.loop(0), config);
+    const auto connect = [&]() -> ruvia::task<void> {
+        try {
+            co_await client.connect();
+            ADD_FAILURE() << "Redis connected without receiving an AUTH reply";
+        } catch (const ruvia::redis_error& error) {
+            EXPECT_TRUE(error.code() == ruvia::backend_error_code::connect_failed);
+        }
+        co_await client.shutdown();
+    };
+    pool.start();
+    pool.loop(0).submit(connect()).take_value().take_value();
+    pool.request_stop();
+    pool.join();
+    peer.join();
+    ASSERT_EQ(peer.commands().size(), 1U);
+    EXPECT_EQ(peer.commands().front().front(), "AUTH");
+}
 
 template <typename result_type, typename check_type>
 void check_redis_result_moves(const result_type& original, const result_type& seed, check_type check) {

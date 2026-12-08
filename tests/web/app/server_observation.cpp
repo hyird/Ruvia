@@ -59,11 +59,7 @@ public:
 };
 
 struct client_hello_copy final {
-    std::uint64_t connection_id_;
-    std::string local_address_;
-    std::uint16_t local_port_;
-    std::string remote_address_;
-    std::uint16_t remote_port_;
+    ruvia::connection_endpoints endpoints_;
     bool quic_;
     std::string message_;
 };
@@ -74,7 +70,7 @@ public:
     void add(const ruvia::tls_client_hello_record& hello) {
         const auto message = hello.message();
         std::lock_guard lock(mutex_);
-        client_hellos_.push_back({hello.connection_id(), std::string(hello.local().address().to_string()), hello.local().port().value(), std::string(hello.remote().address().to_string()), hello.remote().port().value(), hello.quic(), std::string(reinterpret_cast<const char*>(message.data()), message.size())});
+        client_hellos_.push_back({hello.endpoint_snapshot(), hello.quic(), std::string(reinterpret_cast<const char*>(message.data()), message.size())});
     }
 
     void add(const ruvia::http2_input_record& input) {
@@ -108,7 +104,7 @@ public:
         std::lock_guard lock(mutex_);
         std::vector<client_hello_copy> result;
         for (const auto& hello : client_hellos_) {
-            if (hello.connection_id_ == connection_id) {
+            if (hello.endpoints_.connection_id() == connection_id) {
                 result.push_back(hello);
             }
         }
@@ -347,10 +343,10 @@ TEST(Ruvia, server_observers_see_client_hellos_and_http2_input_by_connection_id)
                 EXPECT_TRUE(well_formed_client_hello(hellos[i].message_));
                 EXPECT_EQ(hellos[i].message_, exchange.client_hellos_[i]);
                 EXPECT_FALSE(hellos[i].quic_);
-                EXPECT_EQ(hellos[i].local_address_, "127.0.0.1");
-                EXPECT_EQ(hellos[i].local_port_, https_endpoint.port());
-                EXPECT_EQ(hellos[i].remote_address_, "127.0.0.1");
-                EXPECT_EQ(hellos[i].remote_port_, exchange.client_port_);
+                EXPECT_EQ(hellos[i].endpoints_.local().address().to_string(), "127.0.0.1");
+                EXPECT_EQ(hellos[i].endpoints_.local().port(), https_endpoint.port());
+                EXPECT_EQ(hellos[i].endpoints_.remote().address().to_string(), "127.0.0.1");
+                EXPECT_EQ(hellos[i].endpoints_.remote().port(), exchange.client_port_);
             }
         }
 
@@ -372,9 +368,9 @@ TEST(Ruvia, server_observers_see_client_hellos_and_http2_input_by_connection_id)
         ASSERT_EQ(hellos.size(), 1U);
         EXPECT_TRUE(hellos[0].quic_);
         EXPECT_TRUE(well_formed_client_hello(hellos[0].message_));
-        EXPECT_EQ(hellos[0].local_address_, "127.0.0.1");
-        EXPECT_EQ(hellos[0].local_port_, http3_port);
-        EXPECT_EQ(hellos[0].remote_address_, "127.0.0.1");
+        EXPECT_EQ(hellos[0].endpoints_.local().address().to_string(), "127.0.0.1");
+        EXPECT_EQ(hellos[0].endpoints_.local().port(), http3_port);
+        EXPECT_EQ(hellos[0].endpoints_.remote().address().to_string(), "127.0.0.1");
         EXPECT_FALSE(records().http3_fingerprint(quic_id).empty());
 #endif
         app.request_stop();

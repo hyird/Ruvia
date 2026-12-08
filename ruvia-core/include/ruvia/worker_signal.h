@@ -107,7 +107,7 @@ public:
 
     // A cold single-use awaiter reserves the signal until completion or destruction.
     // Creation and starting the wait both require the bound worker.
-    [[nodiscard]] wait_operation wait() & {
+    [[nodiscard]] wait_operation wait() & RUVIA_LIFETIMEBOUND {
         require_current_worker();
         return wait_operation(*this);
     }

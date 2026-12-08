@@ -348,7 +348,7 @@ public:
     }
     // One I/O task or borrowed operation ended: wake waiters, the address
     // race, and the pool once the connection holds no work.
-    void release_work(std::size_t& count) {
+    void release_work(std::size_t& count) noexcept {
         --count;
         changed_.notify();
         if (race_signal_) {
@@ -393,9 +393,7 @@ public:
         item.timer_.schedule_with_retry(pool_.worker(), item.timeout_, [&item]() noexcept {
             item.owner_.cancel(item, std::make_error_code(std::errc::timed_out));
         }, [&item](std::exception_ptr failure) noexcept {
-            item.failure_ = std::move(failure);
-            item.signal_.notify();
-            item.owner_.changed_.notify();
+            item.owner_.fail_stream(item, std::move(failure), http3_error_code::request_cancelled);
         });
     }
     static void complete_websocket_tunnel(stream& item) noexcept {
@@ -420,6 +418,9 @@ public:
         socket_.reset();
     }
     void read_progress(stream& item) {
+        if (item.response_.informational_active()) {
+            return;
+        }
         // An accepted tunnel is bounded by its own idle timeout, not read_timeout_.
         if (!item.websocket_ && item.response_.tunnel_ && item.response_.tunnel_->accepted_ && item.response_.tunnel_->config_.idle_timeout_ && !item.done_) {
             item.timer_.read_deadline_ = deadline_after(item.response_.tunnel_->config_.idle_timeout_->value());
@@ -433,7 +434,7 @@ public:
             }
             return;
         }
-        if (!item.response_.informational_active() && item.response_.effective_read_timeout_ && !item.done_ && !item.response_.data_credit_) {
+        if (item.response_.effective_read_timeout_ && !item.done_ && !item.response_.data_credit_) {
             item.timer_.read_deadline_ = deadline_after(item.response_.effective_read_timeout_->value());
             schedule(item);
         }
@@ -451,6 +452,16 @@ public:
             close(code);
         }
         wake();
+    }
+    void fail_stream(stream& item, std::exception_ptr failure, http3_error_code reset_code) noexcept {
+        item.failure_ = std::move(failure);
+        item.response_.request_informational_stop();
+        if (quic_ && item.id_) {
+            quic_->reset_stream(*item.id_, reset_code);
+            writer_.notify();
+        }
+        changed_.notify();
+        item.signal_.notify();
     }
     stream* find(http_stream_id id) noexcept {
         for (auto* item : streams_) {
@@ -472,8 +483,7 @@ public:
                 try {
                     read_progress(*item);
                 } catch (...) {
-                    item->failure_ = std::current_exception();
-                    item->signal_.notify();
+                    fail_stream(*item, std::current_exception(), http3_error_code::request_cancelled);
                 }
             }
         }
@@ -518,8 +528,8 @@ public:
         try {
             consume_stream_event(*item, value);
         } catch (...) {
-            item->failure_ = std::current_exception();
-            quic_->reset_stream(*item->id_, http3_error_code::message_error);
+            fail_stream(*item, std::current_exception(), http3_error_code::message_error);
+            return;
         }
         item->signal_.notify();
     }
@@ -530,7 +540,35 @@ public:
         const auto content_signal = value.request_content_signal();
         auto head = std::move(value).take_head();
         item.response_.retain_informational(head.status(), std::move(head).take_headers(), content_signal);
-        read_progress(item);
+        queue_multiplexed_client_informational(pool_.tasks(), item.response_, item.timer_, item.timeout_, borrowed_operations_, [this]() noexcept {
+            release_work(borrowed_operations_);
+        }, [this, id = *item.id_](http_client_response_state& response, std::exception_ptr& failure) noexcept {
+            auto* current = find(id);
+            if (current == nullptr || &current->response_ != &response) {
+                failure = {};
+                return;
+            }
+            if (current->error_ || current->failure_) {
+                failure = {};
+            } else if (!failure && !current->retry_) {
+                try {
+                    read_progress(*current);
+                } catch (...) {
+                    failure = std::current_exception();
+                }
+            }
+            if (failure) {
+                fail_stream(*current, failure, http3_error_code::request_cancelled);
+                if (auto* output = response.output()) {
+                    output->stop();
+                }
+            } else {
+                current->signal_.notify();
+            }
+        });
+        if (!item.failure_) {
+            read_progress(item);
+        }
     }
     void consume_stream_event(stream& item, http_stream_response_head_event& value) {
         if (item.retry_425_) {
@@ -579,24 +617,25 @@ public:
             read_progress(item);
             return;
         }
-        if (!response.append_received_body(bytes, pool_.config().max_response_bytes_)) {
-            throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP/3 response exceeds byte budget");
+        switch (receive_multiplexed_client_data(response, item.timer_, bytes, std::move(credit), pool_.config().max_response_bytes_)) {
+            case http_client_data_receive_status::too_large:
+                throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP/3 response exceeds byte budget");
+            case http_client_data_receive_status::progress:
+                read_progress(item);
+                break;
+            case http_client_data_receive_status::waiting_for_credit:
+                break;
         }
-        if (!response.retain_data_credit(std::move(credit))) {
-            read_progress(item);
-            return;
-        }
-        item.timer_.read_deadline_.reset();
     }
     void consume_stream_event(stream& item, const http_stream_message_end_event& value) {
         auto& response = item.response_;
-        if (const auto trailers = value.trailers(); !trailers.empty() && !item.retry_425_) {
-            retain_http_client_trailers(response, trailers);
-        }
         if (item.retry_425_) {
             item.retry_ = true;
             item.done_ = true;
         } else if (response.tunnel_ && response.tunnel_->accepted_) {
+            if (!value.trailers().empty()) {
+                retain_http_client_trailers(response, value.trailers());
+            }
             response.tunnel_->receive_ended_ = true;
             if (item.websocket_ && item.write_stopped_ && item.stop_sending_error_ == http3_error_code::no_error) {
                 complete_websocket_tunnel(item);
@@ -604,9 +643,7 @@ public:
                 item.done_ = true;
             }
         } else {
-            const bool content = response.response_body_plan_ && response.response_body_plan_->content_semantics() == http_response_content_semantics::with_content;
-            finish_http_client_response_body(response, item.timeout_, content, pool_.config().max_response_bytes_);
-            response.complete_ = true;
+            finish_multiplexed_client_body(response, value, item.timeout_, pool_.config().max_response_bytes_);
             if (response.upload_ && !response.upload_->output_.ended_ && !item.request_end_submitted_) {
                 response.upload_->output_.stop();
             }
@@ -696,43 +733,6 @@ public:
         response.http3_datagram_bytes_ += payload_bytes;
         response.body_signal_.notify();
     }
-    task<void> deliver_informational(http_stream_id id, http_client_response_state* response, operation_deadline timeout) {
-        struct callback_guard final {
-            session& owner_;
-            http_client_response_state* response_;
-            ~callback_guard() {
-                response_->release_reference();
-                owner_.release_work(owner_.borrowed_operations_);
-            }
-        } guard{*this, response};
-        std::exception_ptr failure;
-        try {
-            co_await response->dispatch_informational(timeout);
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        response->finish_informational(failure);
-        auto* item = find(id);
-        if (failure) {
-            if (item && &item->response_ == response) {
-                item->failure_ = failure;
-                cancel(*item, std::make_error_code(std::errc::operation_canceled));
-            }
-        } else if (item && &item->response_ == response) {
-            try {
-                read_progress(*item);
-            } catch (...) {
-                response->failure_ = std::current_exception();
-                item->failure_ = response->failure_;
-                cancel(*item, std::make_error_code(std::errc::operation_canceled));
-            }
-        }
-        response->head_signal_.notify();
-        response->body_signal_.notify();
-        if (item && &item->response_ == response) {
-            item->signal_.notify();
-        }
-    }
     void consume_events() {
         if (early_started_ && !early_rejected_ && quic_->early_data_rejected()) {
             early_rejected_ = true;
@@ -749,23 +749,6 @@ public:
         while (auto event = quic_->next_event()) {
             if (auto* head = event->informational_head()) {
                 consume_event(*head);
-                auto* item = find(head->stream_id());
-                if (item && !item->error_ && !item->failure_ && item->response_.informational_callback_ && !item->response_.informational_active()) {
-                    auto& response = item->response_;
-                    response.begin_informational();
-                    item->timer_.read_deadline_.reset();
-                    schedule(*item);
-                    response.retain_reference();
-                    ++borrowed_operations_;
-                    try {
-                        pool_.tasks().spawn(deliver_informational(*item->id_, &response, item->timeout_));
-                    } catch (...) {
-                        response.finish_informational(std::current_exception());
-                        --borrowed_operations_;
-                        response.release_reference();
-                        throw;
-                    }
-                }
             } else if (auto* final_head = event->response_head()) {
                 consume_event(*final_head);
             } else if (auto* data = event->data()) {
@@ -1767,6 +1750,9 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
         session& owner_;
         session::stream& item_;
         ~registration() {
+            if (item_.response_.informational_active()) {
+                item_.response_.request_informational_stop();
+            }
             item_.timer_.cancel();
             owner_.release(item_.response_);
             if (item_.id_.has_value() && !item_.done_ && owner_.quic_ && item_.response_.connection_generation_ == owner_.generation_) {
@@ -1905,7 +1891,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
                         item.done_ = true;
                     }
                 }
-                while ((!item.done_ || response.informational_active()) && !item.retry_) {
+                while (response.informational_active() || (!item.done_ && !item.retry_)) {
                     self.check(item);
                     co_await item.signal_.wait();
                 }

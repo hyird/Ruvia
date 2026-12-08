@@ -15,6 +15,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "context_response_state.h"
@@ -713,11 +714,18 @@ private:
 // The default 404 answer for a request no route matched.
 [[nodiscard]] http_response make_route_not_found_response();
 
-[[nodiscard]] task<http_response> invoke_error_handler(context& context_value, http_error_info error, http_error_handler_ref handler);
+// The framework's own answer to a failed request. Inbound transport failures
+// propagate instead; an unmapped failure is a fault for the caller to report.
+struct default_exception_response final {
+    http_response response_;
+    bool unexpected_;
+};
+[[nodiscard]] default_exception_response make_default_exception_response(const std::exception_ptr& exception);
+
+[[nodiscard]] task<http_response> invoke_error_handler(context& context_value, std::variant<http_error_info, std::exception_ptr> failure, http_error_handler_ref handler);
 
 // Web-runtime signal for an otherwise valid request whose complete
-// Content-Encoding stack cannot be decoded. router dispatch owns the 415 JSON
-// mapping and the RFC 9110 Accept-Encoding response advertisement, which names
+// Content-Encoding stack cannot be decoded. The 415 response advertises
 // what the failed read accepts: a streaming read decodes nothing.
 class unsupported_request_content_coding final : public std::exception {
 public:

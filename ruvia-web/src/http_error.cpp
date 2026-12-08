@@ -2,18 +2,22 @@
 
 #include <cstddef>
 #include <exception>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "context_access.h"
 #include "context_services.h"
+#include "rate_limit.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_response.h"
@@ -97,6 +101,60 @@ namespace {
     response.status(error.status());
     response.header("Content-Type", "application/problem+json");
     response.body(serialize_error_response(error));
+    return response;
+}
+
+struct classified_error final {
+    // Exception text and validation issues must survive a suspended on_error.
+    std::optional<http_error> owned_error_{};
+    http_error_info static_error_{};
+    std::string_view accepted_codings_{};
+    std::optional<rate_limit_decision> rate_limit_rejection_{};
+    bool unexpected_{false};
+
+    [[nodiscard]] http_error_info info() const noexcept {
+        return owned_error_ ? owned_error_->info() : static_error_;
+    }
+};
+
+[[nodiscard]] classified_error classify_exception(const std::exception_ptr& exception) {
+    if (exception == nullptr) {
+        return {.static_error_ = http_error_info({.message_ = "unhandled exception"})};
+    }
+    try {
+        std::rethrow_exception(exception);
+    } catch (const detail::inbound_transport_error&) {
+        throw;
+    } catch (const detail::unsupported_request_content_coding& error) {
+        return {.static_error_ = http_error_info({.status_ = http_unsupported_content_coding::status(), .code_ = "unsupported_content_coding", .message_ = error.what()}), .accepted_codings_ = error.accepted_codings()};
+    } catch (const detail::rate_limit_rejected& error) {
+        return {.static_error_ = detail::rate_limit_rejection_error(), .rate_limit_rejection_ = error.rejection()};
+    } catch (const http_error& error) {
+        return {.owned_error_ = error};
+    } catch (const http_protocol_error& error) {
+        return {.owned_error_ = http_error({.status_ = error.status(), .code_ = error.code(), .message_ = error.what()})};
+    } catch (const inbound_buffer_limit_error&) {
+        return {.static_error_ = http_error_info({.status_ = http_status::service_unavailable, .code_ = "inbound_buffer_limit", .message_ = "inbound buffer capacity exhausted"})};
+    } catch (const blocking_operation_rejected& error) {
+        return {.owned_error_ = http_error({.status_ = http_status::service_unavailable, .code_ = "blocking_pool_unavailable", .message_ = error.what()})};
+    } catch (...) {
+        // Unexpected exceptions may carry internal details. The caller keeps
+        // the original exception for the error handler or failure reporting.
+        return {.unexpected_ = true};
+    }
+}
+
+void apply_exception_response_metadata(http_response& response, const classified_error& error) {
+    if (!error.accepted_codings_.empty()) {
+        response.header("Accept-Encoding", error.accepted_codings_);
+    } else if (error.rate_limit_rejection_) {
+        apply_rate_limit_headers(response, *error.rate_limit_rejection_);
+    }
+}
+
+[[nodiscard]] http_response make_classified_error_response(const classified_error& error) {
+    auto response = detail::make_default_error_response(error.info());
+    apply_exception_response_metadata(response, error);
     return response;
 }
 
@@ -198,53 +256,53 @@ http_response detail::make_route_not_found_response() {
     return make_default_error_response(http_error_info({.status_ = http_status::not_found, .message_ = "route not found"}));
 }
 
-// Running the application's error handler, or the default response when there
-// is none. A handler that throws is answered with the default response too:
-// transport output stays deterministic and no exception detail reaches the
-// client.
-task<http_response> detail::invoke_error_handler(context& context_value, http_error_info error, http_error_handler_ref handler) {
+detail::default_exception_response detail::make_default_exception_response(const std::exception_ptr& exception) {
+    const auto error = classify_exception(exception);
+    return {.response_ = make_classified_error_response(error), .unexpected_ = error.unexpected_};
+}
+
+task<http_response> detail::invoke_error_handler(context& context_value, std::variant<http_error_info, std::exception_ptr> failure, http_error_handler_ref handler) {
+    http_error_info error;
+    std::optional<classified_error> initial_exception;
+    if (const auto* exception = std::get_if<std::exception_ptr>(&failure)) {
+        rethrow_if_inbound_request_cancellation(*exception, context_access::services(context_value));
+        initial_exception.emplace(classify_exception(*exception));
+        context_access::set_error(context_value, *exception);
+        if (initial_exception->unexpected_ && handler == nullptr) {
+            report_unhandled_failure("request handler", *exception);
+        }
+        error = initial_exception->info();
+    } else {
+        error = std::get<http_error_info>(failure);
+    }
     error = normalize_http_error_info(error);
 
+    http_response response;
     if (handler != nullptr) {
         try {
-            co_return co_await handler(context_value, error);
-        } catch (const detail::inbound_transport_error&) {
-            throw;
-        } catch (const http_error& nested) {
-            if (detail::context_access::output_committed(context_value)) {
-                throw;
-            }
-            co_return make_default_error_response(nested.info());
-        } catch (const http_protocol_error& nested) {
-            if (detail::context_access::output_committed(context_value)) {
-                throw;
-            }
-            co_return make_default_error_response(http_error_info({.status_ = nested.status(), .code_ = nested.code(), .message_ = nested.what()}));
-        } catch (const ruvia::inbound_buffer_limit_error&) {
-            if (detail::context_access::output_committed(context_value)) {
-                throw;
-            }
-            co_return make_default_error_response(http_error_info({.status_ = ruvia::http_status::service_unavailable, .code_ = "inbound_buffer_limit", .message_ = "inbound buffer capacity exhausted"}));
-        } catch (const blocking_operation_rejected& nested) {
-            if (detail::context_access::output_committed(context_value)) {
-                throw;
-            }
-            co_return make_default_error_response(http_error_info({.status_ = ruvia::http_status::service_unavailable, .code_ = "blocking_pool_unavailable", .message_ = nested.what()}));
+            response = co_await handler(context_value, error);
         } catch (...) {
             const auto nested = std::current_exception();
-            detail::rethrow_if_inbound_request_cancellation(nested, detail::context_access::services(context_value));
-            if (detail::context_access::output_committed(context_value)) {
+            rethrow_if_inbound_request_cancellation(nested, context_access::services(context_value));
+            if (context_access::output_committed(context_value)) {
                 throw;
             }
-            // The error handler itself threw: nothing above it observes the
-            // failure, so report it server-side, keep transport output
-            // deterministic, and avoid echoing exception detail to the client.
-            ruvia::report_unhandled_failure("error handler", nested);
-            co_return make_default_error_response(http_error_info({.status_ = ruvia::http_status::internal_server_error, .code_ = "error_handler_failed", .message_ = "error handler failed"}));
+            // Do not re-enter on_error or replace the original context
+            // exception. The fallback carries only the nested error's metadata.
+            const auto nested_error = classify_exception(nested);
+            if (!nested_error.unexpected_) {
+                co_return make_classified_error_response(nested_error);
+            }
+            report_unhandled_failure("error handler", nested);
+            co_return make_default_error_response(http_error_info({.code_ = "error_handler_failed", .message_ = "error handler failed"}));
         }
+    } else {
+        response = make_normalized_error_response(error);
     }
-
-    co_return make_normalized_error_response(error);
+    if (initial_exception) {
+        apply_exception_response_metadata(response, *initial_exception);
+    }
+    co_return response;
 }
 
 }  // namespace ruvia

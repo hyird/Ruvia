@@ -228,7 +228,7 @@ flowchart LR
 | `blocking_operation_rejected`（[ruvia-core.md](ruvia-core.md#api-blocking-pool-h)） | `503` | `blocking_pool_unavailable` | — |
 | 其他任何异常 | `500` | `internal_error` | 不回显 `what()`；`c.exception()` 保留原异常；未配置 `on_error` 时经 `report_unhandled_failure` 上报 |
 
-- **处理器自身失败**：`on_error` 处理器再抛 `http_error`、`http_protocol_error`、入站缓冲预算超限或 `blocking_operation_rejected` 时按上表状态与 `code` 写默认错误体（不上报未处理故障）；入站请求取消直接传播而不上报；抛其他异常时上报并写 `500 error_handler_failed`。
+- **处理器自身失败**：`on_error` 处理器再抛上表中的已知异常时，按同一规则写默认错误体与相应协议首部（包括 `415` 的 `Accept-Encoding` 和 `429` 的限流首部），不上报未处理故障；入站请求取消直接传播。其他异常上报并写 `500 error_handler_failed`，不递归调用处理器。
 - **已提交输出**：流式响应或协议升级一经提交，后续异常不再改写响应，连接被关闭。
 - **启动失败**：`application::run()` 把首个失败重抛给调用方（规则见 [4.1](#api-app-h)），调用方用 `exception_text()`（[7.2](#api-http-error-h)）打印。
 - **后台故障**：脱离请求的未捕获异常经 core 的 `report_unhandled_failure`（[ruvia-core.md](ruvia-core.md#api-failure-report-h)）带限流上报。
@@ -947,22 +947,24 @@ loops[0].submit(startup()).take_value().take_value();  // 仅外部控制线程�
 
 **定位要点**
 
-- **统一端点**：`connection_info`、`connection_event`、`tls_client_hello_record`、`server_connection` 都派生自 `connection_endpoints`，`connection_id()` / `local()` / `remote()` 读法一致；纯值，可平凡复制（`static_assert(std::is_trivially_copyable_v<connection_endpoints>)`）。
+- **统一端点**：`connection_info`、`connection_event`、`tls_client_hello_record`、`server_connection` 各自持有 `connection_endpoints` 值，均可直接用 `connection_id()` / `local()` / `remote()` 读取单项。四种对象不继承端点类型，不能隐式当作端点值或端点引用；需保留或传递整组端点时，显式调用 `endpoint_snapshot()`。
 - **连接 ID**：进程内跨 worker、宿主与重启唯一，退役 ID 永不复用；同一连接的请求与观察记录共享；服务中的连接永不为 0，`test_app` 请求为 0。
 - **TLS 事实**：`tls_connection_transport` 的视图借用连接的 TLS 会话，会话活过该连接服务的每个请求与回调。
 
-#### 5.2.1 `class connection_endpoints`
+#### 5.2.1 `class connection_endpoints final`
 
 | 声明 | 说明 |
 | --- | --- |
 | `constexpr connection_endpoints() noexcept = default` | 全零 |
 | `constexpr connection_endpoints(std::uint64_t id, ip_endpoint local, ip_endpoint remote) noexcept` | 构造 |
 | `constexpr std::uint64_t connection_id() const noexcept` | 连接 ID，见上 |
-| `constexpr ip_endpoint local() const noexcept` | 连接到达的服务器地址；HTTP/3 为监听 UDP socket 的绑定地址 |
-| `constexpr ip_endpoint remote() const noexcept` | socket 对端；反向代理后是代理而非调用者，调用者用 `connection_info::client()`（[`"ruvia/context.h"`](#api-context-h)） |
+| `constexpr ip_endpoint local() const noexcept` | 连接到达的服务器端点；HTTP/3 为首个数据报的目的端点，通配监听时也不是通配地址 |
+| `constexpr ip_endpoint remote() const noexcept` | 接入时的对端，或显式覆盖的源端点（例如 PROXY 协议）；HTTP 转发头不改变它，查询请求来源用 `connection_info::client()`（[`"ruvia/context.h"`](#api-context-h)） |
 | `friend constexpr bool operator==(const connection_endpoints&, const connection_endpoints&) noexcept = default` | 逐字段相等 |
 
 `ip_endpoint` 见 [`"ruvia/ip_address.h"`](ruvia-http.md#api-ip-address-h)。
+
+四种对象的 `constexpr connection_endpoints endpoint_snapshot() const noexcept` 均按值返回这三个端点事实；快照可平凡复制，不含借用数据，可在请求、连接或回调结束后保留。
 
 #### 5.2.2 `class plain_connection_transport final`
 
@@ -1008,9 +1010,9 @@ ruvia::app()
     .callbacks({.connection_ = &echo});
 ```
 
-#### 5.3.1 `class server_connection final : public connection_endpoints`
+#### 5.3.1 `class server_connection final`
 
-继承 `connection_id()`、`local()`、`remote()`（[5.2](#api-connection-transport-h)）。
+可直接读取 `connection_id()`、`local()`、`remote()`；用 `endpoint_snapshot()` 按值保留端点（[5.2](#api-connection-transport-h)）。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -1099,9 +1101,9 @@ ruvia::app().callbacks({
 | `constexpr ip_address remote_address() const noexcept` | 对端地址；连接已消失或失败发生在解析前时为空 |
 | `std::exception_ptr exception() const noexcept` | 从不为空；重抛以检查 |
 
-#### 5.4.3 `class connection_event final : public connection_endpoints`
+#### 5.4.3 `class connection_event final`
 
-继承 `connection_id()`、`local()`、`remote()`；接入时的真实传输快照，不采用转发头；可复制。
+接入时的传输事实，不采用 HTTP 转发头；事件可复制。可直接读取 `connection_id()`、`local()`、`remote()`，或调用 `endpoint_snapshot()` 按值取出端点。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -1130,9 +1132,9 @@ ruvia::app().callbacks({
 | `bytes_out_` | `std::uint64_t` | `{}` | 实际发送的传输字节 |
 | `requests_` | `std::uint64_t` | `{}` | 新请求头数，每请求一次；原始连接为 0 |
 
-#### 5.4.6 `class tls_client_hello_record final : public connection_endpoints`
+#### 5.4.6 `class tls_client_hello_record final`
 
-继承 `connection_id()`、`local()`、`remote()`。
+可直接读取 `connection_id()`、`local()`、`remote()`；`endpoint_snapshot()` 按值复制端点，可在回调结束后继续使用，不延长 `message()` 的有效期。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -1414,6 +1416,8 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 源码：[../ruvia-web/include/ruvia/http3_quic_tls.h](../ruvia-web/include/ruvia/http3_quic_tls.h)
 
 仅 `RUVIA_ENABLE_HTTP3`。经 `ngtcp2_crypto_ossl` 把 OpenSSL 接到 [`http3_quic_connection`](ruvia-http.md#api-http3-quic-connection-h)（RFC 9001），供自建 QUIC 驱动按需组合；内置 HTTP/3 监听与 HTTP 客户端走同一组函数。
+
+此头只前置声明原生 TLS 类型；自行创建或操作 `SSL_CTX` / `SSL` 的调用方须显式包含 OpenSSL 头并链接 `OpenSSL::SSL`。
 
 | 阶段 | 服务端 | 客户端 |
 | --- | --- | --- |
@@ -1772,7 +1776,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 
 #### 7.1.3 `ruvia::connection_info`
 
-`class connection_info final : public connection_endpoints`：来自服务器适配器的连接元数据（不在 HTTP 消息字节中）。继承的 `remote()`、`local()`、`connection_id()` 等见 [`connection_endpoints`](#api-connection-transport-h)。可平凡 `noexcept` 拷贝/移动；构造私有。
+`class connection_info final`：来自服务器适配器的连接元数据（不在 HTTP 消息字节中）。可直接读取 `remote()`、`local()`、`connection_id()`，或用 `endpoint_snapshot()` 取得独立的 [`connection_endpoints`](#api-connection-transport-h) 值；该快照不包含转发后的 `client()` 或借用的 TLS 信息。`connection_info` 可 `noexcept` 拷贝/移动，构造私有。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -4248,6 +4252,8 @@ co_await client.shutdown();
 
 供出站客户端（HTTP、原始 TCP、Redis、PostgreSQL / MariaDB 原生 C 驱动）共享复用的 TLS 1.2+ AEAD 协议基线、单次阻塞池凭据解析（`prepare_client_tls_config`）与原生 C 库 `SSL_CTX` 拦截校验守卫（`native_tls_context_scope`）。
 
+此头不包含 OpenSSL 头；自行创建或操作原生 `SSL_CTX` / `SSL` 的调用方须显式包含相应 OpenSSL 头并链接 `OpenSSL::SSL`。
+
 | 符号 / 声明 | 说明 |
 | --- | --- |
 | `validate_tls_record_limit`、`apply_tls_protocol_policy`、`tls_cipher_suites`、`count_tls_records` | TLS 1.2+ 套件、禁重协商与 RFC 9846 §5.5 单连接最大发出记录数约束 |
@@ -4266,12 +4272,14 @@ co_await client.shutdown();
 
 传输、读写缓冲与端点配置在所属 Worker 上使用。异步读写借用字节区（分散写也借用切片数组），调用方须保留到操作完成；未启动的任务或就绪等待物在传输析构后等待会抛 `std::logic_error`。已启动的读写和连接任务应在析构前结束；`cancel_wait()` 可唤醒已经发起的就绪等待。空读缓冲成功返回 0 字节，不表示对端 EOF；过期的 `shutdown_send` 不会发起半关闭。
 
+`client_tcp_transport::stream()` 已移除；读写、半关闭和就绪等待改用下表中的传输操作，协商结果用 `alpn()`，端点用 `local_endpoint()` / `peer_endpoint()`。不再提供 TCP 传输的 TLS 原生句柄；直接使用 `client_tcp_transport` 的下游须用新头文件重编。低层构造函数仍借用调用方已准备的 `asio::ssl::context`；自行构造该上下文的调用方须显式包含 `<asio/ssl/context.hpp>` 并链接 `OpenSSL::SSL`。只用 `http_client` 或 `tcp_client` 的调用方不需要 Asio SSL 或 OpenSSL 头，链接 `ruvia::web` 即可；其静态库仍经 CMake 在最终链接时传递 OpenSSL 依赖。
+
 | 符号 / 声明 | 说明 |
 | --- | --- |
-| `apply_tcp_socket_policies`、`class client_tls_socket final` | 应用 `TCP_NODELAY` / `SO_KEEPALIVE`，并在取消或部分写失败后追踪 TLS 记录完整性 |
+| `apply_tcp_socket_policies` | 应用 `TCP_NODELAY` / `SO_KEEPALIVE` |
 | `client_abort_reason`、`client_transport_status`、`struct client_transport_result final` | 传输完成状态（`ok` / `eof` / `aborted` / `resolve_failed` / `connect_failed` / `tls_failed` / `io_failed`）、中止原因与本次实际传输字节数；部分完成后出错或超时也保留已传输字节数 |
 | `struct client_tcp_endpoint final`、`struct client_wire_counters final`、`client_idle_transport_status` | 拨号目标描述、线上收发字节计数与空闲连接可复用性探测状态 |
-| `class client_tcp_transport final` | 单 Worker 独占传输（拒绝临时 `worker_ref&&`，不可复制或移动）：提供 `connect`、`read_some`、`write`（连续视图或 `asio::const_buffer` 切片数组）、`shutdown_send`、`abort`、`close`、`idle_status`、`wait_readable` / `cancel_wait` |
+| `class client_tcp_transport final` | 单 Worker 独占传输（拒绝临时 `worker_ref&&`，不可复制或移动）：提供 `connect`、`read_some`、`write`（连续视图或 `asio::const_buffer` 切片数组）、`shutdown_send`、`abort`、`close`、`idle_status`、`wait_readable` / `cancel_wait`、`alpn`、`local_endpoint` / `peer_endpoint` |
 
 ---
 

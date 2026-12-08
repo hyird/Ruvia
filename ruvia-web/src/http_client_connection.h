@@ -197,9 +197,6 @@ public:
 
     // http2_client_session handler.
     void on_http2_event(http2_event& event);
-    // Owns one borrowed_operations_ count and one response reference, both
-    // taken before spawn; the coroutine releases them when it ends.
-    [[nodiscard]] task<void> deliver_http2_informational(std::uint64_t request_id, http_client_response_state* state, operation_deadline timeout);
     [[nodiscard]] std::optional<timeout_duration> http2_write_timeout() const noexcept;
     void on_http2_failure(const client_transport_result& transport, std::exception_ptr failure) noexcept;
     // http2_client_session handler: request-stream capacity grew, or the last

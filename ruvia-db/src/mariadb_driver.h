@@ -28,7 +28,7 @@ namespace ruvia::detail {
 // io_error. Server error text can quote row values, so what() carries only
 // errno and SQLSTATE for it; client-library and connect text is kept.
 [[nodiscard]] db_error mariadb_error(std::string_view operation, unsigned int native_code, const char* sql_state, const char* message, backend_error_code code);
-[[nodiscard]] db_error mysql_error(const st_mysql& connection, std::string_view operation, backend_error_code code);
+[[nodiscard]] db_error mysql_error(st_mysql& connection, std::string_view operation, backend_error_code code);
 
 // A failed command after which the connection cannot carry another one: the
 // client library failed or lost the exchange, or the server ended the session

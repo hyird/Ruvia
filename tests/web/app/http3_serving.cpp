@@ -662,12 +662,20 @@ ruvia::task<void> run_negotiate_tcp_lane(ruvia::http_client_ref client) {
     }
 }
 
-ruvia::task<void> exercise_independent_informational(ruvia::event_loop loop, ruvia::http_client_ref client) {
+struct informational_callback_error final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+enum class informational_callback_outcome { success,
+    failure };
+
+ruvia::task<void> exercise_independent_informational(ruvia::event_loop loop, ruvia::http_client_ref client, informational_callback_outcome outcome) {
     bool entered = false;
     bool released = false;
-    bool completed = false;
+    bool delivered = false;
+    bool callback_failed = false;
     auto request = client.get("/connection-hints");
-    request.configure({.informational_ = [&](ruvia::http_status_code status, std::span<const ruvia::http_header> fields, ruvia::stop_token stop) -> ruvia::task<void> {
+    request.configure({.informational_ = [loop, &entered, &released, outcome](ruvia::http_status_code status, std::span<const ruvia::http_header> fields, ruvia::stop_token stop) -> ruvia::task<void> {
         EXPECT_EQ(status.value(), 103);
         entered = true;
         while (!released && !stop.stop_requested()) {
@@ -676,12 +684,19 @@ ruvia::task<void> exercise_independent_informational(ruvia::event_loop loop, ruv
         EXPECT_TRUE(std::ranges::any_of(fields, [](const ruvia::http_header& field) {
             return field.name() == "x-hint" && field.value() == "connection-controls";
         }));
+        if (outcome == informational_callback_outcome::failure) {
+            throw informational_callback_error("informational callback failed");
+        }
     }});
-    auto first = [&]() -> ruvia::task<void> {
-        auto response = co_await std::move(request).send();
-        const auto text = co_await response.collect_body();
-        EXPECT_EQ(text.text(), "hints complete");
-        completed = true;
+    auto first = [&request, &delivered, &callback_failed]() -> ruvia::task<void> {
+        try {
+            auto response = co_await std::move(request).send();
+            delivered = true;
+            const auto text = co_await response.collect_body();
+            EXPECT_EQ(text.text(), "hints complete");
+        } catch (const informational_callback_error&) {
+            callback_failed = true;
+        }
     };
     ruvia::task_scope tasks(loop.worker());
     tasks.spawn(first());
@@ -696,13 +711,14 @@ ruvia::task<void> exercise_independent_informational(ruvia::event_loop loop, ruv
         }
         auto independent = co_await client.get("/hello").send();
         (void)co_await independent.collect_body();
-        EXPECT_FALSE(completed);
+        EXPECT_FALSE(delivered);
     } catch (...) {
         failure = std::current_exception();
     }
     released = true;
     co_await tasks.join();
-    EXPECT_TRUE(completed);
+    EXPECT_EQ(delivered, outcome == informational_callback_outcome::success);
+    EXPECT_EQ(callback_failed, outcome == informational_callback_outcome::failure);
     if (failure) {
         std::rethrow_exception(failure);
     }
@@ -789,9 +805,11 @@ ruvia::task<void> exercise_connection_controls(ruvia::event_loop loop, std::uint
         (void)co_await after_rejection.collect_body();
         if (protocol != ruvia::http_client_versions{.http2_ = false}) {
             stage = "independent-informational";
-            co_await exercise_independent_informational(loop, client);
+            co_await exercise_independent_informational(loop, client, informational_callback_outcome::success);
         }
         if (protocol == ruvia::http_client_versions{.http1_ = false, .http2_ = false, .http3_ = true}) {
+            stage = "informational-callback-failure";
+            co_await exercise_independent_informational(loop, client, informational_callback_outcome::failure);
             {
                 stage = "buffered-upload-continue";
                 auto upload = co_await client.post("/echo").upload({.content_length_ = ruvia::http_content_length(4), .expectation_ = ruvia::http_client_request_expectation::continue_});

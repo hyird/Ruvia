@@ -95,7 +95,7 @@ public:
 
     class acquire_awaiter final {
     public:
-        acquire_awaiter(owner_type& owner, pool_lease_acquire_operation acquire) noexcept :
+        acquire_awaiter(owner_type& owner RUVIA_LIFETIMEBOUND, pool_lease_acquire_operation acquire) noexcept :
             owner_(owner),
             acquire_(std::move(acquire)) {}
         acquire_awaiter(const acquire_awaiter&) = delete;
@@ -179,7 +179,7 @@ public:
     // and release ends.
     class lease_guard final {
     public:
-        lease_guard(slot_pool& pool, std::size_t slot) noexcept :
+        lease_guard(slot_pool& pool RUVIA_LIFETIMEBOUND, std::size_t slot) noexcept :
             pool_(pool),
             slot_(slot) {}
         lease_guard(const lease_guard&) = delete;
@@ -199,11 +199,8 @@ public:
     // policy abort the driver connection.
     class cancellation_guard final {
     public:
-        cancellation_guard(slot_pool& pool, std::size_t slot, const stop_token& stop_token_value) :
-            registration_(pool.cancellation_target_, pool.slots_[slot].cancellation_id_, pool.next_cancellation_id(slot)) {
-            pool.reset_abort(slot);
-            registration_.arm(stop_token_value);
-        }
+        cancellation_guard(slot_pool& pool RUVIA_LIFETIMEBOUND, std::size_t slot, const stop_token& stop_token_value) :
+            cancellation_guard(pool, slot, stop_token_value, pool.next_cancellation_id(slot)) {}
         cancellation_guard(const cancellation_guard&) = delete;
         cancellation_guard& operator=(const cancellation_guard&) = delete;
         ~cancellation_guard() {
@@ -219,6 +216,12 @@ public:
         }
 
     private:
+        cancellation_guard(slot_pool& pool, std::size_t slot, const stop_token& stop_token_value, std::uint64_t id) :
+            registration_(pool.cancellation_target_, pool.slots_[slot].cancellation_id_, id) {
+            pool.reset_abort(slot);
+            registration_.arm(stop_token_value);
+        }
+
         worker_cancellation_registration<cancellation_target_type> registration_;
     };
 
@@ -345,7 +348,10 @@ private:
 
     // Packs a non-zero 48-bit monotonic generation with the 16-bit slot index
     // so cancel_operation_by_id() locates the target slot in O(1).
-    [[nodiscard]] std::uint64_t next_cancellation_id(std::size_t slot) noexcept {
+    [[nodiscard]] std::uint64_t next_cancellation_id(std::size_t slot) {
+        if (!worker_.is_current()) {
+            throw std::logic_error("slot pool cancellation must be armed on its worker");
+        }
         if (++next_cancellation_generation_ > max_cancellation_generation) {
             next_cancellation_generation_ = 1;
         }

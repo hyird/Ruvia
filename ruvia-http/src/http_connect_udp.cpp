@@ -319,7 +319,7 @@ http_connect_udp_status validate_http_connect_udp_request(const http_request& re
     if (!detail::is_valid_http_request_target_policy(target_policy)) {
         return http_connect_udp_status::invalid_request;
     }
-    if (request.target_form() == http_request_target_form::absolute && !detail::is_valid_uri_component(request.query_string(), true, true, false, target_policy)) {
+    if (request.target_form() == http_request_target_form::absolute && !detail::is_valid_uri_component(request.query_string(), detail::uri_component_kind::query_or_fragment, detail::uri_encoded_nul::allow, target_policy)) {
         return http_connect_udp_status::invalid_request;
     }
     const auto path = request.target_form() == http_request_target_form::absolute ? request.path() : request.target();

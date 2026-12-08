@@ -819,7 +819,7 @@ public:
     [[nodiscard]] context_services with_connection_lifecycle(connection_lifecycle& lifecycle) const noexcept {
         auto services = *this;
         services.connection_services_.lifecycle_ = &lifecycle;
-        services.connection_services_.info_.assign_endpoints(lifecycle.endpoints());
+        services.connection_services_.info_.assign_endpoints(lifecycle.endpoint_snapshot());
         if (lifecycle.forwarding_trust_restricted()) {
             const auto& hop = lifecycle.nearest_hop();
             services.connection_services_.peer_trusted_ = services.connection_services_.peer_trusted_ && hop.has_value() && services.trusts_peer(*hop);

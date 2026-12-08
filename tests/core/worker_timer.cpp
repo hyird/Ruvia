@@ -919,6 +919,18 @@ TEST(Ruvia, deadline_after_saturates_the_sum_not_the_positive_delay) {
     EXPECT_EQ(ruvia::deadline_after(start, duration{-1}), start);
 }
 
+TEST(Ruvia, deadline_after_rounds_unsigned_division_and_saturates_unsigned_scaling) {
+    using clock_type = std::chrono::steady_clock;
+    using duration = clock_type::duration;
+    using fine_delay = std::chrono::duration<std::uintmax_t, std::ratio_divide<clock_type::period, std::ratio<2>>>;
+    using coarse_delay = std::chrono::duration<std::uintmax_t, std::ratio_multiply<clock_type::period, std::ratio<2>>>;
+    const auto start = clock_type::time_point{};
+
+    EXPECT_EQ(ruvia::deadline_after(start, fine_delay{3}), start + duration{2});
+    EXPECT_EQ(ruvia::deadline_after(start, coarse_delay{3}), start + duration{6});
+    EXPECT_EQ(ruvia::deadline_after(start, (coarse_delay::max)()), (clock_type::time_point::max)());
+}
+
 TEST(Ruvia, timer_immediate_shutdown_works) {
     EXPECT_TRUE(timer_immediate_shutdown_works());
 }
@@ -1744,6 +1756,61 @@ TEST(Ruvia, operation_interrupt_rejects_rvalues_and_throws_off_worker_without_mu
     EXPECT_FALSE(stop.stop_requested());
     attachment.request_stop();
     context.run();
+}
+
+TEST(Ruvia, operation_interrupt_source_stays_with_its_first_worker) {
+    asio::io_context owner_context;
+    asio::io_context other_context;
+    ruvia::event_loop_attachment owner_attachment(owner_context);
+    ruvia::event_loop_attachment other_attachment(other_context);
+    const auto owner_loop = owner_attachment.loop();
+    const auto other_loop = other_attachment.loop();
+    ruvia::operation_interrupt_source source;
+    ruvia::stop_source stop;
+    struct callback_state final {
+        const ruvia::worker_ref& worker_;
+        int calls_{};
+    } called{owner_loop.worker()};
+    const auto interrupt = [](void* target) noexcept {
+        auto& state = *static_cast<callback_state*>(target);
+        EXPECT_TRUE(state.worker_.is_current());
+        ++state.calls_;
+    };
+    std::optional<ruvia::operation_interrupt> running;
+
+    asio::post(owner_context, [&] {
+        EXPECT_THROW((void)ruvia::operation_interrupt(source, owner_loop.worker(), {}, &called, nullptr, "missing callback"), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::operation_interrupt(source, owner_loop.worker(), {}, &called, interrupt, nullptr), std::invalid_argument);
+        // Even an operation with no deadline or token belongs to this worker.
+        const ruvia::operation_interrupt first(source, owner_loop.worker(), {}, &called, interrupt, "uncancellable");
+        EXPECT_FALSE(first.interrupted());
+    });
+    owner_context.poll();
+
+    asio::post(other_context, [&] {
+        EXPECT_TRUE(other_loop.worker().is_current());
+        EXPECT_THROW((void)ruvia::operation_interrupt(source, other_loop.worker(), {}, &called, interrupt, "wrong worker"), std::logic_error);
+        EXPECT_THROW((void)ruvia::operation_interrupt(source, other_loop.worker(), {.stop_token_ = stop.token()}, &called, interrupt, "wrong stop target"), std::logic_error);
+        other_attachment.request_stop();
+    });
+    other_context.run();
+
+    asio::post(owner_context, [&] {
+        running.emplace(source, owner_loop.worker(), ruvia::operation_options{.stop_token_ = stop.token()}, &called, interrupt, "stoppable");
+        EXPECT_FALSE(running->interrupted());
+    });
+    owner_context.poll();
+    ASSERT_TRUE(running.has_value());
+    stop.request_stop();
+    EXPECT_EQ(called.calls_, 0);
+    owner_context.poll();
+    EXPECT_EQ(called.calls_, 1);
+    EXPECT_EQ(running->cause(), ruvia::operation_interrupt_cause::cancelled);
+    asio::post(owner_context, [&] {
+        running.reset();
+        owner_attachment.request_stop();
+    });
+    owner_context.run();
 }
 
 ruvia::task<void> verify_sleep_rounds_up(ruvia::event_loop_attachment& attachment, const ruvia::worker_ref& worker) {

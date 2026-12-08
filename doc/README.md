@@ -19,11 +19,12 @@
 
 ### 2.1 CMake 选项与条件编译宏
 
-根 `CMakeLists.txt` 提供以下构建与功能开关：
+项目提供以下构建与功能开关：
 
 | CMake 选项 | 默认值 | 公开编译宏 | 说明 |
 | --- | --- | --- | --- |
 | `RUVIA_BUILD_CORE` | `ON` | `ASIO_STANDALONE`、`ASIO_NO_DEPRECATED`、`ASIO_DISABLE_SMALL_BLOCK_RECYCLING`、`ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING`（`ruvia::core`） | 构建 `ruvia::core` |
+| `RUVIA_CORE_USE_SYSTEM_ALLOCATOR` | `OFF` | — | 用系统分配器替代 Core 默认的 mimalloc；可由最终链接目标覆盖，见下文 |
 | `RUVIA_BUILD_HTTP` | `ON` | — | 构建 `ruvia::http` |
 | `RUVIA_BUILD_WEB` | `ON` | `OPENSSL_API_COMPAT=30000`、`OPENSSL_NO_DEPRECATED`（`ruvia::web`） | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`；零 DB/Redis 依赖与宏） |
 | `RUVIA_BUILD_DB` | `OFF` | — | 构建并安装可选 `ruvia::db`（安装 `"ruvia/entity_storage.h"` 及已启用驱动公开头）；开启任一 DB/Redis 驱动即构建此组件，不改写该缓存开关；需 `RUVIA_BUILD_WEB=ON` 且至少启用一个驱动 |
@@ -43,7 +44,7 @@
 | MSVC | `_WIN32_WINNT=0x0A00` | 以 Windows 10 API 为目标 |
 | MSVC | `/utf-8`、`/Zc:preprocessor`、`/permissive-` | 源码与执行字符集为 UTF-8；符合标准的预处理器与语言模式 |
 
-- **Asio 定义一致**：凡包含 Asio 的翻译单元都必须看到 `ruvia::core` 的四个 `ASIO_*` 定义；它们关闭 Asio 处理器小块缓存与 awaitable 帧缓存，分配复用只归 mimalloc，并禁用 Asio 弃用接口。
+- **Asio 定义一致**：凡包含 Asio 的翻译单元都必须看到 `ruvia::core` 的四个 `ASIO_*` 定义；两个分配器后端均关闭 Asio 处理器小块缓存与 awaitable 帧缓存，并禁用 Asio 弃用接口。
 
 顶层构建在未指定 `CMAKE_TOOLCHAIN_FILE` 时从环境变量 `VCPKG_ROOT` 选择 vcpkg，并加载项目 triplet、按开关选择 manifest 特性。子项目由宿主提供工具链与依赖清单。未启用功能不编译对应源码，也不安装相应公开头文件。
 
@@ -87,6 +88,14 @@ target_link_libraries(my_web_service PRIVATE ruvia::web)
 ```
 
 消费方提供与 Ruvia 匹配的依赖清单和工具链：非 Windows 为 mimalloc 启用普通 `override` 特性；Windows 使用普通 mimalloc 依赖与上述静态 CRT，不需要 overlay、对象导出或 EXE 后处理，也不覆盖宿主的标准分配接口。独立 HTTP 组件不依赖 mimalloc。`add_subdirectory` 宿主自行提供依赖清单和工具链。
+
+启用 ASan、TSan 等会拦截内存分配的 Sanitizer 时，对最终链接 Core 的目标显式选择系统分配器。普通安装包同时提供两个后端，不必为此重建 Ruvia：
+
+```cmake
+set_property(TARGET my_web_service PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
+```
+
+该属性设置在可执行文件或实际链接 Core 的动态库上，不设置在中间静态库上。进程内实际链接 Core 的目标须选择一致的分配器；该属性无法移除其他库已引入的全局分配器。CMake 不会根据编译或链接选项自动选择后端，Sanitizer 的编译和链接选项仍由下游设置。默认使用 mimalloc；构建 Ruvia 源码（包括 `add_subdirectory`）时可用 `-DRUVIA_CORE_USE_SYSTEM_ALLOCATOR=ON` 更改源码构建及其安装包的默认值。单个最终链接目标上的属性优先。安装包仍要求能找到 mimalloc 依赖，但系统分配器目标不链接它。选择系统分配器不会给预编译的 Ruvia 代码补充 Sanitizer 插桩。
 
 - **源码契约**：以 `1.3.0` 的非 `detail` 公开 API 为基准，核心设计（进程全局 `application` 单例、零开销 CRTP 混入、声明式宏注册、四库扁平 `namespace ruvia` 与 `ruvia/` 公开头目录）保持稳定。适用条件为相同平台、工具链和功能开关。
 - **CMake 接入**：`0.x` 要求主版本和次版本均相同，`1.x` 要求主版本相同。升级后须重新编译下游程序，跨版本 ABI 不在兼容承诺范围内。

@@ -23,7 +23,8 @@ namespace ruvia {
     return equals != std::string_view::npos && is_valid_http_header_name(http_trim_ows(part.substr(0, equals))) && is_http_token_or_quoted_string(http_trim_ows(part.substr(equals + 1)));
 }
 
-[[nodiscard]] inline bool http_parse_transfer_coding_syntax(borrowed_text item RUVIA_LIFETIMEBOUND, std::string_view& coding, bool& has_parameters) noexcept {
+// On success, coding borrows item. Outputs are unspecified on failure.
+[[nodiscard]] inline bool http_parse_transfer_coding_syntax(borrowed_text item, std::string_view& coding, bool& has_parameters) noexcept {
     const auto text = item.view();
     const auto first_semicolon = http_find_unquoted_delimiter(text, 0, ';');
     coding = http_trim_ows(text.substr(0, first_semicolon));
@@ -203,7 +204,8 @@ using http_transfer_coding_decode_result = decode_step<decode_need_input, decode
 // until destruction. Drain output with decode({}, scratch)
 // before requesting more input; finish_input() commits framing EOF only after
 // all input/output is drained. Each layer enforces decoded_limit independently.
-// A layer that received no coded bytes before framing EOF completes as empty.
+// A body with no coded bytes on the wire completes as empty; otherwise each
+// layer must receive coded bytes before framing EOF.
 // Data errors are typed failures because incremental drivers must retain the
 // exact wire consumption even when a layer fails. A finished or failed
 // decoder repeats its terminal result without consuming input (the caller

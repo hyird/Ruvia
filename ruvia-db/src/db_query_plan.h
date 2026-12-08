@@ -6,8 +6,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
-#include <utility>
 #include <vector>
 
 #include "ruvia/db_executor.h"
@@ -19,6 +17,8 @@
 
 namespace ruvia {
 class db_query;
+
+namespace detail {
 
 // A statement holding owning SQL and parameters so it outlives the caller's
 // arguments: a suspended query keeps borrowing its SQL and parameters long after
@@ -40,8 +40,6 @@ void validate_db_sql_text(std::string_view sql);
 // PostgreSQL NOTIFY as a pg_notify() call, so channel and payload travel as
 // bound parameters rather than as SQL text.
 [[nodiscard]] prepared_db_statement prepare_db_notify(std::string_view channel, std::string_view payload);
-
-namespace detail {
 
 class db_query_cache_state;
 

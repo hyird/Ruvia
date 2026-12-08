@@ -1261,6 +1261,8 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`，空 Pos
 
 `class db_query final : public db_query_clauses<db_query>`：同步关系查询 AST（可移植子句定义于零开销 CRTP 混入基类 `db_query_clauses<derived_type>`，与 [`pg_query`](#api-db-pg-h) 唯一共享，本头不含任何 `pg_*` 前置声明或友元）。
 
+下表的链式修改方法在左值上返回 `db_query&`，在右值上返回 `db_query&&`；返回值仍引用原对象，不延长其生命周期。
+
 | 声明 | 说明 |
 | --- | --- |
 | `db_query()` | 空查询 |
@@ -1534,6 +1536,8 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 #### 4.5.4 `pg_query`
 
 `class pg_query final : public db_query_clauses<pg_query>`：可移动、不可拷贝（用 `clone()` 显式复制），可由 `db_query` 构造并通过 `query()`（左值）或 `take_query() &&` 访问底层 `db_query`。
+
+可移植和专有子句均保持宿主的值类别：左值链可继续借用 `query()`，临时链可用 `pg_query{}.from("items").take_query()` 取出底层查询。
 
 - **CRTP 复用可移植子句**：直接公有继承 `db_query_clauses<pg_query>`，零包装暴露全部 `select` / `from` / `join` / `where` / `group_by` / `having` / `order_by` / `limit` / `offset` / `distinct` / `returning` / `insert_*` / `update` / `set` / `delete_from` / `lock` / `with` / `combine` / `cache`（另补充接受 `pg_query` 的 `from` / `join` / `insert_from` / `with` / `combine` 重载）。
 - **PostgreSQL 专有子句**：
@@ -1825,7 +1829,8 @@ auto order = employee::column<"id">().desc(ruvia::db_nulls_order::last);
 
 | 声明 | 说明 |
 | --- | --- |
-| `constexpr db_field_reference(borrowed_text alias = {}) noexcept` | 可选表别名（借用文本）；空别名时按实体表名限定 |
+| `constexpr db_field_reference() noexcept` | 无别名；按实体表名限定 |
+| `explicit constexpr db_field_reference(borrowed_text alias) noexcept` | 显式指定表别名（借用文本）；空别名时按实体表名限定 |
 | `constexpr db_field_reference(const db_field_reference&) noexcept = default` | 拷贝构造（引用只含借用别名，复制廉价） |
 | `constexpr db_field_reference(db_field_reference&&) noexcept = default` | 移动构造 |
 | `constexpr db_field_reference& operator=(const db_field_reference&) noexcept = default` | 拷贝赋值（改变的是引用对象本身，不生成 `db_assignment`） |
@@ -2088,7 +2093,7 @@ auto changed = co_await w.get_first<employee_summary>();
 | --- | --- |
 | `explicit db_values_builder(std::span<const std::string_view> columns)` | 复制列名；空列表抛 `std::invalid_argument` |
 | `explicit db_values_builder(std::initializer_list<std::string_view> columns)` | 花括号列名 |
-| `db_values_builder& row(argument_list<db_expr> values)` | 追加一行；宽度与列数不同抛 `std::invalid_argument` |
+| `db_values_builder& row(argument_list<db_expr> values) &` / `db_values_builder&& row(argument_list<db_expr> values) &&` | 追加一行；宽度与列数不同抛 `std::invalid_argument`；临时链可直接 `take_query()` 或 `take_columns()` |
 | `const db_query& query() const& noexcept` | 借出 `VALUES` 查询 |
 | `const db_query& query() const&& = delete` | 删除：临时对象借出的查询视图会悬垂 |
 | `db_query take_query() && noexcept` | 移出 `VALUES` 查询存储（左值重载 `& = delete`） |
@@ -2145,6 +2150,8 @@ auto changed = co_await w.get_first<employee_summary>();
 #### 5.3.6 `template <typename entity_type> class db_query_builder final`
 
 由 `db_repository::query_builder()` 创建。表达式、谓词与排序项中的实体表名限定会重绑定到 Builder 别名。
+
+下表的链式修改方法在左值上返回 `db_query_builder&`，在右值上返回 `db_query_builder&&`。链式调用不延长宿主的生命周期；只能从左值链借用 `query()`。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -2253,6 +2260,8 @@ auto changed = co_await w.get_first<employee_summary>();
 #### 5.3.7 `template <typename entity_type> class db_write_query_builder final`
 
 由 `update_builder` / `delete_builder` / `insert_builder` 创建。
+
+下表的链式修改方法在左值上返回 `db_write_query_builder&`，在右值上返回 `db_write_query_builder&&`；只能从左值链借用 `query()`。
 
 | 声明 | 说明 |
 | --- | --- |

@@ -3092,30 +3092,41 @@ TEST(Ruvia, db_postgresql_deferred_constraint_failure_at_sync_stays_in_its_fligh
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
 
-TEST(Ruvia, db_postgresql_stream_reports_deferred_constraint_failure_after_its_rows) {
+TEST(Ruvia, db_postgresql_stream_sql_errors_preserve_connection) {
     using namespace ruvia;
     using pipeline_test::peer_type;
-    std::vector<peer_type::postgres_reply> replies{
-        {.rows_ = {"duplicate"}, .command_ = "INSERT 0 1", .error_ = "duplicate key value violates unique constraint", .sql_state_ = "23505", .sync_fails_ = true},
-    };
-    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
-    decltype(auto) context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        auto stream = co_await executor.query_stream("INSERT INTO records (v) VALUES ('duplicate') RETURNING v");
-        const auto row = co_await stream.read();
-        EXPECT_TRUE(row && row->find("v").value_->as<std::string_view>() == "duplicate");
-        try {
-            (void)co_await stream.read();
-            ADD_FAILURE() << "stream exhausted without reporting the failed commit";
-        } catch (const db_error& error) {
-            EXPECT_TRUE(error.code() == backend_error_code::command_failed);
-            EXPECT_TRUE(error.sql_state() == "23505");
-        }
-        EXPECT_FALSE(stream.active());
-    });
+    for (const bool deferred : {false, true}) {
+        std::vector<peer_type::postgres_reply> replies{
+            {.rows_ = deferred ? std::vector<std::string>{"duplicate"} : std::vector<std::string>{}, .command_ = "INSERT 0 1", .error_ = "duplicate key value violates unique constraint", .sql_state_ = "23505", .sync_fails_ = deferred},
+            {.rows_ = {"reused"}},
+        };
+        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::move(replies));
+        decltype(auto) context = test::new_test_io_context();
+        auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
+        auto config = peer.config();
+        config.pool_size_per_worker_ = 1;
+        db_client client(attachment.loop(), config);
+        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+            const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            auto stream = co_await executor.query_stream("INSERT INTO records (v) VALUES ('duplicate') RETURNING v");
+            if (deferred) {
+                const auto row = co_await stream.read();
+                EXPECT_TRUE(row && row->find("v").value_->as<std::string_view>() == "duplicate");
+            }
+            try {
+                (void)co_await stream.read();
+                ADD_FAILURE() << "stream ended without reporting the SQL error";
+            } catch (const db_error& error) {
+                EXPECT_TRUE(error.code() == backend_error_code::command_failed);
+                EXPECT_EQ(error.sql_state(), "23505");
+            }
+            EXPECT_FALSE(stream.active());
+            pipeline_test::outcome result;
+            co_await pipeline_test::query(executor, "SELECT v FROM records", result);
+            EXPECT_EQ(result.value_, "reused");
+        });
+        EXPECT_EQ(peer.startups(), std::size_t{1});
+    }
 }
 
 // A pending statement whose caller stops it, or whose timeout passes, leaves

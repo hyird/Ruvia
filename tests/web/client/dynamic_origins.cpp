@@ -2247,6 +2247,8 @@ ruvia::task<void> run_scatter_gather_write_test(ruvia::event_loop_attachment& at
         .tcp_ = {},
     };
     ruvia::client_tcp_transport transport(io, tls_context, loop.worker(), endpoint, counters);
+    const auto unconnected = co_await transport.wait_readable();
+    EXPECT_EQ(unconnected.code(), std::errc::not_connected);
     const auto deadline = ruvia::operation_deadline(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     const auto connect_result = co_await transport.connect(deadline);
     EXPECT_TRUE(connect_result.ok());

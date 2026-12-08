@@ -111,11 +111,11 @@ public:
         return size_ == 0;
     }
     [[nodiscard]] std::span<const std::byte> bytes() const& noexcept RUVIA_LIFETIMEBOUND {
-        return {data_.get(), size_};
+        return std::as_bytes(std::span<const char>(data_.get(), size_));
     }
     std::span<const std::byte> bytes() const&& = delete;
     [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND {
-        return {reinterpret_cast<const char*>(data_.get()), size_};
+        return {data_.get(), size_};
     }
     std::string_view text() const&& = delete;
 
@@ -127,7 +127,7 @@ private:
     void release() noexcept;
 
     std::shared_ptr<detail::http_client_result_budget_domain> budget_domain_{};
-    std::unique_ptr<std::byte[]> data_{};
+    std::unique_ptr<char[]> data_{};
     std::size_t size_{0};
 };
 

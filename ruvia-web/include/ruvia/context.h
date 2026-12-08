@@ -94,8 +94,21 @@ class context_services;
 // Runtime connection metadata associated with a Web request. This information
 // comes from the server adapter rather than from the HTTP message bytes, so it
 // intentionally lives outside http_request and context_request.
-class connection_info final : public connection_endpoints {
+class connection_info final {
 public:
+    [[nodiscard]] constexpr std::uint64_t connection_id() const noexcept {
+        return endpoints_.connection_id();
+    }
+    [[nodiscard]] constexpr ip_endpoint local() const noexcept {
+        return endpoints_.local();
+    }
+    [[nodiscard]] constexpr ip_endpoint remote() const noexcept {
+        return endpoints_.remote();
+    }
+    [[nodiscard]] constexpr connection_endpoints endpoint_snapshot() const noexcept {
+        return endpoints_;
+    }
+
     // Who the request is from. Equal to remote() unless the peer is a configured
     // trusted proxy AND it sent a forwarding header, in which case it is what
     // that header names. Never derived from an untrusted peer's headers: those
@@ -139,7 +152,7 @@ private:
     using transport_type = std::variant<plain_connection_transport, tls_connection_transport>;
 
     connection_info(const connection_endpoints& endpoints, std::string_view remote_text, transport_type transport, http_scheme scheme) noexcept :
-        connection_endpoints(endpoints),
+        endpoints_(endpoints),
         remote_text_(remote_text),
         client_(endpoints.remote()),
         transport_(transport),
@@ -166,12 +179,13 @@ private:
     // The transport's own facts replace the provisional ones; a forwarded
     // client stays.
     constexpr void assign_endpoints(const connection_endpoints& endpoints) noexcept {
-        static_cast<connection_endpoints&>(*this) = endpoints;
+        endpoints_ = endpoints;
         if (!via_trusted_proxy_) {
             client_ = remote();
         }
     }
 
+    connection_endpoints endpoints_;
     std::string_view remote_text_;
     ip_endpoint client_;
     transport_type transport_;

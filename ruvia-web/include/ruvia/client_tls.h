@@ -34,7 +34,7 @@ struct x509_store_st;
 namespace ruvia {
 
 namespace detail {
-void register_tls_policy_indexes();
+[[nodiscard]] int tls_context_policy_index();
 }  // namespace detail
 
 // The protocol policy of every client and server TLS context. Startup only.
@@ -53,6 +53,7 @@ void count_tls_records(int writing, int version, int content_type, const void* b
 // Enforces Ruvia's TLS security baseline (TLS 1.2+ AEAD ciphers, no renegotiation,
 // outgoing record limit, and strict SAN host/IP verification) on SSL_CTX instances
 // created synchronously inside native C libraries (such as libpq or libmariadb).
+// A nonempty host must remain unchanged for the duration of the scope.
 class native_tls_context_scope final {
 public:
     native_tls_context_scope(borrowed_text host, std::uint64_t record_limit);
@@ -62,7 +63,7 @@ public:
     void rethrow_failure() const;
 
 private:
-    friend void detail::register_tls_policy_indexes();
+    friend int detail::tls_context_policy_index();
     static void new_context(void* parent, void*, crypto_ex_data_st*, int index, long, void*) noexcept;
     static thread_local native_tls_context_scope* current_;
     std::string_view host_;

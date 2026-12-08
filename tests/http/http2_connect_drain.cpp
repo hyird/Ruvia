@@ -23,6 +23,7 @@
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
 #include "ruvia/http_response.h"
+#include "ruvia/websocket_client_handshake.h"
 
 namespace {
 
@@ -151,6 +152,18 @@ ruvia::http2_connection started_server() {
     auto server = ruvia::http2_connection::server({});
     (void)ruvia::test::drain_output(server);
     return server;
+}
+
+ruvia::http2_connection websocket_client_connection() {
+    auto client = ruvia::http2_connection::client({});
+    std::string settings;
+    append_frame(settings, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x08\x00\x00\x00\x01", 6));
+    if (client.feed(settings) != ruvia::http2_feed_status::accepted) {
+        throw std::logic_error("client rejected SETTINGS_ENABLE_CONNECT_PROTOCOL");
+    }
+    while (client.next_event()) {
+    }
+    return client;
 }
 
 }  // namespace
@@ -2563,4 +2576,71 @@ TEST(Ruvia, http2_server_rejects_extended_connect_when_enable_connect_protocol_i
     EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
     EXPECT_FALSE(take_request_head(server).has_value());
     EXPECT_TRUE(server.stream_aborted(1));
+}
+
+TEST(Ruvia, websocket_h2_client_negotiation_ignores_rfc6455_key_exchange_fields) {
+    // RFC 8441 section 5: :protocol supersedes the RFC 6455 key exchange.
+    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::string_view>, 2>{{
+             {"sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="},
+             {"sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="},
+         }}) {
+        SCOPED_TRACE(name);
+        auto client = websocket_client_connection();
+        ruvia::websocket_client_negotiation negotiation({});
+        const std::array<ruvia::http_header_view, 1> headers{{{"x-trace", "borrowed"}}};
+        const auto submitted = client.submit_websocket_request_head(negotiation, "https", "example.test", "/ws", headers);
+        ASSERT_TRUE(submitted.has_value());
+
+        std::string block;
+        ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+        ruvia::hpack_encoder::encode_header(block, name, value);
+        std::string wire;
+        append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, *submitted, block);
+        ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
+        const auto event = client.next_event();
+        ASSERT_TRUE(event && event->response_head());
+        EXPECT_TRUE(ruvia::validate_extended_connect_websocket_client_response(negotiation, event->response_head()->head(), true).has_value());
+    }
+}
+
+// RFC 8441 section 5: END_STREAM after the 2xx is the server's orderly tunnel
+// close; only END_STREAM on the response HEADERS leaves no WebSocket stream.
+TEST(Ruvia, websocket_h2_client_response_head_reports_end_stream_only_from_headers) {
+    for (const bool end_on_headers : {false, true}) {
+        SCOPED_TRACE(end_on_headers);
+        auto client = websocket_client_connection();
+        ruvia::websocket_client_negotiation negotiation({});
+        const auto submitted = client.submit_websocket_request_head(negotiation, "https", "example.test", "/ws");
+        ASSERT_TRUE(submitted.has_value());
+        const auto stream_id = *submitted;
+
+        std::string block;
+        ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+        std::string wire;
+        append_frame(wire, ruvia::http2_frame_type::headers, end_on_headers ? end_headers_flag | end_stream_flag : end_headers_flag, stream_id, block);
+        if (!end_on_headers) {
+            // The server's Close frame (1000, "bye") with END_STREAM.
+            append_frame(wire, ruvia::http2_frame_type::data, end_stream_flag, stream_id,
+                std::string_view("\x88\x05\x03\xe8"
+                                 "bye",
+                    7));
+        }
+        ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
+        const auto event = client.next_event();
+        ASSERT_TRUE(event && event->response_head());
+        const auto& head = *event->response_head();
+        EXPECT_EQ(head.stream_ended(), end_on_headers);
+        const auto negotiated = ruvia::validate_extended_connect_websocket_client_response(negotiation, head.head(), !head.stream_ended());
+        if (end_on_headers) {
+            ASSERT_FALSE(negotiated.has_value());
+            EXPECT_EQ(negotiated.error(), ruvia::websocket_client_handshake_error::stream_closed);
+        } else {
+            EXPECT_TRUE(negotiated.has_value());
+            const auto data = client.next_event();
+            ASSERT_TRUE(data && data->data());
+            EXPECT_EQ(data->data()->kind(), ruvia::http_stream_data_kind::tunnel);
+            const auto end = client.next_event();
+            EXPECT_TRUE(end && end->tunnel_end());
+        }
+    }
 }

@@ -29,7 +29,6 @@
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/suspend_race.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_connection.h"
@@ -39,6 +38,7 @@
 #include "ruvia/worker_timer.h"
 #include "server_options.h"
 #include "transport_stream_end.h"
+#include "worker_io_completion.h"
 
 namespace ruvia::detail {
 namespace {
@@ -154,8 +154,7 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-        continuation_ = continuation;
-        initiate_(context_, duplex_io_completion{this, &complete});
+        initiate_(context_, state_.callback());
         return state_.suspend(continuation);
     }
 
@@ -164,18 +163,9 @@ public:
     }
 
 private:
-    static void complete(void* raw, std::error_code ec, std::size_t bytes) {
-        auto* self = static_cast<duplex_asio_awaiter*>(raw);
-        const auto continuation = self->continuation_;
-        if (self->state_.complete(asio_completion<std::size_t>(ec, bytes))) {
-            continuation.resume();
-        }
-    }
-
     void* context_;
     initiate_type initiate_;
-    std::coroutine_handle<> continuation_{};
-    suspend_race_state<asio_completion<std::size_t>> state_;
+    worker_io_completion state_;
 };
 
 // Half of the shortest configured timeout, at most one second: a session

@@ -204,8 +204,10 @@ TEST(RuviaHttpPrimitives, websocket_frame_codec_and_accept_key) {
     std::array<std::byte, ruvia::websocket_max_frame_header_bytes> header{};
     const std::string payload_text = "hello-masked-websocket-frame-payload-exceeding-16-bytes!";
     const std::array<std::byte, 4> mask_key{std::byte{0x12}, std::byte{0x34}, std::byte{0x56}, std::byte{0x78}};
-    const auto header_len = ruvia::encode_websocket_frame_header(header, static_cast<std::uint8_t>(ruvia::websocket_frame_kind::text), true, payload_text.size(), false, true);
+    const auto header_len = ruvia::encode_websocket_frame_header(header, static_cast<std::uint8_t>(ruvia::websocket_frame_kind::text), payload_text.size(), {.final_ = true, .rsv1_ = false, .masking_ = ruvia::websocket_frame_masking::masked});
     ASSERT_EQ(header_len, std::size_t{2});
+    EXPECT_EQ(header[0], std::byte{0x81});
+    EXPECT_EQ(header[1], static_cast<std::byte>(0x80U | payload_text.size()));
 
     std::vector<std::byte> masked_payload(ruvia::as_bytes(payload_text).begin(), ruvia::as_bytes(payload_text).end());
     ruvia::mask_websocket_payload(masked_payload, mask_key);
@@ -216,7 +218,7 @@ TEST(RuviaHttpPrimitives, websocket_frame_codec_and_accept_key) {
     wire.append(ruvia::byte_view(masked_payload));
 
     std::size_t pending_consume = 0;
-    const auto parsed = ruvia::websocket_try_read_frame(wire, pending_consume, ruvia::protocol_byte_limit::limited(1024), false, true);
+    const auto parsed = ruvia::websocket_try_read_frame(wire, pending_consume, ruvia::protocol_byte_limit::limited(1024), {.permessage_deflate_ = false, .masking_ = ruvia::websocket_frame_masking::masked});
     ASSERT_NE(parsed.frame(), nullptr);
     EXPECT_EQ(parsed.frame()->kind(), ruvia::websocket_frame_kind::text);
     EXPECT_TRUE(parsed.frame()->final());

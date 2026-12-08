@@ -879,7 +879,8 @@ void append_civil_date(std::string& out, civil_date ymd);
 template <typename duration_type>
 [[nodiscard]] std::optional<std::chrono::sys_time<duration_type>> try_parse_rfc3339(std::string_view text) noexcept {
     const auto parsed = parse_rfc3339_utc(text);
-    if (!parsed.has_value()) {
+    // Model timestamps must be representable after conversion to UTC.
+    if (!parsed || !try_rfc3339_microseconds(*parsed)) {
         return std::nullopt;
     }
     return std::chrono::floor<duration_type>(*parsed);

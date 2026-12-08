@@ -618,8 +618,13 @@ bool http_client_pool::close_connection(std::uint64_t id) noexcept {
 }
 
 http_client_pool::~http_client_pool() {
-    close_now();
-    worker_limits_->leave(*this);
+    // Cold construction publishes no response or worker-local connection
+    // work. A joined pool has already retired both. Only an active pool
+    // needs the worker-affine shutdown path.
+    if (response_memory_ && response_memory_->active()) {
+        close_now();
+        worker_limits_->leave(*this);
+    }
     cancellation_target_->detach(*this);
 }
 
@@ -871,17 +876,16 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
         }
     } catch (...) {
         auto failure = std::current_exception();
-        {
+        try {
+            throw;
+        } catch (const http_client_error& error) {
             try {
-                std::rethrow_exception(failure);
-            } catch (const http_client_error& error) {
-                try {
-                    throw http_client_error(error.code(), error.what(), error.status(), state_value->connection_info_.id_ != 0 ? &state_value->connection_info_ : nullptr, state_value->request_written_);
-                } catch (...) {
-                    failure = std::current_exception();
-                }
+                failure = std::make_exception_ptr(http_client_error(error.code(), error.what(), error.status(), state_value->connection_info_.id_ != 0 ? &state_value->connection_info_ : nullptr, state_value->request_written_));
             } catch (...) {
+                failure = std::current_exception();
             }
+        } catch (...) {
+            // Other exception types are already captured unchanged.
         }
         if (state_value->complete_ && state_value->upload_ && !state_value->failure_) {
             if (!state_value->upload_->failure_) {

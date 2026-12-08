@@ -12,27 +12,7 @@
 
 #include "ruvia/operation_scope.h"
 #include "ruvia/worker_runtime.h"
-
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || defined(__SANITIZE_HWADDRESS__)
-#define RUVIA_SANITIZER_ALLOCATOR 1
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(hwaddress_sanitizer)
-#define RUVIA_SANITIZER_ALLOCATOR 1
-#else
-#define RUVIA_SANITIZER_ALLOCATOR 0
-#endif
-#else
-#define RUVIA_SANITIZER_ALLOCATOR 0
-#endif
-
-#if RUVIA_SANITIZER_ALLOCATOR
-#include <cstdlib>
-#if defined(_WIN32)
-#include <malloc.h>
-#endif
-#else
-#include <mimalloc.h>
-#endif
+#include "task_allocator.h"
 
 namespace ruvia {
 
@@ -44,51 +24,6 @@ thread_local void* g_pending_frame_allocation = nullptr;
 
 [[nodiscard]] detail::task_frame_header* prefix_of_allocation(void* frame) noexcept {
     return std::launder(reinterpret_cast<detail::task_frame_header*>(static_cast<std::byte*>(frame) - sizeof(detail::task_frame_header)));
-}
-
-[[nodiscard]] void* allocate_mimalloc(std::size_t bytes_value, std::size_t alignment) {
-#if RUVIA_SANITIZER_ALLOCATOR
-    const std::size_t size = bytes_value == 0 ? 1 : bytes_value;
-#if defined(_WIN32)
-    if (void* block = _aligned_malloc(size, (std::max)(alignment, alignof(void*)))) {
-        return block;
-    }
-#else
-    void* block = nullptr;
-    if (::posix_memalign(&block, (std::max)(alignment, alignof(void*)), size) == 0 && block != nullptr) {
-        return block;
-    }
-#endif
-#else
-    if (void* block = mi_malloc_aligned(bytes_value, alignment)) {
-        return block;
-    }
-#endif
-    throw std::bad_alloc();
-}
-
-[[nodiscard]] void* allocate_default_mimalloc(std::size_t bytes_value) {
-#if RUVIA_SANITIZER_ALLOCATOR
-    return allocate_mimalloc(bytes_value, alignof(std::max_align_t));
-#else
-    static_assert(alignof(std::max_align_t) <= 16);
-    if (void* block = mi_malloc(bytes_value)) {
-        return block;
-    }
-    throw std::bad_alloc();
-#endif
-}
-
-void free_mimalloc(void* block) noexcept {
-#if RUVIA_SANITIZER_ALLOCATOR
-#if defined(_WIN32)
-    _aligned_free(block);
-#else
-    std::free(block);
-#endif
-#else
-    mi_free(block);
-#endif
 }
 
 }  // namespace
@@ -105,7 +40,7 @@ void* task_frame_allocate_with_header(std::size_t bytes_value, std::size_t align
         throw std::bad_alloc();
     }
     const std::size_t total_bytes = prefix_offset + bytes_value;
-    void* raw_block = effective_align > alignof(std::max_align_t) ? allocate_mimalloc(total_bytes, effective_align) : allocate_default_mimalloc(total_bytes);
+    void* raw_block = allocate_task_storage(total_bytes, effective_align);
     auto* bytes = ::new (raw_block) std::byte[total_bytes];
     auto* frame_bytes = bytes + prefix_offset;
     auto* header_bytes = frame_bytes - sizeof(task_frame_header);
@@ -125,7 +60,7 @@ task_frame_header* acquire_task_frame_header(void* coroutine_address) {
     // No matching allocation (e.g. the compiler embedded this frame). Never
     // look behind an opaque coroutine address. This block belongs solely to
     // the task; it can survive frame destruction, with no operator delete hook.
-    auto* block = allocate_default_mimalloc(sizeof(task_frame_header));
+    auto* block = allocate_task_storage(sizeof(task_frame_header), alignof(std::max_align_t));
     auto* header = ::new (block) task_frame_header(block);
     header->coroutine_address_ = coroutine_address;
     return header;
@@ -147,7 +82,7 @@ void task_frame_header::dec_ref() noexcept {
     if (--refs_ == 0) {
         void* raw_block = allocation_;
         this->~task_frame_header();
-        free_mimalloc(raw_block);
+        free_task_storage(raw_block);
     }
 }
 
@@ -199,11 +134,7 @@ void task_frame_header::retire_owner() noexcept {
 }  // namespace detail
 
 void collect_thread_heap() noexcept {
-#if !RUVIA_SANITIZER_ALLOCATOR
-    // mi_collect() serves the calling thread's heap; forcing also purges the
-    // shared arenas.
-    mi_collect(true);
-#endif
+    detail::collect_task_allocator();
 }
 
 }  // namespace ruvia

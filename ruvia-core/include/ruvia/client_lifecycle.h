@@ -70,19 +70,15 @@ public:
     }
 
     void bind_stop() {
+        std::shared_ptr<owner_type> state;
         try {
-            std::weak_ptr<owner_type> weak = owner_.shared_from_this();
+            state = owner_.shared_from_this();
+            std::weak_ptr<owner_type> weak = state;
             stop_registration_ = loop_.on_stop([weak = std::move(weak)]() -> task<void> {
                 return shutdown_if_alive(weak);
             });
         } catch (...) {
-            owner_.backend().close_now();
-            // No client or stop callback has been published yet.
-            if (close_started_ || close_complete_) {
-                std::terminate();
-            }
-            close_complete_ = true;
-            phase_.store(client_phase::closed, std::memory_order_release);
+            rollback_unpublished(std::move(state));
             throw;
         }
     }
@@ -153,6 +149,41 @@ private:
         }
     }
 
+    void rollback_unpublished(std::shared_ptr<owner_type> state) noexcept {
+        // Registration failed before anyone could start backend work or obtain a
+        // capability. There is nothing asynchronous to join.
+        (void)begin_close();
+        stop_.request_stop();
+        if (worker_.is_current()) {
+            close_unpublished_on_worker();
+            return;
+        }
+        if (state) {
+            try {
+                if (loop_.defer_cleanup([state] {
+                    state->lifecycle_.close_unpublished_on_worker();
+                })) {
+                    return;
+                }
+            } catch (...) {
+                report_unhandled_failure("client stop registration rollback", std::current_exception());
+            }
+        }
+        // No worker can take this cleanup. The still-cold backend is destroyed
+        // with its unpublished owner; do not invoke its worker-affine API here.
+        finish_unpublished_close();
+    }
+
+    void close_unpublished_on_worker() noexcept {
+        owner_.backend().close_now();
+        finish_unpublished_close();
+    }
+
+    void finish_unpublished_close() noexcept {
+        operations_.close();
+        publish_closed();
+    }
+
     // This startup frame retains the client until completion.
     task<void> connect_on_worker([[maybe_unused]] std::shared_ptr<owner_type> owner_lifetime, operation_options options) {
         require_current(" must connect on its bound event loop");
@@ -163,9 +194,9 @@ private:
             }
             throw std::logic_error(message(" can only connect once"));
         }
-        // Only the startup lease holder may tear down a failed connection.
+        std::exception_ptr failure;
+        connecting_ = true;
         try {
-            connecting_ = true;
             if (stop_.stop_requested() || !worker_.accepting()) {
                 throw std::runtime_error(message(" closed before connecting"));
             }
@@ -176,18 +207,20 @@ private:
             if (!phase_.compare_exchange_strong(expected, client_phase::connected, std::memory_order_acq_rel, std::memory_order_acquire)) {
                 throw std::runtime_error(message(" stopped while connecting"));
             }
-            connecting_ = false;
-            close_signal_.notify();
         } catch (...) {
-            owner_.backend().close_now();
-            stop_.request_stop();
-            connecting_ = false;
-            if (!close_started_ && !close_complete_) {
-                close_complete_ = true;
-                phase_.store(client_phase::closed, std::memory_order_release);
+            failure = std::current_exception();
+        }
+        connecting_ = false;
+        close_signal_.notify();
+        if (failure) {
+            // We may beat a foreign request_close()'s deferred callback even
+            // if it already claimed the closing phase. Join the same close in
+            // either order and preserve the startup error.
+            start_close();
+            while (!close_complete_) {
+                co_await close_signal_.wait();
             }
-            close_signal_.notify();
-            throw;
+            std::rethrow_exception(failure);
         }
     }
 
@@ -245,13 +278,13 @@ private:
             std::terminate();
         }
         (void)begin_close();
-        stop_.request_stop();
-        static_assert(noexcept(owner_.backend().close_now()));
-        owner_.backend().close_now();
         if (close_started_ || close_complete_) {
             return;
         }
         close_started_ = true;
+        stop_.request_stop();
+        static_assert(noexcept(owner_.backend().close_now()));
+        owner_.backend().close_now();
         try {
             ruvia::async_start(close_on_worker(), asio::bind_executor(asio_executor(loop_), [state = owner_.shared_from_this()](std::exception_ptr failure) {
                 state->lifecycle_.finish_close(std::move(failure));
@@ -294,12 +327,16 @@ private:
             std::terminate();
         }
         close_failure_ = std::move(failure);
-        close_complete_ = true;
-        phase_.store(client_phase::closed, std::memory_order_release);
+        publish_closed();
         close_signal_.notify();
         if (close_failure_ && caller_close_waiters_ == 0) {
             loop_.report_failure(close_failure_);
         }
+    }
+
+    void publish_closed() noexcept {
+        close_complete_ = true;
+        phase_.store(client_phase::closed, std::memory_order_release);
     }
 
     owner_type& owner_;

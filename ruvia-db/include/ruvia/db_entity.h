@@ -678,7 +678,8 @@ class db_field_reference final {
     static constexpr bool is_numeric = detail::is_numeric_db_column<column_type>();
 
 public:
-    constexpr db_field_reference(borrowed_text alias = {}) noexcept :
+    constexpr db_field_reference() noexcept = default;
+    explicit constexpr db_field_reference(borrowed_text alias) noexcept :
         alias_(alias) {}
     constexpr db_field_reference(const db_field_reference&) noexcept = default;
     constexpr db_field_reference(db_field_reference&&) noexcept = default;

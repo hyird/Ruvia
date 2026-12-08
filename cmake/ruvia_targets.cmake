@@ -54,7 +54,7 @@ endfunction()
 
 function(ruvia_install_component target component)
     install(
-        TARGETS ${target}
+        TARGETS ${target} ${ARGN}
         EXPORT ruvia_${component}_targets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT ${component}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT ${component} NAMELINK_COMPONENT ${component}

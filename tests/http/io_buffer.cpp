@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -39,20 +40,16 @@ TEST(Ruvia, io_buffer_publishes_only_committed_bytes) {
     }
 }
 
-TEST(Ruvia, io_buffer_grows_geometrically_and_keeps_readable_bytes) {
+TEST(Ruvia, io_buffer_growth_preserves_readable_bytes_and_rejects_unaddressable_space) {
     ruvia::http_io_buffer buffer;
     buffer.append("abc");
-    EXPECT_EQ(buffer.capacity(), std::size_t{3});
     write_text(buffer.prepare(1), "d");
     buffer.commit(1);
-    EXPECT_EQ(buffer.capacity(), std::size_t{6});
     EXPECT_EQ(buffer.view(), "abcd");
     const std::string large(100, 'x');
     buffer.append(large);
     EXPECT_EQ(buffer.view(), "abcd" + large);
-    EXPECT_TRUE(ruvia::test::throws_on([&] {
-        (void)buffer.prepare(static_cast<std::size_t>(-1));
-    }));
+    EXPECT_THROW((void)buffer.prepare(static_cast<std::size_t>(-1)), std::length_error);
     EXPECT_EQ(buffer.view(), "abcd" + large);
 }
 

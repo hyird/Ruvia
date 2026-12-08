@@ -39,7 +39,7 @@ public:
     csrf_middleware(csrf_middleware&&) = delete;
     csrf_middleware& operator=(csrf_middleware&&) = delete;
 
-    task<void> invoke(context& c, next& next);
+    [[nodiscard]] task<void> invoke(context& c, next& next);
 
 private:
     [[nodiscard]] static const csrf_config& validate(const csrf_config& source);
@@ -99,7 +99,7 @@ public:
     security_headers_middleware(security_headers_middleware&&) = delete;
     security_headers_middleware& operator=(security_headers_middleware&&) = delete;
 
-    task<void> invoke(context& context, next& next);
+    [[nodiscard]] task<void> invoke(context& context, next& next);
 
 private:
     bool emit_content_type_options_{true};

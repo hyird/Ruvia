@@ -26,7 +26,7 @@ class http1_request_content_writer;
 
 namespace ruvia::detail {
 
-class tls_tunnel_output;
+class client_tcp_tunnel;
 
 // One serialized HTTP/1 exchange on a connected http_client_connection: the
 // request head and content, a full-duplex streaming upload, the response head,
@@ -49,7 +49,7 @@ private:
     // Waits until the consumer releases pending and borrowed response bytes.
     [[nodiscard]] task<void> wait_for_body_space(http_client_response_state& state_value, const operation_deadline& timeout);
     void expire_tunnel() noexcept;
-    [[nodiscard]] task<void> write_tunnel_output(http_client_output_queue& output, const operation_deadline& timeout, tls_tunnel_output* tls, std::exception_ptr& failure);
+    [[nodiscard]] task<void> write_tunnel_output(http_client_output_queue& output, const operation_deadline& timeout, client_tcp_tunnel& tunnel, std::exception_ptr& failure);
     [[nodiscard]] task<void> run_tunnel(http_client_response_state& state_value, const operation_deadline& timeout, bool websocket);
     [[nodiscard]] task<void> write_immediate(std::span<const asio::const_buffer> parts, const operation_deadline& timeout, http1_client_response_parser& parser, bool& completed, std::exception_ptr& failure);
     [[nodiscard]] task<void> write_upload(http_client_response_state& state_value, const operation_deadline& timeout, http1_request_content_writer writer, http1_client_response_parser& parser, std::exception_ptr& failure);

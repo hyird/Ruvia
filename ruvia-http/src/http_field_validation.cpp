@@ -49,9 +49,9 @@ template <typename forbidden_name_type>
 }
 
 // Host is a once-only field (RFC 9112 section 3.2) without a cached singleton
-// bit; its kind index is below 32 like every singleton kind.
+// bit; use the same slot mapping as cached singleton fields.
 [[nodiscard]] constexpr std::uint32_t once_only_bit(http_field_kind kind) noexcept {
-    return kind == http_field_kind::host ? 1U << static_cast<std::uint32_t>(kind) : singleton_request_header_bit(kind);
+    return kind == http_field_kind::host ? http_field_kind_known_bit(kind) : singleton_request_header_bit(kind);
 }
 
 // RFC 9110 section 5.6.6 parameter: no whitespace around '='.

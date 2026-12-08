@@ -255,8 +255,8 @@ TEST(Ruvia, independent_group_adopts_connected_sockets_on_the_explicit_worker) {
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
     const auto port = acceptor.local_endpoint().port();
     ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-    runtime.loops_[0].submit(group.add_connection_service(runtime.loops_[0].worker(), plain(port))).take_value().take_value();
     runtime.loops_[0].submit(group.start(runtime.loops_[0].worker())).take_value().take_value();
+    runtime.loops_[0].submit(group.add_connection_service(runtime.loops_[0].worker(), plain(port))).take_value().take_value();
     for (std::size_t index = 0; index != group.worker_count(); ++index) {
         asio::ip::tcp::socket peer(io);
         peer.connect(acceptor.local_endpoint());
@@ -297,6 +297,10 @@ TEST(Ruvia, independent_group_prepares_all_and_rolls_back_failed_dynamic_additio
     bad.http3_.reset();
     EXPECT_THROW(runtime.loops_[0].submit(group.add_listener(runtime.loops_[0].worker(), std::move(bad))).take_value().take_value(), std::system_error);
     EXPECT_NE(request(first.endpoint().port()).find(" 200 "), std::string::npos);
+    asio::ip::tcp::socket rolled_back(ports);
+    asio::error_code error;
+    rolled_back.connect(good.endpoint(), error);
+    EXPECT_EQ(error, asio::error::connection_refused);
     runtime.loops_[0].submit(group.add_listener(runtime.loops_[0].worker(), plain(good.endpoint().port()))).take_value().take_value();
     EXPECT_NE(request(good.endpoint().port()).find(" 200 "), std::string::npos);
     runtime.loops_[0].submit(group.remove_listener(runtime.loops_[0].worker(), {.address_ = "127.0.0.1", .port_ = good.endpoint().port()})).take_value().take_value();
@@ -778,7 +782,7 @@ TEST(Ruvia, independent_group_discarded_cold_addition_closes_all_inherited_liste
 }
 #endif
 
-TEST(Ruvia, independent_group_member_retirement_cancels_pending_cross_worker_addition) {
+void verify_member_retirement_cancels_pending_addition(bool external) {
     external_loops runtime;
     asio::io_context ports;
     ruvia::test::tcp_port_reservation port(ports);
@@ -794,7 +798,9 @@ TEST(Ruvia, independent_group_member_retirement_cancels_pending_cross_worker_add
         gate->acquire();
     }).accepted());
     blocked_result.get();
-    auto operation = runtime.loops_[0].submit(group.add_listener(runtime.loops_[0].worker(), plain(port.endpoint().port()))).take_value();
+    const auto caller = runtime.loops_[0].worker();
+    auto addition = external ? group.add_connection_service(caller, plain(port.endpoint().port())) : group.add_listener(caller, plain(port.endpoint().port()));
+    auto operation = runtime.loops_[0].submit(std::move(addition)).take_value();
     std::promise<void> submitted;
     auto submitted_result = submitted.get_future();
     const auto observe = [&]() -> ruvia::task<void> {
@@ -807,7 +813,7 @@ TEST(Ruvia, independent_group_member_retirement_cancels_pending_cross_worker_add
     held.release();
     EXPECT_EQ(progress, std::future_status::ready);
     std::move(observed).take_value();
-    EXPECT_ANY_THROW(std::move(operation).take_value());
+    EXPECT_THROW(std::move(operation).take_value(), std::logic_error);
     runtime.loops_[0].submit(group.shutdown(runtime.loops_[0].worker())).take_value().take_value();
     EXPECT_EQ(group.stats().active_connections_, 0U);
     EXPECT_TRUE(runtime.loops_[0].worker().accepting());
@@ -815,6 +821,14 @@ TEST(Ruvia, independent_group_member_retirement_cancels_pending_cross_worker_add
     asio::error_code error;
     refused.connect(port.endpoint(), error);
     EXPECT_EQ(error, asio::error::connection_refused);
+}
+
+TEST(Ruvia, independent_group_member_retirement_cancels_pending_cross_worker_addition) {
+    verify_member_retirement_cancels_pending_addition(false);
+}
+
+TEST(Ruvia, independent_group_member_retirement_cancels_pending_external_service_addition) {
+    verify_member_retirement_cancels_pending_addition(true);
 }
 
 TEST(Ruvia, independent_group_prepared_batch_defers_handlers_and_rolls_back_abandoned_commit) {

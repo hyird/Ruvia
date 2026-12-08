@@ -77,7 +77,7 @@ public:
 
     void close() noexcept;
     void seal() noexcept;
-    [[nodiscard]] join_operation close_and_join() & noexcept;
+    [[nodiscard]] join_operation close_and_join() & noexcept RUVIA_LIFETIMEBOUND;
     join_operation close_and_join() && = delete;
     [[nodiscard]] bool active() const noexcept {
         return active_;
@@ -95,7 +95,7 @@ public:
     // Ties a cold 8-byte task to this scope: close()/seal() discard its cold
     // frame before capability teardown while keeping the handle pointer-sized.
     template <typename t_type>
-    [[nodiscard]] task<t_type> attach(task<t_type> task_value) & {
+    [[nodiscard]] task<t_type> attach(task<t_type> task_value) & RUVIA_LIFETIMEBOUND {
         if (task_value.header_ == nullptr) [[unlikely]] {
             throw std::logic_error("cannot attach an empty ruvia::task");
         }
@@ -131,9 +131,9 @@ private:
 class capability_link final {
 public:
     capability_link() noexcept = default;
-    capability_link(operation_scope& scope, void* target, void (*cleanup)(void*) noexcept) noexcept;
-    capability_link(const capability_link& other, void* target) noexcept;
-    capability_link(capability_link&& other, void* target) noexcept;
+    capability_link(operation_scope& scope RUVIA_LIFETIMEBOUND, void* target RUVIA_LIFETIMEBOUND, void (*cleanup)(void*) noexcept) noexcept;
+    capability_link(const capability_link& other, void* target RUVIA_LIFETIMEBOUND) noexcept;
+    capability_link(capability_link&& other, void* target RUVIA_LIFETIMEBOUND) noexcept;
     ~capability_link();
 
     capability_link(const capability_link&) = delete;
@@ -172,11 +172,11 @@ public:
     using owner_type = typename detail::capability_owner<decltype(expire_member)>::type;
 
     capability_registration() noexcept = default;
-    capability_registration(operation_scope& scope, owner_type& owner) noexcept :
+    capability_registration(operation_scope& scope RUVIA_LIFETIMEBOUND, owner_type& owner RUVIA_LIFETIMEBOUND) noexcept :
         link_(scope, std::addressof(owner), &expire_owner) {}
-    capability_registration(const capability_registration& other, owner_type& rebound) noexcept :
+    capability_registration(const capability_registration& other, owner_type& rebound RUVIA_LIFETIMEBOUND) noexcept :
         link_(other.link_, std::addressof(rebound)) {}
-    capability_registration(capability_registration&& other, owner_type& rebound) noexcept :
+    capability_registration(capability_registration&& other, owner_type& rebound RUVIA_LIFETIMEBOUND) noexcept :
         link_(std::move(other.link_), std::addressof(rebound)) {}
 
     void bind(operation_scope& scope, owner_type& owner) {
@@ -192,7 +192,7 @@ public:
     operation_scope& scope() const&& = delete;
     // require_active(), then attaches the cold task to the scope.
     template <typename t_type>
-    [[nodiscard]] task<t_type> attach(task<t_type> task_value) const& {
+    [[nodiscard]] task<t_type> attach(task<t_type> task_value) const& RUVIA_LIFETIMEBOUND {
         return link_.scope().attach(std::move(task_value));
     }
     template <typename t_type>

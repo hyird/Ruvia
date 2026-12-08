@@ -531,8 +531,9 @@ void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, bool 
         group.active_ = true;
         group.closing_ = false;
         group.failure_ = nullptr;
-        group.connecting_ = !connections_[slot]->reusable_idle();
-        group.write_scheduled_ = !group.connecting_;
+        const bool already_connected = connections_[slot]->reusable_idle();
+        group.connecting_ = !already_connected;
+        group.write_scheduled_ = already_connected;
         try {
             io_tasks_.spawn(run_shared_slot(slot));
         } catch (...) {
@@ -548,28 +549,13 @@ void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, bool 
             slots_.release(slot);
             throw;
         }
-        try {
-            if (group.connecting_) {
-                const auto connect_bound = member.operation_timeout_.constrained_by(config_.connect_timeout_);
-                if (const auto deadline_point = connect_bound.deadline()) {
-                    if (*deadline_point <= std::chrono::steady_clock::now()) {
-                        abandon_shared_member(member, client_abort_reason::timeout);
-                        settle_shared_member(member, shared_event::command_timed_out);
-                        return;
-                    }
-                    (void)member.timer_.schedule(slots_.worker(), *deadline_point, [this, &member](worker_timer_status status) noexcept {
-                        if (status == worker_timer_status::expired && member.phase_ == shared_phase::in_flight && member.event_ == shared_event::none) {
-                            abandon_shared_member(member, client_abort_reason::timeout);
-                            settle_shared_member(member, shared_event::command_timed_out);
-                        }
-                    });
-                }
-            } else if (member.phase_ == shared_phase::in_flight && member.event_ == shared_event::none) {
+        if (already_connected && member.phase_ == shared_phase::in_flight && member.event_ == shared_event::none) {
+            try {
                 member.arm_command_timer();
+            } catch (...) {
+                abandon_shared_member(member, client_abort_reason::cancelled);
+                throw;
             }
-        } catch (...) {
-            abandon_shared_member(member, client_abort_reason::cancelled);
-            throw;
         }
         return;
     }
@@ -855,17 +841,14 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
     auto& connection = *connections_[slot];
     try {
         if (group.connecting_ && !group.closing_ && !slots_.closing()) {
-            const auto* founder = group.records_[group.head_];
-            const auto connect_deadline = founder != nullptr ? founder->operation_timeout_ : operation_deadline(config_.connect_timeout_);
+            // No other command can join until setup is complete. The
+            // transport owns this deadline through DNS, TLS, AUTH and SELECT.
+            const auto connect_deadline = group.records_[group.head_]->operation_timeout_;
             connection.close();
             co_await connection.connect(&connect_deadline, command_timeout_);
-            if (group.closing_ || slots_.closing()) {
-                group.connecting_ = false;
-            } else {
-                group.connecting_ = false;
-                if (auto* head_member = group.records_[group.head_]; head_member != nullptr && head_member->event_ == shared_event::none) {
-                    head_member->arm_command_timer();
-                }
+            group.connecting_ = false;
+            if (!group.closing_ && !slots_.closing()) {
+                group.records_[group.head_]->arm_command_timer();
                 dispatch_shareable();
             }
         } else if (group.write_scheduled_) {
@@ -1337,6 +1320,12 @@ task<void> redis_connection::connect(const operation_deadline* operation_timeout
             const std::array<std::string_view, 2> args{"SELECT", format_decimal(database_digits, config_.database_)};
             co_await exchange_control_command(args, control_deadline, redis_request_content::ordinary);
         }
+    } catch (const redis_error& error) {
+        close();
+        if (error.code() == backend_error_code::io_error) {
+            throw redis_error(backend_error_code::connect_failed, error.what());
+        }
+        throw;
     } catch (...) {
         close();
         throw;

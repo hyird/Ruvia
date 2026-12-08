@@ -292,7 +292,7 @@ task<http_response> context::invoke_not_found() & {
     if (handler != nullptr) {
         return operation_scope_.attach(handler(*this));
     }
-    return operation_scope_.attach(not_found_task());
+    return not_found_task();
 }
 
 task<http_response> context::not_found_task() {

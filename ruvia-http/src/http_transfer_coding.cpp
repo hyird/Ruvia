@@ -1,5 +1,6 @@
 #include "ruvia/http_transfer_coding.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <memory>
@@ -24,13 +25,6 @@ struct transfer_coding_edge final {
     std::string_view pending_{};
 };
 
-[[nodiscard]] http_content_coding checked_transfer_coding(http_content_coding coding) {
-    if (!is_http_transfer_coding(coding)) {
-        throw std::invalid_argument("unsupported HTTP transfer coding");
-    }
-    return coding;
-}
-
 }  // namespace
 
 struct http_transfer_coding_stack_decoder::impl_type final {
@@ -38,7 +32,7 @@ struct http_transfer_coding_stack_decoder::impl_type final {
         stage_count_(codings.size()) {
         std::size_t index = 0;
         for (auto coding = codings.rbegin(); coding != codings.rend(); ++coding) {
-            stages_[index++].emplace(checked_transfer_coding(*coding), http_content_decode_options{.max_decoded_bytes_ = decoded_limit.read_ceiling(), .memory_ = memory});
+            stages_[index++].emplace(*coding, http_content_decode_options{.max_decoded_bytes_ = decoded_limit.read_ceiling(), .memory_ = memory});
         }
         if (stage_count_ > 1) {
             edges_ = std::make_unique_for_overwrite<transfer_coding_edge[]>(stage_count_ - 1);
@@ -65,6 +59,9 @@ struct http_transfer_coding_stack_decoder::impl_type final {
 http_transfer_coding_stack_decoder::http_transfer_coding_stack_decoder(std::span<const http_content_coding> codings, protocol_byte_limit decoded_limit, http_codec_memory* memory) {
     if (codings.empty() || codings.size() > max_content_codings) {
         throw std::invalid_argument("invalid transfer-coding stack length");
+    }
+    if (!std::ranges::all_of(codings, is_http_transfer_coding)) {
+        throw std::invalid_argument("unsupported HTTP transfer coding");
     }
     impl_ = std::make_unique<impl_type>(codings, decoded_limit, memory);
 }
@@ -172,20 +169,13 @@ http_transfer_coding_decode_result http_transfer_coding_stack_decoder::finish_in
     if (impl_->failure_.has_value()) {
         return http_transfer_coding_decode_result(0, http_transfer_coding_decode_failure(*impl_->failure_));
     }
-    const bool wire_received_input = impl_->stages_[0]->received_input();
+    const auto empty_input = impl_->stages_[0]->received_input() ? detail::empty_coded_input::reject : detail::empty_coded_input::allow;
     for (std::size_t index = 0; index < impl_->stage_count_; ++index) {
         auto& stage = *impl_->stages_[index];
         if (index + 1 < impl_->stage_count_ && !impl_->edges_[index].pending_.empty()) {
             return http_transfer_coding_decode_result(0, decode_need_input{});
         }
-        if (stage.state() == decoder_state::finished) {
-            continue;
-        }
-        if (index > 0 && wire_received_input && !stage.received_input()) {
-            impl_->failure_ = http_content_decode_error::invalid_content;
-            return http_transfer_coding_decode_result(0, http_transfer_coding_decode_failure(*impl_->failure_));
-        }
-        const auto finished = stage.finish_input();
+        const auto finished = stage.finish_input(empty_input);
         if (const auto* protocol_failure = finished.get_if<http_transfer_coding_decode_failure>()) {
             impl_->failure_ = protocol_failure->error();
             return http_transfer_coding_decode_result(0, http_transfer_coding_decode_failure(*impl_->failure_));

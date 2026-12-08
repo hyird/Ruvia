@@ -10,11 +10,8 @@
 
 namespace ruvia {
 
-// The transport facts every server-side connection description shares:
-// connection_info, connection_event, tls_client_hello_record and server_connection
-// derive from it, so connection_id(), local() and remote() read the same way
-// on each. A plain value: copying it copies the facts.
-class connection_endpoints {
+// An owning value snapshot of the endpoints assigned at connection admission.
+class connection_endpoints final {
 public:
     constexpr connection_endpoints() noexcept = default;
     constexpr connection_endpoints(std::uint64_t id, ip_endpoint local, ip_endpoint remote) noexcept :
@@ -30,14 +27,15 @@ public:
         return id_;
     }
 
-    // The server address the connection reached. For HTTP/3 it is the address
-    // the listener's UDP socket is bound to.
+    // The server endpoint the connection reached (the initial datagram's
+    // destination for HTTP/3, including on wildcard listeners).
     [[nodiscard]] constexpr ip_endpoint local() const noexcept {
         return local_;
     }
 
-    // The peer at the other end of this socket. Behind a reverse proxy that is
-    // the proxy, not the caller -- use connection_info::client() for the caller.
+    // The peer endpoint at admission, or the configured source override
+    // (for example, from PROXY protocol). HTTP forwarding headers do not
+    // change it; use connection_info::client() for the request's caller.
     [[nodiscard]] constexpr ip_endpoint remote() const noexcept {
         return remote_;
     }

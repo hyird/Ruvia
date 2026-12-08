@@ -263,7 +263,7 @@ template <typename integer_type>
 constexpr std::string_view tracking_query = "SELECT @@session_track_system_variables";
 
 using status_type = std::underlying_type_t<enum_mariadb_status_info>;
-void hear_session_status(void* data, status_type type, ...) {
+void hear_session_status(void* data, status_type type, ...) noexcept {
     if (type != static_cast<status_type>(SESSION_TRACK_TYPE)) {
         return;
     }
@@ -1061,10 +1061,19 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 run.affected_rows_ = mysql_stmt_affected_rows(&statement);
                 run.insert_id_ = mysql_stmt_insert_id(&statement);
                 if (const auto count = mysql_stmt_field_count(&statement); count != 0) {
-                    // Later executions may omit metadata and reuse the stale
+                    if (statement.fields == nullptr || connection.fields == nullptr || mysql_field_count(&connection) != count) {
+                        throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB statement field metadata does not match the result");
+                    }
+                    // Later executions may omit metadata and reuse stale
                     // names. Retire only this handle after its results drain.
-                    run.names_changed_ = run.cached_entry_.has_value() &&
-                        !std::ranges::equal(std::span(statement.fields, count), std::span(connection.fields, count), {}, column_name, column_name);
+                    for (unsigned int i = 0; i < count; ++i) {
+                        if (statement.fields[i].name == nullptr || connection.fields[i].name == nullptr) {
+                            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB statement result has an unnamed field");
+                        }
+                        if (run.cached_entry_.has_value() && !run.names_changed_) {
+                            run.names_changed_ = column_name(statement.fields[i]) != column_name(connection.fields[i]);
+                        }
+                    }
                     run.step_ = run_step::storing;
                     continue;
                 }
