@@ -1079,53 +1079,38 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
         co_return std::nullopt;
     }
 
-    if (exception != nullptr) {
-        if (detail::context_access::output_committed(context_value)) {
-            std::rethrow_exception(exception);
+    if (exception == nullptr) {
+        // The middleware chain records downstream failures in context.exception().
+        // Middleware can replace an uncommitted response, but a clean terminator
+        // after a committed failure would frame a truncated body as complete.
+        const bool output_committed = detail::context_access::output_committed(context_value);
+        if (output_committed) {
+            if (auto context_exception = context_value.exception()) {
+                std::rethrow_exception(context_exception);
+            }
+        } else if (detail::context_access::has_response(context_value)) {
+            co_return detail::context_access::take_response(context_value);
         }
-        auto response = co_await finalize_failure(context_value, exception);
-        co_return response;
+        if (!handler_invoked && !output_committed) {
+            throw std::logic_error("stream route completed without a response or handled output");
+        }
+
+        try {
+            // Finish while the caller still owns the bound context, after
+            // middleware has had its chance to adjust an uncommitted head.
+            if (bound_writer != nullptr && (!output_committed || bound_writer->committed())) {
+                co_await bound_writer->finish();
+            }
+            co_return std::nullopt;
+        } catch (...) {
+            exception = std::current_exception();
+        }
     }
 
-    // The middleware chain records the handler exception via context.exception()
-    // and selects a buffered error only before commit. Once a response stream
-    // or an upgrade handshake is committed, no replacement response can be
-    // sent, and a clean terminator would frame a truncated
-    // body as complete. Rethrow so the driver closes the connection, exactly as
-    // the no-middleware path does above. Middleware may
-    // still replace an uncommitted response stream, or a websocket terminal that
-    // failed during handshake preparation, with a buffered response after `next()`.
-    const bool output_committed = detail::context_access::output_committed(context_value);
-    if (output_committed) {
-        if (auto context_exception = context_value.exception()) {
-            std::rethrow_exception(context_exception);
-        }
-    } else if (detail::context_access::has_response(context_value)) {
-        co_return detail::context_access::take_response(context_value);
+    if (detail::context_access::output_committed(context_value)) {
+        std::rethrow_exception(exception);
     }
-    if (handler_invoked || output_committed) {
-        // The bound context is local to this coroutine. Finish a response stream
-        // before it is destroyed so an empty/bodyless handler cannot leave the
-        // sink with a dangling context* that a higher layer later dereferences.
-        // Reaching this common point gives middleware post-processing its full
-        // chance to adjust an uncommitted head; an already committed writer no
-        // longer needs the context.
-        if (bound_writer != nullptr && (!output_committed || bound_writer->committed())) {
-            try {
-                co_await bound_writer->finish();
-            } catch (...) {
-                exception = std::current_exception();
-            }
-            if (exception != nullptr) {
-                if (detail::context_access::output_committed(context_value)) {
-                    std::rethrow_exception(exception);
-                }
-                co_return co_await finalize_failure(context_value, exception);
-            }
-        }
-        co_return std::nullopt;
-    }
-    throw std::logic_error("stream route completed without a response or handled output");
+    co_return co_await finalize_failure(context_value, exception);
 }
 
 }  // namespace ruvia
