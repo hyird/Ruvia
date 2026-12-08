@@ -123,5 +123,24 @@ namespace detail {
     return true;
 }
 
+inline constexpr std::size_t civil_date_wire_size = 10;
+
+[[nodiscard]] constexpr std::optional<std::chrono::year_month_day> try_parse_civil_date(std::string_view text) noexcept {
+    if (text.size() != civil_date_wire_size || text[4] != '-' || text[7] != '-') {
+        return std::nullopt;
+    }
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    if (!parse_fixed_digits(text, 0, 4, year) || !parse_fixed_digits(text, 5, 2, month) || !parse_fixed_digits(text, 8, 2, day)) {
+        return std::nullopt;
+    }
+    const std::chrono::year_month_day date{std::chrono::year{year}, std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
+    if (!date.ok()) {
+        return std::nullopt;
+    }
+    return date;
+}
+
 }  // namespace detail
 }  // namespace ruvia

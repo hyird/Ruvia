@@ -291,20 +291,14 @@ std::optional<std::time_t> parse_http_date(std::string_view value, std::optional
 
 std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_utc(std::string_view value) noexcept {
     // Minimum "YYYY-MM-DDTHH:MM:SSZ" is 20 bytes.
-    if (value.size() < 20 || value[4] != '-' || value[7] != '-' || (value[10] != 'T' && value[10] != 't' && value[10] != ' ') || value[13] != ':' || value[16] != ':') {
+    if (value.size() < 20 || (value[10] != 'T' && value[10] != 't' && value[10] != ' ') || value[13] != ':' || value[16] != ':') {
         return std::nullopt;
     }
-    int year = 0;
-    int month = 0;
-    int day = 0;
+    const auto date = detail::try_parse_civil_date(value.substr(0, detail::civil_date_wire_size));
     int hour = 0;
     int minute = 0;
     int second = 0;
-    if (!detail::parse_fixed_digits(value, 0, 4, year) || !detail::parse_fixed_digits(value, 5, 2, month) || !detail::parse_fixed_digits(value, 8, 2, day) || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second)) {
-        return std::nullopt;
-    }
-    const std::chrono::year_month_day ymd{std::chrono::year{year}, std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
-    if (!ymd.ok() || hour > 23 || minute > 59 || second > 59) {
+    if (!date || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second) || hour > 23 || minute > 59 || second > 59) {
         return std::nullopt;
     }
     std::size_t pos = 19;
@@ -348,7 +342,7 @@ std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_ut
     if (pos != value.size()) {
         return std::nullopt;
     }
-    const auto day_micros = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{ymd});
+    const auto day_micros = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{*date});
     const auto offset_seconds = static_cast<std::int64_t>(hour) * 3600 + static_cast<std::int64_t>(minute) * 60 + static_cast<std::int64_t>(second - tz_offset_seconds);
     return day_micros + std::chrono::microseconds{offset_seconds * 1'000'000 + subsecond_micros};
 }
@@ -370,16 +364,12 @@ std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<std:
     const auto ss = std::chrono::duration_cast<std::chrono::seconds>(time_of_day - hh - mm);
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(time_of_day - hh - mm - ss);
 
-    auto* out = output.data();
+    detail::write_civil_date(output.first<detail::civil_date_wire_size>(), ymd);
+    auto* out = output.data() + detail::civil_date_wire_size;
     const auto put_digits = [&out](unsigned number, std::size_t width) noexcept {
         detail::write_padded_decimal(std::span(out, width), number);
         out += width;
     };
-    put_digits(static_cast<unsigned>(static_cast<int>(ymd.year())), 4);
-    *out++ = '-';
-    put_digits(static_cast<unsigned>(ymd.month()), 2);
-    *out++ = '-';
-    put_digits(static_cast<unsigned>(ymd.day()), 2);
     *out++ = 'T';
     put_digits(static_cast<unsigned>(hh.count()), 2);
     *out++ = ':';

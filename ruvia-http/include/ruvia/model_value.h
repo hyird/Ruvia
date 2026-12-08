@@ -863,23 +863,6 @@ template <typename enum_type>
 void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding = bytes_encoding::base64);
 [[nodiscard]] std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding = bytes_encoding::base64);
 
-[[nodiscard]] constexpr std::optional<civil_date> try_parse_civil_date(std::string_view text) noexcept {
-    if (text.size() != 10 || text[4] != '-' || text[7] != '-') {
-        return std::nullopt;
-    }
-    int y = 0;
-    int m = 0;
-    int d = 0;
-    if (!parse_fixed_digits(text, 0, 4, y) || !parse_fixed_digits(text, 5, 2, m) || !parse_fixed_digits(text, 8, 2, d)) {
-        return std::nullopt;
-    }
-    const civil_date ymd{std::chrono::year{y}, std::chrono::month{static_cast<unsigned>(m)}, std::chrono::day{static_cast<unsigned>(d)}};
-    if (!ymd.ok()) {
-        return std::nullopt;
-    }
-    return ymd;
-}
-
 void append_civil_date(std::string& out, civil_date ymd);
 void append_rfc3339(std::string& out, utc_microseconds tp, rfc3339_subsecond_precision precision);
 

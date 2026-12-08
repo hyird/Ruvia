@@ -13,9 +13,9 @@
 #include <variant>
 #include <vector>
 
+#include "http_date_parts.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/byte_view.h"
-#include "ruvia/decimal_text.h"
 #include "ruvia/http_date.h"
 #include "ruvia/outbound_bytes.h"
 
@@ -152,14 +152,9 @@ void append_civil_date(std::string& out, civil_date ymd) {
     if (!ymd.ok() || y < 0 || y > 9999) {
         throw std::invalid_argument("civil_date must be a valid date in years 0000..9999");
     }
-    std::array<char, 10> formatted;
-    const auto date = std::span(formatted);
-    write_padded_decimal(date.first<4>(), static_cast<unsigned>(y));
-    date[4] = '-';
-    write_padded_decimal(date.subspan<5, 2>(), static_cast<unsigned>(ymd.month()));
-    date[7] = '-';
-    write_padded_decimal(date.last<2>(), static_cast<unsigned>(ymd.day()));
-    out.append(date.data(), date.size());
+    std::array<char, civil_date_wire_size> formatted;
+    write_civil_date(formatted, ymd);
+    out.append(formatted.data(), formatted.size());
 }
 
 void append_rfc3339(std::string& out, utc_microseconds tp, rfc3339_subsecond_precision precision) {
