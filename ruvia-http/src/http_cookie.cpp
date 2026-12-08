@@ -89,53 +89,6 @@ inline constexpr std::size_t max_cookie_attribute_value_bytes = 1024;
     throw std::invalid_argument("invalid cookie attribute policy");
 }
 
-// `secure` and `partitioned` are resolved attribute policies; the plan also
-// checks Max-Age before converting it to unsigned storage.
-inline void validate_cookie(std::string_view name, std::string_view value, const cookie_options& options, bool secure, bool partitioned) {
-    if (!is_valid_http_header_name(name)) {
-        throw std::invalid_argument("invalid cookie name");
-    }
-    if (!::ruvia::is_valid_cookie_value(value)) {
-        throw std::invalid_argument("invalid cookie value");
-    }
-    const auto prefix_size = options.prefix_ ? ::ruvia::http_cookie_prefix_text(*options.prefix_).size() : 0;
-    if (name.size() > max_cookie_name_value_bytes - prefix_size || value.size() > max_cookie_name_value_bytes - prefix_size - name.size()) {
-        throw std::invalid_argument("cookie name and value exceed 4096 bytes");
-    }
-    // Receivers trim OWS around Path, so edge spaces would not round-trip and
-    // trailing SP would end the Set-Cookie field value in whitespace.
-    const std::string_view path = options.path_;
-    if (!is_valid_cookie_attribute(path) || path.size() > max_cookie_attribute_value_bytes || http_trim_ows(path).size() != path.size()) {
-        throw std::invalid_argument("invalid cookie attribute");
-    }
-    if (!is_valid_cookie_domain(options.domain_)) {
-        throw std::invalid_argument("invalid cookie domain");
-    }
-    if (options.priority_ && cookie_priority_token(*options.priority_).empty()) {
-        throw std::invalid_argument("invalid cookie Priority");
-    }
-    if (options.same_site_ && cookie_same_site_token(*options.same_site_).empty()) {
-        throw std::invalid_argument("invalid cookie SameSite");
-    }
-    if (options.same_site_ == cookie_same_site::none && !secure) {
-        throw std::invalid_argument("SameSite=None cookie requires Secure");
-    }
-    if (options.prefix_ && ::ruvia::http_cookie_prefix_text(*options.prefix_).empty()) {
-        throw std::invalid_argument("invalid cookie prefix");
-    }
-    if (partitioned && !secure) {
-        throw std::invalid_argument("partitioned cookie requires Secure");
-    }
-    // User agents apply __Host-/__Secure- constraints case-insensitively. Mirror
-    // that receive-side rule for literal wire names so every cookie emitted by
-    // this sender can actually be stored. A typed prefix is canonical and is the
-    // outermost wire prefix, so it takes precedence over bytes in `name`.
-    const auto prefix = options.prefix_ ? options.prefix_ : ::ruvia::cookie_name_prefix(name);
-    if (prefix && !::ruvia::cookie_prefix_requirements_met(*prefix, secure, options.path_, options.domain_)) {
-        throw std::invalid_argument(*prefix == cookie_prefix::host ? "__Host- cookie requires Secure, Path=/, and no Domain" : "__Secure- cookie requires Secure");
-    }
-}
-
 }  // namespace
 }  // namespace ruvia::detail
 
@@ -228,7 +181,47 @@ set_cookie_plan::set_cookie_plan(std::string_view name, std::string_view value, 
         add_size(std::string_view("; Partitioned").size());
     }
 
-    detail::validate_cookie(name, value, options, secure_, partitioned_);
+    if (!is_valid_http_header_name(name_)) {
+        throw std::invalid_argument("invalid cookie name");
+    }
+    if (!is_valid_cookie_value(value_)) {
+        throw std::invalid_argument("invalid cookie value");
+    }
+    const auto name_value_limit = detail::max_cookie_name_value_bytes - prefix_text_.size();
+    if (name_.size() > name_value_limit || value_.size() > name_value_limit - name_.size()) {
+        throw std::invalid_argument("cookie name and value exceed 4096 bytes");
+    }
+    // Receivers trim OWS around Path, so edge spaces would not round-trip and
+    // trailing SP would end the Set-Cookie field value in whitespace.
+    if (!detail::is_valid_cookie_attribute(path_) || path_.size() > detail::max_cookie_attribute_value_bytes || http_trim_ows(path_).size() != path_.size()) {
+        throw std::invalid_argument("invalid cookie attribute");
+    }
+    if (!detail::is_valid_cookie_domain(domain_)) {
+        throw std::invalid_argument("invalid cookie domain");
+    }
+    if (options.priority_ && priority_text_.empty()) {
+        throw std::invalid_argument("invalid cookie Priority");
+    }
+    if (options.same_site_ && same_site_text_.empty()) {
+        throw std::invalid_argument("invalid cookie SameSite");
+    }
+    if (options.same_site_ == cookie_same_site::none && !secure_) {
+        throw std::invalid_argument("SameSite=None cookie requires Secure");
+    }
+    if (options.prefix_ && prefix_text_.empty()) {
+        throw std::invalid_argument("invalid cookie prefix");
+    }
+    if (partitioned_ && !secure_) {
+        throw std::invalid_argument("partitioned cookie requires Secure");
+    }
+    // User agents apply __Host-/__Secure- constraints case-insensitively. Mirror
+    // that receive-side rule for literal wire names so every cookie emitted by
+    // this sender can actually be stored. A typed prefix is canonical and is the
+    // outermost wire prefix, so it takes precedence over bytes in `name_`.
+    const auto prefix = options.prefix_ ? options.prefix_ : cookie_name_prefix(name_);
+    if (prefix && !cookie_prefix_requirements_met(*prefix, secure_, path_, domain_)) {
+        throw std::invalid_argument(*prefix == cookie_prefix::host ? "__Host- cookie requires Secure, Path=/, and no Domain" : "__Secure- cookie requires Secure");
+    }
 }
 
 char* write_cookie_request_pair(char* out, std::string_view name, std::string_view value) {
