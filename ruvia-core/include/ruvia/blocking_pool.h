@@ -450,24 +450,14 @@ class blocking_job final {
 public:
     using result_type = std::invoke_result_t<fn_type&>;
 
-    blocking_job(std::shared_ptr<blocking_offload_state<result_type>> state, fn_type fn) noexcept(std::is_nothrow_move_constructible_v<fn_type>) :
+    blocking_job(std::shared_ptr<blocking_offload_state<result_type>> state, fn_type&& fn) noexcept(std::is_nothrow_move_constructible_v<fn_type>) :
         guard_(std::move(state)),
         call_(std::move(fn)) {}
 
     blocking_job(const blocking_job&) = delete;
     blocking_job& operator=(const blocking_job&) = delete;
-    blocking_job(blocking_job&& other) noexcept(std::is_nothrow_move_constructible_v<fn_type>) :
-        guard_(std::move(other.guard_)),
-        call_(std::move(other.call_)) {
-        other.call_.reset();
-    }
+    blocking_job(blocking_job&&) noexcept(std::is_nothrow_move_constructible_v<fn_type>) = default;
     blocking_job& operator=(blocking_job&&) = delete;
-
-    ~blocking_job() {
-        // Destroy captured state before guard_ answers or retires the wait so
-        // callers never outrace ~fn().
-        call_.reset();
-    }
 
     void operator()() {
         if (!guard_.try_start()) {
@@ -491,6 +481,8 @@ public:
     }
 
 private:
+    // Reverse member destruction retires captures before the guard answers a
+    // discarded job. The invocation path resets the callable before answering.
     blocking_completion_guard<result_type> guard_;
     std::optional<fn_type> call_;
 };
@@ -694,7 +686,7 @@ template <blocking_callable fn_type>
     auto& execution = *state;
     auto receiver = one_shot_access::receiver<payload>(state);
     const auto posted = blocking_pool_access::post_factory(*pool, [&] {
-        return move_only_function<void()>(blocking_job<fn_type>(std::move(state), std::move(fn)));
+        return function_access::make<void(), blocking_job<fn_type>>(std::move(state), std::move(fn));
     });
     if (posted != post_status::accepted) {
         co_return outcome_type::from_status(posted == post_status::queue_full ? blocking_status::queue_full : blocking_status::pool_stopped);

@@ -1540,6 +1540,7 @@ using wrong_order_group_cb = void (*)(ruvia::route_group<group_other_model>&);
 using plain_group_cb = void (*)(ruvia::route_group<>&);
 static_assert(can_router_typed_group_cb<ruvia::router&, ruvia::json_body<group_order_input>, valid_order_group_cb>);
 static_assert(!can_router_typed_group_cb<ruvia::router&, ruvia::json_body<group_order_input>, wrong_order_group_cb>);
+static_assert(!can_router_typed_group_cb<ruvia::router, ruvia::json_body<group_order_input>, valid_order_group_cb>);
 
 // Rvalue route_group chaining methods (get/post/websocket/connect/group) are deleted:
 static_assert(can_group_get<ruvia::route_group<>&, decltype(&public_router_test::parameter)>);

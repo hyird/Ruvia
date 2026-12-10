@@ -408,18 +408,22 @@ protected:
         if (is_null_callable(fn)) {
             return;
         }
-        using stored_type = std::decay_t<fn_type>;
-        if constexpr (move_only_function_fits_inline<stored_type>) {
-            this->object_ = ::new (this->storage_.data()) stored_type(std::forward<fn_type>(fn));
-            this->operations_ = &inline_operations<stored_type>;
-        } else {
-            this->object_ = new stored_type(std::forward<fn_type>(fn));
-            this->operations_ = &heap_operations<stored_type>;
-        }
+        construct_target<std::decay_t<fn_type>>(std::forward<fn_type>(fn));
     }
 
 private:
     friend struct function_access;
+
+    template <typename stored_type, typename... ctor_arg_types>
+    void construct_target(ctor_arg_types&&... args) noexcept(move_only_function_fits_inline<stored_type> && std::is_nothrow_constructible_v<stored_type, ctor_arg_types&&...>) {
+        if constexpr (move_only_function_fits_inline<stored_type>) {
+            this->object_ = ::new (this->storage_.data()) stored_type(std::forward<ctor_arg_types>(args)...);
+            this->operations_ = &inline_operations<stored_type>;
+        } else {
+            this->object_ = new stored_type(std::forward<ctor_arg_types>(args)...);
+            this->operations_ = &heap_operations<stored_type>;
+        }
+    }
 
     template <typename stored_type>
     static result_type invoke_throwing(void* object, args_type&&... args) {
@@ -601,6 +605,13 @@ private:
 namespace detail {
 
 struct function_access final {
+    template <typename owner_signature, typename stored_type, typename... ctor_arg_types>
+    [[nodiscard]] static move_only_function<owner_signature> make(ctor_arg_types&&... args) noexcept(move_only_function_fits_inline<stored_type> && std::is_nothrow_constructible_v<stored_type, ctor_arg_types&&...>) {
+        move_only_function<owner_signature> owner;
+        owner.template construct_target<stored_type>(std::forward<ctor_arg_types>(args)...);
+        return owner;
+    }
+
     template <typename owner_signature>
     [[nodiscard]] static void* object(const move_only_function<owner_signature>& owner) noexcept {
         return owner.object_;

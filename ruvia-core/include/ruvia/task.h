@@ -498,11 +498,9 @@ private:
         }
     }
 
+    // Only completion paths that already accessed the finished promise call this.
     void finish_direct_completion() noexcept {
         const auto raw = std::exchange(raw_, 0);
-        if (raw == 0 || raw == expired_raw) {
-            return;
-        }
         if ((raw & scoped_tag_bit) != 0) [[unlikely]] {
             reinterpret_cast<detail::scoped_task_node*>(raw ^ scoped_tag_bit)->finish_completion();
             return;

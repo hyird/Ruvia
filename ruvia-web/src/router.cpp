@@ -332,7 +332,9 @@ public:
         // Only this router's own rule: the host's application-wide rule never
         // covers a request stream.
         if (const auto rejection = decide_request_rate_limit(self->limiter_.get(), context_value.connection().client().address(), services.pinned_arrival())) {
-            auto outcome = co_await table.respond_error_outcome(request, rate_limit_rejection_error(), services);
+            // Retire the by-value call arguments before the symmetric transfer.
+            auto pending_response = table.respond_error_outcome(request, rate_limit_rejection_error(), services);
+            auto outcome = co_await std::move(pending_response);
             if (!outcome.handler_failed_) {
                 apply_rate_limit_headers(outcome.response_, *rejection);
             }
@@ -344,7 +346,8 @@ public:
             buffered_services.response_output() = {};
             http_response response;
             const auto static_mode = buffered_services.precompressed_static_files() ? static_file_selection_mode::precompressed : static_file_selection_mode::identity_only;
-            co_await table.dispatch_buffered_response(request, resolution, self->bind_document_root(), buffered_services, static_mode, response);
+            auto pending_response = table.dispatch_buffered_response(request, resolution, self->bind_document_root(), buffered_services, static_mode, response);
+            co_await std::move(pending_response);
             stream.respond(std::move(response));
             co_return;
         }

@@ -394,7 +394,10 @@ TEST(Ruvia, independent_server_rejected_handoff_does_not_release_staged_listener
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
     const auto endpoint = acceptor.local_endpoint();
-    const ruvia::listen_config inherited{.address_ = "127.0.0.1", .http_ = endpoint.port(), .inherited_sockets_ = ruvia::listener_sockets{.http_ = {acceptor.release()}}};
+    ruvia::listen_config inherited{.address_ = "127.0.0.1", .http_ = endpoint.port()};
+    auto& sockets = inherited.inherited_sockets_.emplace().http_;
+    sockets.resize(1);
+    sockets.front() = acceptor.release();
     ruvia::http_server server(attachment.loop(), {.request_stream_ = &answer});
     server.listen(inherited);
 
@@ -526,10 +529,12 @@ TEST(Ruvia, independent_server_ipv6_only_rejects_ipv4_and_mismatched_inherited_s
     inherited.bind({asio::ip::address_v6::loopback(), 0});
     inherited.listen();
     const auto port = inherited.local_endpoint().port();
-    const auto socket = inherited.release();
     auto attachment = ruvia::event_loop_attachment(io);
     ruvia::http_server server(attachment.loop(), {.request_stream_ = &answer});
-    const std::array mismatched{ruvia::listen_config{.address_ = "::1", .ipv6_only_ = false, .http_ = port, .dispatch_ = ruvia::listener_dispatch::request_stream, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {socket}}}};
+    std::array mismatched{ruvia::listen_config{.address_ = "::1", .ipv6_only_ = false, .http_ = port, .dispatch_ = ruvia::listener_dispatch::request_stream}};
+    auto& sockets = mismatched.front().inherited_sockets_.emplace().http_;
+    sockets.resize(1);
+    sockets.front() = inherited.release();
     EXPECT_THROW((void)server.prepare_listeners(mismatched), std::invalid_argument);
     asio::ip::tcp::acceptor released(io);
     released.open(asio::ip::tcp::v6());

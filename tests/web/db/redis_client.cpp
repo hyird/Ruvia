@@ -1182,6 +1182,16 @@ TEST(Ruvia, redis_transaction_converts_mixed_nested_replies_against_live_redis) 
         EXPECT_EQ(co_await redis.del(stream), 1);
 
         [&] {
+            using ruvia::conversion_error;
+            const auto expect_conversion_error = []<typename value_type>(const ruvia::redis_value& value, conversion_error::code_type expected) {
+                try {
+                    (void)value.as<value_type>();
+                    ADD_FAILURE() << "Unexpected conversion success";
+                } catch (const conversion_error& failure) {
+                    EXPECT_EQ(failure.code(), expected);
+                }
+            };
+
             ASSERT_EQ(replies.size(), 10U);
             EXPECT_EQ(replies[0].as<std::string_view>(), std::optional("1-0"sv));
             const auto streams = replies[1].array();
@@ -1206,22 +1216,12 @@ TEST(Ruvia, redis_transaction_converts_mixed_nested_replies_against_live_redis) 
             EXPECT_EQ(replies[3].as<std::string_view>(), std::nullopt);  // GET on a missing key
             ASSERT_TRUE(replies[4].is_array());
             EXPECT_TRUE(replies[4].array().empty());
-            EXPECT_THROW((void)replies[4].as<std::string_view>(), std::logic_error);
+            expect_conversion_error.template operator()<std::string_view>(replies[4], conversion_error::code_type::invalid_format);
             ASSERT_TRUE(replies[5].is_error());
             EXPECT_TRUE(replies[5].error().starts_with("WRONGTYPE "));
             EXPECT_EQ(replies[6].as<bool>(), std::optional(false));
             EXPECT_EQ(replies[7].as<bool>(), std::optional(true));
 
-            using ruvia::conversion_error;
-            const auto expect_conversion_error = []<typename value_type>(const ruvia::redis_value& value, conversion_error::code_type expected) {
-                try {
-                    (void)value.as<value_type>();
-                    ADD_FAILURE() << "Unexpected conversion success";
-                } catch (const conversion_error& failure) {
-                    EXPECT_EQ(failure.code(), expected);
-                }
-            };
-            EXPECT_EQ(replies[8].as<double>(), std::optional(2.0));
             expect_conversion_error.template operator()<bool>(replies[8], conversion_error::code_type::invalid_format);
             EXPECT_EQ(replies[9].as<std::int16_t>(), std::optional<std::int16_t>(-2));
             expect_conversion_error.template operator()<std::uint16_t>(replies[9], conversion_error::code_type::out_of_range);

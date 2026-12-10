@@ -62,6 +62,15 @@ struct pipeline_coordinator_state final {
         task_completed,
     };
 
+    // The slot owns the lifetime; the inactive member provides natural alignment.
+    template <typename value_type>
+    union hop_storage {
+        hop_storage() noexcept {}
+        ~hop_storage() {}
+
+        value_type value_;
+    };
+
     struct hop_slot final {
         hop_slot() noexcept = default;
         hop_slot(const hop_slot&) = delete;
@@ -72,7 +81,7 @@ struct pipeline_coordinator_state final {
         }
 
         void emplace_awaiter(task<void>&& task_value) {
-            awaiter_ = ::new (static_cast<void*>(awaiter_storage_)) task_awaiter<void>(std::move(task_value).operator co_await());
+            awaiter_ = ::new (static_cast<void*>(std::addressof(awaiter_storage_.value_))) task_awaiter<void>(std::move(task_value).operator co_await());
         }
 
         void reset_awaiter() noexcept {
@@ -83,7 +92,7 @@ struct pipeline_coordinator_state final {
 
         void emplace_next(next_state state_value) noexcept {
             reset_next();
-            next_ = next_access::construct_at(static_cast<void*>(next_storage_), state_value);
+            next_ = next_access::construct_at(std::addressof(next_storage_.value_), state_value);
         }
 
         void reset_next() noexcept {
@@ -92,10 +101,10 @@ struct pipeline_coordinator_state final {
             }
         }
 
-        alignas(task_awaiter<void>) std::byte awaiter_storage_[sizeof(task_awaiter<void>)]{};
+        hop_storage<task_awaiter<void>> awaiter_storage_{};
         task_awaiter<void>* awaiter_{nullptr};
         next_state::control_type control_{};
-        alignas(next) std::byte next_storage_[sizeof(next)]{};
+        hop_storage<next> next_storage_{};
         next* next_{nullptr};
         std::coroutine_handle<> paused_continuation_{};
         std::exception_ptr next_exception_{};

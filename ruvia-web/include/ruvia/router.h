@@ -290,6 +290,7 @@ template <typename...>
 struct route_arg_pack final {};
 
 template <typename tuple_type, typename... template_modifiers, std::size_t... indices>
+    requires(all_tuple_prefix_route_modifiers<tuple_type>(std::index_sequence<indices...>{}))
 constexpr auto merged_route_models(std::index_sequence<indices...>) noexcept {
     return route_models<template_modifiers..., std::remove_cvref_t<std::tuple_element_t<indices, tuple_type>>...>();
 }
@@ -628,7 +629,11 @@ public:
     // and group-level model validation scoping.
     template <route_modifier... modifiers, typename... args_types>
         requires(detail::all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types)>{}))
-    [[nodiscard]] child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...> group(std::string_view prefix, args_types&&... group_modifiers) & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...> group(std::string_view prefix, args_types&&... group_modifiers) & RUVIA_LIFETIMEBOUND {
+        using child_type = child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...>;
+        auto tuple = std::forward_as_tuple(std::forward<args_types>(group_modifiers)...);
+        return child_type(*this, detail::join_route_group_path({}, prefix), detail::build_route_descriptors<modifiers...>({}, std::move(tuple), std::make_index_sequence<sizeof...(args_types)>{}));
+    }
     template <route_modifier... modifiers, typename... args_types>
         requires(detail::all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types)>{}))
     child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...> group(std::string_view, args_types&&...) && = delete;
@@ -639,7 +644,14 @@ public:
             detail::valid_group_callback<
                 std::tuple_element_t<sizeof...(args_types) - 1, std::tuple<args_types&&...>>,
                 child_group_type<std::tuple<args_types&&...>, sizeof...(args_types) - 1, modifiers...>>)
-    router& group(std::string_view prefix, args_types&&... args) & RUVIA_LIFETIMEBOUND;
+    router& group(std::string_view prefix, args_types&&... args) & RUVIA_LIFETIMEBOUND {
+        constexpr std::size_t mod_count = sizeof...(args_types) - 1;
+        using child_type = child_group_type<std::tuple<args_types&&...>, mod_count, modifiers...>;
+        auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
+        auto child = child_type(*this, detail::join_route_group_path({}, prefix), detail::build_route_descriptors<modifiers...>({}, tuple, std::make_index_sequence<mod_count>{}));
+        std::get<mod_count>(tuple)(child);
+        return *this;
+    }
     template <route_modifier... modifiers, typename... args_types>
         requires(sizeof...(args_types) >= 1 &&
                     detail::all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types) - 1>{}) &&
@@ -1033,28 +1045,5 @@ private:
     std::string prefix_;
     std::vector<detail::controller_middleware_descriptor> descriptors_;
 };
-
-template <route_modifier... modifiers, typename... args_types>
-    requires(detail::all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types)>{}))
-inline router::child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...> router::group(std::string_view prefix, args_types&&... group_modifiers) & {
-    using child_type = child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...>;
-    auto tuple = std::forward_as_tuple(std::forward<args_types>(group_modifiers)...);
-    return child_type(*this, detail::join_route_group_path({}, prefix), detail::build_route_descriptors<modifiers...>({}, std::move(tuple), std::make_index_sequence<sizeof...(args_types)>{}));
-}
-
-template <route_modifier... modifiers, typename... args_types>
-    requires(sizeof...(args_types) >= 1 &&
-        detail::all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types) - 1>{}) &&
-        detail::valid_group_callback<
-            std::tuple_element_t<sizeof...(args_types) - 1, std::tuple<args_types&&...>>,
-            router::child_group_type<std::tuple<args_types&&...>, sizeof...(args_types) - 1, modifiers...>>)
-inline router& router::group(std::string_view prefix, args_types&&... args) & {
-    constexpr std::size_t mod_count = sizeof...(args_types) - 1;
-    using child_type = child_group_type<std::tuple<args_types&&...>, mod_count, modifiers...>;
-    auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
-    auto child = child_type(*this, detail::join_route_group_path({}, prefix), detail::build_route_descriptors<modifiers...>({}, tuple, std::make_index_sequence<mod_count>{}));
-    std::get<mod_count>(tuple)(child);
-    return *this;
-}
 
 }  // namespace ruvia

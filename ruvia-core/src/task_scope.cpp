@@ -42,7 +42,7 @@ task_scope::~task_scope() {
     if (active_ != 0 || std::holds_alternative<task_scope_joining_type>(lifecycle_)) {
         std::terminate();
     }
-    for (auto* retiring = retiring_; retiring != nullptr; retiring = retiring->previous_) {
+    for (auto* retiring = std::exchange(retiring_, nullptr); retiring != nullptr; retiring = retiring->previous_) {
         retiring->destroyed_ = true;
     }
     // Every child finished but no join observed the outcome: the failure has
@@ -188,8 +188,7 @@ void task_scope::finish(task<void> completed_task) noexcept {
     --active_;
     {
         retiring_guard retiring(*this);
-        task<void> retired_task(std::move(completed_task));
-        retired_task.finish_direct_completion();
+        completed_task.finish_direct_completion();
         if (retiring.destroyed_) {
             return;
         }

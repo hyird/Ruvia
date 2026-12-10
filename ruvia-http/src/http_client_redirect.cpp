@@ -49,20 +49,20 @@ void normalize_http_client_absolute_path(std::string& path) {
 
 // RFC 3986 §5.2: merge the reference with the validated base path and query.
 // `reference` has already had its scheme, authority and fragment removed.
-[[nodiscard]] std::optional<std::string> resolve_http_client_redirect_path_and_query(bool has_authority, std::string_view reference, std::string_view base_path, std::optional<std::string_view> base_query, http_request_target_policy target_policy) {
+[[nodiscard]] std::optional<std::string> resolve_http_client_redirect_path_and_query(bool has_authority, std::string_view reference, std::string_view base_path, std::string_view base_query_suffix, http_request_target_policy target_policy) {
     const auto query_at = reference.find('?');
     const bool has_reference_query = query_at != std::string_view::npos;
     const auto reference_path = has_reference_query ? reference.substr(0, query_at) : reference;
-    const auto reference_query = has_reference_query ? reference.substr(query_at + 1) : std::string_view{};
+    // Keep the delimiter so a bare '?' is distinct from an absent query.
+    auto query_suffix = has_reference_query ? reference.substr(query_at) : std::string_view{};
     // Dot-segment removal must not hide malformed bytes in discarded segments.
     if (!detail::is_valid_uri_component(reference_path, detail::uri_component_kind::path, detail::uri_encoded_nul::allow, target_policy) ||
-        !detail::is_valid_uri_component(reference_query, detail::uri_component_kind::query_or_fragment, detail::uri_encoded_nul::allow, target_policy)) {
+        (!query_suffix.empty() && !detail::is_valid_uri_component(query_suffix.substr(1), detail::uri_component_kind::query_or_fragment, detail::uri_encoded_nul::allow, target_policy))) {
         return std::nullopt;
     }
 
     std::string_view directory;
     auto path = reference_path;
-    auto selected_query = has_reference_query ? std::optional(reference_query) : std::nullopt;
     const bool preserve_base_path = !has_authority && reference_path.empty();
     if (has_authority) {
         if (path.empty()) {
@@ -74,17 +74,16 @@ void normalize_http_client_absolute_path(std::string& path) {
         if (preserve_base_path) {
             // RFC 3986 section 5.2.2 copies the base path verbatim.
             path = base_path;
-            if (!selected_query) {
-                selected_query = base_query;
+            if (query_suffix.empty()) {
+                query_suffix = base_query_suffix;
             }
         } else {
             directory = base_path.substr(0, base_path.rfind('/') + 1);
         }
     }
 
-    const std::size_t query_extra = selected_query ? 1U + selected_query->size() : 0U;
     std::string resolved;
-    resolved.reserve(directory.size() + path.size() + query_extra);
+    resolved.reserve(directory.size() + path.size() + query_suffix.size());
     if (!directory.empty()) {
         resolved.append(directory);
     }
@@ -97,9 +96,8 @@ void normalize_http_client_absolute_path(std::string& path) {
             return std::nullopt;
         }
     }
-    if (selected_query) {
-        resolved.push_back('?');
-        resolved.append(*selected_query);
+    if (!query_suffix.empty()) {
+        resolved.append(query_suffix);
     }
     return resolved;
 }
@@ -213,8 +211,7 @@ tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_erro
         reference = authority_end == std::string_view::npos ? std::string_view{} : reference.substr(authority_end);
     }
 
-    const auto inherited_query = base_path.size() == current_target.size() ? std::nullopt : std::optional(base_query);
-    auto resolved = resolve_http_client_redirect_path_and_query(has_authority, reference, base_path, inherited_query, target_policy);
+    auto resolved = resolve_http_client_redirect_path_and_query(has_authority, reference, base_path, current_target.substr(base_path.size()), target_policy);
     if (!resolved) {
         return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
     }
