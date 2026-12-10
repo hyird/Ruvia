@@ -338,9 +338,9 @@ int main() {
 | `application& workers(application_worker_config config) && = delete` | 禁止对右值应用配置 |
 | `application& server(server_config config) & RUVIA_LIFETIMEBOUND` | 服务器运行期配置，见 [`server_config`](#api-http-server-h) |
 | `application& server(server_config config) && = delete` | 禁止对右值应用配置 |
-| `application& listen(listen_config config) & RUVIA_LIFETIMEBOUND` | 追加单个监听配置 |
+| `application& listen(listen_config config) & RUVIA_LIFETIMEBOUND` | 追加单个监听配置；重复端点抛 `std::invalid_argument`，不改变已暂存配置 |
 | `application& listen(listen_config config) && = delete` | 禁止对右值应用配置 |
-| `application& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND` | 原子替换整组已暂存监听配置（支持花括号列表、`std::span`、`std::vector` / `std::array` 左值） |
+| `application& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND` | 原子替换整组已暂存监听配置（支持花括号列表、`std::span`、`std::vector` / `std::array` 左值）；空列表或验证失败抛 `std::invalid_argument`，不改变已暂存配置；清空用 `listen(nullptr)` |
 | `application& set_listeners(argument_list<listen_config> configs) && = delete` | 禁止对右值应用配置 |
 | `template <std::same_as<std::nullptr_t> null_type> application& listen(null_type) & RUVIA_LIFETIMEBOUND` | 清空全部已暂存监听配置，清除凭据秘密并关闭未消费的继承 socket（`std::same_as<std::nullptr_t>` 编译期拒绝整数字面量 `0` / `NULL`） |
 | `template <std::same_as<std::nullptr_t> null_type> application& listen(null_type) && = delete` | 禁止对右值应用配置 |
@@ -754,7 +754,7 @@ ruvia::app()
 
 - **要求**：每个句柄须已在 `address_` 与所配端口上服务其服务（`http_`/`https_` 为监听 TCP，`http3_` 为已绑定 UDP；通配 `address_` 匹配通配绑定）；非空向量要求对应服务已启用。空向量照常绑定。
 - **所有权**：监听配置调用从调用起接管新句柄并设为 close-on-exec（Windows 不可继承）；句柄重复或检查失败抛 `std::invalid_argument`。失败只关闭该次调用新接管的句柄，不影响宿主已暂存的监听句柄。
-- **消费**：下一次 `run()` 无论结果都消费它们，之后的运行重新绑定；被 `listen()` 替换而未消费的句柄被关闭。
+- **消费**：下一次 `run()` 无论结果都消费它们，之后的运行重新绑定；`set_listeners(...)` 替换或 `listen(nullptr)` 清空时关闭原来未消费的句柄；`listen(config)` 只追加。
 - **POSIX**：向量须每 worker 一个，否则 `run()`（或 `add_listener()`）抛 `std::invalid_argument`；socket *i* 服务 worker *i*；`http3_` 的 socket *i* 须是其 `SO_REUSEPORT` 组的第 *i* 个成员（即 `duplicate_listener_sockets()` 返回顺序），否则 QUIC 包只能经用户态转交到达所属 worker。
 - **Windows**：向量至多一个（否则 `std::invalid_argument`），acceptor 线程像自绑 socket 一样使用；已被其他进程关联 I/O 完成端口的 socket 不能接管，启动失败。
 - **共享端口**：只接受 `https_` 中的 TCP 句柄；非空 `http_` 被拒绝。
@@ -880,9 +880,9 @@ co_await std::move(prepared).activate();
 | `http_server& operator=(const http_server&) = delete` | 禁止复制赋值 |
 | `http_server(http_server&&) = delete` | 禁止移动：会话与冷任务引用宿主地址 |
 | `http_server& operator=(http_server&&) = delete` | 禁止移动赋值 |
-| `http_server& listen(listen_config config) & RUVIA_LIFETIMEBOUND` | 所属循环、仅 `start()` 前：追加单个暂存监听配置，不加载凭据；`start()` 后调用同步抛 `std::logic_error`；`start()` 加载并检查（含 `dispatch_`）；运行期新增用 `add_listener()` |
+| `http_server& listen(listen_config config) & RUVIA_LIFETIMEBOUND` | 所属循环、仅 `start()` 前：追加单个暂存监听配置，不加载凭据；重复端点抛 `std::invalid_argument`，不改变已暂存配置；`start()` 后调用同步抛 `std::logic_error`；`start()` 加载并检查（含 `dispatch_`）；运行期新增用 `add_listener()` |
 | `http_server& listen(listen_config) && = delete` | 禁止对右值宿主配置 |
-| `http_server& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：原子替换整组已暂存监听配置；`start()` 后调用同步抛 `std::logic_error`（`&& = delete`） |
+| `http_server& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：原子替换整组已暂存监听配置；空列表或验证失败抛 `std::invalid_argument`，不改变已暂存配置；清空用 `listen(nullptr)`；`start()` 后调用同步抛 `std::logic_error`（`&& = delete`） |
 | `template <std::same_as<std::nullptr_t> null_type> http_server& listen(null_type) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：清空全部已暂存监听配置（拒绝整数字面量 `0`；`start()` 后调用同步抛 `std::logic_error`；`&& = delete`） |
 | `task<prepared_listener> prepare_listeners(argument_list<listen_config> configs) &` | 整批准备、共享一次提交/回滚，全部就绪后返回；地址/TLS 配置在调用时复制，继承 socket 所有权同时转入（含冷任务） |
 | `task<prepared_listener> prepare_listeners(argument_list<listen_config>) && = delete` | 禁止对右值宿主发起 |
@@ -947,8 +947,8 @@ ruvia::task<void> serve(ruvia::event_loop loop, ruvia::stop_token stop) {
 | `http_server_group& operator=(const http_server_group&) = delete` | 禁止复制赋值 |
 | `http_server_group(http_server_group&&) = delete` | 禁止移动：会话与冷任务引用宿主地址 |
 | `http_server_group& operator=(http_server_group&&) = delete` | 禁止移动赋值 |
-| `http_server_group& listen(listen_config config) & RUVIA_LIFETIMEBOUND` | 任意线程、仅启动前：追加单个暂存监听配置，`start()` 后调用同步抛 `std::logic_error`；`start()` 加载并检查（含 `dispatch_`；`&& = delete`） |
-| `http_server_group& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND` | 任意线程、仅启动前：原子替换整组已暂存监听配置，`start()` 后调用同步抛 `std::logic_error`（`&& = delete`） |
+| `http_server_group& listen(listen_config config) & RUVIA_LIFETIMEBOUND` | 任意线程、仅启动前：追加单个暂存监听配置；重复端点抛 `std::invalid_argument`，不改变已暂存配置；`start()` 后调用同步抛 `std::logic_error`；`start()` 加载并检查（含 `dispatch_`；`&& = delete`） |
+| `http_server_group& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND` | 任意线程、仅启动前：原子替换整组已暂存监听配置；空列表或验证失败抛 `std::invalid_argument`，不改变已暂存配置；清空用 `listen(nullptr)`；`start()` 后调用同步抛 `std::logic_error`（`&& = delete`） |
 | `template <std::same_as<std::nullptr_t> null_type> http_server_group& listen(null_type) & RUVIA_LIFETIMEBOUND` | 任意线程、仅启动前：清空全部已暂存监听配置（拒绝整数字面量 `0`；`start()` 后调用同步抛 `std::logic_error`；`&& = delete`） |
 | `task<void> add_connection_service(worker_ref caller, listen_config config) &` | 启动前或运行期准备供 `adopt` 的服务；失败整组回滚 |
 | `task<void> add_connection_service(worker_ref, listen_config) && = delete` | 禁止对右值宿主发起 |
@@ -1716,7 +1716,7 @@ ruvia::http_server server(loop,
 - **处理器参数与返回值**：HTTP 路由闭包以 `context&` 为首参，除 `task<http_response>` / `task<void>` 外，亦支持同步返回 `http_response`、`void`、任意满足 `json_serializable` 的模型 `M` 及异步 `task<M>`（自动经 `c.json(model)` 序列化返回）；WebSocket 路由以 `(upgraded_context&, websocket&)`、隧道路由以 `(upgraded_context&, http_tunnel&)` 为前两参；需要消费校验结果时追加[模型参数](#api-model-binding-h)。
 - **路由分组与值传递修饰符**：`router::group(prefix, ...)` 与 `route_group::group(prefix, ...)` 支持返回保留组级模型类型列表的可链式嵌套 `route_group<GroupModels...>` 句柄（使组内路由拥有与 `RUVIA_GROUP_BEGIN` 一致的编译期模型签名校验，全部链式方法均标 `& RUVIA_LIFETIMEBOUND` 并删除 `&&` 重载）或接收 `[](auto& group) {}` 回调作用域，自动规范化路径拼接并继承组级中间件；所有路由注册与分组入口既支持模板实参修饰符（如 `add<body_limit<4096>>(...)`），也支持在 handler 前直接按值传入有状态修饰符（如 `get("/login", rate_limit({.rps_ = 5}), handler)`）。所有按值传递的中间件（宿主级、组级与单路由级）统一要求 `std::copy_constructible`，支持多 Worker 安全克隆且杜绝移后空壳，并在 `freeze()` 失败时完整回滚保留。
 - **升级路由**：WebSocket/隧道路由的中间件链终端经 `request_stream::accept_websocket()` / `accept_tunnel()` 握手（CONNECT 回 `200`，HTTP/1.1 Upgrade 回 `101`），再以已协商上下文与会话对象运行处理器；握手被拒绝或请求未提供升级时回答 `400`，不运行处理器。见 [`request_stream.h`](#api-request-stream-h)。
-- **借入客户端与状态**：`bind_*` 把调用方拥有的客户端/状态借给本 router 分发的请求，使 `ruvia::redis(c, alias)`、`ruvia::db(c, alias)`、`c.http_client(alias)`、`c.worker_state<T>()` 以及 [`session_middleware`](#api-session-h)（经 `ruvia::session(c)`）等基于它们的中间件在独立 `http_server` 下可用。借入任一客户端后，客户端查找只在本 router 借入集合内解析；借入任一状态后，状态查找同理；未借入的类别沿用宿主注册。
+- **借入客户端与状态**：`bind_*` 把调用方拥有的客户端/状态借给本 router 分发的请求，使 `ruvia::redis(c, alias)`、`ruvia::db(c, alias)`、`c.http_client(alias)`、`c.worker_state<T>()` 以及 [`session_middleware`](#api-session-h)（经 `ruvia::session(c)`）等基于它们的中间件在独立 `http_server` 下可用。同类客户端按别名、状态按类型优先选用 router 的显式绑定；未命中时回退到宿主注册。客户端覆盖只针对支持查找这些借入实例的能力，不替换任意扩展注册表。
 - **借入约束**：客户端必须运行在本 router 的 worker 上（否则 `std::invalid_argument`）；同类别别名唯一，`"default"` 为无别名查找所指；客户端与状态须覆盖全部分发——在服务本 router 的宿主 shutdown 完成后才关闭或销毁。
 
 #### 6.2.3 API 目录
@@ -1767,7 +1767,7 @@ ruvia::http_server server(loop,
 #### 7.1.1 定位要点
 
 - **组成**：`class context final : public worker_services_access<context>, public request_exchange<context>`。worker 资源（`worker_state<T>()`、`run_blocking()`、`env()`、`http_client()`）来自 [`worker_services_access`](#api-worker-services-h)（数据层通过自由函数 `ruvia::db(c)` / `ruvia::redis(c)` 扩展）；连接、流式输出与响应 builder 来自本头的 `request_exchange`；`context` 自身增加只读请求头访问（`request()`）、可变请求体消费（`read_body_*()`、`read_json()` 等）、请求级状态（`state()`）、子请求、URL 生成与响应选择。
-- **router 内**：在 [`router::dispatch`](#api-router-h) 中，worker 资源解析到该 router 借入的状态与客户端；执行器与客户端绑定本请求的操作寿命与 `stop_token()`。
+- **router 内**：在 [`router::dispatch`](#api-router-h) 中，worker 资源优先使用该 router 对应的状态类型或客户端别名绑定，未命中时回退到宿主；执行器与客户端绑定本请求的操作寿命与 `stop_token()`。
 - **不可复制/移动**：`context` 的拷贝/移动构造与赋值均 `= delete`，由框架按引用传给处理器；构造函数私有。
 - **借用**：`request()`、`state()`、`connection()`、`worker()` 等返回值借用 context，`const&&` 重载 `= delete` 以拒绝从临时对象取借用视图。
 - **按需包含能力头**：`"ruvia/context.h"` 仅引入轻量 `validation_issue.h`，不传递包含模型 schema 模板；调用 `c.read_json<T>()` / `read_form<T>()` / `read_json_if<T>()` / `read_form_if<T>()` 须按需包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)，调用 `c.json(value)` 须使目标类型满足 `json_serializable`（`json_model_codec<T>` 或 `to_json(value)` 可见，按需包含 [`"ruvia/model_json.h"`](#api-model-json-h) 或 [`"ruvia/json_value.h"`](#api-json-value-h)）。经 context 访问的其他能力按需包含其定义头：`"ruvia/http_client.h"`、`"ruvia/websocket.h"`、`"ruvia/http_tunnel.h"`、`"ruvia/streaming.h"`、`"ruvia/session.h"`（`ruvia::session(c)` / `ruvia::try_session(c)`）。
@@ -2105,14 +2105,14 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `context(context&&) = delete` | 不可移动：借用视图、绑定与子操作按地址引用 context |
 | `context& operator=(context&&) = delete` | 不可移动赋值 |
 | `context_request request() const& noexcept RUVIA_LIFETIMEBOUND` | 纯只读请求头与元数据门面（`const&& = delete`） |
-| `body_reader& body_stream() & RUVIA_LIFETIMEBOUND` | 拉式请求体流读取器（[`streaming.h`](#api-streaming-h)）；仅在未先调用缓冲读取或 `discard_body()` 前可用，混用抛 `std::logic_error`（`&& = delete`） |
-| `task<std::string_view> read_body_text(operation_options operation = {}) &` | **异常通道**缓冲读取：拉取并解码完整正文文本视图（借用 context；线面超限/解码失败抛 `http_protocol_error`，超时/取消抛 `std::system_error`；缓冲成功后重复调用 O(1) 复用已缓存视图；并发读取重入、已 `discard_body()` 或前次非中断消费失败后再读同步抛 `std::logic_error`；`&& = delete`） |
+| `body_reader& body_stream() & RUVIA_LIFETIMEBOUND` | 拉式请求体流读取器（[`streaming.h`](#api-streaming-h)）；缓冲成功后启动流式读取返回 EOF，不重放缓存；已丢弃或前次非中断消费失败时，启动读取抛 `std::logic_error`（`&& = delete`） |
+| `task<std::string_view> read_body_text(operation_options operation = {}) &` | **异常通道**：冷任务启动后缓冲并解码未读正文，返回借用 context 的视图；缓冲成功后 O(1) 复用该缓存，不补回已流式消费的字节。并发消费、已丢弃或前次非中断消费失败时在任务启动后抛 `std::logic_error`；超限/解码失败走异常通道，超时/取消抛 `std::system_error`（`&& = delete`） |
 | `task<std::span<const std::byte>> read_body_bytes(operation_options operation = {}) &` | 与 `read_body_text()` 共用同一解码后缓存与异常/单车道状态机契约（`&& = delete`） |
 | `task<std::string> read_body(operation_options operation = {}) &` | 返回解码后正文的拥有型拷贝并保留内部缓存，契约同 `read_body_text()`（`&& = delete`） |
-| `task<void> discard_body(operation_options operation = {}) &` | **异常通道**丢弃剩余请求正文；完成后再次读取正文同步抛 `std::logic_error`（`&& = delete`） |
-| `template <typename t_type> task<tl::expected<t_type, request_bind_error>> read_json(operation_options = {}, request_model_parse_options = {}) &` | **值错误通道**（须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)）：本地 `options.parse_` 含 `0` 配额或 `options.validation_error_status_` 非 4xx/5xx **同步抛 `std::invalid_argument`**，并发重入/已丢弃/前次失败后再读**同步抛 `std::logic_error`**；`Content-Type` 不符（`415`）、`Content-Encoding` 非法/不支持（`400`/`415`）、超限（`413`）及 JSON 语法/校验失败返回 `tl::unexpected<request_bind_error>`（`&& = delete`） |
+| `task<void> discard_body(operation_options operation = {}) &` | **异常通道**：冷任务启动后丢弃剩余正文。缓冲成功后丢弃不清除缓存；重复丢弃也是空操作。实际丢弃后启动读取、与其他正文操作并发启动、或前次非中断消费失败后启动丢弃时抛 `std::logic_error`（`&& = delete`） |
+| `template <typename t_type> task<tl::expected<t_type, request_bind_error>> read_json(operation_options = {}, request_model_parse_options = {}) &` | **值错误通道**（须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)）：本地 `options.parse_` 含 `0` 配额或 `options.validation_error_status_` 非 4xx/5xx **同步抛 `std::invalid_argument`**。任务启动后，若需读取正文，则共享 `read_body_text()` 的剩余正文、缓存和单车道；并发重入、已丢弃或前次非中断消费失败抛 `std::logic_error`，超时/取消抛 `std::system_error`。`Content-Type` 不符（`415`）、`Content-Encoding` 非法/不支持（`400`/`415`）、超限（`413`）及 JSON 语法/校验失败返回 `tl::unexpected<request_bind_error>`（`&& = delete`） |
 | `template <typename t_type> task<tl::expected<t_type, request_bind_error>> read_form(operation_options = {}, request_model_parse_options = {}) &` | **值错误通道**（须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)）：`application/x-www-form-urlencoded` 表单解析与校验，同步前置异常与 `request_bind_error` 分界同 `read_json()`（`&& = delete`） |
-| `template <typename t_type> task<tl::expected<std::optional<t_type>, request_bind_error>> read_json_if(operation_options = {}, request_model_parse_options = {}) &` | 须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)；`Content-Type` 不匹配时返回含 `std::nullopt` 的成功值，其余同步前置异常与 `request_bind_error` 分界同 `read_json()`（`&& = delete`） |
+| `template <typename t_type> task<tl::expected<std::optional<t_type>, request_bind_error>> read_json_if(operation_options = {}, request_model_parse_options = {}) &` | 须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)；任务启动后，`Content-Type` 不匹配时不读取正文，返回含 `std::nullopt` 的成功值；其余异常与值错误分界同 `read_json()`（`&& = delete`） |
 | `template <typename t_type> task<tl::expected<std::optional<t_type>, request_bind_error>> read_form_if(operation_options = {}, request_model_parse_options = {}) &` | 须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)；同上，表单（`&& = delete`） |
 | `task<std::vector<multipart_part>> read_multipart(operation_options operation = {}) &` | **异常通道**缓冲并解析 `multipart/form-data`，解码受支持的 `Content-Encoding`（[`multipart_part`](ruvia-http.md#api-http-multipart-h)；`&& = delete`） |
 | `std::exception_ptr exception() const noexcept` | 使当前中间件/处理器分发失败的异常，无则空；与构造错误响应的 `error()` 无关 |
@@ -3957,7 +3957,7 @@ co_return c.text(std::move(*body).take_text());
 
 携带的 `operation_options` 默认空令牌。
 
-- **作用域失效与同步前置异常 vs `tl::expected` 分界**：`http_client_ref` 绑定宿主 `operation_scope`（可复制，禁止跨请求留存）——① **宿主作用域收尾失效后，含 `stats()`、`dns_snapshot()`、`update_dns()`、`host()`、`port()`、`scheme()`、`origin()`、`refresh_dns()`、`resolve_dns()`、`migrate()`、`close_connection()`、`next_advertisement()`、`next_push()` 及请求构建器在内的全部方法均同步抛 `std::logic_error`**；② 不在所属 Worker 线程调用或无固定 origin 的出口 alias 未传 `authority_` / 调无参 `refresh_dns()` / `resolve_dns()` / `update_dns()` **同步抛 `std::logic_error`**；非正 `timeout_duration`、非法 `authority_`/`dial_host_`/`server_name_`、`http` 配 `server_name_` 或仅 H3、非法 `CONNECT`/`CONNECT-UDP` 头或需要域名解析但 Worker 未绑定 `blocking_pool` **同步抛 `std::invalid_argument`**；③ 非法 HTTP 方法/目标/普通请求头语法（`invalid_request`）、池关闭（`closing`）、队列/连接满、DNS/TCP/TLS/超时/取消/对端协议错误/响应超限以 `tl::unexpected<http_client_failure>` 值返回。
+- **作用域失效、前置异常与 `tl::expected`**：① `http_client_ref` 可复制但不可跨请求留存；宿主 `operation_scope` 收尾后其操作（含查询和创建请求构建器）同步抛 `std::logic_error`。跨 Worker 调用、无固定 origin 时调用无参 `refresh_dns()` / `resolve_dns()` / `update_dns()` 也属于逻辑错误。② 请求构建器可先创建再通过 `configure()` 设置 `authority_`；`configure()` 同步拒绝语法非法的 `authority_` / `dial_host_` / `server_name_` 或非正阶段时限（`std::invalid_argument`）。非正操作时限或非法 `CONNECT` / `CONNECT-UDP` 头也属于本地参数异常。无固定 origin 的请求未设置 `authority_`，则在启动 `send()` 返回的冷任务、为本次请求解析路由时抛 `std::invalid_argument`，不返回值错误；依赖所选路由的配置（如给 `http` 设置 `server_name_` 或仅启用 H3）也在路由解析时检查。③ 非法 HTTP 方法/目标/普通请求头语法（`invalid_request`）、池关闭（`closing`）、队列/连接满、DNS/TCP/TLS/超时/取消/对端协议错误/响应超限以 `tl::unexpected<http_client_failure>` 值返回。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -4101,9 +4101,9 @@ co_return c.text(std::move(*body).take_text());
 | `task<tl::expected<http_client_response_bytes, http_client_failure>> bytes(std::size_t = default_max_buffered_body_bytes, operation_options = {}) && = delete` | 禁止在临时响应上调用：冷任务借用响应 |
 | `template <json_parsable value_type> task<tl::expected<http_client_response_json<value_type>, http_client_failure>> json(std::size_t max_bytes = default_max_buffered_body_bytes, operation_options operation = {}) &` | 调用处按需包含 [`"ruvia/model_json.h"`](#api-model-json-h) 或 `"ruvia/json_value.h"`。与 `bytes()` 共用读通道、限额及截止期；正文连续时直接借用解析，分散时合并一次。成功返回只移动的模型拥有者，左值的 `.value()` 提供模型只读引用。预算按输入正文字节数保留至结果析构，不是模型实际堆占用量。传输、预算与 JSON 校验错误统一返回 `http_client_failure`（校验错误为 `invalid_json`，附 `issues()`）。 |
 | `template <json_parsable value_type> task<tl::expected<http_client_response_json<value_type>, http_client_failure>> json(std::size_t = default_max_buffered_body_bytes, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
-| `task<tl::expected<void, http_client_failure>> pipe_to(context& output, operation_options operation = {}) &` | **双端 `operation_scope` 与错误分界**：同时绑定上游响应 `body_operation_scope` 与下游 `output` 的 `operation_scope`（任一已关闭同步抛 `std::logic_error`），且协程帧保活底层响应状态；**上游客户端读取或 `Connection` 协议失败返回 `tl::unexpected<http_client_failure>`**（若下游头已提交则中止下游流），**而下游写出失败或转发不变量违约（目标已提交、已部分消费的 `206`、已自动解码的 `Cache-Control: no-transform`）直接向调用方抛异常**；其余转发规则见 11.3.2 |
+| `task<tl::expected<void, http_client_failure>> pipe_to(context& output, operation_options operation = {}) &` | 同时绑定上游响应 `body_operation_scope` 与下游 `output` 的 `operation_scope`（任一已关闭同步抛 `std::logic_error`），且保活底层响应状态。上游读取或 `Connection` 协议失败、本次操作取消或超时（包括等待下游写出）返回 `tl::unexpected<http_client_failure>`；若已提交下游头则中止下游流。非本次操作中断引起的下游写出失败与转发不变量违约（目标已提交、已部分消费的 `206`、已自动解码的 `Cache-Control: no-transform`）抛异常；其余规则见 11.3.2 |
 | `task<tl::expected<void, http_client_failure>> pipe_to(context&, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
-| `task<tl::expected<void, http_client_failure>> pipe_to(request_stream& output, operation_options operation = {}) &` | 同上，目标为 `request_stream`（同样双端 `operation_scope` 绑定与上游值错误 vs 下游异常分界） |
+| `task<tl::expected<void, http_client_failure>> pipe_to(request_stream& output, operation_options operation = {}) &` | 同上，目标为 `request_stream` |
 | `task<tl::expected<void, http_client_failure>> pipe_to(request_stream&, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 
 #### 11.3.9 `class http_client_response_body final`
@@ -4122,7 +4122,7 @@ co_return c.text(std::move(*body).take_text());
 | `task<tl::expected<std::optional<std::span<const std::byte>>, http_client_failure>> read(operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 | `task<tl::expected<std::optional<std::string_view>, http_client_failure>> read_text(operation_options operation = {}) &` | 同一读通道，以字符视图返回，不解码或校验字符集 |
 | `task<tl::expected<std::optional<std::string_view>, http_client_failure>> read_text(operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
-| `task<tl::expected<void, http_client_failure>> pipe_to(response_stream_writer& output, operation_options operation = {}) &` | 以自然背压转发正文：**同时绑定上游响应 `body_operation_scope` 与下游 `output` 的 `operation_scope`（任一已关闭同步抛 `std::logic_error`）**；调用者先 `commit()`，仅 `body` 结果才启动。**上游读取/解码失败返回 `tl::unexpected<http_client_failure>`**（上游读取等待仅被本次 `operation` 中断时保留游标可续传，上游正文硬失败则中止下游），**下游 `output` 写出失败直接向调用方抛异常** |
+| `task<tl::expected<void, http_client_failure>> pipe_to(response_stream_writer& output, operation_options operation = {}) &` | 以自然背压转发正文，同时绑定上下游 `operation_scope`（任一已关闭同步抛 `std::logic_error`）；调用者先 `commit()`，仅 `body` 结果才启动。上游读取/解码失败、本次操作取消或超时（包括等待下游写出）返回 `tl::unexpected<http_client_failure>`。仅上游等待被本次操作中断时保留游标，可续传；上游硬失败或中断导致下游写出失败时，下游流中止。其他下游写出失败抛异常 |
 | `task<tl::expected<void, http_client_failure>> pipe_to(response_stream_writer&, operation_options = {}) && = delete` | 禁止在临时对象上调用：返回的冷任务借用本对象，临时对象在任务运行前已销毁 |
 | `tl::expected<bool, http_client_failure> verify_complete() const` | 尚有未读正文或接收未终止时返回 `false`；耗尽后仅正常完成返回 `true`；传输、解码或提前关闭失败返回 `unexpected(http_client_failure)`；独立上传失败不影响已完整接收的响应；移后空态或跨 Worker 调用同步抛 `std::logic_error` |
 

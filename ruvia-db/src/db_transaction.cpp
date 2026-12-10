@@ -639,6 +639,13 @@ task<void> db_transaction::recover_savepoint(state_type& state, std::string_view
     co_await state.owner_->run_identifier_command("RELEASE SAVEPOINT ", name, {}, savepoint_op::release, statement_context::savepoint_recovery);
 }
 
+std::optional<task<void>> db_transaction::retire_after_savepoint_failure(state_type& state, operation_guard_type& operation, std::exception_ptr failure) {
+    operation.start();
+    auto transaction = transaction_statement(operation.lease(), false);
+    transaction.on_failure_ = detail::db_transaction_failure_action::abort_lease;
+    return finish_transaction_statement(operation, transaction, state.owner_->io_metrics_, std::move(failure));
+}
+
 void db_transaction::validate_savepoint_entry(std::string_view name) const {
     registration_.require_active();
     const auto& lease_value = state_->operation_.preparation_payload();
@@ -650,7 +657,10 @@ task<void> db_transaction::run_identifier_command(std::string_view prefix, std::
     registration_.require_active();
     const auto& lease_value = state_->operation_.preparation_payload();
     const auto& policy = detail::sql_dialect_policy(detail::db_pool_driver(lease_value.client_));
-    detail::validate_db_identifier(name, policy);
+    // Internal scoped commands use the owned name validated by in_savepoint().
+    if (context == statement_context::attached) {
+        detail::validate_db_identifier(name, policy);
+    }
     std::string sql;
     sql.reserve(prefix.size() + name.size() + 2);
     sql.append(prefix);

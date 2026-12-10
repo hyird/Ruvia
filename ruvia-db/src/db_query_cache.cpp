@@ -1712,9 +1712,9 @@ private:
 };
 
 void db_query_cache_state::close_now() noexcept {
+    // Keep maintenance open for committed writes handed off by pool cleanup.
     closed_ = true;
     stop_.request_stop();
-    maintenance_scope_.request_stop();
 }
 
 task<void> db_query_cache_state::join() {
@@ -1723,14 +1723,15 @@ task<void> db_query_cache_state::join() {
 
 task<void> db_query_cache_state::run_scheduled_write_invalidation(db_query_cache_state& self, db_write_set owned_writes) {
     try {
-        co_await self.invalidate_tables(owned_writes.tables_, owned_writes.wildcard_, nullptr, {.timeout_ = std::chrono::seconds(5)}, {});
+        co_await self.advance_generations(generation_keys(self.prefix_, std::span<const std::string>(owned_writes.tables_), owned_writes.wildcard_),
+            self.ignore_errors_, nullptr, {.timeout_ = std::chrono::seconds(5)}, {}, invalidation_context::scheduled_committed_write);
     } catch (...) {
         report_unhandled_failure("invalidating cache after dropped transaction implicit commit", std::current_exception());
     }
 }
 
 void db_query_cache_state::schedule_invalidate_writes(db_write_set writes) noexcept {
-    if (writes.empty() || closed_ || stop_.stop_requested() || maintenance_scope_.stop_requested()) {
+    if (writes.empty()) {
         return;
     }
     try {
@@ -2014,12 +2015,15 @@ task<void> db_query_cache_state::invalidate_tags(std::span<const std::string_vie
     return advance_generations(generation_keys(prefix_, tags, false), false, io_metrics, std::move(options), std::move(request_stop));
 }
 
-task<void> db_query_cache_state::advance_generations(std::vector<std::string> gen_keys, bool ignore_errors, request_io_metrics* io_metrics, operation_options caller_options, stop_token request_stop) {
-    require_open();
+task<void> db_query_cache_state::advance_generations(std::vector<std::string> gen_keys, bool ignore_errors, request_io_metrics* io_metrics, operation_options caller_options, stop_token request_stop, invalidation_context context) {
+    const bool ordinary = context == invalidation_context::ordinary;
+    if (ordinary) {
+        require_open();
+    }
     if (gen_keys.empty()) {
         co_return;
     }
-    const linked_operation_options linked(caller_options, stop_.token(), request_stop);
+    const linked_operation_options linked(caller_options, ordinary ? stop_.token() : stop_token{}, request_stop);
     const operation_options& options = linked.options();
     scoped_request_io_timer timer(tracks_redis_io_metrics_ ? io_metrics : nullptr, "redis");
     const operation_deadline deadline(options.timeout_);

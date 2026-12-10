@@ -216,7 +216,7 @@ struct request_head_write_plan final {
 // bytes streams n bytes; known_length(0) is explicit empty content.
 [[nodiscard]] constexpr http_request_content_plan http1_wire_content(const http_request_content_plan& content) noexcept {
     if (const auto* known = content.known_length_content()) {
-        if (known->bytes()) {
+        if (known->text()) {
             return content;
         }
         return known->length().value() == 0 ? http_request_content_plan::bytes(std::string_view{}) : http_request_content_plan::streaming(known->length());

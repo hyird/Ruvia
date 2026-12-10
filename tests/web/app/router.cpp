@@ -229,11 +229,21 @@ TEST(Ruvia, public_router_dispatches_parameters_bodies_streams_methods_and_middl
         });
         routes.add<ruvia::rate_limit<1, 60'000>>("GET", "/api/limited", &parameter);
         routes.add("PROPFIND", "/extension", &parameter);
+        routes.add<limited_stream_body>("POST", "/outer-body", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
+            co_return context.text("left for the outer handler");
+        });
         routes.freeze();
         EXPECT_THROW(routes.add("GET", "/late", &parameter), std::logic_error);
 
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
-            return routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
+            if (stream.request().path() == "/outer-body") {
+                std::string body;
+                while (const auto chunk = co_await stream.body_stream().read_text()) {
+                    body.append(*chunk);
+                }
+                EXPECT_EQ(body, "four");
+            }
         }, .connection_failure_ = [&](const ruvia::connection_failure_record&) noexcept {
             ++connection_failures;
         }});
@@ -283,6 +293,18 @@ TEST(Ruvia, public_router_dispatches_parameters_bodies_streams_methods_and_middl
                     EXPECT_TRUE(rejected.has_value());
                     if (rejected) {
                         EXPECT_EQ(rejected->text(), "router error");
+                    }
+                }
+            }
+            {
+                auto response = co_await client.ref().post("/outer-body").body("four").send();
+                EXPECT_TRUE(response.has_value());
+                if (response) {
+                    EXPECT_EQ(response->status(), ruvia::http_status::ok);
+                    const auto content = co_await response->bytes();
+                    EXPECT_TRUE(content.has_value());
+                    if (content) {
+                        EXPECT_EQ(content->text(), "left for the outer handler");
                     }
                 }
             }

@@ -42,7 +42,7 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 | 访问形态 | 统一命名与限定 | 返回类型与所有权契约 |
 | --- | --- | --- |
 | 只读字节借用 | `bytes() const&` | `byte_view`（`std::span<const std::byte>`）；不复制，不保活底层存储。 |
-| 只读文本借用 | `text() const&`、`view() const&` | `std::string_view`；不保证末尾 `'\0'`。对依赖宿主存储的访问器，使用左值宿主并遵守其失效规则。 |
+| 只读文本借用 | `text() const&`、`view() const&` | `std::string_view`；可缺席的文本借用用 `std::optional` 包装。视图不保证末尾 `'\0'`。对依赖宿主存储的访问器，使用左值宿主并遵守其失效规则。 |
 | 右值字节接管 | `take_bytes() &&` | 返回拥有型字节容器。表示匹配时可移出原有缓冲；转换存储表示时可能复制、分配。 |
 | 右值文本接管 | `take_text() &&`；模型/JSON 的相应接口可为 `take_string() &&` | 返回拥有型文本；例如 `outbound_bytes` 从字节存储取文本时会复制，从文本存储取文本时走 `std::string` 移动。 |
 | 显式深拷贝 | `clone() const` | 对明确提供 `clone()` 的类型获取独立副本；是否也支持直接拷贝由类型决定。 |

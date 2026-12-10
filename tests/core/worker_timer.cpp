@@ -824,6 +824,73 @@ TEST(Ruvia, timer_fractional_duration_conversion_avoids_intermediate_overflow) {
     EXPECT_EQ(ruvia::saturating_duration_cast(unsigned_type::max()), target_type::max());
 }
 
+TEST(Ruvia, timer_duration_conversion_with_oversized_ratio_numerator) {
+    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
+    using input_type = std::chrono::duration<std::intmax_t, std::ratio<max, max - 2>>;
+    using target_type = std::chrono::duration<std::intmax_t, std::ratio<1, 4>>;
+    // At this count, 4 * max / (max - 2) yields max - 1 - 2 / (max - 2).
+    constexpr auto input = (max - 3) / 4;
+    static_assert(ruvia::saturating_duration_cast<target_type>(input_type{input}) == target_type{max - 1});
+    static_assert(ruvia::saturating_duration_cast<target_type>(input_type{-input}) == target_type{-(max - 2)});
+    EXPECT_EQ(ruvia::saturating_duration_cast<target_type>(input_type{input + 1}), (target_type::max)());
+    EXPECT_EQ(ruvia::saturating_duration_cast<target_type>(input_type{-input - 1}), (target_type::min)());
+}
+
+TEST(Ruvia, timer_duration_conversion_with_oversized_ratio_denominator) {
+    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
+    using input_type = std::chrono::duration<std::intmax_t, std::ratio<1, 4>>;
+    using target_type = std::chrono::duration<std::intmax_t, std::ratio<max, max - 2>>;
+    // (max - 1) * (max - 2) / (4 * max) is strictly above (max - 3) / 4.
+    constexpr auto whole = (max - 3) / 4;
+    static_assert(ruvia::saturating_duration_cast<target_type>(input_type{max - 1}) == target_type{whole + 1});
+    static_assert(ruvia::saturating_duration_cast<target_type>(input_type{-(max - 1)}) == target_type{-whole});
+    EXPECT_EQ(ruvia::saturating_duration_cast<target_type>(input_type{1}), target_type{1});
+    EXPECT_EQ(ruvia::saturating_duration_cast<target_type>(input_type{-1}), target_type::zero());
+}
+
+TEST(Ruvia, timer_duration_conversion_with_both_ratio_products_oversized) {
+    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
+    using smaller_ticks = std::chrono::duration<std::intmax_t, std::ratio<max, max - 1>>;
+    using larger_ticks = std::chrono::duration<std::intmax_t, std::ratio<max - 1, max - 2>>;
+    // The reduced factors are the ratio of consecutive products that differ by one.
+    static_assert(ruvia::saturating_duration_cast<smaller_ticks>(larger_ticks{max - 2}) == smaller_ticks{max - 1});
+    static_assert(ruvia::saturating_duration_cast<larger_ticks>((smaller_ticks::min)()) == larger_ticks{-max});
+    EXPECT_EQ(ruvia::saturating_duration_cast<smaller_ticks>(larger_ticks{1}), smaller_ticks{2});
+    EXPECT_EQ(ruvia::saturating_duration_cast<larger_ticks>(smaller_ticks{-1}), larger_ticks::zero());
+    EXPECT_EQ(ruvia::saturating_duration_cast<smaller_ticks>((larger_ticks::max)()), (smaller_ticks::max)());
+}
+
+TEST(Ruvia, timer_floating_duration_conversion_with_oversized_ratio) {
+    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
+    using quarters = std::chrono::duration<std::intmax_t, std::ratio<1, 4>>;
+    using floating_quarters = std::chrono::duration<long double, quarters::period>;
+    using larger_ticks = std::chrono::duration<std::intmax_t, std::ratio<max, max - 2>>;
+    using floating_ticks = std::chrono::duration<long double, larger_ticks::period>;
+    using floating_near_seconds = std::chrono::duration<long double, std::ratio<max - 1, max - 3>>;
+    static_assert(ruvia::saturating_duration_cast<quarters>((floating_ticks::max)()) == (quarters::max)());
+    static_assert(ruvia::saturating_duration_cast<quarters>((floating_ticks::min)()) == (quarters::min)());
+    static_assert(ruvia::saturating_duration_cast<larger_ticks>(floating_near_seconds{1.25L}) == larger_ticks{2});
+    static_assert(ruvia::saturating_duration_cast<larger_ticks>(floating_near_seconds{std::numeric_limits<long double>::quiet_NaN()}) == larger_ticks::zero());
+
+    const auto tiny = (std::numeric_limits<long double>::denorm_min)();
+    EXPECT_EQ(ruvia::saturating_duration_cast<larger_ticks>(floating_quarters{tiny}), larger_ticks{1});
+    EXPECT_EQ(ruvia::saturating_duration_cast<larger_ticks>(floating_quarters{-tiny}), larger_ticks::zero());
+    const auto infinity = std::numeric_limits<long double>::infinity();
+    EXPECT_EQ(ruvia::saturating_duration_cast<larger_ticks>(floating_quarters{infinity}), (larger_ticks::max)());
+    EXPECT_EQ(ruvia::saturating_duration_cast<larger_ticks>(floating_quarters{-infinity}), (larger_ticks::min)());
+}
+
+TEST(Ruvia, ceil_milliseconds_rounds_and_saturates_with_oversized_ratio) {
+    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
+    using input_type = std::chrono::duration<std::intmax_t, std::ratio<max, max - 1>>;
+    using std::chrono::milliseconds;
+    constexpr auto whole_seconds = (milliseconds::max)().count() / 1000 - 1;
+    static_assert(ruvia::ceil_milliseconds(input_type{whole_seconds}) == milliseconds{whole_seconds * 1000 + 1});
+    EXPECT_EQ(ruvia::ceil_milliseconds(input_type{1}), milliseconds{1001});
+    EXPECT_EQ(ruvia::ceil_milliseconds((input_type::max)()), (milliseconds::max)());
+    EXPECT_EQ(ruvia::ceil_milliseconds((input_type::min)()), milliseconds::zero());
+}
+
 TEST(Ruvia, timer_floating_duration_rounds_in_cxx20_constant_expressions) {
     using input_type = std::chrono::duration<double, std::milli>;
     using milliseconds = std::chrono::milliseconds;
@@ -835,7 +902,7 @@ TEST(Ruvia, timer_floating_duration_rounds_in_cxx20_constant_expressions) {
     static_assert(ruvia::saturating_duration_cast<narrow_ticks>(input_type{1000.0}) == (narrow_ticks::max)());
     static_assert(ruvia::saturating_duration_cast<narrow_ticks>(input_type{-1000.0}) == (narrow_ticks::min)());
 
-    // duration_cast multiplies before dividing, even for a shrinking ratio.
+    // Multiplying before dividing can overflow even for a shrinking ratio.
     using fractional_input = std::chrono::duration<long double, std::ratio<3, 5000>>;
     static_assert(ruvia::saturating_duration_cast<milliseconds>((fractional_input::max)()) == (milliseconds::max)());
     static_assert(ruvia::saturating_duration_cast<milliseconds>((fractional_input::min)()) == (milliseconds::min)());
@@ -894,6 +961,20 @@ TEST(Ruvia, deadline_after_rounds_unsigned_division_and_saturates_unsigned_scali
     EXPECT_EQ(ruvia::deadline_after(start, fine_delay{3}), start + duration{2});
     EXPECT_EQ(ruvia::deadline_after(start, coarse_delay{3}), start + duration{6});
     EXPECT_EQ(ruvia::deadline_after(start, (coarse_delay::max)()), (clock_type::time_point::max)());
+}
+
+TEST(Ruvia, deadline_after_rounds_and_saturates_with_oversized_ratio) {
+    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
+    using delay_type = std::chrono::duration<std::intmax_t, std::ratio<max, max - 1>>;
+    using clock_type = std::chrono::steady_clock;
+    using duration = clock_type::duration;
+    constexpr auto second = std::chrono::duration_cast<duration>(std::chrono::seconds{1});
+    constexpr auto maximum = (clock_type::time_point::max)();
+    constexpr auto start = maximum - second - duration{2};
+
+    EXPECT_EQ(ruvia::deadline_after(start, delay_type{1}), maximum - duration{1});
+    EXPECT_EQ(ruvia::deadline_after(start, delay_type{2}), maximum);
+    EXPECT_EQ(ruvia::deadline_after(start, delay_type{-1}), start);
 }
 
 TEST(Ruvia, timer_immediate_shutdown_works) {

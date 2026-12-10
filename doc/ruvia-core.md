@@ -1038,6 +1038,7 @@ flowchart LR
 | `template <duration_rep rep_type, typename period_type> [[nodiscard]] inline std::chrono::steady_clock::time_point deadline_after(std::chrono::duration<rep_type, period_type> delay) noexcept;` | 以 `steady_clock::now()` 为起点 |
 | `template <duration_rep rep_type, typename period_type> [[nodiscard]] constexpr std::chrono::milliseconds ceil_milliseconds(std::chrono::duration<rep_type, period_type> value) noexcept;` | 非正为零；正值向上取整到整毫秒并饱和 |
 
+- **周期范围**：源时长和目标时长的周期各自须为有效的 `std::ratio`；即使两者的换算比例超出 `std::ratio` 的表示范围，也可以换算。
 - **整数换算**：不宽于 `uintmax_t` 的整数计数按有理周期精确换算，正小数 tick 向上取整，负数向零截断，越界饱和。
 - **浮点换算**：经 `long double`，支持 C++20 常量求值；换算乘法可能溢出时提前饱和。NaN 为零，无穷饱和；正值换算下溢时保留一个目标 tick。
 

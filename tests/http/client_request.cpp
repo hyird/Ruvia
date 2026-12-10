@@ -130,13 +130,13 @@ TEST(Ruvia, http1_client_request_preparation_emits_one_canonical_scatter_gather_
     EXPECT_TRUE(gated != nullptr);
     EXPECT_TRUE(prepared->content().without_content() == nullptr);
     if (gated != nullptr) {
-        EXPECT_TRUE(gated->bytes() == std::string_view("payload"));
+        EXPECT_TRUE(gated->text() == std::string_view("payload"));
     }
     const std::array<std::byte, 7> raw_bytes{std::byte{'p'}, std::byte{'a'}, std::byte{'y'}, std::byte{'l'}, std::byte{'o'}, std::byte{'a'}, std::byte{'d'}};
     const auto byte_content = http_request_content_plan::bytes(std::span<const std::byte>(raw_bytes));
     EXPECT_TRUE(byte_content.known_length_content() != nullptr);
     if (const auto* borrowed = byte_content.known_length_content()) {
-        EXPECT_EQ(borrowed->bytes(), std::optional<std::string_view>("payload"));
+        EXPECT_EQ(borrowed->text(), std::optional<std::string_view>("payload"));
     }
 }
 
@@ -202,7 +202,7 @@ TEST(Ruvia, http1_client_request_content_distinguishes_absent_from_explicit_empt
     EXPECT_TRUE(empty.content_.without_content() == nullptr);
     EXPECT_TRUE(empty.content_.known_length_content() != nullptr);
     if (const auto* bytes = empty.content_.known_length_content()) {
-        EXPECT_TRUE(bytes->bytes() == std::string_view());
+        EXPECT_TRUE(bytes->text() == std::string_view());
     }
     prepared_fixture empty_fixture(http_origin_view::https({.host_ = "example.test"}), empty);
     const auto* empty_prepared = std::get_if<prepared_http1_client_request>(&empty_fixture.result_);
@@ -212,7 +212,7 @@ TEST(Ruvia, http1_client_request_content_distinguishes_absent_from_explicit_empt
         EXPECT_TRUE(immediate != nullptr);
         EXPECT_TRUE(!empty_prepared->continue_gated());
         if (immediate != nullptr) {
-            EXPECT_TRUE(immediate->bytes() == std::string_view());
+            EXPECT_TRUE(immediate->text() == std::string_view());
         }
         EXPECT_TRUE((empty_prepared->head().find("Content-Length: 0\r\n") != std::string_view::npos));
     }
@@ -578,7 +578,7 @@ TEST(Ruvia, http1_client_request_preparation_enforces_method_content_semantics) 
     if (prepared != nullptr) {
         EXPECT_TRUE(prepared->content().known_length_content() != nullptr);
         if (const auto* content = prepared->content().known_length_content()) {
-            EXPECT_EQ(content->bytes(), std::optional<std::string_view>("options body"));
+            EXPECT_EQ(content->text(), std::optional<std::string_view>("options body"));
         }
     }
 
@@ -602,7 +602,7 @@ TEST(Ruvia, http1_client_request_preparation_allows_empty_method_content) {
         const auto* content = prepared->content().known_length_content();
         EXPECT_TRUE(content != nullptr);
         if (content != nullptr) {
-            EXPECT_TRUE(content->bytes() == std::string_view());
+            EXPECT_TRUE(content->text() == std::string_view());
         }
 
         std::array<char, 1024> head_buffer;
@@ -969,7 +969,7 @@ TEST(Ruvia, http1_client_forwards_options_content_without_inventing_media_type) 
         }
         std::string wire(prepared->head());
         if (entry == 0) {
-            wire.append(*prepared->content().known_length_content()->bytes());
+            wire.append(*prepared->content().known_length_content()->text());
         } else {
             ruvia::http1_request_content_writer content(*prepared);
             const auto chunk = content.plan_chunk(incoming.body_);

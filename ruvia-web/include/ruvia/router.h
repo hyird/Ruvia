@@ -669,14 +669,14 @@ public:
     // Lend caller-owned clients and per-worker state to the requests this
     // router dispatches, so worker_services_access::http_client(alias),
     // worker_state<T>() and extension capabilities (such as ruvia::db() /
-    // ruvia::redis() bound via ruvia::bind_db() / ruvia::bind_redis()) resolve
-    // here. A router with any bound client resolves every client lookup only
-    // among its own, and one with any bound state every state lookup; otherwise
-    // the host's registrations apply. Each client must run on this router's
-    // worker (std::invalid_argument otherwise) and, like each state, outlive
-    // every dispatch: shut it down only after the host serving this router has
-    // shut down. Aliases are unique per kind; "default" is what alias-less
-    // lookups name.
+    // ruvia::redis() bound via ruvia::bind_db() / ruvia::bind_redis()) can use
+    // them. Explicit bindings take precedence for the matching client kind
+    // and alias or state type; a miss can use the host's registrations.
+    // This overlays individual bindings, not arbitrary extension registries.
+    // Each client must run on this router's worker (std::invalid_argument
+    // otherwise) and, like each state, outlive every dispatch: shut it down
+    // only after the host serving this router has shut down. Aliases are
+    // unique per kind; "default" is what alias-less lookups name.
     // alias names this client's default configuration in this router.
     router& bind_http_client(std::string_view alias, const http_client& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND;
     router& bind_http_client(std::string_view, const http_client&) && = delete;

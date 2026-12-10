@@ -277,9 +277,6 @@ void detail::db_registry::close_now() noexcept {
             pool.close_now();
         });
     }
-#ifdef RUVIA_ENABLE_REDIS
-    cache_scope_.seal();
-#endif
 }
 
 task<void> detail::db_registry::join() & {
@@ -288,6 +285,8 @@ task<void> detail::db_registry::join() & {
             return pool.join();
         });
     }
+    // Pool cleanup has handed off its committed writes; drain them before
+    // closing the cache's Redis capability.
     for (auto& entry : entries_) {
         if (entry.cache_) {
             co_await entry.cache_->join();

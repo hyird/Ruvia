@@ -18,6 +18,12 @@ endif()
 if(NOT ruvia_VERSION STREQUAL expected_version)
     message(FATAL_ERROR "Installed Ruvia reports '${ruvia_VERSION}', expected '${expected_version}'")
 endif()
+
+# Keep dependency headers as system headers, but check Ruvia's own headers.
+foreach(component IN LISTS enabled_components)
+    set_property(TARGET ruvia::${component} PROPERTY SYSTEM OFF)
+endforeach()
+
 enable_testing()
 
 function(configure_consumer_target target component)

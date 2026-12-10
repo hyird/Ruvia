@@ -2432,7 +2432,11 @@ private:
     std::size_t reply_chunks_{0};
 };
 
-TEST(Ruvia, db_query_result_cache_mariadb_live_reset_invalidates_after_background_rollback) {
+enum class mariadb_cache_retirement { background_rollback,
+    shutdown,
+    savepoint_recovery };
+
+void exercise_mariadb_implicit_commit_retirement(mariadb_cache_retirement retirement) {
     using namespace ruvia;
     auto config = real_cache_test_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
     if (!config) {
@@ -2440,17 +2444,22 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_reset_invalidates_after_backgroun
     }
     decltype(auto) io = test::new_test_io_context();
     event_loop_attachment attachment(io);
-    mariadb_cache_relay relay(io, config->port_.value());
-    config->port_ = port_number(relay.port());
     config->statement_policy_ = db_statement_policy::unnamed_one_shot;
+    const auto backend_config = *config;
+    std::optional<mariadb_cache_relay> relay;
+    if (retirement != mariadb_cache_retirement::savepoint_recovery) {
+        relay.emplace(io, config->port_.value());
+        config->port_ = port_number(relay->port());
+    }
     auto store = std::make_shared<memory_query_cache_store>();
     db_client client(attachment.loop(), *config, store, db_cache_config{});
-    auto scenario = [&relay, &store](db_client& connected) -> task<void> {
+    auto scenario = [&](db_client& connected) -> task<void> {
         const auto db = connected.executor();
         const auto table = test::isolated_name("ruvia_cache_drop_tx");
         const auto boundary = table + "_ddl";
         (void)co_await db.execute("CREATE TABLE " + table + " (v VARCHAR(32)) ENGINE=InnoDB");
         std::exception_ptr failure;
+        std::optional<bool> advanced_after_rollback_reply;
         try {
             (void)co_await db.execute("INSERT INTO " + table + " VALUES ('old')");
             db_query cached;
@@ -2460,41 +2469,83 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_reset_invalidates_after_backgroun
             };
             EXPECT_EQ(read_value(co_await db.query(cached)), "old");
 
-            std::optional<bool> advanced_after_rollback_reply;
             stop_source stop;
+            auto abandon_reopened_transaction = [&](db_transaction& tx) -> task<void> {
+                (void)co_await tx.execute("UPDATE " + table + " SET v = 'committed'");
+                (void)co_await tx.execute("CREATE TABLE " + boundary + " (id INT) ENGINE=InnoDB");
+                (void)co_await tx.execute("START TRANSACTION");
+                (void)co_await tx.execute("UPDATE " + table + " SET v = 'rolled back'");
+                EXPECT_TRUE(tx.active());
+
+                const auto before_rollback = relay ? relay->reply_chunks() : 0;
+                store->before_next_advance_ = [&, before_rollback](const operation_options& options) {
+                    advanced_after_rollback_reply = relay && relay->reply_chunks() > before_rollback;
+                    EXPECT_FALSE(options.stop_token_.stop_requested());
+                };
+                // Reject recovery at local admission, without a server reply or
+                // an elapsed deadline; the original failure must still escape.
+                stop.request_stop();
+                throw std::logic_error("abandon reopened transaction");
+            };
+
             try {
                 co_await db.with_options({.stop_token_ = stop.token()}).in_transaction([&](db_transaction& tx) -> task<void> {
-                    (void)co_await tx.execute("UPDATE " + table + " SET v = 'committed'");
-                    (void)co_await tx.execute("CREATE TABLE " + boundary + " (id INT) ENGINE=InnoDB");
-                    (void)co_await tx.execute("START TRANSACTION");
-                    (void)co_await tx.execute("UPDATE " + table + " SET v = 'rolled back'");
-
-                    const auto before_rollback = relay.reply_chunks();
-                    store->before_next_advance_ = [&relay, before_rollback, &advanced_after_rollback_reply](const operation_options& options) {
-                        advanced_after_rollback_reply = relay.reply_chunks() > before_rollback;
-                        EXPECT_FALSE(options.stop_token_.stop_requested());
-                    };
-                    // The stopped outer operation cannot explicitly roll back.
-                    // Its reset must return the slot via background ROLLBACK.
-                    stop.request_stop();
-                    throw std::logic_error("abandon reopened transaction");
+                    if (retirement == mariadb_cache_retirement::savepoint_recovery) {
+                        try {
+                            co_await tx.in_savepoint("scope", [&]() -> task<void> {
+                                co_await abandon_reopened_transaction(tx);
+                            });
+                        } catch (...) {
+                            EXPECT_FALSE(tx.active());
+                            throw;
+                        }
+                    } else {
+                        // The stopped outer operation cannot explicitly roll back.
+                        // Its reset returns the slot via background ROLLBACK.
+                        co_await abandon_reopened_transaction(tx);
+                    }
                 });
                 ADD_FAILURE() << "the transaction did not propagate its callback failure";
             } catch (const std::logic_error& error) {
                 EXPECT_STREQ(error.what(), "abandon reopened transaction");
             }
 
-            // An uncached read waits for the one-slot pool to return the lease
-            // before checking whether the cache would serve the stale entry.
-            EXPECT_EQ(read_value(co_await db.query("SELECT v FROM " + table)), "committed");
-            EXPECT_EQ(advanced_after_rollback_reply, true);
-            EXPECT_EQ(read_value(co_await db.query(cached)), "committed");
+            if (retirement == mariadb_cache_retirement::shutdown) {
+                // The relay cannot deliver the background ROLLBACK reply in
+                // this worker turn. Shutdown must drain the invalidation even
+                // though it closes the pool before that reply can arrive.
+                EXPECT_FALSE(advanced_after_rollback_reply.has_value());
+                co_await connected.shutdown();
+                EXPECT_EQ(advanced_after_rollback_reply, false);
+            } else {
+                // An uncached read waits for the one-slot pool to return the
+                // lease before checking whether the cache serves stale data.
+                EXPECT_EQ(read_value(co_await db.query("SELECT v FROM " + table)), "committed");
+                EXPECT_EQ(advanced_after_rollback_reply, retirement == mariadb_cache_retirement::background_rollback);
+                EXPECT_EQ(read_value(co_await db.query(cached)), "committed");
+            }
         } catch (...) {
             failure = std::current_exception();
         }
         store->before_next_advance_ = {};
-        (void)co_await db.execute("DROP TABLE IF EXISTS " + boundary);
-        (void)co_await db.execute("DROP TABLE " + table);
+        auto drop_tables = [&](const db_executor& cleanup) -> task<void> {
+            (void)co_await cleanup.execute("DROP TABLE IF EXISTS " + boundary);
+            (void)co_await cleanup.execute("DROP TABLE " + table);
+        };
+        if (retirement == mariadb_cache_retirement::shutdown) {
+            db_client cleaner(attachment.loop(), backend_config);
+            auto verify_and_drop = [&](db_client& connected_cleaner) -> task<void> {
+                const auto cleanup = connected_cleaner.executor();
+                if (!failure) {
+                    const auto rows = co_await cleanup.query("SELECT v FROM " + table);
+                    EXPECT_EQ(rows.front().at("v").as<std::string>().value(), "committed");
+                }
+                co_await drop_tables(cleanup);
+            };
+            co_await test::exercise_backend_client(cleaner, verify_and_drop);
+        } else {
+            co_await drop_tables(db);
+        }
         if (failure) {
             std::rethrow_exception(failure);
         }
@@ -2502,12 +2553,28 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_reset_invalidates_after_backgroun
     try {
         test::drive_backend_task(attachment, test::exercise_backend_client(client, scenario));
     } catch (...) {
-        relay.close();
+        if (relay) {
+            relay->close();
+        }
         test::retire_backend_attachment(attachment);
         throw;
     }
-    relay.close();
+    if (relay) {
+        relay->close();
+    }
     test::retire_backend_attachment(attachment);
+}
+
+TEST(Ruvia, db_query_result_cache_mariadb_live_reset_invalidates_after_background_rollback) {
+    exercise_mariadb_implicit_commit_retirement(mariadb_cache_retirement::background_rollback);
+}
+
+TEST(Ruvia, db_query_result_cache_mariadb_live_shutdown_drains_implicit_commit_invalidation) {
+    exercise_mariadb_implicit_commit_retirement(mariadb_cache_retirement::shutdown);
+}
+
+TEST(Ruvia, db_query_result_cache_mariadb_live_savepoint_recovery_rejection_invalidates_implicit_commit) {
+    exercise_mariadb_implicit_commit_retirement(mariadb_cache_retirement::savepoint_recovery);
 }
 #endif
 

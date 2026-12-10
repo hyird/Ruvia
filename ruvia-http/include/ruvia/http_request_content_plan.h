@@ -52,7 +52,7 @@ public:
     }
     // Set by bytes(); nullopt for known_length(n), whose payload the driver
     // submits after the head.
-    [[nodiscard]] constexpr std::optional<std::string_view> bytes() const noexcept {
+    [[nodiscard]] constexpr std::optional<std::string_view> text() const noexcept {
         return bytes_;
     }
 

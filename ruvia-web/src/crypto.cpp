@@ -165,8 +165,9 @@ bool fill_random_bytes(mutable_byte_view bytes) noexcept {
     return RAND_bytes_ex(nullptr, reinterpret_cast<unsigned char*>(bytes.data()), bytes.size(), 0) == 1;
 }
 
-void write_cookie_signature(std::span<char, cookie_signature_size> output, std::string_view secret, std::string_view name, std::string_view value) {
-    validate_signed_cookie_config(secret, name);
+namespace {
+
+void write_validated_cookie_signature(std::span<char, cookie_signature_size> output, std::string_view secret, std::string_view name, std::string_view value) {
     const auto name_len = static_cast<std::uint32_t>(name.size());
     const std::array<char, 4> name_len_bytes{
         static_cast<char>((name_len >> 24) & 0xFF),
@@ -184,6 +185,13 @@ void write_cookie_signature(std::span<char, cookie_signature_size> output, std::
         throw std::runtime_error("signed cookie HMAC computation failed");
     }
     (void)base64_encode(output, mac);
+}
+
+}  // namespace
+
+void write_cookie_signature(std::span<char, cookie_signature_size> output, std::string_view secret, std::string_view name, std::string_view value) {
+    validate_signed_cookie_config(secret, name);
+    write_validated_cookie_signature(output, secret, name, value);
 }
 
 std::string sign_cookie_value(std::string_view secret, std::string_view name, std::string_view value) {
@@ -210,7 +218,7 @@ std::optional<std::string_view> verify_signed_cookie_value(std::string_view secr
     const auto value = wire.substr(0, value_size);
     const auto provided_signature = wire.substr(value_size + 1);
     std::array<char, cookie_signature_size> expected{};
-    write_cookie_signature(expected, secret, name, value);
+    write_validated_cookie_signature(expected, secret, name, value);
     if (!constant_time_bytes_equal(provided_signature, std::string_view(expected.data(), expected.size()))) {
         return std::nullopt;
     }

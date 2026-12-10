@@ -121,7 +121,9 @@ private:
     task<db_rows> query(std::string key, std::chrono::milliseconds duration, std::vector<std::string> entry_tags, db_cache_query database, operation_options options, operation_deadline deadline);
     void unlist_fill(const fill& ended) noexcept;
     [[nodiscard]] task<void> invalidate(std::optional<std::vector<std::string>> keys, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
-    [[nodiscard]] task<void> advance_generations(std::vector<std::string> keys, bool ignore_errors, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
+    enum class invalidation_context : std::uint8_t { ordinary,
+        scheduled_committed_write };
+    [[nodiscard]] task<void> advance_generations(std::vector<std::string> keys, bool ignore_errors, request_io_metrics* io_metrics, operation_options options, stop_token request_stop, invalidation_context context = invalidation_context::ordinary);
     static task<void> run_scheduled_write_invalidation(db_query_cache_state& self, db_write_set owned_writes);
 
     bool closed_{false};

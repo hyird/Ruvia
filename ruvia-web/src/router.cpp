@@ -383,6 +383,15 @@ public:
             }
             routed_body body(body_source, read_all_target, read_all_fn, limit);
             auto reader = make_body_reader_facade(services.worker(), body);
+            // Retire the borrowed body and output bindings before their owners,
+            // even when dispatch throws or this coroutine frame is destroyed.
+            struct restore_services final {
+                context_services& current_;
+                const context_services& previous_;
+                ~restore_services() {
+                    current_ = previous_;
+                }
+            } restore{services, request_services};
             if (body_source != nullptr || stream.tunnel_requested()) {
                 services.bind_request_body(reader, &body, &routed_body::read_all_body);
             }
@@ -405,9 +414,6 @@ public:
         if (stream.response_.committed() || context_access::output_committed(context_value)) {
             std::rethrow_exception(failure);
         }
-        // Body adapters above have retired. The request-only error path must
-        // not retain their borrowed views while constructing its fallback.
-        services = request_services;
         auto response = co_await table.respond_exception(request, failure, services);
         context_access::set_response(context_value, std::move(response));
     }

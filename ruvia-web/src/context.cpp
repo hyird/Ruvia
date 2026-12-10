@@ -2189,13 +2189,10 @@ task<std::string> context::read_body(operation_options operation) & {
 std::optional<std::string_view> context_request::signed_cookie(signed_cookie_lookup_options options) const {
     const auto name = options.name_.view();
     const auto secret = options.secret_.view();
-    // A repeated name is ambiguous about which value was signed, so it fails
-    // verification instead of resolving one occurrence.
+    // A missing or repeated name has no verifiable value. Still pass it
+    // through the verifier so the local configuration is always checked.
     const auto stored = unique_cookie(name);
-    if (stored.status_ != unique_lookup_status::found) {
-        return std::nullopt;
-    }
-    return verify_signed_cookie_value(secret, name, stored.value_);
+    return verify_signed_cookie_value(secret, name, stored.status_ == unique_lookup_status::found ? stored.value_ : std::string_view{});
 }
 
 task<std::vector<multipart_part>> context::read_multipart(operation_options operation) & {

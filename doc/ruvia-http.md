@@ -2853,7 +2853,7 @@ public:
 class http_known_length_request_content final {
 public:
     [[nodiscard]] constexpr http_content_length length() const noexcept;
-    [[nodiscard]] constexpr std::optional<std::string_view> bytes() const noexcept;
+    [[nodiscard]] constexpr std::optional<std::string_view> text() const noexcept;
 };
 
 class http_streaming_request_content final {
@@ -2896,7 +2896,7 @@ public:
 | `streaming(length = {})` | 流式内容，可选预期长度（有值时写出 `Content-Length`，HTTP/1 无值时为 `chunked`）。已知零长度会保持发送半流打开直至请求完成，不能发送内容，也不能等待 `100 Continue`。 |
 | `without_content()` / `known_length_content()` / `streaming_content()` | 当前备选项匹配时返回指向计划内部的指针，否则为 `nullptr`；指针借用计划对象，右值重载删除。 |
 | `http_known_length_request_content::length()` | 声明长度。 |
-| `http_known_length_request_content::bytes()` | 由 `bytes()` 工厂设置的借用内容；`known_length(n)` 为 `std::nullopt`（驱动在头之后提交负载）。 |
+| `http_known_length_request_content::text()` | 由 `bytes()` 工厂设置的借用内容；显式空内容也有值。`known_length(n)` 为 `std::nullopt`（驱动在头之后提交负载）。 |
 | `http_streaming_request_content::expected_length()` | 流式工厂给出的预期长度。 |
 | `declared_length()` | 请求头声明的 `Content-Length`：已知长度计划为其长度，流式为 `expected_length()`，`none()` 为 `std::nullopt`。 |
 

@@ -709,6 +709,18 @@ TEST(Ruvia, context_signed_cookie_rejects_a_repeated_name) {
     });
 }
 
+TEST(Ruvia, context_signed_cookie_validates_configuration_on_missing_and_repeated_names) {
+    const auto check = [](ruvia::context& context) -> ruvia::task<void> {
+        const auto request = context.request();
+        EXPECT_FALSE(request.signed_cookie({.name_ = "session", .secret_ = "secret"}));
+        EXPECT_THROW((void)request.signed_cookie({.name_ = "session", .secret_ = ""}), std::invalid_argument);
+        EXPECT_THROW((void)request.signed_cookie({.name_ = "bad name", .secret_ = "secret"}), std::invalid_argument);
+        co_return;
+    };
+    (void)ruvia::test::with_context(ruvia::test_request::get("/"), check);
+    (void)ruvia::test::with_context(ruvia::test_request::get("/").set_header("Cookie", "session=one; session=two"), check);
+}
+
 RUVIA_MODEL(context_json_response, RUVIA_REQUIRED_FIELD(number, std::int64_t), RUVIA_REQUIRED_FIELD(boolean, bool), RUVIA_REQUIRED_FIELD(real, double));
 
 using ruvia::test::throws_on;

@@ -2256,6 +2256,7 @@ private:
     [[nodiscard]] task<void> savepoint_in_scope(std::string_view name, operation_options options = {});
     [[nodiscard]] task<void> release_savepoint_in_scope(std::string_view name);
     [[nodiscard]] static task<void> recover_savepoint(state_type& state, std::string_view name);
+    [[nodiscard]] static std::optional<task<void>> retire_after_savepoint_failure(state_type& state, operation_guard_type& operation, std::exception_ptr failure);
     void validate_savepoint_entry(std::string_view name) const;
     template <bool commit_lease>
     [[nodiscard]] task<void> start_finish(operation_options options, bool attach_to_scope);
@@ -2299,15 +2300,16 @@ private:
             }
         }
         if (state.operation_.active()) {
+            bool recovered = false;
             try {
                 co_await recover_savepoint(state, name);
+                recovered = true;
             } catch (...) {
-                // Failed savepoint recovery leaves uncommitted partial work on
-                // the connection; retire the transaction lease immediately.
-                if (state.operation_.active()) {
-                    borrow.start();
-                    borrow.lease().abort();
-                    borrow.finish_closed();
+                // Preserve the callback or RELEASE failure, not the recovery error.
+            }
+            if (!recovered && state.operation_.active()) {
+                if (auto cleanup = retire_after_savepoint_failure(state, borrow, failure)) {
+                    co_await std::move(*cleanup);
                 }
             }
         }

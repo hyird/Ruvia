@@ -248,7 +248,7 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     }
     http1_client_response_parser parser(std::move(*prepared).take_exchange_state());
     const auto* known = prepared->content().known_length_content();
-    const auto immediate_bytes = known != nullptr && !prepared->continue_gated() ? known->bytes().value_or(std::string_view{}) : std::string_view{};
+    const auto immediate_bytes = known != nullptr && !prepared->continue_gated() ? known->text().value_or(std::string_view{}) : std::string_view{};
     const bool immediate_content = !immediate_bytes.empty();
 #ifdef RUVIA_ENABLE_HTTP3
     state_value.note_alt_svc_request_start();
