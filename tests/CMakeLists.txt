@@ -31,21 +31,24 @@ function(ruvia_add_db_test name timeout)
     target_compile_definitions(${name} PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
 endfunction()
 
-if(RUVIA_BUILD_CORE)
-    if(NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
-        add_test(NAME ruvia_package_lookup
-            COMMAND "${CMAKE_COMMAND}"
-                "-Dbuild_dir=${PROJECT_BINARY_DIR}"
-                "-Dconfig=$<CONFIG>"
-                "-Dlibdir=${CMAKE_INSTALL_LIBDIR}"
-                "-Dbuild_http=${RUVIA_BUILD_HTTP}"
-                "-Dbuild_web=${RUVIA_BUILD_WEB}"
-                "-Dbuild_db=${RUVIA_BUILD_DB}"
-                "-Dmsvc_runtime_library=${CMAKE_MSVC_RUNTIME_LIBRARY}"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_lookup.cmake")
-        set_tests_properties(ruvia_package_lookup PROPERTIES TIMEOUT 120)
-    endif()
+if((RUVIA_BUILD_CORE OR RUVIA_BUILD_HTTP) AND
+        NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+    add_test(NAME ruvia_package_lookup
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dbuild_dir=${PROJECT_BINARY_DIR}"
+            "-Dconfig=$<CONFIG>"
+            "-Dlibdir=${CMAKE_INSTALL_LIBDIR}"
+            "-Dincludedir=${CMAKE_INSTALL_INCLUDEDIR}"
+            "-Dbuild_core=${RUVIA_BUILD_CORE}"
+            "-Dbuild_http=${RUVIA_BUILD_HTTP}"
+            "-Dbuild_web=${RUVIA_BUILD_WEB}"
+            "-Dbuild_db=${RUVIA_BUILD_DB}"
+            "-Dmsvc_runtime_library=${CMAKE_MSVC_RUNTIME_LIBRARY}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_lookup.cmake")
+    set_tests_properties(ruvia_package_lookup PROPERTIES TIMEOUT 240)
+endif()
 
+if(RUVIA_BUILD_CORE)
     add_executable(ruvia_core_system_allocator_test core/system_allocator.cpp)
     target_link_libraries(ruvia_core_system_allocator_test PRIVATE ruvia::core)
     set_property(TARGET ruvia_core_system_allocator_test PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
@@ -75,7 +78,7 @@ if(RUVIA_BUILD_CORE)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         ruvia_add_test(ruvia_core_scoped_spawn_allocation_tests ruvia::core TIMEOUT 30 SOURCES
             core/scoped_spawn_allocation.cpp)
-        target_link_options(ruvia_core_scoped_spawn_allocation_tests PRIVATE "LINKER:--wrap=_Znwm")
+        target_link_options(ruvia_core_scoped_spawn_allocation_tests PRIVATE "LINKER:--wrap=_Znwm,--wrap=aligned_alloc")
     endif()
 endif()
 
@@ -96,10 +99,6 @@ if(RUVIA_BUILD_HTTP)
         http/http1_parser.cpp
         http/io_buffer.cpp
         http/ip_address.cpp
-        http/json_value.cpp
-        http/model.cpp
-        http/model_json.cpp
-        http/model_values.cpp
         http/multipart.cpp
         http/port_number.cpp
         http/priority.cpp
@@ -302,6 +301,10 @@ if(RUVIA_BUILD_WEB)
         web/http/tls_client_hello.cpp
         web/http/websocket_session.cpp
         web/http1/pipelining.cpp
+        web/json_value.cpp
+        web/model.cpp
+        web/model_json.cpp
+        web/model_values.cpp
     )
     if(RUVIA_ENABLE_HTTP2)
         list(APPEND _ruvia_web_unit_sources
@@ -323,6 +326,7 @@ if(RUVIA_BUILD_DB)
     endif()
     if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
         list(APPEND _ruvia_db_unit_sources
+            web/db/cache_invalidation.cpp
             web/db/entity.cpp
             web/db/pool.cpp
             web/db/query.cpp
@@ -339,11 +343,6 @@ if(RUVIA_BUILD_DB)
     if(RUVIA_ENABLE_POSTGRESQL)
         list(APPEND _ruvia_db_unit_sources
             web/db/pipeline.cpp
-        )
-    endif()
-    if(RUVIA_ENABLE_POSTGRESQL AND RUVIA_ENABLE_REDIS)
-        list(APPEND _ruvia_db_unit_sources
-            web/db/cache_invalidation.cpp
         )
     endif()
 

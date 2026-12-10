@@ -53,13 +53,12 @@ public:
     // messages use http_interim_response_head; 101 uses a dedicated protocol driver.
     void status(http_status_code status_code);
     // Header mutations follow http_response_headers.
-    void header(std::string_view key, std::string_view value);
-    void header(std::string_view key, std::string_view value, http_response_header_options options);
+    void header(std::string_view key, std::string_view value, http_response_header_mode mode = http_response_header_mode::replace);
     void content_type(http_content_type type);
     // Format Allow from known-method bits followed by extension method values.
     // Extension methods must be nonempty HTTP tokens and may borrow current headers.
     // The resulting field is owned by this response; refresh views after mutation.
-    void allow_methods(std::uint32_t method_mask, std::span<const std::string_view> extension_methods = {});
+    void allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods = {});
     void remove_header(std::string_view key);
     void set_cookie(const set_cookie_plan& plan);
     // Copy the source's application headers with RFC-aware append and cookie semantics.
@@ -98,7 +97,6 @@ public:
     void body(std::string_view value);
     template <typename bytes_type>
         requires(!std::same_as<std::remove_cvref_t<bytes_type>, outbound_bytes> &&
-            !std::same_as<bytes_type, std::vector<std::byte>> &&
             !std::convertible_to<bytes_type&&, std::string_view> &&
             std::convertible_to<bytes_type&&, byte_view>)
     void body(bytes_type&& value) {
@@ -108,13 +106,9 @@ public:
     void body(string_type&& value) noexcept {
         body_.set_owned(std::move(value));
     }
-    template <std::same_as<std::vector<std::byte>> vector_type>
-    void body(vector_type&& value) {
-        body(outbound_bytes(std::move(value)).take_string());
-    }
     template <std::same_as<outbound_bytes> payload_type>
     void body(payload_type&& value) {
-        body_.set_owned(std::move(value).take_string());
+        body_.set_owned(std::move(value).take_text());
     }
     // References static-storage bytes without copying.
     void static_body(static_text value) noexcept;
@@ -130,10 +124,10 @@ public:
     // Owns the path and the optional opened descriptor. Rvalue paths transfer
     // their storage. Validation precedes body replacement; a rejected call
     // releases the incoming descriptor.
-    void file_body(http_native_path_string_type file, http_content_length size, http_content_length offset, http_content_length length, http_response_file_identity identity, http_response_file_descriptor opened = {});
-    void multipart_file_body(http_native_path_string_type file, http_content_length size, http_response_file_identity identity, http_multipart_byte_range_plan&& plan, http_response_file_descriptor opened = {});
-    void content_range(http_content_length offset, http_content_length length, http_content_length size);
-    void content_range_unsatisfied(http_content_length size);
+    void file_body(http_native_path_string file, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened = {});
+    void multipart_file_body(http_native_path_string file, http_content_length size, http_response_file_identity identity, http_multipart_byte_range_plan&& plan, http_response_file_descriptor opened = {});
+    void content_range(http_content_range_spec range);
+    void content_range_unsatisfied(http_content_length total);
     void add_vary_token(std::string_view token);
     void reserve_headers(std::size_t count);
     // Apply a streaming coding, or atomically replace a buffered representation

@@ -70,7 +70,7 @@ public:
         signals_(asio_context(runtime_)) {
         runtime_.configure({
             .stop_admission_ =
-                [this] {
+                [this]() noexcept {
             std::error_code ignored;
             signals_.clear(ignored);
             signals_.cancel(ignored);
@@ -219,15 +219,23 @@ private:
     void build_and_publish_runtime() {
         // run() is the blocking host boundary; credential I/O belongs here,
         // before worker threads exist, never in the configuration setter.
-        if (state_.staged_listeners_) {
-            auto input = std::move(state_.staged_listeners_);
-            auto listeners = input->load();
-            std::vector<std::unique_ptr<detail::http_server_listener_definition>> stored;
-            stored.reserve(listeners.size());
-            for (auto& listener : listeners) {
-                stored.push_back(std::make_unique<detail::http_server_listener_definition>(std::move(listener)));
+        if (!state_.staged_listeners_.empty()) {
+            auto inputs = std::exchange(state_.staged_listeners_, {});
+            std::vector<detail::http_server_listener_definition> newly_loaded;
+            for (auto& input : inputs) {
+                auto listeners = input->load();
+                for (const auto& existing : state_.listeners_) {
+                    detail::ensure_new_listener_endpoints(std::span<const detail::http_server_listener_definition>(existing.get(), 1), listeners);
+                }
+                detail::ensure_new_listener_endpoints(newly_loaded, listeners);
+                for (auto& listener : listeners) {
+                    newly_loaded.push_back(std::move(listener));
+                }
             }
-            state_.listeners_.swap(stored);
+            state_.listeners_.reserve(state_.listeners_.size() + newly_loaded.size());
+            for (auto& listener : newly_loaded) {
+                state_.listeners_.push_back(std::make_unique<detail::http_server_listener_definition>(std::move(listener)));
+            }
         }
         const bool routes_enabled = std::ranges::any_of(state_.listeners_, [](const auto& listener) {
             return !listener->connection_.has_value() && !listener->request_stream_ && !std::holds_alternative<detail::http_server_listener_definition::redirect_http_to_https>(listener->transport_);
@@ -254,7 +262,7 @@ private:
         if (state_.document_root_config_.has_value()) {
             const auto& document_root = *state_.document_root_config_;
             // Periodic refresh reads the filesystem on the blocking pool.
-            if (document_root.refresh_interval_.value().count() > 0 && !state_.blocking_pool_.has_value()) {
+            if (document_root.refresh_interval_.has_value() && document_root.refresh_interval_->value().count() > 0 && !state_.blocking_pool_.has_value()) {
                 throw std::invalid_argument("document root refresh cannot run while the blocking pool is disabled");
             }
             // Precompressed variants are negotiated by the compression policy,

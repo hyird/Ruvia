@@ -17,6 +17,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/decode_step.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/quic_varint.h"
 
 namespace ruvia {
@@ -46,7 +47,7 @@ struct http_capsule_event final {
     byte_view payload_{};
     bool end_capsule_{false};
 };
-using http_capsule_callback_type = void (*)(void*, http_capsule_event);
+using http_capsule_callback = void (*)(void*, http_capsule_event);
 enum class http_capsule_decode_error : std::uint8_t {
     // The stream ended inside a capsule header or payload.
     truncated,
@@ -90,55 +91,59 @@ enum class http_capsule_retention : std::uint8_t {
 class http_capsule_decoder final {
 public:
     explicit http_capsule_decoder(http_capsule_options config = {});
-    [[nodiscard]] decoder_state state() const noexcept {
+    [[nodiscard]] codec_state state() const noexcept {
         return state_;
     }
     // Starts a new capsule stream with the constructed configuration.
     void reset() noexcept;
     // Consumes all of input unless a kept capsule exceeds the length limit.
-    [[nodiscard]] http_capsule_feed_result feed(byte_view input, bool fin, http_capsule_callback_type callback, void* context, http_capsule_retention retention = http_capsule_retention::all) &;
-    http_capsule_feed_result feed(byte_view, bool, http_capsule_callback_type, void*, http_capsule_retention = http_capsule_retention::all) && = delete;
+    [[nodiscard]] http_capsule_feed_result feed(byte_view input, http_stream_end end_stream, http_capsule_callback callback, void* context, http_capsule_retention retention = http_capsule_retention::all) &;
+    http_capsule_feed_result feed(byte_view, http_stream_end, http_capsule_callback, void*, http_capsule_retention = http_capsule_retention::all) && = delete;
     template <typename visitor_type>
         requires std::invocable<visitor_type&, http_capsule_event>
-    [[nodiscard]] http_capsule_feed_result feed(byte_view input, bool fin, visitor_type&& visitor, http_capsule_retention retention = http_capsule_retention::all) & {
-        return feed_visitor(input, fin, visitor, false, retention);
+    [[nodiscard]] http_capsule_feed_result feed(byte_view input, http_stream_end end_stream, visitor_type&& visitor, http_capsule_retention retention = http_capsule_retention::all) & {
+        return feed_visitor(input, end_stream, visitor, false, retention);
     }
     template <typename visitor_type>
         requires std::invocable<visitor_type&, http_capsule_event>
-    http_capsule_feed_result feed(byte_view, bool, visitor_type&&, http_capsule_retention = http_capsule_retention::all) && = delete;
+    http_capsule_feed_result feed(byte_view, http_stream_end, visitor_type&&, http_capsule_retention = http_capsule_retention::all) && = delete;
     // Stops at the first complete kept capsule. The unconsumed suffix stays with
     // the caller; FIN is committed only after all input is consumed, so a
     // capsule that ends exactly at FIN reports the boundary and leaves the
     // decoder finished. This permits pull-based adapters without buffering a
     // queue of complete capsules.
-    [[nodiscard]] http_capsule_feed_result feed_one(byte_view input, bool fin, http_capsule_callback_type callback, void* context, http_capsule_retention retention = http_capsule_retention::all) &;
-    http_capsule_feed_result feed_one(byte_view, bool, http_capsule_callback_type, void*, http_capsule_retention = http_capsule_retention::all) && = delete;
+    [[nodiscard]] http_capsule_feed_result feed_one(byte_view input, http_stream_end end_stream, http_capsule_callback callback, void* context, http_capsule_retention retention = http_capsule_retention::all) &;
+    http_capsule_feed_result feed_one(byte_view, http_stream_end, http_capsule_callback, void*, http_capsule_retention = http_capsule_retention::all) && = delete;
     template <typename visitor_type>
         requires std::invocable<visitor_type&, http_capsule_event>
-    [[nodiscard]] http_capsule_feed_result feed_one(byte_view input, bool fin, visitor_type&& visitor, http_capsule_retention retention = http_capsule_retention::all) & {
-        return feed_visitor(input, fin, visitor, true, retention);
+    [[nodiscard]] http_capsule_feed_result feed_one(byte_view input, http_stream_end end_stream, visitor_type&& visitor, http_capsule_retention retention = http_capsule_retention::all) & {
+        return feed_visitor(input, end_stream, visitor, true, retention);
     }
     template <typename visitor_type>
         requires std::invocable<visitor_type&, http_capsule_event>
-    http_capsule_feed_result feed_one(byte_view, bool, visitor_type&&, http_capsule_retention = http_capsule_retention::all) && = delete;
+    http_capsule_feed_result feed_one(byte_view, http_stream_end, visitor_type&&, http_capsule_retention = http_capsule_retention::all) && = delete;
 
 private:
     template <typename visitor_type>
-    [[nodiscard]] http_capsule_feed_result feed_visitor(byte_view input, bool fin, visitor_type& visitor, bool one, http_capsule_retention retention) {
-        if constexpr (std::is_function_v<visitor_type>) {
-            auto* target = std::addressof(visitor);
-            return feed_visitor(input, fin, target, one, retention);
-        } else {
-            return feed_impl(input, fin, [](void* context, http_capsule_event event) {
-                std::invoke(*static_cast<visitor_type*>(context), std::move(event));
-            }, const_cast<void*>(static_cast<const volatile void*>(std::addressof(visitor))), one, retention);
-        }
+    [[nodiscard]] http_capsule_feed_result feed_visitor(byte_view input, http_stream_end end_stream, visitor_type& visitor, bool one, http_capsule_retention retention) {
+        auto invoke = [&visitor](http_capsule_event event) {
+            std::invoke(visitor, std::move(event));
+        };
+        return feed_impl(
+            input,
+            end_stream,
+            [](void* context, http_capsule_event event) {
+            (*static_cast<decltype(invoke)*>(context))(std::move(event));
+        },
+            &invoke,
+            one,
+            retention);
     }
 
     enum class payload_mode : std::uint8_t { deliver,
         skip,
         context_id };
-    [[nodiscard]] http_capsule_feed_result feed_impl(byte_view input, bool fin, http_capsule_callback_type callback, void* context, bool one, http_capsule_retention retention);
+    [[nodiscard]] http_capsule_feed_result feed_impl(byte_view input, http_stream_end end_stream, http_capsule_callback callback, void* context, bool one, http_capsule_retention retention);
     http_capsule_options config_;
     std::array<std::byte, 16> header_{};
     std::array<std::byte, 8> context_id_{};
@@ -146,7 +151,7 @@ private:
     std::uint64_t type_{0}, remaining_{0};
     payload_mode mode_{payload_mode::deliver};
     bool payload_{false}, feeding_{false};
-    decoder_state state_{decoder_state::active};
+    codec_state state_{codec_state::active};
     // Meaningful only while state_ is failed.
     http_capsule_decode_error error_{http_capsule_decode_error::truncated};
 };

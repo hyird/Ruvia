@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -68,13 +69,6 @@ http_server_options standalone_options(const server_config& config, const http_s
     options.worker_count_ = count;
     options.use_callbacks(callbacks);
     return options;
-}
-
-template <typename input_type>
-std::shared_ptr<owned_listen_configs> own_listen(input_type input) {
-    owned_listen_configs guard(std::move(input));
-    // Allocation precedes transfer so allocation failure still closes handles.
-    return std::make_shared<owned_listen_configs>(std::move(guard));
 }
 
 struct owned_endpoint final {
@@ -217,7 +211,7 @@ public:
         options_(standalone_options(config, *callbacks_, count)),
         inbound_budget_(options_.server_.max_inbound_buffer_bytes_per_worker_),
         tasks_(worker_),
-        capabilities_(asio_context(loop_), worker_, {}, {.max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_, .request_target_policy_ = options_.server_.request_target_policy_, .http_client_worker_ = options_.server_.http_client_worker_, .trusted_proxies_ = &options_.trusted_proxies_, .precompressed_static_files_ = options_.compression_.has_value(), .file_io_timeout_ = options_.server_.write_timeout_, .connection_failure_ = &options_.connection_failure_}),
+        capabilities_(loop_, {}, {.max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_, .request_target_policy_ = options_.server_.request_target_policy_, .http_client_worker_ = options_.server_.http_client_worker_, .trusted_proxies_ = &options_.trusted_proxies_, .precompressed_static_files_ = options_.compression_.has_value(), .file_io_timeout_ = options_.server_.write_timeout_, .connection_failure_ = &options_.connection_failure_}),
         connections_(asio_context(loop_), worker_, route_table::empty(), capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
 #if defined(RUVIA_ENABLE_HTTP3)
             ,
@@ -252,6 +246,9 @@ public:
         std::size_t index;
         try {
             require_current();
+            if (!mark_worker_touched()) {
+                throw std::logic_error("HTTP server is closing");
+            }
             require_running();
             index = find(listener_target(endpoint));
         } catch (...) {
@@ -262,19 +259,36 @@ public:
     }
     bool close_connection(std::uint64_t id) {
         require_current();
+        if (!mark_worker_touched()) {
+            throw std::logic_error("HTTP server is closing");
+        }
         require_running();
         return connections_.close_connection(id);
+    }
+    [[nodiscard]] bool mark_worker_touched() noexcept {
+        auto expected = close_gate::untouched;
+        if (close_gate_.compare_exchange_strong(expected, close_gate::touched, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+        return expected == close_gate::touched;
     }
     void request_close() noexcept {
         const auto self = shared_from_this();
         close_server_group(group_);
         stop_.request_stop();
-        if (closing_.exchange(true, std::memory_order_acq_rel)) {
+        const auto prior_gate = close_gate_.exchange(close_gate::closing, std::memory_order_acq_rel);
+        if (prior_gate == close_gate::closing) {
             return;
         }
+        closing_.store(true, std::memory_order_release);
         group_retirement_ = group_.lock();
         if (worker_.is_current()) {
             begin_close();
+            return;
+        }
+        if (prior_gate == close_gate::untouched) {
+            stop_registration_.reset();
+            finish_closed();
             return;
         }
         try {
@@ -431,6 +445,7 @@ private:
 #endif
     static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, sessions prepared) {
         self->require_current();
+        (void)self->mark_worker_touched();
         self->require_open();
         if (self->started_ || self->starting_) {
             throw std::logic_error("HTTP server can only start once");
@@ -514,6 +529,7 @@ private:
         if (!worker_.is_current()) {
             std::terminate();
         }
+        (void)close_gate_.exchange(close_gate::closing, std::memory_order_acq_rel);
         closing_.store(true, std::memory_order_release);
         stop_.request_stop();
         if (close_started_) {
@@ -569,7 +585,7 @@ private:
         // remains live on its loop until the HANDLE wait and reclaim finish.
         if (acceptor_ && worker_index_ == 0) {
             acceptor_->request_stop();
-            co_await acceptor_->join(worker_, asio_context(loop_));
+            co_await acceptor_->join(worker_);
         }
 #endif
         if (failure) {
@@ -600,9 +616,16 @@ private:
     std::chrono::steady_clock::time_point key_origin_{std::chrono::steady_clock::now()};
     worker_signal changed_;
     std::size_t controls_{};
+    enum class close_gate : std::uint8_t {
+        untouched,
+        touched,
+        closing,
+    };
+
     bool starting_{};
     bool started_{};
     bool close_started_{};
+    std::atomic<close_gate> close_gate_{close_gate::untouched};
     std::atomic<bool> closing_{};
     std::atomic<bool> closed_{};
     std::atomic<bool> io_started_{};
@@ -683,43 +706,82 @@ public:
             throw;
         }
     }
-    void stage(std::shared_ptr<owned_listen_configs> input) {
-        for (;;) {
+    void stage(listen_config_source source, listener_stage operation) {
+        owned_listen_configs candidate;
+        std::shared_ptr<owned_listen_configs> prepared;
+        std::vector<std::shared_ptr<owned_listen_configs>> retired;
+        {
+            std::lock_guard lock(config_mutex_);
+            const auto owns_socket = [this](native_socket socket) noexcept {
+                return owns_staged_listener_socket(socket);
+            };
+            candidate.acquire(source, owns_socket);
             require_open();
-            std::vector<std::shared_ptr<owned_listen_configs>> grown;
-            bool rejected_started = false;
-            std::size_t needed_capacity = 0;
-            {
-                std::lock_guard lock(config_mutex_);
-                if (startup_requested_) {
-                    rejected_started = true;
-                } else if (staged_.size() < staged_.capacity()) {
-                    staged_.push_back(std::move(input));
-                    return;
-                } else {
-                    needed_capacity = (std::max)(staged_.capacity() * 2U, std::size_t{4});
+            if (startup_requested_) {
+                throw std::logic_error(operation == listener_stage::replace ? "set_listeners() is only available before HTTP server group startup" : "listen() is only available before HTTP server group startup");
+            }
+            if (candidate.configs_.empty()) {
+                throw std::invalid_argument("listen config list must not be empty");
+            }
+            if (operation == listener_stage::append) {
+                for (const auto& existing : staged_) {
+                    ensure_distinct_listen_endpoints(*existing, candidate);
                 }
             }
-            if (rejected_started) {
-                throw std::logic_error("listen() is only available before HTTP server group startup");
+            prepared = std::make_shared<owned_listen_configs>(std::move(candidate));
+            if (operation == listener_stage::replace) {
+                retired.push_back(std::move(prepared));
+                retired.swap(staged_);
+            } else {
+                staged_.push_back(std::move(prepared));
             }
-            grown.reserve(needed_capacity);
-            std::vector<std::shared_ptr<owned_listen_configs>> retired;
-            {
-                std::lock_guard lock(config_mutex_);
-                if (startup_requested_) {
-                    rejected_started = true;
-                } else if (staged_.capacity() < grown.capacity()) {
-                    for (auto& existing : staged_) {
-                        grown.push_back(std::move(existing));
-                    }
-                    retired.swap(staged_);
-                    staged_.swap(grown);
-                }
+        }
+    }
+    [[nodiscard]] owned_listen_configs own_listener_configs(listen_config_source source) {
+        owned_listen_configs input;
+        {
+            std::lock_guard lock(config_mutex_);
+            const auto owns_socket = [this](native_socket socket) noexcept {
+                return owns_staged_listener_socket(socket);
+            };
+            input.acquire(source, owns_socket);
+        }
+        return input;
+    }
+    void clear_staged() {
+        require_open();
+        std::vector<std::shared_ptr<owned_listen_configs>> retired;
+        bool rejected_started = false;
+        {
+            std::lock_guard lock(config_mutex_);
+            require_open();
+            if (startup_requested_) {
+                rejected_started = true;
+            } else {
+                retired.swap(staged_);
             }
-            if (rejected_started) {
-                throw std::logic_error("listen() is only available before HTTP server group startup");
+        }
+        if (rejected_started) {
+            throw std::logic_error("listen() is only available before HTTP server group startup");
+        }
+    }
+    void clear_trusted_proxies() {
+        {
+            std::lock_guard lock(config_mutex_);
+            require_open();
+            if (startup_requested_) {
+                throw std::logic_error("cannot change trusted proxies after HTTP server group startup");
             }
+        }
+        std::vector<http_client_ip_extractor> candidates(workers_.size());
+        std::optional<std::vector<http_client_ip_extractor>> retired;
+        {
+            std::lock_guard lock(config_mutex_);
+            require_open();
+            if (startup_requested_) {
+                throw std::logic_error("cannot change trusted proxies after HTTP server group startup");
+            }
+            retired = std::exchange(staged_trusted_proxies_, std::move(candidates));
         }
     }
     void trusted_proxies(trusted_proxy_config config) {
@@ -795,6 +857,12 @@ public:
 private:
     friend class server_listener_backend<http_server_group_state>;
 
+    [[nodiscard]] bool owns_staged_listener_socket(native_socket socket) const noexcept {
+        return std::ranges::any_of(staged_, [socket](const auto& input) {
+            return input->owns_socket(socket);
+        });
+    }
+
     struct group_listener_entry final {
         http_server_listener_definition definition_;
         std::size_t slot_{0};
@@ -856,7 +924,7 @@ private:
     }
 
     [[nodiscard]] bool post_worker_control(empty_pin, std::size_t worker_index, move_only_function<void()> command) const {
-        return workers_[worker_index]->loop_.defer_cleanup(std::move(command));
+        return workers_[worker_index]->mark_worker_touched() && workers_[worker_index]->loop_.defer_cleanup(std::move(command));
     }
 
     [[nodiscard]] stop_token backend_stop_token(empty_pin) const noexcept {
@@ -1086,7 +1154,7 @@ private:
     static task<void> control(worker_ref caller, std::shared_ptr<http_server_state> worker, function_type function) {
         return run_posted_control(
             std::move(caller), [worker](auto command) {
-            return worker->loop_.defer_cleanup(std::move(command));
+            return worker->mark_worker_touched() && worker->loop_.defer_cleanup(std::move(command));
         }, [worker, function = std::move(function)](const auto& receipt) mutable {
             try {
                 function(*worker);
@@ -1100,7 +1168,7 @@ private:
     static task<void> async_control(worker_ref caller, std::shared_ptr<http_server_state> worker, function_type function) {
         return run_posted_control(
             std::move(caller), [worker](auto command) {
-            return worker->loop_.defer_cleanup(std::move(command));
+            return worker->mark_worker_touched() && worker->loop_.defer_cleanup(std::move(command));
         }, [worker, function = std::move(function)](const auto& receipt) mutable {
             try {
                 // Keep the callable address-stable until the task and
@@ -1159,7 +1227,7 @@ private:
         std::exception_ptr failure;
         try {
             for (std::size_t index = 0; index != commands.size() && posted; ++index) {
-                posted = self->workers_[index]->loop_.defer_cleanup(std::move(commands[index]));
+                posted = self->workers_[index]->mark_worker_touched() && self->workers_[index]->loop_.defer_cleanup(std::move(commands[index]));
             }
         } catch (...) {
             failure = std::current_exception();
@@ -1484,20 +1552,30 @@ http_server::~http_server() {
 }
 http_server& http_server::listen(listen_config config) & {
     const auto state = state_;
-    state->stage(detail::own_listen(std::move(config)));
+    state->stage(std::ref(config), detail::listener_stage::append);
     return *this;
 }
-task<prepared_listener> http_server::prepare_listeners(std::span<const listen_config> configs) & {
-    detail::owned_listen_configs input(configs);
+http_server& http_server::set_listeners(argument_list<listen_config> configs) & {
+    const auto state = state_;
+    state->stage(configs.span(), detail::listener_stage::replace);
+    return *this;
+}
+http_server& http_server::clear_listeners() & {
+    const auto state = state_;
+    state->clear_staged();
+    return *this;
+}
+task<prepared_listener> http_server::prepare_listeners(argument_list<listen_config> configs) & {
+    auto input = state_->own_listener_configs(configs.span());
     return prepare_owned(*state_, worker(), std::move(input));
 }
 task<void> http_server::add_listener(listen_config config) & {
-    detail::owned_listen_configs input(std::move(config));
+    auto input = state_->own_listener_configs(std::ref(config));
     return detail::prepared_listener_access::add(prepare_owned(*state_, worker(), std::move(input)));
 }
 task<void> http_server::add_connection_service(listen_config config) & {
     const auto state = state_;
-    detail::owned_listen_configs input(std::move(config));
+    auto input = state->own_listener_configs(std::ref(config));
     return state->add_connection_service(worker(), std::move(input));
 }
 void http_server::adopt(const listener_endpoint& service, native_socket socket, adopt_options options) & {
@@ -1508,6 +1586,10 @@ task<bool> http_server::close_connection(std::uint64_t id) & {
 }
 http_server& http_server::trusted_proxies(trusted_proxy_config config) & {
     state_->trusted_proxies(std::move(config));
+    return *this;
+}
+http_server& http_server::trusted_proxies(std::nullptr_t) & {
+    state_->clear_trusted_proxies();
     return *this;
 }
 task<void> http_server::start() & {
@@ -1546,12 +1628,12 @@ const worker_ref& http_server::worker() const& noexcept {
 listener_controls::listener_controls(std::shared_ptr<detail::listener_backend> backend) noexcept :
     backend_(std::move(backend)) {}
 listener_controls::~listener_controls() = default;
-task<prepared_listener> listener_controls::prepare_listeners(worker_ref caller, std::span<const listen_config> configs) & {
-    detail::owned_listen_configs input(configs);
+task<prepared_listener> listener_controls::prepare_listeners(worker_ref caller, argument_list<listen_config> configs) & {
+    auto input = backend_->own(configs.span());
     return prepare_owned(*backend_, std::move(caller), std::move(input));
 }
 task<void> listener_controls::add_listener(worker_ref caller, listen_config config) & {
-    detail::owned_listen_configs input(std::move(config));
+    auto input = backend_->own(std::ref(config));
     return detail::prepared_listener_access::add(prepare_owned(*backend_, std::move(caller), std::move(input)));
 }
 task<void> listener_controls::remove_listener(worker_ref caller, const listener_endpoint& endpoint, listener_remove_options options) & {
@@ -1576,8 +1658,8 @@ http_server_stats listener_controls::stats() const {
     return backend_->stats();
 }
 
-http_server_group::http_server_group(std::span<const event_loop> loops, http_server_callbacks_factory callbacks, server_config config) :
-    http_server_group(std::make_shared<detail::http_server_group_state>(loops, std::move(callbacks), config)) {}
+http_server_group::http_server_group(argument_list<event_loop> loops, http_server_callbacks_factory callbacks, server_config config) :
+    http_server_group(std::make_shared<detail::http_server_group_state>(loops.span(), std::move(callbacks), config)) {}
 http_server_group::http_server_group(std::shared_ptr<detail::http_server_group_state> state) :
     listener_controls(detail::http_server_group_state::make_listener_backend(state)),
     state_(std::move(state)) {
@@ -1588,16 +1670,30 @@ http_server_group::~http_server_group() {
 }
 http_server_group& http_server_group::listen(listen_config config) & {
     const auto state = state_;
-    state->stage(detail::own_listen(std::move(config)));
+    state->stage(std::ref(config), detail::listener_stage::append);
+    return *this;
+}
+http_server_group& http_server_group::set_listeners(argument_list<listen_config> configs) & {
+    const auto state = state_;
+    state->stage(configs.span(), detail::listener_stage::replace);
+    return *this;
+}
+http_server_group& http_server_group::clear_listeners() & {
+    const auto state = state_;
+    state->clear_staged();
     return *this;
 }
 task<void> http_server_group::add_connection_service(worker_ref caller, listen_config config) & {
     const auto state = state_;
-    detail::owned_listen_configs input(std::move(config));
+    auto input = state->own_listener_configs(std::ref(config));
     return state->add_connection_service(std::move(caller), std::move(input));
 }
 http_server_group& http_server_group::trusted_proxies(trusted_proxy_config config) & {
     state_->trusted_proxies(std::move(config));
+    return *this;
+}
+http_server_group& http_server_group::trusted_proxies(std::nullptr_t) & {
+    state_->clear_trusted_proxies();
     return *this;
 }
 task<void> http_server_group::start(worker_ref caller) & {

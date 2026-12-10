@@ -9,11 +9,9 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <nghttp3/nghttp3.h>
@@ -26,7 +24,6 @@
 #include "http_response_framing.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_connection.h"
-#include "ruvia/http3_request_head.h"
 #include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
@@ -55,7 +52,7 @@ inline constexpr std::uint64_t max_http3_stream_id = (std::uint64_t{1} << 62) - 
 // after which returned credit is dropped.
 class http3_received_data_ledger final : public http_received_data_target {
 public:
-    http3_received_data_ledger(http3_received_data_credit_sink_type sink, void* context) noexcept :
+    http3_received_data_ledger(http3_received_data_credit_sink sink, void* context) noexcept :
         http_received_data_target(ops_for<http3_received_data_ledger>()),
         sink_(sink),
         context_(context) {}
@@ -72,8 +69,28 @@ public:
     }
 
 private:
-    http3_received_data_credit_sink_type sink_;
+    http3_received_data_credit_sink sink_;
     void* context_;
+};
+
+struct http3_engine_options final {
+    std::uint64_t max_field_section_size_{64 * 1024};
+    std::size_t max_concurrent_streams_{100};
+    std::uint64_t qpack_max_dtable_capacity_{4096};
+    std::uint64_t qpack_blocked_streams_{16};
+    std::size_t max_stream_output_bytes_{256 * 1024};
+    bool enable_connect_protocol_{false};
+    bool enable_h3_datagram_{false};
+    bool own_data_events_{false};
+    std::span<const std::string_view> origins_{};
+    http3_received_data_credit_sink received_data_credit_sink_{nullptr};
+    void* received_data_credit_context_{nullptr};
+    http3_frame_observer frame_observer_{nullptr};
+    http3_field_observer field_observer_{nullptr};
+    void* observer_context_{nullptr};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
+    http_codec_memory* memory_{nullptr};
+    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
 };
 
 }  // namespace ruvia::detail
@@ -178,16 +195,18 @@ public:
             building_header_size_(0) {}
 
         body_chunk_queue body_;
-        // The section being decoded; server requests pack into contiguous arena.
-        std::optional<std::vector<http_header>> building_fields_;
-        std::optional<std::vector<http3_request_head::field_slice>> building_request_slices_;
-        std::string building_request_storage_;
+        // The section being decoded; server requests pack straight into event arena.
+        std::optional<detail::binary_request_head_decoder> building_request_;
+        std::optional<http_field_block> building_fields_;
         std::size_t building_field_count_{0};
         std::optional<http_received_status> building_status_;
-        bool building_trailers_invalid_{false};
+        detail::http_content_length_state building_content_length_;
+        http_response_content_semantics building_response_semantics_{http_response_content_semantics::with_content};
+        bool building_saw_regular_header_{false};
+        bool building_section_observed_{false};
         http_field_section_budget building_trailer_budget_{http_trailer_section_budget()};
         // The received trailer section, published with the message end.
-        std::vector<http_header> received_trailers_;
+        http_field_block received_trailers_;
         detail::binary_field_section_size building_header_size_;
         // Submitted DATA payload not yet acknowledged by the peer.
         std::size_t pending_bytes_{0};
@@ -355,7 +374,7 @@ public:
         detail::http3_received_data_ledger& ledger_;
     };
 
-    impl(http_connection_role role, const http3_connection_options& options, std::uint64_t initial_client_stream_limit);
+    impl(http_connection_role role, const detail::http3_engine_options& options, std::uint64_t initial_client_stream_limit, detail::http_c_library_memory* shared_memory = nullptr);
     ~impl();
     impl(const impl&) = delete;
     impl& operator=(const impl&) = delete;
@@ -424,8 +443,8 @@ public:
     void observe_frames(std::int64_t stream_id, std::span<const std::byte> bytes);
     void reject_received_message(std::int64_t stream_id, stream_state& stream);
     void report_unprocessed(std::int64_t stream_id, stream_state& stream, open_stream_halves open_halves);
-    [[nodiscard]] bool publish_received_response_head(std::int64_t stream_id, stream_state& stream, std::vector<http_header>& fields, std::optional<http_received_status> status, bool stream_ended);
-    void receive_request_head_section(std::int64_t stream_id, stream_state& stream, std::string storage, std::vector<http3_request_head::field_slice> slices, bool stream_ended);
+    [[nodiscard]] bool publish_received_response_head(std::int64_t stream_id, stream_state& stream, http_field_block fields, std::optional<http_received_status> status, detail::http_content_length_state length, bool stream_ended);
+    void finalize_request_head_section(std::int64_t stream_id, stream_state& stream, detail::binary_request_head_decoder decoder, bool stream_ended);
     void report_goaway_unprocessed(std::int64_t goaway_id);
     [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, open_stream_halves remaining_open);
 
@@ -471,6 +490,7 @@ public:
     [[nodiscard]] tl::expected<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
     [[nodiscard]] http_finish_status finish_status_from(int result) noexcept;
     [[nodiscard]] int resume_body_stream(std::int64_t stream_id, const stream_state& stream) noexcept;
+    [[nodiscard]] http_finish_status end_body_stream(std::int64_t stream_id, stream_state& stream);
     template <typename trailers_type>
     [[nodiscard]] http_finish_status submit_trailers(http_stream_id stream_id, const trailers_type& trailers);
 
@@ -482,15 +502,17 @@ public:
     };
 
     http_connection_role role_;
-    detail::http_c_library_memory memory_;
-    nghttp3_mem memory_table_;
+    std::optional<detail::http_c_library_memory> owned_memory_;
+    detail::http_c_library_memory* memory_{nullptr};
+    nghttp3_mem memory_table_{};
     std::uint64_t max_field_section_size_;
     std::size_t max_stream_output_bytes_;
+    bool enable_connect_protocol_;
     bool own_data_events_;
     bool enable_h3_datagram_;
     http_request_target_policy request_target_policy_;
-    http3_frame_observer_type frame_observer_;
-    http3_field_observer_type field_observer_;
+    http3_frame_observer frame_observer_;
+    http3_field_observer field_observer_;
     void* observer_context_;
     // Declared before events_ so queued credits never outlive it.
     credit_ledger_reference credit_ledger_;

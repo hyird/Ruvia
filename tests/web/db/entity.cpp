@@ -31,6 +31,7 @@
 #include "ruvia/db_entity_codec.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_migration.h"
+#include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/entity_storage.h"
@@ -46,15 +47,15 @@
 
 namespace db_entity_fixture {
 
-RUVIA_DB_ENTITY(entity, "users", ruvia::db_column<ruvia::fixed_string{"id"}, int>, ruvia::db_column<ruvia::fixed_string{"name"}, std::string, ruvia::db_column_options{.nullable_ = true}>)
+RUVIA_DB_ENTITY(entity, "users", ruvia::db_column<ruvia::fixed_string{"id"}, int>, ruvia::db_column<ruvia::fixed_string{"name"}, std::string, ruvia::db_column_options{.nullable_ = true}>);
 
-RUVIA_DB_ENTITY(owned_type, "owned", ruvia::db_column<"text", ruvia::string>, ruvia::db_column<"values", std::vector<std::optional<std::string>>>)
+RUVIA_DB_ENTITY(owned_type, "owned", ruvia::db_column<"text", ruvia::string>, ruvia::db_column<"values", std::vector<std::optional<std::string>>>);
 
-RUVIA_DB_ENTITY(string_array_entity, "string_arrays", ruvia::db_column<"values", std::vector<std::string>>)
+RUVIA_DB_ENTITY(string_array_entity, "string_arrays", ruvia::db_column<"values", std::vector<std::string>>);
 
-RUVIA_DB_ENTITY(owned_container_entity, "owned_containers", ruvia::db_column<"text", std::string>, ruvia::db_column<"values", std::vector<std::string>>)
+RUVIA_DB_ENTITY(owned_container_entity, "owned_containers", ruvia::db_column<"text", std::string>, ruvia::db_column<"values", std::vector<std::string>>);
 
-RUVIA_DB_ENTITY(numeric_input_entity, "numeric_input", ruvia::db_column<"signed_value", std::int32_t, ruvia::db_column_options{.nullable_ = true}>, ruvia::db_column<"unsigned_value", std::uint32_t, ruvia::db_column_options{.nullable_ = true}>, ruvia::db_column<"real_value", float, ruvia::db_column_options{.nullable_ = true}>, ruvia::db_column<"values", std::vector<std::int32_t>>, ruvia::db_column<"optional_values", std::vector<std::optional<std::int32_t>>>, ruvia::db_column<"real_values", std::vector<float>>)
+RUVIA_DB_ENTITY(numeric_input_entity, "numeric_input", ruvia::db_column<"signed_value", std::int32_t, ruvia::db_column_options{.nullable_ = true}>, ruvia::db_column<"unsigned_value", std::uint32_t, ruvia::db_column_options{.nullable_ = true}>, ruvia::db_column<"real_value", float, ruvia::db_column_options{.nullable_ = true}>, ruvia::db_column<"values", std::vector<std::int32_t>>, ruvia::db_column<"optional_values", std::vector<std::optional<std::int32_t>>>, ruvia::db_column<"real_values", std::vector<float>>);
 
 template <typename receiver_type>
 concept can_derive_db_options = requires(receiver_type&& receiver) {
@@ -226,11 +227,11 @@ TEST(Ruvia, db_entity_set_owns_nested_values_and_supports_reset) {
 using db_entity_fixture::entity;
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
-RUVIA_DB_ENTITY(numeric_decode_entity, "numeric_decode", ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>, ruvia::db_column<"ratio", double>, ruvia::db_column<"ratios", std::vector<double>>, ruvia::db_column<"counts", std::vector<std::int64_t>>)
+RUVIA_DB_ENTITY(numeric_decode_entity, "numeric_decode", ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>, ruvia::db_column<"ratio", double>, ruvia::db_column<"ratios", std::vector<double>>, ruvia::db_column<"counts", std::vector<std::int64_t>>);
 
 using pg_text_array = std::vector<std::optional<std::string>>;
 using pg_bigint_array = std::vector<std::int64_t>;
-RUVIA_DB_ENTITY(pg_array_round_trip_entity, "pg_array_round_trip", ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>, ruvia::db_column<"texts", pg_text_array, ruvia::db_column_options{.nullable_ = true}>, ruvia::db_column<"numbers", pg_bigint_array>)
+RUVIA_DB_ENTITY(pg_array_round_trip_entity, "pg_array_round_trip", ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>, ruvia::db_column<"texts", pg_text_array, ruvia::db_column_options{.nullable_ = true}>, ruvia::db_column<"numbers", pg_bigint_array>);
 
 TEST(Ruvia, db_postgresql_live_entity_and_scalar_array_round_trip) {
     using namespace ruvia;
@@ -249,63 +250,64 @@ TEST(Ruvia, db_postgresql_live_entity_and_scalar_array_round_trip) {
     event_loop_attachment attachment(attachment_io);
     db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        auto transaction = co_await db.begin_transaction();
-        co_await transaction.execute("CREATE TEMP TABLE pg_array_round_trip (id bigint PRIMARY KEY, texts text[], numbers bigint[] NOT NULL) ON COMMIT DROP");
-        auto repository = transaction.repository<pg_array_round_trip_entity>();
-        constexpr auto minimum = (std::numeric_limits<std::int64_t>::min)();
-        constexpr auto maximum = (std::numeric_limits<std::int64_t>::max)();
-        const pg_text_array texts{std::nullopt, "NULL", "null", "", R"(a\"b)", R"(\\)", ",", "{text}", " \t "};
-        const pg_bigint_array numbers{minimum, -4294967297LL, 4294967297LL, maximum};
-        pg_array_round_trip_entity row;
-        row.set<"id">(minimum).set<"texts">(texts).set<"numbers">(numbers);
-        EXPECT_EQ((co_await repository.insert(row)).affected_rows(), 1U);
-        row.set<"id">(0).set<"texts">(pg_text_array{}).set<"numbers">(pg_bigint_array{});
-        EXPECT_EQ((co_await repository.insert(row)).affected_rows(), 1U);
-        row.set<"id">(maximum).set_null<"texts">();
-        EXPECT_EQ((co_await repository.insert(row)).affected_rows(), 1U);
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        co_await db.in_transaction([](db_transaction& transaction) -> task<void> {
+            (void)co_await transaction.execute("CREATE TEMP TABLE pg_array_round_trip (id bigint PRIMARY KEY, texts text[], numbers bigint[] NOT NULL) ON COMMIT DROP");
+            auto repository = transaction.repository<pg_array_round_trip_entity>();
+            constexpr auto minimum = (std::numeric_limits<std::int64_t>::min)();
+            constexpr auto maximum = (std::numeric_limits<std::int64_t>::max)();
+            const pg_text_array texts{std::nullopt, "NULL", "null", "", R"(a\"b)", R"(\\)", ",", "{text}", " \t "};
+            const pg_bigint_array numbers{minimum, -4294967297LL, 4294967297LL, maximum};
+            pg_array_round_trip_entity row;
+            row.set<"id">(minimum).set<"texts">(texts).set<"numbers">(numbers);
+            EXPECT_EQ((co_await repository.insert(row)).affected_rows(), 1U);
+            row.set<"id">(0).set<"texts">(pg_text_array{}).set<"numbers">(pg_bigint_array{});
+            EXPECT_EQ((co_await repository.insert(row)).affected_rows(), 1U);
+            row.set<"id">(maximum).set_null<"texts">();
+            EXPECT_EQ((co_await repository.insert(row)).affected_rows(), 1U);
 
-        auto query = repository.query_builder();
-        query.order_by(pg_array_round_trip_entity::column<"id">().asc());
-        const auto rows = co_await query.get_many();
-        EXPECT_EQ(rows.size(), 3U);
-        if (rows.size() == 3) {
-            EXPECT_EQ(rows[0].get<"id">(), minimum);
-            EXPECT_EQ(rows[0].get<"texts">(), texts);
-            EXPECT_EQ(rows[0].get<"numbers">(), numbers);
-            EXPECT_FALSE(rows[1].is_null<"texts">());
-            EXPECT_TRUE(rows[1].get<"texts">().empty());
-            EXPECT_TRUE(rows[1].get<"numbers">().empty());
-            EXPECT_TRUE(rows[2].is_null<"texts">());
-        }
-        query.select({"id"});
-        const std::vector<std::int64_t> ids{minimum, 0, maximum};
-        EXPECT_EQ(co_await query.get_scalars<std::int64_t>(), ids);
-        query.select({"numbers"});
-        const std::vector<pg_bigint_array> number_rows{numbers, {}, {}};
-        EXPECT_EQ(co_await query.get_scalars<pg_bigint_array>(), number_rows);
-        for (const auto id : ids) {
-            auto text_query = repository.query_builder();
-            text_query.select({"texts"}).where(pg_array_round_trip_entity::column<"id">() == id);
-            const auto scalar = co_await text_query.get_scalar<pg_text_array>();
-            if (id == minimum) {
-                EXPECT_EQ(scalar, std::optional(texts));
-            } else if (id == 0) {
-                EXPECT_EQ(scalar, std::optional(pg_text_array{}));
-            } else {
-                EXPECT_FALSE(scalar);
-                const auto raw = co_await text_query.get_raw_many();
-                const auto& field = *raw.front().find("texts").value_;
-                EXPECT_FALSE(decode_db_field<std::optional<pg_text_array>>(field));
-                try {
-                    (void)decode_db_field<pg_text_array>(field);
-                    ADD_FAILURE() << "A non-optional array cannot represent SQL NULL";
-                } catch (const conversion_error& exception) {
-                    EXPECT_EQ(exception.code(), conversion_error::code_type::unexpected_null);
+            auto query = repository.query_builder();
+            query.order_by(pg_array_round_trip_entity::column<"id">().asc());
+            const auto rows = co_await query.get_many();
+            EXPECT_EQ(rows.size(), 3U);
+            if (rows.size() == 3) {
+                EXPECT_EQ(rows[0].get<"id">(), minimum);
+                EXPECT_EQ(rows[0].get<"texts">(), texts);
+                EXPECT_EQ(rows[0].get<"numbers">(), numbers);
+                EXPECT_FALSE(rows[1].is_null<"texts">());
+                EXPECT_TRUE(rows[1].get<"texts">().empty());
+                EXPECT_TRUE(rows[1].get<"numbers">().empty());
+                EXPECT_TRUE(rows[2].is_null<"texts">());
+            }
+            query.select({"id"});
+            const std::vector<std::int64_t> ids{minimum, 0, maximum};
+            EXPECT_EQ(co_await query.get_scalars<std::int64_t>(), ids);
+            query.select({"numbers"});
+            const std::vector<pg_bigint_array> number_rows{numbers, {}, {}};
+            EXPECT_EQ(co_await query.get_scalars<pg_bigint_array>(), number_rows);
+            for (const auto id : ids) {
+                auto text_query = repository.query_builder();
+                text_query.select({"texts"}).where(pg_array_round_trip_entity::column<"id">() == id);
+                const auto scalar = co_await text_query.get_scalar<pg_text_array>();
+                if (id == minimum) {
+                    EXPECT_EQ(scalar, std::optional(texts));
+                } else if (id == 0) {
+                    EXPECT_EQ(scalar, std::optional(pg_text_array{}));
+                } else {
+                    EXPECT_FALSE(scalar);
+                    const auto raw = co_await text_query.get_raw_many();
+                    const auto field = raw.front().at("texts");
+                    EXPECT_FALSE(decode_db_field<std::optional<pg_text_array>>(field));
+                    try {
+                        (void)decode_db_field<pg_text_array>(field);
+                        ADD_FAILURE() << "A non-optional array cannot represent SQL NULL";
+                    } catch (const conversion_error& exception) {
+                        EXPECT_EQ(exception.code(), conversion_error::code_type::unexpected_null);
+                    }
                 }
             }
-        }
-        co_await transaction.commit();
+            co_await transaction.commit();
+        });
     });
 }
 
@@ -330,11 +332,11 @@ TEST(Ruvia, db_postgresql_live_prepared_text_array_matches_text_fallback) {
     const auto check = [](const db_rows& rows, const pg_text_array& expected) {
         ASSERT_EQ(rows.size(), 1U);
         const auto& row = rows.front();
-        EXPECT_EQ(decode_db_field<pg_text_array>(*row.find("native_array").value_), expected);
-        EXPECT_EQ(decode_db_field<pg_text_array>(*row.find("text_fallback").value_), expected);
+        EXPECT_EQ(decode_db_field<pg_text_array>(row.at("native_array")), expected);
+        EXPECT_EQ(decode_db_field<pg_text_array>(row.at("text_fallback")), expected);
     };
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         const pg_text_array canonical{std::nullopt, "NULL", "", "a,b"};
         check(co_await db.query(sql, R"({NULL,"NULL","","a,b"})"), canonical);
 
@@ -357,7 +359,7 @@ TEST(Ruvia, db_postgresql_live_prepared_text_array_matches_text_fallback) {
         const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
         EXPECT_EQ(plans.size(), 1U);
         if (!plans.empty()) {
-            EXPECT_GE(plans.front().find("executions").value_->as<std::int64_t>().value_or(0), 2);
+            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
         }
     });
 }
@@ -382,19 +384,19 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto executor = connected.db();
+        auto executor = connected.executor();
         for (int i = 0; i < 4; ++i) {
             const auto rows = co_await executor.query("SELECT 1 AS val");
             EXPECT_EQ(rows.size(), std::size_t{1});
             bool invalid_double = false;
             bool invalid_float = false;
             try {
-                (void)rows.front().find("val").value_->as<double>();
+                (void)rows.front().at("val").as<double>();
             } catch (const conversion_error& error) {
                 invalid_double = error.code() == conversion_error::code_type::invalid_format;
             }
             try {
-                (void)rows.front().find("val").value_->as<float>();
+                (void)rows.front().at("val").as<float>();
             } catch (const conversion_error& error) {
                 invalid_float = error.code() == conversion_error::code_type::invalid_format;
             }
@@ -405,7 +407,7 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
             const auto rows = co_await executor.query("SELECT 1 AS val");
             bool invalid_format = false;
             try {
-                (void)rows.front().find("val").value_->as<std::int64_t>();
+                (void)rows.front().at("val").as<std::int64_t>();
             } catch (const conversion_error& error) {
                 invalid_format = error.code() == conversion_error::code_type::invalid_format;
             }
@@ -415,7 +417,7 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
             const auto rows = co_await executor.query("SELECT 1 AS val");
             bool out_of_range = false;
             try {
-                (void)rows.front().find("val").value_->as<std::int64_t>();
+                (void)rows.front().at("val").as<std::int64_t>();
             } catch (const conversion_error& error) {
                 out_of_range = error.code() == conversion_error::code_type::out_of_range;
             }
@@ -460,7 +462,7 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
             const auto rows = co_await executor.query("SELECT 1 AS val");
             EXPECT_EQ(rows.size(), std::size_t{1});
             if (!rows.empty()) {
-                const auto max_ts = rows.front().find("val").value_->as<utc_microseconds>();
+                const auto max_ts = rows.front().at("val").as<utc_microseconds>();
                 EXPECT_TRUE(max_ts.has_value());
                 if (max_ts.has_value()) {
                     EXPECT_EQ(format_rfc3339_utc(*max_ts, rfc3339_subsecond_precision::microseconds), std::optional<std::string>("9999-12-31T23:59:59.999999Z"));
@@ -474,7 +476,7 @@ TEST(Ruvia, db_field_and_array_decoding_reject_nonfinite_floats_and_prioritize_f
 #ifdef RUVIA_ENABLE_POSTGRESQL
 namespace db_pg_entity_coro_tests {
 using namespace ruvia;
-RUVIA_DB_ENTITY(mapped_user, "users", db_column<"id", int>, db_column<"name", std::string>)
+RUVIA_DB_ENTITY(mapped_user, "users", db_column<"id", int>, db_column<"name", std::string>);
 
 TEST(Ruvia, db_public_mapping_owns_values_and_rejects_missing_or_ambiguous_columns) {
     using peer_type = test::backend_startup_peer;
@@ -490,7 +492,7 @@ TEST(Ruvia, db_public_mapping_owns_values_and_rejects_missing_or_ambiguous_colum
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto executor = connected.db();
+        auto executor = connected.executor();
         std::optional<mapped_user> owned;
         {
             const auto rows = co_await executor.query("SELECT name, id, ignored FROM users");
@@ -505,7 +507,7 @@ TEST(Ruvia, db_public_mapping_owns_values_and_rejects_missing_or_ambiguous_colum
         array_type values;
         {
             const auto rows = co_await executor.query("SELECT values FROM arrays");
-            values = decode_db_field<array_type>(*rows.front().find("values").value_);
+            values = decode_db_field<array_type>(rows.front().at("values"));
         }
         EXPECT_EQ(values.size(), std::size_t{3});
         if (values.size() == 3) {
@@ -515,7 +517,7 @@ TEST(Ruvia, db_public_mapping_owns_values_and_rejects_missing_or_ambiguous_colum
         }
         {
             const auto rows = co_await executor.query("SELECT NULL AS v");
-            const auto& field = *rows.front().find("v").value_;
+            const auto field = rows.front().at("v");
             EXPECT_FALSE(decode_db_field<std::optional<std::string>>(field));
             EXPECT_FALSE(decode_db_field<std::optional<array_type>>(field));
             const auto expect_unexpected_null = [&]<typename value_type> {
@@ -551,12 +553,12 @@ TEST(Ruvia, db_row_column_lookup_reports_absent_found_and_repeated) {
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto executor = connected.db();
+        auto executor = connected.executor();
         const auto rows = co_await executor.query("SELECT id, id, name FROM users");
         const auto& row = rows.front();
         const auto found = row.find("name");
         EXPECT_TRUE(found.status_ == unique_lookup_status::found);
-        EXPECT_TRUE(found.value_ == &row[2]);
+        EXPECT_TRUE(found.value_.as<std::string_view>() == "alice");
         EXPECT_TRUE(row[2].as<std::string_view>() == "alice");
         EXPECT_TRUE(row.find("id").status_ == unique_lookup_status::repeated);
         EXPECT_TRUE(row.find("missing").status_ == unique_lookup_status::absent);
@@ -609,7 +611,7 @@ TEST(Ruvia, db_mariadb_float_narrowing_rejects_underflow_but_preserves_zero_and_
         }
     };
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         check(co_await db.query("SELECT v FROM reals"));
         check(co_await db.query("SELECT v FROM reals WHERE ? = 1", 1));
     });
@@ -630,39 +632,39 @@ TEST(Ruvia, db_transaction_options_support_cold_cancellation_and_reject_invalid_
         decltype(auto) context_value = test::new_test_io_context();
         auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
         test::with_connected_db_client(attachment, db_config{.driver_ = driver}, [&](db_client& client) -> task<void> {
-            auto executor = client.db();
+            auto executor = client.executor();
             stop_source cancellation;
             cancellation.request_stop();
             auto cancelled = executor.with_options({.stop_token_ = cancellation.token()});
-            auto exercise = [&]() -> task<void> {
-                for (int iteration = 0; iteration < 8; ++iteration) {
-                    {
-                        const auto cold = executor.begin_transaction({.isolation_ = db_transaction_isolation::serializable, .access_mode_ = db_transaction_access_mode::read_only});
-                    }
-                    bool observed_cancellation = false;
-                    bool observed_invalid = false;
-                    db_transaction_options options{.isolation_ = db_transaction_isolation::repeatable_read, .access_mode_ = db_transaction_access_mode::read_only};
-                    auto operation = cancelled.begin_transaction(options);
-                    options.isolation_ = static_cast<db_transaction_isolation>(255);
-                    try {
-                        auto transaction = co_await std::move(operation);
-                        EXPECT_TRUE(false);
-                    } catch (const db_error& error) {
-                        observed_cancellation = error.code() == backend_error_code::cancelled;
-                    }
-                    auto invalid = executor.begin_transaction(options);
-                    options = {};
-                    try {
-                        auto transaction = co_await std::move(invalid);
-                        EXPECT_TRUE(false);
-                    } catch (const std::invalid_argument&) {
-                        observed_invalid = true;
-                    }
-                    EXPECT_TRUE(observed_cancellation);
-                    EXPECT_TRUE(observed_invalid);
-                }
+            const auto noop = [](db_transaction&) -> task<void> {
+                co_return;
             };
-            co_await exercise();
+            for (int iteration = 0; iteration < 8; ++iteration) {
+                {
+                    const auto cold = executor.in_transaction(noop, {.isolation_ = db_transaction_isolation::serializable, .access_mode_ = db_transaction_access_mode::read_only});
+                }
+                bool observed_cancellation = false;
+                bool observed_invalid = false;
+                db_transaction_options options{.isolation_ = db_transaction_isolation::repeatable_read, .access_mode_ = db_transaction_access_mode::read_only};
+                auto operation = cancelled.in_transaction(noop, options);
+                options.isolation_ = static_cast<db_transaction_isolation>(255);
+                try {
+                    co_await std::move(operation);
+                    EXPECT_TRUE(false);
+                } catch (const db_error& error) {
+                    observed_cancellation = error.code() == backend_error_code::cancelled;
+                }
+                auto invalid = executor.in_transaction(noop, options);
+                options = {};
+                try {
+                    co_await std::move(invalid);
+                    EXPECT_TRUE(false);
+                } catch (const std::invalid_argument&) {
+                    observed_invalid = true;
+                }
+                EXPECT_TRUE(observed_cancellation);
+                EXPECT_TRUE(observed_invalid);
+            }
         });
     }
 }
@@ -670,7 +672,7 @@ TEST(Ruvia, db_transaction_options_support_cold_cancellation_and_reject_invalid_
 #ifdef RUVIA_ENABLE_POSTGRESQL
 namespace db_transaction_operation_test {
 
-RUVIA_DB_ENTITY(text_entity, "records", ruvia::db_column<"v", std::string>)
+RUVIA_DB_ENTITY(text_entity, "records", ruvia::db_column<"v", std::string>);
 
 struct queued_transaction_operations final {
     explicit queued_transaction_operations(ruvia::db_transaction& transaction) :
@@ -709,78 +711,79 @@ TEST(Ruvia, db_transaction_can_prepare_cold_operations_while_a_statement_is_runn
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto executor = connected.db();
-        auto transaction = co_await executor.begin_transaction();
-        bool first_completed = false;
-        task_scope running(connected.worker());
-        const auto first = [&]() -> task<void> {
-            const auto rows = co_await transaction.query("SELECT v FROM records");
-            first_completed = rows.size() == 1 && rows.front().find("v").value_->as<std::string_view>() == "first";
+        auto executor = connected.executor();
+        const auto run_first = [](db_transaction& tx, bool& completed) -> task<void> {
+            const auto rows = co_await tx.query("SELECT v FROM records");
+            completed = rows.size() == 1 && rows.front().at("v").as<std::string_view>() == "first";
         };
-        running.spawn(first());
-        std::unique_ptr<queued_transaction_operations> queued;
-        bool concurrent_created = false;
-        bool concurrent_rejected = false;
-        std::exception_ptr failure;
-        try {
-            queued = std::make_unique<queued_transaction_operations>(transaction);
-        } catch (const std::logic_error&) {
-            queued.reset();
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        try {
-            auto concurrent = transaction.query("SELECT v FROM records");
-            concurrent_created = true;
+        co_await executor.in_transaction([&](db_transaction& transaction) -> task<void> {
+            bool first_completed = false;
+            task_scope running(connected.worker());
+            running.spawn(run_first(transaction, first_completed));
+            std::unique_ptr<queued_transaction_operations> queued;
+            bool concurrent_created = false;
+            bool concurrent_rejected = false;
+            std::exception_ptr failure;
             try {
-                (void)co_await std::move(concurrent);
+                queued = std::make_unique<queued_transaction_operations>(transaction);
             } catch (const std::logic_error&) {
-                concurrent_rejected = true;
+                queued.reset();
+            } catch (...) {
+                failure = std::current_exception();
             }
-        } catch (const std::logic_error&) {
-            concurrent_created = false;
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        peer.release_replies();
-        co_await running.join();
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
-        EXPECT_TRUE(first_completed);
-        EXPECT_TRUE(transaction.active());
-        EXPECT_TRUE(queued != nullptr);
-        EXPECT_TRUE(concurrent_created && concurrent_rejected);
-        if (!queued) {
-            co_return;
-        }
-        const auto raw = co_await std::move(queued->query_);
-        EXPECT_EQ(raw.size(), std::size_t{1});
-        if (!raw.empty()) {
-            EXPECT_TRUE(raw.front().find("v").value_->as<std::string_view>() == "raw");
-        }
-        const auto executed = co_await std::move(queued->execute_);
-        EXPECT_EQ(executed.affected_rows(), std::uint64_t{2});
-        const auto compiled = co_await std::move(queued->compiled_query_);
-        EXPECT_EQ(compiled.size(), std::size_t{1});
-        if (!compiled.empty()) {
-            EXPECT_TRUE(compiled.front().find("v").value_->as<std::string_view>() == "compiled");
-        }
-        const auto changed = co_await std::move(queued->compiled_execute_);
-        EXPECT_EQ(changed.affected_rows(), std::uint64_t{4});
-        const auto mapped = co_await std::move(queued->mapped_);
-        EXPECT_EQ(mapped.size(), std::size_t{1});
-        if (!mapped.empty()) {
-            EXPECT_EQ(mapped[0].get<"v">(), std::string_view("mapped"));
-        }
-        const auto page = co_await std::move(queued->page_);
-        EXPECT_EQ(page.first.size(), std::size_t{1});
-        EXPECT_EQ(page.second, std::uint64_t{1});
-        if (!page.first.empty()) {
-            EXPECT_EQ(page.first[0].get<"v">(), std::string_view("counted"));
-        }
-        co_await std::move(queued->commit_);
-        EXPECT_TRUE(!transaction.active());
+            try {
+                auto concurrent = transaction.query("SELECT v FROM records");
+                concurrent_created = true;
+                try {
+                    (void)co_await std::move(concurrent);
+                } catch (const std::logic_error&) {
+                    concurrent_rejected = true;
+                }
+            } catch (const std::logic_error&) {
+                concurrent_created = false;
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            peer.release_replies();
+            co_await running.join();
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+            EXPECT_TRUE(first_completed);
+            EXPECT_TRUE(transaction.active());
+            EXPECT_TRUE(queued != nullptr);
+            EXPECT_TRUE(concurrent_created && concurrent_rejected);
+            if (!queued) {
+                co_return;
+            }
+            const auto raw = co_await std::move(queued->query_);
+            EXPECT_EQ(raw.size(), std::size_t{1});
+            if (!raw.empty()) {
+                EXPECT_TRUE(raw.front().at("v").as<std::string_view>() == "raw");
+            }
+            const auto executed = co_await std::move(queued->execute_);
+            EXPECT_EQ(executed.affected_rows(), std::uint64_t{2});
+            const auto compiled = co_await std::move(queued->compiled_query_);
+            EXPECT_EQ(compiled.size(), std::size_t{1});
+            if (!compiled.empty()) {
+                EXPECT_TRUE(compiled.front().at("v").as<std::string_view>() == "compiled");
+            }
+            const auto changed = co_await std::move(queued->compiled_execute_);
+            EXPECT_EQ(changed.affected_rows(), std::uint64_t{4});
+            const auto mapped = co_await std::move(queued->mapped_);
+            EXPECT_EQ(mapped.size(), std::size_t{1});
+            if (!mapped.empty()) {
+                EXPECT_EQ(mapped[0].get<"v">(), std::string_view("mapped"));
+            }
+            const auto page = co_await std::move(queued->page_);
+            EXPECT_EQ(page.first.size(), std::size_t{1});
+            EXPECT_EQ(page.second, std::uint64_t{1});
+            if (!page.first.empty()) {
+                EXPECT_EQ(page.first[0].get<"v">(), std::string_view("counted"));
+            }
+            co_await std::move(queued->commit_);
+            EXPECT_TRUE(!transaction.active());
+        });
     });
 }
 
@@ -791,15 +794,15 @@ TEST(Ruvia, db_stream_cold_reads_and_close_wait_for_the_started_read_to_finish) 
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto executor = connected.db();
+        auto executor = connected.executor();
         auto stream = co_await executor.query_stream("SELECT v FROM records");
         const auto prefetched = co_await stream.read();
-        EXPECT_TRUE(prefetched && prefetched->find("v").value_->as<std::string_view>() == "prefetched");
+        EXPECT_TRUE(prefetched && prefetched->at("v").as<std::string_view>() == "prefetched");
         bool first_completed = false;
         task_scope reading(connected.worker());
         const auto first = [&]() -> task<void> {
             const auto row = co_await stream.read();
-            first_completed = row && row->find("v").value_->as<std::string_view>() == "first";
+            first_completed = row && row->at("v").as<std::string_view>() == "first";
         };
         reading.spawn(first());
         std::exception_ptr failure;
@@ -826,7 +829,7 @@ TEST(Ruvia, db_stream_cold_reads_and_close_wait_for_the_started_read_to_finish) 
         const auto row = co_await std::move(queued->read_);
         EXPECT_TRUE(row.has_value());
         if (row) {
-            EXPECT_TRUE(row->find("v").value_->as<std::string_view>() == "second");
+            EXPECT_TRUE(row->at("v").as<std::string_view>() == "second");
         }
         EXPECT_TRUE(!(co_await stream.read()));
         EXPECT_TRUE(!stream.active());
@@ -846,7 +849,7 @@ TEST(Ruvia, db_stream_read_takes_its_own_operation_options) {
         auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
         db_client client(attachment.loop(), peer.config());
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            auto stream = co_await connected.db().query_stream("SELECT v FROM records");
+            auto stream = co_await connected.executor().query_stream("SELECT v FROM records");
             const auto failure_of = [](task<std::optional<db_row>> read) -> task<std::optional<std::error_code>> {
                 try {
                     (void)co_await std::move(read);
@@ -862,7 +865,7 @@ TEST(Ruvia, db_stream_read_takes_its_own_operation_options) {
             EXPECT_TRUE(stream.active());
             EXPECT_THROW((void)stream.read({.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
             const auto first = co_await stream.read();
-            EXPECT_TRUE(first && first->find("v").value_->as<std::string_view>() == "first");
+            EXPECT_TRUE(first && first->at("v").as<std::string_view>() == "first");
             stop_source stop;
             task_scope stopper(connected.worker());
             const auto stop_later = [&]() -> task<void> {
@@ -903,38 +906,40 @@ TEST(Ruvia, db_transaction_every_wait_accepts_owned_operation_options_without_co
     auto attachment = event_loop_attachment(io);
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto transaction = co_await connected.db().begin_transaction();
-        stop_source stop;
-        operation_options options{.stop_token_ = stop.token()};
-        auto cold = transaction.with_options(options).query<"SELECT $1">(1);
-        options = {};
-        stop.request_stop();
-        co_await expect_cancelled_db_operation(std::move(cold));
-        options.stop_token_ = stop.token();
-        const auto commands = transaction.with_options(options);
-        const auto copied = commands;
-        co_await expect_cancelled_db_operation(copied.with_options({}).query("SELECT $1", 2));
-        co_await expect_cancelled_db_operation(commands.execute<"UPDATE records SET v = $1">(3));
-        co_await expect_cancelled_db_operation(commands.repository<entity>().find());
-        co_await expect_cancelled_db_operation(commands.repository<entity>().find_and_count());
-        co_await expect_cancelled_db_operation(commands.repository<entity>().delete_by(entity::column<"id">() == 1));
-        co_await expect_cancelled_db_operation(transaction.commit(options));
-        co_await expect_cancelled_db_operation(transaction.rollback(options));
-        co_await expect_cancelled_db_operation(transaction.savepoint("s", options));
-        co_await expect_cancelled_db_operation(transaction.rollback_to_savepoint("s", options));
-        co_await expect_cancelled_db_operation(transaction.release_savepoint("s", options));
-        co_await expect_cancelled_db_operation(transaction.notify("events", "", options));
-        co_await expect_cancelled_db_operation(transaction.advisory_lock(std::int64_t{1}, options));
-        co_await expect_cancelled_db_operation(transaction.advisory_lock(1, 2, options));
-        co_await expect_cancelled_db_operation(transaction.advisory_lock("key", 0, options));
-        co_await expect_cancelled_db_operation(transaction.try_advisory_lock(std::int64_t{1}, options));
-        co_await expect_cancelled_db_operation(transaction.try_advisory_lock(1, 2, options));
-        co_await expect_cancelled_db_operation(transaction.try_advisory_lock("key", 0, options));
-        co_await expect_cancelled_db_operation(transaction.declare_cursor("c", "SELECT 1", std::span<const db_value>{}, false, options));
-        co_await expect_cancelled_db_operation(transaction.fetch_cursor("c", 1, options));
-        co_await expect_cancelled_db_operation(transaction.close_cursor("c", options));
-        EXPECT_TRUE(transaction.active());
-        co_await transaction.commit();
+        co_await connected.executor().in_transaction([](db_transaction& transaction) -> task<void> {
+            stop_source stop;
+            operation_options options{.stop_token_ = stop.token()};
+            auto cold = transaction.with_options(options).query<"SELECT $1">(1);
+            options = {};
+            stop.request_stop();
+            co_await expect_cancelled_db_operation(std::move(cold));
+            options.stop_token_ = stop.token();
+            const auto commands = transaction.with_options(options);
+            const auto copied = commands;
+            co_await expect_cancelled_db_operation(copied.with_options({}).query("SELECT $1", 2));
+            co_await expect_cancelled_db_operation(commands.execute<"UPDATE records SET v = $1">(3));
+            co_await expect_cancelled_db_operation(commands.repository<entity>().find());
+            co_await expect_cancelled_db_operation(commands.repository<entity>().find_and_count());
+            co_await expect_cancelled_db_operation(commands.repository<entity>().delete_by(entity::column<"id">() == 1));
+            co_await expect_cancelled_db_operation(transaction.commit(options));
+            co_await expect_cancelled_db_operation(transaction.rollback(options));
+            co_await expect_cancelled_db_operation(transaction.savepoint("s", options));
+            co_await expect_cancelled_db_operation(transaction.rollback_to_savepoint("s", options));
+            co_await expect_cancelled_db_operation(transaction.release_savepoint("s", options));
+            const pg_transaction pg_tx(transaction);
+            co_await expect_cancelled_db_operation(pg_tx.notify("events", "", options));
+            co_await expect_cancelled_db_operation(pg_tx.advisory_lock(std::int64_t{1}, options));
+            co_await expect_cancelled_db_operation(pg_tx.advisory_lock(1, 2, options));
+            co_await expect_cancelled_db_operation(pg_tx.advisory_lock("key", 0, options));
+            co_await expect_cancelled_db_operation(pg_tx.try_advisory_lock(std::int64_t{1}, options));
+            co_await expect_cancelled_db_operation(pg_tx.try_advisory_lock(1, 2, options));
+            co_await expect_cancelled_db_operation(pg_tx.try_advisory_lock("key", 0, options));
+            co_await expect_cancelled_db_operation(pg_tx.declare_cursor("c", "SELECT 1", std::span<const db_value>{}, pg_cursor_scroll::no_scroll, options));
+            co_await expect_cancelled_db_operation(pg_tx.fetch_cursor("c", 1, options));
+            co_await expect_cancelled_db_operation(pg_tx.close_cursor("c", options));
+            EXPECT_TRUE(transaction.active());
+            co_await transaction.commit();
+        });
     });
     EXPECT_EQ(peer.postgres_parses().size(), std::size_t{2});
 }
@@ -946,19 +951,20 @@ TEST(Ruvia, db_transaction_savepoint_commands_quote_identifiers_and_keep_transac
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto transaction = co_await connected.db().begin_transaction();
-        EXPECT_TRUE(ruvia::test::throws_on([&] {
-            (void)transaction.savepoint("");
-        }));
-        constexpr std::string_view name = "stage.\"1";
-        co_await transaction.savepoint(name);
-        EXPECT_TRUE(transaction.active());
-        co_await transaction.rollback_to_savepoint(name);
-        EXPECT_TRUE(transaction.active());
-        co_await transaction.release_savepoint(name);
-        EXPECT_TRUE(transaction.active());
-        co_await transaction.commit();
-        EXPECT_TRUE(!transaction.active());
+        co_await connected.executor().in_transaction([](db_transaction& transaction) -> task<void> {
+            EXPECT_TRUE(ruvia::test::throws_on([&] {
+                (void)transaction.savepoint("");
+            }));
+            constexpr std::string_view name = "stage.\"1";
+            co_await transaction.savepoint(name);
+            EXPECT_TRUE(transaction.active());
+            co_await transaction.rollback_to_savepoint(name);
+            EXPECT_TRUE(transaction.active());
+            co_await transaction.release_savepoint(name);
+            EXPECT_TRUE(transaction.active());
+            co_await transaction.commit();
+            EXPECT_TRUE(!transaction.active());
+        });
     });
     const auto statements = peer.postgres_parses();
     EXPECT_EQ(statements.size(), std::size_t{5});
@@ -995,18 +1001,18 @@ TEST(Ruvia, db_postgresql_live_clock_precision_and_date_composition) {
     constexpr auto day = sys_days{date};
     const auto check_row = [=](const db_row& row, std::size_t index) {
         SCOPED_TRACE(index);
-        EXPECT_EQ(row.find("local_clock").value_->type(), db_value_type::string);
-        EXPECT_EQ(row.find("zoned_clock").value_->type(), db_value_type::string);
-        EXPECT_EQ(row.find("local_clock").value_->as<std::string>(), index == 0 ? "07:08:09.124" : "10:12:00");
-        EXPECT_EQ(row.find("zoned_clock").value_->as<std::string>(), index == 0 ? "07:08:09.1236-00:00:30" : "10:12:00+00:00:30");
+        EXPECT_EQ(row.at("local_clock").type(), db_value_type::string);
+        EXPECT_EQ(row.at("zoned_clock").type(), db_value_type::string);
+        EXPECT_EQ(row.at("local_clock").as<std::string>(), index == 0 ? "07:08:09.124" : "10:12:00");
+        EXPECT_EQ(row.at("zoned_clock").as<std::string>(), index == 0 ? "07:08:09.1236-00:00:30" : "10:12:00+00:00:30");
         const auto plain = index == 0 ? day + hours{7} + minutes{8} + seconds{9} + milliseconds{124} : day + hours{10} + minutes{12};
         const auto zoned = index == 0 ? day + hours{7} + minutes{8} + seconds{39} + microseconds{123600} : day + hours{10} + minutes{11} + seconds{30};
-        EXPECT_EQ(row.find("plain").value_->as<utc_microseconds>(), plain);
-        EXPECT_EQ(row.find("zoned").value_->as<utc_microseconds>(), zoned);
+        EXPECT_EQ(row.at("plain").as<utc_microseconds>(), plain);
+        EXPECT_EQ(row.at("zoned").as<utc_microseconds>(), zoned);
     };
 
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
         (void)co_await db.execute("SET TIME ZONE 'UTC'");
         for (int execution = 0; execution < 3; ++execution) {
@@ -1047,46 +1053,54 @@ TEST(Ruvia, db_postgresql_live_prepared_timestamptz_tracks_transaction_local_tim
     decltype(auto) attachment_io = test::new_test_io_context();
     event_loop_attachment attachment(attachment_io);
     db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1, .command_timeout_ = seconds(5)});
-    constexpr std::string_view sql = "SELECT $1::timestamptz AS bound, $2::text::timestamptz AS explicit_offset";
+    constexpr std::string_view sql =
+        "SELECT $1::timestamptz AS bound, $2::text::timestamptz AS explicit_offset, "
+        "$1::timestamptz::text AS bound_text, $2::text::timestamptz::text AS offset_text";
     constexpr auto modern = sys_days{year{2024} / 2 / 29} + microseconds{123456};
     constexpr auto before_epoch = utc_microseconds{} - microseconds{1};
     constexpr std::string_view positive_offset = "2024-02-29 05:30:00.123456+05:30";
     constexpr std::string_view negative_offset = "1969-12-31 20:29:59.999999-03:30";
     const auto expect_row = [](const db_rows& rows, utc_microseconds instant, std::string_view local_text) {
         ASSERT_EQ(rows.size(), 1U);
+        const auto expected_utc = format_rfc3339_utc(instant, rfc3339_subsecond_precision::microseconds);
         for (const auto column : {"bound", "explicit_offset"}) {
-            const auto& value = *rows.front().find(column).value_;
-            EXPECT_EQ(value.value(), local_text) << column;
+            const auto value = rows.front().at(column);
+            EXPECT_EQ(value.as<std::string>(), expected_utc) << column;
             EXPECT_EQ(value.as<utc_microseconds>(), instant) << column;
             EXPECT_EQ(value.as<utc_milliseconds>(), floor<milliseconds>(instant)) << column;
             EXPECT_EQ(value.as<ruvia::utc_seconds>(), floor<seconds>(instant)) << column;
         }
+        for (const auto column : {"bound_text", "offset_text"}) {
+            EXPECT_EQ(rows.front().at(column).raw_text(), local_text) << column;
+        }
     };
 
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
         (void)co_await db.execute("SET TIME ZONE 'UTC'");
         expect_row(co_await db.query(sql, modern, positive_offset), modern, "2024-02-29 00:00:00.123456+00");
 
-        auto east = co_await db.begin_transaction();
-        (void)co_await east.execute("SET LOCAL TIME ZONE INTERVAL '+05:30' HOUR TO MINUTE");
-        expect_row(co_await east.query(sql, modern, positive_offset), modern, positive_offset);
-        expect_row(co_await east.query(sql, before_epoch, negative_offset), before_epoch, "1970-01-01 05:29:59.999999+05:30");
-        co_await east.rollback();
+        co_await db.in_transaction([&](db_transaction& east) -> task<void> {
+            (void)co_await east.execute("SET LOCAL TIME ZONE INTERVAL '+05:30' HOUR TO MINUTE");
+            expect_row(co_await east.query(sql, modern, positive_offset), modern, positive_offset);
+            expect_row(co_await east.query(sql, before_epoch, negative_offset), before_epoch, "1970-01-01 05:29:59.999999+05:30");
+            co_await east.rollback();
+        });
         expect_row(co_await db.query(sql, before_epoch, negative_offset), before_epoch, "1969-12-31 23:59:59.999999+00");
 
-        auto west = co_await db.begin_transaction();
-        (void)co_await west.execute("SET LOCAL TIME ZONE INTERVAL '-03:30' HOUR TO MINUTE");
-        expect_row(co_await west.query(sql, before_epoch, negative_offset), before_epoch, negative_offset);
-        expect_row(co_await west.query(sql, modern, positive_offset), modern, "2024-02-28 20:30:00.123456-03:30");
-        co_await west.commit();
+        co_await db.in_transaction([&](db_transaction& west) -> task<void> {
+            (void)co_await west.execute("SET LOCAL TIME ZONE INTERVAL '-03:30' HOUR TO MINUTE");
+            expect_row(co_await west.query(sql, before_epoch, negative_offset), before_epoch, negative_offset);
+            expect_row(co_await west.query(sql, modern, positive_offset), modern, "2024-02-28 20:30:00.123456-03:30");
+            co_await west.commit();
+        });
         expect_row(co_await db.query(sql, modern, positive_offset), modern, "2024-02-29 00:00:00.123456+00");
 
         const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
         EXPECT_EQ(plans.size(), 1U);
         if (!plans.empty()) {
-            EXPECT_GE(plans.front().find("executions").value_->as<std::int64_t>().value_or(0), 6);
+            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 6);
         }
     });
 }
@@ -1110,9 +1124,9 @@ TEST(Ruvia, db_postgresql_live_read_only_repeatable_read_snapshot_survives_savep
     db_client writer_client(attachment.loop(), config);
     db_client reader_client(attachment.loop(), config);
     test::drive_backend_client(attachment, writer_client, [&](db_client& connected_writer) -> task<void> {
-        const auto writer = connected_writer.db();
+        const auto writer = connected_writer.executor();
         const auto writer_backend = co_await writer.query("SELECT pg_backend_pid() AS pid");
-        const auto writer_pid = writer_backend.front().find("pid").value_->as<int>().value();
+        const auto writer_pid = writer_backend.front().at("pid").as<int>().value();
         // A permanent relation is visible to both sessions; the writer's PID isolates concurrent runs.
         const auto table = "public.ruvia_snapshot_" + std::to_string(writer_pid);
         const auto select = "SELECT value, pg_backend_pid() AS pid, current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') = 'on' AS read_only FROM " + table;
@@ -1120,49 +1134,52 @@ TEST(Ruvia, db_postgresql_live_read_only_repeatable_read_snapshot_survives_savep
         (void)co_await writer.execute("CREATE TABLE " + table + " AS SELECT 10 AS value");
 
         auto check_snapshot = [&](db_client& connected_reader) -> task<void> {
-            const auto db = connected_reader.db();
+            const auto db = connected_reader.executor();
             (void)co_await db.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE");
             const auto reader_backend = co_await db.query("SELECT pg_backend_pid() AS pid");
-            const auto reader_pid = reader_backend.front().find("pid").value_->as<int>().value();
+            const auto reader_pid = reader_backend.front().at("pid").as<int>().value();
             EXPECT_NE(reader_pid, writer_pid);
             const auto expect_row = [reader_pid](const db_rows& rows, int value, std::string_view isolation, bool read_only) {
                 ASSERT_EQ(rows.size(), 1U);
                 const auto& row = rows.front();
-                EXPECT_EQ(row.find("value").value_->as<int>(), value);
-                EXPECT_EQ(row.find("pid").value_->as<int>(), reader_pid);
-                EXPECT_EQ(row.find("isolation").value_->as<std::string_view>(), isolation);
-                EXPECT_EQ(row.find("read_only").value_->as<bool>(), read_only);
+                EXPECT_EQ(row.at("value").as<int>(), value);
+                EXPECT_EQ(row.at("pid").as<int>(), reader_pid);
+                EXPECT_EQ(row.at("isolation").as<std::string_view>(), isolation);
+                EXPECT_EQ(row.at("read_only").as<bool>(), read_only);
             };
 
-            auto snapshot = co_await db.begin_transaction({.isolation_ = db_transaction_isolation::repeatable_read, .access_mode_ = db_transaction_access_mode::read_only});
-            expect_row(co_await snapshot.query(select), 10, "repeatable read", true);
-            co_await snapshot.savepoint("before_write");
-            try {
-                (void)co_await snapshot.execute(update, 99);
-                ADD_FAILURE() << "PostgreSQL allowed an update in a read-only transaction";
-            } catch (const db_error& failure) {
-                EXPECT_EQ(failure.code(), backend_error_code::command_failed);
-                EXPECT_EQ(failure.driver(), db_driver::postgresql);
-                EXPECT_EQ(failure.sql_state(), "25006");
-            }
-            co_await snapshot.rollback_to_savepoint("before_write");
+            co_await db.in_transaction([&](db_transaction& snapshot) -> task<void> {
+                expect_row(co_await snapshot.query(select), 10, "repeatable read", true);
+                co_await snapshot.savepoint("before_write");
+                try {
+                    (void)co_await snapshot.execute(update, 99);
+                    ADD_FAILURE() << "PostgreSQL allowed an update in a read-only transaction";
+                } catch (const db_error& failure) {
+                    EXPECT_EQ(failure.code(), backend_error_code::command_failed);
+                    EXPECT_EQ(failure.driver(), db_driver::postgresql);
+                    EXPECT_EQ(failure.sqlstate(), "25006");
+                }
+                co_await snapshot.rollback_to_savepoint("before_write");
 
-            auto change = co_await writer.begin_transaction();
-            EXPECT_EQ((co_await change.execute(update, 20)).affected_rows(), 1U);
-            co_await change.commit();
-            EXPECT_FALSE(change.active());
+                co_await writer.in_transaction([&](db_transaction& change) -> task<void> {
+                    EXPECT_EQ((co_await change.execute(update, 20)).affected_rows(), 1U);
+                    co_await change.commit();
+                    EXPECT_FALSE(change.active());
+                });
 
-            co_await snapshot.release_savepoint("before_write");
-            expect_row(co_await snapshot.query(select), 10, "repeatable read", true);
-            co_await snapshot.commit();
-            EXPECT_FALSE(snapshot.active());
+                co_await snapshot.release_savepoint("before_write");
+                expect_row(co_await snapshot.query(select), 10, "repeatable read", true);
+                co_await snapshot.commit();
+                EXPECT_FALSE(snapshot.active());
+            }, {.isolation_ = db_transaction_isolation::repeatable_read, .access_mode_ = db_transaction_access_mode::read_only});
 
-            auto fresh = co_await db.begin_transaction();
-            expect_row(co_await fresh.query(select), 20, "read committed", false);
-            EXPECT_EQ((co_await fresh.execute(update, 30)).affected_rows(), 1U);
-            expect_row(co_await fresh.query(select), 30, "read committed", false);
-            co_await fresh.rollback();
-            EXPECT_FALSE(fresh.active());
+            co_await db.in_transaction([&](db_transaction& fresh) -> task<void> {
+                expect_row(co_await fresh.query(select), 20, "read committed", false);
+                EXPECT_EQ((co_await fresh.execute(update, 30)).affected_rows(), 1U);
+                expect_row(co_await fresh.query(select), 30, "read committed", false);
+                co_await fresh.rollback();
+                EXPECT_FALSE(fresh.active());
+            });
             expect_row(co_await db.query(select), 20, "read committed", false);
         };
 
@@ -1195,25 +1212,26 @@ TEST(Ruvia, db_postgresql_commit_reports_a_server_rollback_and_releases_the_leas
     config.pool_size_per_worker_ = 1;
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto transaction = co_await connected.db().begin_transaction();
-        co_await transaction.savepoint("stage");
-        try {
-            (void)co_await transaction.query("SELECT 1/0");
-            ADD_FAILURE() << "the statement should fail";
-        } catch (const db_error& error) {
-            EXPECT_EQ(error.sql_state(), "22012");
-        }
-        EXPECT_TRUE(transaction.active());
-        try {
-            co_await transaction.commit();
-            ADD_FAILURE() << "a server rollback must not look like a successful commit";
-        } catch (const db_error& error) {
-            EXPECT_EQ(error.code(), backend_error_code::command_failed);
-            EXPECT_EQ(error.driver(), db_driver::postgresql);
-        }
-        EXPECT_FALSE(transaction.active());
-        const auto rows = co_await connected.db().query("SELECT 42 AS v");
-        EXPECT_EQ(rows.front().find("v").value_->as<int>(), 42);
+        co_await connected.executor().in_transaction([](db_transaction& transaction) -> task<void> {
+            co_await transaction.savepoint("stage");
+            try {
+                (void)co_await transaction.query("SELECT 1/0");
+                ADD_FAILURE() << "the statement should fail";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.sqlstate(), "22012");
+            }
+            EXPECT_TRUE(transaction.active());
+            try {
+                co_await transaction.commit();
+                ADD_FAILURE() << "a server rollback must not look like a successful commit";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::command_failed);
+                EXPECT_EQ(error.driver(), db_driver::postgresql);
+            }
+            EXPECT_FALSE(transaction.active());
+        });
+        const auto rows = co_await connected.executor().query("SELECT 42 AS v");
+        EXPECT_EQ(rows.front().at("v").as<int>(), 42);
     });
 }
 
@@ -1224,21 +1242,23 @@ TEST(Ruvia, db_transaction_advisory_locks_notify_and_cursors_execute_in_order) {
     auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), peer.config());
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto transaction = co_await connected.db().begin_transaction();
-        co_await transaction.advisory_lock(7001);
-        co_await transaction.advisory_lock(17, 1);
-        co_await transaction.advisory_lock("resource-key", 99);
-        EXPECT_TRUE(co_await transaction.try_advisory_lock(7001));
-        EXPECT_THROW((void)transaction.notify("", "ready"), std::invalid_argument);
-        co_await transaction.notify("iot_outbox_pending", "ready");
+        co_await connected.executor().in_transaction([](db_transaction& transaction) -> task<void> {
+            const pg_transaction pg_tx(transaction);
+            co_await pg_tx.advisory_lock(7001);
+            co_await pg_tx.advisory_lock(17, 1);
+            co_await pg_tx.advisory_lock("resource-key", 99);
+            EXPECT_TRUE(co_await pg_tx.try_advisory_lock(7001));
+            EXPECT_THROW((void)pg_tx.notify("", "ready"), std::invalid_argument);
+            co_await pg_tx.notify("iot_outbox_pending", "ready");
 
-        co_await transaction.declare_cursor("chunk_cursor", "SELECT \"v\" FROM \"records\"");
-        constexpr auto max_count = static_cast<std::uint64_t>((std::numeric_limits<std::int32_t>::max)());
-        EXPECT_THROW((void)transaction.fetch_cursor("chunk_cursor", max_count + 1), std::invalid_argument);
-        const auto fetched = co_await transaction.fetch_cursor("chunk_cursor", 8);
-        EXPECT_EQ(fetched.size(), std::size_t{2});
-        co_await transaction.close_cursor("chunk_cursor");
-        co_await transaction.commit();
+            co_await pg_tx.declare_cursor("chunk_cursor", "SELECT \"v\" FROM \"records\"");
+            constexpr auto max_count = static_cast<std::uint64_t>((std::numeric_limits<std::int32_t>::max)());
+            EXPECT_THROW((void)pg_tx.fetch_cursor("chunk_cursor", max_count + 1), std::invalid_argument);
+            const auto fetched = co_await pg_tx.fetch_cursor("chunk_cursor", 8);
+            EXPECT_EQ(fetched.size(), std::size_t{2});
+            co_await pg_tx.close_cursor("chunk_cursor");
+            co_await transaction.commit();
+        });
     });
     const auto statements = peer.postgres_parses();
     EXPECT_EQ(statements.size(), std::size_t{10});
@@ -1284,7 +1304,7 @@ TEST(Ruvia, db_postgresql_live_prepared_mixed_sign_interval_math) {
     };
 
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = seconds(5)});
         (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
         (void)co_await db.execute("SET plan_cache_mode = 'force_generic_plan'");
         for (const std::string_view style : {"postgres", "postgres_verbose", "sql_standard", "iso_8601"}) {
@@ -1297,14 +1317,14 @@ TEST(Ruvia, db_postgresql_live_prepared_mixed_sign_interval_math) {
                 if (rows.size() != 1U) {
                     co_return;
                 }
-                EXPECT_EQ(decode_db_field<decimal>(*rows.front().find("full_seconds").value_), expected.full_seconds_);
-                EXPECT_EQ(decode_db_field<utc_microseconds>(*rows.front().find("shifted").value_), expected.shifted_);
+                EXPECT_EQ(decode_db_field<decimal>(rows.front().at("full_seconds")), expected.full_seconds_);
+                EXPECT_EQ(decode_db_field<utc_microseconds>(rows.front().at("shifted")), expected.shifted_);
             }
         }
         const auto plans = co_await db.query("SELECT generic_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
         EXPECT_EQ(plans.size(), 1U);
         if (plans.size() == 1U) {
-            EXPECT_GE(plans.front().find("executions").value_->as<std::int64_t>().value_or(0), 6);
+            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 6);
         }
     });
 }
@@ -1333,86 +1353,93 @@ TEST(Ruvia, db_postgresql_live_cursor_positions_and_reuse) {
             if (rows.size() == values.size()) {
                 auto expected = values.begin();
                 for (const auto& row : rows) {
-                    EXPECT_EQ(row.find("v").value_->as<int>(), *expected++);
+                    EXPECT_EQ(row.at("v").as<int>(), *expected++);
                 }
             }
         };
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        auto transaction = co_await db.begin_transaction();
-        for (const int base : {10, 20, 30}) {
-            const std::array params{db_value(base), db_value(2)};
-            co_await transaction.declare_cursor(name,
-                "SELECT $1::integer + s.i * EXTRACT(DAY FROM make_interval(\"days\" => $2::integer))::integer AS v "
-                "FROM generate_series(0, 4) AS s(i) ORDER BY s.i",
-                params, true);
-            expect_values(co_await transaction.fetch_cursor(name, 0), {});
-            expect_values(co_await transaction.fetch_cursor(name, 2), {base, base + 2});
-            expect_values(co_await transaction.fetch_cursor(name, 0), {base + 2});
-            const auto forward = co_await transaction.execute("MOVE FORWARD 2 FROM \"Batch \"\"Cursor\"");
-            EXPECT_EQ(forward.affected_rows(), 2U);
-            expect_values(co_await transaction.fetch_cursor(name, 0), {base + 6});
-            EXPECT_THROW((void)transaction.fetch_cursor(name, max_count + 1), std::invalid_argument);
-            expect_values(co_await transaction.fetch_cursor(name, max_count), {base + 8});
-            expect_values(co_await transaction.fetch_cursor(name, 0), {});
-            const auto backward = co_await transaction.execute("MOVE BACKWARD 2 FROM \"Batch \"\"Cursor\"");
-            EXPECT_EQ(backward.affected_rows(), 2U);
-            expect_values(co_await transaction.fetch_cursor(name, 0), {base + 6});
-            co_await transaction.close_cursor(name);
-        }
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        co_await db.in_transaction([&](db_transaction& transaction) -> task<void> {
+            const pg_transaction pg_tx(transaction);
+            for (const int base : {10, 20, 30}) {
+                const std::array params{db_value(base), db_value(2)};
+                co_await pg_tx.declare_cursor(name,
+                    "SELECT $1::integer + s.i * EXTRACT(DAY FROM make_interval(\"days\" => $2::integer))::integer AS v "
+                    "FROM generate_series(0, 4) AS s(i) ORDER BY s.i",
+                    params, pg_cursor_scroll::scroll);
+                expect_values(co_await pg_tx.fetch_cursor(name, 0), {});
+                expect_values(co_await pg_tx.fetch_cursor(name, 2), {base, base + 2});
+                expect_values(co_await pg_tx.fetch_cursor(name, 0), {base + 2});
+                const auto forward = co_await transaction.execute("MOVE FORWARD 2 FROM \"Batch \"\"Cursor\"");
+                EXPECT_EQ(forward.affected_rows(), 2U);
+                expect_values(co_await pg_tx.fetch_cursor(name, 0), {base + 6});
+                EXPECT_THROW((void)pg_tx.fetch_cursor(name, max_count + 1), std::invalid_argument);
+                expect_values(co_await pg_tx.fetch_cursor(name, max_count), {base + 8});
+                expect_values(co_await pg_tx.fetch_cursor(name, 0), {});
+                const auto backward = co_await transaction.execute("MOVE BACKWARD 2 FROM \"Batch \"\"Cursor\"");
+                EXPECT_EQ(backward.affected_rows(), 2U);
+                expect_values(co_await pg_tx.fetch_cursor(name, 0), {base + 6});
+                co_await pg_tx.close_cursor(name);
+            }
 
-        // Reuse the same name and FETCH text with a different cursor row shape.
-        constexpr std::array refreshed_columns{std::string_view("label"), std::string_view("flag")};
-        const auto expect_empty_fetch = [](const db_rows& rows, std::span<const std::string_view> columns) {
-            EXPECT_TRUE(rows.empty());
-            EXPECT_TRUE(std::ranges::equal(rows.column_names(), columns));
-        };
-        co_await transaction.declare_cursor(name,
-            "SELECT label, flag FROM (VALUES (1, ''::text, true), (2, NULL::text, false)) AS v(i, label, flag) ORDER BY i",
-            std::span<const db_value>{}, true);
-        expect_empty_fetch(co_await transaction.fetch_cursor(name, 0), refreshed_columns);
-        const auto changed = co_await transaction.fetch_cursor(name, 2);
-        EXPECT_TRUE(std::ranges::equal(changed.column_names(), refreshed_columns));
-        EXPECT_EQ(changed.size(), 2U);
-        if (changed.size() == 2) {
-            EXPECT_FALSE(changed[0].find("label").value_->is_null());
-            EXPECT_EQ(changed[0].find("label").value_->value(), std::string_view{});
-            EXPECT_EQ(changed[0].find("flag").value_->as<bool>(), true);
-            EXPECT_TRUE(changed[1].find("label").value_->is_null());
-            EXPECT_EQ(changed[1].find("label").value_->value(), std::nullopt);
-            EXPECT_EQ(changed[1].find("flag").value_->as<bool>(), false);
-        }
+            // Reuse the same name and FETCH text with a different cursor row shape.
+            constexpr std::array refreshed_columns{std::string_view("label"), std::string_view("flag")};
+            const auto expect_empty_fetch = [](const db_rows& rows, std::span<const std::string_view> columns) {
+                EXPECT_TRUE(rows.empty());
+                EXPECT_TRUE(std::ranges::equal(rows.column_names(), columns));
+            };
+            co_await pg_tx.declare_cursor(name,
+                "SELECT label, flag FROM (VALUES (1, ''::text, true), (2, NULL::text, false)) AS v(i, label, flag) ORDER BY i",
+                std::span<const db_value>{}, pg_cursor_scroll::scroll);
+            expect_empty_fetch(co_await pg_tx.fetch_cursor(name, 0), refreshed_columns);
+            const auto changed = co_await pg_tx.fetch_cursor(name, 2);
+            EXPECT_TRUE(std::ranges::equal(changed.column_names(), refreshed_columns));
+            EXPECT_EQ(changed.size(), 2U);
+            if (changed.size() == 2) {
+                EXPECT_FALSE(changed[0].at("label").is_null());
+                EXPECT_EQ(changed[0].at("label").raw_text(), std::string_view{});
+                EXPECT_EQ(changed[0].at("flag").as<bool>(), true);
+                EXPECT_TRUE(changed[1].at("label").is_null());
+                EXPECT_EQ(changed[1].at("label").raw_text(), std::nullopt);
+                EXPECT_EQ(changed[1].at("flag").as<bool>(), false);
+            }
 
-        // Fetching exactly the remaining rows leaves the cursor on the last row.
-        const auto last = co_await transaction.fetch_cursor(name, 0);
-        EXPECT_EQ(last.size(), 1U);
-        if (last.size() == 1) {
-            EXPECT_TRUE(last.front().find("label").value_->is_null());
-            EXPECT_EQ(last.front().find("flag").value_->as<bool>(), false);
-        }
-        expect_empty_fetch(co_await transaction.fetch_cursor(name), refreshed_columns);
-        expect_empty_fetch(co_await transaction.fetch_cursor(name, 0), refreshed_columns);
-        co_await transaction.close_cursor(name);
+            // Fetching exactly the remaining rows leaves the cursor on the last row.
+            const auto last = co_await pg_tx.fetch_cursor(name, 0);
+            EXPECT_EQ(last.size(), 1U);
+            if (last.size() == 1) {
+                EXPECT_TRUE(last.front().at("label").is_null());
+                EXPECT_EQ(last.front().at("flag").as<bool>(), false);
+            }
+            expect_empty_fetch(co_await pg_tx.fetch_cursor(name), refreshed_columns);
+            expect_empty_fetch(co_await pg_tx.fetch_cursor(name, 0), refreshed_columns);
+            co_await pg_tx.close_cursor(name);
 
-        // The same transaction can re-declare the closed cursor over an empty query.
-        constexpr std::array empty_columns{std::string_view("empty_value")};
-        co_await transaction.declare_cursor(name, "SELECT NULL::integer AS empty_value WHERE false");
-        expect_empty_fetch(co_await transaction.fetch_cursor(name), empty_columns);
-        co_await transaction.close_cursor(name);
-        co_await transaction.commit();
+            // The same transaction can re-declare the closed cursor over an empty query.
+            constexpr std::array empty_columns{std::string_view("empty_value")};
+            co_await pg_tx.declare_cursor(name, "SELECT NULL::integer AS empty_value WHERE false");
+            expect_empty_fetch(co_await pg_tx.fetch_cursor(name), empty_columns);
+            co_await pg_tx.close_cursor(name);
+            co_await transaction.commit();
+        });
 
-        auto forward_only = co_await db.begin_transaction();
-        co_await forward_only.declare_cursor(name, "SELECT v FROM generate_series(1, 3) AS s(v) ORDER BY v");
-        expect_values(co_await forward_only.fetch_cursor(name, 0), {});
-        expect_values(co_await forward_only.fetch_cursor(name), {1});
-        const auto moved = co_await forward_only.execute("MOVE FORWARD 1 FROM \"Batch \"\"Cursor\"");
-        EXPECT_EQ(moved.affected_rows(), 1U);
-        expect_values(co_await forward_only.fetch_cursor(name), {3});
-        try {
-            (void)co_await forward_only.execute("MOVE BACKWARD 1 FROM \"Batch \"\"Cursor\"");
-            ADD_FAILURE() << "a NO SCROLL cursor cannot move backward";
-        } catch (const db_error& e) {
-            EXPECT_EQ(e.sql_state(), "55000");
-        }
+        co_await db.in_transaction([&](db_transaction& forward_only) -> task<void> {
+            const pg_transaction pg_fwd(forward_only);
+            co_await pg_fwd.declare_cursor(name, "SELECT v FROM generate_series(1, 3) AS s(v) ORDER BY v");
+            expect_values(co_await pg_fwd.fetch_cursor(name, 0), {});
+            expect_values(co_await pg_fwd.fetch_cursor(name), {1});
+            const auto moved = co_await forward_only.execute("MOVE FORWARD 1 FROM \"Batch \"\"Cursor\"");
+            EXPECT_EQ(moved.affected_rows(), 1U);
+            expect_values(co_await pg_fwd.fetch_cursor(name), {3});
+            try {
+                (void)co_await forward_only.execute("MOVE BACKWARD 1 FROM \"Batch \"\"Cursor\"");
+                ADD_FAILURE() << "a NO SCROLL cursor cannot move backward";
+            } catch (const db_error& e) {
+                EXPECT_EQ(e.sqlstate(), "55000");
+            }
+            if (forward_only.active()) {
+                co_await forward_only.rollback();
+            }
+        });
     });
 }
 
@@ -1425,20 +1452,20 @@ TEST(Ruvia, db_transaction_scalar_decode_failure_releases_slot_for_next_transact
     config.pool_size_per_worker_ = 1;
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        {
-            auto transaction = co_await connected.db().begin_transaction();
+        co_await connected.executor().in_transaction([](db_transaction& transaction) -> task<void> {
             bool failed = false;
             try {
-                (void)co_await transaction.try_advisory_lock(7001);
+                (void)co_await pg_transaction(transaction).try_advisory_lock(7001);
             } catch (const conversion_error&) {
                 failed = true;
             }
             EXPECT_TRUE(failed);
             EXPECT_TRUE(!transaction.active());
-        }
-        auto next = co_await connected.db().begin_transaction();
-        EXPECT_TRUE(co_await next.try_advisory_lock(7001));
-        co_await next.commit();
+        });
+        co_await connected.executor().in_transaction([](db_transaction& next) -> task<void> {
+            EXPECT_TRUE(co_await pg_transaction(next).try_advisory_lock(7001));
+            co_await next.commit();
+        });
     });
 }
 }  // namespace db_transaction_operation_test
@@ -1460,19 +1487,20 @@ TEST(Ruvia, db_mariadb_reusing_a_savepoint_name_leaves_no_hidden_savepoint) {
     config.username_ = "test";
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto transaction = co_await connected.db().begin_transaction();
-        co_await transaction.savepoint("stage");
-        co_await transaction.savepoint("middle");
-        co_await transaction.savepoint("STAGE");
-        co_await transaction.release_savepoint("stage");
-        co_await transaction.release_savepoint("middle");
-        try {
-            (void)co_await transaction.query("SELECT * FROM missing_table");
-            ADD_FAILURE() << "the statement should fail";
-        } catch (const db_error& error) {
-            EXPECT_EQ(error.sql_state(), "42S02");
-        }
-        EXPECT_FALSE(transaction.active());
+        co_await connected.executor().in_transaction([](db_transaction& transaction) -> task<void> {
+            co_await transaction.savepoint("stage");
+            co_await transaction.savepoint("middle");
+            co_await transaction.savepoint("STAGE");
+            co_await transaction.release_savepoint("stage");
+            co_await transaction.release_savepoint("middle");
+            try {
+                (void)co_await transaction.query("SELECT * FROM missing_table");
+                ADD_FAILURE() << "the statement should fail";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.sqlstate(), "42S02");
+            }
+            EXPECT_FALSE(transaction.active());
+        });
     });
 }
 
@@ -1493,25 +1521,28 @@ TEST(Ruvia, db_mariadb_releasing_replaced_unicode_savepoint_does_not_leave_trans
     config.pool_size_per_worker_ = 1;
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto executor = connected.db();
-        auto transaction = co_await executor.begin_transaction();
-        co_await transaction.savepoint("étape");
-        co_await transaction.savepoint("ÉTAPE");
-        co_await transaction.release_savepoint("ÉTAPE");
-        try {
-            (void)co_await transaction.execute("INSERT INTO records VALUES (1)");
-            ADD_FAILURE() << "the duplicate insert should fail";
-        } catch (const db_error& error) {
-            EXPECT_EQ(error.sql_state(), "23000");
-        }
-        EXPECT_FALSE(transaction.active());
-        if (transaction.active()) {
+        const auto executor = connected.executor();
+        bool still_active = false;
+        co_await executor.in_transaction([&still_active](db_transaction& transaction) -> task<void> {
+            co_await transaction.savepoint("étape");
+            co_await transaction.savepoint("ÉTAPE");
+            co_await transaction.release_savepoint("ÉTAPE");
+            try {
+                (void)co_await transaction.execute("INSERT INTO records VALUES (1)");
+                ADD_FAILURE() << "the duplicate insert should fail";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.sqlstate(), "23000");
+            }
+            still_active = transaction.active();
+            EXPECT_FALSE(still_active);
+        });
+        if (still_active) {
             co_return;
         }
         const auto rows = co_await executor.query("SELECT v FROM records");
         EXPECT_EQ(rows.size(), std::size_t{1});
         if (!rows.empty()) {
-            EXPECT_EQ(rows.front().find("v").value_->value(), "available");
+            EXPECT_EQ(rows.front().at("v").raw_text(), "available");
         }
     });
 }
@@ -1549,29 +1580,34 @@ TEST(Ruvia, db_mariadb_savepoint_recovery_requires_an_open_server_transaction) {
         config.acquire_timeout_ = 1s;
         db_client client(attachment.loop(), config);
         test::drive_backend_client(attachment, client, [still_open](db_client& connected) -> task<void> {
-            const auto db = connected.db();
-            auto transaction = co_await db.begin_transaction();
-            co_await transaction.savepoint("stage");
-            try {
-                (void)co_await transaction.execute("UPDATE records SET v = 7 WHERE id = 1");
-                ADD_FAILURE() << "the update should report a server lock timeout";
-            } catch (const db_error& error) {
-                EXPECT_EQ(error.native_code(), 1205);
-                EXPECT_EQ(error.sql_state(), "HY000");
-            }
-            EXPECT_EQ(transaction.active(), still_open);
-            if (transaction.active() != still_open) {
+            const auto db = connected.executor();
+            const bool ok = co_await db.in_transaction([still_open](db_transaction& transaction) -> task<bool> {
+                co_await transaction.savepoint("stage");
+                try {
+                    (void)co_await transaction.execute("UPDATE records SET v = 7 WHERE id = 1");
+                    ADD_FAILURE() << "the update should report a server lock timeout";
+                } catch (const db_error& error) {
+                    EXPECT_EQ(error.vendor_code(), 1205);
+                    EXPECT_EQ(error.sqlstate(), "HY000");
+                }
+                EXPECT_EQ(transaction.active(), still_open);
+                if (transaction.active() != still_open) {
+                    co_return false;
+                }
+                if (still_open) {
+                    co_await transaction.rollback_to_savepoint("stage");
+                    co_await transaction.release_savepoint("stage");
+                    co_await transaction.commit();
+                }
+                co_return true;
+            });
+            if (!ok) {
                 co_return;
-            }
-            if (still_open) {
-                co_await transaction.rollback_to_savepoint("stage");
-                co_await transaction.release_savepoint("stage");
-                co_await transaction.commit();
             }
             const auto rows = co_await db.query("SELECT 42 AS v");
             EXPECT_EQ(rows.size(), std::size_t{1});
             if (!rows.empty()) {
-                EXPECT_EQ(rows.front().find("v").value_->as<int>(), 42);
+                EXPECT_EQ(rows.front().at("v").as<int>(), 42);
             }
         });
     }
@@ -1589,15 +1625,16 @@ TEST(Ruvia, db_mariadb_cold_savepoint_scope_follows_a_moved_transaction) {
     config.username_ = "test";
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        auto transaction = co_await connected.db().begin_transaction();
-        std::optional<db_transaction> moved;
-        auto operation = transaction.in_savepoint("stage", [&moved]() -> task<int> {
-            const auto rows = co_await moved->query("SELECT 42 AS v");
-            co_return rows.front().find("v").value_->as<int>().value();
+        co_await connected.executor().in_transaction([](db_transaction& transaction) -> task<void> {
+            std::optional<db_transaction> moved;
+            auto operation = transaction.in_savepoint("stage", [&moved]() -> task<int> {
+                const auto rows = co_await moved->query("SELECT 42 AS v");
+                co_return rows.front().at("v").as<int>().value();
+            });
+            moved.emplace(std::move(transaction));
+            EXPECT_EQ(co_await std::move(operation), 42);
+            co_await moved->commit();
         });
-        moved.emplace(std::move(transaction));
-        EXPECT_EQ(co_await std::move(operation), 42);
-        co_await moved->commit();
     });
 }
 
@@ -1614,25 +1651,26 @@ TEST(Ruvia, db_mariadb_failing_savepoint_scope_recovers_after_its_callback_moves
     config.username_ = "test";
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        auto transaction = co_await connected.db().begin_transaction();
-        std::optional<db_transaction> moved;
-        try {
-            co_await transaction.in_savepoint("stage", [&]() -> task<void> {
-                moved.emplace(std::move(transaction));
-                (void)co_await moved->execute("INSERT INTO records VALUES (1)");
-            });
-            ADD_FAILURE() << "the duplicate insert in the callback should fail";
-        } catch (const db_error& error) {
-            EXPECT_EQ(error.native_code(), 1062);
-        }
-        EXPECT_TRUE(moved->active());
-        try {
-            (void)co_await moved->execute("INSERT INTO records VALUES (2)");
-            ADD_FAILURE() << "the duplicate insert outside the savepoint should fail";
-        } catch (const db_error& error) {
-            EXPECT_EQ(error.native_code(), 1062);
-        }
-        EXPECT_FALSE(moved->active());
+        co_await connected.executor().in_transaction([](db_transaction& transaction) -> task<void> {
+            std::optional<db_transaction> moved;
+            try {
+                co_await transaction.in_savepoint("stage", [&moved, &transaction]() -> task<void> {
+                    moved.emplace(std::move(transaction));
+                    (void)co_await moved->execute("INSERT INTO records VALUES (1)");
+                });
+                ADD_FAILURE() << "the duplicate insert in the callback should fail";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.vendor_code(), 1062);
+            }
+            EXPECT_TRUE(moved->active());
+            try {
+                (void)co_await moved->execute("INSERT INTO records VALUES (2)");
+                ADD_FAILURE() << "the duplicate insert outside the savepoint should fail";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.vendor_code(), 1062);
+            }
+            EXPECT_FALSE(moved->active());
+        });
     });
 }
 
@@ -1653,31 +1691,34 @@ TEST(Ruvia, db_mariadb_unicode_savepoint_shares_one_timeout_across_both_commands
     config.pool_size_per_worker_ = 1;
     db_client client(attachment.loop(), config);
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db();
-        auto transaction = co_await executor.begin_transaction();
-        task_scope replies(connected.worker());
-        const auto release_replies = [&]() -> task<void> {
-            // Each reply takes less than a second; the two together take
-            // longer. A fresh timeout on the second wait would accept it.
-            (void)co_await sleep_for(connected.worker(), 650ms);
-            peer.release_hold(1);
-            (void)co_await sleep_for(connected.worker(), 700ms);
-            peer.release_hold(2);
-        };
-        replies.spawn(release_replies());
-        try {
-            co_await transaction.savepoint("étape", {.timeout_ = 1s});
-            ADD_FAILURE() << "the savepoint must time out before its late reply";
-        } catch (const db_error& error) {
-            EXPECT_EQ(error.code(), backend_error_code::timeout);
-        }
-        co_await replies.join();
-        EXPECT_FALSE(transaction.active());
-        if (!transaction.active()) {
+        const auto executor = connected.executor();
+        bool still_active = false;
+        co_await executor.in_transaction([&connected, &peer, &still_active](db_transaction& transaction) -> task<void> {
+            task_scope replies(connected.worker());
+            const auto release_replies = [&connected, &peer]() -> task<void> {
+                // Each reply takes less than a second; the two together take
+                // longer. A fresh timeout on the second wait would accept it.
+                (void)co_await sleep_for(connected.worker(), 650ms);
+                peer.release_hold(1);
+                (void)co_await sleep_for(connected.worker(), 700ms);
+                peer.release_hold(2);
+            };
+            replies.spawn(release_replies());
+            try {
+                co_await transaction.savepoint("étape", {.timeout_ = 1s});
+                ADD_FAILURE() << "the savepoint must time out before its late reply";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::timeout);
+            }
+            co_await replies.join();
+            still_active = transaction.active();
+            EXPECT_FALSE(still_active);
+        });
+        if (!still_active) {
             const auto rows = co_await executor.query("SELECT v FROM records");
             EXPECT_EQ(rows.size(), std::size_t{1});
             if (!rows.empty()) {
-                EXPECT_EQ(rows.front().find("v").value_->value(), "clean");
+                EXPECT_EQ(rows.front().at("v").raw_text(), "clean");
             }
         }
     });
@@ -1804,27 +1845,28 @@ TEST(Ruvia, db_transaction_operation_views_tighten_inherited_budgets_on_every_ex
         for (int route = 0; route != 4; ++route) {
             auto peer = make_peer(driver, {step::begin, step::held_row});
             drive_client(*peer, driver, std::chrono::seconds(5), [&](db_client& connected) -> task<void> {
-                auto transaction = co_await connected.db().with_options({.timeout_ = std::chrono::milliseconds(200)}).begin_transaction();
-                const auto commands = transaction.with_options({.timeout_ = std::chrono::milliseconds(100)});
-                const auto derived = commands.with_options({.timeout_ = std::chrono::seconds(5)});
-                const auto started = std::chrono::steady_clock::now();
-                std::optional<std::error_code> code;
-                try {
-                    if (route == 0) {
-                        (void)co_await derived.query("SELECT v FROM records");
-                    } else if (route == 1) {
-                        (void)co_await derived.execute("UPDATE records SET v = 1");
-                    } else if (route == 2) {
-                        (void)co_await derived.repository<entity>().find_and_count();
-                    } else {
-                        co_await transaction.commit({.timeout_ = std::chrono::seconds(5)});
+                co_await connected.executor().with_options({.timeout_ = std::chrono::milliseconds(200)}).in_transaction([&](db_transaction& transaction) -> task<void> {
+                    const auto commands = transaction.with_options({.timeout_ = std::chrono::milliseconds(100)});
+                    const auto derived = commands.with_options({.timeout_ = std::chrono::seconds(5)});
+                    const auto started = std::chrono::steady_clock::now();
+                    std::optional<std::error_code> code;
+                    try {
+                        if (route == 0) {
+                            (void)co_await derived.query("SELECT v FROM records");
+                        } else if (route == 1) {
+                            (void)co_await derived.execute("UPDATE records SET v = 1");
+                        } else if (route == 2) {
+                            (void)co_await derived.repository<entity>().find_and_count();
+                        } else {
+                            co_await transaction.commit({.timeout_ = std::chrono::seconds(5)});
+                        }
+                    } catch (const db_error& error) {
+                        code = error.code();
                     }
-                } catch (const db_error& error) {
-                    code = error.code();
-                }
-                EXPECT_TRUE(code == backend_error_code::timeout);
-                EXPECT_TRUE(std::chrono::steady_clock::now() - started < std::chrono::seconds(1));
-                EXPECT_TRUE(!transaction.active());
+                    EXPECT_TRUE(code == backend_error_code::timeout);
+                    EXPECT_TRUE(std::chrono::steady_clock::now() - started < std::chrono::seconds(1));
+                    EXPECT_TRUE(!transaction.active());
+                });
                 peer->release_replies();
                 co_await await_disconnects(connected.worker(), *peer);
             });
@@ -1868,16 +1910,17 @@ TEST(Ruvia, db_transaction_held_idle_past_its_deadline_closes_the_session_and_fa
         std::optional<std::error_code> code;
         bool ended = false;
         drive_client(*peer, driver, std::chrono::milliseconds(100), [&](db_client& connected) -> task<void> {
-            auto transaction = co_await connected.db().begin_transaction();
-            (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(300));
-            // Throws unless the session already ended while the transaction sat idle.
-            co_await await_disconnects(connected.worker(), *peer);
-            try {
-                co_await transaction.commit();
-            } catch (const db_error& error) {
-                code = error.code();
-            }
-            ended = !transaction.active();
+            co_await connected.executor().in_transaction([&](db_transaction& transaction) -> task<void> {
+                (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(300));
+                // Throws unless the session already ended while the transaction sat idle.
+                co_await await_disconnects(connected.worker(), *peer);
+                try {
+                    co_await transaction.commit();
+                } catch (const db_error& error) {
+                    code = error.code();
+                }
+                ended = !transaction.active();
+            });
         });
         EXPECT_TRUE(code == backend_error_code::timeout);
         EXPECT_TRUE(ended);
@@ -1898,16 +1941,17 @@ TEST(Ruvia, db_transaction_statement_is_bounded_by_the_remaining_transaction_tim
         std::chrono::steady_clock::duration statement_time{};
         bool ended = false;
         drive_client(*peer, driver, lease, [&](db_client& connected) -> task<void> {
-            auto transaction = co_await connected.db().begin_transaction();
-            (void)co_await sleep_for(connected.worker(), lease / 2);
-            const auto started = std::chrono::steady_clock::now();
-            try {
-                (void)co_await transaction.with_options({.timeout_ = std::chrono::seconds(5)}).query("SELECT v FROM records");
-            } catch (const db_error& error) {
-                code = error.code();
-            }
-            statement_time = std::chrono::steady_clock::now() - started;
-            ended = !transaction.active();
+            co_await connected.executor().in_transaction([&](db_transaction& transaction) -> task<void> {
+                (void)co_await sleep_for(connected.worker(), lease / 2);
+                const auto started = std::chrono::steady_clock::now();
+                try {
+                    (void)co_await transaction.with_options({.timeout_ = std::chrono::seconds(5)}).query("SELECT v FROM records");
+                } catch (const db_error& error) {
+                    code = error.code();
+                }
+                statement_time = std::chrono::steady_clock::now() - started;
+                ended = !transaction.active();
+            });
             peer->release_replies();
             // Throws unless the timed-out connection was closed.
             co_await await_disconnects(connected.worker(), *peer);
@@ -1928,14 +1972,15 @@ TEST(Ruvia, db_transaction_without_a_deadline_keeps_its_session_while_idle) {
         std::string value{};
         bool committed = false;
         drive_client(*peer, driver, std::nullopt, [&](db_client& connected) -> task<void> {
-            auto transaction = co_await connected.db().begin_transaction();
-            (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(300));
-            const auto rows = co_await transaction.query("SELECT v FROM records");
-            if (!rows.empty()) {
-                value = rows.front().find("v").value_->as<std::string_view>().value_or("");
-            }
-            co_await transaction.commit();
-            committed = !transaction.active();
+            co_await connected.executor().in_transaction([&](db_transaction& transaction) -> task<void> {
+                (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(300));
+                const auto rows = co_await transaction.query("SELECT v FROM records");
+                if (!rows.empty()) {
+                    value = rows.front().at("v").as<std::string_view>().value_or("");
+                }
+                co_await transaction.commit();
+                committed = !transaction.active();
+            });
         });
         EXPECT_TRUE(value == "kept");
         EXPECT_TRUE(committed);
@@ -1955,9 +2000,9 @@ TEST(Ruvia, db_stream_held_idle_past_its_deadline_closes_the_session_and_fails_r
             std::optional<std::error_code> code;
             bool ended = false;
             drive_client(*peer, driver, std::chrono::milliseconds(100), [&](db_client& connected) -> task<void> {
-                auto stream = co_await connected.db().query_stream("SELECT v FROM records");
+                auto stream = co_await connected.executor().query_stream("SELECT v FROM records");
                 if (const auto row = co_await stream.read(); row) {
-                    first = row->find("v").value_->as<std::string_view>().value_or("");
+                    first = row->at("v").as<std::string_view>().value_or("");
                 }
                 (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(300));
                 // Throws unless the session already ended while the stream sat idle.
@@ -1981,6 +2026,7 @@ TEST(Ruvia, db_stream_held_idle_past_its_deadline_closes_the_session_and_fails_r
     }
 }
 
+#if defined(RUVIA_ENABLE_POSTGRESQL)
 TEST(Ruvia, db_stream_result_move_retains_request_stop_token_over_explicit_unstopped_option) {
     using namespace ruvia;
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<test::backend_startup_peer::postgres_reply>({{.rows_ = {"first", "held"}, .command_ = "SELECT 2", .deferred_ = true, .first_row_before_hold_ = true}}));
@@ -2005,13 +2051,13 @@ TEST(Ruvia, db_stream_result_move_retains_request_stop_token_over_explicit_unsto
         co_await client.connect();
         worker_signal entered(worker);
         router routes(worker);
-        bind_db(routes, "main", client);
+        routes.install(bind_db("main", client));
         routes.get("/stream", [&](context& c) -> task<http_response> {
             stop_source uncancelled;
             auto stream = co_await db(c, "main").with_options({.stop_token_ = uncancelled.token()}).query_stream("SELECT v FROM records");
             auto moved = std::move(stream);
             if (const auto row = co_await moved.read(); row) {
-                first_row = row->find("v").value_->as<std::string_view>().value_or("");
+                first_row = row->at("v").as<std::string_view>().value_or("");
             }
             entered.notify();
             try {
@@ -2042,6 +2088,7 @@ TEST(Ruvia, db_stream_result_move_retains_request_stop_token_over_explicit_unsto
     EXPECT_EQ(first_row, "first");
     EXPECT_EQ(observed_code, std::optional<std::error_code>(backend_error_code::cancelled));
 }
+#endif
 
 }  // namespace db_transaction_timeout_test
 
@@ -2064,7 +2111,7 @@ ruvia::task<bool> can_create_operation(ruvia::db_client& client) {
     try {
         // A cold operation exercises the public connected-client contract
         // without requiring the startup peer to implement query execution.
-        auto operation = client.db().query("SELECT 1");
+        auto operation = client.executor().query("SELECT 1");
         (void)operation;
         co_return true;
     } catch (const std::logic_error&) {
@@ -2248,7 +2295,7 @@ RUVIA_DB_ENTITY(
     surface_department_entity,
     "departments",
     RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}),
-    RUVIA_DB_COLUMN(title, std::string))
+    RUVIA_DB_COLUMN(title, std::string));
 
 RUVIA_DB_ENTITY(
     surface_account_entity,
@@ -2264,12 +2311,12 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(metadata, std::string, {.data_type_ = ruvia::db_data_type::jsonb, .nullable_ = true}),
     RUVIA_DB_COLUMN(tags, std::vector<std::string>),
     RUVIA_DB_COLUMN(audit_seq, std::int64_t, {.read_only_ = true}),
-    RUVIA_DB_MANY_TO_ONE(department, surface_department_entity, RUVIA_DB_JOIN_COLUMN(department_id, id)))
+    RUVIA_DB_MANY_TO_ONE(department, surface_department_entity, RUVIA_DB_JOIN_COLUMN(department_id, id)));
 
 RUVIA_DB_PROJECTION(
     surface_account_summary,
     RUVIA_DB_COLUMN(handle, std::string),
-    RUVIA_DB_COLUMN(balance, ruvia::decimal))
+    RUVIA_DB_COLUMN(balance, ruvia::decimal));
 
 RUVIA_MODEL(
     surface_department_dto,
@@ -2354,14 +2401,14 @@ TEST(Ruvia, orm_rich_types_json_serialization_transactional_patch_and_field_comp
     const char* const handle_ptr_before = cloned.get<"handle">().data();
     const auto* const dept_ptr_before = &cloned.get<"department">();
 
-    auto failing_patch = ruvia::parse_json<bad_null_patch>(R"({"balance":"999.99","handle":null})").take_value();
+    auto failing_patch = ruvia::parse_json<bad_null_patch>(R"({"balance":"999.99","handle":null})").value();
     EXPECT_THROW(ruvia::apply_model_patch(cloned, failing_patch), std::invalid_argument);
     EXPECT_EQ(cloned.get<"balance">(), bal);
     EXPECT_EQ(cloned.get<"handle">(), long_unpatched_handle);
     EXPECT_EQ(cloned.get<"handle">().data(), handle_ptr_before);
     EXPECT_EQ(&cloned.get<"department">(), dept_ptr_before);
 
-    auto valid_patch = ruvia::parse_json<surface_account_patch_dto>(R"({"tier":"enterprise","avatar":null,"metadata":{"theme":"light"},"tags":["v2"],"audit_seq":555})").take_value();
+    auto valid_patch = ruvia::parse_json<surface_account_patch_dto>(R"({"tier":"enterprise","avatar":null,"metadata":{"theme":"light"},"tags":["v2"],"audit_seq":555})").value();
     ruvia::apply_model_patch(cloned, valid_patch);
     EXPECT_EQ(cloned.get<"handle">().data(), handle_ptr_before);
     EXPECT_EQ(&cloned.get<"department">(), dept_ptr_before);
@@ -2410,4 +2457,106 @@ TEST(Ruvia, orm_rich_types_json_serialization_transactional_patch_and_field_comp
     const auto maria_lit_stmt = maria_lit.compile(ruvia::db_driver::mariadb, ruvia::db_parameter_mode::literal);
     EXPECT_NE(maria_lit_stmt.sql().find("X'0102ff'"), std::string_view::npos);
 #endif
+}
+
+namespace db_savepoint_contract_test {
+
+struct sync_tx_fn final {
+    int operator()(ruvia::db_transaction&) const {
+        return 1;
+    }
+};
+
+struct sync_sp_fn final {
+    int operator()() const {
+        return 1;
+    }
+};
+
+template <typename executor_type, typename fn_type>
+concept accepts_in_transaction = requires(const executor_type& ex, fn_type fn) {
+    ex.in_transaction(fn);
+};
+
+template <typename tx_type, typename fn_type>
+concept accepts_in_savepoint = requires(tx_type& tx, fn_type fn) {
+    tx.in_savepoint("sp", fn);
+};
+
+static_assert(!accepts_in_transaction<ruvia::db_executor, sync_tx_fn>);
+static_assert(!accepts_in_savepoint<ruvia::db_transaction, sync_sp_fn>);
+
+}  // namespace db_savepoint_contract_test
+
+TEST(Ruvia, db_savepoint_sync_validation_and_local_cancel_preserves_outer_transaction) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
+        {
+            {.column_ = "", .command_ = "BEGIN", .status_ = 'T'},
+            {.column_ = "", .command_ = "SAVEPOINT", .status_ = 'T'},
+            {.column_ = "", .command_ = "ROLLBACK", .status_ = 'T'},
+            {.column_ = "", .command_ = "RELEASE", .status_ = 'T'},
+            {.column_ = "ok", .rows_ = {"1"}, .status_ = 'T'},
+            {.column_ = "", .command_ = "COMMIT"},
+        });
+    auto config = peer.config();
+#else
+    peer_type peer(
+        std::vector<peer_type::maria_reply>({
+            {.column_ = "", .status_ = 3},
+            {.column_ = "", .status_ = 3},
+            {.column_ = "", .status_ = 3},
+            {.column_ = "", .status_ = 3},
+            {.column_ = "ok", .rows_ = {"1"}, .status_ = 3},
+            {.column_ = "", .status_ = 2},
+        }),
+        peer_type::after_startup::idle);
+    auto config = peer.config();
+    config.driver_ = db_driver::mariadb;
+    config.username_ = "test";
+#endif
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    db_client client(attachment.loop(), config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto noop_tx = [](db_transaction&) -> task<void> {
+            co_return;
+        };
+        // Synchronous validation before co_await:
+        EXPECT_THROW((void)db.in_transaction(noop_tx, {.retry_base_delay_ = std::chrono::milliseconds(0)}), std::invalid_argument);
+        EXPECT_THROW((void)db.in_transaction(noop_tx, {.retry_base_delay_ = std::chrono::milliseconds(10), .retry_max_delay_ = std::chrono::milliseconds(5)}), std::invalid_argument);
+
+        co_await db.in_transaction([](db_transaction& tx) -> task<void> {
+            const auto noop_sp = []() -> task<void> {
+                co_return;
+            };
+            // Savepoint name is validated synchronously before returning the cold task.
+            EXPECT_THROW((void)tx.in_savepoint("", noop_sp), std::invalid_argument);
+
+            // Local cancellation inside in_savepoint rolls back only the savepoint
+            // via an unaffected cleanup options budget, keeping the outer transaction alive.
+            stop_source local_stop;
+            bool got_cancelled = false;
+            try {
+                co_await tx.in_savepoint(
+                    "sp_local",
+                    [&tx, &local_stop]() -> task<void> {
+                    local_stop.request_stop();
+                    (void)co_await tx.with_options({.stop_token_ = local_stop.token()}).execute("UPDATE items SET v = 1");
+                },
+                    {.stop_token_ = local_stop.token()});
+            } catch (const db_error& err) {
+                got_cancelled = (err.code() == backend_error_code::cancelled);
+            }
+            EXPECT_TRUE(got_cancelled);
+            EXPECT_TRUE(tx.active());
+
+            const auto rows = co_await tx.query("SELECT 1 AS ok");
+            EXPECT_EQ(rows.size(), std::size_t{1});
+            co_await tx.commit();
+        });
+    });
 }

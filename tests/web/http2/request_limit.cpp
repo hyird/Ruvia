@@ -42,13 +42,11 @@ public:
     RUVIA_ROUTES_END
 
     // Both long-lived handlers run until the client closes the connection.
-    ruvia::task<void> tunnel(ruvia::context& context_value) {
-        auto& tunnel_value = context_value.tunnel();
+    ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel_value) {
         while (co_await tunnel_value.read()) {
         }
     }
-    ruvia::task<void> socket(ruvia::context& context_value) {
-        auto& socket_value = context_value.websocket();
+    ruvia::task<void> socket(ruvia::upgraded_context&, ruvia::websocket& socket_value) {
         while (co_await socket_value.read()) {
         }
     }
@@ -146,7 +144,7 @@ TEST(Ruvia, http2_upgrade_on_the_request_that_reaches_the_connection_limit_is_se
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms, .max_requests_per_connection_ = 1});
-    app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
     ruvia::test::app_run thread(app);
     if (!started().try_acquire_for(3s)) {
         app.request_stop();

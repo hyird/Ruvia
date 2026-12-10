@@ -222,82 +222,67 @@ tl::expected<http_connect_udp_target, http_connect_udp_error> parse_http_connect
     return http_connect_udp_target{std::move(host), *port};
 }
 namespace {
-[[nodiscard]] constexpr http_connect_udp_status to_connect_udp_status(http_connect_udp_error error) noexcept {
-    switch (error) {
-        case http_connect_udp_error::invalid_target:
-            return http_connect_udp_status::invalid_target;
-        case http_connect_udp_error::invalid_path:
-            return http_connect_udp_status::invalid_path;
-        case http_connect_udp_error::invalid_request:
-            return http_connect_udp_status::invalid_request;
-        case http_connect_udp_error::invalid_response:
-            return http_connect_udp_status::invalid_response;
-        case http_connect_udp_error::invalid_capsule_protocol:
-            return http_connect_udp_status::invalid_capsule_protocol;
-    }
-    return http_connect_udp_status::invalid_request;
-}
-http_connect_udp_status validate_request(http_protocol_version version, const http_request_head_view& request, bool sending, http_request_target_policy target_policy) noexcept {
+tl::expected<void, http_connect_udp_error> validate_request(http_protocol_version version, const http_request_head_view& request, bool sending, http_request_target_policy target_policy) noexcept {
     if (!detail::is_valid_http_request_target_policy(target_policy)) {
-        return http_connect_udp_status::invalid_request;
+        return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     const auto authority = parse_http_authority(request.authority_.value_or(borrowed_text{}));
     if (!authority || !is_valid_http_origin_form_target(request.target_, target_policy)) {
-        return http_connect_udp_status::invalid_request;
+        return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     const auto parsed_value = scan_handshake_fields(request.headers_.view(), sending ? handshake_message_role::request_sender : handshake_message_role::request_recipient, http_connect_udp_error::invalid_request);
     if (!parsed_value) {
-        return to_connect_udp_status(parsed_value.error());
+        return tl::unexpected(parsed_value.error());
     }
     const auto& found = *parsed_value;
     if (sending && found.capsule_protocol_ != capsule_protocol_state::valid_true) {
-        return http_connect_udp_status::invalid_capsule_protocol;
+        return tl::unexpected(http_connect_udp_error::invalid_capsule_protocol);
     }
     if (found.forbidden_) {
-        return http_connect_udp_status::invalid_request;
+        return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     if (version == http_protocol_version::http10) {
-        return http_connect_udp_status::invalid_request;
+        return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     if (found.host_) {
         const auto port = detail::http_uri_scheme_default_port(request.scheme_);
         const auto default_port = port == 0 ? std::nullopt : std::optional<port_number>(port);
         if (!detail::parsed_http_authorities_equal(*authority, *found.host_, default_port)) {
-            return http_connect_udp_status::invalid_request;
+            return tl::unexpected(http_connect_udp_error::invalid_request);
         }
     }
     if (version != http_protocol_version::http11) {
         if (request.method_.view() != "CONNECT" || !request.protocol_.has_value() || request.protocol_->view() != "connect-udp" || !is_http_or_https_scheme(request.scheme_) || found.connection_field_ || found.upgrade_field_ || found.http2_forbidden_) {
-            return http_connect_udp_status::invalid_request;
+            return tl::unexpected(http_connect_udp_error::invalid_request);
         }
     } else if (request.method_.view() != "GET" || (!request.scheme_.empty() && !is_http_or_https_scheme(request.scheme_)) || !found.upgrade_ || !found.connection_ || !found.host_) {
-        return http_connect_udp_status::invalid_request;
+        return tl::unexpected(http_connect_udp_error::invalid_request);
     }
-    return http_connect_udp_status::valid;
+    return {};
 }
 }  // namespace
-http_connect_udp_status validate_http_connect_udp_request(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy) noexcept {
+tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy) noexcept {
     return validate_request(version, request, false, target_policy);
 }
-http_connect_udp_status validate_http_connect_udp_request_to_send(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy) noexcept {
+tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request_to_send(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy) noexcept {
     return validate_request(version, request, true, target_policy);
 }
-http_connect_udp_status validate_http_connect_udp_response(http_protocol_version version, http_status_code status, const http_header_range_view& headers) noexcept {
+tl::expected<void, http_connect_udp_error> validate_http_connect_udp_response(http_protocol_version version, http_status_code status, const http_header_range_view& headers) noexcept {
     if (version == http_protocol_version::http10) {
-        return http_connect_udp_status::invalid_response;
+        return tl::unexpected(http_connect_udp_error::invalid_response);
     }
     const bool extended_connect = version != http_protocol_version::http11;
     const auto parsed_value = scan_handshake_fields(headers, handshake_message_role::response_recipient, http_connect_udp_error::invalid_response);
     if (!parsed_value) {
-        return to_connect_udp_status(parsed_value.error());
+        return tl::unexpected(parsed_value.error());
     }
     const auto& found = *parsed_value;
     // The connect-udp token, not Capsule-Protocol, selects the Capsule Protocol
     // (RFC 9298 section 3); RFC 9297 section 3.2 makes 204/205/206 malformed.
     if (found.forbidden_ || (extended_connect ? !status.is_successful() || forbids_capsule_protocol(status) || found.upgrade_field_ || found.connection_field_ || found.http2_forbidden_ : status != http_status::switching_protocols || !found.upgrade_ || !found.connection_)) {
-        return http_connect_udp_status::invalid_response;
+        return tl::unexpected(http_connect_udp_error::invalid_response);
     }
-    return http_connect_udp_status::valid;
+    return {};
 }
 bool is_http_connect_udp_upgrade_request(const http_request& request) noexcept {
     if (request.protocol_version() != http_protocol_version::http11 || request.known_method() != http_known_method::get) {
@@ -315,12 +300,12 @@ bool is_http_connect_udp_upgrade_request(const http_request& request) noexcept {
     });
     return valid && upgrade_protocols.has_protocol() && connect_udp;
 }
-http_connect_udp_status validate_http_connect_udp_request(const http_request& request, http_request_target_policy target_policy) noexcept {
+tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(const http_request& request, http_request_target_policy target_policy) noexcept {
     if (!detail::is_valid_http_request_target_policy(target_policy)) {
-        return http_connect_udp_status::invalid_request;
+        return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     if (request.target_form() == http_request_target_form::absolute && !detail::is_valid_uri_component(request.query_string(), detail::uri_component_kind::query_or_fragment, detail::uri_encoded_nul::allow, target_policy)) {
-        return http_connect_udp_status::invalid_request;
+        return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     const auto path = request.target_form() == http_request_target_form::absolute ? request.path() : request.target();
     return validate_http_connect_udp_request(request.protocol_version(), {.method_ = request.method(), .protocol_ = request.protocol(), .scheme_ = request.scheme(), .authority_ = request.authority().empty() ? detail::http_request_access::known_header(request, detail::http_field_kind::host) : request.authority(), .target_ = path, .headers_ = request.headers()}, target_policy);
@@ -354,7 +339,7 @@ tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_res
     return response;
 }
 tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_udp_response_head(const http_response& response) noexcept {
-    if (response.status() != http_status::switching_protocols || response.file_body() || !response.body_bytes().empty() || validate_http_connect_udp_response(http_protocol_version::http11, response.status(), response.headers()) != http_connect_udp_status::valid) {
+    if (response.status() != http_status::switching_protocols || response.file_body() || !response.body_bytes().empty() || !validate_http_connect_udp_response(http_protocol_version::http11, response.status(), response.headers()).has_value()) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     return plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, response.status()), http1_request_connection_plan::http11_close(), http1_message_framing::close_delimited());

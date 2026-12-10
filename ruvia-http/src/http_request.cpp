@@ -1,40 +1,22 @@
 #include "ruvia/http_request.h"
 
 #include <algorithm>
-#include <array>
 #include <bitset>
-#include <charconv>
+#include <concepts>
 #include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <exception>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
-#include <string>
 #include <string_view>
-#include <system_error>
-#include <type_traits>
 #include <utility>
-#include <variant>
-
-#include <tl/expected.hpp>
+#include <vector>
 
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_field_validation.h"
 #include "http_message_access.h"
-#include "http_message_framing_fields.h"
-#include "http_uri_syntax.h"
-#include "ruvia/decimal_text.h"
-#include "ruvia/http1_server_response.h"
-#include "ruvia/http_authority.h"
-#include "ruvia/http_cache.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"
-#include "ruvia/http_response.h"
 #include "ruvia/url_encoding.h"
 
 namespace ruvia {
@@ -122,102 +104,78 @@ std::optional<std::string_view> http_request::cookie(std::string_view name) cons
 
 namespace {
 
-template <typename field_type>
-[[nodiscard]] std::optional<std::size_t> trailer_alias_offset(std::span<const field_type> fields, const std::vector<http_header>& retained) noexcept {
-    if constexpr (!std::is_same_v<field_type, http_header>) {
-        return std::nullopt;
+// Stage the directory only when both allocations must grow: if the arena
+// then fails to grow, neither its published views nor heap_bytes() change.
+void reserve_trailer_batch(http_field_block& block, std::size_t count, std::size_t bytes) {
+    auto& entries = detail::http_field_block_access::entries(block);
+    auto& storage = detail::http_field_block_access::storage(block);
+    const auto required_entries = entries.size() + count;
+    const auto required_bytes = storage.size() + bytes;
+    if (required_entries > entries.capacity() && required_bytes > storage.capacity()) {
+        std::vector<http_field_block::entry> grown;
+        // The charged field-count limit bounds both terms here.
+        grown.reserve((std::max)(required_entries, entries.capacity() * 2));
+        grown.assign(entries.begin(), entries.end());
+        detail::reserve_geometric(storage, required_bytes);
+        entries.swap(grown);
     } else {
-        if (fields.empty() || retained.empty()) {
-            return std::nullopt;
-        }
-        if (!detail::address_within_range(fields.data(), retained.data(), retained.size() * sizeof(http_header))) {
-            return std::nullopt;
-        }
-        const auto byte_offset = static_cast<std::size_t>(reinterpret_cast<const std::byte*>(fields.data()) - reinterpret_cast<const std::byte*>(retained.data()));
-        if ((byte_offset % sizeof(http_header)) != 0) {
-            return std::nullopt;
-        }
-        const auto index_offset = byte_offset / sizeof(http_header);
-        if (fields.size() <= retained.size() - index_offset) {
-            return index_offset;
-        }
-        return std::nullopt;
+        detail::reserve_geometric(entries, required_entries);
+        detail::reserve_geometric(storage, required_bytes);
     }
 }
 
-struct received_trailer_plan final {
-    http_field_section_budget budget_;
-    std::bitset<max_http_header_fields> discarded_{};
-    std::size_t retained_count_{0};
-};
-
-// Received fields keep their names and use the validated discard plan;
-// locally supplied fields are lower-cased.
-// `fields` may alias `retained`, so aliased fields are re-read by offset once
-// the reserve has settled the storage. An exception removes every field
-// appended here.
-template <typename field_type>
-void append_trailer_copies(std::vector<http_header>& retained, std::span<const field_type> fields, const received_trailer_plan* received = nullptr) {
-    const auto alias_offset = trailer_alias_offset(fields, retained);
-    const auto checkpoint = retained.size();
-    detail::reserve_geometric(retained, checkpoint + (received != nullptr ? received->retained_count_ : fields.size()));
-    struct rollback_guard final {
-        std::vector<http_header>& retained_;
-        std::size_t checkpoint_;
-        bool active_{true};
-        ~rollback_guard() {
-            if (active_) {
-                retained_.erase(retained_.begin() + static_cast<std::ptrdiff_t>(checkpoint_), retained_.end());
+template <typename range_type>
+void append_trailer_copies(http_field_block& retained, const range_type& fields, std::size_t additional_bytes) {
+    const std::size_t source_count = fields.size();
+    if (source_count == 0) {
+        return;
+    }
+    if constexpr (std::same_as<range_type, std::span<const http_header_view>>) {
+        const auto existing_storage = retained.storage_view();
+        const auto& storage = detail::http_field_block_access::storage(retained);
+        if (additional_bytes > storage.capacity() - storage.size() &&
+            std::ranges::any_of(fields, [existing_storage](const http_header_view& item) noexcept {
+            return detail::http_text_overlaps(existing_storage, item.name()) || detail::http_text_overlaps(existing_storage, item.value());
+        })) {
+            if (source_count == 1) {
+                // Validation excludes NUL, so both slices can be rebased in full.
+                const detail::http_append_text_source name(fields.front().name(), storage);
+                const detail::http_append_text_source value(fields.front().value(), storage);
+                reserve_trailer_batch(retained, 1, additional_bytes);
+                retained.append_lowercase(name.prefix(storage), value.prefix(storage));
+                return;
             }
-        }
-    } rollback{retained, checkpoint};
-    for (std::size_t i = 0; i < fields.size(); ++i) {
-        if (received != nullptr && received->discarded_[i]) {
-            continue;
-        }
-        const auto name = alias_offset.has_value() ? retained[*alias_offset + i].name() : fields[i].name();
-        const auto value = alias_offset.has_value() ? retained[*alias_offset + i].value() : fields[i].value();
-        if (received != nullptr) {
-            retained.emplace_back(name, value);
-        } else {
-            retained.push_back(http_header::with_lowercase_name(name, value));
+            // Freeze the incoming batch while every view still points at live storage.
+            http_field_block staged;
+            staged.reserve(source_count, additional_bytes);
+            for (const auto& field : fields) {
+                staged.append(field.name(), field.value());
+            }
+            append_trailer_copies(retained, staged, additional_bytes);
+            return;
         }
     }
-    rollback.active_ = false;
+
+    reserve_trailer_batch(retained, source_count, additional_bytes);
+    for (std::size_t i = 0; i < source_count; ++i) {
+        const auto& field = fields[i];
+        retained.append_lowercase(field.name(), field.value());
+    }
 }
 
-template <typename field_type>
-[[nodiscard]] http_request_trailer_status append_trailer_fields(std::vector<http_header>& retained, http_field_section_budget& retained_budget, std::span<const field_type> fields) {
+template <typename range_type>
+[[nodiscard]] http_request_trailer_status append_trailer_fields(http_field_block& retained, http_field_section_budget& retained_budget, const range_type& fields) {
     auto budget = retained_budget;
+    std::size_t added_bytes = 0;
     for (const auto& field : fields) {
         if (const auto status = detail::charge_http_request_trailer_field(budget, field.name(), field.value()); status != http_request_trailer_status::accepted) {
             return status;
         }
+        added_bytes += field.name().size() + field.value().size();
     }
-    append_trailer_copies(retained, fields);
+    append_trailer_copies(retained, fields, added_bytes);
     retained_budget = budget;
     return http_request_trailer_status::accepted;
-}
-
-[[nodiscard]] tl::expected<received_trailer_plan, http_request_trailer_status> plan_received_trailers(http_field_section_budget budget, std::span<const http_header> fields) noexcept {
-    received_trailer_plan plan{.budget_ = budget};
-    for (std::size_t i = 0; i < fields.size(); ++i) {
-        const auto name = fields[i].name();
-        const auto value = fields[i].value();
-        if (name.empty() || name.front() == ':' || !detail::is_valid_binary_field_name(name) || !is_valid_http_header_value(value)) {
-            return tl::unexpected(http_request_trailer_status::invalid_field);
-        }
-        if (!plan.budget_.add_field(name, value)) {
-            return tl::unexpected(http_request_trailer_status::section_too_large);
-        }
-        // The successful charge bounds i even when the field is discarded.
-        if (is_forbidden_http_request_trailer_field_name(name)) {
-            plan.discarded_[i] = true;
-        } else {
-            ++plan.retained_count_;
-        }
-    }
-    return plan;
 }
 
 }  // namespace
@@ -227,60 +185,60 @@ http_request_trailer_status http_request_trailers::append(std::string_view name,
     return append(std::span<const http_header_view>(&field, 1));
 }
 
-http_request_trailer_status http_request_trailers::append(std::span<const http_header_view> fields) {
-    return append_trailer_fields(fields_, budget_, fields);
+http_request_trailer_status http_request_trailers::append(argument_list<http_header_view> fields) {
+    return append_trailer_fields(fields_, budget_, fields.span());
 }
 
 http_request_trailer_status http_request_trailers::append(std::span<const http_header> fields) {
     return append_trailer_fields(fields_, budget_, fields);
 }
 
-http_request_trailer_status http_request_trailers::append_received(std::span<const http_header> fields) {
-    const auto plan = plan_received_trailers(budget_, fields);
-    if (!plan) {
-        return plan.error();
-    }
-    if (plan->retained_count_ != 0) {
-        append_trailer_copies(fields_, fields, &*plan);
-    }
-    budget_ = plan->budget_;
-    return http_request_trailer_status::accepted;
+http_request_trailer_status http_request_trailers::append(const http_field_block& fields) {
+    return append_trailer_fields(fields_, budget_, fields);
 }
 
-http_request_trailer_status http_request_trailers::append_received_owned(std::vector<http_header>&& fields) {
-    const auto plan = plan_received_trailers(budget_, fields);
-    if (!plan) {
-        return plan.error();
+http_request_trailer_status http_request_trailers::append_received(http_field_block&& fields) {
+    auto budget = budget_;
+    std::bitset<max_http_header_fields> discarded;
+    std::size_t retained_count = 0;
+    std::size_t retained_bytes = 0;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto field = fields[i];
+        if (!detail::is_valid_binary_field_name(field.name()) || !is_valid_http_header_value(field.value())) {
+            return http_request_trailer_status::invalid_field;
+        }
+        if (!budget.add_field(field.name(), field.value())) {
+            return http_request_trailer_status::section_too_large;
+        }
+        // The successful charge bounds i even when the field is discarded.
+        if (is_forbidden_http_request_trailer_field_name(field.name())) {
+            discarded[i] = true;
+        } else {
+            ++retained_count;
+            retained_bytes += field.name().size() + field.value().size();
+        }
     }
-    if (plan->retained_count_ == 0) {
-        budget_ = plan->budget_;
-        return http_request_trailer_status::accepted;
-    }
-    if (fields_.empty()) {
-        if (plan->retained_count_ != fields.size()) {
-            std::size_t retained = 0;
-            for (std::size_t i = 0; i < fields.size(); ++i) {
-                if (plan->discarded_[i]) {
-                    continue;
-                }
-                if (retained != i) {
-                    fields[retained] = std::move(fields[i]);
-                }
-                ++retained;
-            }
-            fields.erase(fields.begin() + static_cast<std::ptrdiff_t>(retained), fields.end());
+
+    if (retained_count == 0) {
+        fields.clear();
+    } else if (fields_.empty()) {
+        if (retained_count != fields.size()) {
+            fields.erase_if([&discarded, i = std::size_t{0}](http_header_view) mutable noexcept {
+                return discarded[i++];
+            });
         }
         fields_ = std::move(fields);
     } else {
-        detail::reserve_geometric(fields_, fields_.size() + plan->retained_count_);
+        // Reserve before consuming any input or committing the section budget.
+        reserve_trailer_batch(fields_, retained_count, retained_bytes);
         for (std::size_t i = 0; i < fields.size(); ++i) {
-            if (!plan->discarded_[i]) {
-                fields_.push_back(std::move(fields[i]));
+            if (!discarded[i]) {
+                fields_.append(fields[i]);
             }
         }
         fields.clear();
     }
-    budget_ = plan->budget_;
+    budget_ = budget;
     return http_request_trailer_status::accepted;
 }
 

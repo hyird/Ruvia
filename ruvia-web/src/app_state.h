@@ -137,9 +137,9 @@ struct app_document_root_config final {
     explicit app_document_root_config(static_root_config_storage configured_static_options) :
         static_options_(std::move(configured_static_options)) {}
 
-    http_native_path_string_type root_;
+    http_native_path_string root_;
     static_root_config_storage static_options_;
-    timeout_duration refresh_interval_{0};
+    std::optional<timeout_duration> refresh_interval_{std::chrono::seconds(1)};
     static_root_precompression_options precompression_;
     static_root_resident_options resident_;
 };
@@ -150,7 +150,7 @@ struct app_state final {
 
     // Unloaded configuration owns paths, secrets and inherited sockets until
     // run() prepares it; runtime controls operate only on loaded definitions.
-    std::unique_ptr<owned_listen_configs> staged_listeners_;
+    std::vector<std::unique_ptr<owned_listen_configs>> staged_listeners_;
     std::vector<std::unique_ptr<http_server_listener_definition>> listeners_;
     // Heap-stable: options_ borrows its members. Replaced whole by callbacks().
     callback_registration<http_server_callbacks> callbacks_;

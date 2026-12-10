@@ -27,7 +27,6 @@
 #include <asio/ip/v6_only.hpp>
 #include <asio/post.hpp>
 #include <asio/socket_base.hpp>
-#include <asio/windows/object_handle.hpp>
 #include <asio/windows/overlapped_ptr.hpp>
 #if defined(RUVIA_ENABLE_HTTP3)
 #include <ngtcp2/ngtcp2.h>
@@ -340,7 +339,7 @@ windows_acceptor::windows_acceptor(std::span<const http_server_listener_definiti
         complete_phase(false);
     },
         .stop_admission_ =
-            [this] {
+            [this]() noexcept {
         stopping_ = true;
         close_admission();
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -354,7 +353,7 @@ windows_acceptor::windows_acceptor(std::span<const http_server_listener_definiti
         runtime_.finalize();
     },
         .finalize_ =
-            [this] {
+            [this]() noexcept {
         finalize_signal_.notify();
     },
         .failure_ =
@@ -465,28 +464,11 @@ task<void> windows_acceptor::serve(worker_ref caller) {
     }
 }
 
-task<void> windows_acceptor::join(worker_ref caller, asio::io_context& caller_io) {
+task<void> windows_acceptor::join(worker_ref caller) {
     if (!caller.is_current()) {
         throw std::logic_error("acceptor join must run on its caller worker");
     }
-    const auto native = co_await runtime_.prepare_thread_join(caller);
-    if (native != 0) {
-        std::unique_ptr<void, decltype(&::CloseHandle)> native_owner(reinterpret_cast<HANDLE>(native), &::CloseHandle);
-        asio::windows::object_handle thread(caller_io);
-        std::error_code error;
-        thread.assign(native_owner.get(), error);
-        if (error) {
-            throw std::system_error(error, "failed to assign acceptor thread wait handle");
-        }
-        (void)native_owner.release();
-        const auto waited = co_await ruvia::async_asio([&thread](auto handler) {
-            thread.async_wait(std::move(handler));
-        });
-        if (waited.failed()) {
-            throw std::system_error(waited.code(), "failed to await acceptor thread exit");
-        }
-    }
-    runtime_.join();
+    co_await runtime_.async_join(caller);
 }
 
 void windows_acceptor::stop_admission() noexcept {
@@ -818,7 +800,7 @@ task<void> windows_acceptor::run_accepts(tcp_listener& listener) {
                 }
             }
             report_accept_error(error);
-            if (co_await ruvia::sleep_for(runtime_.worker(), accept_retry_delay) == sleep_status::stop_requested) {
+            if (co_await ruvia::sleep_for(runtime_.worker(), accept_retry_delay) != sleep_status::elapsed) {
                 break;
             }
         }

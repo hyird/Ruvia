@@ -93,13 +93,6 @@ struct scoped_controller_path final {
     }
 };
 
-[[nodiscard]] std::string join_controller_paths(std::string_view prefix, std::string_view path) {
-    scoped_controller_path joined(prefix, path);
-    if (!joined.heap_.empty()) {
-        return std::move(joined.heap_);
-    }
-    return std::string(joined.view_);
-}
 [[nodiscard]] std::vector<controller_middleware_descriptor> merge_middleware_descriptors(std::span<const controller_middleware_descriptor> base, std::span<const controller_middleware_descriptor> extra) {
     std::vector<controller_middleware_descriptor> middlewares;
     middlewares.reserve(base.size() + extra.size());
@@ -109,8 +102,16 @@ struct scoped_controller_path final {
 }
 }  // namespace
 
+std::string detail::join_route_group_path(std::string_view prefix, std::string_view path) {
+    scoped_controller_path joined(prefix, path);
+    if (!joined.heap_.empty()) {
+        return std::move(joined.heap_);
+    }
+    return std::string(joined.view_);
+}
+
 detail::controller_route_builder::controller_route_builder(router& router_value, std::string_view prefix, std::vector<controller_middleware_descriptor> middlewares) :
-    controller_route_builder(router_value, join_controller_paths({}, prefix), std::move(middlewares), owned_prefix_tag_type{}) {}
+    controller_route_builder(router_value, join_route_group_path({}, prefix), std::move(middlewares), owned_prefix_tag_type{}) {}
 
 detail::controller_route_builder::controller_route_builder(router& router_value, std::string prefix, std::vector<controller_middleware_descriptor> middlewares, owned_prefix_tag_type) :
     router_(router_value),
@@ -144,11 +145,10 @@ void detail::controller_route_builder::register_websocket_route(http_known_metho
 }
 detail::controller_route_builder detail::controller_route_builder::create_scope(std::string_view prefix, std::span<const controller_middleware_descriptor> middlewares) const {
     auto merged = merge_middleware_descriptors(middlewares_, middlewares);
-    return controller_route_builder(router_, join_controller_paths(prefix_, prefix), std::move(merged), owned_prefix_tag_type{});
+    return controller_route_builder(router_, join_route_group_path(prefix_, prefix), std::move(merged), owned_prefix_tag_type{});
 }
 
 namespace detail {
-namespace {
 
 struct controller_registry_state final {
     std::mutex mutex_;
@@ -160,8 +160,6 @@ controller_registry_state& controller_registry() {
     static controller_registry_state state;
     return state;
 }
-
-}  // namespace
 
 controller_store::controller_store() = default;
 
@@ -303,9 +301,6 @@ void app_configuration::add_middleware(owned_middleware_descriptor&& descriptor)
     // ceiling is server_config::max_buffered_body_bytes_.
     if (value.request_body_limit() != 0) {
         throw std::invalid_argument("body_limit binds to a route or controller and cannot be app-wide");
-    }
-    if (value.stream_request_body()) {
-        throw std::invalid_argument("stream_body binds to a route or controller and cannot be app-wide");
     }
     middlewares_.push_back(std::move(descriptor));
 }

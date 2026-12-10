@@ -545,7 +545,7 @@ TEST(RuviaHttpPublicApi, header_rewrites_edit_header_blocks_and_responses_in_pla
     response.header("Content-Encoding", "gzip");
     response.header("X-User-Secret", "top-secret");
     response.header("ETag", "\"v2\"");
-    response.header("content-encoding", "br", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("content-encoding", "br", ruvia::http_response_header_mode::append);
     response.header("Content-Language", "fr");
 
     ruvia::rewrite_http_response_cache_max_age(response, 45);
@@ -916,7 +916,7 @@ TEST(RuviaHttpPublicApi, browser_ttl_rewrite_preserves_multiline_shared_policy_a
     ruvia::http_response response;
     response.header("Cache-Control", R"(public, extension="a\", max-age=999; b=c,  d")");
     response.header("Age", "60");
-    response.header("cache-control", "MAX-AGE=120, s-maxage=900, Immutable", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("cache-control", "MAX-AGE=120, s-maxage=900, Immutable", ruvia::http_response_header_mode::append);
     response.header("Expires", expires);
 
     auto removal = response.headers().clone();
@@ -947,7 +947,7 @@ TEST(RuviaHttpPublicApi, browser_ttl_rewrite_keeps_directive_order_when_output_s
     const auto lifetime = (std::numeric_limits<std::uint64_t>::max)();
     ruvia::http_response response;
     response.header("Cache-Control", field);
-    response.header("cache-control", "immutable", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("cache-control", "immutable", ruvia::http_response_header_mode::append);
 
     EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(response.headers(), lifetime), expected);
     ruvia::rewrite_http_response_cache_max_age(response, lifetime);
@@ -957,7 +957,7 @@ TEST(RuviaHttpPublicApi, browser_ttl_rewrite_keeps_directive_order_when_output_s
 TEST(RuviaHttpPublicApi, browser_ttl_rewrite_keeps_private_immutable_and_must_revalidate_metadata) {
     ruvia::http_response response;
     response.header("Cache-Control", "private, max-age=300, Immutable");
-    response.header("cache-control", "Must-Revalidate", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("cache-control", "Must-Revalidate", ruvia::http_response_header_mode::append);
 
     const auto before = ruvia::parse_cache_control(response);
     EXPECT_TRUE(before.immutable());
@@ -982,7 +982,7 @@ TEST(RuviaHttpPublicApi, browser_ttl_rewrite_preserves_age_and_stale_windows) {
     response.header("Date", "Sun, 06 Nov 1994 08:49:37 GMT");
     response.header("Cache-Control", "public, max-age=60, stale-while-revalidate=25");
     response.header("Age", "17");
-    response.header("cache-control", "s-maxage=240, stale-if-error=300", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("cache-control", "s-maxage=240, stale-if-error=300", ruvia::http_response_header_mode::append);
 
     ruvia::rewrite_http_response_cache_max_age(response, 22);
 
@@ -1081,7 +1081,7 @@ TEST(RuviaHttpPublicApi, weak_cache_freshening_keeps_multiline_vary_and_updates_
     cached.header("ETag", etag);
     cached.header("Date", "Sun, 06 Nov 1994 08:49:37 GMT");
     cached.header("Vary", "Accept");
-    cached.header("Vary", "Accept-Language", {.mode_ = ruvia::http_response_header_mode::append});
+    cached.header("Vary", "Accept-Language", ruvia::http_response_header_mode::append);
     cached.header("Content-Location", "/guides/en/previous.txt");
     cached.body("Guide");
 
@@ -1230,7 +1230,7 @@ TEST(RuviaHttpPublicApi, cache_freshening_replaces_the_entire_cache_control_list
     cached.header("Content-Type", "text/plain");
     cached.header("ETag", "\"v1\"");
     cached.header("Cache-Control", "max-age=30, must-revalidate");
-    cached.header("cache-control", "stale-if-error=15", {.mode_ = ruvia::http_response_header_mode::append});
+    cached.header("cache-control", "stale-if-error=15", ruvia::http_response_header_mode::append);
     const std::array validation{
         ruvia::http_header_view{"ETag", "\"v1\""},
         ruvia::http_header_view{"Date", "Sun, 06 Nov 1994 08:51:37 GMT"},
@@ -1507,4 +1507,21 @@ TEST(RuviaHttpPublicApi, vary_spec_take_field_names_moves_without_copy_and_reset
     EXPECT_EQ(taken.data(), names_ptr);
     EXPECT_EQ(taken.size(), std::size_t{2});
     EXPECT_TRUE(vary.empty());
+}
+
+TEST(RuviaHttpPublicApi, targeted_cache_control_rejects_excessive_members_or_parameters) {
+    std::string many_members;
+    for (std::size_t i = 0; i < 257; ++i) {
+        if (i != 0) {
+            many_members.append(", ");
+        }
+        many_members.append("k").append(std::to_string(i));
+    }
+    EXPECT_FALSE(ruvia::parse_targeted_cache_control(many_members).has_value());
+
+    std::string many_params = "max-age=60";
+    for (std::size_t i = 0; i < 65; ++i) {
+        many_params.append(";p").append(std::to_string(i)).append("=1");
+    }
+    EXPECT_FALSE(ruvia::parse_targeted_cache_control(many_params).has_value());
 }

@@ -1,11 +1,13 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <asio/io_context.hpp>
@@ -49,7 +51,7 @@ public:
     [[nodiscard]] http_client_ref get(operation_scope& scope, stop_token host_stop = {}) const;
     [[nodiscard]] http_client_ref get(std::string_view alias, operation_scope& scope, stop_token host_stop = {}) const;
     [[nodiscard]] http_client_ref get_single_or_default(operation_scope& scope, stop_token host_stop = {}) const;
-    [[nodiscard]] std::shared_ptr<http_client_pool> find_origin(http_scheme scheme, std::string_view authority) const;
+    [[nodiscard]] std::shared_ptr<http_client_pool> find_origin(http_scheme scheme, std::string_view authority, std::uint64_t preferred_tls_profile_id = 0) const;
 
 private:
     using pool_owner_type = std::shared_ptr<http_client_pool>;
@@ -59,6 +61,17 @@ private:
         std::size_t order_;
     };
     using alias_map_type = std::vector<alias_binding>;
+    struct origin_pool_entry final {
+        std::size_t order_{0};
+        pool_owner_type pool_;
+    };
+    using origin_pool_map_type = std::unordered_map<http_origin_pool_key, origin_pool_entry, http_origin_pool_key_hash, http_origin_pool_key_equal>;
+    struct origin_index final {
+        origin_pool_map_type pools_;
+        origin_pool_map_type fallback_pools_;
+    };
+    [[nodiscard]] origin_index build_origin_index(const alias_binding* replaced = nullptr, const pool_owner_type* replacement = nullptr, const alias_binding* added = nullptr) const;
+    void commit_origin_index(origin_index&& next) noexcept;
     struct origin_preparation;
     [[nodiscard]] http_client_config_storage startup_config(const http_client_definition_type& definition);
     [[nodiscard]] http_client_config_storage startup_config(const http_client_config& config);
@@ -69,7 +82,7 @@ private:
     void publish(std::string alias, pool_owner_type replacement);
 
     void require_mutable() const;
-    [[nodiscard]] task<void> retire_origin(alias_map_type::iterator position, pool_owner_type replacement, task<void> joining);
+    [[nodiscard]] task<void> retire_origin(alias_map_type::iterator position, pool_owner_type replacement, origin_index next_index, task<void> joining);
 
     template <typename config_type>
     void initialize(std::span<const config_type> configs);
@@ -77,6 +90,8 @@ private:
     const worker_ref& worker_;
     http_client_worker_services services_;
     alias_map_type aliases_;
+    origin_pool_map_type origin_pools_;
+    origin_pool_map_type origin_fallback_pools_;
     task_scope retirements_;
     stop_source preparation_stop_;
     std::size_t next_origin_order_{};

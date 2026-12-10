@@ -26,8 +26,8 @@ public:
     RUVIA_CONTROLLER_GROUP("/streaming")
 
     RUVIA_ROUTES_BEGIN(streaming_controller)
-    RUVIA_POST("/upload/raw", upload_raw, ruvia::stream_body);
-    RUVIA_POST("/upload/multipart", upload_multipart, ruvia::stream_body);
+    RUVIA_POST("/upload/raw", upload_raw);
+    RUVIA_POST("/upload/multipart", upload_multipart);
     RUVIA_GET("/chunks", chunks);
     RUVIA_GET("/events", events_value);
     RUVIA_ROUTES_END
@@ -35,7 +35,7 @@ public:
 private:
     ruvia::task<ruvia::http_response> upload_raw(ruvia::context& c) {
         std::size_t bytes_value = 0;
-        auto& reader_value = c.request_body();
+        auto& reader_value = c.body_stream();
         // Each read waits at most 30 s for the next chunk; a timeout throws
         // std::system_error(std::errc::timed_out) and keeps the body readable.
         while (auto chunk = co_await reader_value.read({.timeout_ = std::chrono::seconds(30)})) {
@@ -52,7 +52,7 @@ private:
     ruvia::task<ruvia::http_response> upload_multipart(ruvia::context& c) {
         std::size_t parts = 0;
         std::size_t bytes_value = 0;
-        auto reader_value = c.request_multipart();
+        auto reader_value = c.multipart_stream();
         while (auto part = co_await reader_value.read()) {
             if (part->phase() == ruvia::multipart_chunk_phase::first || part->phase() == ruvia::multipart_chunk_phase::complete) {
                 ++parts;
@@ -76,7 +76,7 @@ private:
         }
         co_await stream.write("part 1\n");
         co_await stream.writeln("part 2");
-        if (co_await stream.sleep(std::chrono::milliseconds(20)) == ruvia::sleep_status::stop_requested) {
+        if (co_await stream.sleep(std::chrono::milliseconds(20)) != ruvia::sleep_status::elapsed) {
             co_return;
         }
         if (!stream.aborted()) {
@@ -92,7 +92,7 @@ private:
         // 客户端断开（FIN/RST）会停止 c.stop_token()；把它传给业务订阅等待。
         const auto stop = c.stop_token();
         co_await events_value.write({.data_ = "connected", .event_ = "open", .id_ = "1"});
-        if (co_await ruvia::sleep_for(c.worker(), std::chrono::milliseconds(20), stop) == ruvia::sleep_status::stop_requested) {
+        if (co_await ruvia::sleep_for(c.worker(), std::chrono::milliseconds(20), stop) != ruvia::sleep_status::elapsed) {
             co_return;
         }
         if (!events_value.aborted()) {

@@ -90,7 +90,7 @@ struct http2_header_metadata final {
 // not mutate, re-enter, move or destroy this connection until feed() returns.
 // The context is borrowed for the lifetime of the connection. nullptr disables
 // its observer with no input retention, extra allocation or framing work.
-using http2_frame_observer_type = void (*)(void*, const http2_frame_metadata&) noexcept;
-using http2_header_observer_type = void (*)(void*, const http2_header_metadata&) noexcept;
+using http2_frame_observer = void (*)(void*, const http2_frame_metadata&) noexcept;
+using http2_header_observer = void (*)(void*, const http2_header_metadata&) noexcept;
 
 }  // namespace ruvia

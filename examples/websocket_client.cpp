@@ -24,20 +24,25 @@ ruvia::task<void> exchange(ruvia::event_loop loop, ruvia::http_client_config con
     ruvia::http_client client(loop, config);
     std::exception_ptr failure;
     try {
-        auto peer = co_await client.ref().websocket("/features/ws").connect();
+        auto peer_result = co_await client.ref().websocket("/features/ws").connect();
+        if (!peer_result) {
+            const auto& err = peer_result.error();
+            throw ruvia::http_client_error(err.code(), err.message(), err.status(), err.connection_info(), err.request_written(), err.redirect_hops());
+        }
+        auto& peer = *peer_result;
         // The owning session and each received payload stay on this owner loop.
         co_await peer.text("hello", {}, {.timeout_ = std::chrono::seconds(5)});
         auto text = co_await peer.read({.timeout_ = std::chrono::seconds(5)});
-        if (!text || !text->text() || text->payload() != "hello") {
+        if (!text || !text->is_text() || text->text() != "hello") {
             throw std::runtime_error("unexpected text echo");
         }
-        std::cout << "text=" << text->payload() << '\n';
+        std::cout << "text=" << text->text() << '\n';
         co_await peer.binary(std::as_bytes(std::span(std::string_view("\0\1\2", 3))));
         auto binary = co_await peer.read();
-        if (!binary || !binary->binary() || binary->payload() != std::string_view("\0\1\2", 3)) {
+        if (!binary || !binary->is_binary() || binary->text() != std::string_view("\0\1\2", 3)) {
             throw std::runtime_error("unexpected binary echo");
         }
-        std::cout << "binary bytes=" << binary->payload().size() << '\n';
+        std::cout << "binary bytes=" << binary->bytes().size() << '\n';
         // Control frames are handled by the client driver. close() claims only
         // the write lane: a read still pending here would end with nullopt.
         co_await peer.ping("alive");

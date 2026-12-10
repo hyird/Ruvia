@@ -155,11 +155,14 @@ namespace detail {
 
 // The cursor never writes ahead of what it has read. An overlapping
 // destination can start at or before the beginning of the source.
-[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes_forward(std::string_view input, char* output, url_decode_mode mode) noexcept {
+[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes_forward(std::string_view input, std::span<char> output, url_decode_mode mode) noexcept {
+    if (!std::is_constant_evaluated() && !input.empty() && static_cast<const void*>(output.data()) != static_cast<const void*>(input.data()) && detail::address_within_range(output.data(), input.data(), input.size())) {
+        return std::nullopt;
+    }
     std::size_t size = 0;
     while (!input.empty()) {
         const auto byte = consume_url_decoded_byte(input, mode);
-        if (!byte) {
+        if (!byte || size >= output.size()) {
             return std::nullopt;
         }
         output[size++] = *byte;
@@ -169,9 +172,11 @@ namespace detail {
 
 }  // namespace detail
 
-// Decodes into a disjoint buffer of at least input.size() bytes. Returns the
-// decoded size, or no value when the mode rejects the input.
-[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes(std::string_view input, char* output, url_decode_mode mode) noexcept {
+// Decodes into `output` (which may start at or before `input` for in-place
+// decoding, or after `input`; starting strictly inside unread `input` is
+// rejected). Returns the decoded size, or no value when `mode` rejects the
+// input or `output` cannot hold all decoded bytes.
+[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes(std::string_view input, std::span<char> output, url_decode_mode mode) noexcept {
     return detail::decode_url_bytes_forward(input, output, mode);
 }
 

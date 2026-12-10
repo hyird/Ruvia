@@ -27,7 +27,7 @@
 namespace ruvia::examples::orm_columns_example {
 using namespace ruvia;
 
-RUVIA_DB_ENTITY(line_item, "orm_column_line_item", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(quantity, std::int64_t), RUVIA_DB_COLUMN(unit_price, std::int64_t), RUVIA_DB_COLUMN(total, std::int64_t, db_column_options{.generated_type_ = db_generated_type::stored}))
+RUVIA_DB_ENTITY(line_item, "orm_column_line_item", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(quantity, std::int64_t), RUVIA_DB_COLUMN(unit_price, std::int64_t), RUVIA_DB_COLUMN(total, std::int64_t, db_column_options{.generated_type_ = db_generated_type::stored}));
 
 void require(bool condition, std::string_view message) {
     if (!condition) {
@@ -41,60 +41,67 @@ auto migrations() {
     return schema.compile("orm_columns_001");
 }
 
+task<void> run_cancelled_transaction(db_executor session, stop_token stop, bool& cancelled) {
+    cancelled = co_await session.in_transaction([stop = std::move(stop)](db_transaction& transaction) -> task<bool> {
+        bool op_cancelled = false;
+        try {
+            (void)co_await transaction.with_options({.timeout_ = std::chrono::seconds(5), .stop_token_ = stop}).query("SELECT pg_sleep(3)");
+        } catch (const db_error& error) {
+            op_cancelled = error.code() == backend_error_code::cancelled;
+        }
+        co_return op_cancelled && !transaction.active();
+    });
+}
+
 task<void> verify_operation_options(db_client& db) {
-    const auto session = db.db();
+    const auto session = db.executor();
     {
-        auto transaction = co_await session.begin_transaction();
-        stop_source stopped;
-        stopped.request_stop();
-        bool cancelled = false;
-        try {
-            (void)co_await transaction.with_options({.stop_token_ = stopped.token()}).repository<line_item>().find_and_count();
-        } catch (const db_error& error) {
-            cancelled = error.code() == backend_error_code::cancelled;
-        }
-        require(cancelled && transaction.active(), "pre-cancelled ORM operation consumed the transaction");
-        const auto rows = co_await transaction.with_options({.timeout_ = std::chrono::seconds(1)}).repository<line_item>().find();
-        (void)rows;
-        co_await transaction.savepoint("bounded", {.timeout_ = std::chrono::seconds(1)});
-        co_await transaction.rollback_to_savepoint("bounded", {.timeout_ = std::chrono::seconds(1)});
-        co_await transaction.release_savepoint("bounded", {.timeout_ = std::chrono::seconds(1)});
-        co_await transaction.commit({.timeout_ = std::chrono::seconds(1)});
-    }
-    {
-        auto transaction = co_await session.with_options({.timeout_ = std::chrono::milliseconds(200)}).begin_transaction();
-        bool timed_out = false;
-        try {
-            (void)co_await transaction.with_options({.timeout_ = std::chrono::milliseconds(100)}).with_options({.timeout_ = std::chrono::seconds(5)}).query("SELECT pg_sleep(3)");
-        } catch (const db_error& error) {
-            timed_out = error.code() == backend_error_code::timeout;
-        }
-        require(timed_out && !transaction.active(), "transaction options relaxed the inherited operation budget");
-    }
-    {
-        auto transaction = co_await session.begin_transaction();
-        stop_source stop;
-        bool cancelled = false;
-        task_scope pending(db.worker());
-        const auto query = [&]() -> task<void> {
+        co_await session.in_transaction([](db_transaction& transaction) -> task<void> {
+            stop_source stopped;
+            stopped.request_stop();
+            bool cancelled = false;
             try {
-                (void)co_await transaction.with_options({.timeout_ = std::chrono::seconds(5), .stop_token_ = stop.token()}).query("SELECT pg_sleep(3)");
+                (void)co_await transaction.with_options({.stop_token_ = stopped.token()}).repository<line_item>().find_and_count();
             } catch (const db_error& error) {
                 cancelled = error.code() == backend_error_code::cancelled;
             }
-        };
-        pending.spawn(query());
+            require(cancelled && transaction.active(), "pre-cancelled ORM operation consumed the transaction");
+            const auto rows = co_await transaction.with_options({.timeout_ = std::chrono::seconds(1)}).repository<line_item>().find();
+            (void)rows;
+            co_await transaction.savepoint("bounded", {.timeout_ = std::chrono::seconds(1)});
+            co_await transaction.rollback_to_savepoint("bounded", {.timeout_ = std::chrono::seconds(1)});
+            co_await transaction.release_savepoint("bounded", {.timeout_ = std::chrono::seconds(1)});
+            co_await transaction.commit({.timeout_ = std::chrono::seconds(1)});
+        });
+    }
+    {
+        const bool timed_out = co_await session.with_options({.timeout_ = std::chrono::milliseconds(200)}).in_transaction([](db_transaction& transaction) -> task<bool> {
+            bool op_timed_out = false;
+            try {
+                (void)co_await transaction.with_options({.timeout_ = std::chrono::milliseconds(100)}).with_options({.timeout_ = std::chrono::seconds(5)}).query("SELECT pg_sleep(3)");
+            } catch (const db_error& error) {
+                op_timed_out = error.code() == backend_error_code::timeout;
+            }
+            co_return op_timed_out && !transaction.active();
+        });
+        require(timed_out, "transaction options relaxed the inherited operation budget");
+    }
+    {
+        stop_source stop;
+        bool cancelled = false;
+        task_scope pending(db.worker());
+        pending.spawn(run_cancelled_transaction(session, stop.token(), cancelled));
         (void)co_await sleep_for(db.worker(), std::chrono::milliseconds(50));
         stop.request_stop();
         co_await pending.join();
-        require(cancelled && !transaction.active(), "inflight transaction cancellation did not retire its lease");
+        require(cancelled, "inflight transaction cancellation did not retire its lease");
     }
     const auto reusable = co_await session.query("SELECT 1 AS ready");
     require(reusable.size() == 1, "retired transaction prevented the next connection from being used");
 }
 
 task<void> demonstrate(db_client& db, db_client& concurrent) {
-    auto session = db.db();
+    auto session = db.executor();
     auto items = session.repository<line_item>();
     line_item input;
     input.set<"id">(1);
@@ -102,42 +109,46 @@ task<void> demonstrate(db_client& db, db_client& concurrent) {
     input.set<"unit_price">(7);
     // Even explicitly supplied computed values are excluded from writes.
     input.set<"total">(-1);
-    co_await items.delete_by(line_item::column<"id">() == 1);
-    co_await items.insert(input);
+    (void)co_await items.delete_by(line_item::column<"id">() == 1);
+    require((co_await items.insert(input)).affected_rows() == 1, "INSERT affected row count differs");
     const auto inserted = co_await items.find_first({.where_ = line_item::column<"id">() == 1});
     require(inserted && inserted->get<"total">() == 21, "computed INSERT value differs");
 
     line_item changes;
     changes.set<"quantity">(4);
     changes.set<"total">(-2);
-    co_await items.update(line_item::column<"id">() == 1, changes);
+    require((co_await items.update(line_item::column<"id">() == 1, changes)).affected_rows() == 1, "UPDATE affected row count differs");
     const auto updated = co_await items.find_first({.where_ = line_item::column<"id">() == 1});
     require(updated && updated->get<"total">() == 28, "computed UPDATE value differs");
     input.set<"quantity">(5);
-    co_await items.upsert(input);
+    require((co_await items.upsert(input, "id")).affected_rows() == 1, "UPSERT affected row count differs");
     const auto retained = co_await items.find_first({.where_ = line_item::column<"id">() == 1});
     require(retained && retained->get<"total">() == 35, "computed UPSERT value differs");
 
-    auto snapshot = co_await session.begin_transaction({.isolation_ = db_transaction_isolation::repeatable_read, .access_mode_ = db_transaction_access_mode::read_only});
-    auto snapshot_items = snapshot.repository<line_item>();
-    const auto before = co_await snapshot_items.find_first({.where_ = line_item::column<"id">() == 1});
-    changes.set<"quantity">(6);
-    co_await concurrent.db().repository<line_item>().update(line_item::column<"id">() == 1, changes);
-    const auto after = co_await snapshot_items.find_first({.where_ = line_item::column<"id">() == 1});
-    require(before && after && before->get<"total">() == 35 && after->get<"total">() == 35, "repeatable-read snapshot changed after another connection committed");
+    co_await session.in_transaction([concurrent_db = concurrent.executor()](db_transaction& snapshot) -> task<void> {
+        auto snapshot_items = snapshot.repository<line_item>();
+        const auto before = co_await snapshot_items.find_first({.where_ = line_item::column<"id">() == 1});
+        line_item concurrent_changes;
+        concurrent_changes.set<"quantity">(6);
+        require((co_await concurrent_db.repository<line_item>().update(line_item::column<"id">() == 1, concurrent_changes)).affected_rows() == 1, "concurrent UPDATE affected row count differs");
+        const auto after = co_await snapshot_items.find_first({.where_ = line_item::column<"id">() == 1});
+        require(before && after && before->get<"total">() == 35 && after->get<"total">() == 35, "repeatable-read snapshot changed after another connection committed");
 
-    bool rejected = false;
-    try {
-        co_await snapshot_items.update(line_item::column<"id">() == 1, changes);
-    } catch (const db_error& error) {
-        rejected = error.code() == backend_error_code::command_failed;
-    }
-    require(rejected, "read-only transaction accepted a write");
+        bool rejected = false;
+        try {
+            (void)co_await snapshot_items.update(line_item::column<"id">() == 1, concurrent_changes);
+        } catch (const db_error& error) {
+            rejected = error.code() == backend_error_code::command_failed;
+        }
+        require(rejected, "read-only transaction accepted a write");
+    }, {.isolation_ = db_transaction_isolation::repeatable_read, .access_mode_ = db_transaction_access_mode::read_only});
     // Failed transactions are retired by the backend. A new transaction must
     // retain the server defaults, without inheriting read-only access.
-    auto writable = co_await session.begin_transaction();
-    co_await writable.repository<line_item>().update(line_item::column<"id">() == 1, changes);
-    co_await writable.commit();
+    co_await session.in_transaction([](db_transaction& writable) -> task<void> {
+        line_item writable_changes;
+        writable_changes.set<"quantity">(6);
+        require((co_await writable.repository<line_item>().update(line_item::column<"id">() == 1, writable_changes)).affected_rows() == 1, "writable UPDATE affected row count differs");
+    });
     const auto current = co_await items.find_first({.where_ = line_item::column<"id">() == 1});
     require(current && current->get<"total">() == 42, "default transaction failed to write");
     require(retained->get<"total">() == 35, "later operation changed retained entity data");

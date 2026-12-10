@@ -17,14 +17,22 @@ class operation_scope;
 namespace detail {
 
 template <typename member_type>
-struct capability_owner;
+struct capability_owner_traits;
 
 template <typename owner_type>
-struct capability_owner<void (owner_type::*)() noexcept> final {
+struct capability_owner_traits<void (owner_type::*)() noexcept> final {
     using type = owner_type;
 };
 
 }  // namespace detail
+
+template <typename member_type>
+concept capability_expire_member = requires {
+    typename detail::capability_owner_traits<member_type>::type;
+};
+
+template <capability_expire_member member_type>
+using capability_member_owner = typename detail::capability_owner_traits<member_type>::type;
 
 // Worker-affine lifetime arena for the cold task frames and borrowed
 // capabilities of one owner (a request, a client, a session). Not a
@@ -38,12 +46,15 @@ struct capability_owner<void (owner_type::*)() noexcept> final {
 // - close_and_join(): seal(), then waits for started operations, their leases
 //   and capability cleanup to retire, including when invoked reentrantly by a
 //   cleanup callback. Single-use.
-// bind_worker pins the scope to one worker: starting, joining, or attaching to
-// a closed scope on another thread throws std::logic_error; unrecoverable
-// destructor or completion violations on another thread terminate.
+// The scope borrows its worker_ref, which must outlive it: starting, joining,
+// registering a capability, or attaching on another thread throws
+// std::logic_error; unrecoverable non-empty teardown or completion violations
+// on another thread terminate.
 class operation_scope final {
 public:
-    operation_scope() noexcept = default;
+    explicit operation_scope(const worker_ref& worker RUVIA_LIFETIMEBOUND);
+    operation_scope(worker_ref&&) = delete;
+    operation_scope(const worker_ref&&) = delete;
     ~operation_scope() {
         close_scope(true);
     }
@@ -55,6 +66,7 @@ public:
 
     class join_operation final {
     public:
+        ~join_operation();
         join_operation(const join_operation&) = delete;
         join_operation& operator=(const join_operation&) = delete;
         join_operation(join_operation&& other) noexcept;
@@ -63,7 +75,7 @@ public:
 
         [[nodiscard]] bool await_ready();
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) noexcept;
-        void await_resume() const noexcept {}
+        void await_resume() noexcept;
 
     private:
         friend class operation_scope;
@@ -73,6 +85,7 @@ public:
 
         operation_scope* scope_;
         bool started_{false};
+        bool suspended_{false};
     };
 
     void close() noexcept;
@@ -85,42 +98,45 @@ public:
     [[nodiscard]] bool has_pending_operations() const noexcept {
         return head_ != nullptr;
     }
-    // Borrows the worker_ref, which must outlive this scope (the same rule
-    // as task_scope). Bind once, before any operation is registered.
-    void bind_worker(const worker_ref& worker) &;
-    void bind_worker(const worker_ref&) && = delete;
-    void bind_worker(worker_ref&&) = delete;
-    void bind_worker(const worker_ref&&) = delete;
 
     // Ties a cold 8-byte task to this scope: close()/seal() discard its cold
     // frame before capability teardown while keeping the handle pointer-sized.
     template <typename t_type>
     [[nodiscard]] task<t_type> attach(task<t_type> task_value) & RUVIA_LIFETIMEBOUND {
-        if (task_value.header_ == nullptr) [[unlikely]] {
+        check_worker();
+        if (task_value.raw_ == 0) [[unlikely]] {
             throw std::logic_error("cannot attach an empty ruvia::task");
         }
-        task_value.header_->bind_scope(*this);
+        if (task_value.is_scoped() || task_value.control().started()) [[unlikely]] {
+            throw std::logic_error("scoped operation registration is already bound");
+        }
+        if (auto* node = attach_cold_frame(task_value.unscoped_coroutine_address())) {
+            task_value.set_scoped_node(node);
+        } else {
+            task_value.set_expired();
+        }
         return task_value;
     }
     template <typename t_type>
     task<t_type> attach(task<t_type>) && = delete;
 
 private:
-    friend class detail::task_frame_header;
+    friend class detail::scoped_task_node;
     friend class capability_link;
     struct drain_guard;
     void check_worker() const;
     [[nodiscard]] bool on_bound_worker() const noexcept;
+    [[nodiscard]] detail::scoped_task_node* attach_cold_frame(void* coroutine_address);
     void close_scope(bool destroying) noexcept;
     void expire_for_join() noexcept;
     void expire_capabilities() noexcept;
     void finish_retirement_if_idle() noexcept;
-    void link(detail::task_frame_header& operation, detail::task_frame_header* previous = nullptr) noexcept;
-    void unlink(detail::task_frame_header& operation) noexcept;
+    void link(detail::scoped_task_node& operation, detail::scoped_task_node* previous = nullptr) noexcept;
+    void unlink(detail::scoped_task_node& operation) noexcept;
 
-    detail::task_frame_header* head_{nullptr};
+    detail::scoped_task_node* head_{nullptr};
     capability_link* capability_head_{nullptr};
-    const worker_ref* worker_{nullptr};
+    const worker_ref& worker_;
     std::coroutine_handle<> join_continuation_{};
     bool active_{true};
     bool join_started_{false};
@@ -131,7 +147,7 @@ private:
 class capability_link final {
 public:
     capability_link() noexcept = default;
-    capability_link(operation_scope& scope RUVIA_LIFETIMEBOUND, void* target RUVIA_LIFETIMEBOUND, void (*cleanup)(void*) noexcept) noexcept;
+    capability_link(operation_scope& scope RUVIA_LIFETIMEBOUND, void* target RUVIA_LIFETIMEBOUND, void (*cleanup)(void*) noexcept);
     capability_link(const capability_link& other, void* target RUVIA_LIFETIMEBOUND) noexcept;
     capability_link(capability_link&& other, void* target RUVIA_LIFETIMEBOUND) noexcept;
     ~capability_link();
@@ -144,7 +160,8 @@ public:
     void require_active() const;
     [[nodiscard]] operation_scope& scope() const& RUVIA_LIFETIMEBOUND;
     operation_scope& scope() const&& = delete;
-    void bind(operation_scope& scope, void* target, void (*cleanup)(void*) noexcept);
+    void bind(operation_scope& scope RUVIA_LIFETIME_CAPTURE_BY_THIS, void* target RUVIA_LIFETIME_CAPTURE_BY_THIS, void (*cleanup)(void*) noexcept) &;
+    void bind(operation_scope&, void*, void (*)(void*) noexcept) && = delete;
 
 private:
     friend class operation_scope;
@@ -167,21 +184,23 @@ private:
 // copy/move is forbidden. Declare it after the payload so destruction unlinks
 // before payload teardown.
 template <auto expire_member>
+    requires capability_expire_member<decltype(expire_member)>
 class capability_registration final {
 public:
-    using owner_type = typename detail::capability_owner<decltype(expire_member)>::type;
+    using owner_type = capability_member_owner<decltype(expire_member)>;
 
     capability_registration() noexcept = default;
-    capability_registration(operation_scope& scope RUVIA_LIFETIMEBOUND, owner_type& owner RUVIA_LIFETIMEBOUND) noexcept :
+    capability_registration(operation_scope& scope RUVIA_LIFETIMEBOUND, owner_type& owner RUVIA_LIFETIMEBOUND) :
         link_(scope, std::addressof(owner), &expire_owner) {}
     capability_registration(const capability_registration& other, owner_type& rebound RUVIA_LIFETIMEBOUND) noexcept :
         link_(other.link_, std::addressof(rebound)) {}
     capability_registration(capability_registration&& other, owner_type& rebound RUVIA_LIFETIMEBOUND) noexcept :
         link_(std::move(other.link_), std::addressof(rebound)) {}
 
-    void bind(operation_scope& scope, owner_type& owner) {
+    void bind(operation_scope& scope RUVIA_LIFETIME_CAPTURE_BY_THIS, owner_type& owner RUVIA_LIFETIME_CAPTURE_BY_THIS) & {
         link_.bind(scope, std::addressof(owner), &expire_owner);
     }
+    void bind(operation_scope&, owner_type&) && = delete;
     // Throws std::logic_error once the scope has expired this capability.
     void require_active() const {
         link_.require_active();

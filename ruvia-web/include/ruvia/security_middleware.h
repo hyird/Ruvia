@@ -1,52 +1,111 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
 #include "ruvia/task.h"
 
 namespace ruvia {
 
+class context;
+class upgraded_context;
+
 struct csrf_config final {
     std::string cookie_name_{"XSRF-TOKEN"};
-    // 必须为脚本主动提交 token 的自定义字段；构造时拒绝 CORS-safelisted、
-    // 浏览器保留及已知自动生成/代理字段（名称不区分大小写）。
-    // 部署方还须保证代理不注入所选字段，且仅向可信 origin 授予携带凭据的
-    // CORS 权限。不能用 Accept、Origin、Host 等环境信息代替主动提交的 token。
+    // Must be a script-supplied custom request header field; construction rejects
+    // CORS-safelisted, forbidden browser, and ambient/proxy-injected names
+    // (case-insensitively).
     std::string header_name_{"X-XSRF-TOKEN"};
+    // Optional HMAC-SHA256 signing key (>= 32 bytes). When empty, an instance-local
+    // 32-byte CSPRNG key is generated immediately at construction.
+    std::string secret_{};
+    // Optional previous HMAC-SHA256 key accepted during secret rotation.
+    std::string previous_secret_{};
+    // Validity window of issued timestamped HMAC CSRF tokens.
+    std::chrono::seconds ttl_{std::chrono::hours(12)};
+    // Maximum allowed positive clock skew for token timestamps.
+    std::chrono::seconds max_clock_skew_{std::chrono::minutes(5)};
+    // Cookie SameSite attribute (Strict or Lax; None is rejected).
+    cookie_same_site same_site_{cookie_same_site::lax};
+    // Enables "__Host-" cookie prefix (with Secure, Path=/, no Domain) on HTTPS.
+    bool host_prefix_on_https_{true};
+    // Emits HttpOnly on the CSRF cookie. Defaults to false for JavaScript
+    // double-submit cookies; set true when server endpoints / templates supply
+    // the active token via try_csrf_token(c).
+    bool http_only_{false};
+    // Enforces Origin and Sec-Fetch-Site same-origin validation on unsafe methods.
+    bool verify_origin_{true};
+    // When true, unsafe requests carrying neither Origin nor Sec-Fetch-Site
+    // are rejected instead of falling back to token-only verification.
+    bool require_origin_or_fetch_site_{false};
+    // Explicit additional trusted origins ("https://app.example.com") allowed
+    // alongside exact same-origin requests.
+    std::vector<std::string> trusted_origins_{};
 };
 
-// Stateless CSRF protection using the double-submit-cookie pattern (no
-// server-side session store needed, so it works across SO_REUSEPORT workers).
-// A safe request (GET/HEAD/OPTIONS) without a token cookie is issued a fresh
-// one (readable by JavaScript so a SPA can echo it). An unsafe request must
-// repeat that cookie's value in the header; a missing or mismatched token is
-// rejected with 403. Register on a controller, group, or route that should
-// enforce browser XSRF checks. Cookie and header names default to "XSRF-TOKEN"
-// and "X-XSRF-TOKEN" and can be rebranded per app.
-// This relies on the browser's custom-request-header boundary. It does not
-// authenticate a user or protect an origin already trusted by credentialed CORS.
+// Stateless CSRF protection combining:
+//  - HMAC-SHA256 signed timestamped tokens (stateless across session creation
+//    and rotation);
+//  - Origin and Sec-Fetch-Site same-origin validation on unsafe methods;
+//  - Double-submit verification in constant time;
+//  - "__Host-" prefixed cookie with Secure, SameSite, and optional HttpOnly
+//    over HTTPS.
+// Rejection responds via c.respond_error(http_error_view{...}) with 403 and
+// short-circuits without throwing.
+// Copy-constructible with immutable configuration so value registration across
+// multiple workers shares one consistent key without ever leaving a moved-from
+// Fail-Open shell.
 class csrf_middleware final {
 public:
     csrf_middleware();
     explicit csrf_middleware(const csrf_config& config);
 
-    csrf_middleware(const csrf_middleware&) = delete;
+    csrf_middleware(const csrf_middleware&) = default;
     csrf_middleware& operator=(const csrf_middleware&) = delete;
-    csrf_middleware(csrf_middleware&&) = delete;
     csrf_middleware& operator=(csrf_middleware&&) = delete;
 
-    [[nodiscard]] task<void> invoke(context& c, next& next);
+    [[nodiscard]] task<void> invoke(context& c, next& next) const;
 
 private:
-    [[nodiscard]] static const csrf_config& validate(const csrf_config& source);
+    struct parsed_origin final {
+        std::string scheme_;
+        std::string host_;
+        std::uint16_t port_{0};
+    };
 
-    std::string cookie_name_;
-    std::string header_name_;
+    [[nodiscard]] static const csrf_config& validate(const csrf_config& source);
+    [[nodiscard]] static std::string resolve_primary_secret(const csrf_config& source);
+    [[nodiscard]] static std::vector<parsed_origin> parse_trusted_origins(const csrf_config& source);
+
+    const std::string cookie_name_;
+    const std::string https_wire_cookie_name_;
+    const std::string header_name_;
+    const std::string secret_;
+    const std::string previous_secret_;
+    const std::chrono::seconds ttl_;
+    const std::chrono::seconds max_clock_skew_;
+    const cookie_same_site same_site_;
+    const bool host_prefix_on_https_;
+    const bool http_only_;
+    const bool verify_origin_;
+    const bool require_origin_or_fetch_site_;
+    const std::vector<parsed_origin> trusted_origins_;
 };
+
+// Returns the active CSRF token minted or verified for `c`, if csrf_middleware
+// ran on the request.
+[[nodiscard]] std::optional<std::string_view> try_csrf_token(const context& c RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] std::optional<std::string_view> try_csrf_token(const upgraded_context& c RUVIA_LIFETIMEBOUND) noexcept;
+std::optional<std::string_view> try_csrf_token(const context&&) = delete;
+std::optional<std::string_view> try_csrf_token(const upgraded_context&&) = delete;
 
 // Legacy browser XSS filters can introduce vulnerabilities in otherwise safe
 // pages. Modern policy either emits X-XSS-Protection: 0 to disable the obsolete
@@ -83,7 +142,9 @@ struct security_headers_config final {
 };
 
 // Registered app-wide with the defaults as `app().use<security_headers_middleware>()`,
-// or with an owning policy as `app().use<security_headers_middleware>(config)`.
+// with arguments as `app().use<security_headers_middleware>(config)`, or by value.
+// Copy-constructible with immutable members so moving/copying never empties CSP
+// or custom header strings into a silent Fail-Open state.
 class security_headers_middleware final {
 public:
     // A 404 is a response to an attacker-reachable URL like any other, so it
@@ -94,23 +155,24 @@ public:
     security_headers_middleware();
     explicit security_headers_middleware(const security_headers_config& config);
 
-    security_headers_middleware(const security_headers_middleware&) = delete;
+    security_headers_middleware(const security_headers_middleware&) = default;
     security_headers_middleware& operator=(const security_headers_middleware&) = delete;
-    security_headers_middleware(security_headers_middleware&&) = delete;
     security_headers_middleware& operator=(security_headers_middleware&&) = delete;
 
-    [[nodiscard]] task<void> invoke(context& context, next& next);
+    [[nodiscard]] task<void> invoke(context& context, next& next) const;
 
 private:
-    bool emit_content_type_options_{true};
-    bool emit_frame_options_{true};
-    bool emit_strict_transport_security_{true};
-    bool emit_disabled_xss_protection_{true};
-    bool replace_existing_{false};
-    std::string content_security_policy_;
-    std::string referrer_policy_;
-    std::string permissions_policy_;
-    std::vector<http_header> custom_headers_;
+    [[nodiscard]] static const security_headers_config& validate(const security_headers_config& source);
+
+    const bool emit_content_type_options_;
+    const bool emit_frame_options_;
+    const bool emit_strict_transport_security_;
+    const bool emit_disabled_xss_protection_;
+    const bool replace_existing_;
+    const std::string content_security_policy_;
+    const std::string referrer_policy_;
+    const std::string permissions_policy_;
+    const std::vector<http_header> custom_headers_;
 };
 
 }  // namespace ruvia

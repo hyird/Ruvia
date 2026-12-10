@@ -35,8 +35,10 @@ enum class http_content_type : std::uint8_t {
     application_json,  // application/json
 };
 
-struct http_response_header_options final {
-    http_response_header_mode mode_{http_response_header_mode::replace};
+struct http_content_range_spec final {
+    http_content_length offset_{0};
+    http_content_length length_{0};
+    http_content_length total_{0};
 };
 
 namespace detail {
@@ -126,17 +128,16 @@ public:
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const&& = delete;
     // Copies caller bytes, or uses a library constant with the same content.
     // Inputs may borrow current header storage. Refresh views after mutation.
-    void header(std::string_view key, std::string_view value);
-    void header(std::string_view key, std::string_view value, http_response_header_options options);
+    void header(std::string_view key, std::string_view value, http_response_header_mode mode = http_response_header_mode::replace);
     // Replaces Content-Type with a library constant.
     void content_type(http_content_type type);
     void remove_header(std::string_view key);
     // Replace cookies with the same name, Domain/Path scope, and Partitioned
     // state; partitioned and unpartitioned cookies may coexist.
     void set_cookie(const set_cookie_plan& plan);
-    void allow_methods(std::uint32_t method_mask, std::span<const std::string_view> extension_methods = {});
-    void content_range(http_content_length offset, http_content_length length, http_content_length size);
-    void content_range_unsatisfied(http_content_length size);
+    void allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods = {});
+    void content_range(http_content_range_spec range);
+    void content_range_unsatisfied(http_content_length total);
     void add_vary_token(std::string_view token);
     void reserve(std::size_t count);
     void transfer_from(const http_response_headers& source, http_response_header_transfer mode);
@@ -198,7 +199,7 @@ private:
     [[nodiscard]] http_response_header& collapse_response_headers(http_response_header& retained, std::uint32_t known_bit) noexcept;
     bool remove_header_validated(std::string_view key, std::uint32_t known_bit) noexcept;
     bool remove_known_headers(std::uint32_t bits) noexcept;
-    void remove_headers_if(const void* context, bool (*matches)(const void*, std::string_view) noexcept) noexcept;
+    void remove_headers_if(void* context, bool (*matches)(void*, std::string_view) noexcept) noexcept;
     template <typename predicate_type>
     bool erase_headers_if(iterator first, predicate_type matches) noexcept;
     void upsert_set_cookie_header_validated(std::string_view value);

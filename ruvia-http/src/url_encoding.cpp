@@ -220,7 +220,7 @@ std::optional<std::string_view> decode_url_component(borrowed_text text, std::st
             if (first != 0 && input.data() != storage.data()) {
                 std::memmove(storage.data(), input.data(), first);
             }
-            const auto size = *detail::decode_url_bytes_forward(input.substr(first), storage.data() + first, mode);
+            const auto size = *decode_url_bytes(input.substr(first), std::span<char>(storage).subspan(first), mode);
             storage.resize(first + size);
             return std::string_view(storage);
         }
@@ -230,7 +230,7 @@ std::optional<std::string_view> decode_url_component(borrowed_text text, std::st
     auto& target = reuse_storage ? storage : staged;
     target.resize(input.size());
     input.copy(target.data(), first);
-    const auto size = decode_url_bytes(input.substr(first), target.data() + first, mode);
+    const auto size = decode_url_bytes(input.substr(first), std::span<char>(target).subspan(first), mode);
     if (!size) {
         if (reuse_storage) {
             storage.clear();

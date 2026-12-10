@@ -51,6 +51,25 @@ public:
     env();
     ~env();
 
+    // Captures an immutable hash snapshot of the current process environment.
+    // Call once during single-threaded startup; reads afterward never touch
+    // process-global environment APIs such as std::getenv().
+    [[nodiscard]] static env from_process();
+
+    // Builds an immutable snapshot merging real process environment variables
+    // with the .env file so process env > .env > caller defaults (unless
+    // options.existing_variables_ explicitly chooses override).
+    [[nodiscard]] static env load(dotenv_options options = {});
+    [[nodiscard]] static env load(const std::filesystem::path& path, dotenv_options options = {});
+
+    // Captures real process environment variables into this snapshot.
+    env& load_process(dotenv_existing_variable_policy policy = dotenv_existing_variable_policy::override) & RUVIA_LIFETIMEBOUND;
+    env& load_process(dotenv_existing_variable_policy = dotenv_existing_variable_policy::override) && = delete;
+
+    // Sets one explicit entry in the snapshot (replaces the immutable map).
+    env& set(std::string_view name, std::string_view value, dotenv_existing_variable_policy policy = dotenv_existing_variable_policy::override) & RUVIA_LIFETIMEBOUND;
+    env& set(std::string_view, std::string_view, dotenv_existing_variable_policy = dotenv_existing_variable_policy::override) && = delete;
+
     // Loads into this instance only, never into the process environment.
     // The default file is beside the executable. Successful loads may
     // invalidate get() views; malformed files leave the prior state intact.
@@ -61,8 +80,8 @@ public:
 
     env(const env&) = delete;
     env& operator=(const env&) = delete;
-    env(env&&) = delete;
-    env& operator=(env&&) = delete;
+    env(env&&) noexcept;
+    env& operator=(env&&) noexcept;
 
     [[nodiscard]] std::optional<std::string_view> get(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<std::string_view> get(std::string_view) const&& = delete;

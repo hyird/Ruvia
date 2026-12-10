@@ -14,8 +14,8 @@
 class decorate_response final {
 public:
     ruvia::task<void> invoke(ruvia::context& context_value, ruvia::next& next_value) {
-        // policy() fields cross response replacement and replace same-name handler fields.
-        context_value.policy().header("X-Before", "set");
+        // response_policy() fields cross response replacement and replace same-name handler fields.
+        context_value.response_policy().header("X-Before", "set");
         // next() is a single-shot continuation. Await it exactly once; do not
         // store it, detach it, or attempt to restart the downstream handler.
         co_await next_value();

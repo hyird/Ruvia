@@ -33,8 +33,11 @@ struct x509_store_st;
 
 namespace ruvia {
 
+struct client_tls_config_storage;
+
 namespace detail {
 [[nodiscard]] int tls_context_policy_index();
+struct tls_trust_store_access;
 }  // namespace detail
 
 // The protocol policy of every client and server TLS context. Startup only.
@@ -57,6 +60,8 @@ void count_tls_records(int writing, int version, int content_type, const void* b
 class native_tls_context_scope final {
 public:
     native_tls_context_scope(borrowed_text host, std::uint64_t record_limit);
+    native_tls_context_scope(borrowed_text host, const client_tls_config_storage& tls_config RUVIA_LIFETIMEBOUND);
+    native_tls_context_scope(borrowed_text, const client_tls_config_storage&&) = delete;
     ~native_tls_context_scope();
     native_tls_context_scope(const native_tls_context_scope&) = delete;
     native_tls_context_scope& operator=(const native_tls_context_scope&) = delete;
@@ -68,6 +73,7 @@ private:
     static thread_local native_tls_context_scope* current_;
     std::string_view host_;
     std::uint64_t record_limit_;
+    const client_tls_config_storage* tls_config_{nullptr};
     native_tls_context_scope* previous_;
     std::exception_ptr failure_;
 };
@@ -123,6 +129,7 @@ public:
     void install(ssl_ctx_st& context) const noexcept;
 
 private:
+    friend struct detail::tls_trust_store_access;
     struct store_deleter final {
         void operator()(x509_store_st* store) const noexcept;
     };
@@ -132,21 +139,22 @@ private:
     std::unique_ptr<x509_store_st, store_deleter> store_;
 };
 
-using tls_file_name = std::u8string;
+using tls_file_name = std::string;
 
 [[nodiscard]] inline tls_file_name make_tls_file_name(const std::filesystem::path& file) {
     if (file.empty()) {
         throw std::invalid_argument("TLS file paths must not be empty");
     }
-    auto name = file.u8string();
-    if (name.find(u8'\0') != tls_file_name::npos) {
+    const auto u8 = file.u8string();
+    tls_file_name name(u8.begin(), u8.end());
+    if (name.find('\0') != tls_file_name::npos) {
         throw std::invalid_argument("TLS file paths must not contain NUL bytes");
     }
     return name;
 }
 
 [[nodiscard]] inline const char* tls_file_name_c_str(const tls_file_name& name RUVIA_LIFETIMEBOUND) noexcept {
-    return reinterpret_cast<const char*>(name.c_str());
+    return name.c_str();
 }
 const char* tls_file_name_c_str(tls_file_name&&) = delete;
 
@@ -160,10 +168,6 @@ struct tls_identity_files final {
         .certificate_chain_file_ = make_tls_file_name(identity.certificate_chain_file_),
         .private_key_file_ = make_tls_file_name(identity.private_key_file_),
     };
-}
-
-[[nodiscard]] inline tls_identity_files copy_tls_identity_files(const tls_identity_files& files) {
-    return files;
 }
 
 [[nodiscard]] inline tls_certificate load_tls_certificate(const tls_identity_files& files, std::string_view private_key_password) {
@@ -233,15 +237,15 @@ struct client_tls_config_storage final {
     client_tls_config_storage(client_tls_config_storage&&) noexcept = default;
     client_tls_config_storage& operator=(client_tls_config_storage&&) noexcept = default;
 
-    [[nodiscard]] std::string_view tls_host(std::string_view configured_host RUVIA_LIFETIMEBOUND) const& noexcept RUVIA_LIFETIMEBOUND {
-        return server_name_.has_value() ? std::string_view(*server_name_) : configured_host;
+    [[nodiscard]] std::string_view tls_host(borrowed_text configured_host RUVIA_LIFETIMEBOUND) const& noexcept RUVIA_LIFETIMEBOUND {
+        return server_name_.has_value() ? std::string_view(*server_name_) : configured_host.view();
     }
-    std::string_view tls_host(std::string_view) const&& = delete;
-
-    template <detail::http_temporary_owning_char_string host_type>
-    std::string_view tls_host(host_type&&) const& = delete;
+    std::string_view tls_host(borrowed_text) const&& = delete;
 
     [[nodiscard]] bool requires_filesystem_io() const noexcept;
+    [[nodiscard]] std::uint64_t tls_profile_id() const noexcept {
+        return profile_id_;
+    }
 
     client_tls_mode mode_;
     tls_version minimum_version_;
@@ -252,6 +256,7 @@ struct client_tls_config_storage final {
     std::optional<std::string> server_name_;
     std::optional<tls_trust_store> trust_store_;
     std::optional<tls_certificate> certificate_;
+    std::uint64_t profile_id_{0};
 
 private:
     friend task<client_tls_config_storage> prepare_client_tls_config(worker_ref worker, client_tls_config_storage config, operation_options options);

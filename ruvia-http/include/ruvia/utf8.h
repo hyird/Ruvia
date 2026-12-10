@@ -22,10 +22,6 @@ struct utf8_sequence final {
 // (< 0x80) returns {1, true}; multi-byte sequences reject overlong forms
 // (C0/C1, E0 80-9F, F0 80-8F), UTF-16 surrogate code points (ED A0-BF), values
 // above U+10FFFF (F4 90-.., F5+), and stray or truncated continuation bytes.
-// The single owner of UTF-8 well-formedness: WebSocket text and close reasons,
-// SSE fields, JSON parsing (rejects), JSON writing (one U+FFFD per maximal
-// subpart), compile-time model wire names, JWT names and MariaDB identifier
-// character counts.
 [[nodiscard]] constexpr utf8_sequence scan_utf8_sequence(std::string_view input, std::size_t i) noexcept {
     const auto lead = static_cast<unsigned char>(input[i]);
     if (lead < 0x80) {
@@ -99,7 +95,7 @@ namespace detail {
 }
 
 // Counts Unicode scalar values (each ill-formed maximal subpart counts as one
-// U+FFFD replacement scalar value, matching append_json_string).
+// U+FFFD replacement scalar value under Unicode 3.9 D93b).
 [[nodiscard]] constexpr std::size_t utf8_codepoint_count(std::string_view value) noexcept {
     std::size_t count = 0;
     for (std::size_t i = 0; i < value.size();) {

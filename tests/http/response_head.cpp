@@ -40,13 +40,12 @@ using ruvia::http1_request_connection_plan;
 using ruvia::http1_response_head_plan;
 using ruvia::http_known_method;
 using ruvia::http_response;
-using ruvia::http_response_header_options;
 using ruvia::plan_http1_buffered_response_head;
 using ruvia::plan_http1_response_stream_head;
 using ruvia::plan_http_response_body;
 
 ruvia::http1_request_connection_plan connection_plan_for(ruvia::http_protocol_version protocol_version) {
-    return ruvia::plan_http1_request_connection(protocol_version, false, false);
+    return ruvia::plan_http1_request_connection(protocol_version);
 }
 
 std::string emit_head(http_response& response, const http1_response_head_plan& plan, std::optional<std::time_t> generated_date = std::nullopt) {
@@ -264,7 +263,7 @@ TEST(Ruvia, http1_buffered_response_head_plan_owns_request_version_and_length) {
     const auto emit_for = [&](std::string_view request) {
         http_response response;
         response.body("hello");
-        const auto connection_plan = parse_http1_request_message(request).state_.take_connection_plan();
+        const auto connection_plan = parse_http1_request_message(request).state_.take_parsed_request().connection_plan_;
         if (connection_plan.protocol_version() == ruvia::http_protocol_version::http10) {
             response.header("Connection", "keep-alive");
         }
@@ -338,7 +337,7 @@ TEST(Ruvia, http1_response_head_upgrade_connection_fields_round_trip) {
             response.header("cOnNeCtIoN", "keep-alive, UpGrAdE");
         } else {
             response.header("Connection", combination == 1 ? "keep-alive" : "UpGrAdE");
-            response.header("cOnNeCtIoN", combination == 1 ? "UpGrAdE" : "keep-alive", http_response_header_options{.mode_ = ruvia::http_response_header_mode::append});
+            response.header("cOnNeCtIoN", combination == 1 ? "UpGrAdE" : "keep-alive", ruvia::http_response_header_mode::append);
         }
         const auto head = emit_buffered_head(response);
         EXPECT_TRUE(head.find("UpGrAdE") != std::string_view::npos);
@@ -382,7 +381,7 @@ TEST(Ruvia, http1_partial_response_round_trips_digest_trailers_separately_from_h
     http_response response;
     response.status(ruvia::http_status::partial_content);
     response.header("Content-Type", "application/json");
-    response.content_range(10, content.size(), 19);
+    response.content_range({.offset_ = 10, .length_ = content.size(), .total_ = 19});
     response.header("Content-Digest", content_sha512);
     response.header("Trailer", declaration);
     std::string wire = emit_chunked_stream_head(response);
@@ -409,12 +408,12 @@ TEST(Ruvia, http1_partial_response_round_trips_digest_trailers_separately_from_h
     const auto body = decoder.decode(available, {});
     const auto* output = body.get_if<ruvia::decode_output>();
     ASSERT_NE(output, nullptr);
-    EXPECT_EQ(output->bytes(), content);
+    EXPECT_EQ(output->text(), content);
     available.remove_prefix(body.consumed_bytes());
     const auto end = decoder.decode(available, {});
     const auto* terminal = end.get_if<ruvia::http1_body_trailers>();
     ASSERT_NE(terminal, nullptr);
-    const auto fields = terminal->fields();
+    const auto& fields = terminal->fields();
     ASSERT_EQ(fields.size(), 2U);
     EXPECT_EQ(fields[0].name(), "repr-digest");
     EXPECT_EQ(fields[0].value(), repr_sha256);
@@ -430,7 +429,7 @@ TEST(Ruvia, http1_content_range_reports_full_length_above_four_gibibytes) {
     http_response partial;
     partial.status(ruvia::http_status::partial_content);
     partial.body("xy");
-    partial.content_range(representation_size - 2, 2, representation_size);
+    partial.content_range({.offset_ = representation_size - 2, .length_ = 2, .total_ = representation_size});
 
     const auto partial_wire = emit_buffered_head(partial);
     EXPECT_TRUE(partial_wire.starts_with("HTTP/1.1 206 "));
@@ -620,7 +619,7 @@ TEST(Ruvia, http1_response_head_counts_generated_fields_in_the_wire_limit) {
                 response.header("Date", "Sun, 06 Nov 1994 08:49:37 GMT");
             }
             for (std::size_t i = 0; i < ruvia::max_http_header_fields - 2; ++i) {
-                response.header("X-Test", "x", {.mode_ = ruvia::http_response_header_mode::append});
+                response.header("X-Test", "x", ruvia::http_response_header_mode::append);
             }
             const auto connection = connection_plan_for(ruvia::http_protocol_version::http11);
             const auto plan = chunked
@@ -679,7 +678,7 @@ TEST(Ruvia, http1_response_head_rejects_transfer_encoding_other_than_chunked) {
 
         http_response committed;
         committed.header("Transfer-Encoding", coding);
-        EXPECT_FALSE(ruvia::commit_http1_final_response(committed, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, true, false)).has_value());
+        EXPECT_FALSE(ruvia::commit_http1_final_response(committed, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = true})).has_value());
         EXPECT_TRUE(!committed.header("Connection").has_value());
 
         for (const auto framing : {ruvia::http_response_stream_framing(ruvia::http1_framing_kind::chunked), ruvia::http_response_stream_framing(ruvia::http1_framing_kind::close_delimited), ruvia::http_response_stream_framing(ruvia::http_multiplexed_frames{})}) {
@@ -921,7 +920,7 @@ TEST(Ruvia, commit_http1_final_response_preserves_custom_connection_options_when
     response.status(ruvia::http_status::ok);
     response.header("X-Custom-Hop", "secret-hop");
     response.header("Connection", "keep-alive, X-Custom-Hop");
-    const auto committed = ruvia::commit_http1_final_response(response, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, true, false));
+    const auto committed = ruvia::commit_http1_final_response(response, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = true}));
     ASSERT_TRUE(committed.has_value());
     EXPECT_EQ(committed->close_policy(), ruvia::http1_close_policy::close_after_response);
     EXPECT_EQ(response.header("Connection").value_or(""), std::string_view("close, X-Custom-Hop"));
@@ -931,7 +930,7 @@ TEST(Ruvia, commit_http1_final_response_preserves_custom_connection_options_when
     upgrade_response.header("Upgrade", "example/1");
     upgrade_response.header("X-Hop-2", "v");
     upgrade_response.header("Connection", "X-Hop-2");
-    const auto upgrade_committed = ruvia::commit_http1_final_response(upgrade_response, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, true, false));
+    const auto upgrade_committed = ruvia::commit_http1_final_response(upgrade_response, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = true}));
     ASSERT_TRUE(upgrade_committed.has_value());
     EXPECT_EQ(upgrade_committed->close_policy(), ruvia::http1_close_policy::close_after_response);
     EXPECT_EQ(upgrade_response.header("Connection").value_or(""), std::string_view("close, Upgrade, X-Hop-2"));
@@ -939,7 +938,7 @@ TEST(Ruvia, commit_http1_final_response_preserves_custom_connection_options_when
     http_response large_response;
     const auto long_option = "X-" + std::string(300, 'a');
     large_response.header("Connection", "keep-alive, X-First, " + long_option + ", X-Last");
-    const auto large_committed = ruvia::commit_http1_final_response(large_response, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, true, false));
+    const auto large_committed = ruvia::commit_http1_final_response(large_response, ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = true}));
     ASSERT_TRUE(large_committed.has_value());
     EXPECT_EQ(large_response.header("Connection").value_or(""), "close, X-First, " + long_option + ", X-Last");
 }
@@ -1043,7 +1042,7 @@ TEST(Ruvia, http1_response_head_framing_is_an_exclusive_plan) {
     ruvia::http_response response;
     response.body("hello");
     const auto body_plan = ruvia::plan_http_response_body(ruvia::http_known_method::get, ruvia::http_status::ok);
-    const auto connection_plan = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto connection_plan = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11);
     const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
     const auto buffered = ruvia::plan_http1_buffered_response_head(write_plan, connection_plan);
     const auto chunked = ruvia::plan_http1_response_stream_head(body_plan, connection_plan, ruvia::http1_message_framing::chunked());
@@ -1161,7 +1160,7 @@ TEST(Ruvia, http1_request_publishes_digest_trailer_lines_in_received_order) {
     const auto body = decoder.decode(available, {});
     const auto* output = body.get_if<ruvia::decode_output>();
     ASSERT_NE(output, nullptr);
-    EXPECT_EQ(output->bytes(), "hello world");
+    EXPECT_EQ(output->text(), "hello world");
     available.remove_prefix(body.consumed_bytes());
 
     // Withhold the final LF: late metadata must not be published until the
@@ -1170,11 +1169,10 @@ TEST(Ruvia, http1_request_publishes_digest_trailer_lines_in_received_order) {
     ASSERT_TRUE(partial.holds<ruvia::decode_need_input>());
     available.remove_prefix(partial.consumed_bytes());
     const auto end = decoder.decode(available, {});
-    const auto* terminal = end.get_if<ruvia::http1_body_trailers>();
-    ASSERT_NE(terminal, nullptr);
+    ASSERT_TRUE(end.holds<ruvia::http1_body_trailers>());
     ruvia::http_request_trailers received;
-    ASSERT_EQ(received.append_received(terminal->fields()), ruvia::http_request_trailer_status::accepted);
-    const auto fields = received.fields();
+    ASSERT_EQ(received.append_received(decoder.extract_trailers()), ruvia::http_request_trailer_status::accepted);
+    const auto& fields = received.fields();
     ASSERT_EQ(fields.size(), 3U);
     EXPECT_EQ(fields[0].name(), "content-digest");
     EXPECT_EQ(fields[0].value(), sha512);
@@ -1221,7 +1219,7 @@ TEST(Ruvia, response_vary_token_ignores_surrounding_whitespace) {
 
 TEST(Ruvia, response_vary_membership_checks_wildcards_and_tokens_in_one_field_walk) {
     ruvia::http_response response;
-    const ruvia::http_response_header_options append{.mode_ = ruvia::http_response_header_mode::append};
+    const auto append = ruvia::http_response_header_mode::append;
     response.header("Vary", "Accept-Encoding, \"Origin, *\"");
     response.header("Vary", "Accept-Language, oRiGiN", append);
     response.add_vary_token("Origin");
@@ -1253,7 +1251,7 @@ TEST(Ruvia, response_vary_membership_checks_wildcards_and_tokens_in_one_field_wa
 }
 
 TEST(Ruvia, response_header_transfer_appends_disjoint_fields_with_their_rules) {
-    const ruvia::http_response_header_options append{.mode_ = ruvia::http_response_header_mode::append};
+    const auto append = ruvia::http_response_header_mode::append;
     for (const auto mode : {ruvia::http_response_header_transfer::merge, ruvia::http_response_header_transfer::assign, ruvia::http_response_header_transfer::apply}) {
         ruvia::http_response source_value;
         source_value.header("X-Source", "one");
@@ -1415,19 +1413,19 @@ TEST(Ruvia, response_public_cookie_and_metadata_capabilities) {
     EXPECT_EQ(response.headers().size(), std::size_t{1});
     EXPECT_TRUE(response.header("Set-Cookie").value_or("").find("second") != std::string_view::npos);
 
-    response.content_range(5, 3, 10);
+    response.content_range({.offset_ = 5, .length_ = 3, .total_ = 10});
     response.add_vary_token("Accept-Encoding");
     EXPECT_EQ(response.header("Content-Range").value_or(""), "bytes 5-7/10");
     EXPECT_EQ(response.header("Vary").value_or(""), "Accept-Encoding");
     for (const auto invalid : {std::numeric_limits<std::int64_t>::min(), std::int64_t{-1}}) {
         EXPECT_TRUE(ruvia::test::throws_on([&] {
-            response.content_range(invalid, 3, 10);
+            response.content_range({.offset_ = invalid, .length_ = 3, .total_ = 10});
         }));
         EXPECT_TRUE(ruvia::test::throws_on([&] {
-            response.content_range(5, invalid, 10);
+            response.content_range({.offset_ = 5, .length_ = invalid, .total_ = 10});
         }));
         EXPECT_TRUE(ruvia::test::throws_on([&] {
-            response.content_range(5, 3, invalid);
+            response.content_range({.offset_ = 5, .length_ = 3, .total_ = invalid});
         }));
         EXPECT_TRUE(ruvia::test::throws_on([&] {
             response.content_range_unsatisfied(invalid);
@@ -1447,7 +1445,7 @@ TEST(Ruvia, response_public_cookie_and_metadata_capabilities) {
     auto staged = response.headers().clone();
     staged.reserve(12);
     staged.allow_methods(ruvia::http_known_method_bit(ruvia::http_known_method::get));
-    staged.content_range(0, 4, 10);
+    staged.content_range({.offset_ = 0, .length_ = 4, .total_ = 10});
     staged.add_vary_token("Origin");
     EXPECT_EQ(staged.header("Allow").value_or(""), "GET");
     EXPECT_EQ(staged.header("Content-Range").value_or(""), "bytes 0-3/10");
@@ -1590,8 +1588,8 @@ TEST(Ruvia, response_cookie_partitioned_and_unpartitioned_storage_keys_are_disti
     response.set_cookie(ruvia::set_cookie_plan("session", "ordinary-first", ordinary));
     response.set_cookie(ruvia::set_cookie_plan("session", "partitioned-middle", partitioned));
     EXPECT_EQ(response.headers().size(), std::size_t{2});
-    response.header("Set-Cookie", "session=ordinary-final; Path=/; Secure", {.mode_ = ruvia::http_response_header_mode::append});
-    response.header("Set-Cookie", "session=partitioned-final; Path=/; Secure; Partitioned", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("Set-Cookie", "session=ordinary-final; Path=/; Secure", ruvia::http_response_header_mode::append);
+    response.header("Set-Cookie", "session=partitioned-final; Path=/; Secure; Partitioned", ruvia::http_response_header_mode::append);
 
     std::size_t partitioned_count = 0;
     std::size_t ordinary_count = 0;
@@ -1618,9 +1616,9 @@ TEST(Ruvia, response_appended_values_can_borrow_existing_header_storage) {
     ruvia::http_response response;
     response.header("X-Source", "borrowed");
     const auto value = *response.header("X-Source");
-    response.header("Link", std::string_view{}, {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("Link", std::string_view{}, ruvia::http_response_header_mode::append);
     for (std::size_t i = 0; i < 64; ++i) {
-        response.header("Link", value, {.mode_ = ruvia::http_response_header_mode::append});
+        response.header("Link", value, ruvia::http_response_header_mode::append);
     }
     EXPECT_EQ(response.headers().size(), std::size_t{66});
     std::size_t populated = 0;
@@ -2169,4 +2167,22 @@ TEST(Ruvia, http_header_owned_readers_accept_temporary_owners) {
     response.header("Cache-Control", "no-store");
     const auto moved = ruvia::parse_cache_control(std::move(response));
     EXPECT_TRUE(moved.no_store());
+}
+
+TEST(Ruvia, http_client_response_head_uses_contiguous_field_block) {
+    auto parsed = ruvia::test::parse_wire("GET",
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 4\r\n"
+        "X-Long: " +
+            std::string(128, 'z') + "\r\n\r\n");
+    auto* received = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(received, nullptr);
+    auto head = std::move(*received).take_head();
+    static_assert(std::same_as<decltype(head.headers()), const ruvia::http_field_block&>);
+    ASSERT_EQ(head.headers().size(), std::size_t{2});
+    const char* const raw_value = head.headers()[1].value().data();
+    const auto taken = std::move(head).take_headers();
+    ASSERT_EQ(taken.size(), std::size_t{2});
+    EXPECT_EQ(taken[1].value().data(), raw_value);
+    EXPECT_TRUE(head.headers().empty());
 }

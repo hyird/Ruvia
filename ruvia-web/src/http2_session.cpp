@@ -316,7 +316,7 @@ public:
         return response_ended_;
     }
 
-    [[nodiscard]] bool hold_request_head(http2_request_head_event&& request_head) noexcept {
+    [[nodiscard]] bool hold_request_head(http_stream_request_head_event&& request_head) noexcept {
         if (request_head_ || request_head.stream_id() != stream_id_) {
             return false;
         }
@@ -324,16 +324,16 @@ public:
         return true;
     }
 
-    [[nodiscard]] http2_request_head_event* request_head() & noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] http_stream_request_head_event* request_head() & noexcept RUVIA_LIFETIMEBOUND {
         return request_head_ ? &*request_head_ : nullptr;
     }
-    http2_request_head_event* request_head() && = delete;
+    http_stream_request_head_event* request_head() && = delete;
 
 private:
     http_stream_id stream_id_;
     http_stream_id push_parent_{};
     bool response_ended_{false};
-    std::optional<http2_request_head_event> request_head_;
+    std::optional<http_stream_request_head_event> request_head_;
 };
 
 // Stable per-stream Web runtime storage. The common multiplexing case uses inline
@@ -534,7 +534,7 @@ struct http2_stream_data_submit_result final {
 // each unconsumed suffix until window and output credit are available.
 // An empty END_STREAM takes no output credit but, like any DATA frame, waits
 // for both send windows to be positive. The caller keeps bytes alive.
-[[nodiscard]] task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http2_end_stream end_stream, const bool* aborted = nullptr);
+[[nodiscard]] task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http_stream_end end_stream, const bool* aborted = nullptr);
 
 class http2_sans_io_session_engine;
 class http2_sans_io_stream_runtime_table;
@@ -571,7 +571,7 @@ public:
 private:
     struct stream_adapter;
 
-    [[nodiscard]] task<http2_stream_data_write_status> write_data(http_stream_id stream_id, std::string_view chunk, http2_end_stream end_stream);
+    [[nodiscard]] task<http2_stream_data_write_status> write_data(http_stream_id stream_id, std::string_view chunk, http_stream_end end_stream);
     [[nodiscard]] bool try_submit_memory_body_sync(http_stream_id stream_id, std::string_view& body);
     [[nodiscard]] bool stream_ended(http_stream_id stream_id) const noexcept;
     void wake_writer() noexcept;
@@ -715,11 +715,11 @@ public:
 
 private:
     void reset_event_stream(http_stream_id stream_id, http2_error_code error) noexcept;
-    [[nodiscard]] http2_sans_io_stream_runtime* resolve_stream_route(const http2_request_head_event& message_head);
-    void on_message_head(http2_request_head_event& message_head);
+    [[nodiscard]] http2_sans_io_stream_runtime* resolve_stream_route(const http_stream_request_head_event& message_head);
+    void on_message_head(http_stream_request_head_event& message_head);
     void on_body_chunk(http_stream_data_event& body_chunk);
     void on_tunnel_data(http_stream_data_event& tunnel_data);
-    void on_tunnel_end(const http2_tunnel_end_event& tunnel_end) noexcept;
+    void on_tunnel_end(const http_stream_tunnel_end_event& tunnel_end) noexcept;
     void on_message_end(http_stream_message_end_event& message_end);
     void on_stream_closed(const http_stream_closed_event& stream_closed) noexcept;
     [[nodiscard]] bool push_request(http_stream_id associated_stream_id, http_request_head_view request);
@@ -799,10 +799,14 @@ private:
         // pop() returns the previous chunk's receive-window credit; the
         // resulting WINDOW_UPDATE must reach the socket even if this reader
         // now suspends while the peer is blocked on that window.
+        on_credit_returned();
+        return chunk;
+    }
+
+    void on_credit_returned() noexcept {
         if (connection_.wants_write()) {
             write_signal_.notify();
         }
-        return chunk;
     }
 
     ruvia::http2_connection& connection_;
@@ -857,7 +861,7 @@ private:
     }
 
     [[nodiscard]] task<http2_stream_data_write_status> write_encoded_data(std::string_view chunk) {
-        return write_http2_stream_data(connection_, stream_id_, &signal_, write_signal_, output_budget_, chunk, http2_end_stream::keep_open);
+        return write_http2_stream_data(connection_, stream_id_, &signal_, write_signal_, output_budget_, chunk, http_stream_end::keep_open);
     }
 
     void check_encoded_data_write(http2_stream_data_write_status status) {
@@ -922,11 +926,10 @@ public:
         output_budget_(output_budget) {}
 
     [[nodiscard]] task<std::error_code> write_bytes(std::string_view bytes_value, http_stream_end disposition) {
-        const auto terminal = disposition == http_stream_end::end ? http2_end_stream::end_stream : http2_end_stream::keep_open;
-        const auto status = co_await write_http2_stream_data(connection_, stream_id_, &signal_, write_signal_, output_budget_, bytes_value, terminal, &aborted_);
+        const auto status = co_await write_http2_stream_data(connection_, stream_id_, &signal_, write_signal_, output_budget_, bytes_value, disposition, &aborted_);
         switch (status) {
             case http2_stream_data_write_status::completed:
-                if (disposition == http_stream_end::end) {
+                if (http_stream_ends(disposition)) {
                     engine_.mark_stream_response_ended(stream_id_);
                 }
                 co_return std::error_code{};
@@ -945,12 +948,12 @@ public:
 
     // Malformed received data is a stream error of type PROTOCOL_ERROR
     // (RFC 9113 section 8.1.1); any other abort cancels the stream.
-    void abort(bool malformed = false) noexcept {
+    void abort(duplex_abort_mode mode = duplex_abort_mode::normal) noexcept {
         if (aborted_) {
             return;
         }
         aborted_ = true;
-        engine_.reset_stream_no_throw(stream_id_, malformed ? http2_error_code::protocol_error : http2_error_code::cancel);
+        engine_.reset_stream_no_throw(stream_id_, mode == duplex_abort_mode::malformed_payload ? http2_error_code::protocol_error : http2_error_code::cancel);
         signal_.wake();
     }
 
@@ -994,10 +997,9 @@ struct push_target final {
     http_stream_id stream_id_;
 };
 
-[[nodiscard]] http2_sans_io_stream_runtime* http2_select_stream_route(const route_table& routes_value, bool request_stream, const http2_server_request_view& request, http2_sans_io_stream_runtime_table& stream_runtimes, http_stream_id stream_id) {
+[[nodiscard]] http2_sans_io_stream_runtime* http2_select_stream_route(const route_table& routes_value, bool request_stream, const http_stream_request_view& request, http2_sans_io_stream_runtime_table& stream_runtimes, http_stream_id stream_id) {
     auto& runtime = stream_runtimes.ensure_accepted(stream_id);
-    auto [resolution, body_mode] = resolve_multiplexed_stream_route(routes_value, request_stream, request.method_, request.path_, request.authority_, request.protocol_);
-    return runtime.select_route(std::move(resolution), body_mode) ? &runtime : nullptr;
+    return runtime.select_route(resolve_multiplexed_stream_route(routes_value, request_stream, request.method_, request.path_, request.authority_, request.protocol_)) ? &runtime : nullptr;
 }
 
 http2_sans_io_session_engine::http2_sans_io_session_engine(asio::any_io_executor executor, asio::ip::tcp::socket& socket, const route_table& routes_value, http2_sans_io_session_context session_value) :
@@ -1021,7 +1023,7 @@ http2_sans_io_session_engine::http2_sans_io_session_engine(asio::any_io_executor
     writer_finished_(session_.services().worker()),
     admission_policy_(http_request_admission_policy::server(session_.options())),
     stream_runtimes_(termination_, &inbound_buffers_),
-    buffered_response_writer_(*this, connection_, stream_runtimes_, write_signal_, output_budget_, response_file_io{.worker_ = session_.services().worker(), .stop_ = session_.services().get_stop_token(), .timeout_ = session_.options().server_.write_timeout_}) {
+    buffered_response_writer_(*this, connection_, stream_runtimes_, write_signal_, output_budget_, response_file_io{.worker_ = session_.services().worker(), .stop_ = session_.services().stop_token(), .timeout_ = session_.options().server_.write_timeout_}) {
     // A plaintext handoff reuses the HTTP/1 scanner entry. It now tracks a
     // multiplexed session, not an unadmitted HTTP/1 request-head read.
     base_services_.bind_routes(routes_);
@@ -1330,6 +1332,8 @@ bool http2_sans_io_session_engine::push_request(http_stream_id associated_stream
         throw;
     }
     runtime->bind_push_parent(associated_stream_id);
+    runtime->body_queue().mark_ended();
+    runtime->publish_trailers();
     has_pushed_streams_ = true;
     if (!admit_stream(id)) {
         reset_event_stream(id, http2_error_code::cancel);
@@ -1371,13 +1375,12 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
             reset_stream_no_throw(stream_id, http2_error_code::internal_error);
             co_return;
         }
-        const bool streaming_body = stream_runtime->body_mode() == request_body_mode::stream;
         auto* stream_signal = stream_runtime->signal();
         if (stream_signal == nullptr) {
             reset_stream_no_throw(stream_id, http2_error_code::internal_error);
             co_return;
         }
-        http_request request = request_head->build_request(streaming_body ? std::string_view{} : stream_runtime->buffered_body());
+        http_request request = request_head->build_request();
         response_output_target output_target{connection_, write_signal_, stream_id};
         http_interim_response_output interim_output(&output_target, [](void* raw, const http_interim_response_head& head) {
             auto& target = *static_cast<response_output_target*>(raw);
@@ -1386,19 +1389,17 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
                 throw std::invalid_argument("HTTP/2 interim response rejected");
             }
             target.writer_.notify();
-        });
-        http_connection_advertisement_output advertisements(&output_target, [](void* raw, std::span<const std::string_view> origins) {
+        }, base_services_.worker());
+        http_connection_advertisement_output advertisements(&output_target, [](void* raw, std::span<const std::string_view> origins) -> bool {
             auto& target = *static_cast<response_output_target*>(raw);
-            if (target.connection_.submit_origin_advertisement(origins) != http_submit_status::accepted) {
-                throw std::invalid_argument("HTTP/2 ORIGIN advertisement rejected");
-            }
-            target.writer_.notify();
-        }, [](void* raw, std::string_view value) {
+            return finish_multiplexed_advertisement_submit(target.connection_.submit_origin_advertisement(origins), "HTTP/2 ORIGIN advertisement rejected", [&target]() noexcept {
+                target.writer_.notify();
+            });
+        }, [](void* raw, std::string_view value) -> bool {
             auto& target = *static_cast<response_output_target*>(raw);
-            if (target.connection_.submit_alternative_service_advertisement(target.stream_id_, {}, value) != http_submit_status::accepted) {
-                throw std::invalid_argument("HTTP/2 ALTSVC advertisement rejected");
-            }
-            target.writer_.notify();
+            return finish_multiplexed_advertisement_submit(target.connection_.submit_alternative_service_advertisement(target.stream_id_, {}, value), "HTTP/2 ALTSVC advertisement rejected", [&target]() noexcept {
+                target.writer_.notify();
+            });
         });
         push_target push_target_value{*this, stream_id};
         http_push_output push_output(&push_target_value, [](void* raw, http_request_head_view promised_request) -> bool {
@@ -1436,7 +1437,6 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
             http_stream_id stream_id_;
             http2_sans_io_stream_runtime& runtime_;
             multiplexed_stream_signal& signal_;
-            bool streaming_body_;
             bool connect_pending_;
 
             [[nodiscard]] http_stream_id stream_id() const noexcept {
@@ -1446,7 +1446,7 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
                 return engine_.buffered_response_writer_;
             }
             void emplace_body_reader(std::optional<body_reader_binding<body_reader_type>>& storage, http_interim_response_output* continue_output) const {
-                storage.emplace(engine_.connection_, stream_id_, runtime_, signal_, engine_.write_signal_, continue_output);
+                storage.emplace(engine_.session_.services().worker(), engine_.connection_, stream_id_, runtime_, signal_, engine_.write_signal_, continue_output);
             }
             void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression, const http_cors_policy* cors) const {
                 storage.emplace(engine_.connection_, stream_id_, runtime_, engine_.write_signal_, signal_, engine_.output_budget_, method, codecs, coding, compression, cors);
@@ -1461,10 +1461,10 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
                 return false;
             }
             [[nodiscard]] bool can_accept_tunnel() const noexcept {
-                return streaming_body_ && connect_pending_;
+                return connect_pending_;
             }
             [[nodiscard]] bool can_accept_websocket() const noexcept {
-                return streaming_body_;
+                return true;
             }
             void submit_connect_head(const http_response& head_response) const {
                 if (engine_.connection_.submit_connect_response_head(stream_id_, head_response, detail::current_http_date_seconds()) != http_submit_status::accepted || !engine_.stream_runtimes_.mark_tunnel(stream_id_)) {
@@ -1502,7 +1502,6 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
                 .stream_id_ = stream_id,
                 .runtime_ = *stream_runtime,
                 .signal_ = *stream_signal,
-                .streaming_body_ = streaming_body,
                 .connect_pending_ = initial.connect_pending_,
             },
             *stream_runtime, *stream_signal, request, expectation_plan, request_start, initial.connect_pending_, admission_policy_, admission_services, interim_output, routes_, options, session_.scanner_entry(), inbound_buffers_, remote_address_);
@@ -1562,7 +1561,7 @@ void http2_sans_io_session_engine::reset_event_stream(http_stream_id stream_id, 
     }
 }
 
-http2_sans_io_stream_runtime* http2_sans_io_session_engine::resolve_stream_route(const http2_request_head_event& message_head) {
+http2_sans_io_stream_runtime* http2_sans_io_session_engine::resolve_stream_route(const http_stream_request_head_event& message_head) {
     const auto request_view = message_head.request_view();
     if (request_view.method_.empty()) {
         return nullptr;
@@ -1570,7 +1569,7 @@ http2_sans_io_stream_runtime* http2_sans_io_session_engine::resolve_stream_route
     return http2_select_stream_route(routes_, static_cast<bool>(base_services_.request_stream()), request_view, stream_runtimes_, message_head.stream_id());
 }
 
-void http2_sans_io_session_engine::on_message_head(http2_request_head_event& message_head) {
+void http2_sans_io_session_engine::on_message_head(http_stream_request_head_event& message_head) {
     const auto& options = session_.options();
     const auto stream_id = message_head.stream_id();
     base_services_.note_connection_request();
@@ -1594,10 +1593,10 @@ void http2_sans_io_session_engine::on_message_head(http2_request_head_event& mes
     const bool connect_request = snapshot.connect_pending_;
     if (snapshot.body_open_ && !connect_request) {
         stream_runtimes_.mark_request_body_open(stream_id, session_.scanner_entry().last_active_ms());
+    } else if (!snapshot.body_open_ && !connect_request) {
+        stream_runtime->body_queue().mark_ended();
     }
     const bool resolved_route = !connect_request && stream_runtime->route_selected() && stream_runtime->resolution().resolved() != nullptr;
-    // A request that ended with its head does not by itself trigger dispatch
-    // here; on_message_end can dispatch it at the END_STREAM event.
     const multiplexed_request_head_admission head_admission{
         .expectation_ = expectation_plan,
         .resolved_route_ = resolved_route,
@@ -1606,19 +1605,6 @@ void http2_sans_io_session_engine::on_message_head(http2_request_head_event& mes
         .dispatch_with_head_ = false,
     };
     const auto plan = plan_multiplexed_request_head(*stream_runtime, admission_policy_, head_admission);
-    if (plan.send_continue_) {
-        const auto status = connection_.submit_interim_response_head(stream_id, http_interim_response_head(ruvia::http_status::continue_));
-        if (status == http_submit_status::accepted) {
-            wake_writer();
-        } else {
-            if (status != http_submit_status::closed) {
-                reset_event_stream(stream_id, http2_error_code::internal_error);
-            } else {
-                remove_stream_runtime(stream_id);
-            }
-            return;
-        }
-    }
     if (plan.admit_ && !admit_stream(stream_id)) {
         reset_event_stream(stream_id, http2_error_code::internal_error);
     }
@@ -1640,25 +1626,19 @@ void http2_sans_io_session_engine::on_body_chunk(http_stream_data_event& body_ch
         reset_event_stream(stream_id, http2_error_code::internal_error);
         return;
     }
-    const bool streaming_body = stream_runtime->body_mode() == request_body_mode::stream;
-    if (stream_runtime->body_failure().has_value() || (!streaming_body && stream_runtime->dispatched())) {
-        // A buffered body is dispatched before its end only when its
-        // expectation was rejected, its body limit was exceeded, or its route
-        // is unresolved: the handler never receives that content and the
-        // request borrows the buffered bytes as they were at dispatch.
-        // Appending would reallocate under that borrowed view, so later DATA
-        // is discarded and only its flow-control credit returned.
+    // Response END_STREAM only closes the send half. Until dispatch retires
+    // the handler can still read request DATA, subject to the usual limits.
+    if (stream_runtime->body_failure().has_value()) {
         (void)std::move(body_chunk).take_credit();
         wake_writer();
         return;
     }
-    if (streaming_body && !stream_runtime->dispatched()) {
-        // A streamed body is dispatched from its request head.
+    if (!stream_runtime->dispatched()) {
         (void)std::move(body_chunk).take_credit();
         reset_event_stream(stream_id, http2_error_code::internal_error);
         return;
     }
-    store_multiplexed_request_body_chunk(*stream_runtime, body_chunk.bytes(), std::move(body_chunk).take_credit(), http_request_body_limit(stream_runtime->resolution(), stream_runtime->body_mode(), admission_policy_), options.server_.max_buffered_body_bytes_, [this, stream_id](bool cancelled) noexcept {
+    store_multiplexed_request_body_chunk(*stream_runtime, body_chunk.text(), std::move(body_chunk).take_credit(), http_request_body_limit(stream_runtime->resolution(), admission_policy_), options.server_.max_buffered_body_bytes_, [this, stream_id](bool cancelled) noexcept {
         reset_event_stream(stream_id, cancelled ? http2_error_code::cancel : http2_error_code::internal_error);
     }, [this]() noexcept {
         wake_writer();
@@ -1677,19 +1657,19 @@ void http2_sans_io_session_engine::on_tunnel_data(http_stream_data_event& tunnel
         wake_writer();
         return;
     }
-    if (!stream_runtime->route_selected() || stream_runtime->body_mode() != request_body_mode::stream) {
+    if (!stream_runtime->allows_tunnel_data(static_cast<bool>(base_services_.request_stream()))) {
         // Only a CONNECT that no tunnel route will accept lacks a streaming body:
         // its optimistic DATA is never consumed, so return the credit at once.
         (void)std::move(tunnel_data).take_credit();
         wake_writer();
         return;
     }
-    store_multiplexed_tunnel_bytes(*stream_runtime, tunnel_data.bytes(), std::move(tunnel_data).take_credit(), options.server_.max_buffered_body_bytes_, [this, stream_id]() noexcept {
+    store_multiplexed_tunnel_bytes(*stream_runtime, tunnel_data.text(), std::move(tunnel_data).take_credit(), options.server_.max_buffered_body_bytes_, [this, stream_id]() noexcept {
         reset_event_stream(stream_id, http2_error_code::cancel);
     });
 }
 
-void http2_sans_io_session_engine::on_tunnel_end(const http2_tunnel_end_event& tunnel_end) noexcept {
+void http2_sans_io_session_engine::on_tunnel_end(const http_stream_tunnel_end_event& tunnel_end) noexcept {
     if (auto* stream_runtime = stream_runtimes_.find(tunnel_end.stream_id())) {
         stream_runtime->body_queue().mark_ended();
         if (auto* signal = stream_runtime->signal()) {
@@ -1711,19 +1691,11 @@ void http2_sans_io_session_engine::on_message_end(http_stream_message_end_event&
     if (stream_runtime->trailers().append_received(std::move(message_end).take_trailers()) != http_request_trailer_status::accepted) {
         throw std::logic_error("HTTP/2 decoder published invalid request trailers");
     }
-    if (stream_runtime->route_selected() && stream_runtime->body_mode() == request_body_mode::stream) {
-        // Before admission: the handler may start inline and read at once.
-        stream_runtime->body_queue().mark_ended();
-    }
+    stream_runtime->body_queue().mark_ended();
     if (auto* signal = stream_runtime->signal()) {
         signal->wake();
-    } else {
-        if (stream_runtime->body_mode() == request_body_mode::buffered && !stream_runtime->body_failure().has_value()) {
-            stream_runtime->publish_trailers();
-        }
-        if (!admit_stream(stream_id)) {
-            reset_event_stream(stream_id, http2_error_code::internal_error);
-        }
+    } else if (!admit_stream(stream_id)) {
+        reset_event_stream(stream_id, http2_error_code::internal_error);
     }
 }
 
@@ -1998,7 +1970,7 @@ task<bool> await_http2_send_window(ruvia::http2_connection& connection, http_str
     }
 }
 
-http2_stream_data_submit_result submit_http2_stream_data_multi(ruvia::http2_connection& connection, http_stream_id stream_id, worker_signal& write_signal, http2_data_output_budget& output_budget, std::size_t acquired_slots, std::string_view bytes, http2_end_stream end_stream) {
+http2_stream_data_submit_result submit_http2_stream_data_multi(ruvia::http2_connection& connection, http_stream_id stream_id, worker_signal& write_signal, http2_data_output_budget& output_budget, std::size_t acquired_slots, std::string_view bytes, http_stream_end end_stream) {
     struct multi_submission_completion final {
         http2_data_output_budget& budget_;
         worker_signal& write_signal_;
@@ -2025,7 +1997,7 @@ http2_stream_data_submit_result submit_http2_stream_data_multi(ruvia::http2_conn
     }
 }
 
-task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http2_end_stream end_stream, const bool* aborted) {
+task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http_stream_end end_stream, const bool* aborted) {
     // The caller owns the suffix until consumed. Each reservation covers only
     // encoded payload and remains charged through socket write completion.
     std::optional<multiplexed_stream_signal::output_operation_guard> operation;
@@ -2045,7 +2017,7 @@ task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connec
         // Match the protocol engine's nghttp2 backpressure contract, including
         // empty END_STREAM DATA.
         std::size_t available_window = 0;
-        if (!bytes.empty() || http2_ends_stream(end_stream)) {
+        if (!bytes.empty() || http_stream_ends(end_stream)) {
             const auto window = connection.send_window_state(stream_id);
             if (!window || connection.stream_aborted(stream_id)) {
                 co_return classify_aborted_write(signal, aborted);
@@ -2129,7 +2101,7 @@ bool http2_buffered_response_writer::stream_ended(http_stream_id stream_id) cons
     return signal != nullptr && signal->terminated();
 }
 
-task<http2_stream_data_write_status> http2_buffered_response_writer::write_data(http_stream_id stream_id, std::string_view chunk, http2_end_stream end_stream) {
+task<http2_stream_data_write_status> http2_buffered_response_writer::write_data(http_stream_id stream_id, std::string_view chunk, http_stream_end end_stream) {
     auto* runtime = stream_runtimes_.find(stream_id);
     auto* signal = runtime != nullptr ? runtime->signal() : nullptr;
     return write_http2_stream_data(connection_, stream_id, signal, write_signal_, output_budget_, chunk, end_stream);
@@ -2157,7 +2129,7 @@ struct http2_buffered_response_writer::stream_adapter final {
         return window ? std::optional(window->available_) : std::nullopt;
     }
     [[nodiscard]] task<void> finish_file_body() const {
-        if (co_await writer_.write_data(stream_id_, {}, http2_end_stream::end_stream) != http2_stream_data_write_status::completed) {
+        if (co_await writer_.write_data(stream_id_, {}, http_stream_end::end_stream) != http2_stream_data_write_status::completed) {
             reset_internal_error();
         } else if (auto* runtime = writer_.stream_runtimes_.find(stream_id_)) {
             runtime->mark_response_ended();
@@ -2167,7 +2139,7 @@ struct http2_buffered_response_writer::stream_adapter final {
         return writer_.connection_.stream_aborted(stream_id_);
     }
     [[nodiscard]] task<http2_stream_data_write_status> write_file_chunk(std::string_view bytes) const {
-        return writer_.write_data(stream_id_, bytes, http2_end_stream::keep_open);
+        return writer_.write_data(stream_id_, bytes, http_stream_end::keep_open);
     }
     [[nodiscard]] bool file_chunk_written(http2_stream_data_write_status status) const noexcept {
         if (data_write_failed(status)) {
@@ -2219,7 +2191,7 @@ struct http2_buffered_response_writer::stream_adapter final {
         if (writer_.try_submit_memory_body_sync(stream_id_, body)) {
             co_return;
         }
-        const auto result_value = co_await writer_.write_data(stream_id_, body, http2_end_stream::end_stream);
+        const auto result_value = co_await writer_.write_data(stream_id_, body, http_stream_end::end_stream);
         if (data_write_failed(result_value)) {
             reset_internal_error();
         } else if (result_value == http2_stream_data_write_status::completed) {
@@ -2239,7 +2211,7 @@ bool http2_buffered_response_writer::try_submit_memory_body_sync(http_stream_id 
             const auto sendable = (std::min<std::size_t>)(body.size(), window->available_);
             const auto needed_slots = (std::min)(http2_data_output_credit_slots, (sendable - 1) / http2_data_output_credit_bytes + 1);
             if (const auto acquired_slots = output_budget_.try_acquire_up_to(stream_id, needed_slots); acquired_slots != 0) {
-                const auto submitted = submit_http2_stream_data_multi(connection_, stream_id, write_signal_, output_budget_, acquired_slots, body, http2_end_stream::end_stream);
+                const auto submitted = submit_http2_stream_data_multi(connection_, stream_id, write_signal_, output_budget_, acquired_slots, body, http_stream_end::end_stream);
                 if (submitted.failure_) {
                     session_.reset_stream_no_throw(stream_id, http2_error_code::internal_error);
                     return true;
@@ -2265,7 +2237,7 @@ bool http2_buffered_response_writer::try_write_prepared_sync(http_stream_id stre
 
 task<multiplexed_buffered_response_write_result> http2_buffered_response_writer::finish_remaining_body(http_stream_id stream_id, std::string_view remaining_body, http_status_code committed_status) {
     if (!remaining_body.empty()) {
-        const auto result_value = co_await write_data(stream_id, remaining_body, http2_end_stream::end_stream);
+        const auto result_value = co_await write_data(stream_id, remaining_body, http_stream_end::end_stream);
         if (data_write_failed(result_value)) {
             session_.reset_stream_no_throw(stream_id, http2_error_code::internal_error);
         } else if (result_value == http2_stream_data_write_status::completed) {

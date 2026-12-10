@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/utf8.h"
 
@@ -47,9 +48,9 @@ template <std::floating_point t_type = double>
 }
 
 [[nodiscard]] std::optional<json_string_token> parse_json_string_impl(std::string_view& input, std::string* decoded, bool (*consume_escaped_bytes)(void*, std::size_t), void* context, std::optional<std::string>* deferred = nullptr);
-[[nodiscard]] bool skip_json_array_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, void* context) noexcept;
-[[nodiscard]] bool skip_json_object_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, void* context) noexcept;
-[[nodiscard]] bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, void* context) noexcept;
+[[nodiscard]] bool skip_json_array_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept;
+[[nodiscard]] bool skip_json_object_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept;
+[[nodiscard]] bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept;
 
 }  // namespace detail
 
@@ -554,7 +555,7 @@ template <typename element_budget_type>
 [[nodiscard]] bool skip_json_array(std::string_view& input, std::size_t depth, element_budget_type& consume_element) noexcept {
     return detail::skip_json_array_impl(input, depth, [](void* context) noexcept -> bool {
         return static_cast<bool>((*static_cast<element_budget_type*>(context))());
-    }, const_cast<void*>(static_cast<const void*>(std::addressof(consume_element))));
+    }, nullptr, const_cast<void*>(static_cast<const void*>(std::addressof(consume_element))));
 }
 
 template <typename element_budget_type>
@@ -562,7 +563,7 @@ template <typename element_budget_type>
 [[nodiscard]] bool skip_json_object(std::string_view& input, std::size_t depth, element_budget_type& consume_element) noexcept {
     return detail::skip_json_object_impl(input, depth, [](void* context) noexcept -> bool {
         return static_cast<bool>((*static_cast<element_budget_type*>(context))());
-    }, const_cast<void*>(static_cast<const void*>(std::addressof(consume_element))));
+    }, nullptr, const_cast<void*>(static_cast<const void*>(std::addressof(consume_element))));
 }
 
 template <typename element_budget_type>
@@ -570,8 +571,27 @@ template <typename element_budget_type>
 [[nodiscard]] bool skip_json_value(std::string_view& input, std::size_t depth, element_budget_type& consume_element) noexcept {
     return detail::skip_json_value_impl(input, depth, [](void* context) noexcept -> bool {
         return static_cast<bool>((*static_cast<element_budget_type*>(context))());
-    }, const_cast<void*>(static_cast<const void*>(std::addressof(consume_element))));
+    }, nullptr, const_cast<void*>(static_cast<const void*>(std::addressof(consume_element))));
 }
+
+namespace detail {
+
+template <typename budget_type>
+concept json_skip_budget = requires(budget_type& budget) {
+    { budget.consume_element() } noexcept -> std::same_as<bool>;
+    { budget.consume_scanned_token() } noexcept -> std::same_as<bool>;
+};
+
+template <json_skip_budget budget_type>
+[[nodiscard]] bool skip_json_value_with_budget(std::string_view& input, std::size_t depth, budget_type& budget) noexcept {
+    return skip_json_value_impl(input, depth, [](void* context) noexcept -> bool {
+        return static_cast<budget_type*>(context)->consume_element();
+    }, [](void* context) noexcept -> bool {
+        return static_cast<budget_type*>(context)->consume_scanned_token();
+    }, std::addressof(budget));
+}
+
+}  // namespace detail
 
 enum class json_object_visit_result : unsigned char {
     complete,

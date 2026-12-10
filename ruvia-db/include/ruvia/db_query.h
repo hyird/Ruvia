@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_DATABASE
+
 #include <chrono>
 #include <concepts>
 #include <cstddef>
@@ -67,6 +69,10 @@ enum class db_data_type : unsigned char { inferred,
     array };
 enum class db_parameter_mode : std::uint8_t { bound,
     literal };
+enum class db_qualifier_binding : std::uint8_t { remappable,
+    explicit_alias };
+enum class db_set_quantifier : std::uint8_t { all,
+    distinct };
 enum class db_binary_operator : std::uint8_t {
     equal,
     not_equal,
@@ -84,8 +90,6 @@ enum class db_binary_operator : std::uint8_t {
     concat,
     like,
     not_like,
-    i_like,
-    not_i_like,
     in,
     not_in,
     is_distinct_from,
@@ -93,6 +97,73 @@ enum class db_binary_operator : std::uint8_t {
     bit_and,
     bit_or,
     bit_xor,
+};
+enum class db_unary_operator : std::uint8_t { not_,
+    negate,
+    bit_not,
+    is_null,
+    is_not_null,
+    is_true,
+    is_false,
+    is_not_true,
+    is_not_false };
+enum class db_join_type : std::uint8_t { inner,
+    left,
+    right,
+    cross };
+enum class db_nulls_order : std::uint8_t { default_,
+    first,
+    last };
+enum class db_row_lock : std::uint8_t { update,
+    share };
+enum class db_set_operation : std::uint8_t { union_,
+    union_all,
+    intersect,
+    except };
+enum class db_window_frame : std::uint8_t { rows,
+    range };
+enum class db_frame_boundary : std::uint8_t { unbounded_preceding,
+    preceding,
+    current_row,
+    following,
+    unbounded_following };
+enum class db_date_part : std::uint8_t { year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+    week,
+    quarter };
+
+namespace detail {
+
+enum class db_binary_op : std::uint8_t {
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal,
+    and_,
+    or_,
+    add,
+    subtract,
+    multiply,
+    divide,
+    modulo,
+    concat,
+    like,
+    not_like,
+    in,
+    not_in,
+    is_distinct_from,
+    is_not_distinct_from,
+    bit_and,
+    bit_or,
+    bit_xor,
+    i_like,
+    not_i_like,
     json_get,
     json_get_text,
     json_path,
@@ -116,55 +187,77 @@ enum class db_binary_operator : std::uint8_t {
     inet_contained_by_or_equal,
     inet_overlap,
 };
-enum class db_unary_operator : std::uint8_t { not_,
-    negate,
-    bit_not,
-    is_null,
-    is_not_null,
-    is_true,
-    is_false,
-    is_not_true,
-    is_not_false };
-enum class db_join_type : std::uint8_t { inner,
+
+enum class db_join_kind : std::uint8_t {
+    inner,
     left,
     right,
+    cross,
     full,
-    cross };
-enum class db_nulls_order : std::uint8_t { default_,
-    first,
-    last };
-enum class db_row_lock : std::uint8_t { update,
-    no_key_update,
+};
+
+enum class db_row_lock_mode : std::uint8_t {
+    update,
     share,
-    key_share };
-enum class db_materialization : std::uint8_t { default_,
+    no_key_update,
+    key_share,
+};
+
+enum class db_cte_materialization : std::uint8_t {
+    default_,
     materialized,
-    not_materialized };
-enum class db_set_operation : std::uint8_t { union_,
+    not_materialized,
+};
+
+enum class db_set_op : std::uint8_t {
+    union_,
     union_all,
     intersect,
-    intersect_all,
     except,
-    except_all };
-enum class db_window_frame : std::uint8_t { rows,
+    intersect_all,
+    except_all,
+};
+
+enum class db_window_frame_kind : std::uint8_t {
+    rows,
     range,
-    groups };
-enum class db_frame_boundary : std::uint8_t { unbounded_preceding,
-    preceding,
-    current_row,
-    following,
-    unbounded_following };
-enum class db_date_part : std::uint8_t { epoch,
+    groups,
+};
+
+enum class db_extract_part : std::uint8_t {
     year,
     month,
     day,
     hour,
     minute,
     second,
+    week,
+    quarter,
+    epoch,
     dow,
     doy,
-    week,
-    quarter };
+};
+
+[[nodiscard]] constexpr db_binary_op to_binary_op(db_binary_operator op) noexcept {
+    return static_cast<db_binary_op>(static_cast<std::uint8_t>(op));
+}
+[[nodiscard]] constexpr db_join_kind to_join_kind(db_join_type type) noexcept {
+    return static_cast<db_join_kind>(static_cast<std::uint8_t>(type));
+}
+[[nodiscard]] constexpr db_row_lock_mode to_row_lock_mode(db_row_lock mode) noexcept {
+    return static_cast<db_row_lock_mode>(static_cast<std::uint8_t>(mode));
+}
+[[nodiscard]] constexpr db_set_op to_set_op(db_set_operation op) noexcept {
+    return static_cast<db_set_op>(static_cast<std::uint8_t>(op));
+}
+[[nodiscard]] constexpr db_window_frame_kind to_window_frame_kind(db_window_frame kind) noexcept {
+    return static_cast<db_window_frame_kind>(static_cast<std::uint8_t>(kind));
+}
+[[nodiscard]] constexpr db_extract_part to_extract_part(db_date_part part) noexcept {
+    return static_cast<db_extract_part>(static_cast<std::uint8_t>(part));
+}
+
+}  // namespace detail
 
 struct db_type_definition final {
     db_data_type data_type_{db_data_type::inferred};
@@ -209,32 +302,60 @@ struct db_window_frame_options final {
     db_window_boundary start_{db_frame_boundary::unbounded_preceding};
     db_window_boundary end_{db_frame_boundary::current_row};
 };
-struct db_source_column final {
-    borrowed_text name_{};
-    db_type_definition type_{};
-};
 // span 及元素中的文本均为借用；调用入口同步复制或导入。
 // 独立保存 options 时，数组及文本 owner 必须存活到入口消费完成。
 struct db_source_options final {
-    bool lateral_{false};
-    bool with_ordinality_{false};
-    borrowed_span<db_source_column> columns_{};
+    borrowed_span<borrowed_text> columns_{};
 };
 // span 及元素中的文本均为借用；with 入口同步复制或导入。
 // 独立保存 options 时，数组及文本 owner 必须存活到入口消费完成。
 struct db_cte_options final {
     bool recursive_{false};
-    db_materialization materialization_{db_materialization::default_};
     borrowed_span<borrowed_text> columns_{};
 };
-// span 及元素中的文本均为借用；lock 入口同步复制或导入。
-// 独立保存 options 时，数组及文本 owner 必须存活到入口消费完成。
 struct db_lock_options final {
     db_row_lock mode_{db_row_lock::update};
     bool nowait_{false};
     bool skip_locked_{false};
+};
+
+namespace detail {
+
+struct db_window_frame_spec final {
+    db_window_frame_kind kind_{db_window_frame_kind::rows};
+    db_window_boundary start_{db_frame_boundary::unbounded_preceding};
+    db_window_boundary end_{db_frame_boundary::current_row};
+};
+
+struct db_source_column_spec final {
+    borrowed_text name_{};
+    db_type_definition type_{};
+};
+
+struct db_source_spec final {
+    bool lateral_{false};
+    bool with_ordinality_{false};
+    borrowed_span<borrowed_text> column_names_{};
+    borrowed_span<db_source_column_spec> typed_columns_{};
+};
+
+struct db_cte_spec final {
+    bool recursive_{false};
+    db_cte_materialization materialization_{db_cte_materialization::default_};
+    borrowed_span<borrowed_text> columns_{};
+};
+
+struct db_lock_spec final {
+    db_row_lock_mode mode_{db_row_lock_mode::update};
+    bool nowait_{false};
+    bool skip_locked_{false};
     borrowed_span<borrowed_text> tables_{};
 };
+
+template <typename t_type>
+inline constexpr bool is_db_field_reference_v = false;
+
+}  // namespace detail
 
 class db_query;
 template <typename derived_type>
@@ -247,9 +368,18 @@ struct db_window_options;
 struct db_case_branch;
 struct db_selection;
 struct db_assignment;
-struct db_named_argument;
+
+template <typename param_type>
+concept db_scalar_operand = db_parameter<param_type> &&
+    !std::same_as<std::remove_cvref_t<param_type>, db_expr> &&
+    !std::same_as<std::remove_cvref_t<param_type>, db_predicate> &&
+    !std::same_as<std::remove_cvref_t<param_type>, db_tuple> &&
+    !detail::is_db_field_reference_v<std::remove_cvref_t<param_type>>;
 
 namespace detail {
+
+struct db_named_arg;
+struct db_window_spec;
 
 struct db_dialect_access;
 struct db_selected_projection;
@@ -304,26 +434,26 @@ public:
     [[nodiscard]] static db_owned_expression make_value(db_value&& value);
     [[nodiscard]] static db_owned_expression make_raw_sql(std::span<const std::string_view> parts, std::span<const db_expr> args);
     [[nodiscard]] static db_owned_expression make_call(std::string_view function, std::span<const db_expr> args);
-    [[nodiscard]] static db_owned_expression make_named_call(std::string_view function, std::span<const db_expr> args, std::span<const db_named_argument> named);
+    [[nodiscard]] static db_owned_expression make_named_call(std::string_view function, std::span<const db_expr> args, std::span<const db_named_arg> named);
     [[nodiscard]] static db_owned_expression make_coalesce(std::span<const db_expr> args);
     [[nodiscard]] static db_owned_expression make_null_if(const db_owned_expression& lhs, const db_owned_expression& rhs);
     [[nodiscard]] static db_owned_expression make_greatest(std::span<const db_expr> args);
     [[nodiscard]] static db_owned_expression make_least(std::span<const db_expr> args);
     [[nodiscard]] static db_owned_expression make_case_when(std::span<const db_case_branch> branches, const db_owned_expression& otherwise);
     [[nodiscard]] static db_owned_expression make_jsonb_set(const db_owned_expression& target, std::span<const std::string_view> path, const db_owned_expression& new_value, bool create_if_missing);
-    [[nodiscard]] static db_owned_expression make_json_path_op(const db_owned_expression& target, db_binary_operator op, std::span<const std::string_view> path);
+    [[nodiscard]] static db_owned_expression make_json_path_op(const db_owned_expression& target, db_binary_op op, std::span<const std::string_view> path);
     [[nodiscard]] static db_owned_expression make_aggregate(std::string_view function, std::span<const db_expr> args, bool distinct, std::span<const db_order_term> order);
     [[nodiscard]] static db_owned_expression make_count_star();
     [[nodiscard]] static db_owned_expression make_filter(const db_owned_expression& aggregate, const db_owned_expression& predicate);
-    [[nodiscard]] static db_owned_expression make_over(const db_owned_expression& function, const db_window_options& window);
+    [[nodiscard]] static db_owned_expression make_over(const db_owned_expression& function, const db_window_spec& window);
     [[nodiscard]] static db_owned_expression make_within_group(const db_owned_expression& function, std::span<const db_order_term> order);
     [[nodiscard]] static db_owned_expression make_cast(const db_owned_expression& operand, const db_type_definition& type);
     [[nodiscard]] static db_owned_expression make_at_time_zone(const db_owned_expression& operand, const db_owned_expression& zone);
-    [[nodiscard]] static db_owned_expression make_extract(db_date_part part, const db_owned_expression& operand);
+    [[nodiscard]] static db_owned_expression make_extract(db_extract_part part, const db_owned_expression& operand);
     [[nodiscard]] static db_owned_expression make_subscript(const db_owned_expression& array, const db_owned_expression& index);
     [[nodiscard]] static db_owned_expression make_collate(const db_owned_expression& operand, std::string_view collation);
-    [[nodiscard]] static db_owned_expression make_binary(const db_owned_expression& lhs, db_binary_operator op, const db_owned_expression& rhs);
-    [[nodiscard]] static db_owned_expression make_binary(db_owned_expression&& lhs, db_binary_operator op, const db_owned_expression& rhs);
+    [[nodiscard]] static db_owned_expression make_binary(const db_owned_expression& lhs, db_binary_op op, const db_owned_expression& rhs);
+    [[nodiscard]] static db_owned_expression make_binary(db_owned_expression&& lhs, db_binary_op op, const db_owned_expression& rhs);
     [[nodiscard]] static db_owned_expression make_unary(db_unary_operator op, const db_owned_expression& operand);
     [[nodiscard]] static db_owned_expression make_unary(db_unary_operator op, db_owned_expression&& operand);
     [[nodiscard]] static db_owned_expression make_between(const db_owned_expression& operand, const db_owned_expression& lower, const db_owned_expression& upper, bool negate);
@@ -333,19 +463,19 @@ public:
     [[nodiscard]] static db_owned_expression make_any(const db_owned_expression& array);
     [[nodiscard]] static db_owned_expression make_all(const db_owned_expression& array);
     [[nodiscard]] static db_owned_expression make_subquery(const db_query& subquery);
-    [[nodiscard]] static db_owned_expression make_in_list(const db_owned_expression& lhs, db_binary_operator op, std::size_t count, const void* context, db_value (*element_at)(const void* context, std::size_t index));
+    [[nodiscard]] static db_owned_expression make_in_list(const db_owned_expression& lhs, db_binary_op op, std::size_t count, const void* context, db_value (*element_at)(const void* context, std::size_t index));
     template <typename t_type>
-    [[nodiscard]] static db_owned_expression make_in_list(const db_owned_expression& lhs, db_binary_operator op, std::span<const t_type> values) {
+    [[nodiscard]] static db_owned_expression make_in_list(const db_owned_expression& lhs, db_binary_op op, std::span<const t_type> values) {
         return make_in_list(lhs, op, values.size(), values.data(), [](const void* context, std::size_t index) -> db_value {
             return make_immediate_db_parameter(static_cast<const t_type*>(context)[index]);
         });
     }
-    [[nodiscard]] static db_owned_expression make_in_expr_list(const db_owned_expression& lhs, db_binary_operator op, std::span<const db_tuple> values);
-    [[nodiscard]] static db_owned_expression make_in_subquery(const db_owned_expression& lhs, db_binary_operator op, const db_query& subquery);
+    [[nodiscard]] static db_owned_expression make_in_expr_list(const db_owned_expression& lhs, db_binary_op op, std::span<const db_tuple> values);
+    [[nodiscard]] static db_owned_expression make_in_subquery(const db_owned_expression& lhs, db_binary_op op, const db_query& subquery);
     [[nodiscard]] static db_owned_expression make_exists(const db_query& subquery);
-    [[nodiscard]] static db_owned_expression make_array_op(const db_owned_expression& lhs, db_binary_operator op, std::size_t count, const void* context, db_value (*element_at)(const void* context, std::size_t index), const db_type_definition& array_type);
+    [[nodiscard]] static db_owned_expression make_array_op(const db_owned_expression& lhs, db_binary_op op, std::size_t count, const void* context, db_value (*element_at)(const void* context, std::size_t index), const db_type_definition& array_type);
     template <typename t_type>
-    [[nodiscard]] static db_owned_expression make_array_op(const db_owned_expression& lhs, db_binary_operator op, std::span<const t_type> values, const db_type_definition& array_type) {
+    [[nodiscard]] static db_owned_expression make_array_op(const db_owned_expression& lhs, db_binary_op op, std::span<const t_type> values, const db_type_definition& array_type) {
         return make_array_op(lhs, op, values.size(), values.data(), [](const void* context, std::size_t index) -> db_value {
             return make_immediate_db_parameter(static_cast<const t_type*>(context)[index]);
         }, array_type);
@@ -414,7 +544,7 @@ public:
         if (empty()) {
             owned_ = other.owned_;
         } else {
-            owned_ = detail::db_owned_expression::make_binary(std::move(owned_), db_binary_operator::and_, other.owned_);
+            owned_ = detail::db_owned_expression::make_binary(std::move(owned_), detail::db_binary_op::and_, other.owned_);
         }
         return *this;
     }
@@ -428,7 +558,7 @@ public:
         if (empty()) {
             owned_ = other.owned_;
         } else {
-            owned_ = detail::db_owned_expression::make_binary(std::move(owned_), db_binary_operator::or_, other.owned_);
+            owned_ = detail::db_owned_expression::make_binary(std::move(owned_), detail::db_binary_op::or_, other.owned_);
         }
         return *this;
     }
@@ -436,10 +566,10 @@ public:
         return std::move(or_where(other));
     }
     friend db_predicate operator&&(db_predicate left, const db_predicate& right) {
-        return combine(std::move(left), db_binary_operator::and_, right);
+        return combine(std::move(left), detail::db_binary_op::and_, right);
     }
     friend db_predicate operator||(db_predicate left, const db_predicate& right) {
-        return combine(std::move(left), db_binary_operator::or_, right);
+        return combine(std::move(left), detail::db_binary_op::or_, right);
     }
     friend db_predicate operator!(db_predicate value) {
         if (value.empty()) {
@@ -454,6 +584,8 @@ private:
     friend class db_tuple;
     template <typename, fixed_string>
     friend class db_field_reference;
+    template <typename, fixed_string>
+    friend class pg_field_reference;
     friend db_predicate operator==(const db_expr& lhs, const db_expr& rhs);
     friend db_predicate operator!=(const db_expr& lhs, const db_expr& rhs);
     friend db_predicate operator<(const db_expr& lhs, const db_expr& rhs);
@@ -464,7 +596,7 @@ private:
     db_predicate(detail::db_owned_expression owned) noexcept :
         owned_(std::move(owned)) {}
 
-    static db_predicate combine(db_predicate left, db_binary_operator op, const db_predicate& right) {
+    static db_predicate combine(db_predicate left, detail::db_binary_op op, const db_predicate& right) {
         if (left.empty() || right.empty()) {
             throw std::invalid_argument("cannot combine empty database conditions");
         }
@@ -481,15 +613,15 @@ private:
 class db_expr final {
 public:
     db_expr() noexcept = default;
-    db_expr(db_expression expression, borrowed_text table = {}, bool aliased = false) noexcept :
-        owned_(detail::db_owned_expression::from_borrowed(expression, table, aliased)) {}
+    db_expr(db_expression expression, borrowed_text table = {}, db_qualifier_binding binding = db_qualifier_binding::remappable) noexcept :
+        owned_(detail::db_owned_expression::from_borrowed(expression, table, binding == db_qualifier_binding::explicit_alias)) {}
     db_expr(const db_predicate& predicate) :
         owned_(predicate.owned_) {}
     db_expr(db_predicate&& predicate) noexcept :
         owned_(std::move(predicate.owned_)) {}
 
-    [[nodiscard]] static db_expr clone_expression(db_expression expression, std::string_view table = {}, bool aliased = false) {
-        return db_expr(detail::db_owned_expression::clone_expression(expression, table, aliased));
+    [[nodiscard]] static db_expr clone_expression(db_expression expression, std::string_view table = {}, db_qualifier_binding binding = db_qualifier_binding::remappable) {
+        return db_expr(detail::db_owned_expression::clone_expression(expression, table, binding == db_qualifier_binding::explicit_alias));
     }
     // Compiled for PostgreSQL, a bound value is untyped wherever the SQL
     // around it gives it a type: the other operand, the target column, the
@@ -502,7 +634,7 @@ public:
     // $n::numeric (the full uint64 range), doubles ::float8, booleans ::bool,
     // text ::text. Integers in int4-only built-in arguments (left(),
     // round(x, n), jsonb -> n) render as $n::int4.
-    template <detail::db_parameter v_type>
+    template <db_parameter v_type>
     [[nodiscard]] static db_expr value(v_type&& val) {
         return db_expr(detail::db_owned_expression::make_value(detail::make_immediate_db_parameter(std::forward<v_type>(val))));
     }
@@ -515,7 +647,10 @@ public:
     [[nodiscard]] static db_expr star(std::string_view table = {}) {
         return db_expr(detail::db_owned_expression::make_star(table));
     }
-    [[nodiscard]] static db_expr column(std::string_view name, std::string_view table = {}) {
+    [[nodiscard]] static db_expr column(std::string_view name) {
+        return db_expr(detail::db_owned_expression::make_column(name));
+    }
+    [[nodiscard]] static db_expr table_column(std::string_view table, std::string_view name) {
         return db_expr(detail::db_owned_expression::make_column(name, table));
     }
     [[nodiscard]] static db_expr excluded(std::string_view name) {
@@ -536,7 +671,7 @@ public:
     // (case-insensitively) during SQL rendering. Use coalesce(), null_if(), greatest() and least() instead.
     [[nodiscard]] static inline db_expr call(std::string_view function, argument_list<db_expr> args = {});
     [[nodiscard]] static db_expr binary(const db_expr& lhs, db_binary_operator op, const db_expr& rhs) {
-        return db_expr(detail::db_owned_expression::make_binary(lhs.owned_, op, rhs.owned_));
+        return db_expr(detail::db_owned_expression::make_binary(lhs.owned_, detail::to_binary_op(op), rhs.owned_));
     }
     [[nodiscard]] static db_expr unary(db_unary_operator op, const db_expr& operand) {
         return db_expr(detail::db_owned_expression::make_unary(op, operand.owned_));
@@ -563,15 +698,15 @@ public:
     }
     [[nodiscard]] static inline db_expr case_when(argument_list<db_case_branch> branches, const db_expr& otherwise = {});
 
-    [[nodiscard]] static inline db_expr aggregate(std::string_view function, argument_list<db_expr> args, bool distinct = false);
+    [[nodiscard]] static inline db_expr aggregate(std::string_view function, argument_list<db_expr> args, db_set_quantifier quantifier = db_set_quantifier::all);
     [[nodiscard]] static db_expr count() {
         return db_expr(detail::db_owned_expression::make_count_star());
     }
-    [[nodiscard]] static inline db_expr count(const db_expr& arg, bool distinct = false);
-    [[nodiscard]] static inline db_expr sum(const db_expr& arg, bool distinct = false);
+    [[nodiscard]] static inline db_expr count(const db_expr& arg, db_set_quantifier quantifier = db_set_quantifier::all);
+    [[nodiscard]] static inline db_expr sum(const db_expr& arg, db_set_quantifier quantifier = db_set_quantifier::all);
     [[nodiscard]] static inline db_expr(min)(const db_expr& arg);
     [[nodiscard]] static inline db_expr(max)(const db_expr& arg);
-    [[nodiscard]] static inline db_expr avg(const db_expr& arg, bool distinct = false);
+    [[nodiscard]] static inline db_expr avg(const db_expr& arg, db_set_quantifier quantifier = db_set_quantifier::all);
 
     [[nodiscard]] bool empty() const noexcept {
         return owned_.empty();
@@ -591,16 +726,16 @@ public:
         return cast(db_type_definition{.data_type_ = type});
     }
     [[nodiscard]] db_expr extract(db_date_part part) const {
-        return db_expr(detail::db_owned_expression::make_extract(part, owned_));
+        return db_expr(detail::db_owned_expression::make_extract(detail::to_extract_part(part), owned_));
     }
     [[nodiscard]] db_expr collate(std::string_view collation) const {
         return db_expr(detail::db_owned_expression::make_collate(owned_, collation));
     }
     [[nodiscard]] db_expr concat(const db_expr& rhs) const {
-        return binary(db_binary_operator::concat, rhs);
+        return binary_op(detail::db_binary_op::concat, rhs);
     }
     [[nodiscard]] db_expr concat(std::string_view rhs) const {
-        return binary(db_binary_operator::concat, value(rhs));
+        return binary_op(detail::db_binary_op::concat, value(rhs));
     }
     [[nodiscard]] inline db_expr over(const db_window_options& window) const;
     [[nodiscard]] inline db_order_term asc(db_nulls_order nulls = db_nulls_order::default_) const;
@@ -613,18 +748,18 @@ public:
         return unary_expr(db_unary_operator::bit_not);
     }
     [[nodiscard]] db_predicate is_distinct_from(const db_expr& rhs) const {
-        return compare_expr(db_binary_operator::is_distinct_from, rhs);
+        return compare_expr(detail::db_binary_op::is_distinct_from, rhs);
     }
     [[nodiscard]] db_predicate is_not_distinct_from(const db_expr& rhs) const {
-        return compare_expr(db_binary_operator::is_not_distinct_from, rhs);
+        return compare_expr(detail::db_binary_op::is_not_distinct_from, rhs);
     }
-    template <detail::db_parameter v_type>
+    template <db_parameter v_type>
     [[nodiscard]] db_predicate is_distinct_from(v_type&& rhs) const {
-        return compare_expr(db_binary_operator::is_distinct_from, value(std::forward<v_type>(rhs)));
+        return compare_expr(detail::db_binary_op::is_distinct_from, value(std::forward<v_type>(rhs)));
     }
-    template <detail::db_parameter v_type>
+    template <db_parameter v_type>
     [[nodiscard]] db_predicate is_not_distinct_from(v_type&& rhs) const {
-        return compare_expr(db_binary_operator::is_not_distinct_from, value(std::forward<v_type>(rhs)));
+        return compare_expr(detail::db_binary_op::is_not_distinct_from, value(std::forward<v_type>(rhs)));
     }
     [[nodiscard]] db_predicate is_null() const {
         return unary_predicate(db_unary_operator::is_null);
@@ -645,16 +780,16 @@ public:
         return unary_predicate(db_unary_operator::is_not_false);
     }
     [[nodiscard]] db_predicate like(std::string_view pattern) const {
-        return compare_expr(db_binary_operator::like, value(pattern));
+        return compare_expr(detail::db_binary_op::like, value(pattern));
     }
     [[nodiscard]] db_predicate not_like(std::string_view pattern) const {
-        return compare_expr(db_binary_operator::not_like, value(pattern));
+        return compare_expr(detail::db_binary_op::not_like, value(pattern));
     }
-    template <detail::db_parameter lower_type, detail::db_parameter upper_type>
+    template <db_parameter lower_type, db_parameter upper_type>
     [[nodiscard]] db_predicate between(lower_type&& lower, upper_type&& upper) const {
         return between(value(std::forward<lower_type>(lower)), value(std::forward<upper_type>(upper)));
     }
-    template <detail::db_parameter lower_type, detail::db_parameter upper_type>
+    template <db_parameter lower_type, db_parameter upper_type>
     [[nodiscard]] db_predicate not_between(lower_type&& lower, upper_type&& upper) const {
         return not_between(value(std::forward<lower_type>(lower)), value(std::forward<upper_type>(upper)));
     }
@@ -669,9 +804,12 @@ private:
     friend class detail::db_owned_expression;
     friend struct detail::db_dialect_access;
     friend class db_query;
+    friend class pg_expr;
     friend class db_tuple;
     template <typename, fixed_string>
     friend class db_field_reference;
+    template <typename, fixed_string>
+    friend class pg_field_reference;
     friend void detail::append_db_expression(std::string& output, const db_expr& expression, db_driver driver);
     friend detail::db_selected_projection detail::apply_projection(db_query& query, std::span<const db_selection> selection, std::string_view qualifier, bool returning, std::string_view root_table, const detail::db_selected_projection* previous);
     template <typename assigned_type, typename sink_type>
@@ -704,37 +842,36 @@ private:
         return std::move(owned_);
     }
 
-    // PostgreSQL-only expression helpers retained privately for ORM field
-    // references and exposed publicly through db_pg.h (pg_expr).
+    // PostgreSQL-only expression helpers exposed publicly through db_pg.h.
     [[nodiscard]] db_expr json_get_text(std::string_view key) const {
-        return binary(db_binary_operator::json_get_text, value(key));
+        return binary_op(detail::db_binary_op::json_get_text, value(key));
     }
     [[nodiscard]] db_expr json_path_text(argument_list<std::string_view> path) const {
-        return apply_json_path(db_binary_operator::json_path_text, path.span());
+        return apply_json_path(detail::db_binary_op::json_path_text, path.span());
     }
     [[nodiscard]] db_predicate ilike(std::string_view pattern) const {
-        return compare_expr(db_binary_operator::i_like, value(pattern));
+        return compare_expr(detail::db_binary_op::i_like, value(pattern));
     }
     [[nodiscard]] db_predicate not_ilike(std::string_view pattern) const {
-        return compare_expr(db_binary_operator::not_i_like, value(pattern));
+        return compare_expr(detail::db_binary_op::not_i_like, value(pattern));
     }
     [[nodiscard]] db_predicate regex(std::string_view pattern) const {
-        return compare_expr(db_binary_operator::regex, value(pattern));
+        return compare_expr(detail::db_binary_op::regex, value(pattern));
     }
     [[nodiscard]] db_predicate iregex(std::string_view pattern) const {
-        return compare_expr(db_binary_operator::regex_insensitive, value(pattern));
+        return compare_expr(detail::db_binary_op::regex_insensitive, value(pattern));
     }
 
-    [[nodiscard]] db_expr binary(db_binary_operator op, const db_expr& rhs) const {
+    [[nodiscard]] db_expr binary_op(detail::db_binary_op op, const db_expr& rhs) const {
         return db_expr(detail::db_owned_expression::make_binary(owned_, op, rhs.owned_));
     }
     [[nodiscard]] db_expr unary_expr(db_unary_operator op) const {
         return db_expr(detail::db_owned_expression::make_unary(op, owned_));
     }
-    [[nodiscard]] db_expr apply_json_path(db_binary_operator op, std::span<const std::string_view> path) const {
+    [[nodiscard]] db_expr apply_json_path(detail::db_binary_op op, std::span<const std::string_view> path) const {
         return db_expr(detail::db_owned_expression::make_json_path_op(owned_, op, path));
     }
-    [[nodiscard]] db_predicate compare_expr(db_binary_operator op, const db_expr& rhs) const {
+    [[nodiscard]] db_predicate compare_expr(detail::db_binary_op op, const db_expr& rhs) const {
         return db_predicate(detail::db_owned_expression::make_binary(owned_, op, rhs.owned_));
     }
     [[nodiscard]] db_predicate unary_predicate(db_unary_operator op) const {
@@ -745,102 +882,158 @@ private:
 };
 
 [[nodiscard]] inline db_expr operator+(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::add, rhs.owned()));
+    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::add, rhs.owned()));
 }
 [[nodiscard]] inline db_expr operator-(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::subtract, rhs.owned()));
+    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::subtract, rhs.owned()));
 }
 [[nodiscard]] inline db_expr operator*(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::multiply, rhs.owned()));
+    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::multiply, rhs.owned()));
 }
 [[nodiscard]] inline db_expr operator/(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::divide, rhs.owned()));
+    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::divide, rhs.owned()));
 }
 [[nodiscard]] inline db_expr operator%(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::modulo, rhs.owned()));
+    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::modulo, rhs.owned()));
 }
 [[nodiscard]] inline db_expr operator&(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::bit_and, rhs.owned()));
+    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::bit_and, rhs.owned()));
 }
 [[nodiscard]] inline db_expr operator|(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::bit_or, rhs.owned()));
+    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::bit_or, rhs.owned()));
 }
 [[nodiscard]] inline db_expr operator^(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::bit_xor, rhs.owned()));
+    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::bit_xor, rhs.owned()));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
 [[nodiscard]] db_expr operator+(const db_expr& lhs, v_type&& rhs) {
     return lhs + db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_expr operator+(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) + rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_expr operator-(const db_expr& lhs, v_type&& rhs) {
     return lhs - db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_expr operator-(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) - rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_expr operator*(const db_expr& lhs, v_type&& rhs) {
     return lhs * db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_expr operator*(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) * rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_expr operator/(const db_expr& lhs, v_type&& rhs) {
     return lhs / db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_expr operator/(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) / rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_expr operator%(const db_expr& lhs, v_type&& rhs) {
     return lhs % db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_expr operator%(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) % rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_expr operator&(const db_expr& lhs, v_type&& rhs) {
     return lhs & db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_expr operator&(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) & rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_expr operator|(const db_expr& lhs, v_type&& rhs) {
     return lhs | db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_expr operator|(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) | rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_expr operator^(const db_expr& lhs, v_type&& rhs) {
     return lhs ^ db_expr::value(std::forward<v_type>(rhs));
 }
+template <db_scalar_operand v_type>
+[[nodiscard]] db_expr operator^(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) ^ rhs;
+}
 [[nodiscard]] inline db_predicate operator==(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::equal, rhs.owned()));
+    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::equal, rhs.owned()));
 }
 [[nodiscard]] inline db_predicate operator!=(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::not_equal, rhs.owned()));
+    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::not_equal, rhs.owned()));
 }
 [[nodiscard]] inline db_predicate operator<(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::less, rhs.owned()));
+    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::less, rhs.owned()));
 }
 [[nodiscard]] inline db_predicate operator<=(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::less_equal, rhs.owned()));
+    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::less_equal, rhs.owned()));
 }
 [[nodiscard]] inline db_predicate operator>(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::greater, rhs.owned()));
+    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::greater, rhs.owned()));
 }
 [[nodiscard]] inline db_predicate operator>=(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), db_binary_operator::greater_equal, rhs.owned()));
+    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::greater_equal, rhs.owned()));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
 [[nodiscard]] db_predicate operator==(const db_expr& lhs, v_type&& rhs) {
     return lhs == db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator==(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) == rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_predicate operator!=(const db_expr& lhs, v_type&& rhs) {
     return lhs != db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator!=(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) != rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_predicate operator<(const db_expr& lhs, v_type&& rhs) {
     return lhs < db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator<(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) < rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_predicate operator<=(const db_expr& lhs, v_type&& rhs) {
     return lhs <= db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator<=(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) <= rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_predicate operator>(const db_expr& lhs, v_type&& rhs) {
     return lhs > db_expr::value(std::forward<v_type>(rhs));
 }
-template <detail::db_parameter v_type>
+template <db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator>(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) > rhs;
+}
+template <db_scalar_operand v_type>
 [[nodiscard]] db_predicate operator>=(const db_expr& lhs, v_type&& rhs) {
     return lhs >= db_expr::value(std::forward<v_type>(rhs));
+}
+template <db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator>=(v_type&& lhs, const db_expr& rhs) {
+    return db_expr::value(std::forward<v_type>(lhs)) >= rhs;
 }
 
 struct db_order_term final {
@@ -915,18 +1108,28 @@ struct db_assignment final {
     }
 };
 
-struct db_named_argument final {
+namespace detail {
+
+struct db_named_arg final {
     borrowed_text name_{};
     db_expr value_{};
 };
+
+struct db_window_spec final {
+    borrowed_span<db_expr> partition_by_{};
+    borrowed_span<db_order_term> order_by_{};
+    std::optional<db_window_frame_spec> frame_{};
+};
+
+}  // namespace detail
 
 // INSERT ... ON CONFLICT, fields named after PostgreSQL's grammar
 // (https://www.postgresql.org/docs/current/sql-insert.html):
 //   ON CONFLICT [ ( conflict_target_ ) [ WHERE index_predicate_ ] | ON CONSTRAINT constraint_ ]
 //     DO NOTHING | DO UPDATE SET update_columns_, update_set_ [ WHERE update_where_ ]
 // db_query::on_conflict and repository upsert/on_conflict consume the same
-// struct; repository upsert defaults an empty PostgreSQL target to the
-// primary key and its SET list to the inserted non-key columns.
+// struct; conflict_target_ names the target columns explicitly when DO UPDATE
+// is used, while an empty target is valid only for DO NOTHING or MariaDB.
 // span 及元素中的文本均为借用；调用入口同步复制或导入。
 // 独立保存 options 时，数组及文本 owner 必须存活到入口消费完成。
 struct db_conflict_options final {
@@ -953,14 +1156,14 @@ inline db_expr db_expr::call(std::string_view function, argument_list<db_expr> a
 inline db_expr db_expr::case_when(argument_list<db_case_branch> branches, const db_expr& otherwise) {
     return db_expr(detail::db_owned_expression::make_case_when(branches.span(), otherwise.owned_));
 }
-inline db_expr db_expr::aggregate(std::string_view function, argument_list<db_expr> args, bool distinct) {
-    return db_expr(detail::db_owned_expression::make_aggregate(function, args.span(), distinct, {}));
+inline db_expr db_expr::aggregate(std::string_view function, argument_list<db_expr> args, db_set_quantifier quantifier) {
+    return db_expr(detail::db_owned_expression::make_aggregate(function, args.span(), quantifier == db_set_quantifier::distinct, {}));
 }
-inline db_expr db_expr::count(const db_expr& arg, bool distinct) {
-    return aggregate("count", std::span<const db_expr>(&arg, 1), distinct);
+inline db_expr db_expr::count(const db_expr& arg, db_set_quantifier quantifier) {
+    return aggregate("count", std::span<const db_expr>(&arg, 1), quantifier);
 }
-inline db_expr db_expr::sum(const db_expr& arg, bool distinct) {
-    return aggregate("sum", std::span<const db_expr>(&arg, 1), distinct);
+inline db_expr db_expr::sum(const db_expr& arg, db_set_quantifier quantifier) {
+    return aggregate("sum", std::span<const db_expr>(&arg, 1), quantifier);
 }
 inline db_expr(db_expr::min)(const db_expr& arg) {
     return aggregate("min", std::span<const db_expr>(&arg, 1));
@@ -968,14 +1171,18 @@ inline db_expr(db_expr::min)(const db_expr& arg) {
 inline db_expr(db_expr::max)(const db_expr& arg) {
     return aggregate("max", std::span<const db_expr>(&arg, 1));
 }
-inline db_expr db_expr::avg(const db_expr& arg, bool distinct) {
-    return aggregate("avg", std::span<const db_expr>(&arg, 1), distinct);
+inline db_expr db_expr::avg(const db_expr& arg, db_set_quantifier quantifier) {
+    return aggregate("avg", std::span<const db_expr>(&arg, 1), quantifier);
 }
 inline db_selection db_expr::as(borrowed_text alias_name) const {
     return db_selection(alias_name, *this);
 }
 inline db_expr db_expr::over(const db_window_options& window) const {
-    return db_expr(detail::db_owned_expression::make_over(owned_, window));
+    std::optional<detail::db_window_frame_spec> frame;
+    if (window.frame_) {
+        frame.emplace(detail::db_window_frame_spec{detail::to_window_frame_kind(window.frame_->kind_), window.frame_->start_, window.frame_->end_});
+    }
+    return db_expr(detail::db_owned_expression::make_over(owned_, detail::db_window_spec{window.partition_by_, window.order_by_, frame}));
 }
 inline db_order_term db_expr::asc(db_nulls_order nulls) const {
     return db_order_term{*this, order_direction::asc, nulls};
@@ -1051,21 +1258,20 @@ public:
 
     // Replacing SELECT, GROUP BY, DISTINCT ON or RETURNING lists preserves
     // the previous clause on validation or allocation failure.
-    derived_type& select(std::span<const db_selection> projections) & RUVIA_LIFETIMEBOUND;
-    derived_type&& select(std::span<const db_selection> projections) && RUVIA_LIFETIMEBOUND {
-        return std::move(select(projections));
+    derived_type& select(argument_list<db_selection> projections) & RUVIA_LIFETIMEBOUND;
+    derived_type&& select(argument_list<db_selection> projections) && RUVIA_LIFETIMEBOUND {
+        return std::move(select(projections.span()));
     }
-    derived_type& select(std::initializer_list<db_selection> projections) & RUVIA_LIFETIMEBOUND {
-        return select(std::span<const db_selection>(projections.begin(), projections.size()));
+    template <typename selection_type>
+        requires(std::convertible_to<selection_type&&, db_selection> && !std::constructible_from<argument_list<db_selection>, selection_type&&>)
+    derived_type& select(selection_type&& projection) & RUVIA_LIFETIMEBOUND {
+        const db_selection single(std::forward<selection_type>(projection));
+        return select(std::span<const db_selection>(&single, 1));
     }
-    derived_type&& select(std::initializer_list<db_selection> projections) && RUVIA_LIFETIMEBOUND {
-        return std::move(select(projections));
-    }
-    derived_type& select(const db_selection& projection) & RUVIA_LIFETIMEBOUND {
-        return select(std::span<const db_selection>(&projection, 1));
-    }
-    derived_type&& select(const db_selection& projection) && RUVIA_LIFETIMEBOUND {
-        return std::move(select(projection));
+    template <typename selection_type>
+        requires(std::convertible_to<selection_type&&, db_selection> && !std::constructible_from<argument_list<db_selection>, selection_type&&>)
+    derived_type&& select(selection_type&& projection) && RUVIA_LIFETIMEBOUND {
+        return std::move(select(std::forward<selection_type>(projection)));
     }
     derived_type& add_select(const db_selection& projection) & RUVIA_LIFETIMEBOUND;
     derived_type&& add_select(const db_selection& projection) && RUVIA_LIFETIMEBOUND {
@@ -1093,21 +1299,33 @@ public:
     derived_type&& clear_source() && RUVIA_LIFETIMEBOUND {
         return std::move(clear_source());
     }
-    derived_type& join(db_join_type type, std::string_view table, const db_expr& on = {}, std::string_view alias = {}, argument_list<std::string_view> using_columns = {}) & RUVIA_LIFETIMEBOUND;
-    derived_type&& join(db_join_type type, std::string_view table, const db_expr& on = {}, std::string_view alias = {}, argument_list<std::string_view> using_columns = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join(type, table, on, alias, using_columns.span()));
+    derived_type& join(db_join_type type, std::string_view table, const db_expr& on = {}) & RUVIA_LIFETIMEBOUND;
+    derived_type&& join(db_join_type type, std::string_view table, const db_expr& on = {}) && RUVIA_LIFETIMEBOUND {
+        return std::move(join(type, table, on));
+    }
+    derived_type& join(db_join_type type, std::string_view table, std::string_view alias, const db_expr& on = {}) & RUVIA_LIFETIMEBOUND;
+    derived_type&& join(db_join_type type, std::string_view table, std::string_view alias, const db_expr& on = {}) && RUVIA_LIFETIMEBOUND {
+        return std::move(join(type, table, alias, on));
+    }
+    derived_type& join_using(db_join_type type, std::string_view table, argument_list<std::string_view> using_columns) & RUVIA_LIFETIMEBOUND;
+    derived_type&& join_using(db_join_type type, std::string_view table, argument_list<std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
+        return std::move(join_using(type, table, using_columns.span()));
+    }
+    derived_type& join_using(db_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns) & RUVIA_LIFETIMEBOUND;
+    derived_type&& join_using(db_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
+        return std::move(join_using(type, table, alias, using_columns.span()));
     }
     template <typename source_type>
-    derived_type& join(db_join_type type, const db_query_clauses<source_type>& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND;
+    derived_type& join(db_join_type type, const db_query_clauses<source_type>& query, std::string_view alias, const db_expr& on = {}, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type&& join(db_join_type type, const db_query_clauses<source_type>& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join(type, query, on, alias, options));
+    derived_type&& join(db_join_type type, const db_query_clauses<source_type>& query, std::string_view alias, const db_expr& on = {}, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
+        return std::move(join(type, query, alias, on, options));
     }
     template <typename source_type>
-    derived_type& join(db_join_type type, db_query_clauses<source_type>&& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND;
+    derived_type& join(db_join_type type, db_query_clauses<source_type>&& query, std::string_view alias, const db_expr& on = {}, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND;
     template <typename source_type>
-    derived_type&& join(db_join_type type, db_query_clauses<source_type>&& query, const db_expr& on, std::string_view alias, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join(type, std::move(query), on, alias, options));
+    derived_type&& join(db_join_type type, db_query_clauses<source_type>&& query, std::string_view alias, const db_expr& on = {}, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
+        return std::move(join(type, std::move(query), alias, on, options));
     }
     derived_type& where(const db_expr& predicate) & RUVIA_LIFETIMEBOUND;
     derived_type&& where(const db_expr& predicate) && RUVIA_LIFETIMEBOUND {
@@ -1165,29 +1383,13 @@ public:
     derived_type&& limit(std::optional<query_row_count> count) && RUVIA_LIFETIMEBOUND {
         return std::move(limit(count));
     }
-    template <std::integral integer_type>
-        requires(!std::same_as<integer_type, bool>)
-    derived_type& limit(integer_type count) & RUVIA_LIFETIMEBOUND;
-    template <std::integral integer_type>
-        requires(!std::same_as<integer_type, bool>)
-    derived_type&& limit(integer_type count) && RUVIA_LIFETIMEBOUND {
-        return std::move(limit(count));
-    }
     derived_type& offset(std::optional<query_row_count> count) & RUVIA_LIFETIMEBOUND;
     derived_type&& offset(std::optional<query_row_count> count) && RUVIA_LIFETIMEBOUND {
         return std::move(offset(count));
     }
-    template <std::integral integer_type>
-        requires(!std::same_as<integer_type, bool>)
-    derived_type& offset(integer_type count) & RUVIA_LIFETIMEBOUND;
-    template <std::integral integer_type>
-        requires(!std::same_as<integer_type, bool>)
-    derived_type&& offset(integer_type count) && RUVIA_LIFETIMEBOUND {
-        return std::move(offset(count));
-    }
-    derived_type& distinct(bool enabled = true) & RUVIA_LIFETIMEBOUND;
-    derived_type&& distinct(bool enabled = true) && RUVIA_LIFETIMEBOUND {
-        return std::move(distinct(enabled));
+    derived_type& distinct(db_set_quantifier quantifier = db_set_quantifier::distinct) & RUVIA_LIFETIMEBOUND;
+    derived_type&& distinct(db_set_quantifier quantifier = db_set_quantifier::distinct) && RUVIA_LIFETIMEBOUND {
+        return std::move(distinct(quantifier));
     }
     derived_type& returning(argument_list<db_selection> expressions) & RUVIA_LIFETIMEBOUND;
     derived_type&& returning(argument_list<db_selection> expressions) && RUVIA_LIFETIMEBOUND {
@@ -1235,21 +1437,22 @@ public:
     derived_type&& set(std::string_view column, const db_expr& value) && RUVIA_LIFETIMEBOUND {
         return std::move(set(column, value));
     }
-    derived_type& set(const db_assignment& assignment) & RUVIA_LIFETIMEBOUND;
-    derived_type&& set(const db_assignment& assignment) && RUVIA_LIFETIMEBOUND {
+    template <typename assignment_type>
+        requires std::same_as<std::remove_cvref_t<assignment_type>, db_assignment>
+    derived_type& set(assignment_type&& assignment) & RUVIA_LIFETIMEBOUND {
+        target_query().do_set(assignment);
+        return derived();
+    }
+    template <typename assignment_type>
+        requires std::same_as<std::remove_cvref_t<assignment_type>, db_assignment>
+    derived_type&& set(assignment_type&& assignment) && RUVIA_LIFETIMEBOUND {
         return std::move(set(assignment));
     }
     // A batch is published only after every assignment is prepared. Failure
     // preserves the previous assignments; duplicate columns use the last value.
-    derived_type& set(std::span<const db_assignment> assignments) & RUVIA_LIFETIMEBOUND;
-    derived_type&& set(std::span<const db_assignment> assignments) && RUVIA_LIFETIMEBOUND {
-        return std::move(set(assignments));
-    }
-    derived_type& set(std::initializer_list<db_assignment> assignments) & RUVIA_LIFETIMEBOUND {
-        return set(std::span<const db_assignment>(assignments.begin(), assignments.size()));
-    }
-    derived_type&& set(std::initializer_list<db_assignment> assignments) && RUVIA_LIFETIMEBOUND {
-        return std::move(set(assignments));
+    derived_type& set(argument_list<db_assignment> assignments) & RUVIA_LIFETIMEBOUND;
+    derived_type&& set(argument_list<db_assignment> assignments) && RUVIA_LIFETIMEBOUND {
+        return std::move(set(assignments.span()));
     }
     derived_type& delete_from(std::string_view table, std::string_view alias = {}) & RUVIA_LIFETIMEBOUND;
     derived_type&& delete_from(std::string_view table, std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
@@ -1358,6 +1561,8 @@ private:
     friend struct detail::qualified_expression_importer;
     friend struct detail::db_dialect_access;
     friend class db_schema;
+    friend class db_transaction;
+    friend class db_pipeline;
     // The result cache reads each statement's cache options.
     friend class detail::db_query_cache_state;
     friend struct detail::db_query_plan;
@@ -1365,6 +1570,10 @@ private:
     friend class db_query_builder;
     template <typename>
     friend class db_write_query_builder;
+    template <typename>
+    friend class pg_query_builder;
+    template <typename>
+    friend class pg_write_query_builder;
     template <typename>
     friend class db_repository;
     template <typename e_type, typename c_type>
@@ -1386,12 +1595,12 @@ private:
     void do_select(std::span<const db_selection> projections);
     void do_add_select(const db_selection& projection);
     void do_from(std::string_view table, std::string_view alias);
-    void do_from(const db_query& query, std::string_view alias, const db_source_options& options);
-    void do_from(db_query&& query, std::string_view alias, const db_source_options& options);
+    void do_from(const db_query& query, std::string_view alias, const detail::db_source_spec& options);
+    void do_from(db_query&& query, std::string_view alias, const detail::db_source_spec& options);
     void do_clear_source();
-    void do_join(db_join_type type, std::string_view table, const db_expr& on, std::string_view alias, std::span<const std::string_view> using_columns);
-    void do_join(db_join_type type, const db_query& query, const db_expr& on, std::string_view alias, const db_source_options& options);
-    void do_join(db_join_type type, db_query&& query, const db_expr& on, std::string_view alias, const db_source_options& options);
+    void do_join(detail::db_join_kind type, std::string_view table, const db_expr& on, std::string_view alias, std::span<const std::string_view> using_columns);
+    void do_join(detail::db_join_kind type, const db_query& query, const db_expr& on, std::string_view alias, const detail::db_source_spec& options);
+    void do_join(detail::db_join_kind type, db_query&& query, const db_expr& on, std::string_view alias, const detail::db_source_spec& options);
     void do_where(const db_expr& predicate);
     void do_and_where(const db_expr& predicate);
     void do_or_where(const db_expr& predicate);
@@ -1419,17 +1628,17 @@ private:
     void do_set(const db_assignment& assignment);
     void do_set(std::span<const db_assignment> assignments);
     void do_delete_from(std::string_view table, std::string_view alias);
-    void do_lock(const db_lock_options& options);
+    void do_lock(const detail::db_lock_spec& options);
     void do_clear_lock();
-    void do_with(std::string_view name, const db_query& query, const db_cte_options& options);
-    void do_with(std::string_view name, db_query&& query, const db_cte_options& options);
-    void do_combine(db_set_operation operation, const db_query& query);
-    void do_combine(db_set_operation operation, db_query&& query);
+    void do_with(std::string_view name, const db_query& query, const detail::db_cte_spec& options);
+    void do_with(std::string_view name, db_query&& query, const detail::db_cte_spec& options);
+    void do_combine(detail::db_set_op operation, const db_query& query);
+    void do_combine(detail::db_set_op operation, db_query&& query);
 
     // Dialect-specific clauses exposed publicly via dialect builders and
     // accessible to ORM query builders.
-    void do_from_function(const db_expr& function, std::string_view alias, const db_source_options& options);
-    void do_join_function(db_join_type type, const db_expr& function, const db_expr& on, std::string_view alias, const db_source_options& options);
+    void do_from_function(const db_expr& function, std::string_view alias, const detail::db_source_spec& options);
+    void do_join_function(detail::db_join_kind type, const db_expr& function, const db_expr& on, std::string_view alias, const detail::db_source_spec& options);
     void do_distinct_on(std::span<const db_expr> expressions);
     void do_update_from(std::string_view table, std::string_view alias);
     void do_update_from(const db_query& query, std::string_view alias);
@@ -1441,7 +1650,7 @@ private:
     db_expression column(std::string_view name, std::string_view table = {});
     db_expression star(std::string_view table = {});
     db_expression value(const db_value& value);
-    template <detail::db_parameter value_type>
+    template <db_parameter value_type>
         requires(!std::same_as<std::remove_cvref_t<value_type>, db_value>)
     db_expression value(value_type&& value) {
         return this->value(detail::make_immediate_db_parameter(std::forward<value_type>(value)));
@@ -1450,7 +1659,7 @@ private:
     db_expression null_value();
     db_expression default_value();
     db_expression call(std::string_view function, std::span<const db_expression> args = {});
-    db_expression binary(db_expression lhs, db_binary_operator op, db_expression rhs);
+    db_expression binary(db_expression lhs, detail::db_binary_op op, db_expression rhs);
     db_expression unary(db_unary_operator op, db_expression value);
     db_expression alias(db_expression value, std::string_view name);
     // The rvalue overloads take over an argument with owned storage and copy any
@@ -1481,9 +1690,11 @@ private:
     [[nodiscard]] std::optional<std::chrono::milliseconds> cache_duration() const;
     [[nodiscard]] std::string_view cache_id() const& RUVIA_LIFETIMEBOUND;
     std::string_view cache_id() const&& = delete;
+    [[nodiscard]] const std::vector<std::string>& cache_tags() const& RUVIA_LIFETIMEBOUND;
+    const std::vector<std::string>& cache_tags() const&& = delete;
     [[nodiscard]] detail::db_cache_shape cache_shape() const;
     void copy_cache(const db_query& source, detail::db_cache_shape shape);
-    void with_columns(std::string_view name, const db_query& query, db_materialization materialization, std::span<const std::string> columns);
+    void with_columns(std::string_view name, const db_query& query, detail::db_cte_materialization materialization, std::span<const std::string> columns);
 
     using storage_owner_type = std::unique_ptr<detail::db_query_storage>;
     explicit db_query(storage_owner_type storage) noexcept;
@@ -1492,7 +1703,7 @@ private:
     [[nodiscard]] const detail::db_query_storage& storage() const;
     [[nodiscard]] std::size_t require_expression(db_expression expression) const;
     void require_select_query() const;
-    db_query& combine_clause_predicate(std::size_t& clause, db_binary_operator op, const db_expr& predicate);
+    db_query& combine_clause_predicate(std::size_t& clause, detail::db_binary_op op, const db_expr& predicate);
     // Every expression builder constructs exactly its own node kind and
     // appends it here; the returned handle addresses the appended node.
     [[nodiscard]] detail::db_query_node make_node(detail::db_node_kind kind, std::span<const db_expression> args = {}) const;
@@ -1501,8 +1712,6 @@ private:
     [[nodiscard]] db_query adopt(db_query&& query) const;
     [[nodiscard]] db_expression add_subquery(detail::db_node_kind kind, db_query&& query);
     void limit_to_at_most_one();
-    db_query& set_limit_value(std::uint64_t count);
-    db_query& set_offset_value(std::uint64_t count);
     storage_owner_type storage_;
 };
 
@@ -1528,8 +1737,8 @@ derived_type& db_query_clauses<derived_type>::cache(const db_cache_options& opti
     return derived();
 }
 template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::select(std::span<const db_selection> projections) & {
-    target_query().do_select(projections);
+derived_type& db_query_clauses<derived_type>::select(argument_list<db_selection> projections) & {
+    target_query().do_select(projections.span());
     return derived();
 }
 template <typename derived_type>
@@ -1545,13 +1754,13 @@ derived_type& db_query_clauses<derived_type>::from(std::string_view table, std::
 template <typename derived_type>
 template <typename source_type>
 derived_type& db_query_clauses<derived_type>::from(const db_query_clauses<source_type>& query, std::string_view alias, const db_source_options& options) & {
-    target_query().do_from(query.target_query(), alias, options);
+    target_query().do_from(query.target_query(), alias, detail::db_source_spec{.column_names_ = options.columns_});
     return derived();
 }
 template <typename derived_type>
 template <typename source_type>
 derived_type& db_query_clauses<derived_type>::from(db_query_clauses<source_type>&& query, std::string_view alias, const db_source_options& options) & {
-    target_query().do_from(std::move(query.target_query()), alias, options);
+    target_query().do_from(std::move(query.target_query()), alias, detail::db_source_spec{.column_names_ = options.columns_});
     return derived();
 }
 template <typename derived_type>
@@ -1560,20 +1769,35 @@ derived_type& db_query_clauses<derived_type>::clear_source() & {
     return derived();
 }
 template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::join(db_join_type type, std::string_view table, const db_expr& on, std::string_view alias, argument_list<std::string_view> using_columns) & {
-    target_query().do_join(type, table, on, alias, using_columns.span());
+derived_type& db_query_clauses<derived_type>::join(db_join_type type, std::string_view table, const db_expr& on) & {
+    target_query().do_join(detail::to_join_kind(type), table, on, {}, {});
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::join(db_join_type type, std::string_view table, std::string_view alias, const db_expr& on) & {
+    target_query().do_join(detail::to_join_kind(type), table, on, alias, {});
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::join_using(db_join_type type, std::string_view table, argument_list<std::string_view> using_columns) & {
+    target_query().do_join(detail::to_join_kind(type), table, {}, {}, using_columns.span());
+    return derived();
+}
+template <typename derived_type>
+derived_type& db_query_clauses<derived_type>::join_using(db_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns) & {
+    target_query().do_join(detail::to_join_kind(type), table, {}, alias, using_columns.span());
     return derived();
 }
 template <typename derived_type>
 template <typename source_type>
-derived_type& db_query_clauses<derived_type>::join(db_join_type type, const db_query_clauses<source_type>& query, const db_expr& on, std::string_view alias, const db_source_options& options) & {
-    target_query().do_join(type, query.target_query(), on, alias, options);
+derived_type& db_query_clauses<derived_type>::join(db_join_type type, const db_query_clauses<source_type>& query, std::string_view alias, const db_expr& on, const db_source_options& options) & {
+    target_query().do_join(detail::to_join_kind(type), query.target_query(), on, alias, detail::db_source_spec{.column_names_ = options.columns_});
     return derived();
 }
 template <typename derived_type>
 template <typename source_type>
-derived_type& db_query_clauses<derived_type>::join(db_join_type type, db_query_clauses<source_type>&& query, const db_expr& on, std::string_view alias, const db_source_options& options) & {
-    target_query().do_join(type, std::move(query.target_query()), on, alias, options);
+derived_type& db_query_clauses<derived_type>::join(db_join_type type, db_query_clauses<source_type>&& query, std::string_view alias, const db_expr& on, const db_source_options& options) & {
+    target_query().do_join(detail::to_join_kind(type), std::move(query.target_query()), on, alias, detail::db_source_spec{.column_names_ = options.columns_});
     return derived();
 }
 template <typename derived_type>
@@ -1647,33 +1871,13 @@ derived_type& db_query_clauses<derived_type>::limit(std::optional<query_row_coun
     return derived();
 }
 template <typename derived_type>
-template <std::integral integer_type>
-    requires(!std::same_as<integer_type, bool>)
-derived_type& db_query_clauses<derived_type>::limit(integer_type count) & {
-    if (!std::cmp_greater_equal(+count, 0)) {
-        throw std::invalid_argument("database query limit must not be negative");
-    }
-    target_query().set_limit_value(static_cast<std::uint64_t>(count));
-    return derived();
-}
-template <typename derived_type>
 derived_type& db_query_clauses<derived_type>::offset(std::optional<query_row_count> count) & {
     target_query().do_offset(count);
     return derived();
 }
 template <typename derived_type>
-template <std::integral integer_type>
-    requires(!std::same_as<integer_type, bool>)
-derived_type& db_query_clauses<derived_type>::offset(integer_type count) & {
-    if (!std::cmp_greater_equal(+count, 0)) {
-        throw std::invalid_argument("database query offset must not be negative");
-    }
-    target_query().set_offset_value(static_cast<std::uint64_t>(count));
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::distinct(bool enabled) & {
-    target_query().do_distinct(enabled);
+derived_type& db_query_clauses<derived_type>::distinct(db_set_quantifier quantifier) & {
+    target_query().do_distinct(quantifier == db_set_quantifier::distinct);
     return derived();
 }
 template <typename derived_type>
@@ -1719,13 +1923,8 @@ derived_type& db_query_clauses<derived_type>::set(std::string_view column, const
     return derived();
 }
 template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::set(const db_assignment& assignment) & {
-    target_query().do_set(assignment);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::set(std::span<const db_assignment> assignments) & {
-    target_query().do_set(assignments);
+derived_type& db_query_clauses<derived_type>::set(argument_list<db_assignment> assignments) & {
+    target_query().do_set(assignments.span());
     return derived();
 }
 template <typename derived_type>
@@ -1735,7 +1934,7 @@ derived_type& db_query_clauses<derived_type>::delete_from(std::string_view table
 }
 template <typename derived_type>
 derived_type& db_query_clauses<derived_type>::lock(const db_lock_options& options) & {
-    target_query().do_lock(options);
+    target_query().do_lock(detail::db_lock_spec{.mode_ = detail::to_row_lock_mode(options.mode_), .nowait_ = options.nowait_, .skip_locked_ = options.skip_locked_});
     return derived();
 }
 template <typename derived_type>
@@ -1746,25 +1945,25 @@ derived_type& db_query_clauses<derived_type>::clear_lock() & {
 template <typename derived_type>
 template <typename source_type>
 derived_type& db_query_clauses<derived_type>::with(std::string_view name, const db_query_clauses<source_type>& query, const db_cte_options& options) & {
-    target_query().do_with(name, query.target_query(), options);
+    target_query().do_with(name, query.target_query(), detail::db_cte_spec{.recursive_ = options.recursive_, .columns_ = options.columns_});
     return derived();
 }
 template <typename derived_type>
 template <typename source_type>
 derived_type& db_query_clauses<derived_type>::with(std::string_view name, db_query_clauses<source_type>&& query, const db_cte_options& options) & {
-    target_query().do_with(name, std::move(query.target_query()), options);
+    target_query().do_with(name, std::move(query.target_query()), detail::db_cte_spec{.recursive_ = options.recursive_, .columns_ = options.columns_});
     return derived();
 }
 template <typename derived_type>
 template <typename source_type>
 derived_type& db_query_clauses<derived_type>::combine(db_set_operation operation, const db_query_clauses<source_type>& query) & {
-    target_query().do_combine(operation, query.target_query());
+    target_query().do_combine(detail::to_set_op(operation), query.target_query());
     return derived();
 }
 template <typename derived_type>
 template <typename source_type>
 derived_type& db_query_clauses<derived_type>::combine(db_set_operation operation, db_query_clauses<source_type>&& query) & {
-    target_query().do_combine(operation, std::move(query.target_query()));
+    target_query().do_combine(detail::to_set_op(operation), std::move(query.target_query()));
     return derived();
 }
 
@@ -1780,46 +1979,48 @@ public:
     }
 
     [[nodiscard]] db_predicate operator==(const db_tuple& rhs) const {
-        return compare(db_binary_operator::equal, rhs);
+        return compare(detail::db_binary_op::equal, rhs);
     }
     [[nodiscard]] db_predicate operator!=(const db_tuple& rhs) const {
-        return compare(db_binary_operator::not_equal, rhs);
+        return compare(detail::db_binary_op::not_equal, rhs);
     }
     [[nodiscard]] db_predicate operator<(const db_tuple& rhs) const {
-        return compare(db_binary_operator::less, rhs);
+        return compare(detail::db_binary_op::less, rhs);
     }
     [[nodiscard]] db_predicate operator<=(const db_tuple& rhs) const {
-        return compare(db_binary_operator::less_equal, rhs);
+        return compare(detail::db_binary_op::less_equal, rhs);
     }
     [[nodiscard]] db_predicate operator>(const db_tuple& rhs) const {
-        return compare(db_binary_operator::greater, rhs);
+        return compare(detail::db_binary_op::greater, rhs);
     }
     [[nodiscard]] db_predicate operator>=(const db_tuple& rhs) const {
-        return compare(db_binary_operator::greater_equal, rhs);
+        return compare(detail::db_binary_op::greater_equal, rhs);
     }
     [[nodiscard]] db_predicate is_distinct_from(const db_tuple& rhs) const {
-        return compare(db_binary_operator::is_distinct_from, rhs);
+        return compare(detail::db_binary_op::is_distinct_from, rhs);
     }
     [[nodiscard]] db_predicate is_not_distinct_from(const db_tuple& rhs) const {
-        return compare(db_binary_operator::is_not_distinct_from, rhs);
+        return compare(detail::db_binary_op::is_not_distinct_from, rhs);
     }
     [[nodiscard]] db_predicate in(argument_list<db_tuple> rows) const {
-        return compare_list(db_binary_operator::in, rows.span());
+        return compare_list(detail::db_binary_op::in, rows.span());
     }
     [[nodiscard]] db_predicate not_in(argument_list<db_tuple> rows) const {
-        return compare_list(db_binary_operator::not_in, rows.span());
+        return compare_list(detail::db_binary_op::not_in, rows.span());
     }
 
 private:
     friend class detail::db_owned_expression;
 
-    [[nodiscard]] db_predicate compare(db_binary_operator op, const db_tuple& rhs) const {
+    [[nodiscard]] db_predicate compare(detail::db_binary_op op, const db_tuple& rhs) const {
         return db_predicate(detail::db_owned_expression::make_binary(owned_, op, rhs.owned_));
     }
-    [[nodiscard]] db_predicate compare_list(db_binary_operator op, std::span<const db_tuple> rows) const {
+    [[nodiscard]] db_predicate compare_list(detail::db_binary_op op, std::span<const db_tuple> rows) const {
         return db_predicate(detail::db_owned_expression::make_in_expr_list(owned_, op, rows));
     }
     detail::db_owned_expression owned_{};
 };
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_DATABASE

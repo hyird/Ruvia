@@ -259,12 +259,12 @@ std::vector<std::string> http_connection_nominated_fields::non_standard_options(
     return result;
 }
 
-std::string http_connection_nominated_fields::rebuild_connection_field(bool retain_upgrade, bool include_non_standard) const {
+std::string http_connection_nominated_fields::rebuild_connection_field(http_connection_rebuild_options options) const {
     std::string output;
-    if (retain_upgrade && has_upgrade_) {
+    if (options.upgrade_ == http_upgrade_field_policy::retain && has_upgrade_) {
         output.append("Upgrade");
     }
-    if (include_non_standard) {
+    if (options.include_non_standard_) {
         write_non_standard_connection_options(tokens(), [&output](std::size_t) -> std::string& {
             if (!output.empty()) {
                 output.append(", ");
@@ -287,14 +287,14 @@ http_connection_nominated_fields parse_http_connection_nominated_fields(const ht
     return nominated;
 }
 
-bool is_http_hop_by_hop_or_nominated_field(std::string_view field_name, const http_connection_nominated_fields& nominated, bool retain_upgrade) noexcept {
-    if (retain_upgrade && nominated.has_upgrade() && http_ascii_equals_ignore_case(field_name, "Upgrade")) {
+bool is_http_hop_by_hop_or_nominated_field(std::string_view field_name, const http_connection_nominated_fields& nominated, http_upgrade_field_policy upgrade) noexcept {
+    if (upgrade == http_upgrade_field_policy::retain && nominated.has_upgrade() && http_ascii_equals_ignore_case(field_name, "Upgrade")) {
         return false;
     }
     return is_http_hop_by_hop_field_name(field_name) || nominated.contains(field_name);
 }
 
 bool is_http_hop_by_hop_trailer_field(std::string_view field_name, const http_connection_nominated_fields& nominated) noexcept {
-    return is_http_hop_by_hop_or_nominated_field(field_name, nominated, false);
+    return is_http_hop_by_hop_or_nominated_field(field_name, nominated, http_upgrade_field_policy::strip);
 }
 }  // namespace ruvia

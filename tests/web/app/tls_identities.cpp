@@ -254,7 +254,7 @@ bool serves_hello(tls_stream& stream) {
         if (decoder) {
             const auto decoded = eof ? decoder->finish_input(response, scratch) : decoder->decode(response, scratch);
             if (const auto* output = decoded.get_if<ruvia::decode_output>()) {
-                body.append(output->bytes());
+                body.append(output->text());
             }
             response.erase(0, decoded.consumed_bytes());
             if (decoded.holds<ruvia::decode_complete>()) {
@@ -511,7 +511,7 @@ TEST(Ruvia, https_selects_identity_by_exact_and_wildcard_sni_then_local_address)
 
     auto& app = ruvia::app();
     app.workers({.worker_count_ = 2})
-        .listen({
+        .set_listeners({{
             .address_ = "0.0.0.0",
             .https_ = port,
             .tls_ =
@@ -523,7 +523,7 @@ TEST(Ruvia, https_selects_identity_by_exact_and_wildcard_sni_then_local_address)
                             .local_addresses_ = {{.address_ = "127.0.0.2", .identity_ = file_identity(local)}},
                         },
                 },
-        })
+        }})
         .on_start(nullptr)
         .on_start([] {
         started().release();
@@ -586,7 +586,7 @@ TEST(Ruvia, https_identities_are_replaced_at_runtime_for_new_handshakes) {
     listener.http3_ = http3_port;
 #endif
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).listen(listener).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).set_listeners({listener}).on_start(nullptr).on_start([] {
         started().release();
     });
     EXPECT_EQ(failure_of([&] {
@@ -757,7 +757,7 @@ TEST(Ruvia, certificate_library_selector_uses_capabilities_rejects_and_preserves
     listener.http3_ = udp.endpoint().port();
 #endif
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).listen(listener).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).set_listeners({listener}).on_start(nullptr).on_start([] {
         started().release();
     });
     ruvia::test::app_run runner(app);
@@ -945,8 +945,8 @@ TEST(Ruvia, certificate_selector_retirement_can_schedule_async_application_repla
     auto retired = retirement.get_future();
     auto& app = ruvia::app();
     app.workers({.worker_count_ = 2})
-        .listen(
-            {.address_ = "127.0.0.1",
+        .set_listeners(
+            {{.address_ = "127.0.0.1",
                 .https_ = port.endpoint().port(),
                 .tls_ =
                     {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = retiring_selector([&] {
@@ -956,7 +956,7 @@ TEST(Ruvia, certificate_selector_retirement_can_schedule_async_application_repla
         } catch (...) {
             retirement.set_exception(std::current_exception());
         }
-    }, retirement_failure)}}})
+    }, retirement_failure)}}}})
         .on_start(nullptr)
         .on_start([] {
         started().release();
@@ -1084,7 +1084,7 @@ TEST(Ruvia, public_certificate_preparation_leaves_caller_worker_responsive_and_p
     group.listen({.address_ = "127.0.0.1", .https_ = group_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = file_identity(first)}}, .dispatch_ = ruvia::listener_dispatch::request_stream});
     EXPECT_FALSE(queued_preparation(runtime, group.start(caller.worker())));
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).listen({.address_ = "127.0.0.1", .https_ = app_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = file_identity(first)}}}).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .https_ = app_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = file_identity(first)}}}}).on_start(nullptr).on_start([] {
         started().release();
     });
     ruvia::test::app_run runner(app);

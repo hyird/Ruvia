@@ -34,7 +34,7 @@ using mutable_byte_view = std::span<std::byte>;
 namespace detail {
 
 template <typename range_type, typename element_type>
-concept temporary_owning_contiguous_range = !std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && !std::ranges::borrowed_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type>;
+concept temporary_owning_contiguous_range = !std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && !std::ranges::borrowed_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, std::remove_cv_t<element_type>>;
 
 // Total pointer order ([comparisons.general]) avoids UB and casts across objects.
 [[nodiscard]] inline bool address_within_range(const void* ptr, const void* begin, std::size_t size) noexcept {
@@ -59,7 +59,7 @@ concept temporary_owning_contiguous_range = !std::is_lvalue_reference_v<range_ty
 
 // HTTP and other octet streams are not Unicode text. These conversions are
 // explicit views of the same bytes; they do not decode or validate charset.
-[[nodiscard]] inline byte_view as_bytes(std::string_view text) noexcept {
+[[nodiscard]] inline byte_view as_bytes(std::string_view text RUVIA_LIFETIMEBOUND) noexcept {
     return std::as_bytes(std::span<const char>(text.data(), text.size()));
 }
 template <typename range_type>
@@ -70,7 +70,7 @@ template <typename element_type>
     requires std::same_as<std::remove_cv_t<element_type>, char>
 byte_view as_bytes(std::initializer_list<element_type>) = delete;
 
-[[nodiscard]] inline byte_view as_bytes(std::span<const std::uint8_t> octets) noexcept {
+[[nodiscard]] inline byte_view as_bytes(std::span<const std::uint8_t> octets RUVIA_LIFETIMEBOUND) noexcept {
     return std::as_bytes(octets);
 }
 template <typename range_type>
@@ -83,7 +83,7 @@ byte_view as_bytes(std::initializer_list<element_type>) = delete;
 
 template <typename byte_type>
     requires(std::same_as<std::remove_cv_t<byte_type>, unsigned char> && !std::same_as<std::uint8_t, unsigned char>)
-[[nodiscard]] inline byte_view as_bytes(std::span<byte_type> octets) noexcept {
+[[nodiscard]] inline byte_view as_bytes(std::span<byte_type> octets RUVIA_LIFETIMEBOUND) noexcept {
     return std::as_bytes(octets);
 }
 template <typename range_type>
@@ -94,14 +94,14 @@ template <typename element_type>
     requires std::same_as<std::remove_cv_t<element_type>, unsigned char>
 byte_view as_bytes(std::initializer_list<element_type>) = delete;
 
-[[nodiscard]] inline mutable_byte_view as_mutable_bytes(std::span<char> buffer) noexcept {
+[[nodiscard]] inline mutable_byte_view as_mutable_bytes(std::span<char> buffer RUVIA_LIFETIMEBOUND) noexcept {
     return std::as_writable_bytes(buffer);
 }
-[[nodiscard]] inline mutable_byte_view as_mutable_bytes(std::span<std::uint8_t> buffer) noexcept {
+[[nodiscard]] inline mutable_byte_view as_mutable_bytes(std::span<std::uint8_t> buffer RUVIA_LIFETIMEBOUND) noexcept {
     return std::as_writable_bytes(buffer);
 }
 
-[[nodiscard]] inline std::string_view as_chars(byte_view bytes_value) noexcept {
+[[nodiscard]] inline std::string_view as_chars(byte_view bytes_value RUVIA_LIFETIMEBOUND) noexcept {
     return {reinterpret_cast<const char*>(bytes_value.data()), bytes_value.size()};
 }
 template <typename range_type>

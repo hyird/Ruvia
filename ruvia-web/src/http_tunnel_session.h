@@ -151,6 +151,7 @@ public:
             }
             throw inbound_transport_error(result.code(), "TCP stream read");
         }
+        check();
         co_return result.value() != 0;
     }
     // `completed_bytes` receives the plaintext prefix accepted by the stream,
@@ -211,7 +212,7 @@ public:
                 bytes_value.remove_prefix(chunk.size());
             }
         }
-        if (end == http_stream_end::end) {
+        if (end == http_stream_end::end_stream) {
             if constexpr (requires { stream.next_layer(); }) {
                 co_return co_await tls_output->finish();
             } else {
@@ -224,7 +225,7 @@ public:
     }
     // HTTP/1.1 has no per-message reset: malformed tunnel data closes the
     // connection like any other abort.
-    void abort(bool /*malformed*/ = false) noexcept {
+    void abort(duplex_abort_mode /*mode*/ = duplex_abort_mode::normal) noexcept {
         if constexpr (requires { stream_.next_layer(); }) {
             tls_output_->abort();
         } else {
@@ -242,12 +243,11 @@ private:
 // http_tunnel_session.cpp over a borrowed duplex_byte_transport.
 class http_tunnel_session_core final {
 public:
-    http_tunnel_session_core(duplex_byte_transport& transport, const worker_ref& worker_value, inbound_buffer_account* inbound, std::string_view pending = {});
-    http_tunnel_session_core(duplex_byte_transport&, worker_ref&&, inbound_buffer_account*, std::string_view = {}) = delete;
+    http_tunnel_session_core(duplex_byte_transport transport, const worker_ref& worker_value, inbound_buffer_account* inbound, std::string_view pending = {});
     http_tunnel_session_core(const http_tunnel_session_core&) = delete;
     http_tunnel_session_core& operator=(const http_tunnel_session_core&) = delete;
 
-    void abort(bool malformed = false) noexcept;
+    void abort(duplex_abort_mode mode = duplex_abort_mode::normal) noexcept;
     [[nodiscard]] task<void> finish(operation_options operation = {});
     [[nodiscard]] bool aborted() const noexcept {
         return aborted_;
@@ -283,7 +283,7 @@ private:
     [[nodiscard]] task<std::optional<http_tunnel_input>> read_datagram(operation_options operation);
     [[nodiscard]] task<bool> write_datagram(std::string_view bytes, operation_options operation);
 
-    duplex_byte_transport& transport_;
+    duplex_byte_transport transport_;
     const worker_ref& worker_;
     // The chunk the last read returned, consumed when the next read starts.
     http_io_buffer read_buffer_;
@@ -316,7 +316,7 @@ class http_tunnel_session final {
 public:
     http_tunnel_session(transport_type transport, const worker_ref& worker_value, inbound_buffer_account* inbound, bool datagrams, std::string_view pending = {}) :
         transport_(std::move(transport)),
-        core_(transport_, worker_value, inbound, pending),
+        core_(transport_.transport(), worker_value, inbound, pending),
         facade_(worker_value, &core_, &http_tunnel_session_core::read_thunk, &http_tunnel_session_core::write_thunk, &http_tunnel_session_core::finish_thunk, &http_tunnel_session_core::abort_thunk, {.capsules_ = datagrams, .datagrams_ = datagrams}) {
         facade_.inbound_ = inbound;
         if (transport_.traits().supports_datagrams_) {

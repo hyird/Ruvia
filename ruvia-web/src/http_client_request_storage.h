@@ -238,7 +238,7 @@ public:
     [[nodiscard]] bool addresses_origin(const http_client_request_storage& request) const noexcept;
     // Retains the Set-Cookie fields of a final head received for an origin
     // request with `request_target`.
-    void retain_response_cookies(std::string_view request_target, std::span<const http_header> headers);
+    void retain_response_cookies(std::string_view request_target, const http_header_range_view& headers);
 
 private:
     const http_client_config_storage& config_;

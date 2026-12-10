@@ -24,9 +24,9 @@
 namespace ruvia::examples::event_loop_backends_example {
 using namespace ruvia;
 
-RUVIA_DB_ENTITY(device, "orm_demo_device", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string))
+RUVIA_DB_ENTITY(device, "orm_demo_device", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string));
 
-RUVIA_REDIS_ENTITY(cached_device, "devices", RUVIA_REDIS_COLUMN(id, string, redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, string))
+RUVIA_REDIS_ENTITY(cached_device, "devices", RUVIA_REDIS_COLUMN(id, string, redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, string));
 
 // Application composition, not a framework service registry. Each instance
 // owns independent pools and memory; only its loop may use these clients.
@@ -62,9 +62,9 @@ struct loop_backends final {
 
     task<void> read() {
         // Both operations explicitly use ORM; no raw SQL/Redis escape hatch.
-        auto devices = db_.db().repository<device>();
+        auto devices = db_.executor().repository<device>();
         // A primary-key lookup reads the hash directly; no RediSearch index.
-        auto cached = redis_.redis().repository<cached_device>();
+        auto cached = redis_.executor().repository<cached_device>();
         auto device = co_await devices.find_first({.where_ = device::column<"id">() == 1});
         auto cache = co_await cached.find_first({.where_ = cached_device::column<"id">() == "1"});
         // Keep worker-affine operations here; mapped entities own their values

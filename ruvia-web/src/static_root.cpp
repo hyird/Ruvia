@@ -18,12 +18,14 @@
 
 #include "fnv1a.h"
 #include "response_file.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_date.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_response_body.h"
+#include "ruvia/worker_ref.h"
 #include "static_root_index.h"
 
 // servable file recorded with the metadata a response needs, and lookups after
@@ -104,7 +106,7 @@ void share_memory_variant(detail::static_root_entry& entry_value, const detail::
 // retained root handle (every entry path is the canonical root joined with
 // its relative path, so it starts right after the root and its separator),
 // on Windows the canonical path itself.
-[[nodiscard]] const http_native_path_char_type* static_root_open_path([[maybe_unused]] const detail::static_root_state& state_value, const http_native_path_char_type* file_path) noexcept {
+[[nodiscard]] const http_native_path_char* static_root_open_path([[maybe_unused]] const detail::static_root_state& state_value, const http_native_path_char* file_path) noexcept {
 #if defined(__unix__)
     const auto& root_path = state_value.root_;
     return file_path + root_path.size() + (root_path.ends_with('/') ? 0 : 1);
@@ -118,7 +120,7 @@ void share_memory_variant(detail::static_root_entry& entry_value, const detail::
 // without following a symlink in any component, so a path swapped after
 // indexing cannot reach outside the root. Windows opens the canonical path;
 // the identity check against the index is its guard.
-[[nodiscard]] detail::native_file_descriptor open_static_root_file(const detail::static_root_state& state_value, const http_native_path_char_type* file_path, std::error_code& ec) noexcept {
+[[nodiscard]] detail::native_file_descriptor open_static_root_file(const detail::static_root_state& state_value, const http_native_path_char* file_path, std::error_code& ec) noexcept {
 #if defined(__unix__)
     return detail::open_native_file_beneath(state_value.root_directory_->get(), static_root_open_path(state_value, file_path), ec);
 #else
@@ -355,14 +357,17 @@ void detail::static_root_access::prepare_bodies(static_root& root, const static_
     }
 }
 
-detail::static_root_entry_open detail::static_root_access::entry_open(const static_root& root, const static_root_entry_view& entry, bool checked) {
-    const auto& state_value = *root.state_;
-    http_native_path_string_type open_path(static_root_open_path(state_value, entry.file_path()));
+detail::static_root_entry_open detail::static_root_access::entry_open(const static_root_state& state_value, const static_root_entry_view& entry, bool checked) {
+    http_native_path_string open_path(static_root_open_path(state_value, entry.file_path()));
 #if defined(__unix__)
     return static_root_entry_open(state_value.root_directory_, std::move(open_path), entry.identity(), entry.size(), checked);
 #else
     return static_root_entry_open(std::move(open_path), entry.identity(), entry.size(), checked);
 #endif
+}
+
+detail::static_root_entry_open detail::static_root_access::entry_open(const static_root& root, const static_root_entry_view& entry, bool checked) {
+    return entry_open(*root.state_, entry, checked);
 }
 
 http_response_file_descriptor detail::static_root_entry_open::operator()() const noexcept {
@@ -482,7 +487,7 @@ namespace {
         // The entry is opened beneath the retained root, the way a request
         // opens it: a directory swapped for a symlink after it was listed
         // fails the snapshot instead of indexing a file outside the root.
-        http_native_path_string_type native_path;
+        http_native_path_string native_path;
         http_assign_native_path(native_path, file_path);
         ec.clear();
         const auto snapshot = [&] {
@@ -547,32 +552,78 @@ std::unique_ptr<static_root> detail::static_root_access::make(const std::filesys
 
 std::unique_ptr<static_root> detail::static_root_access::make(const std::filesystem::path& root, static_root_config_storage&& config) {
     auto state = build_static_root_state(root, std::move(config));
-    return std::make_unique<static_root>(static_root::internal_construct_token{}, std::unique_ptr<detail::static_root_state, static_root::state_deleter_type>(state.release()));
+    return std::unique_ptr<static_root>(new static_root(std::shared_ptr<detail::static_root_state>(std::move(state))));
 }
 
-static_root::static_root(internal_construct_token, std::unique_ptr<detail::static_root_state, state_deleter_type> state) noexcept :
-    static_root(std::move(state)) {}
-
-static_root::static_root(std::unique_ptr<detail::static_root_state, state_deleter_type> state) noexcept :
+static_root::static_root(std::shared_ptr<detail::static_root_state> state) noexcept :
     state_(std::move(state)) {}
 
 static_root::static_root(const std::filesystem::path& root, static_root_options options) :
     state_([&] {
+        if (worker_ref::current().valid()) {
+            throw std::logic_error("synchronous static_root construction must not run on an active worker; use static_root::open_async()");
+        }
         detail::validate_static_root_options(options);
         auto built = build_static_root_state(root, detail::store_validated_static_root_config(options));
-        return std::unique_ptr<detail::static_root_state, state_deleter_type>(built.release());
+        return std::shared_ptr<detail::static_root_state>(std::move(built));
     }()) {
-    detail::static_root_access::prepare_bodies(*this, nullptr, {.max_file_bytes_ = options.resident_max_bytes_.value_or(0), .budget_bytes_ = options.resident_budget_bytes_.value_or(0)}, {});
+    detail::static_root_access::prepare_bodies(*this, nullptr, detail::make_static_root_resident_options(options), {});
 }
 
+static_root::static_root(static_root&&) noexcept = default;
+static_root& static_root::operator=(static_root&&) noexcept = default;
 static_root::~static_root() = default;
 
-void static_root::state_deleter_type::operator()(detail::static_root_state* state_value) const noexcept {
-    std::default_delete<detail::static_root_state>{}(state_value);
+namespace {
+
+[[nodiscard]] std::unique_ptr<static_root> build_offloaded_static_root(const std::filesystem::path& root, detail::static_root_config_storage config, detail::static_root_resident_options resident) {
+    auto built = detail::static_root_access::make(root, std::move(config));
+    detail::static_root_access::prepare_bodies(*built, nullptr, resident, {});
+    return built;
+}
+
+[[nodiscard]] task<static_root> open_static_root_offloaded(blocking_pool* pool, worker_ref worker, std::filesystem::path root, detail::static_root_config_storage config, detail::static_root_resident_options resident, operation_options operation) {
+    auto work = [root_path = std::move(root), cfg = std::move(config), resident]() mutable {
+        return build_offloaded_static_root(root_path, std::move(cfg), resident);
+    };
+    auto result = pool != nullptr ? co_await ruvia::run_blocking(*pool, std::move(worker), std::move(work), std::move(operation)) : co_await ruvia::run_blocking(std::move(worker), std::move(work), std::move(operation));
+    auto built = std::move(result).take_value();
+    co_return std::move(*built);
+}
+
+}  // namespace
+
+task<static_root> static_root::open_async(blocking_pool& pool, std::filesystem::path root, static_root_options options, operation_options operation) {
+    const auto worker = worker_ref::current();
+    if (!worker.valid()) {
+        throw std::logic_error("static_root::open_async requires an active worker context");
+    }
+    detail::validate_static_root_options(options);
+    auto config = detail::store_validated_static_root_config(options);
+    const auto resident = detail::make_static_root_resident_options(options);
+    return open_static_root_offloaded(&pool, worker, std::move(root), std::move(config), resident, std::move(operation));
+}
+
+task<static_root> static_root::open_async(worker_ref worker, std::filesystem::path root, static_root_options options, operation_options operation) {
+    if (!worker.valid()) {
+        throw std::invalid_argument("static_root::open_async requires a valid worker");
+    }
+    detail::validate_static_root_options(options);
+    auto config = detail::store_validated_static_root_config(options);
+    const auto resident = detail::make_static_root_resident_options(options);
+    return open_static_root_offloaded(nullptr, std::move(worker), std::move(root), std::move(config), resident, std::move(operation));
+}
+
+task<static_root> static_root::open_async(std::filesystem::path root, static_root_options options, operation_options operation) {
+    const auto worker = worker_ref::current();
+    if (!worker.valid()) {
+        throw std::logic_error("static_root::open_async without worker_ref must run on an active worker");
+    }
+    return open_async(worker, std::move(root), std::move(options), std::move(operation));
 }
 
 std::filesystem::path static_root::path() const {
-    return http_make_path_from_native_path(state_->root_);
+    return state_ ? http_make_path_from_native_path(state_->root_) : std::filesystem::path{};
 }
 
 namespace {
@@ -591,15 +642,21 @@ namespace {
 }  // namespace
 
 std::size_t static_root::entry_count() const noexcept {
-    return state_->servable_count_;
+    return state_ ? state_->servable_count_ : 0;
 }
 
 std::optional<static_file_metadata> static_root::find(std::string_view relative_path) const& noexcept {
+    if (!state_) {
+        return std::nullopt;
+    }
     const auto entry = detail::static_root_access::find(*this, relative_path);
     return entry ? std::optional<static_file_metadata>(to_static_file_metadata(*entry)) : std::nullopt;
 }
 
 std::optional<static_file_metadata> static_root::resolve(std::string_view relative_path) const& {
+    if (!state_) {
+        return std::nullopt;
+    }
     std::string storage;
     const auto resolved = detail::static_root_access::resolve(*this, relative_path, storage);
     return resolved.entry_ ? std::optional<static_file_metadata>(to_static_file_metadata(*resolved.entry_)) : std::nullopt;

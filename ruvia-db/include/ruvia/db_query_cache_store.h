@@ -1,10 +1,15 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_DATABASE
+
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "ruvia/operation_options.h"
@@ -12,53 +17,56 @@
 
 namespace ruvia {
 
-// Pluggable storage backend for the database query-result cache.
-//
-// Virtual operations take owning key/value parameters so implementations may
-// override them directly as lazy coroutines without dangling views. Fatal
-// cancellation/closing errors (backend_error_code::cancelled /
-// backend_error_code::closing or std::errc::operation_canceled) and allocation
-// failures always propagate; other store errors follow
-// db_cache_config::ignore_errors_.
+#ifdef RUVIA_ENABLE_REDIS
+class redis_executor;
+#endif
+
+struct db_cache_generation_expectation final {
+    std::string_view generation_key_{};
+    std::uint64_t expected_generation_{0};
+};
+
 class db_query_cache_store {
 public:
     virtual ~db_query_cache_store() = default;
-
     db_query_cache_store(const db_query_cache_store&) = delete;
     db_query_cache_store& operator=(const db_query_cache_store&) = delete;
     db_query_cache_store(db_query_cache_store&&) = delete;
     db_query_cache_store& operator=(db_query_cache_store&&) = delete;
 
-    // Fetch raw cached bytes for `key`, or std::nullopt on a miss.
-    [[nodiscard]] virtual task<std::optional<std::string>> get(std::string key, operation_options options) = 0;
+    [[nodiscard]] virtual task<std::optional<std::string>> get(std::string_view key, operation_options options = {}) = 0;
+    [[nodiscard]] virtual task<bool> set(std::string_view key, std::string_view value, std::chrono::milliseconds ttl, operation_options options = {}) = 0;
+    [[nodiscard]] virtual task<void> remove(std::string_view key, operation_options options = {}) = 0;
+    [[nodiscard]] virtual task<void> clear_prefix(std::string_view prefix, operation_options options = {}) = 0;
+    [[nodiscard]] virtual bool accepts_entry_size(std::size_t size) const noexcept = 0;
 
-    // Store raw cached bytes for `key` with a positive time-to-live.
-    [[nodiscard]] virtual task<void> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options) = 0;
+    // Reads the current monotonic generations (0 when absent) matching `generation_keys` in order.
+    [[nodiscard]] virtual task<std::vector<std::uint64_t>> get_generations(
+        std::span<const std::string_view> generation_keys,
+        operation_options options = {}) = 0;
 
-    // Remove the given exact cache keys (non-empty).
-    [[nodiscard]] virtual task<void> remove(std::vector<std::string> keys, operation_options options) = 0;
+    // Atomically stores `(key, value, ttl)` only if every `(generation_key_, expected_generation_)`
+    // matches the current generation in the backing store. Returns false on CAS mismatch.
+    [[nodiscard]] virtual task<bool> compare_and_set(
+        std::string_view key,
+        std::string_view value,
+        std::chrono::milliseconds ttl,
+        std::span<const db_cache_generation_expectation> expected_generations,
+        operation_options options = {}) = 0;
 
-    // Remove every entry whose key starts with `prefix`.
-    [[nodiscard]] virtual task<void> clear_prefix(std::string prefix, operation_options options) = 0;
-
-    // Whether the store can safely store and read back an entry of
-    // `encoded_bytes` payload bytes. Returning false skips caching that entry
-    // without failing the query.
-    [[nodiscard]] virtual bool accepts_entry_size(std::size_t encoded_bytes) const noexcept {
-        (void)encoded_bytes;
-        return true;
-    }
+    // Atomically advances the generation counter for each generation key in `generation_keys`.
+    [[nodiscard]] virtual task<void> advance_generations(
+        std::span<const std::string_view> generation_keys,
+        operation_options options = {}) = 0;
 
 protected:
-    db_query_cache_store() noexcept = default;
+    db_query_cache_store() = default;
 };
 
 #ifdef RUVIA_ENABLE_REDIS
-class redis_executor;
-
-// Creates the built-in Redis-backed query cache store borrowing `redis` on its
-// owning worker.
 [[nodiscard]] std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_executor& redis);
 #endif
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_DATABASE

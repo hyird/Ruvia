@@ -73,6 +73,13 @@ struct http1_server_request_parser_options final {
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
 };
 
+// Move-only aggregate extracted in one shot from http1_server_request_parser.
+struct http1_parsed_request final {
+    http_request request_;
+    http1_request_body_plan body_plan_;
+    http1_request_connection_plan connection_plan_;
+};
+
 // Sans-I/O HTTP/1 request-head parser for one request at a time. The parser
 // owns the request, body plan and connection plan it derives. Small descriptor
 // storage is retained across reset() for reuse; oversized blocks are released.
@@ -89,7 +96,7 @@ public:
     [[nodiscard]] http1_server_request_parse_result parse(borrowed_text buffer) &;
     http1_server_request_parse_result parse(borrowed_text) && = delete;
 
-    [[nodiscard]] decoder_state state() const noexcept {
+    [[nodiscard]] codec_state state() const noexcept {
         return state_;
     }
     // Starts the next request: clears the request (retaining small descriptor
@@ -112,12 +119,11 @@ public:
     }
     const http1_request_connection_plan& connection_plan() const&& = delete;
 
-    // Each extraction moves one result out and leaves the default value
-    // behind; the parser then serves only reset() or destruction. Taking the
-    // request releases its descriptor storage.
-    [[nodiscard]] http_request take_request() && noexcept;
-    [[nodiscard]] http1_request_body_plan take_body_plan() && noexcept;
-    [[nodiscard]] http1_request_connection_plan take_connection_plan() && noexcept;
+    // Moves the request, body plan and connection plan out in one shot and
+    // leaves default values behind; the parser then serves only reset() or
+    // destruction. Taking the parsed request releases its descriptor storage.
+    [[nodiscard]] http1_parsed_request take_parsed_request() && noexcept;
+    http1_parsed_request take_parsed_request() & = delete;
 
 private:
     [[nodiscard]] http1_server_request_parse_result fail(http_parse_error error) noexcept;
@@ -133,7 +139,7 @@ private:
     std::size_t request_line_end_{0};
     std::size_t scanned_bytes_{0};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    decoder_state state_{decoder_state::active};
+    codec_state state_{codec_state::active};
     bool request_clean_{true};
 };
 

@@ -2,13 +2,26 @@ name: Build
 
 on:
   workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Exact repository commit to validate (default is the dispatch ref's SHA).
+        type: string
+      llvm_release:
+        description: clang-cross release tag to replay (requires llvm_sha256; default is latest).
+        type: string
+      llvm_sha256:
+        description: Recorded SHA-256 of the LLVM musl archive (requires llvm_release).
+        type: string
+      vcpkg_revision:
+        description: Exact microsoft/vcpkg commit to replay (default is latest).
+        type: string
   push:
     branches: [main]
   pull_request:
     branches: [main]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -22,33 +35,37 @@ env:
 jobs:
   style:
     name: clang-format
-    needs: [resolve_toolchain, ubuntu_build, windows_build]
-    if: ${{ !cancelled() }}
+    needs: [resolve_toolchain, ubuntu_build, glibc_build, windows_build]
+    if: ${{ !cancelled() && needs.resolve_toolchain.result == 'success' }}
     runs-on: ubuntu-24.04
-    permissions:
-      actions: write
-      contents: read
     steps:
       - name: Checkout Ruvia
         uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ needs.resolve_toolchain.outputs.candidate }}
           persist-credentials: false
       - name: Setup LLVM clang-format
-        if: needs.resolve_toolchain.result == 'success'
         uses: ./.github/actions/setup-llvm
         with:
           toolchain-release: ${{ needs.resolve_toolchain.outputs.release }}
           toolchain-sha256: ${{ needs.resolve_toolchain.outputs.sha256 }}
       - name: Check formatting
-        if: needs.resolve_toolchain.result == 'success'
         run: |
           set -euo pipefail
           clang-format --version
           mapfile -t files < <(git ls-files '*.h' '*.hpp' '*.inl' '*.cpp')
           printf '%s\0' "${files[@]}" | xargs -0 -n 80 clang-format --dry-run --Werror
 
-      - name: Clean old CI history
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+  cleanup:
+    name: Prune automatic CI history
+    needs: style
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Prune older automatic runs
         uses: actions/github-script@v9.0.0
         with:
           script: |
@@ -56,71 +73,166 @@ jobs:
               ...context.repo,
               run_id: context.runId,
             });
-            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
-              ...context.repo,
-              workflow_id: current.workflow_id,
-              per_page: 100,
-            });
-            const older = runs.filter(run => run.status === 'completed' &&
-              run.id !== context.runId && run.run_number < current.run_number);
+            const keep = 10;
             let removed = 0;
-            for (const run of older) {
-              try {
-                const {data: latest} = await github.rest.actions.getWorkflowRun({
-                  ...context.repo,
-                  run_id: run.id,
-                });
-                if (latest.status !== 'completed' || latest.run_attempt !== run.run_attempt) {
+            // A dispatched candidate review retains its logs and artifacts under repository policy.
+            for (const event of ['push', 'pull_request']) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...context.repo,
+                workflow_id: current.workflow_id,
+                event,
+                status: 'completed',
+                per_page: 100,
+              });
+              runs.sort((a, b) => b.run_number - a.run_number);
+              for (const run of runs.slice(keep)) {
+                if (run.run_number >= current.run_number) {
                   continue;
                 }
-                await github.rest.actions.deleteWorkflowRun({
-                  ...context.repo,
-                  run_id: run.id,
-                });
-                ++removed;
-              } catch (error) {
-                // Another finishing job may delete the run, or a rerun may make it active.
-                if (error.status !== 404 && error.status !== 409) {
-                  throw error;
+                try {
+                  const {data: latest} = await github.rest.actions.getWorkflowRun({
+                    ...context.repo,
+                    run_id: run.id,
+                  });
+                  if (latest.status !== 'completed' || latest.run_attempt !== run.run_attempt) {
+                    continue;
+                  }
+                  await github.rest.actions.deleteWorkflowRun({
+                    ...context.repo,
+                    run_id: run.id,
+                  });
+                  ++removed;
+                } catch (error) {
+                  // Another finishing job may delete the run, or a rerun may make it active.
+                  if (error.status !== 404 && error.status !== 409) {
+                    throw error;
+                  }
                 }
               }
             }
-            core.notice(`Retained current/newer/active workflow runs; deleted ${removed} older completed runs.`);
+            core.notice(`Deleted ${removed} older automatic runs; manual candidate reviews were excluded.`);
 
   resolve_toolchain:
-    name: Resolve latest LLVM musl toolchain and vcpkg
+    name: Record candidate and resolve dependencies
     runs-on: ubuntu-24.04
     outputs:
+      candidate: ${{ steps.resolve.outputs.candidate }}
+      glibc_matrix: ${{ steps.resolve.outputs.glibc_matrix }}
       release: ${{ steps.resolve.outputs.release }}
       sha256: ${{ steps.resolve.outputs.sha256 }}
       vcpkg_commit: ${{ steps.resolve.outputs.vcpkg_commit }}
     steps:
-      - name: Resolve latest toolchain release, checksum, and vcpkg commit
+      - name: Select candidate commit
+        id: candidate
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CANDIDATE_SHA" =~ ^[[:xdigit:]]{40}$ ]]; then
+            echo 'candidate_sha must be a full commit SHA' >&2
+            exit 1
+          fi
+          printf 'sha=%s\n' "${CANDIDATE_SHA,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout candidate
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ steps.candidate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Resolve and record candidate build plan
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          LLVM_RELEASE: ${{ inputs.llvm_release }}
+          LLVM_SHA256: ${{ inputs.llvm_sha256 }}
+          VCPKG_REVISION: ${{ inputs.vcpkg_revision }}
         run: |
           set -euo pipefail
-          release_json="$(gh api repos/cross-tools/clang-cross/releases/latest)"
-          release="$(jq -er '.tag_name' <<< "$release_json")"
-          [[ "$release" =~ ^[A-Za-z0-9._-]+$ ]]
+          candidate="$(git rev-parse HEAD)"
+          [[ "$candidate" == "$CANDIDATE_SHA" ]]
+          release="$LLVM_RELEASE"
+          sha256="$LLVM_SHA256"
           asset=x86_64-unknown-linux-musl.tar.xz
-          jq -e --arg name "$asset" '.assets | any(.name == $name)' <<< "$release_json" > /dev/null
-          sha256_url="$(jq -er --arg name "$asset.sha256" '.assets[] | select(.name == $name) | .url' <<< "$release_json")"
-          checksum=""
-          for attempt in 1 2 3; do
-            if checksum="$(gh api -H 'Accept: application/octet-stream' "$sha256_url")"; then
-              break
-            fi
-            if [[ "$attempt" -lt 3 ]]; then
-              sleep "$attempt"
-            fi
-          done
-          read -r sha256 _ <<< "$checksum"
+          if [[ -z "$release" && -z "$sha256" ]]; then
+            release_json="$(gh api repos/cross-tools/clang-cross/releases/latest)"
+            release="$(jq -er '.tag_name' <<< "$release_json")"
+            jq -e --arg name "$asset" '.assets | any(.name == $name)' <<< "$release_json" > /dev/null
+            sha256_url="$(jq -er --arg name "$asset.sha256" '.assets[] | select(.name == $name) | .url' <<< "$release_json")"
+            checksum=""
+            for attempt in 1 2 3; do
+              if checksum="$(gh api -H 'Accept: application/octet-stream' "$sha256_url")"; then
+                break
+              fi
+              if [[ "$attempt" -lt 3 ]]; then
+                sleep "$attempt"
+              fi
+            done
+            read -r sha256 _ <<< "$checksum"
+          elif [[ -z "$release" || -z "$sha256" ]]; then
+            echo 'llvm_release and llvm_sha256 must be supplied together' >&2
+            exit 1
+          fi
+          [[ "$release" =~ ^[A-Za-z0-9._-]+$ ]]
           [[ "$sha256" =~ ^[[:xdigit:]]{64}$ ]]
-          vcpkg_commit="$(gh api repos/microsoft/vcpkg/commits/HEAD --jq '.sha')"
+          sha256="${sha256,,}"
+          vcpkg_commit="$VCPKG_REVISION"
+          if [[ -z "$vcpkg_commit" ]]; then
+            vcpkg_commit="$(gh api repos/microsoft/vcpkg/commits/HEAD --jq '.sha')"
+          fi
           [[ "$vcpkg_commit" =~ ^[[:xdigit:]]{40}$ ]]
-          printf 'release=%s\nsha256=%s\nvcpkg_commit=%s\n' "$release" "${sha256,,}" "${vcpkg_commit,,}" >> "$GITHUB_OUTPUT"
+          vcpkg_commit="${vcpkg_commit,,}"
+
+          glibc_matrix="$(jq -c . <<'JSON'
+          {"include":[
+            {"name":"fast","core":"ON","web":"ON","http2":"ON","http3":"ON","test_target":"ruvia_http_server","test_filter":"Ruvia.independent_servers_share_an_external_loop_without_routes_or_shared_shutdown"},
+            {"name":"h2-only","core":"OFF","web":"OFF","http2":"ON","http3":"OFF","test_target":"ruvia_http_unit_tests","test_filter":"Ruvia.http2_*:RuviaHttpPublicApi.http2_*"},
+            {"name":"h3-only","core":"OFF","web":"OFF","http2":"OFF","http3":"ON","test_target":"ruvia_http_unit_tests","test_filter":"Ruvia.http3_*:RuviaHttpPrimitives.http3_*"}
+          ]}
+          JSON
+          )"
+          {
+            printf 'candidate=%s\nrelease=%s\nsha256=%s\nvcpkg_commit=%s\n' "$candidate" "$release" "$sha256" "$vcpkg_commit"
+            printf 'glibc_matrix=%s\n' "$glibc_matrix"
+          } >> "$GITHUB_OUTPUT"
+
+          jq -n \
+            --arg candidate "$candidate" --arg workflow "$WORKFLOW_SHA" \
+            --arg event "$GITHUB_EVENT_NAME" --arg run_id "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg config "$BUILD_TYPE" --arg release "$release" --arg asset "$asset" \
+            --arg checksum "$sha256" --arg vcpkg "$vcpkg_commit" --argjson glibc "$glibc_matrix" \
+            '{
+              candidate_sha: $candidate, workflow_sha: $workflow, event: $event,
+              run_id: $run_id, run_attempt: $attempt, build_type: $config,
+              llvm_musl: {release: $release, asset: $asset, sha256: $checksum},
+              vcpkg_revision: $vcpkg,
+              builds: {
+                musl: {runner: "ubuntu-24.04", triplet: "x64-linux-musl", lto: true,
+                  full_db: ["mariadb", "postgresql", "redis"],
+                  trimmed_without_lto: ["no-web-no-h2h3", "web-no-h2h3", "only-mariadb", "only-postgresql", "only-redis"]},
+                glibc: {runner: "ubuntu-24.04", compiler: "gcc", triplet: "x64-linux", lto: false,
+                  db: [], installed_package_and_behavior: $glibc.include},
+                msvc: {runner: "windows-2025", triplet: "x64-windows-static", lto: true,
+                  full_db: ["mariadb", "postgresql", "redis"]}
+              }
+            }' > candidate-build.json
+          {
+            echo '### Candidate build plan'
+            echo '```json'
+            cat candidate-build.json
+            echo '```'
+            echo 'To replay on the same workflow revision, dispatch Build with the recorded candidate SHA, LLVM release and SHA-256, and vcpkg revision.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain candidate build plan
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: candidate-build-${{ github.run_attempt }}
+          path: candidate-build.json
+          if-no-files-found: error
+          retention-days: 30
 
   ubuntu_build:
     name: Musl
@@ -164,6 +276,7 @@ jobs:
           --health-timeout=5s
           --health-retries=10
     env:
+      CANDIDATE_SHA: ${{ needs.resolve_toolchain.outputs.candidate }}
       VCPKG_FORCE_SYSTEM_BINARIES: '1'
       VCPKG_TARGET_TRIPLET: x64-linux-musl
       VCPKG_HOST_TRIPLET: x64-linux-musl
@@ -176,6 +289,7 @@ jobs:
       - name: Checkout Ruvia
         uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ needs.resolve_toolchain.outputs.candidate }}
           persist-credentials: false
 
       - name: Setup musl build
@@ -237,12 +351,158 @@ jobs:
           RUVIA_REDIS_REPOSITORY_PORT: '6379'
         run: ctest --test-dir build/ci --output-on-failure --no-tests=error --build-config "$BUILD_TYPE"
 
+      - name: Verify feature-trimmed configurations
+        env:
+          RUVIA_MARIA_PREPARED_PORT: '3306'
+          RUVIA_PG_PREPARED_PORT: '5432'
+          RUVIA_REDIS_COMMANDS_PORT: '6379'
+        run: |
+          set -euo pipefail
+          verify_trimmed() {
+            local name="$1" test_target="$2" test_filter="$3"
+            shift 3
+            local dir="build/ci-trim/$name"
+            cmake -S . -B "$dir" -G Ninja \
+              -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+              -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+              -DRUVIA_BUILD_TESTS=ON \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+              -DVCPKG_MANIFEST_MODE=OFF \
+              -DVCPKG_INSTALLED_DIR="$GITHUB_WORKSPACE/build/ci/vcpkg_installed" \
+              -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/llvm.cmake" \
+              -DVCPKG_TARGET_TRIPLET="$VCPKG_TARGET_TRIPLET" \
+              -DVCPKG_HOST_TRIPLET="$VCPKG_HOST_TRIPLET" \
+              "$@"
+            cmake --build "$dir" --parallel "$(nproc)"
+            ctest --test-dir "$dir" -R '^ruvia_package_lookup$' --output-on-failure --no-tests=error --build-config "$BUILD_TYPE"
+            GTEST_FILTER="$test_filter" GTEST_OUTPUT="xml:$GITHUB_WORKSPACE/$dir/behavior.xml" \
+              ctest --test-dir "$dir" -R "^${test_target}$" --output-on-failure --no-tests=error --build-config "$BUILD_TYPE"
+            .github/scripts/check-gtest-results.sh "$dir/behavior.xml"
+            rm -rf "$dir"
+          }
+          verify_trimmed no-web-no-h2h3 ruvia_http_unit_tests 'Ruvia.http1_*trailer*:RuviaHttpPrimitives.outbound_bytes_*' \
+            -DRUVIA_BUILD_WEB=OFF -DRUVIA_ENABLE_HTTP2=OFF -DRUVIA_ENABLE_HTTP3=OFF
+          verify_trimmed web-no-h2h3 ruvia_web_unit_tests 'Ruvia.http1_client_streaming_continue_preserves_final_trailers_and_reuses_connection:Ruvia.http_client_first_decode_failure_retains_connection_info:Ruvia.dns_disabled_cache_leaves_shared_entries_intact' \
+            -DRUVIA_ENABLE_HTTP2=OFF -DRUVIA_ENABLE_HTTP3=OFF -DRUVIA_BUILD_EXAMPLES=ON
+          verify_trimmed only-mariadb ruvia_db_unit_tests 'Ruvia.db_mariadb_live_explicit_pipeline_reuses_only_prepared_no_parameter_statements:Ruvia.db_query_result_cache_mariadb_single_write_respects_server_commit:Ruvia.db_query_result_cache_mariadb_live_single_write_delivery_failure_invalidates_committed_write' \
+            -DRUVIA_ENABLE_MARIADB=ON -DRUVIA_BUILD_EXAMPLES=ON
+          verify_trimmed only-postgresql ruvia_db_unit_tests 'Ruvia.db_query_result_cache_postgresql_*' \
+            -DRUVIA_ENABLE_POSTGRESQL=ON -DRUVIA_BUILD_EXAMPLES=ON
+          verify_trimmed only-redis ruvia_db_unit_tests 'Ruvia.redis_watched_empty_transaction_retires_connection_when_unwatch_is_denied' \
+            -DRUVIA_ENABLE_REDIS=ON -DRUVIA_BUILD_EXAMPLES=ON
+          rm -rf build/ci-trim
+
       - name: Save compiler cache
         if: ${{ !cancelled() && steps.build.outcome != 'skipped' && steps.setup.outputs.compiler-cache-hit != 'true' }}
         uses: actions/cache/save@v6.1.0
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ steps.setup.outputs.compiler-cache-key }}
+
+  glibc_build:
+    name: glibc (${{ matrix.name }})
+    needs: resolve_toolchain
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve_toolchain.outputs.glibc_matrix) }}
+    env:
+      CC: gcc
+      CXX: g++
+      VCPKG_TARGET_TRIPLET: x64-linux
+      VCPKG_HOST_TRIPLET: x64-linux
+    steps:
+      - name: Checkout Ruvia
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.resolve_toolchain.outputs.candidate }}
+          persist-credentials: false
+
+      - name: Setup mise
+        uses: jdx/mise-action@v5.2.1
+        with:
+          install: false
+          cache: false
+
+      - name: Install native build tools
+        env:
+          MISE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mise use --global cmake@latest ninja@latest
+          cmake --version
+          ninja --version
+          "$CXX" --version
+          ldd --version
+
+      - name: Setup Linux vcpkg
+        uses: ./.github/actions/setup-vcpkg-linux
+        with:
+          vcpkg-commit: ${{ needs.resolve_toolchain.outputs.vcpkg_commit }}
+
+      - name: Restore glibc vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-gcc-x64-linux-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt', 'cmake/triplets/x64-linux.cmake') }}-${{ matrix.name }}
+          restore-keys: |
+            vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-gcc-x64-linux-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt', 'cmake/triplets/x64-linux.cmake') }}-
+
+      - name: Configure Release
+        id: configure
+        env:
+          BUILD_CORE: ${{ matrix.core }}
+          BUILD_WEB: ${{ matrix.web }}
+          ENABLE_HTTP2: ${{ matrix.http2 }}
+          ENABLE_HTTP3: ${{ matrix.http3 }}
+        run: |
+          cmake -S . -B build/ci -G Ninja \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DRUVIA_BUILD_CORE="$BUILD_CORE" \
+            -DRUVIA_BUILD_DB=OFF \
+            -DRUVIA_BUILD_EXAMPLES=OFF \
+            -DRUVIA_BUILD_HTTP=ON \
+            -DRUVIA_BUILD_WEB="$BUILD_WEB" \
+            -DRUVIA_ENABLE_HTTP2="$ENABLE_HTTP2" \
+            -DRUVIA_ENABLE_HTTP3="$ENABLE_HTTP3" \
+            -DRUVIA_BUILD_TESTS=ON \
+            -DVCPKG_TARGET_TRIPLET="$VCPKG_TARGET_TRIPLET" \
+            -DVCPKG_HOST_TRIPLET="$VCPKG_HOST_TRIPLET"
+
+      - name: Save glibc vcpkg binary cache
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' && steps.vcpkg-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Build installable libraries and representative test
+        env:
+          BUILD_CORE: ${{ matrix.core }}
+          TEST_TARGET: ${{ matrix.test_target }}
+        run: |
+          set -euo pipefail
+          targets=("$TEST_TARGET")
+          if [[ "$BUILD_CORE" == ON ]]; then
+            targets+=(ruvia-core-allocator-system ruvia-core-allocator-mimalloc)
+          fi
+          cmake --build build/ci --target "${targets[@]}" --parallel "$(nproc)"
+
+      - name: Verify installed package and enabled behavior
+        env:
+          TEST_TARGET: ${{ matrix.test_target }}
+          GTEST_FILTER: ${{ matrix.test_filter }}
+        run: |
+          set -euo pipefail
+          ctest --test-dir build/ci -R '^ruvia_package_lookup$' --output-on-failure --no-tests=error --build-config "$BUILD_TYPE"
+          GTEST_OUTPUT="xml:$GITHUB_WORKSPACE/build/ci/behavior.xml" \
+            ctest --test-dir build/ci -R "^${TEST_TARGET}$" --output-on-failure --no-tests=error --build-config "$BUILD_TYPE"
+          .github/scripts/check-gtest-results.sh build/ci/behavior.xml
 
   windows_build:
     name: Windows MSVC
@@ -258,6 +518,7 @@ jobs:
       - name: Checkout Ruvia
         uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ needs.resolve_toolchain.outputs.candidate }}
           persist-credentials: false
 
       - name: Setup mise

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <charconv>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
@@ -18,6 +19,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
@@ -42,13 +45,16 @@
 namespace ruvia {
 
 class context;
+class upgraded_context;
+class request_state;
 template <typename host_type>
 class request_exchange;
 class env;
 class static_root;
-// Capabilities a handler reaches through context; include the defining header
-// where they are used: http_client.h, websocket.h (websocket), http_tunnel.h
-// (http_tunnel), streaming.h (multipart_reader) and session.h (session).
+// Capabilities handlers reach through the orthogonal request contexts; include
+// the defining header where they are used: http_client.h, websocket.h
+// (upgraded_context, websocket), http_tunnel.h (upgraded_context, http_tunnel),
+// streaming.h (multipart_reader) and session.h (ruvia::session).
 class http_client_ref;
 class http_client_response;
 class websocket;
@@ -61,30 +67,30 @@ class server_connection;
 class sse_writer;
 class multipart_reader;
 class multipart_part;
-class session;
+
+template <typename t_type>
+concept request_integer = std::integral<t_type> && !std::same_as<std::remove_cv_t<t_type>, bool> && !std::same_as<std::remove_cv_t<t_type>, char> && !std::same_as<std::remove_cv_t<t_type>, wchar_t> && !std::same_as<std::remove_cv_t<t_type>, char8_t> && !std::same_as<std::remove_cv_t<t_type>, char16_t> && !std::same_as<std::remove_cv_t<t_type>, char32_t>;
+
 namespace detail {
 template <typename... model_types>
 struct route_model_arguments;
 class context_request_storage;
-class context_request_body_source;
 class context_response_output;
 class context_response_state;
-class context_session_state;
-struct session_access;
 template <typename t_type>
-struct json_model_codec;
-template <typename t_type>
-[[nodiscard]] request_binding_guard<t_type> bind_validated_model(context& context_value, const t_type& model);
+[[nodiscard]] request_state_binding<t_type> bind_validated_model(context& context_value, const t_type& model);
 template <typename t_type>
     requires(!std::is_lvalue_reference_v<t_type>)
-request_binding_guard<std::remove_cvref_t<t_type>> bind_validated_model(context&, t_type&&) = delete;
+request_state_binding<std::remove_cvref_t<t_type>> bind_validated_model(context&, t_type&&) = delete;
+template <typename t_type>
+[[nodiscard]] const t_type& validated_model(const context& context_value);
 
-[[noreturn]] void throw_invalid_query();
-[[noreturn]] void throw_invalid_param();
-[[noreturn]] void throw_invalid_json_content_type();
-[[noreturn]] void throw_invalid_json_body();
-[[noreturn]] void throw_invalid_form_content_type();
 [[nodiscard]] std::optional<bool> parse_request_bool(std::string_view decoded) noexcept;
+[[nodiscard]] tl::expected<std::optional<std::string_view>, request_param_error> try_request_param(const context& context_value, std::string_view name);
+[[nodiscard]] upgraded_context& require_route_websocket_context(context& context_value);
+[[nodiscard]] websocket& require_route_websocket(context& context_value);
+[[nodiscard]] upgraded_context& require_route_tunnel_context(context& context_value);
+[[nodiscard]] http_tunnel& require_route_tunnel(context& context_value);
 
 struct context_access;
 struct request_name_value_list_access;
@@ -246,8 +252,47 @@ private:
     std::string body_;
 };
 
-template <typename t_type>
-using request_state_binding = detail::request_binding_guard<t_type>;
+// Scoped request-local typed binding surface returned by context::state() and
+// upgraded_context::state().
+class request_state final {
+public:
+    request_state(const request_state&) = delete;
+    request_state& operator=(const request_state&) = delete;
+    request_state(request_state&&) = delete;
+    request_state& operator=(request_state&&) = delete;
+
+    template <typename t_type>
+    [[nodiscard]] request_state_binding<t_type> bind(const t_type& value) & {
+        return bindings_.bind_state(value);
+    }
+    template <typename t_type>
+        requires(!std::is_lvalue_reference_v<t_type>)
+    request_state_binding<std::remove_cvref_t<t_type>> bind(t_type&&) & = delete;
+    template <typename t_type>
+    request_state_binding<std::remove_cvref_t<t_type>> bind(const t_type&) && = delete;
+
+    template <typename t_type>
+    [[nodiscard]] const std::remove_cvref_t<t_type>* try_get() const& noexcept RUVIA_LIFETIMEBOUND {
+        return bindings_.template try_get_state<t_type>();
+    }
+    template <typename t_type>
+    const std::remove_cvref_t<t_type>* try_get() const&& = delete;
+
+    template <typename t_type>
+    [[nodiscard]] const std::remove_cvref_t<t_type>& get() const& RUVIA_LIFETIMEBOUND {
+        return bindings_.template get_state<t_type>();
+    }
+    template <typename t_type>
+    const std::remove_cvref_t<t_type>& get() const&& = delete;
+
+private:
+    friend class detail::context_request_storage;
+
+    explicit request_state(detail::request_bindings& bindings) noexcept :
+        bindings_(bindings) {}
+
+    detail::request_bindings& bindings_;
+};
 
 // The fields of one request source -- headers, query, cookies or path
 // parameters -- in request order, duplicates preserved. Views borrow the
@@ -402,8 +447,14 @@ struct signed_cookie_lookup_options final {
     borrowed_text secret_{};
 };
 
-// Borrow-only request facade. Returned fields and body views belong to context,
-// not this by-value facade. Model validation belongs to route middleware.
+struct request_model_parse_options final {
+    model_parse_options parse_{};
+    http_status_code validation_error_status_{http_status::bad_request};
+};
+
+// Pure read-only request metadata and header/query/cookie/param lookup view.
+// Returned field views belong to context, not this by-value facade. Request
+// body consumption lives on mutable context& (read_body_*, read_json, etc.).
 class context_request final {
 public:
     [[nodiscard]] std::string_view method() const noexcept;
@@ -429,12 +480,7 @@ public:
     // The result borrows the selected offer's characters; keep them alive and
     // unchanged while using it. Server order breaks ties, a missing field selects
     // the first offer, and no acceptable offer yields nullopt.
-    [[nodiscard]] std::optional<std::string_view> negotiate(negotiable_field field, std::initializer_list<borrowed_text> offers) const noexcept;
-    template <std::ranges::borrowed_range range_type>
-        requires std::convertible_to<range_type&&, std::span<const std::string_view>>
-    [[nodiscard]] std::optional<std::string_view> negotiate(negotiable_field field, range_type&& offers) const noexcept {
-        return negotiate_views(field, std::forward<range_type>(offers));
-    }
+    [[nodiscard]] std::optional<std::string_view> negotiate(negotiable_field field, argument_list<std::string_view> offers) const noexcept;
     [[nodiscard]] std::optional<std::string_view> query(std::string_view name) const;
     [[nodiscard]] std::span<const std::string_view> queries(std::string_view name) const;
     [[nodiscard]] std::optional<std::string_view> cookie(std::string_view name) const;
@@ -445,14 +491,20 @@ public:
     [[nodiscard]] http_unique_field_lookup unique_header(std::string_view name) const;
     [[nodiscard]] std::optional<std::string_view> param(std::string_view name) const;
 
-    template <detail::parsed_integer t_type>
-    [[nodiscard]] std::optional<t_type> query(std::string_view name) const;
+    template <request_integer t_type>
+    [[nodiscard]] tl::expected<std::optional<t_type>, request_param_error> query(std::string_view name) const;
     template <std::same_as<bool> t_type>
-    [[nodiscard]] std::optional<bool> query(std::string_view name) const;
-    template <detail::parsed_integer t_type>
-    [[nodiscard]] std::optional<t_type> param(std::string_view name) const;
+    [[nodiscard]] tl::expected<std::optional<bool>, request_param_error> query(std::string_view name) const;
+    template <std::floating_point t_type>
+        requires std::same_as<t_type, std::remove_cv_t<t_type>>
+    [[nodiscard]] tl::expected<std::optional<t_type>, request_param_error> query(std::string_view name) const;
+    template <request_integer t_type>
+    [[nodiscard]] tl::expected<std::optional<t_type>, request_param_error> param(std::string_view name) const;
     template <std::same_as<bool> t_type>
-    [[nodiscard]] std::optional<bool> param(std::string_view name) const;
+    [[nodiscard]] tl::expected<std::optional<bool>, request_param_error> param(std::string_view name) const;
+    template <std::floating_point t_type>
+        requires std::same_as<t_type, std::remove_cv_t<t_type>>
+    [[nodiscard]] tl::expected<std::optional<t_type>, request_param_error> param(std::string_view name) const;
     // Materialized once in request order, preserving duplicates. Header names
     // retain their semantic spelling; header get/count
     // and header_model binding compare names ASCII case-insensitively.
@@ -462,47 +514,14 @@ public:
     [[nodiscard]] const request_name_value_list& param_fields() const;
     [[nodiscard]] std::optional<std::string_view> signed_cookie(signed_cookie_lookup_options options) const;
 
-    // Buffered views borrow context storage; collect_body() returns an owning
-    // copy of the same decoded bytes. Read the media type with header("Content-Type").
-    // Only one operation may load or decode the buffered body at a time.
-    // Overlapping consumption throws std::logic_error.
-    // `operation` bounds the read and content decoding (or the discard), even
-    // when bytes are already cached. json_if(), form_if() and multipart() use
-    // that same read bound before synchronous parsing. A timeout or stop ends
-    // only that call with std::system_error (timed_out or operation_canceled);
-    // received bytes remain available for retry. Non-positive relative timeouts
-    // throw std::invalid_argument.
-    // Server body timeouts still apply. This copyable handle's operations
-    // borrow the context, not the handle.
-    [[nodiscard]] task<std::string_view> body_text(operation_options operation = {}) const;
-    [[nodiscard]] task<std::span<const std::byte>> body_bytes(operation_options operation = {}) const;
-    [[nodiscard]] task<std::string> collect_body(operation_options operation = {}) const;
-    [[nodiscard]] task<void> discard_body(operation_options operation = {}) const;
-
-    // Typed optional parsing with schema and field-rule validation. Only a
-    // media-type mismatch yields nullopt; selected but malformed input throws
-    // HTTP 400, and rule violations throw an http_error carrying the issues.
-    // Include model_binding.h where json_if() or form_if() is called.
-    template <typename t_type>
-    [[nodiscard]] task<std::optional<t_type>> json_if(operation_options operation = {}) const;
-    template <typename t_type>
-    [[nodiscard]] task<std::optional<t_type>> form_if(operation_options operation = {}) const;
-
-    // Multipart remains a flat protocol representation, without dotted paths
-    // or implicit array/group interpretation. multipart() buffers the content
-    // and decodes a supported Content-Encoding; the streamed forms are
-    // context::request_body() and context::request_multipart().
-    [[nodiscard]] task<std::vector<multipart_part>> multipart(operation_options operation = {}) const;
-
 private:
     friend class context;
+    friend class upgraded_context;
     explicit constexpr context_request(const context& context_value RUVIA_LIFETIMEBOUND) noexcept :
         context_(&context_value) {}
 
-    [[nodiscard]] std::optional<std::string_view> negotiate_views(negotiable_field field, std::span<const std::string_view> offers) const noexcept;
-
     template <typename t_type>
-    [[nodiscard]] static std::optional<t_type> parse_typed(std::optional<std::string_view> raw, void (*fail)());
+    [[nodiscard]] static tl::expected<std::optional<t_type>, request_param_error> parse_typed(std::string_view parameter_name, std::optional<std::string_view> raw, std::string_view error_code, std::string_view invalid_message);
 
     const context* context_{nullptr};
 };
@@ -539,7 +558,7 @@ struct response_options final {
 class context_response_editor final {
 public:
     void status(http_status_code status_code);
-    void header(std::string_view name, std::string_view value, http_response_header_options options = {});
+    void header(std::string_view name, std::string_view value, http_response_header_mode mode = http_response_header_mode::replace);
     void priority(http_priority_fields fields);
     void remove_header(std::string_view name);
     void set_cookie(set_cookie_options options);
@@ -598,13 +617,13 @@ public:
 
     // A borrowed std::filesystem::path's NUL-terminated native string; empty
     // for the text form.
-    [[nodiscard]] constexpr http_native_path_view_type native() const noexcept {
+    [[nodiscard]] constexpr http_native_path_view native() const noexcept {
         return native_;
     }
 
 private:
     borrowed_text text_{};
-    http_native_path_view_type native_{};
+    http_native_path_view native_{};
 };
 
 // Read only by the file() call: the path and content type are copied before
@@ -639,9 +658,10 @@ public:
     // peer disabled push or its stream capacity cannot admit the promise.
     [[nodiscard]] bool push(http_request_head_view request);
     // Connection-scoped ORIGIN (HTTP/2 and HTTP/3, requires TLS) and ALTSVC
-    // (HTTP/2) advertisements.
-    void advertise_origins(argument_list<std::string_view> origins);
-    void advertise_alternative_service(std::string_view value);
+    // (HTTP/2) advertisements. False means the connection/peer cannot admit the
+    // advertisement; malformed inputs still throw.
+    [[nodiscard]] bool advertise_origins(argument_list<std::string_view> origins);
+    [[nodiscard]] bool advertise_alternative_service(std::string_view value);
     [[nodiscard]] bool early_data() const noexcept;
 
     // Connection metadata borrows this request's transport state.
@@ -684,28 +704,28 @@ public:
     // Read after request_body() reaches EOF to observe the complete terminal
     // section. The results borrow this exchange. Trailers never replace
     // initial headers or change route selection.
-    [[nodiscard]] std::span<const http_header> trailers() const& noexcept RUVIA_LIFETIMEBOUND;
-    std::span<const http_header> trailers() const&& = delete;
+    [[nodiscard]] const http_field_block& trailers() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http_field_block& trailers() const&& = delete;
     [[nodiscard]] std::optional<std::string_view> trailer(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     std::optional<std::string_view> trailer(std::string_view) const&& = delete;
     [[nodiscard]] http_unique_field_lookup unique_trailer(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     http_unique_field_lookup unique_trailer(std::string_view) const&& = delete;
 
-    // Parses request_body() as multipart while it arrives. Decodes no content
+    // Parses body_stream() as multipart while it arrives. Decodes no content
     // coding: a coded body is refused with 415 and an invalid
     // Content-Encoding field with 400.
-    [[nodiscard]] multipart_reader request_multipart() &;
-    multipart_reader request_multipart() && = delete;
+    [[nodiscard]] multipart_reader multipart_stream() &;
+    multipart_reader multipart_stream() && = delete;
 
     // 显式跨替换策略，只在最终交付/stream commit/升级握手时应用一次，也覆盖
     // error() 与抛出的错误；builder 不继承它。在 next() 前写入的 header 覆盖
     // handler 的同名字段。header/cookie 覆盖同名或同 cookie 身份的响应字段；
     // append 保留重复语义。
-    // 警告：显式 policy().status() 也覆盖错误响应；默认不强制任何状态。
-    // context::response() 观察的是尚未应用 policy 的选定响应，不是最终 wire head。
+    // 警告：显式 response_policy().status() 也覆盖错误响应；默认不强制任何状态。
+    // context::response() 观察的是尚未应用 response_policy 的选定响应，不是最终 wire head。
     // 提交后任何修改均抛 logic_error。
-    [[nodiscard]] context_response_editor policy() & noexcept;
-    context_response_editor policy() && = delete;
+    [[nodiscard]] context_response_editor response_policy() & noexcept;
+    context_response_editor response_policy() && = delete;
 
     // 流式响应的 writer。流头选项应用到待提交的流响应头；默认选项不做任何事。
     // 提交后传入非默认选项抛 logic_error。先构造候选头再整体应用，失败不改动
@@ -740,17 +760,12 @@ public:
     [[nodiscard]] http_response text(outbound_bytes body, response_options options = {}) const;
     [[nodiscard]] http_response text(static_text body, response_options options = {}) const;
 
-    template <typename t_type>
-        requires requires(const t_type& value) {
-            { detail::json_model_codec<t_type>::serialize(value) } -> std::same_as<std::string>;
-        } || requires(const t_type& value) {
-            { to_json(value) } -> std::same_as<std::string>;
-        }
+    template <json_serializable t_type>
     [[nodiscard]] http_response json(const t_type& value, response_options options = {}) const {
         if constexpr (requires(const t_type& v) {
-                          { detail::json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
+                          { json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
                       }) {
-            return json_serialized(detail::json_model_codec<t_type>::serialize(value), options);
+            return json_serialized(json_model_codec<t_type>::serialize(value), options);
         } else {
             return json_serialized(to_json(value), options);
         }
@@ -766,8 +781,16 @@ public:
 
     // The status and Content-Type come from `info`; extra.status_ or a
     // Content-Type in extra.headers_ throws std::invalid_argument.
-    [[nodiscard]] http_response error(http_error_info_options info, response_options extra = {}) const;
-    [[nodiscard]] http_response error(const http_error_info& info, response_options extra = {}) const;
+    [[nodiscard]] http_response error(http_status_code status, response_options extra = {}) const;
+    [[nodiscard]] http_response error(http_error_view info, response_options extra = {}) const;
+
+    // Formats `info` through the active scoped/global on_error handler (or
+    // default JSON/text fallback) and stores the resulting response on the
+    // context, ready for the caller to return / co_return directly.
+    [[nodiscard]] task<void> respond_error(http_status_code status, response_options extra = {}) &;
+    [[nodiscard]] task<void> respond_error(http_error_view info, response_options extra = {}) &;
+    task<void> respond_error(http_status_code, response_options = {}) && = delete;
+    task<void> respond_error(http_error_view, response_options = {}) && = delete;
 
     // File helpers honor If-Range only for matching strong ETags. Last-Modified
     // dates are weak and do not authorize a partial response. Conditional
@@ -778,7 +801,8 @@ public:
     // validators, Content-Length or Content-Range, and the opened handle the
     // response owns. The pool wait is bounded by server_config::write_timeout_
     // and stop_token(); a wait that cannot complete (no blocking pool, a full
-    // queue, the timeout) throws a 503 file_read_unavailable http_error, and
+    // queues, or times out reports 503 file_read_unavailable via the settled
+    // response or connection failure channel depending on the failure stage, and
     // a missing pool or a timed-out open is reported to the connection
     // failure channel.
     //
@@ -837,15 +861,18 @@ private:
     template <typename host_type>
     friend class request_exchange;
     friend class request_stream;
+    friend class upgraded_context;
     friend class context_request;
     template <typename... model_types>
     friend struct detail::route_model_arguments;
     friend class context_response_editor;
     friend class http_client_response;
     friend struct detail::context_access;
-    friend struct detail::session_access;
     template <typename t_type>
-    friend detail::request_binding_guard<t_type> detail::bind_validated_model(context& context_value, const t_type& model);
+    friend request_state_binding<t_type> detail::bind_validated_model(context& context_value, const t_type& model);
+    template <typename t_type>
+    friend const t_type& detail::validated_model(const context& context_value);
+    friend tl::expected<std::optional<std::string_view>, request_param_error> detail::try_request_param(const context& context_value, std::string_view name);
 
     context(const http_request& request, std::string_view route_path, const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, std::uintptr_t route_rate_limit_scope, detail::context_request_storage& borrowed_storage);
 
@@ -862,52 +889,69 @@ public:
     }
     context_request request() const&& = delete;
 
-    // The streamed request content of a stream_body route; throws
-    // std::logic_error on a route whose body is buffered.
-    [[nodiscard]] body_reader& request_body() & RUVIA_LIFETIMEBOUND;
-    body_reader& request_body() && = delete;
+    // Pull-based request body stream with on-demand flow control, lazy
+    // 100-continue emission, and incremental Content-Encoding decoding.
+    [[nodiscard]] body_reader& body_stream() & RUVIA_LIFETIMEBOUND;
+    body_reader& body_stream() && = delete;
+
+    // Pulls remaining request body bytes through body_stream(), decoding
+    // Content-Encoding incrementally and caching the decoded body on the
+    // context. read_body() returns an owning copy while retaining the cache.
+    [[nodiscard]] task<std::string_view> read_body_text(operation_options operation = {}) &;
+    task<std::string_view> read_body_text(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::span<const std::byte>> read_body_bytes(operation_options operation = {}) &;
+    task<std::span<const std::byte>> read_body_bytes(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::string> read_body(operation_options operation = {}) &;
+    task<std::string> read_body(operation_options = {}) && = delete;
+    [[nodiscard]] task<void> discard_body(operation_options operation = {}) &;
+    task<void> discard_body(operation_options = {}) && = delete;
+
+    // Non-throwing typed payload parsing with schema and field-rule validation,
+    // pulling incrementally from body_stream(). read_json()/read_form() fail
+    // with request_bind_error_code::unsupported_media_type on a different
+    // Content-Type; read_json_if()/read_form_if() return nullopt on media-type
+    // mismatch. Include model_binding.h where these templates are called.
+    template <typename t_type>
+    [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_json(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
+    template <typename t_type>
+    task<tl::expected<t_type, request_bind_error>> read_json(operation_options = {}, request_model_parse_options = {}) && = delete;
+    template <typename t_type>
+    [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_form(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
+    template <typename t_type>
+    task<tl::expected<t_type, request_bind_error>> read_form(operation_options = {}, request_model_parse_options = {}) && = delete;
+    template <typename t_type>
+    [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_json_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
+    template <typename t_type>
+    task<tl::expected<std::optional<t_type>, request_bind_error>> read_json_if(operation_options = {}, request_model_parse_options = {}) && = delete;
+    template <typename t_type>
+    [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_form_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
+    template <typename t_type>
+    task<tl::expected<std::optional<t_type>, request_bind_error>> read_form_if(operation_options = {}, request_model_parse_options = {}) && = delete;
+
+    // Buffered multipart body reader; decodes supported Content-Encoding.
+    // Streamed alternatives are body_stream() and multipart_stream().
+    [[nodiscard]] task<std::vector<multipart_part>> read_multipart(operation_options operation = {}) &;
+    task<std::vector<multipart_part>> read_multipart(operation_options = {}) && = delete;
 
     // The exception that failed the current middleware/handler dispatch, or
-    // null. Distinct from error(status, code, message) which constructs an
-    // error response.
+    // null. Distinct from error(status) / error(http_error_view) which
+    // constructs an error response.
     [[nodiscard]] std::exception_ptr exception() const noexcept {
         return error_;
     }
 
-    // Present only while session_middleware is bound for this request.
-    [[nodiscard]] ruvia::session session() &;
-    ruvia::session session() && = delete;
-
-    // Request-scoped typed state: how a middleware hands a value it computed --
-    // an authenticated user, a resolved tenant, a trace span -- to everything it
-    // calls through next(). The counterpart of worker_state<T>(), which lives for
-    // the worker's whole life and is shared by every request on it; this lives
-    // for one dynamic next() scope and is private to that request.
+    // Typed request-scoped state bindings shared across middleware -> handler.
     //
     //   task<void> invoke(context& c, next& next_value) {
-    //       const auto binding = c.bind_request_state(user);
+    //       const auto binding = c.state().bind(user);
     //       co_await next_value();                      // handler sees it
     //   }                                               // unbound here
     //
-    // The binding stores the value by address and never copies it, so the bound
-    // object must outlive the returned handle -- keep both in the middleware's
-    // coroutine frame, as above. Binding a temporary is rejected at compile
-    // time. One type is one slot: binding T again inside a nested scope shadows
-    // the outer binding until the inner handle dies.
-    //
     // Hand-bound state never satisfies a validated route handler argument.
-    template <typename t_type>
-    [[nodiscard]] request_state_binding<t_type> bind_request_state(const t_type& value);
-
-    template <typename t_type>
-        requires(!std::is_lvalue_reference_v<t_type>)
-    [[nodiscard]] request_state_binding<std::remove_cvref_t<t_type>> bind_request_state(t_type&&) = delete;
-
-    // Throws std::logic_error when nothing of this type is bound.
-    template <typename t_type>
-    [[nodiscard]] const std::remove_cvref_t<t_type>& request_state() const& RUVIA_LIFETIMEBOUND;
-    template <typename t_type>
-    const std::remove_cvref_t<t_type>& request_state() const&& = delete;
+    [[nodiscard]] ruvia::request_state& state() & noexcept RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] const ruvia::request_state& state() const& noexcept RUVIA_LIFETIMEBOUND;
+    ruvia::request_state& state() && = delete;
+    const ruvia::request_state& state() const&& = delete;
 
     // Re-enter the immutable route table on this worker. Authentication,
     // validation and middleware run in a fresh request context.
@@ -926,14 +970,6 @@ public:
     // starting with '/' at the root), and std::logic_error when the context
     // carries no route table (for example a hand-built test context).
     [[nodiscard]] std::string url_for(std::string_view pattern, argument_list<std::string_view> values = {}) const;
-
-    // The session of a negotiated websocket or CONNECT route (controller or
-    // router): the server already ran the handshake, so context never accepts
-    // one itself; request_stream::accept_websocket()/accept_tunnel() do.
-    [[nodiscard]] ::ruvia::websocket& websocket() & RUVIA_LIFETIMEBOUND;
-    ::ruvia::websocket& websocket() && = delete;
-    [[nodiscard]] http_tunnel& tunnel() & RUVIA_LIFETIMEBOUND;
-    http_tunnel& tunnel() && = delete;
 
     // 明确后处理已 respond 的缓冲响应；尚无响应或已提交时修改抛 logic_error。
     // 字段只属于当前响应，下一次替换不继承；跨替换字段显式写入 policy()。
@@ -956,6 +992,7 @@ public:
     task<http_response> invoke_not_found() && = delete;
 
 private:
+    [[nodiscard]] ruvia::worker_services services() const noexcept;
     [[nodiscard]] context& exchange_context() noexcept {
         return *this;
     }
@@ -971,9 +1008,7 @@ private:
     [[nodiscard]] task<http_response> not_found_task();
     [[nodiscard]] task<dispatch_response> dispatch_task(std::string method, std::string target, std::string body, std::vector<http_header> headers, ::ruvia::stop_token stop);
 
-    [[nodiscard]] std::string& decoded_body() const;
     [[nodiscard]] detail::context_request_storage& request_storage() const noexcept;
-    [[nodiscard]] ruvia::worker_services services() const noexcept;
     [[nodiscard]] detail::context_services& runtime_services() noexcept;
     [[nodiscard]] const detail::context_services& runtime_services() const noexcept;
     void store_response(http_response&& response);
@@ -988,28 +1023,67 @@ private:
     const std::string_view* param_values_{nullptr};
     std::size_t param_count_{0};
     std::uintptr_t route_rate_limit_scope_{0};
-    // Borrows request-local caches, response/session state, and bindings owned
-    // by the enclosing scoped_route_context (destroyed after operation_scope_).
+    // Borrows request-local caches, response state, and bindings owned by the
+    // enclosing scoped_route_context (destroyed after operation_scope_).
     detail::context_request_storage& request_storage_;
     std::exception_ptr error_;
-    mutable bool body_decoded_ : 1 {false};
-    // Content-Encoding was parsed and is empty: request_body() returns the raw
-    // bytes without re-reading the header.
-    mutable bool body_identity_ : 1 {false};
 
-    [[nodiscard]] const detail::context_request_body_source& request_body_source() const noexcept;
     [[nodiscard]] detail::context_response_output& response_output() noexcept;
     [[nodiscard]] const detail::context_response_output& response_output() const noexcept;
     [[nodiscard]] detail::context_response_state& response_state() noexcept;
     [[nodiscard]] const detail::context_response_state& response_state() const noexcept;
-    [[nodiscard]] detail::context_session_state*& session_state_slot() noexcept;
-    [[nodiscard]] detail::context_session_state* session_state_slot() const noexcept;
     [[nodiscard]] detail::request_bindings& request_bindings() noexcept;
     [[nodiscard]] const detail::request_bindings& request_bindings() const noexcept;
 
     // Declared last so it closes first, while every request-owned object and its
     // memory resource are still alive.
     mutable ::ruvia::operation_scope operation_scope_;
+};
+
+// Orthogonal request context for negotiated WebSocket and CONNECT / Extended
+// CONNECT tunnel route handlers:
+//   `(upgraded_context&, websocket&, const Models&...) -> task<void>`
+//   `(upgraded_context&, http_tunnel&, const Models&...) -> task<void>`
+class upgraded_context final : public worker_services_access<upgraded_context> {
+public:
+    upgraded_context(const upgraded_context&) = delete;
+    upgraded_context& operator=(const upgraded_context&) = delete;
+    upgraded_context(upgraded_context&&) = delete;
+    upgraded_context& operator=(upgraded_context&&) = delete;
+    ~upgraded_context() = default;
+
+    [[nodiscard]] context_request request() const& noexcept RUVIA_LIFETIMEBOUND {
+        return context_request(*context_);
+    }
+    context_request request() const&& = delete;
+
+    [[nodiscard]] ruvia::request_state& state() & noexcept RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] const ruvia::request_state& state() const& noexcept RUVIA_LIFETIMEBOUND;
+    ruvia::request_state& state() && = delete;
+    const ruvia::request_state& state() const&& = delete;
+
+    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
+    const worker_ref& worker() const&& = delete;
+    [[nodiscard]] ::ruvia::stop_token stop_token() const noexcept;
+    [[nodiscard]] ::ruvia::stop_token worker_stop_token() const noexcept;
+
+    [[nodiscard]] const connection_info& connection() const& noexcept RUVIA_LIFETIMEBOUND;
+    const connection_info& connection() const&& = delete;
+    [[nodiscard]] std::shared_ptr<void> connection_state() const noexcept;
+    void abort_connection() noexcept;
+    [[nodiscard]] bool early_data() const noexcept;
+    [[nodiscard]] std::string url_for(std::string_view pattern, argument_list<std::string_view> values = {}) const;
+
+private:
+    friend class worker_services_access<upgraded_context>;
+    friend struct detail::context_access;
+
+    explicit upgraded_context(context& context_value) noexcept :
+        context_(&context_value) {}
+
+    [[nodiscard]] ruvia::worker_services services() const noexcept;
+
+    context* context_;
 };
 
 enum class readiness_state : std::uint8_t {
@@ -1024,68 +1098,101 @@ struct readiness_response_options final {
 
 // The status is the probe's own (200, or 503 when unavailable); extra.status_
 // throws std::invalid_argument.
-[[nodiscard]] http_response make_health_response(context& context_value, response_options extra = {});
+[[nodiscard]] http_response make_health_response(response_options extra = {});
 
-[[nodiscard]] http_response make_readiness_response(context& context_value, readiness_response_options options = {}, response_options extra = {});
-
-template <typename t_type>
-inline request_state_binding<t_type> context::bind_request_state(const t_type& value) {
-    return request_bindings().bind_state(value);
-}
+[[nodiscard]] http_response make_readiness_response(readiness_response_options options = {}, response_options extra = {});
 
 template <typename t_type>
-inline const std::remove_cvref_t<t_type>& context::request_state() const& RUVIA_LIFETIMEBOUND {
-    return request_bindings().get_state<t_type>();
-}
-
-template <typename t_type>
-inline std::optional<t_type> context_request::parse_typed(std::optional<std::string_view> raw, void (*fail)()) {
+inline tl::expected<std::optional<t_type>, request_param_error> context_request::parse_typed(std::string_view parameter_name, std::optional<std::string_view> raw, std::string_view error_code, std::string_view invalid_message) {
     if (!raw) {
-        return std::nullopt;
+        return std::optional<t_type>{};
     }
     if constexpr (std::same_as<t_type, bool>) {
         const auto parsed_value = detail::parse_request_bool(*raw);
         if (!parsed_value) {
-            fail();
+            return tl::unexpected(request_param_error(request_param_error_code::invalid_value, std::string(parameter_name), std::string(error_code), std::string(invalid_message)));
         }
-        return *parsed_value;
+        return std::optional<t_type>{*parsed_value};
+    } else if constexpr (std::floating_point<t_type>) {
+        const auto parsed_value = parse_finite_float<t_type>(*raw);
+        if (!parsed_value) {
+            t_type dummy{};
+            const auto* last = raw->data() + raw->size();
+            const auto [end, error] = std::from_chars(raw->data(), last, dummy, std::chars_format::general);
+            const auto failure_code = (error == std::errc::result_out_of_range && end == last) ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
+            return tl::unexpected(request_param_error(failure_code, std::string(parameter_name), std::string(error_code), std::string(invalid_message)));
+        }
+        return std::optional<t_type>{*parsed_value};
     } else {
         const auto parsed_value = parse_integer<t_type>(*raw);
         if (!parsed_value) {
-            fail();
+            t_type dummy{};
+            const auto* last = raw->data() + raw->size();
+            const auto [end, error] = std::from_chars(raw->data(), last, dummy, 10);
+            const auto failure_code = (error == std::errc::result_out_of_range && end == last) ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
+            return tl::unexpected(request_param_error(failure_code, std::string(parameter_name), std::string(error_code), std::string(invalid_message)));
         }
-        return *parsed_value;
+        return std::optional<t_type>{*parsed_value};
     }
 }
 
-template <detail::parsed_integer t_type>
-inline std::optional<t_type> context_request::query(std::string_view name) const {
-    return parse_typed<t_type>(query(name), detail::throw_invalid_query);
+template <request_integer t_type>
+inline tl::expected<std::optional<t_type>, request_param_error> context_request::query(std::string_view name) const {
+    return parse_typed<t_type>(name, query(name), "invalid_query", "invalid query");
 }
 
 template <std::same_as<bool> t_type>
-inline std::optional<bool> context_request::query(std::string_view name) const {
-    return parse_typed<t_type>(query(name), detail::throw_invalid_query);
+inline tl::expected<std::optional<bool>, request_param_error> context_request::query(std::string_view name) const {
+    return parse_typed<bool>(name, query(name), "invalid_query", "invalid query");
 }
 
-template <detail::parsed_integer t_type>
-inline std::optional<t_type> context_request::param(std::string_view name) const {
-    return parse_typed<t_type>(param(name), detail::throw_invalid_param);
+template <std::floating_point t_type>
+    requires std::same_as<t_type, std::remove_cv_t<t_type>>
+inline tl::expected<std::optional<t_type>, request_param_error> context_request::query(std::string_view name) const {
+    return parse_typed<t_type>(name, query(name), "invalid_query", "invalid query");
+}
+
+template <request_integer t_type>
+inline tl::expected<std::optional<t_type>, request_param_error> context_request::param(std::string_view name) const {
+    auto raw = detail::try_request_param(*context_, name);
+    if (!raw) {
+        return tl::unexpected(std::move(raw).error());
+    }
+    return parse_typed<t_type>(name, *raw, "invalid_param", "invalid route parameter");
 }
 
 template <std::same_as<bool> t_type>
-inline std::optional<bool> context_request::param(std::string_view name) const {
-    return parse_typed<t_type>(param(name), detail::throw_invalid_param);
+inline tl::expected<std::optional<bool>, request_param_error> context_request::param(std::string_view name) const {
+    auto raw = detail::try_request_param(*context_, name);
+    if (!raw) {
+        return tl::unexpected(std::move(raw).error());
+    }
+    return parse_typed<bool>(name, *raw, "invalid_param", "invalid route parameter");
+}
+
+template <std::floating_point t_type>
+    requires std::same_as<t_type, std::remove_cv_t<t_type>>
+inline tl::expected<std::optional<t_type>, request_param_error> context_request::param(std::string_view name) const {
+    auto raw = detail::try_request_param(*context_, name);
+    if (!raw) {
+        return tl::unexpected(std::move(raw).error());
+    }
+    return parse_typed<t_type>(name, *raw, "invalid_param", "invalid route parameter");
 }
 
 namespace detail {
 
-[[nodiscard]] std::optional<std::string_view> try_buffered_request_body_text(const context& context_value, const operation_options& operation);
-[[nodiscard]] task<std::string_view> read_unscoped_request_body_text(const context& context_value, operation_options operation);
+[[nodiscard]] task<tl::expected<std::string_view, request_bind_error>> try_read_unscoped_request_body_text(context& context_value, operation_options operation);
+[[nodiscard]] task<std::string_view> read_unscoped_request_body_text(context& context_value, operation_options operation);
 
 template <typename t_type>
-inline request_binding_guard<t_type> bind_validated_model(context& context_value, const t_type& model) {
+inline request_state_binding<t_type> bind_validated_model(context& context_value, const t_type& model) {
     return context_value.request_bindings().bind_validated(model);
+}
+
+template <typename t_type>
+[[nodiscard]] inline const t_type& validated_model(const context& context_value) {
+    return context_value.request_bindings().template get_validated<t_type>();
 }
 
 }  // namespace detail

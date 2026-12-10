@@ -29,11 +29,7 @@ namespace ruvia::detail {
 
 namespace {
 
-[[nodiscard]] protocol_byte_limit request_body_byte_limit(request_body_mode body_mode, const std::optional<std::size_t>& max_stream_body_bytes, std::size_t max_buffered_body_bytes, std::size_t route_limit) {
-    if (body_mode != request_body_mode::stream) {
-        const auto limit = route_limit != 0 && route_limit < max_buffered_body_bytes ? route_limit : max_buffered_body_bytes;
-        return protocol_byte_limit::limited(limit);
-    }
+[[nodiscard]] protocol_byte_limit request_body_byte_limit(const std::optional<std::size_t>& max_stream_body_bytes, std::size_t route_limit) noexcept {
     if (!max_stream_body_bytes.has_value()) {
         return route_limit != 0 ? protocol_byte_limit::limited(route_limit) : protocol_byte_limit::unlimited();
     }
@@ -84,9 +80,9 @@ http_request_admission_policy http_request_admission_policy::server(const http_s
     };
 }
 
-protocol_byte_limit http_request_body_limit(const route_resolution& resolution, request_body_mode mode, const http_request_admission_policy& policy) noexcept {
+protocol_byte_limit http_request_body_limit(const route_resolution& resolution, const http_request_admission_policy& policy) noexcept {
     const auto* resolved = resolution.resolved();
-    return request_body_byte_limit(mode, policy.max_stream_body_bytes_, policy.max_buffered_body_bytes_, resolved != nullptr ? resolved->route().max_request_body_bytes() : 0);
+    return request_body_byte_limit(policy.max_stream_body_bytes_, resolved != nullptr ? resolved->route().max_request_body_bytes() : 0);
 }
 
 http_request_rejection http_request_rejection::rate_limited(rate_limit_decision rejection) noexcept {
@@ -96,11 +92,13 @@ http_request_rejection http_request_rejection::rate_limited(rate_limit_decision 
 }
 
 task<http_response> respond_http_request_rejection(const route_table& routes, const http_request& request, http_request_rejection rejection, const context_services& services) {
-    auto response = co_await routes.respond_error(request, rejection.error(), services);
-    if (const auto* rate_limit = rejection.rate_limit()) {
-        apply_rate_limit_headers(response, *rate_limit);
+    auto outcome = co_await routes.respond_error_outcome(request, rejection.error(), services);
+    if (!outcome.handler_failed_) {
+        if (const auto* rate_limit = rejection.rate_limit()) {
+            apply_rate_limit_headers(outcome.response_, *rate_limit);
+        }
     }
-    co_return response;
+    co_return std::move(outcome.response_);
 }
 
 void http_response_tail::record_access(const access_log_sink& access_log, http_status_code status) const noexcept {
@@ -163,7 +161,7 @@ http_request_admission admit_http_request(const http_request_admission_input& in
     }
     admission.resolved_ = resolved;
     const auto* endpoint = resolved != nullptr ? &resolved->route().endpoint() : nullptr;
-    admission.body_limit_ = http_request_body_limit(input.resolution_, endpoint != nullptr ? endpoint->request_body_mode() : request_body_mode::buffered, policy);
+    admission.body_limit_ = http_request_body_limit(input.resolution_, policy);
 
     const auto mark_rejected = [&](http_request_rejection rejection) noexcept {
         admission.endpoint_ = http_request_endpoint::rejection;
@@ -214,7 +212,7 @@ http_request_admission admit_http_request(const http_request_admission_input& in
                 admission.tunnel_kind_ = connect_kind;
             }
         }
-        if (admission.tunnel_kind_ == tunnel_request_kind::connect_udp && validate_http_connect_udp_request(request) != http_connect_udp_status::valid) {
+        if (admission.tunnel_kind_ == tunnel_request_kind::connect_udp && !validate_http_connect_udp_request(request).has_value()) {
             mark_rejected(http_request_rejection::error(http_status::bad_request, {}, "invalid CONNECT-UDP request head"));
             return admission;
         }
@@ -230,8 +228,7 @@ http_request_admission admit_http_request(const http_request_admission_input& in
         admission.endpoint_ = http_request_endpoint::response_stream;
         return admission;
     }
-    const auto* buffered = endpoint->buffered();
-    admission.endpoint_ = buffered != nullptr && buffered->request_body_mode() == request_body_mode::stream ? http_request_endpoint::stream_body : http_request_endpoint::buffered;
+    admission.endpoint_ = http_request_endpoint::buffered;
     return admission;
 }
 
@@ -277,7 +274,7 @@ task<prepared_application_response> http_response_tail::finish_prepare(const htt
         } else {
             auto compression = pass.status_;
             if (pass.offload_) {
-                compression = co_await compress_response_offloaded(*policy.selection(), response, services.worker(), services.get_stop_token());
+                compression = co_await compress_response_offloaded(*policy.selection(), response, services.worker(), services.stop_token());
             }
             step = recovery.advance(policy, request, response, compression);
         }

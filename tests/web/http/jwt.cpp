@@ -1,23 +1,30 @@
 #include "ruvia/jwt.h"
 
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
+#include <openssl/bio.h>
+#include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
+#include <tl/expected.hpp>
 
 #include "ruvia/jwt_model.h"
-#include "worker_task_fixture.h"
 
 namespace {
 
@@ -26,10 +33,13 @@ using ruvia::jwt_algorithm;
 using ruvia::jwt_claim_view;
 using ruvia::jwt_error_code;
 using ruvia::jwt_expiration_claim_policy;
+using ruvia::jwt_hmac_algorithm;
 using ruvia::jwt_sign_options;
+using ruvia::jwt_signing_key;
+using ruvia::jwt_verification_key;
+using ruvia::jwt_verifier;
 using ruvia::jwt_verify_options;
 using ruvia::sign_jwt;
-using ruvia::test::throws_on;
 
 template <typename result_type>
 concept can_borrow_jwt_payload = requires(result_type&& result) {
@@ -38,17 +48,15 @@ concept can_borrow_jwt_payload = requires(result_type&& result) {
 
 template <typename result_type>
 concept can_extract_jwt_payload = requires(result_type&& result) {
-    std::forward<result_type>(result).take_value();
+    { std::forward<result_type>(result).value() } -> std::same_as<ruvia::jwt_payload&&>;
 };
 
-static_assert(can_borrow_jwt_payload<ruvia::jwt_result&>);
-static_assert(can_borrow_jwt_payload<const ruvia::jwt_result&>);
-static_assert(!can_borrow_jwt_payload<ruvia::jwt_result>);
-static_assert(!can_borrow_jwt_payload<const ruvia::jwt_result>);
-static_assert(!can_extract_jwt_payload<ruvia::jwt_result&>);
-static_assert(!can_extract_jwt_payload<const ruvia::jwt_result&>);
-static_assert(can_extract_jwt_payload<ruvia::jwt_result>);
-static_assert(!can_extract_jwt_payload<const ruvia::jwt_result>);
+static_assert(can_borrow_jwt_payload<tl::expected<ruvia::jwt_payload, ruvia::jwt_error>&>);
+static_assert(can_borrow_jwt_payload<const tl::expected<ruvia::jwt_payload, ruvia::jwt_error>&>);
+static_assert(!can_extract_jwt_payload<tl::expected<ruvia::jwt_payload, ruvia::jwt_error>&>);
+static_assert(!can_extract_jwt_payload<const tl::expected<ruvia::jwt_payload, ruvia::jwt_error>&>);
+static_assert(can_extract_jwt_payload<tl::expected<ruvia::jwt_payload, ruvia::jwt_error>>);
+static_assert(!can_extract_jwt_payload<const tl::expected<ruvia::jwt_payload, ruvia::jwt_error>>);
 
 // Deterministic test keys, not production secrets. Large enough for HS512.
 constexpr std::string_view secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -56,7 +64,7 @@ constexpr std::string_view other_secret = "fedcba9876543210fedcba9876543210fedcb
 
 jwt_sign_options sign_options(std::string_view secret_value) {
     jwt_sign_options options;
-    options.secret_ = secret_value;
+    options.key_ = jwt_signing_key::hs256(secret_value);
     options.issuer_ = "ruvia";
     options.subject_ = "user-1";
     return options;
@@ -64,22 +72,21 @@ jwt_sign_options sign_options(std::string_view secret_value) {
 
 jwt_verify_options verify_options(std::string_view secret_value) {
     jwt_verify_options options;
-    options.secret_ = secret_value;
+    options.key_ = jwt_verifier::hs256(secret_value);
     return options;
 }
 
 std::string sign(const jwt_sign_options& options) {
-    const auto token = sign_jwt(options);
-    return std::string(token.data(), token.size());
+    return sign_jwt(options).value();
 }
 
-ruvia::jwt_result verify_token(ruvia::borrowed_text token, jwt_verify_options options) {
+tl::expected<ruvia::jwt_payload, ruvia::jwt_error> verify_token(ruvia::borrowed_text token, jwt_verify_options options) {
     options.token_ = token.view();
     return ruvia::verify_jwt(options);
 }
 
-ruvia::jwt_result decode_token_unverified(ruvia::borrowed_text token) {
-    return ruvia::decode_jwt_unverified({.token_ = token});
+tl::expected<ruvia::jwt_payload, ruvia::jwt_error> decode_token_unverified(ruvia::borrowed_text token) {
+    return ruvia::decode_jwt_unverified(token);
 }
 
 // Standard OpenSSL primitives prepare independent wire input for malformed JWTs.
@@ -150,7 +157,7 @@ TEST(Ruvia, jwt_sign_verify_round_trip_preserves_claims) {
     options.claims_ = claims;
     const auto token = sign(options);
 
-    const auto payload_value = verify_token(token, verify_options(secret)).take_value();
+    const auto payload_value = verify_token(token, verify_options(secret)).value();
     EXPECT_EQ(payload_value.issuer(), std::string_view("ruvia"));
     EXPECT_EQ(payload_value.subject(), std::string_view("user-1"));
     EXPECT_EQ(payload_value.claims().size(), std::size_t{3});
@@ -181,7 +188,7 @@ TEST(Ruvia, jwt_payload_is_move_only_and_transfers_storage) {
     options.not_before_delay_ = std::chrono::seconds(0);
     const auto token = sign(options);
     {
-        auto input = ruvia::decode_jwt_unverified({.token_ = token}).take_value();
+        auto input = ruvia::decode_jwt_unverified(token).value();
         EXPECT_TRUE(input.expires_at() != nullptr);
         EXPECT_TRUE(input.issued_at() != nullptr);
         EXPECT_TRUE(input.not_before() != nullptr);
@@ -207,7 +214,7 @@ TEST(Ruvia, jwt_payload_is_move_only_and_transfers_storage) {
 TEST(Ruvia, jwt_payload_move_transfers_long_numeric_dates) {
     const auto token = signed_token_with_payload(secret, R"({"exp":1.234567890123456789e999999999999999999999999,"nbf":-9.876543210987654321e999999999999999999999999,"iat":1e-999999999999999999999999})");
     {
-        auto input = ruvia::decode_jwt_unverified({.token_ = token}).take_value();
+        auto input = ruvia::decode_jwt_unverified(token).value();
         EXPECT_TRUE(input.expires_at() != nullptr);
         EXPECT_TRUE(input.not_before() != nullptr);
         EXPECT_TRUE(input.issued_at() != nullptr);
@@ -233,18 +240,14 @@ TEST(Ruvia, jwt_sign_rejects_duplicate_custom_claim_names) {
         {.name_ = "role", .value_ = "operator"},
     };
     options.claims_ = duplicate_claims;
-    EXPECT_TRUE(throws_on([&] {
-        (void)sign_jwt(options);
-    }));
+    EXPECT_EQ(sign_jwt(options).error(), jwt_error_code::invalid_options);
 
     auto reserved = sign_options(secret);
     const jwt_claim_view reserved_claims[] = {
         {.name_ = "iss", .value_ = "forbidden"},
     };
     reserved.claims_ = reserved_claims;
-    EXPECT_TRUE(throws_on([&] {
-        (void)sign_jwt(reserved);
-    }));
+    EXPECT_EQ(sign_jwt(reserved).error(), jwt_error_code::invalid_options);
 
     // Ill-formed names would serialize to the same U+FFFD-substituted name,
     // signing a token whose duplicate claims jwt_verify rejects.
@@ -254,9 +257,7 @@ TEST(Ruvia, jwt_sign_rejects_duplicate_custom_claim_names) {
         {.name_ = "a\xFE", .value_ = "2"},
     };
     ill_formed.claims_ = ill_formed_claims;
-    EXPECT_TRUE(throws_on([&] {
-        (void)sign_jwt(ill_formed);
-    }));
+    EXPECT_EQ(sign_jwt(ill_formed).error(), jwt_error_code::invalid_options);
 
     auto non_ascii = sign_options(secret);
     const jwt_claim_view non_ascii_claims[] = {
@@ -264,7 +265,7 @@ TEST(Ruvia, jwt_sign_rejects_duplicate_custom_claim_names) {
     };
     non_ascii.claims_ = non_ascii_claims;
     const auto token = sign(non_ascii);
-    const auto payload_value = verify_token(token, verify_options(secret)).take_value();
+    const auto payload_value = verify_token(token, verify_options(secret)).value();
     const auto role = payload_value.claim("r\xC3\xB4le");
     EXPECT_TRUE(role.has_value() && *role == std::string_view("admin"));
 }
@@ -276,12 +277,12 @@ TEST(Ruvia, jwt_verify_rejects_wrong_secret) {
 
 TEST(Ruvia, jwt_hmac_enforces_algorithm_key_lengths_for_signing_and_verification) {
     const struct {
-        jwt_algorithm algorithm_;
+        jwt_hmac_algorithm algorithm_;
         std::size_t minimum_bytes_;
     } cases[] = {
-        {jwt_algorithm::hs256, 32},
-        {jwt_algorithm::hs384, 48},
-        {jwt_algorithm::hs512, 64},
+        {jwt_hmac_algorithm::hs256, 32},
+        {jwt_hmac_algorithm::hs384, 48},
+        {jwt_hmac_algorithm::hs512, 64},
     };
     for (const auto& test : cases) {
         // Include NUL bytes: this is a raw key, not a C string or encoded text.
@@ -290,31 +291,19 @@ TEST(Ruvia, jwt_hmac_enforces_algorithm_key_lengths_for_signing_and_verification
         for (const auto size : {test.minimum_bytes_, test.minimum_bytes_ + 1, key.size()}) {
             const std::string_view valid_key(key.data(), size);
             auto signing = sign_options(valid_key);
-            signing.algorithm_ = test.algorithm_;
+            signing.key_ = jwt_signing_key::hmac(test.algorithm_, valid_key);
             const auto token = sign(signing);
             auto verification = verify_options(valid_key);
-            verification.algorithm_ = test.algorithm_;
-            const auto verified = verify_token(token, verification).take_value();
+            verification.key_ = jwt_verifier::hmac(test.algorithm_, valid_key);
+            const auto verified = verify_token(token, verification).value();
             EXPECT_EQ(verified.subject(), std::string_view("user-1"));
 
             for (const auto short_size : {std::size_t{0}, std::size_t{1}, test.minimum_bytes_ - 1}) {
                 const std::string_view short_key(key.data(), short_size);
-                signing.secret_ = short_key;
-                bool signing_rejected = false;
-                try {
-                    (void)sign_jwt(signing);
-                } catch (const std::invalid_argument&) {
-                    signing_rejected = true;
-                }
-                EXPECT_TRUE(signing_rejected);
-                verification.secret_ = short_key;
-                bool verification_rejected = false;
-                try {
-                    (void)verify_token(token, verification);
-                } catch (const std::invalid_argument&) {
-                    verification_rejected = true;
-                }
-                EXPECT_TRUE(verification_rejected);
+                signing.key_ = jwt_signing_key::hmac(test.algorithm_, short_key);
+                EXPECT_EQ(sign_jwt(signing).error(), jwt_error_code::invalid_key);
+                verification.key_ = jwt_verifier::hmac(test.algorithm_, short_key);
+                EXPECT_EQ(verify_token(token, verification).error(), jwt_error_code::invalid_key);
             }
         }
     }
@@ -335,11 +324,11 @@ TEST(Ruvia, jwt_verify_rejects_algorithm_mismatch) {
     // server's configured algorithm is authoritative, so the token cannot dictate
     // the verification algorithm.
     auto options = sign_options(secret);
-    options.algorithm_ = jwt_algorithm::hs256;
+    options.key_ = jwt_signing_key::hs256(secret);
     const auto token = sign(options);
 
     auto verify = verify_options(secret);
-    verify.algorithm_ = jwt_algorithm::hs512;
+    verify.key_ = jwt_verifier::hs512(secret);
     EXPECT_EQ(verify_token(token, verify).error(), jwt_error_code::signature_mismatch);
 
     const auto mismatched_alg_header = signed_token_with_header_and_payload(secret, R"({"alg":"HS512","typ":"JWT"})", R"({"sub":"user-1","exp":4102444800})");
@@ -379,13 +368,13 @@ TEST(Ruvia, jwt_ignores_non_string_custom_claims) {
     };
     for (const auto& payload : {std::string(R"({"sub":"u","exp":4102444800,"admin":true})"), std::string(R"({"sub":"u","exp":4102444800,"scope":5})"), std::string(R"({"sub":"u","exp":4102444800,"roles":["a"]})"), std::string(R"({"sub":"u","exp":4102444800,"cnf":{"jkt":"x"}})"), std::string(R"({"sub":"u","exp":4102444800,"nick":null})")}) {
         const auto token = signed_token_with_payload(secret, payload);
-        const auto verified = verify_token(token, verify_options(secret)).take_value();
+        const auto verified = verify_token(token, verify_options(secret)).value();
         EXPECT_TRUE(verified.claims().empty());
-        const auto unverified = decode_token_unverified(token).take_value();
+        const auto unverified = decode_token_unverified(token).value();
         EXPECT_TRUE(unverified.claims().empty());
     }
     const auto mixed = signed_token_with_payload(secret, R"({"sub":"u","exp":4102444800,"email_verified":true,"role":"admin","realm_access":{"roles":[]}})");
-    const auto mixed_payload = verify_token(mixed, verify_options(secret)).take_value();
+    const auto mixed_payload = verify_token(mixed, verify_options(secret)).value();
     EXPECT_EQ(mixed_payload.claims().size(), std::size_t{1});
     EXPECT_TRUE(mixed_payload.claim("role") == std::optional<std::string_view>("admin"));
     EXPECT_TRUE(!mixed_payload.claim("email_verified").has_value());
@@ -398,7 +387,7 @@ TEST(Ruvia, jwt_ignores_non_string_custom_claims) {
         EXPECT_EQ(decode_token_unverified(token).error(), jwt_error_code::invalid_payload);
     }
     const auto text = signed_token_with_payload(secret, R"({"sub":"u","exp":4102444800,"admin":"true"})");
-    const auto text_payload = verify_token(text, verify_options(secret)).take_value();
+    const auto text_payload = verify_token(text, verify_options(secret)).value();
     const auto admin = text_payload.claim("admin");
     EXPECT_TRUE(admin.has_value() && *admin == std::string_view("true"));
 }
@@ -413,7 +402,7 @@ TEST(Ruvia, jwt_verify_rejects_unsupported_payload_encoding_headers) {
     }
     // Noncritical, unrelated extensions remain ignorable; names are case-sensitive.
     const auto ordinary = signed_token_with_header_and_payload(secret, R"({"alg":"HS256","kid":"key-1","B64":false})", payload_value);
-    const auto verified = verify_token(ordinary, verify_options(secret)).take_value();
+    const auto verified = verify_token(ordinary, verify_options(secret)).value();
     EXPECT_EQ(verified.subject(), std::string_view("user-1"));
 }
 
@@ -433,7 +422,7 @@ TEST(Ruvia, jwt_verify_enforces_time_claims) {
     EXPECT_EQ(verify_token(token_no_exp, verify_options(secret)).error(), jwt_error_code::missing_claim);
     auto allow_no_exp = verify_options(secret);
     allow_no_exp.expiration_claim_ = jwt_expiration_claim_policy::allow_missing;
-    const auto no_exp_payload = verify_token(token_no_exp, allow_no_exp).take_value();
+    const auto no_exp_payload = verify_token(token_no_exp, allow_no_exp).value();
     EXPECT_EQ(no_exp_payload.subject(), std::string_view("user-1"));
 
     auto expires_now = sign_options(secret);
@@ -444,7 +433,7 @@ TEST(Ruvia, jwt_verify_enforces_time_claims) {
     auto valid_now = sign_options(secret);
     valid_now.not_before_delay_ = std::chrono::seconds(0);
     const auto valid_now_token = sign(valid_now);
-    const auto valid_now_payload = decode_token_unverified(valid_now_token).take_value();
+    const auto valid_now_payload = decode_token_unverified(valid_now_token).value();
     EXPECT_TRUE(valid_now_payload.not_before() != nullptr);
 
     // not_before: a token whose nbf is in the future is not yet valid, unless the
@@ -455,7 +444,7 @@ TEST(Ruvia, jwt_verify_enforces_time_claims) {
     EXPECT_EQ(verify_token(token_future, verify_options(secret)).error(), jwt_error_code::not_yet_valid);
     auto lenient = verify_options(secret);
     lenient.leeway_ = std::chrono::seconds{7200};
-    const auto future_payload = verify_token(token_future, lenient).take_value();
+    const auto future_payload = verify_token(token_future, lenient).value();
     EXPECT_EQ(future_payload.subject(), std::string_view("user-1"));
 }
 
@@ -468,7 +457,7 @@ TEST(Ruvia, jwt_not_before_delay_never_starts_before_the_requested_time) {
     options.not_before_delay_ = seconds(1);
     const auto token = sign(options);
     const auto after = clock_type::now();
-    const auto payload_value = decode_token_unverified(token).take_value();
+    const auto payload_value = decode_token_unverified(token).value();
     EXPECT_TRUE(payload_value.not_before() != nullptr);
     if (payload_value.not_before()) {
         const auto not_before = payload_value.not_before()->to_time_point();
@@ -481,7 +470,7 @@ TEST(Ruvia, jwt_not_before_delay_never_starts_before_the_requested_time) {
 
     options.not_before_delay_ = seconds(0);
     const auto immediate = sign(options);
-    const auto immediate_payload = decode_token_unverified(immediate).take_value();
+    const auto immediate_payload = decode_token_unverified(immediate).value();
     EXPECT_TRUE(immediate_payload.not_before() != nullptr);
     if (immediate_payload.not_before()) {
         const auto not_before = immediate_payload.not_before()->to_time_point();
@@ -502,7 +491,7 @@ TEST(Ruvia, jwt_expires_in_never_expires_before_requested_duration_or_not_before
     options.expires_in_ = seconds(2);
     const auto token = sign(options);
     const auto after = clock_type::now();
-    const auto payload_value = decode_token_unverified(token).take_value();
+    const auto payload_value = decode_token_unverified(token).value();
     EXPECT_TRUE(payload_value.expires_at() != nullptr);
     EXPECT_TRUE(payload_value.not_before() != nullptr);
     if (payload_value.expires_at() && payload_value.not_before()) {
@@ -521,28 +510,20 @@ TEST(Ruvia, jwt_expires_in_never_expires_before_requested_duration_or_not_before
 TEST(Ruvia, jwt_time_options_reject_negative_offsets) {
     auto negative_expiration = sign_options(secret);
     negative_expiration.expires_in_ = std::chrono::seconds(-1);
-    EXPECT_TRUE(throws_on([&] {
-        (void)sign_jwt(negative_expiration);
-    }));
+    EXPECT_EQ(sign_jwt(negative_expiration).error(), jwt_error_code::invalid_options);
 
     auto negative_not_before = sign_options(secret);
     negative_not_before.not_before_delay_ = std::chrono::seconds(-1);
-    EXPECT_TRUE(throws_on([&] {
-        (void)sign_jwt(negative_not_before);
-    }));
+    EXPECT_EQ(sign_jwt(negative_not_before).error(), jwt_error_code::invalid_options);
 
     auto negative_leeway = verify_options(secret);
     negative_leeway.leeway_ = std::chrono::seconds(-1);
     const auto token = sign(sign_options(secret));
-    EXPECT_TRUE(throws_on([&] {
-        (void)verify_token(token, negative_leeway);
-    }));
+    EXPECT_EQ(verify_token(token, negative_leeway).error(), jwt_error_code::invalid_options);
 
     auto invalid_expiration_claim = verify_options(secret);
     invalid_expiration_claim.expiration_claim_ = static_cast<jwt_expiration_claim_policy>(0xFF);
-    EXPECT_TRUE(throws_on([&] {
-        (void)verify_token(token, invalid_expiration_claim);
-    }));
+    EXPECT_EQ(verify_token(token, invalid_expiration_claim).error(), jwt_error_code::invalid_options);
 }
 
 TEST(Ruvia, jwt_verify_enforces_registered_claims) {
@@ -554,7 +535,7 @@ TEST(Ruvia, jwt_verify_enforces_registered_claims) {
     auto ok = verify_options(secret);
     ok.issuer_ = "ruvia";
     ok.audience_ = "api";
-    const auto verified = verify_token(token, ok).take_value();
+    const auto verified = verify_token(token, ok).value();
     EXPECT_EQ(verified.audience(), std::string_view("api"));
 
     // A wrong expected issuer is rejected; the audience matches, so it is the only failure.
@@ -574,7 +555,7 @@ TEST(Ruvia, jwt_verify_enforces_registered_claims) {
     EXPECT_EQ(verify_token(empty_audience, no_audience).error(), jwt_error_code::invalid_payload);
     // A token without "aud" still verifies with no configured audience.
     const auto unaudienced = sign(sign_options(secret));
-    const auto unaudienced_payload = verify_token(unaudienced, no_audience).take_value();
+    const auto unaudienced_payload = verify_token(unaudienced, no_audience).value();
     EXPECT_TRUE(unaudienced_payload.audience().empty());
 
     // A wrong expected audience is rejected.
@@ -590,14 +571,14 @@ TEST(Ruvia, jwt_verify_supports_audience_array) {
 
     auto for_api = verify_options(secret);
     for_api.audience_ = "api";
-    const auto api_payload = verify_token(multi, for_api).take_value();
+    const auto api_payload = verify_token(multi, for_api).value();
     EXPECT_EQ(api_payload.subject(), std::string_view("u"));
     auto for_web = verify_options(secret);
     for_web.audience_ = "web";
-    EXPECT_TRUE(verify_token(multi, for_web).take_value().has_audience("web"));
+    EXPECT_TRUE(verify_token(multi, for_web).value().has_audience("web"));
 
     const auto spaced = signed_token_with_payload(secret, R"({"sub":"u","exp":4102444800,"aud":[ "api" , "web" ]})");
-    EXPECT_TRUE(verify_token(spaced, for_web).take_value().has_audience("web"));
+    EXPECT_TRUE(verify_token(spaced, for_web).value().has_audience("web"));
 
     // The critical negative: an audience NOT in the array must be rejected --
     // array support must not become a fail-open path.
@@ -606,7 +587,7 @@ TEST(Ruvia, jwt_verify_supports_audience_array) {
     EXPECT_EQ(verify_token(multi, for_mobile).error(), jwt_error_code::claim_mismatch);
 
     // Accessors: audience() reports the first entry; has_audience covers the set.
-    const auto decoded = decode_token_unverified(multi).take_value();
+    const auto decoded = decode_token_unverified(multi).value();
     EXPECT_EQ(decoded.audience(), std::string_view("api"));
     EXPECT_TRUE(decoded.has_audience("api"));
     EXPECT_TRUE(decoded.has_audience("web"));
@@ -616,7 +597,7 @@ TEST(Ruvia, jwt_verify_supports_audience_array) {
     const auto escaped = signed_token_with_payload(secret, R"({"sub":"u","exp":4102444800,"aud":["a\"b"]})");
     auto for_escaped = verify_options(secret);
     for_escaped.audience_ = "a\"b";
-    EXPECT_TRUE(verify_token(escaped, for_escaped).take_value().has_audience("a\"b"));
+    EXPECT_TRUE(verify_token(escaped, for_escaped).value().has_audience("a\"b"));
 
     // Malformed / non-string members yield an empty set -> fail closed.
     for (const auto* payload : {R"({"sub":"u","exp":4102444800,"aud":[]})", R"({"sub":"u","exp":4102444800,"aud":[1]})", R"({"sub":"u","exp":4102444800,"aud":["api",2]})"}) {
@@ -630,7 +611,7 @@ TEST(Ruvia, jwt_verify_supports_audience_array) {
     const auto single = signed_token_with_payload(secret, R"({"sub":"u","exp":4102444800,"aud":"api"})");
     auto want_api_single = verify_options(secret);
     want_api_single.audience_ = "api";
-    const auto single_payload = verify_token(single, want_api_single).take_value();
+    const auto single_payload = verify_token(single, want_api_single).value();
     EXPECT_EQ(single_payload.audience(), std::string_view("api"));
     auto want_other_single = verify_options(secret);
     want_other_single.audience_ = "other";
@@ -639,15 +620,15 @@ TEST(Ruvia, jwt_verify_supports_audience_array) {
 
 TEST(Ruvia, jwt_verify_handles_extreme_and_fractional_epoch_claims) {
     const auto far_exp = signed_token_with_payload(secret, R"({"sub":"u","exp":99999999999})");
-    const auto far_exp_payload = verify_token(far_exp, verify_options(secret)).take_value();
+    const auto far_exp_payload = verify_token(far_exp, verify_options(secret)).value();
     EXPECT_EQ(far_exp_payload.subject(), std::string_view("u"));
 
     const auto max_exp = signed_token_with_payload(secret, R"({"sub":"u","exp":9223372036854775807})");
-    const auto max_exp_payload = verify_token(max_exp, verify_options(secret)).take_value();
+    const auto max_exp_payload = verify_token(max_exp, verify_options(secret)).value();
     EXPECT_EQ(max_exp_payload.subject(), std::string_view("u"));
 
     const auto fractional = signed_token_with_payload(secret, R"({"sub":"u","iat":1.5,"exp":4102444800.5})");
-    const auto fractional_payload = verify_token(fractional, verify_options(secret)).take_value();
+    const auto fractional_payload = verify_token(fractional, verify_options(secret)).value();
     EXPECT_TRUE(fractional_payload.issued_at() != nullptr);
     if (fractional_payload.issued_at()) {
         EXPECT_EQ(fractional_payload.issued_at()->text(), std::string_view("1.5"));
@@ -680,7 +661,7 @@ TEST(Ruvia, jwt_large_leeway_does_not_collapse_out_of_range_dates_to_host_limits
     // A large leeway is itself legal: it covers dates outside the host clock's
     // range when their mathematical distance is small enough.
     const auto covered = signed_token_with_payload(secret, R"({"sub":"covered","nbf":1000000000000,"exp":-1000000000000})");
-    const auto payload_value = verify_token(covered, options).take_value();
+    const auto payload_value = verify_token(covered, options).value();
     EXPECT_EQ(payload_value.subject(), std::string_view("covered"));
 }
 
@@ -718,9 +699,9 @@ TEST(Ruvia, jwt_numeric_dates_own_exact_json_text_and_convert_only_exact_values)
             auto options = verify_options(secret);
             options.expiration_claim_ = jwt_expiration_claim_policy::allow_missing;
             auto wrong_key = options;
-            wrong_key.secret_ = other_secret;
+            wrong_key.key_ = jwt_verifier::hs256(other_secret);
             EXPECT_EQ(verify_token(token, wrong_key).error(), jwt_error_code::signature_mismatch);
-            return verify_token(token, options).take_value();
+            return verify_token(token, options).value();
         }();
         EXPECT_TRUE(payload_value.expires_at() == nullptr);
         EXPECT_TRUE(payload_value.not_before() == nullptr);
@@ -737,7 +718,7 @@ TEST(Ruvia, jwt_numeric_dates_own_exact_json_text_and_convert_only_exact_values)
 
     const auto owned = [&] {
         const auto token = signed_token_with_payload(secret, R"({"exp":1.234567890123456789e999999999999999999999999,"nbf":-9.876543210987654321e999999999999999999999999,"iat":1e-999999999999999999999999})");
-        return verify_token(token, verify_options(secret)).take_value();
+        return verify_token(token, verify_options(secret)).value();
     }();
     EXPECT_TRUE(owned.expires_at() != nullptr);
     EXPECT_TRUE(owned.not_before() != nullptr);
@@ -756,7 +737,7 @@ TEST(Ruvia, jwt_numeric_dates_own_exact_json_text_and_convert_only_exact_values)
         for (const bool negative : {false, true}) {
             const auto date = std::string((negative ? "-" : "")) + magnitude;
             const auto token = signed_token_with_payload(secret, std::string(R"({"iat":)") + date + "}");
-            const auto payload_value = decode_token_unverified(token).take_value();
+            const auto payload_value = decode_token_unverified(token).value();
             EXPECT_TRUE(payload_value.issued_at() != nullptr);
             if (payload_value.issued_at()) {
                 const auto converted = payload_value.issued_at()->to_time_point();
@@ -776,7 +757,7 @@ TEST(Ruvia, jwt_numeric_date_conversion_preserves_host_endpoints_and_rejects_sub
     for (const auto expected : {clock_type::time_point::min(), clock_type::time_point::max(), clock_type::time_point(clock_type::duration(-1)), clock_type::time_point(clock_type::duration(1))}) {
         const auto date = std::string(std::to_string(expected.time_since_epoch().count())) + exponent;
         const auto token = signed_token_with_payload(secret, std::string(R"({"iat":)") + date + "}");
-        const auto payload_value = decode_token_unverified(token).take_value();
+        const auto payload_value = decode_token_unverified(token).value();
         EXPECT_TRUE(payload_value.issued_at() != nullptr);
         if (payload_value.issued_at()) {
             EXPECT_EQ(payload_value.issued_at()->text(), date);
@@ -791,7 +772,7 @@ TEST(Ruvia, jwt_numeric_date_conversion_preserves_host_endpoints_and_rejects_sub
     const auto min_magnitude = std::uint64_t{0} - static_cast<std::uint64_t>(clock_type::time_point::min().time_since_epoch().count());
     for (const auto& date : {std::string(std::to_string(max_ticks + 1)) + exponent, "-" + std::string(std::to_string(min_magnitude + 1)) + exponent, "1e-" + std::string(std::to_string(places + 1)), "-1e-" + std::string(std::to_string(places + 1))}) {
         const auto token = signed_token_with_payload(secret, std::string(R"({"iat":)") + date + "}");
-        const auto payload_value = decode_token_unverified(token).take_value();
+        const auto payload_value = decode_token_unverified(token).value();
         EXPECT_TRUE(payload_value.issued_at() != nullptr);
         if (payload_value.issued_at()) {
             EXPECT_EQ(payload_value.issued_at()->text(), date);
@@ -810,7 +791,7 @@ TEST(Ruvia, jwt_signing_large_offsets_preserves_mathematical_seconds_without_sat
         const auto before = clock_type::now();
         const auto token = sign(options);
         const auto after = clock_type::now();
-        const auto payload_value = decode_token_unverified(token).take_value();
+        const auto payload_value = decode_token_unverified(token).value();
         EXPECT_TRUE(payload_value.expires_at() != nullptr);
         EXPECT_TRUE(payload_value.not_before() != nullptr);
         EXPECT_TRUE(payload_value.issued_at() != nullptr);
@@ -843,7 +824,7 @@ TEST(Ruvia, jwt_signing_large_offsets_preserves_mathematical_seconds_without_sat
         EXPECT_EQ(verify_token(token, verify_options(secret)).error(), jwt_error_code::not_yet_valid);
         options.not_before_delay_ = std::nullopt;
         const auto expiration_only = sign(options);
-        const auto verified = verify_token(expiration_only, verify_options(secret)).take_value();
+        const auto verified = verify_token(expiration_only, verify_options(secret)).value();
         EXPECT_EQ(verified.subject(), std::string_view("user-1"));
     }
 }
@@ -863,7 +844,7 @@ TEST(Ruvia, jwt_verify_rejects_expired_token) {
     EXPECT_EQ(verify_token(recently_expired, verify_options(secret)).error(), jwt_error_code::expired);
     auto lenient = verify_options(secret);
     lenient.leeway_ = std::chrono::seconds{3600};
-    const auto recently_expired_payload = verify_token(recently_expired, lenient).take_value();
+    const auto recently_expired_payload = verify_token(recently_expired, lenient).value();
     EXPECT_EQ(recently_expired_payload.subject(), std::string_view("user-1"));
 }
 
@@ -873,11 +854,11 @@ TEST(Ruvia, jwt_decode_unverified_reads_claims_without_authenticating) {
     // for a token whose signature has been corrupted, while jwt_verify rejects the
     // same token. Callers must never treat the unverified payload as trusted.
     const auto token = sign(sign_options(secret));
-    const auto decoded = decode_token_unverified(token).take_value();
+    const auto decoded = decode_token_unverified(token).value();
     EXPECT_EQ(decoded.subject(), std::string_view("user-1"));
 
     std::string forged(std::string(std::string_view(token).substr(0, token.rfind('.') + 1)) + "corruptedsignature");
-    const auto decoded_forged = decode_token_unverified(forged).take_value();
+    const auto decoded_forged = decode_token_unverified(forged).value();
     EXPECT_EQ(decoded_forged.subject(), std::string_view("user-1"));
     EXPECT_EQ(verify_token(forged, verify_options(secret)).error(), jwt_error_code::signature_mismatch);
 }
@@ -939,10 +920,10 @@ TEST(Ruvia, jwt_verify_rejects_signed_non_object_payload) {
     EXPECT_EQ(verify_token(token, verify).error(), jwt_error_code::invalid_payload);
 }
 
-static_assert(!std::is_copy_constructible_v<ruvia::jwt_result>);
-static_assert(!std::is_copy_assignable_v<ruvia::jwt_result>);
-static_assert(!std::is_move_assignable_v<ruvia::jwt_result>);
-static_assert(std::is_nothrow_move_constructible_v<ruvia::jwt_result>);
+static_assert(!std::is_copy_constructible_v<tl::expected<ruvia::jwt_payload, ruvia::jwt_error>>);
+static_assert(!std::is_copy_assignable_v<tl::expected<ruvia::jwt_payload, ruvia::jwt_error>>);
+static_assert(std::is_move_assignable_v<tl::expected<ruvia::jwt_payload, ruvia::jwt_error>>);
+static_assert(std::is_nothrow_move_constructible_v<tl::expected<ruvia::jwt_payload, ruvia::jwt_error>>);
 
 TEST(Ruvia, jwt_result_borrows_and_extracts_owned_payload_without_changing_category) {
     const std::string subject(128, 's');
@@ -953,7 +934,6 @@ TEST(Ruvia, jwt_result_borrows_and_extracts_owned_payload_without_changing_categ
     options.token_ = token;
     auto verified = ruvia::verify_jwt(options);
     ASSERT_TRUE(verified.has_value());
-    EXPECT_FALSE(verified.error().has_value());
     const auto& payload = verified.value();
     EXPECT_EQ(&payload, &verified.value());
     EXPECT_EQ(payload.subject(), subject);
@@ -961,21 +941,20 @@ TEST(Ruvia, jwt_result_borrows_and_extracts_owned_payload_without_changing_categ
     auto moved = std::move(verified);
     ASSERT_TRUE(moved.has_value());
     EXPECT_EQ(moved.value().subject().data(), subject_storage);
-    const auto extracted = std::move(moved).take_value();
+    const auto extracted = std::move(moved).value();
     token.clear();
     EXPECT_EQ(extracted.subject(), subject);
     EXPECT_EQ(extracted.subject().data(), subject_storage);
     EXPECT_TRUE(moved.has_value());
-    EXPECT_FALSE(moved.error().has_value());
     EXPECT_TRUE(verified.has_value());
 }
 
 TEST(Ruvia, jwt_result_rejects_payload_access_on_errors_and_preserves_error_on_move) {
-    auto failed = ruvia::decode_jwt_unverified({.token_ = "only.two"});
+    auto failed = ruvia::decode_jwt_unverified("only.two");
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), jwt_error_code::malformed_token);
-    EXPECT_THROW((void)failed.value(), std::logic_error);
-    EXPECT_THROW((void)std::move(failed).take_value(), std::logic_error);
+    EXPECT_THROW((void)failed.value(), tl::bad_expected_access<ruvia::jwt_error>);
+    EXPECT_THROW((void)std::move(failed).value(), tl::bad_expected_access<ruvia::jwt_error>);
     EXPECT_EQ(failed.error(), jwt_error_code::malformed_token);
     const auto moved = std::move(failed);
     EXPECT_FALSE(moved.has_value());
@@ -988,31 +967,31 @@ TEST(Ruvia, jwt_verify_validates_configuration_before_rejecting_token_data) {
         auto options = verify_options(secret);
         options.token_ = token;
         options.leeway_ = std::chrono::seconds{-1};
-        EXPECT_THROW((void)ruvia::verify_jwt(options), std::invalid_argument);
+        EXPECT_EQ(ruvia::verify_jwt(options).error(), jwt_error_code::invalid_options);
 
         options.leeway_ = std::chrono::seconds{0};
         options.expiration_claim_ = static_cast<jwt_expiration_claim_policy>(0xFF);
-        EXPECT_THROW((void)ruvia::verify_jwt(options), std::invalid_argument);
+        EXPECT_EQ(ruvia::verify_jwt(options).error(), jwt_error_code::invalid_options);
 
         options.expiration_claim_ = jwt_expiration_claim_policy::require;
-        options.algorithm_ = static_cast<jwt_algorithm>(0xFF);
-        EXPECT_THROW((void)ruvia::verify_jwt(options), std::invalid_argument);
+        options.key_ = jwt_verifier::hmac(static_cast<jwt_hmac_algorithm>(0xFF), secret);
+        EXPECT_EQ(ruvia::verify_jwt(options).error(), jwt_error_code::invalid_options);
+        options.key_ = jwt_verifier::asymmetric(static_cast<ruvia::asymmetric_signature_algorithm>(0xFF), "pem");
+        EXPECT_EQ(ruvia::verify_jwt(options).error(), jwt_error_code::invalid_options);
 
-        for (const auto algorithm : {jwt_algorithm::hs256, jwt_algorithm::hs384, jwt_algorithm::hs512}) {
-            options.algorithm_ = algorithm;
-            options.secret_ = "";
-            EXPECT_THROW((void)ruvia::verify_jwt(options), std::invalid_argument);
-            options.secret_ = "too-short";
-            EXPECT_THROW((void)ruvia::verify_jwt(options), std::invalid_argument);
+        for (const auto algorithm : {jwt_hmac_algorithm::hs256, jwt_hmac_algorithm::hs384, jwt_hmac_algorithm::hs512}) {
+            options.key_ = jwt_verifier::hmac(algorithm, "");
+            EXPECT_EQ(ruvia::verify_jwt(options).error(), jwt_error_code::invalid_key);
+            options.key_ = jwt_verifier::hmac(algorithm, "too-short");
+            EXPECT_EQ(ruvia::verify_jwt(options).error(), jwt_error_code::invalid_key);
         }
     }
 }
 
 TEST(Ruvia, jwt_decode_unverified_returns_untrusted_claims_without_time_or_signature_checks) {
     const auto token = signed_token_with_header_and_payload(secret, R"({"alg":"none"})", R"({"sub":"untrusted","exp":1,"nbf":1e999})");
-    const auto decoded = ruvia::decode_jwt_unverified({.token_ = token});
+    const auto decoded = ruvia::decode_jwt_unverified(token);
     ASSERT_TRUE(decoded.has_value());
-    EXPECT_FALSE(decoded.error().has_value());
     EXPECT_EQ(decoded.value().subject(), std::string_view("untrusted"));
     ASSERT_NE(decoded.value().expires_at(), nullptr);
     EXPECT_EQ(decoded.value().expires_at()->text(), std::string_view("1"));
@@ -1040,14 +1019,14 @@ TEST(Ruvia, jwt_payload_audiences_and_move_assignment) {
     verify.audience_ = "aud-2";
     verify.expiration_claim_ = jwt_expiration_claim_policy::allow_missing;
     const auto token = signed_token_with_payload(secret, R"({"iss":"issuer","sub":"user","aud":["aud-1","aud-2"],"exp":1700000000,"role":"admin"})");
-    auto decoded = decode_token_unverified(token).take_value();
+    auto decoded = decode_token_unverified(token).value();
     EXPECT_EQ(decoded.audiences().size(), std::size_t{2});
     if (decoded.audiences().size() == 2) {
         EXPECT_EQ(std::string_view(decoded.audiences()[0]), std::string_view("aud-1"));
         EXPECT_EQ(std::string_view(decoded.audiences()[1]), std::string_view("aud-2"));
     }
     const auto other_token = signed_token_with_payload(secret, R"({"sub":"other"})");
-    auto assigned = decode_token_unverified(other_token).take_value();
+    auto assigned = decode_token_unverified(other_token).value();
     assigned = std::move(decoded);
     EXPECT_EQ(assigned.subject(), std::string_view("user"));
     EXPECT_EQ(assigned.audiences().size(), std::size_t{2});
@@ -1081,7 +1060,7 @@ TEST(Ruvia, jwt_payload_and_claim_take_methods_transfer_buffers_and_clear_source
     const std::string long_role(160, 'r');
     const std::string payload_json = R"({"iss":")" + long_iss + R"(","sub":")" + long_sub + R"(","aud":[")" + std::string(160, 'a') + R"("],"jti":")" + long_jti + R"(",")" + long_claim_key + R"(":")" + long_role + R"("})";
     const auto token = signed_token_with_payload(secret, payload_json);
-    auto decoded = decode_token_unverified(token).take_value();
+    auto decoded = decode_token_unverified(token).value();
 
     const char* const iss_ptr = decoded.issuer().data();
     const char* const sub_ptr = decoded.subject().data();
@@ -1127,7 +1106,7 @@ RUVIA_ENUM(
     account_tier,
     RUVIA_ENUM_VALUE(account_tier::free, "free"),
     RUVIA_ENUM_VALUE(account_tier::pro, "pro"),
-    RUVIA_ENUM_VALUE(account_tier::enterprise, "enterprise"))
+    RUVIA_ENUM_VALUE(account_tier::enterprise, "enterprise"));
 
 RUVIA_MODEL(
     jwt_custom_claims_model,
@@ -1156,20 +1135,21 @@ TEST(Ruvia, jwt_typed_model_claims_sign_and_verify) {
     claims.ensure<"scopes">().emplace_back(long_scope);
 
     const std::string token = ruvia::sign_jwt_claims(claims, {
-                                                                 .secret_ = model_secret,
+                                                                 .key_ = jwt_signing_key::hs256(model_secret),
                                                                  .issuer_ = "ruvia-auth",
                                                                  .subject_ = "user-42",
                                                                  .audience_ = "api",
-                                                             });
+                                                             })
+                                  .value();
 
     auto verified = ruvia::verify_jwt_claims<jwt_custom_claims_model>({
         .token_ = token,
-        .secret_ = model_secret,
+        .key_ = jwt_verifier::hs256(model_secret),
         .issuer_ = "ruvia-auth",
         .audience_ = "api",
     });
     ASSERT_TRUE(verified.has_value());
-    const auto taken = std::move(verified).take_value();
+    const auto taken = std::move(verified).value();
     EXPECT_EQ(taken.payload().subject(), "user-42");
     EXPECT_EQ(taken.claims().get<"tenant_id">(), tenant);
     EXPECT_EQ(taken.claims().get<"tier">(), account_tier::enterprise);
@@ -1184,16 +1164,328 @@ TEST(Ruvia, jwt_typed_model_claims_sign_and_verify) {
     // Reserved JWT claim names in custom_claims must be rejected at sign time.
     jwt_reserved_claim_model bad_claims;
     bad_claims.set<"sub">("conflict");
-    EXPECT_THROW((void)ruvia::sign_jwt_claims(bad_claims, {.secret_ = model_secret}), std::invalid_argument);
+    EXPECT_EQ(ruvia::sign_jwt_claims(bad_claims, {.key_ = jwt_signing_key::hs256(model_secret)}).error(), ruvia::jwt_error_code::invalid_options);
 
     // Token missing required custom claims reports missing_claim; failing RUVIA_MIN(1) reports invalid_payload.
-    const std::string plain_token = ruvia::sign_jwt({.secret_ = model_secret, .subject_ = "user-42"});
-    const auto missing = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = plain_token, .secret_ = model_secret});
+    const std::string plain_token = ruvia::sign_jwt({.key_ = jwt_signing_key::hs256(model_secret), .subject_ = "user-42"}).value();
+    const auto missing = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = plain_token, .key_ = jwt_verifier::hs256(model_secret)});
     EXPECT_EQ(missing.error(), ruvia::jwt_error_code::missing_claim);
 
     jwt_custom_claims_model invalid_quota;
     invalid_quota.set<"tenant_id">(tenant).set<"tier">(account_tier::free).set<"quota">(0);
-    const std::string invalid_quota_token = ruvia::sign_jwt_claims(invalid_quota, {.secret_ = model_secret});
-    const auto rejected_quota = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = invalid_quota_token, .secret_ = model_secret});
+    const std::string invalid_quota_token = ruvia::sign_jwt_claims(invalid_quota, {.key_ = jwt_signing_key::hs256(model_secret)}).value();
+    const auto rejected_quota = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = invalid_quota_token, .key_ = jwt_verifier::hs256(model_secret)});
     EXPECT_EQ(rejected_quota.error(), ruvia::jwt_error_code::invalid_payload);
+}
+
+namespace {
+
+struct jwt_pem_keypair final {
+    std::string private_pem_;
+    std::string public_pem_;
+};
+
+[[nodiscard]] std::string jwt_bio_to_string(BIO* bio) {
+    char* data = nullptr;
+    const long len = BIO_get_mem_data(bio, &data);
+    if (len <= 0 || data == nullptr) {
+        throw std::runtime_error("OpenSSL BIO_get_mem_data failed");
+    }
+    return std::string(data, static_cast<std::size_t>(len));
+}
+
+[[nodiscard]] jwt_pem_keypair export_jwt_keypair(EVP_PKEY* raw_key) {
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(raw_key, &EVP_PKEY_free);
+    if (!key) {
+        throw std::runtime_error("OpenSSL EVP key generation failed");
+    }
+    std::unique_ptr<BIO, decltype(&BIO_free)> priv_bio(BIO_new(BIO_s_mem()), &BIO_free);
+    std::unique_ptr<BIO, decltype(&BIO_free)> pub_bio(BIO_new(BIO_s_mem()), &BIO_free);
+    if (!priv_bio || !pub_bio ||
+        PEM_write_bio_PrivateKey(priv_bio.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) != 1 ||
+        PEM_write_bio_PUBKEY(pub_bio.get(), key.get()) != 1) {
+        throw std::runtime_error("OpenSSL PEM export failed");
+    }
+    return {
+        .private_pem_ = jwt_bio_to_string(priv_bio.get()),
+        .public_pem_ = jwt_bio_to_string(pub_bio.get()),
+    };
+}
+
+}  // namespace
+
+TEST(Ruvia, jwt_asymmetric_rs256_es256_eddsa_roundtrip_and_tamper_rejection) {
+    const auto rsa_1 = export_jwt_keypair(EVP_RSA_gen(2048));
+    const auto rsa_2 = export_jwt_keypair(EVP_RSA_gen(2048));
+    const auto ec_1 = export_jwt_keypair(EVP_EC_gen("P-256"));
+    const auto ec_2 = export_jwt_keypair(EVP_EC_gen("P-256"));
+    const auto ed_1 = export_jwt_keypair(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"));
+    const auto ed_2 = export_jwt_keypair(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"));
+
+    struct asym_jwt_case final {
+        ruvia::asymmetric_signature_algorithm algorithm_;
+        std::string_view expected_alg_name_;
+        const jwt_pem_keypair* primary_;
+        const jwt_pem_keypair* secondary_;
+    };
+
+    const std::array<asym_jwt_case, 3> cases{{
+        {ruvia::asymmetric_signature_algorithm::rs256, "RS256", &rsa_1, &rsa_2},
+        {ruvia::asymmetric_signature_algorithm::es256, "ES256", &ec_1, &ec_2},
+        {ruvia::asymmetric_signature_algorithm::eddsa, "EdDSA", &ed_1, &ed_2},
+    }};
+
+    for (const auto& entry : cases) {
+        SCOPED_TRACE(entry.expected_alg_name_);
+        const auto signed_tok = ruvia::sign_jwt({
+            .key_ = jwt_signing_key::asymmetric(entry.algorithm_, entry.primary_->private_pem_),
+            .key_id_ = "k-primary",
+            .issuer_ = "ruvia-asym",
+            .subject_ = "user-asym",
+        });
+        ASSERT_TRUE(signed_tok.has_value());
+
+        const auto verified = ruvia::verify_jwt({
+            .token_ = *signed_tok,
+            .key_ = jwt_verifier::asymmetric(entry.algorithm_, entry.primary_->public_pem_),
+            .issuer_ = "ruvia-asym",
+        });
+        ASSERT_TRUE(verified.has_value());
+        EXPECT_EQ(verified->subject(), "user-asym");
+        EXPECT_EQ(verified->algorithm(), entry.expected_alg_name_);
+        EXPECT_EQ(verified->key_id(), "k-primary");
+
+        // Tamper payload character -> signature_mismatch.
+        std::string tampered_payload = *signed_tok;
+        const auto first_dot = tampered_payload.find('.');
+        ASSERT_NE(first_dot, std::string::npos);
+        tampered_payload[first_dot + 2] = tampered_payload[first_dot + 2] == 'A' ? 'B' : 'A';
+        EXPECT_EQ(ruvia::verify_jwt({
+                                        .token_ = tampered_payload,
+                                        .key_ = jwt_verifier::asymmetric(entry.algorithm_, entry.primary_->public_pem_),
+                                    })
+                      .error(),
+            jwt_error_code::signature_mismatch);
+
+        // Tamper signature character -> signature_mismatch.
+        std::string tampered_sig = *signed_tok;
+        const auto second_dot = tampered_sig.rfind('.');
+        ASSERT_NE(second_dot, std::string::npos);
+        tampered_sig[second_dot + 2] = tampered_sig[second_dot + 2] == 'A' ? 'B' : 'A';
+        EXPECT_EQ(ruvia::verify_jwt({
+                                        .token_ = tampered_sig,
+                                        .key_ = jwt_verifier::asymmetric(entry.algorithm_, entry.primary_->public_pem_),
+                                    })
+                      .error(),
+            jwt_error_code::signature_mismatch);
+
+        // Wrong public key -> signature_mismatch.
+        EXPECT_EQ(ruvia::verify_jwt({
+                                        .token_ = *signed_tok,
+                                        .key_ = jwt_verifier::asymmetric(entry.algorithm_, entry.secondary_->public_pem_),
+                                    })
+                      .error(),
+            jwt_error_code::signature_mismatch);
+    }
+
+    // Weak 1024-bit RSA key is rejected with invalid_key.
+    const auto weak_rsa = export_jwt_keypair(EVP_RSA_gen(1024));
+    EXPECT_EQ(ruvia::sign_jwt({.key_ = jwt_signing_key::rs256(weak_rsa.private_pem_), .subject_ = "u"}).error(), jwt_error_code::invalid_key);
+}
+
+TEST(Ruvia, jwt_key_set_routes_by_kid_and_defends_against_algorithm_confusion) {
+    const auto rsa = export_jwt_keypair(EVP_RSA_gen(2048));
+    const auto ec = export_jwt_keypair(EVP_EC_gen("P-256"));
+    const auto ed = export_jwt_keypair(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"));
+
+    const std::array<jwt_verification_key, 4> key_ring{{
+        jwt_verification_key::hs256(secret, "hmac-1"),
+        jwt_verification_key::rs256(rsa.public_pem_, "rsa-1"),
+        jwt_verification_key::es256(ec.public_pem_, "ec-1"),
+        jwt_verification_key::eddsa(ed.public_pem_, "ed-1"),
+    }};
+
+    const auto hmac_tok = sign_jwt({.key_ = jwt_signing_key::hs256(secret), .key_id_ = "hmac-1", .subject_ = "s-hmac"}).value();
+    const auto rsa_tok = sign_jwt({.key_ = jwt_signing_key::rs256(rsa.private_pem_), .key_id_ = "rsa-1", .subject_ = "s-rsa"}).value();
+    const auto ec_tok = sign_jwt({.key_ = jwt_signing_key::es256(ec.private_pem_), .key_id_ = "ec-1", .subject_ = "s-ec"}).value();
+    const auto ed_tok = sign_jwt({.key_ = jwt_signing_key::eddsa(ed.private_pem_), .key_id_ = "ed-1", .subject_ = "s-ed"}).value();
+
+    for (const auto& [tok, expected_sub, expected_kid] : {
+             std::tuple{std::string_view(hmac_tok), "s-hmac", "hmac-1"},
+             std::tuple{std::string_view(rsa_tok), "s-rsa", "rsa-1"},
+             std::tuple{std::string_view(ec_tok), "s-ec", "ec-1"},
+             std::tuple{std::string_view(ed_tok), "s-ed", "ed-1"},
+         }) {
+        const auto verified = ruvia::verify_jwt({
+            .token_ = tok,
+            .key_ = jwt_verifier::key_set(key_ring),
+        });
+        ASSERT_TRUE(verified.has_value()) << expected_kid;
+        EXPECT_EQ(verified->subject(), expected_sub);
+        EXPECT_EQ(verified->key_id(), expected_kid);
+    }
+
+    // Missing kid and unknown kid must both be rejected with unknown_key_id.
+    const auto no_kid_tok = sign_jwt({.key_ = jwt_signing_key::rs256(rsa.private_pem_), .subject_ = "s-nokid"}).value();
+    EXPECT_EQ(ruvia::verify_jwt({.token_ = no_kid_tok, .key_ = jwt_verifier::key_set(key_ring)}).error(), jwt_error_code::unknown_key_id);
+
+    const auto unknown_kid_tok = sign_jwt({.key_ = jwt_signing_key::rs256(rsa.private_pem_), .key_id_ = "rsa-unknown", .subject_ = "s-unk"}).value();
+    EXPECT_EQ(ruvia::verify_jwt({.token_ = unknown_kid_tok, .key_ = jwt_verifier::key_set(key_ring)}).error(), jwt_error_code::unknown_key_id);
+
+    // Canonical RS256 -> HS256 algorithm confusion attack:
+    // Attacker uses the public RSA PEM string as an HMAC-SHA256 secret to forge a token carrying kid="rsa-1" and alg="HS256".
+    ASSERT_GE(rsa.public_pem_.size(), std::size_t{32});
+    const auto forged_hs256 = sign_jwt({
+        .key_ = jwt_signing_key::hs256(rsa.public_pem_),
+        .key_id_ = "rsa-1",
+        .subject_ = "forged-admin",
+    });
+    ASSERT_TRUE(forged_hs256.has_value());
+
+    const auto confusion_via_set = ruvia::verify_jwt({
+        .token_ = *forged_hs256,
+        .key_ = jwt_verifier::key_set(key_ring),
+    });
+    ASSERT_FALSE(confusion_via_set.has_value());
+    EXPECT_EQ(confusion_via_set.error(), jwt_error_code::algorithm_mismatch);
+
+    // Direct single-key rs256 verifier also rejects the forged HS256 token!
+    const auto confusion_via_single = ruvia::verify_jwt({
+        .token_ = *forged_hs256,
+        .key_ = jwt_verifier::rs256(rsa.public_pem_),
+    });
+    ASSERT_FALSE(confusion_via_single.has_value());
+    EXPECT_EQ(confusion_via_single.error(), jwt_error_code::signature_mismatch);
+
+    // Cross-asymmetric confusion: EC256 token claiming kid="rsa-1".
+    const auto forged_ec_on_rsa_kid = sign_jwt({
+        .key_ = jwt_signing_key::es256(ec.private_pem_),
+        .key_id_ = "rsa-1",
+        .subject_ = "forged-admin",
+    });
+    ASSERT_TRUE(forged_ec_on_rsa_kid.has_value());
+    EXPECT_EQ(ruvia::verify_jwt({.token_ = *forged_ec_on_rsa_kid, .key_ = jwt_verifier::key_set(key_ring)}).error(), jwt_error_code::algorithm_mismatch);
+}
+
+TEST(Ruvia, jwt_max_token_bytes_enforces_pre_verification_ceiling_and_rejects_zero) {
+    const auto token = sign(sign_options(secret));
+    ASSERT_GT(token.size(), std::size_t{10});
+
+    auto exact = verify_options(secret);
+    exact.token_ = token;
+    exact.max_token_bytes_ = token.size();
+    EXPECT_TRUE(ruvia::verify_jwt(exact).has_value());
+    EXPECT_TRUE(ruvia::decode_jwt_unverified(token, token.size()).has_value());
+
+    auto one_short = exact;
+    one_short.max_token_bytes_ = token.size() - 1;
+    EXPECT_EQ(ruvia::verify_jwt(one_short).error(), jwt_error_code::malformed_token);
+    EXPECT_EQ(ruvia::decode_jwt_unverified(token, token.size() - 1).error(), jwt_error_code::malformed_token);
+
+    // Oversized token exceeding default_max_jwt_token_bytes is rejected before signature verification.
+    const std::string huge_claim(ruvia::default_max_jwt_token_bytes, 'x');
+    const std::array<jwt_claim_view, 1> claims{{{.name_ = "blob", .value_ = huge_claim}}};
+    auto huge_sign = sign_options(secret);
+    huge_sign.claims_ = claims;
+    const auto huge_token = sign(huge_sign);
+    ASSERT_GT(huge_token.size(), ruvia::default_max_jwt_token_bytes);
+    EXPECT_EQ(verify_token(huge_token, verify_options(secret)).error(), jwt_error_code::malformed_token);
+
+    auto zero_budget = verify_options(secret);
+    zero_budget.token_ = token;
+    zero_budget.max_token_bytes_ = 0;
+    EXPECT_THROW((void)ruvia::verify_jwt(zero_budget), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::decode_jwt_unverified(token, 0), std::invalid_argument);
+}
+
+TEST(Ruvia, jwt_verify_claims_strict_unknown_fields_whitelists_rfc7519_claims_and_supports_move_assignment) {
+    using namespace jwt_model_test;
+
+    const ruvia::uuid tenant_a("018f3b5c-7d8e-7000-8000-112233445566");
+    const ruvia::uuid tenant_b("018f3b5c-7d8e-7000-8000-aabbccddeeff");
+
+    jwt_custom_claims_model claims_a;
+    claims_a.set<"tenant_id">(tenant_a).set<"tier">(account_tier::pro).set<"quota">(100);
+
+    // Include ALL 7 RFC 7519 registered claims: iss, sub, aud, exp, nbf, iat (emitted by sign_jwt_claims), jti.
+    const std::string token_a = ruvia::sign_jwt_claims(claims_a, {
+                                                                     .key_ = jwt_signing_key::hs256(secret),
+                                                                     .issuer_ = "ruvia-issuer",
+                                                                     .subject_ = "sub-a",
+                                                                     .audience_ = "aud-service",
+                                                                     .id_ = "jti-001",
+                                                                     .expires_in_ = std::chrono::hours(1),
+                                                                     .not_before_delay_ = std::chrono::seconds(0),
+                                                                 })
+                                    .value();
+
+    auto verified_a = ruvia::verify_jwt_claims<jwt_custom_claims_model>(
+        {
+            .token_ = token_a,
+            .key_ = jwt_verifier::hs256(secret),
+            .issuer_ = "ruvia-issuer",
+            .subject_ = "sub-a",
+            .audience_ = "aud-service",
+        },
+        {.reject_unknown_fields_ = true});
+    ASSERT_TRUE(verified_a.has_value());
+    EXPECT_EQ(verified_a->payload().issuer(), "ruvia-issuer");
+    EXPECT_EQ(verified_a->payload().subject(), "sub-a");
+    EXPECT_EQ(verified_a->payload().audience(), "aud-service");
+    EXPECT_EQ(verified_a->payload().id(), "jti-001");
+    EXPECT_NE(verified_a->payload().expires_at(), nullptr);
+    EXPECT_NE(verified_a->payload().not_before(), nullptr);
+    EXPECT_NE(verified_a->payload().issued_at(), nullptr);
+    EXPECT_EQ(verified_a->claims().get<"tenant_id">(), tenant_a);
+
+    // Move assignment on jwt_claims_value<M>.
+    jwt_custom_claims_model claims_b;
+    claims_b.set<"tenant_id">(tenant_b).set<"tier">(account_tier::enterprise).set<"quota">(900);
+    const std::string token_b = ruvia::sign_jwt_claims(claims_b, {
+                                                                     .key_ = jwt_signing_key::hs256(secret),
+                                                                     .subject_ = "sub-b",
+                                                                 })
+                                    .value();
+    auto verified_b = ruvia::verify_jwt_claims<jwt_custom_claims_model>(
+        {.token_ = token_b, .key_ = jwt_verifier::hs256(secret)},
+        {.reject_unknown_fields_ = true});
+    ASSERT_TRUE(verified_b.has_value());
+
+    ruvia::jwt_claims_value<jwt_custom_claims_model> assigned = std::move(*verified_a);
+    assigned = std::move(*verified_b);
+    EXPECT_EQ(assigned.payload().subject(), "sub-b");
+    EXPECT_EQ(assigned.claims().get<"tenant_id">(), tenant_b);
+    EXPECT_EQ(assigned.claims().get<"quota">(), 900);
+
+    // Undeclared custom top-level field ("rogue": 1) alongside all 7 registered claims must be rejected!
+    const std::string rogue_payload =
+        R"({"iss":"ruvia-issuer","sub":"sub-a","aud":["aud-service","other"],"exp":4102444800,"nbf":0,"iat":1700000000,"jti":"jti-rogue",)"
+        R"("tenant_id":"018f3b5c-7d8e-7000-8000-112233445566","tier":"pro","quota":50,"rogue":1})";
+    const std::string rogue_token = signed_token_with_payload(secret, rogue_payload);
+
+    // Permissive mode ignores "rogue", strict mode rejects it with unknown_field issue!
+    EXPECT_TRUE(ruvia::verify_jwt_claims<jwt_custom_claims_model>({
+                                                                      .token_ = rogue_token,
+                                                                      .key_ = jwt_verifier::hs256(secret),
+                                                                      .audience_ = "aud-service",
+                                                                  })
+            .has_value());
+
+    auto strict_rejected = ruvia::verify_jwt_claims<jwt_custom_claims_model>(
+        {
+            .token_ = rogue_token,
+            .key_ = jwt_verifier::hs256(secret),
+            .audience_ = "aud-service",
+        },
+        {.reject_unknown_fields_ = true});
+    ASSERT_FALSE(strict_rejected.has_value());
+    EXPECT_EQ(strict_rejected.error().code(), jwt_error_code::invalid_payload);
+    ASSERT_EQ(strict_rejected.error().issues().size(), std::size_t{1});
+    EXPECT_EQ(strict_rejected.error().issues()[0].field(), "rogue");
+    EXPECT_EQ(strict_rejected.error().issues()[0].code(), "unknown_field");
+
+    const auto taken_issues = std::move(strict_rejected.error()).take_issues();
+    ASSERT_EQ(taken_issues.size(), std::size_t{1});
+    EXPECT_EQ(taken_issues[0].field(), "rogue");
+    EXPECT_TRUE(strict_rejected.error().issues().empty());
 }

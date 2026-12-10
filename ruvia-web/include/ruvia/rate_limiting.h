@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -12,6 +13,7 @@
 #include "ruvia/ip_address.h"
 #include "ruvia/middleware.h"
 #include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
 
 namespace ruvia {
 
@@ -64,9 +66,7 @@ struct rate_limit_config final {
 // - Scoped IPv6 keys on its full 128-bit address and numeric scope ("v6s/<32 hex>/<scope>").
 [[nodiscard]] std::string_view format_rate_limit_address_key(const ip_address& address, std::span<char, rate_limit_key_buffer_bytes> buffer RUVIA_LIFETIMEBOUND) noexcept;
 // Unrecognized text is returned unchanged, borrowing address instead of buffer.
-[[nodiscard]] std::string_view format_rate_limit_address_key(std::string_view address RUVIA_LIFETIMEBOUND, std::span<char, rate_limit_key_buffer_bytes> buffer RUVIA_LIFETIMEBOUND) noexcept;
-template <detail::http_temporary_owning_char_string address_type>
-std::string_view format_rate_limit_address_key(address_type&&, std::span<char, rate_limit_key_buffer_bytes>) = delete;
+[[nodiscard]] std::string_view format_rate_limit_address_key(borrowed_text address RUVIA_LIFETIMEBOUND, std::span<char, rate_limit_key_buffer_bytes> buffer RUVIA_LIFETIMEBOUND) noexcept;
 
 struct rate_limit_decision final {
     bool allowed_{true};
@@ -124,64 +124,81 @@ public:
     [[nodiscard]] bool has_default_rule() const noexcept;
     [[nodiscard]] std::size_t capacity() const noexcept;
 
-    [[nodiscard]] rate_limit_decision decide(std::string_view key, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept;
-    [[nodiscard]] rate_limit_decision decide(const ip_address& address, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept;
+    [[nodiscard]] rate_limit_decision decide(std::string_view key, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    [[nodiscard]] rate_limit_decision decide(const ip_address& address, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
-    [[nodiscard]] rate_limit_decision decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept;
-    [[nodiscard]] rate_limit_decision decide(const ip_address& address, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept;
+    [[nodiscard]] rate_limit_decision decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    [[nodiscard]] rate_limit_decision decide(const ip_address& address, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 private:
     struct impl_type;
     std::unique_ptr<impl_type> impl_;
 };
+struct rate_limit_options final {
+    std::size_t max_requests_{0};
+    std::size_t rps_{0};
+    timeout_duration window_{std::chrono::seconds(1)};
+    rate_limit_overflow_policy overflow_policy_{rate_limit_overflow_policy::deny};
+};
+
 namespace detail {
+[[nodiscard]] rate_limit_rule make_rate_limit_rule(const rate_limit_options& options);
+[[nodiscard]] rate_limit_rule validate_route_rate_limit_rule(const rate_limit_rule& rule);
 // `declaration` identifies the rule's declaration: stacked rules on one route
-// each count in their own window. Throws when the rule refuses the request.
-void enforce_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule);
+// each count in their own window. Returns the refusal decision when rejected.
+[[nodiscard]] std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) noexcept;
+[[nodiscard]] task<void> respond_rate_limit_rejected(context& context_value, rate_limit_decision decision);
 
 }  // namespace detail
 
-// A per-route rate limit, configured through the type:
-//
+// A per-route rate limit, configurable either via template arguments:
 //     RUVIA_GET("/ready", ready, ruvia::rate_limit<10, 1000>);
+// or as a parameterized middleware value instance on a router or group:
+//     routes.get("/login", ruvia::rate_limit({.rps_ = 5}), handler);
 //
-// Route and controller middleware lists name types, so a middleware registered
-// there is default constructed and cannot take constructor arguments. Carrying
-// the configuration as template parameters is how such a middleware is
-// configured -- the values are constexpr, the type stays default constructible,
-// and the chain is still finalized at startup with nothing allocated per
-// request. A comma inside the template argument list is fine: the route macro
-// pastes its arguments back together.
-//
-// The limit is scoped to the route it is registered on and keyed on the client
-// address, so two routes carrying the same numbers count independently. Each
-// declaration also counts on its own: an app or controller rule stacked over a
-// route rule enforces both windows, never one shared counter. It does not
-// replace application::rate_limit() -- both apply, so the stricter is what a
-// caller meets, the same "narrower scope may only tighten" rule body_limit
-// follows. Worker-local, like the app-wide rule, and counted with the same
-// sliding-window estimate (see rate_limit_rule). A refused request is answered
-// like one the app-wide rule refuses: 429 through the application error
-// handler, with Retry-After and X-RateLimit-* fields.
-template <std::size_t max_requests, std::int64_t window_ms, rate_limit_overflow_policy overflow_policy = rate_limit_overflow_policy::deny>
+// Each declaration counts independently per route and client address using the
+// same sliding-window estimate as application::rate_limit(); both apply, so the
+// stricter wins. A refused request triggers respond_error (429 through on_error)
+// with Retry-After and X-RateLimit-* headers.
+template <std::size_t max_requests = 0, std::int64_t window_ms = 0, rate_limit_overflow_policy overflow_policy = rate_limit_overflow_policy::deny>
 class rate_limit final {
 public:
-    static_assert(max_requests > 0, "route rate limit max requests must be greater than 0");
-    static_assert(window_ms > 0, "route rate limit window must be greater than 0ms");
+    static_assert((max_requests == 0 && window_ms == 0) || (max_requests > 0 && window_ms > 0), "route rate limit max_requests and window_ms must both be greater than 0");
 
     static constexpr bool ruvia_uses_route_rate_limit = true;
 
+    constexpr rate_limit() noexcept
+        requires(max_requests > 0 && window_ms > 0)
+        :
+        rule_{
+            .max_requests_ = max_requests,
+            .window_ = std::chrono::milliseconds(window_ms),
+            .overflow_policy_ = overflow_policy,
+        } {}
+
+    explicit rate_limit(rate_limit_options options)
+        requires(max_requests == 0 && window_ms == 0)
+        :
+        rule_(detail::make_rate_limit_rule(options)) {}
+
+    explicit rate_limit(rate_limit_rule rule)
+        requires(max_requests == 0 && window_ms == 0)
+        :
+        rule_(detail::validate_route_rate_limit_rule(rule)) {}
+
     [[nodiscard]] task<void> invoke(context& context_value, next& next_value) {
-        detail::enforce_route_rate_limit(context_value, this, rule_);
+        if (const auto rejection = detail::check_route_rate_limit(context_value, this, rule_)) {
+            co_await detail::respond_rate_limit_rejected(context_value, *rejection);
+            co_return;
+        }
         co_await next_value();
     }
 
 private:
-    static constexpr rate_limit_rule rule_{
-        .max_requests_ = max_requests,
-        .window_ = std::chrono::milliseconds(window_ms),
-        .overflow_policy_ = overflow_policy,
-    };
+    rate_limit_rule rule_;
 };
+
+rate_limit(rate_limit_options) -> rate_limit<0, 0, rate_limit_overflow_policy::deny>;
+rate_limit(rate_limit_rule) -> rate_limit<0, 0, rate_limit_overflow_policy::deny>;
 
 }  // namespace ruvia

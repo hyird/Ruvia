@@ -29,10 +29,7 @@ runs:
       uses: actions/cache/restore@v6.1.0
       with:
         path: ~/.local/share/mise/installs
-        key: mise-tools-v3-${{ runner.os }}-${{ runner.arch }}-clang-cross-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}
-        restore-keys: |
-          mise-tools-v3-${{ runner.os }}-${{ runner.arch }}-clang-cross-${{ inputs.toolchain-release }}-
-          mise-tools-v3-${{ runner.os }}-${{ runner.arch }}-
+        key: mise-tools-v4-${{ runner.os }}-${{ runner.arch }}-clang-cross-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}
 
     - name: Install resolved LLVM musl toolchain with mise
       shell: bash

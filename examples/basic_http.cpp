@@ -37,7 +37,7 @@ class admin_auth_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
         if (!token_.matches(c.request().unique_header("X-Admin-Token"))) {
-            c.policy().header("WWW-Authenticate", R"(AdminToken realm="basic-http")");
+            c.response_policy().header("WWW-Authenticate", R"(AdminToken realm="basic-http")");
             c.respond(c.error({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing admin token"}));
             co_return;
         }
@@ -50,7 +50,7 @@ private:
 
 RUVIA_MODEL(user_response, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(active, bool));
 
-ruvia::task<ruvia::http_response> example_error_handler(ruvia::context& c, ruvia::http_error_info error) {
+ruvia::task<ruvia::http_response> example_error_handler(ruvia::context& c, ruvia::http_error_view error) {
     co_return c.error(error);
 }
 
@@ -61,8 +61,8 @@ ruvia::task<ruvia::http_response> api_not_found(ruvia::context& c) {
     co_return c.error({.status_ = ruvia::http_status::not_found, .code_ = "api_not_found", .message_ = "no such API endpoint"});
 }
 
-ruvia::task<ruvia::http_response> api_error(ruvia::context& c, ruvia::http_error_info error) {
-    c.policy().header("X-Api-Error", "true");
+ruvia::task<ruvia::http_response> api_error(ruvia::context& c, ruvia::http_error_view error) {
+    c.response_policy().header("X-Api-Error", "true");
     co_return c.error(error);
 }
 
@@ -115,7 +115,11 @@ private:
         body.append("\nuser-agent=");
         body.append(c.request().header("User-Agent").value_or(""));
         body.append("\npage=");
-        const std::uint32_t page = (std::max)(std::uint32_t{1}, c.request().query<std::uint32_t>("page").value_or(1));
+        const auto page_query = c.request().query<std::uint32_t>("page");
+        if (!page_query.has_value()) {
+            co_return c.error(page_query.error());
+        }
+        const std::uint32_t page = (std::max)(std::uint32_t{1}, page_query->value_or(1));
         ruvia::append_decimal(body, page);
         body.append("\nsession=");
         body.append(c.request().cookie("session").value_or(""));
@@ -124,7 +128,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> echo(ruvia::context& c) {
-        auto owned = co_await c.request().collect_body();
+        auto owned = co_await c.read_body();
         const std::array headers{ruvia::http_header_view{"X-Echo", "true"}};
         co_return c.text(std::move(owned), {.status_ = ruvia::http_status::created, .headers_ = headers});
     }
@@ -147,8 +151,8 @@ private:
         co_return c.text(std::move(body));
     }
 
-    ruvia::task<ruvia::http_response> fail(ruvia::context&) {
-        throw ruvia::http_error({.status_ = ruvia::http_status::bad_request, .code_ = "example_error", .message_ = "the example handler threw an HttpError"});
+    ruvia::task<void> fail(ruvia::context& c) {
+        co_await c.respond_error({.status_ = ruvia::http_status::bad_request, .code_ = "example_error", .message_ = "the example handler reported an error"});
     }
 
     ruvia::task<ruvia::http_response> health(ruvia::context& c) {

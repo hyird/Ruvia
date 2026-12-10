@@ -10,6 +10,11 @@
 
 namespace ruvia {
 
+enum class connection_carrier : std::uint8_t {
+    tcp,
+    quic,
+};
+
 // An owning value snapshot of the endpoints assigned at connection admission.
 class connection_endpoints final {
 public:
@@ -62,10 +67,10 @@ public:
         server_name_(server_name.view()) {}
 
     template <typename string_type>
-        requires detail::http_temporary_owning_char_string<string_type>
+        requires(!std::is_lvalue_reference_v<string_type> && std::convertible_to<const string_type&, std::string_view> && !std::constructible_from<borrowed_text, string_type&&>)
     tls_connection_transport(std::optional<string_type>&&, borrowed_text, borrowed_text) = delete;
     template <typename string_type>
-        requires detail::http_temporary_owning_char_string<string_type>
+        requires(!std::is_lvalue_reference_v<string_type> && std::convertible_to<const string_type&, std::string_view> && !std::constructible_from<borrowed_text, string_type&&>)
     tls_connection_transport(const std::optional<string_type>&&, borrowed_text, borrowed_text) = delete;
 
     // Verified client certificate subject DN. Absence means no certificate;

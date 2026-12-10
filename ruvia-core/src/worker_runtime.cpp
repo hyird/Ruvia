@@ -14,13 +14,6 @@
 #include <thread>
 #include <utility>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 #include <asio/config.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
@@ -126,11 +119,11 @@ public:
         stop_(*dispatcher_) {
         stop_.configure({
             .stop_admission_ =
-                [this] {
+                [this]() noexcept {
             begin_stop_admission();
         },
             // The hook's target may reenter finalize() while it moves or dies.
-            .finalize_ = [this] {
+            .finalize_ = [this]() noexcept {
             auto hook = std::move(hooks_.finalize_);
             if (hook) {
                 hook();
@@ -212,11 +205,7 @@ public:
             request_stop();
         }
         if (first && hooks_.failure_) {
-            try {
-                hooks_.failure_(std::move(failure));
-            } catch (...) {
-                std::terminate();
-            }
+            hooks_.failure_(std::move(failure));
         }
         return first;
     }
@@ -242,7 +231,7 @@ public:
     // Owner thread, once, from the stop chain. A runtime with a loop first
     // drains the loop's retirement gate, which then resumes here through
     // finish_loop_stop_admission().
-    void begin_stop_admission() {
+    void begin_stop_admission() noexcept {
         std::shared_ptr<detail::event_loop_state> loop;
         {
             const std::lock_guard lock(mutex_);
@@ -267,14 +256,10 @@ public:
     }
 
     void run_stop_admission() noexcept {
-        try {
-            if (hooks_.stop_admission_) {
-                hooks_.stop_admission_();
-            } else {
-                finalize();
-            }
-        } catch (...) {
-            std::terminate();
+        if (hooks_.stop_admission_) {
+            hooks_.stop_admission_();
+        } else {
+            finalize();
         }
     }
 
@@ -434,28 +419,12 @@ public:
             return;
         }
         stop_.request_stop();
-#if defined(_WIN32)
-        thread_join_operation* waiters;
-#endif
         {
             const std::lock_guard lock(mutex_);
             stop_dispatching_ = false;
             stop_dispatch_thread_ = {};
-#if defined(_WIN32)
-            waiters = std::exchange(thread_waiters_, nullptr);
-#endif
         }
         condition_.notify_all();
-#if defined(_WIN32)
-        while (waiters) {
-            auto* current = waiters;
-            waiters = current->next_;
-            current->next_ = nullptr;
-            auto caller = current->caller_;
-            const auto continuation = std::exchange(current->continuation_, {});
-            caller.defer_resume(continuation);
-        }
-#endif
     }
 
     [[nodiscard]] bool post_control(move_only_function<void()> control) noexcept {
@@ -471,24 +440,23 @@ public:
     }
 
     void run(bool launch_startup) noexcept {
+        const auto report_failure = [this](std::exception_ptr failure) noexcept {
+            (void)fail(std::move(failure));
+        };
         try {
             dispatcher_->run_context([this, launch_startup] {
                 if (launch_startup && hooks_.startup_) {
                     hooks_.startup_();
                 }
-            }, [this](std::exception_ptr failure) noexcept {
-                (void)fail(std::move(failure));
-            }, [this] {
+            }, report_failure, [this]() noexcept {
                 if (hooks_.shutdown_) {
                     hooks_.shutdown_();
                 }
             });
         } catch (...) {
             (void)record_failure(std::current_exception(), false);
+            dispatcher_->detach_context();
         }
-        // Detach before the context or domain owners can disappear. Unfinished
-        // post factories own their stable endpoint, not this execution context.
-        dispatcher_->detach_context();
         {
             const std::lock_guard lock(mutex_);
             (void)lifecycle_.request_stop();
@@ -504,30 +472,100 @@ public:
         return nullptr;
     }
 
-#if defined(_WIN32)
-    std::uintptr_t prepare_thread_join() {
-        // await_ready() already checked join dependencies and requested stop.
-        const std::lock_guard lock(mutex_);
-        if (joining_ || stop_dispatching_) {
-            throw std::logic_error("cannot prepare a worker thread wait while joining or dispatching its stop hooks");
-        }
-        if (joined_) {
-            return 0;
-        }
-        if (!thread_.joinable()) {
-            thread_ = detail::runtime_thread(run_on_thread<false>, this);
-        }
-        HANDLE duplicate{};
-        if (!::DuplicateHandle(::GetCurrentProcess(), thread_.native_handle(), ::GetCurrentProcess(), &duplicate, SYNCHRONIZE, FALSE, 0)) {
-            const auto error = ::GetLastError();
-            if (!std::in_range<int>(error)) {
-                throw std::runtime_error("worker thread handle duplication returned an out-of-range system error");
+    // The native join includes thread-local destructors, which can still need
+    // the waiting event loop after run() has returned. One independent joiner
+    // serves all asynchronous waiters, including when the target is cold.
+    struct async_join_awaiter final {
+        async_join_awaiter(std::shared_ptr<impl_type> owner, worker_ref caller) noexcept :
+            owner_(std::move(owner)),
+            caller_(std::move(caller)) {}
+        ~async_join_awaiter() {
+            if (suspended_) {
+                std::terminate();
             }
-            throw std::system_error(static_cast<int>(error), std::system_category(), "failed to duplicate worker thread wait handle");
         }
-        return reinterpret_cast<std::uintptr_t>(duplicate);
+        async_join_awaiter(const async_join_awaiter&) = delete;
+        async_join_awaiter& operator=(const async_join_awaiter&) = delete;
+        async_join_awaiter(async_join_awaiter&&) = delete;
+        async_join_awaiter& operator=(async_join_awaiter&&) = delete;
+        void operator&() const = delete;
+
+        std::shared_ptr<impl_type> owner_;
+        worker_ref caller_;
+        std::coroutine_handle<> continuation_{};
+        async_join_awaiter* next_{nullptr};
+        std::exception_ptr failure_{};
+        bool suspended_{false};
+
+        [[nodiscard]] bool await_ready() const noexcept {
+            return false;
+        }
+
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
+            const std::lock_guard lock(owner_->mutex_);
+            if (owner_->joined_) {
+                return false;
+            }
+            if (!owner_->async_join_running_) {
+                // No waiter is published if creating the joiner throws. Its
+                // post-join drain takes this same mutex before finishing, and
+                // shared ownership keeps impl_type alive across concurrent
+                // synchronous join() + ~worker_runtime().
+                auto pinned = owner_;
+                detail::runtime_thread([pinned = std::move(pinned)]() mutable noexcept {
+                    join_on_thread(std::move(pinned));
+                }).detach();
+                owner_->async_join_running_ = true;
+            }
+            suspended_ = true;
+            continuation_ = continuation;
+            next_ = std::exchange(owner_->async_join_waiters_, this);
+            return true;
+        }
+
+        void await_resume() {
+            suspended_ = false;
+            if (failure_) {
+                std::rethrow_exception(failure_);
+            }
+        }
+    };
+
+    static void join_on_thread(std::shared_ptr<impl_type> owner) noexcept {
+        std::exception_ptr failure;
+        try {
+            owner->join();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        async_join_awaiter* waiters = nullptr;
+        {
+            const std::lock_guard lock(owner->mutex_);
+            waiters = std::exchange(owner->async_join_waiters_, nullptr);
+            owner->async_join_running_ = false;
+        }
+        // Release the joiner's ownership before publishing any continuation,
+        // which may immediately destroy its frame and the runtime.
+        owner.reset();
+        while (waiters != nullptr) {
+            auto* const waiter = waiters;
+            waiters = waiter->next_;
+            waiter->failure_ = failure;
+            const auto caller = std::move(waiter->caller_);
+            const auto continuation = waiter->continuation_;
+            waiter->owner_.reset();
+            caller.defer_resume(continuation);
+        }
     }
-#endif
+
+    [[nodiscard]] static task<void> async_join(worker_runtime& owner, worker_ref caller) {
+        if (!caller.is_current()) {
+            throw std::logic_error("worker async join must run on its caller worker");
+        }
+        auto impl = owner.impl_;
+        impl->check_join_dependencies();
+        co_await async_join_awaiter{std::move(impl), std::move(caller)};
+    }
 
     void check_join_dependencies() const {
         if (worker_.is_current()) {
@@ -630,9 +668,8 @@ public:
     bool start_called_{};
     bool stop_dispatching_{};
     std::thread::id stop_dispatch_thread_{};
-#if defined(_WIN32)
-    thread_join_operation* thread_waiters_{};
-#endif
+    async_join_awaiter* async_join_waiters_{};
+    bool async_join_running_{};
     bool joining_{};
     bool joined_{};
     worker_group* group_{nullptr};
@@ -643,7 +680,7 @@ public:
 };
 
 worker_runtime::worker_runtime(worker_runtime_options options) :
-    impl_(std::make_unique<impl_type>(options)) {}
+    impl_(std::make_shared<impl_type>(options)) {}
 
 worker_runtime::~worker_runtime() {
     impl_->request_stop();
@@ -709,55 +746,10 @@ void worker_runtime::finalize() noexcept {
 void worker_runtime::join() {
     impl_->join();
 }
-#if defined(_WIN32)
-worker_runtime::thread_join_operation::thread_join_operation(worker_runtime& owner, worker_ref caller) noexcept :
-    owner_(&owner),
-    caller_(std::move(caller)) {}
 
-worker_runtime::thread_join_operation::~thread_join_operation() {
-    if (suspended_) {
-        std::terminate();
-    }
+task<void> worker_runtime::async_join(const worker_ref& caller) & {
+    return impl_type::async_join(*this, caller);
 }
-
-bool worker_runtime::thread_join_operation::await_ready() {
-    if (started_) {
-        throw std::logic_error("worker thread join preparation cannot be awaited twice");
-    }
-    if (!caller_.is_current()) {
-        throw std::logic_error("worker thread join preparation must run on its caller worker");
-    }
-    owner_->impl_->check_join_dependencies();
-    owner_->request_stop();
-    const std::lock_guard lock(owner_->impl_->mutex_);
-    if (owner_->impl_->joining_) {
-        throw std::logic_error("cannot prepare a worker thread wait during join");
-    }
-    started_ = true;
-    return !owner_->impl_->stop_dispatching_;
-}
-
-bool worker_runtime::thread_join_operation::await_suspend(std::coroutine_handle<> continuation) noexcept {
-    const std::lock_guard lock(owner_->impl_->mutex_);
-    if (!owner_->impl_->stop_dispatching_) {
-        return false;
-    }
-    suspended_ = true;
-    continuation_ = continuation;
-    next_ = owner_->impl_->thread_waiters_;
-    owner_->impl_->thread_waiters_ = this;
-    return true;
-}
-
-std::uintptr_t worker_runtime::thread_join_operation::await_resume() {
-    suspended_ = false;
-    return owner_->impl_->prepare_thread_join();
-}
-
-worker_runtime::thread_join_operation worker_runtime::prepare_thread_join(worker_ref caller) & noexcept {
-    return thread_join_operation(*this, std::move(caller));
-}
-#endif
 
 std::exception_ptr worker_runtime::observe_failure() noexcept {
     const std::lock_guard lock(impl_->mutex_);
@@ -901,20 +893,16 @@ void worker_stop_chain::post_stop_control() noexcept {
 void worker_stop_chain::apply_stop() noexcept {
     if (!stop_applied_) {
         stop_applied_ = true;
-        try {
-            if (hooks_.stop_admission_) {
-                hooks_.stop_admission_();
-            } else {
-                finalize();
-            }
-        } catch (...) {
-            std::terminate();
+        if (hooks_.stop_admission_) {
+            hooks_.stop_admission_();
+        } else {
+            finalize();
         }
         dispatcher_.stop_timers();
     }
     // Declared before the hook so the work guard is released after it.
     std::optional<work_guard_type> work;
-    move_only_function<void()> finalize_hook;
+    move_only_function<void() noexcept> finalize_hook;
     {
         std::unique_lock lock(mutex_);
         stop_control_ran_ = true;
@@ -926,12 +914,8 @@ void worker_stop_chain::apply_stop() noexcept {
     // Only this finalizer owns the hook after work_released_ is published.
     // Its target's move/destructor may reenter finalize(), so move it unlocked.
     finalize_hook = std::move(hooks_.finalize_);
-    try {
-        if (finalize_hook) {
-            finalize_hook();
-        }
-    } catch (...) {
-        std::terminate();
+    if (finalize_hook) {
+        finalize_hook();
     }
 }
 

@@ -469,7 +469,7 @@ void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::u
     if (decoded == NGTCP2_ERR_VERSION_NEGOTIATION) {
         if (bytes.size() >= min_initial_datagram_bytes && endpoint->admitting_) {
             if (const auto admission = services_.options_.connection_admission_) {
-                const connection_event event(services_.connection_ids_.next(), {to_ip_address(local.address()), port_number(local.port())}, {to_ip_address(remote.address()), port_number(remote.port())}, true);
+                const connection_event event(services_.connection_ids_.next(), {to_ip_address(local.address()), port_number(local.port())}, {to_ip_address(remote.address()), port_number(remote.port())}, connection_carrier::quic);
                 if (!admission(event)) {
                     services_.refused_.fetch_add(1, std::memory_order_relaxed);
                     return;
@@ -493,7 +493,7 @@ void http3_endpoint::accept(std::span<const std::byte> bytes, const asio::ip::ud
         return;
     }
     const auto connection_id = services_.connection_ids_.next();
-    connection_event event(connection_id, {to_ip_address(local.address()), port_number(local.port())}, {to_ip_address(remote.address()), port_number(remote.port())}, true);
+    connection_event event(connection_id, {to_ip_address(local.address()), port_number(local.port())}, {to_ip_address(remote.address()), port_number(remote.port())}, connection_carrier::quic);
     if (services_.options_.connection_admission_ && !services_.options_.connection_admission_(event)) {
         services_.refused_.fetch_add(1, std::memory_order_relaxed);
         return;

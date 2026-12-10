@@ -33,115 +33,6 @@
 
 namespace ruvia::detail {
 
-struct http2_stored_header_view final {
-    std::string_view name_;
-    std::string_view value_;
-    http_field_kind kind_{http_field_kind::other};
-};
-
-class http2_header_list final {
-public:
-    http2_header_list() noexcept = default;
-
-    http2_header_list(const http2_header_list&) = delete;
-    http2_header_list& operator=(const http2_header_list&) = delete;
-    http2_header_list(http2_header_list&&) = delete;
-    http2_header_list& operator=(http2_header_list&&) = delete;
-
-    [[nodiscard]] std::size_t size() const noexcept {
-        return count_;
-    }
-
-    [[nodiscard]] bool full() const noexcept {
-        return count_ == (std::numeric_limits<std::uint16_t>::max)();
-    }
-
-    [[nodiscard]] http2_stored_header_view at(std::size_t index) const& noexcept {
-        const auto& field = index < inline_header_fields ? inline_fields_[index] : overflow_fields_[index - inline_header_fields];
-        return http2_stored_header_view{.name_ = view(field.name_offset_, field.name_size_), .value_ = view(field.value_offset_, field.value_size_), .kind_ = field.kind_};
-    }
-    [[nodiscard]] http2_stored_header_view at(std::size_t) const&& = delete;
-
-    [[nodiscard]] bool append(std::string_view name, std::string_view value, http_field_kind kind) {
-        if (full() || name.size() > max_stored_header_view_size || value.size() > max_stored_header_view_size || storage_size_ > max_stored_header_view_size - name.size() || storage_size_ + name.size() > max_stored_header_view_size - value.size()) {
-            return false;
-        }
-
-        if (count_ >= inline_header_fields) {
-            reserve_geometric(overflow_fields_, overflow_fields_.size() + 1);
-        }
-        const auto field_bytes = name.size() + value.size();
-        if (using_overflow_storage_ || field_bytes > inline_header_storage_bytes - storage_size_) {
-            ensure_overflow_storage(field_bytes);
-        }
-        const auto name_offset = static_cast<std::uint32_t>(storage_size_);
-        append_bytes(name);
-        const auto value_offset = static_cast<std::uint32_t>(storage_size_);
-        append_bytes(value);
-
-        const auto field = header_field_type{.name_offset_ = name_offset, .name_size_ = static_cast<std::uint32_t>(name.size()), .value_offset_ = value_offset, .value_size_ = static_cast<std::uint32_t>(value.size()), .kind_ = kind};
-
-        if (count_ < inline_header_fields) {
-            inline_fields_[count_] = field;
-        } else {
-            overflow_fields_.push_back(field);
-        }
-        ++count_;
-        return true;
-    }
-
-private:
-    static constexpr std::size_t inline_header_fields = 16;
-    static constexpr std::size_t inline_header_storage_bytes = 512;
-    static constexpr std::size_t max_stored_header_view_size = static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)());
-
-    struct header_field_type final {
-        std::uint32_t name_offset_{0};
-        std::uint32_t name_size_{0};
-        std::uint32_t value_offset_{0};
-        std::uint32_t value_size_{0};
-        http_field_kind kind_{http_field_kind::other};
-    };
-
-    [[nodiscard]] std::string_view view(std::uint32_t offset, std::uint32_t size) const noexcept {
-        return std::string_view(storage_data() + offset, size);
-    }
-
-    [[nodiscard]] const char* storage_data() const noexcept {
-        return using_overflow_storage_ ? overflow_storage_.data() : inline_storage_.data();
-    }
-
-    void append_bytes(std::string_view value) {
-        if (value.empty()) {
-            return;
-        }
-        if (!using_overflow_storage_) {
-            std::memcpy(inline_storage_.data() + storage_size_, value.data(), value.size());
-            storage_size_ += value.size();
-            return;
-        }
-        overflow_storage_.append(value.data(), value.size());
-        storage_size_ += value.size();
-    }
-
-    void ensure_overflow_storage(std::size_t additional_bytes) {
-        reserve_geometric(overflow_storage_, storage_size_ + additional_bytes);
-        if (using_overflow_storage_) {
-            return;
-        }
-        overflow_storage_.append(inline_storage_.data(), storage_size_);
-        using_overflow_storage_ = true;
-    }
-
-    std::array<char, inline_header_storage_bytes> inline_storage_;
-    std::string overflow_storage_;
-    std::array<header_field_type, inline_header_fields> inline_fields_;
-    std::vector<header_field_type> overflow_fields_;
-    std::size_t storage_size_{0};
-    std::uint16_t count_{0};
-    bool using_overflow_storage_{false};
-};
-
 class http2_stream_state;
 
 // Only abnormal whole-stream termination owns a close source. This covers a local
@@ -775,10 +666,9 @@ enum class http2_push_reservation : std::uint8_t { none,
     local,
     remote };
 
-// Ruvia's message-level view of one stream: decoded request/response storage,
-// content accounting and the semantic half-states. Framing, stream state and
-// flow control belong to the connection's nghttp2 session; this record outlives
-// the nghttp2 stream only while delivered DATA credit still names it.
+// Ruvia's message-level view of one stream: content accounting, semantic
+// half-states, and minimal method/tunnel metadata. Inbound request headers write
+// straight into the pending event's arena instead of residing on the stream.
 class http2_stream_state final {
     std::uint32_t id_{0};
     http2_push_reservation push_reservation_{http2_push_reservation::none};
@@ -787,33 +677,15 @@ class http2_stream_state final {
     http2_local_send_state local_send_;
     http2_remote_receive_state remote_receive_;
     bool peer_concurrency_slot_held_{false};
-    http_request_expectations expectations_;
-    std::array<http2_request_pseudo_header, 5> pseudo_header_order_{};
-    std::uint8_t pseudo_header_count_{0};
-    bool has_protocol_ : 1 {false};
-    bool has_scheme_ : 1 {false};
-    bool has_authority_ : 1 {false};
-    bool has_path_ : 1 {false};
-    bool has_host_ : 1 {false};
-    bool regular_header_seen_ : 1 {false};
+    bool websocket_requested_ : 1 {false};
     bool has_informational_response_ : 1 {false};
     bool completion_counted_ : 1 {false};
-    std::uint16_t scheme_default_port_{0};
-    std::uint16_t host_header_index_{0};
+    http_known_method known_method_{http_known_method::unknown};
     std::optional<http_received_status> response_status_;
     std::optional<http_priority_fields> priority_update_;
     http2_tunnel_state tunnel_state_;
     // Received DATA bytes delivered to the owner and not yet acknowledged.
     std::uint32_t window_debt_{0};
-    std::string method_;
-    http_known_method known_method_{http_known_method::unknown};
-    std::string scheme_;
-    std::string authority_;
-    std::string path_;
-    std::string protocol_;
-    std::string cookie_;
-    http2_header_list headers_;
-    std::vector<http_header> trailers_;
     http_request_continue_gate request_continue_gate_;
 
 public:
@@ -1038,14 +910,6 @@ public:
         return local_send_.commit_end_stream();
     }
 
-    void parse_request_expectation_field(std::string_view value) noexcept {
-        expectations_.update(value);
-    }
-
-    [[nodiscard]] http_request_expectations request_expectations() const noexcept {
-        return expectations_;
-    }
-
     [[nodiscard]] http_request_content_indication request_content_indication() const noexcept {
         const auto* known_length = remote_content_.allowed_known_length();
         // An open receive half can still be metadata-only, known-empty, or
@@ -1054,170 +918,20 @@ public:
         return content_can_follow ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
     }
 
-    void record_request_pseudo_header(http2_request_pseudo_header header) noexcept {
-        assert(pseudo_header_count_ < pseudo_header_order_.size());
-        pseudo_header_order_[pseudo_header_count_++] = header;
-    }
-
-    [[nodiscard]] std::span<const http2_request_pseudo_header> request_pseudo_header_order() const& noexcept {
-        return {pseudo_header_order_.data(), pseudo_header_count_};
-    }
-    std::span<const http2_request_pseudo_header> request_pseudo_header_order() const&& = delete;
-
-    [[nodiscard]] std::string_view request_method() const& noexcept {
-        return known_method_ != http_known_method::unknown ? known_http_method_token(known_method_) : std::string_view(method_);
-    }
-    std::string_view request_method() const&& = delete;
-
     [[nodiscard]] http_known_method request_known_method() const noexcept {
         return known_method_;
     }
 
-    void assign_request_method(std::string_view method) {
-        const auto known = classify_http_method(method);
-        if (known != http_known_method::unknown) {
-            method_.clear();
-            known_method_ = known;
-            return;
-        }
-        method_.assign(method.data(), method.size());
-        known_method_ = http_known_method::unknown;
-    }
-
-    [[nodiscard]] std::string_view request_authority() const& noexcept {
-        return authority_;
-    }
-    std::string_view request_authority() const&& = delete;
-
-    void assign_request_authority(std::string_view value) {
-        authority_.assign(value.data(), value.size());
-    }
-
-    [[nodiscard]] std::string_view request_path() const& noexcept {
-        return path_;
-    }
-    std::string_view request_path() const&& = delete;
-
-    void assign_request_path(std::string_view value) {
-        path_.assign(value.data(), value.size());
-    }
-
-    void take_request_target_from(http2_stream_state& other) noexcept {
-        method_.swap(other.method_);
-        using std::swap;
-        swap(known_method_, other.known_method_);
-        scheme_.swap(other.scheme_);
-        authority_.swap(other.authority_);
-        path_.swap(other.path_);
-    }
-
-    [[nodiscard]] std::string_view request_protocol() const& noexcept {
-        return protocol_;
-    }
-    std::string_view request_protocol() const&& = delete;
-
-    [[nodiscard]] std::string_view request_cookie() const& noexcept {
-        return cookie_;
-    }
-    std::string_view request_cookie() const&& = delete;
-
-    [[nodiscard]] bool append_request_cookie_crumb(std::string_view value) {
-        return append_binary_cookie_crumb(cookie_, value);
-    }
-
-    [[nodiscard]] std::size_t remote_header_count() const noexcept {
-        return headers_.size();
-    }
-
-    [[nodiscard]] http2_stored_header_view remote_header_at(std::size_t index) const& noexcept {
-        return headers_.at(index);
-    }
-    http2_stored_header_view remote_header_at(std::size_t) const&& = delete;
-
-    [[nodiscard]] bool append_remote_header(std::string_view name, std::string_view value, http_field_kind kind) {
-        return headers_.append(name, value, kind);
-    }
-    void append_remote_trailer(std::string_view name, std::string_view value) {
-        trailers_.emplace_back(name, value);
-    }
-    [[nodiscard]] std::vector<http_header> take_remote_trailers() & noexcept {
-        return std::move(trailers_);
-    }
-
-    [[nodiscard]] bool has_method() const noexcept {
-        return known_method_ != http_known_method::unknown || !method_.empty();
-    }
-
-    [[nodiscard]] bool has_protocol() const noexcept {
-        return has_protocol_;
+    void set_request_known_method(http_known_method known) noexcept {
+        known_method_ = known;
     }
 
     [[nodiscard]] bool protocol_is_websocket() const noexcept {
-        return http_canonical_extended_connect_protocol(request_protocol()) == "websocket";
+        return websocket_requested_;
     }
 
-    void set_protocol(std::string_view value) {
-        protocol_.assign(value.data(), value.size());
-        has_protocol_ = true;
-    }
-
-    [[nodiscard]] bool has_scheme() const noexcept {
-        return has_scheme_;
-    }
-
-    [[nodiscard]] std::string_view request_scheme() const& noexcept {
-        return scheme_;
-    }
-    std::string_view request_scheme() const&& = delete;
-
-    void assign_request_scheme(std::string_view value) {
-        scheme_.assign(value.data(), value.size());
-    }
-
-    void mark_scheme(std::uint16_t default_port) noexcept {
-        has_scheme_ = true;
-        scheme_default_port_ = default_port;
-    }
-
-    [[nodiscard]] std::uint16_t scheme_default_port() const noexcept {
-        return scheme_default_port_;
-    }
-
-    [[nodiscard]] bool has_authority() const noexcept {
-        return has_authority_;
-    }
-
-    void mark_authority() noexcept {
-        has_authority_ = true;
-    }
-
-    [[nodiscard]] bool has_path() const noexcept {
-        return has_path_;
-    }
-
-    void mark_path() noexcept {
-        has_path_ = true;
-    }
-
-    [[nodiscard]] bool has_host() const noexcept {
-        return has_host_;
-    }
-
-    void mark_host(std::size_t index) noexcept {
-        has_host_ = true;
-        host_header_index_ = static_cast<std::uint16_t>(index);
-    }
-
-    [[nodiscard]] std::size_t host_header_index() const noexcept {
-        return host_header_index_;
-    }
-
-    [[nodiscard]] bool regular_header_seen() const noexcept {
-        return regular_header_seen_;
-    }
-
-    void mark_regular_header_seen() noexcept {
-        regular_header_seen_ = true;
+    void set_websocket_requested(bool requested) noexcept {
+        websocket_requested_ = requested;
     }
 
     [[nodiscard]] bool begin_standard_connect() noexcept {
@@ -1278,6 +992,10 @@ public:
 
     void set_priority_update(http_priority_fields fields) noexcept {
         priority_update_ = fields;
+    }
+
+    [[nodiscard]] std::optional<http_priority_fields> take_priority_update() noexcept {
+        return std::exchange(priority_update_, std::nullopt);
     }
 };
 

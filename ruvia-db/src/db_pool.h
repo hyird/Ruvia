@@ -15,7 +15,6 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <asio/io_context.hpp>
@@ -25,24 +24,28 @@
 #include "db_slot_socket.h"
 #include "mariadb_driver.h"
 #include "postgresql_driver.h"
-#include "ruvia/blocking_pool.h"
+#include "ruvia/client_tls.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/task_scope.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "ruvia/worker_wait.h"
 
 namespace ruvia::detail {
 
-// One worker-local database pool, shared by every driver. The pool owns lease
-// scheduling, cancellation, deadlines, connection lifecycle, and the statement,
-// stream and transaction shapes; a driver supplies its connection type, the
-// protocol hooks that talk to its client library, and the state it keeps per
-// connection (session_type) and per pool (state_type).
+class db_query_cache_state;
+
+// One worker-local database pool, shared by every driver. Queries and updates
+// outside transactions share connections through the driver's pipeline state;
+// explicit pipeline batches, streams, and transactions acquire exclusive slots
+// via slot_pool. A driver supplies its connection type, session state, pipeline
+// I/O hooks, and protocol hooks driving non-blocking driver calls on this
+// worker's event loop via db_slot_socket.
 using db_resolved_addresses_type = std::vector<std::string>;
 
 [[nodiscard]] db_resolved_addresses_type collect_db_resolved_addresses(const dns_resolve_result& results, db_driver driver);
@@ -75,16 +78,12 @@ struct db_stream_start final {
     bool returns_rows_{true};
 };
 
-// How a stream ended. Either way the driver has read the statement to its end,
-// released its result handle, and left the connection idle.
-enum class db_stream_end : std::uint8_t {
+// One read of a stream: populated row in caller storage, EOF, or no row set.
+enum class db_stream_step : std::uint8_t {
+    row,
     exhausted,
-    // The statement produced no row set, which only its first result tells.
     no_row_set,
 };
-
-// One read of a stream: its next row, or how it ended.
-using db_stream_step = std::variant<db_row, db_stream_end>;
 
 enum class db_transaction_recovery : bool {
     retire_lease,
@@ -104,41 +103,54 @@ struct db_transaction_statement final {
     std::size_t slot_;
     db_transaction_recovery recovery_;
     db_transaction_failure_action on_failure_{db_transaction_failure_action::abort_lease};
+    db_write_set* pending_{nullptr};
+    db_write_set committed_{};
+
+    // The driver confirmed a transaction boundary (or cannot exclude one).
+    void record_boundary(bool certain = true);
 };
+
+struct db_postgresql_batch final {
+    enum class boundary : std::uint8_t {
+        none,
+        discarded,
+        committed,
+    };
+
+    struct range final {
+        std::size_t begin_;
+        std::size_t end_;
+    };
+
+    std::vector<range> committed_;
+    std::size_t pending_begin_{0};
+    std::size_t pending_commit_end_{0};
+    boundary first_boundary_{boundary::none};
+    db_statement_commit pending_commit_{db_statement_commit::none};
+};
+
+// The flush coroutine owns the commands. The driver records the prefix whose
+// effects cannot be ruled out, even if it later rejects the batch.
+struct db_pipeline_batch final {
+    std::span<const db_pipeline_command> commands_;
+    std::size_t possibly_applied_{0};
+
+    // Latest acknowledged commit, independent of how the remaining commands end.
+    std::size_t committed_prefix_{0};
+    bool track_cache_writes_{false};
+    std::optional<db_postgresql_batch> postgresql_{};
+    [[nodiscard]] std::span<const db_pipeline_command> affected() const noexcept {
+        return commands_.first(possibly_applied_);
+    }
+    void collect_write_tags(db_write_set& writes) const;
+};
+
+[[nodiscard]] task<void> invalidate_db_writes(db_query_cache_state& cache, const db_write_set& writes, request_io_metrics* io_metrics);
 
 // The configured port as a NUL-terminated buffer, the form both asio's
 // resolver and libpq take it in.
 [[nodiscard]] std::array<char, 6> format_db_port(std::uint16_t port);
 
-// The driver hooks. Statement hooks run on a connected, leased slot under a
-// deadline already constrained by the query timeout and, on a transaction or
-// stream lease, by the lease deadline. `sql` views are
-// NUL-terminated and contain no other NUL, and string parameters own their
-// NUL-terminated storage for the entire hook call: raw SQL is checked once
-// where it enters (prepare_db_statement), compiled SQL is built that way, and
-// parameters are checked where they are encoded for the client library. Hooks
-// throw on failure. A command_failed db_error or a std::invalid_argument
-// promises that the command has been drained and the connection is idle -- a
-// hook that cannot get there closes the slot before throwing -- so the pool
-// keeps the connection; any other failure closes it.
-//
-// Outside transactions, query() and execute() run through the driver's
-// pipeline (pipeline_io_type, db_pipeline_state), which shares connections between
-// callers; state_type is that pipeline's per-pool state and session_type keeps
-// the group of each connection. The state may keep a lease that release_slot()
-// gives back for a caller of its own (take_released_slot() returns true),
-// hears when a caller stops waiting for a lease, and is closed by close_now().
-// Before any lease is reassigned, reusable_connection() must confirm that the
-// drained connection is outside a transaction and safe for unrelated callers.
-// idle_connection_alive() looks at a connection that sat in the pool, without
-// blocking and before anything is sent on it: false when the server ended the
-// session meanwhile, so the pool reconnects instead.
-//
-// Stream hooks are protocol steps only: the pool owns a stream's cancellation,
-// deadline and the release of its slot. A stream's `result` handle is the
-// driver's, kept in the slot (db_slot::stream_result_); a hook that frees it
-// sets it to null, and after a hook throws the pool discards what is left of
-// it (discard_stream()) and closes the slot.
 struct mariadb_driver final {
     using connection_type = st_mysql;
     using pool_type = db_pool<mariadb_driver>;
@@ -151,11 +163,14 @@ struct mariadb_driver final {
     static task<void> connect(pool_type& pool, std::size_t slot, const operation_deadline& deadline);
     static void close_connection(connection_type& connection) noexcept;
     [[nodiscard]] static bool reusable_connection(connection_type& connection) noexcept;
+    [[nodiscard]] static bool can_rollback_on_drop(connection_type& connection) noexcept;
+    [[nodiscard]] static bool transaction_open(connection_type& connection) noexcept;
     [[nodiscard]] static bool idle_connection_alive(connection_type& connection) noexcept;
-    static task<db_rows> query(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline);
-    static task<db_exec_result> execute(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline);
-    static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline);
-    static task<db_stream_step> read_stream_row(pool_type& pool, std::size_t slot, void*& result, std::vector<db_field>& fields, std::vector<std::string>& column_names, const operation_deadline& deadline);
+    static task<db_rows> query(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy, db_statement_commit* commit = nullptr);
+    static task<db_exec_result> execute(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy, db_statement_commit* commit = nullptr);
+    static task<std::vector<db_pipeline_result>> execute_pipeline(pool_type& pool, std::size_t slot, db_pipeline_batch& batch, const operation_deadline& deadline);
+    static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy);
+    static task<db_stream_step> read_stream_row(pool_type& pool, std::size_t slot, void*& result, db_rows_storage& row_storage, const operation_deadline& deadline);
     // Ends a stream before its rows ran out; on return the connection is idle.
     static task<void> close_stream(pool_type& pool, std::size_t slot, void*& result, const operation_deadline& deadline);
     static void discard_stream(void* result) noexcept;
@@ -173,22 +188,24 @@ struct postgresql_driver final {
     static task<void> connect(pool_type& pool, std::size_t slot, const operation_deadline& deadline);
     static void close_connection(connection_type& connection) noexcept;
     [[nodiscard]] static bool reusable_connection(connection_type& connection) noexcept;
+    [[nodiscard]] static bool can_rollback_on_drop(connection_type& connection) noexcept;
     // nullopt if libpq cannot attest to the session's transaction state.
     [[nodiscard]] static std::optional<bool> transaction_open(connection_type& connection) noexcept;
     [[nodiscard]] static bool idle_connection_alive(connection_type& connection) noexcept;
-    static task<db_rows> query(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline);
-    static task<db_exec_result> execute(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline);
+    static task<db_rows> query(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy);
+    static task<db_exec_result> execute(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy);
+    static task<std::vector<db_pipeline_result>> execute_pipeline(pool_type& pool, std::size_t slot, db_pipeline_batch& batch, const operation_deadline& deadline);
     static task<db_exec_result> commit(pool_type& pool, std::size_t slot, const operation_deadline& deadline);
-    static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline);
-    static task<db_stream_step> read_stream_row(pool_type& pool, std::size_t slot, void*& result, std::vector<db_field>& fields, std::vector<std::string>& column_names, const operation_deadline& deadline);
+    static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy);
+    static task<db_stream_step> read_stream_row(pool_type& pool, std::size_t slot, void*& result, db_rows_storage& row_storage, const operation_deadline& deadline);
     // Ends a stream before its rows ran out; on return the connection is closed.
     static void close_stream(pool_type& pool, std::size_t slot, void*& result) noexcept;
     static void discard_stream(void* result) noexcept;
 };
 
 // One pooled connection. The driver owns the native socket; db_slot_socket
-// waits on a Ruvia-owned duplicate of it. Pending Asio handlers, deadline
-// continuations and pipeline records address the slot, so it never moves.
+// waits on a Ruvia-owned duplicate of it. Pending Asio handlers and deadline
+// continuations address the slot, so it never moves.
 template <typename driver_type>
 struct db_slot final {
     db_slot(asio::io_context& io_context, const worker_ref& worker) :
@@ -224,6 +241,7 @@ struct db_slot final {
     // it immediately would leave the queued Asio handler dangling.
     bool wait_active_{false};
     bool close_requested_{false};
+    bool tls_waiting_{false};
     std::optional<stop_source> startup_stop_;
     // An operation of the transaction or stream holding this slot is running.
     // Its deadline already ends no later than lease_timeout_, so the lease
@@ -280,53 +298,58 @@ public:
 
     [[nodiscard]] task<void> connect(operation_options options = {});
     void close_now() noexcept;
+    [[nodiscard]] task<void> join() &;
 
-    // The only execution path for raw SQL, compiled queries and transactions.
-    // Outside a transaction, a driver that pipelines statements shares
-    // connections between query() and execute() callers. `io_metrics` is the
-    // request's counter block, or null outside a request.
-    //
-    // A transaction (begin_transaction() to commit/rollback) and a stream
-    // (stream() until its rows run out or it is closed) each hold one lease
-    // under config().transaction_timeout_: every operation on it runs under
-    // the earlier of its own deadline and the lease deadline, and a lease
-    // whose deadline passes between operations has its connection closed by
-    // the lease timer; its next operation fails with timeout and gives the
-    // slot back.
-    task<db_rows> query(std::string sql, std::vector<db_value> params, operation_options options, request_io_metrics* io_metrics = nullptr);
-    task<db_exec_result> execute(std::string sql, std::vector<db_value> params, operation_options options, request_io_metrics* io_metrics = nullptr);
-    task<db_stream_result> stream(std::string sql, std::vector<db_value> params, operation_options options);
-    task<std::optional<db_row>> read_stream_row(std::size_t slot, std::vector<db_field>& fields, std::vector<std::string>& column_names, const operation_options& options);
+    // Pipelined statements outside transactions, explicit pipeline batches on
+    // exclusive slots, streams, and transactions.
+    task<db_rows> query(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy = std::nullopt, request_io_metrics* io_metrics = nullptr, db_statement_commit* commit = nullptr);
+    task<db_exec_result> execute(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy = std::nullopt, request_io_metrics* io_metrics = nullptr, db_statement_commit* commit = nullptr);
+    task<std::vector<db_pipeline_result>> execute_pipeline(db_pipeline_batch& batch, operation_options options, request_io_metrics* io_metrics = nullptr);
+    task<db_stream_result> stream(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy = std::nullopt);
+    task<std::optional<db_row>> read_stream_row(std::size_t slot, db_rows_storage& row_storage, const operation_options& options);
     task<void> close_stream(std::size_t slot, const operation_options& options);
     void abort_stream(std::size_t slot) noexcept;
-    task<db_rows> query_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options);
-    task<db_exec_result> execute_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options);
-    task<db_transaction> begin_transaction(operation_options operation_options_value, db_transaction_options transaction_options);
+    task<db_rows> query_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
+    task<db_exec_result> execute_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
+    task<std::vector<db_pipeline_result>> execute_pipeline_on_transaction_slot(db_transaction_statement& transaction, db_pipeline_batch& batch, const operation_options& options);
+    task<db_transaction> begin_transaction(operation_options operation_options_value, db_transaction_options transaction_options, db_query_cache_state* cache = nullptr, db_statement_policy statement_policy = db_statement_policy::cached);
     task<void> commit_transaction(std::size_t slot, const operation_options& options);
     task<void> rollback_transaction(std::size_t slot, const operation_options& options);
+    void schedule_transaction_rollback(std::size_t slot) noexcept;
     void abort_transaction(std::size_t slot) noexcept;
 
     // Services for driver hooks.
+    [[nodiscard]] asio::io_context& io_context() noexcept {
+        return io_context_;
+    }
     [[nodiscard]] const db_config_storage& config() const noexcept {
         return config_;
     }
+    [[nodiscard]] const client_tls_config_storage& tls_storage() const& noexcept RUVIA_LIFETIMEBOUND {
+        return tls_storage_;
+    }
+    const client_tls_config_storage& tls_storage() const&& = delete;
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
     }
     [[nodiscard]] slot_type& slot(std::size_t index) noexcept {
         return *slots_[index];
     }
-    // Lease services for driver hooks. A driver never waits for a lease: the
-    // pool's own waits (lease_acquire) are the only callers the lease scheduler
-    // queues, so arrival order covers every one of them.
+    [[nodiscard]] std::uint64_t ddl_epoch() const noexcept {
+        return ddl_epoch_;
+    }
+    void increment_ddl_epoch() noexcept {
+        ++ddl_epoch_;
+    }
     [[nodiscard]] bool closing() const noexcept {
         return leases_.closing();
+    }
+    [[nodiscard]] stop_token shutdown_stop_token() const& {
+        return shutdown_stop_.token();
     }
     void throw_if_aborted(std::size_t index) const {
         leases_.throw_if_aborted(index);
     }
-    // Starts an operation on a leased slot: clears a cancellation its previous
-    // operation left, while closing stays permanent.
     void reset_abort(std::size_t index) noexcept {
         leases_.reset_abort(index);
     }
@@ -348,21 +371,11 @@ public:
     // whose stop was requested no longer counts: the lease scheduler drops it
     // at once, while the resumption that unlists it may come a turn later.
     [[nodiscard]] std::optional<std::uint64_t> oldest_exclusive_arrival() const noexcept;
-    // Gives a lease back, unless the driver state keeps it for a caller of its
-    // own. Every lease this pool hands out ends here, and so does the lease
-    // deadline of a transaction or stream.
+    // Gives a lease back after auditing session cleanliness, unless the driver
+    // state keeps it for a caller of its own.
     void release_slot(std::size_t index) noexcept;
-    // Runs once per new lease, before its first statement: closes the leased
-    // slot's pooled connection when the server ended the session while it sat
-    // idle, so the next connect_slot() replaces it and nothing is sent on a
-    // dead connection.
     void retire_dead_idle_connection(std::size_t index) noexcept;
-    // Connects a leased slot unless it is connected; a failure closes it. A
-    // pool that does not reconnect (db_config_storage::reconnect_) fails here
-    // for a slot whose connection ended.
     task<void> connect_slot(std::size_t index, const operation_deadline& timeout);
-    // Closes the slot's connection now, or -- while a wait still borrows it --
-    // wakes that wait so the driving coroutine finishes the close.
     void close_slot(std::size_t index) noexcept;
     task<db_resolved_addresses_type> resolve_host(std::size_t index, const operation_deadline& deadline);
     void require_connecting(std::size_t index, const operation_deadline& deadline) {
@@ -374,36 +387,10 @@ public:
             throw timed_out();
         }
     }
-    // The callable owns its native connection and inputs while off-worker;
-    // cancellation can retire the slot but cannot end this joined wait early.
-    template <typename fn_type>
-    [[nodiscard]] task<std::invoke_result_t<fn_type&>> run_connect_step(std::size_t index, operation_deadline deadline, fn_type fn) {
-        require_connecting(index, deadline);
-        db_slot_active_wait_guard active(slot(index));
-        auto result = co_await run_blocking(worker_, [fn = std::move(fn), deadline, stop = slot(index).startup_stop_->token()]() mutable {
-            using result_type = std::invoke_result_t<fn_type&>;
-            if (stop.stop_requested() || deadline.expired()) {
-                return std::optional<result_type>{};
-            }
-            return std::optional<result_type>(std::in_place, fn());
-        });
-        require_connecting(index, deadline);
-        auto value = std::move(result).take_value();
-        if (!value) {
-            std::terminate();
-        }
-        co_return std::move(*value);
-    }
+
     // One wait on a leased slot: readiness of the driver's current socket, or
     // a timed pause without a socket (MariaDB connect), under an optional
-    // per-wait timeout. Not a coroutine: await_ready() registers the socket and
-    // arms the slot deadline, await_suspend() hands the coroutine to the
-    // readiness wait or the deadline, and await_resume() classifies the
-    // outcome -- so a wait allocates nothing. Cancellation, closing, operation
-    // timeout, and wait failures are thrown as db_error; slot-deadline expiry
-    // and socket errors are returned for the driver to interpret, and a pause
-    // always returns expired. Once the slot is connected, the socket's
-    // registration persists across waits.
+    // per-wait timeout.
     class slot_wait final {
     public:
         slot_wait(db_pool& pool, std::size_t index, db_deadline_kind kind, db_slot_socket::native_socket_type native, db_socket_readiness wanted, std::optional<std::chrono::steady_clock::time_point> wait_deadline, const operation_deadline& operation_deadline_value) noexcept;
@@ -425,7 +412,6 @@ public:
         std::optional<std::chrono::steady_clock::time_point> wait_deadline_;
         const operation_deadline& operation_deadline_;
         db_slot_socket::readiness_awaiter socket_wait_;
-        // The slot is marked borrowed between arming and resumption.
         bool borrowed_{false};
     };
 
@@ -441,9 +427,6 @@ public:
     [[nodiscard]] db_error closing_error() const;
 
 private:
-    template <typename result_type>
-    using statement_hook_type = task<result_type> (*)(db_pool&, std::size_t, std::string_view, std::span<const db_value>, const operation_deadline&);
-
     // A caller waiting for a lease, listed in arrival order while queued in
     // the lease scheduler and unlinked immediately upon resolution.
     class exclusive_wait final {
@@ -455,9 +438,6 @@ private:
 
         void enter() noexcept;
         void leave() noexcept;
-        static void on_leave(void* context) noexcept {
-            static_cast<exclusive_wait*>(context)->leave();
-        }
 
     private:
         friend class db_pool;
@@ -471,9 +451,6 @@ private:
         bool queued_{false};
     };
 
-    // The pool's only wait for a lease: stamped before the lease scheduler
-    // queues it, linked only when suspended, and unlinked immediately when its
-    // acquire resolves.
     class lease_acquire final {
     public:
         lease_acquire(db_pool& pool, const operation_deadline& timeout, const stop_token& stop) :
@@ -489,7 +466,7 @@ private:
         }
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
             waiting_.enter();
-            acquire_.set_on_leave(&exclusive_wait::on_leave, &waiting_);
+            acquire_.template set_on_leave<&exclusive_wait::leave>(waiting_);
             try {
                 if (!acquire_.await_suspend(continuation)) {
                     waiting_.leave();
@@ -513,48 +490,49 @@ private:
         typename leases_type::acquire_awaiter acquire_;
     };
 
-    template <typename result_type>
-    task<result_type> run_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, statement_hook_type<result_type> statement);
+    [[nodiscard]] db_statement_policy resolve_statement_policy(std::optional<db_statement_policy> policy) const noexcept {
+        return policy.value_or(config_.statement_policy_);
+    }
+    task<void> ensure_tls_prepared(std::size_t index, const operation_deadline& deadline);
+    void wake_tls_waiters() noexcept;
+    task<void> rollback_cleanup_task(std::size_t index);
+
+    template <typename result_type, bool exec_statement>
+    task<result_type> run_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, db_statement_policy policy);
     template <bool commit>
     task<void> finish_transaction(std::size_t index, const operation_options& options);
     task<void> retire_failed_transaction_slot(std::size_t index, const operation_deadline& timeout, const std::exception_ptr& failure);
     task<void> open_slot(std::size_t index, const operation_deadline& timeout);
-    // Starts the lease deadline of a transaction or stream on its fresh lease,
-    // with its first operation running.
     void start_lease(std::size_t index);
-    // Starts one operation on a transaction or stream lease: reports an
-    // aborted slot, then a lease whose deadline has passed.
     void enter_lease_operation(std::size_t index);
     void enter_transaction_operation(std::size_t index);
-    // Leaves the lease held and idle after an operation succeeded; throws
-    // timeout when the lease deadline passed meanwhile, so the operation fails
-    // and its caller retires the lease.
     void leave_lease_operation(std::size_t index);
-    // The earlier of an operation's own deadline and its lease deadline.
     [[nodiscard]] operation_deadline lease_operation_timeout(std::size_t index, const operation_deadline& timeout) const noexcept;
-    // Lease timer expiry: closes an idle lease's connection, so the server
-    // ends its transaction and releases its locks while the holder keeps the
-    // lease.
     void expire_idle_lease(std::size_t index) noexcept;
     [[nodiscard]] db_error lease_timed_out() const;
-    enum class stream_retirement : bool { close_connection,
-        drained_server_error };
+    enum class stream_retirement : bool {
+        close_connection,
+        drained_server_error,
+    };
     void fail_stream(std::size_t index, typename leases_type::cancellation_guard& cancellation, stream_retirement retirement = stream_retirement::close_connection) noexcept;
-    // Every lease names a slot of this pool; any other index breaks the lease
-    // lifecycle, which nothing can unwind from.
     void require_slot_index(std::size_t index) const noexcept;
 
     asio::io_context& io_context_;
     db_config_storage config_;
+    client_tls_config_storage tls_storage_;
     const worker_ref& worker_;
-    // Declared before the lease pool: pending deadline timers address slots.
-    // Each slot is allocated once and stays put while the pool lives.
+    std::uint64_t ddl_epoch_{0};
+    stop_source shutdown_stop_{};
+    bool joined_{false};
+    bool tls_prepared_{false};
+    bool tls_preparing_{false};
     std::vector<std::unique_ptr<slot_type>> slots_;
     leases_type leases_;
     std::uint64_t arrivals_{0};
     intrusive_waiter_fifo<exclusive_wait> exclusive_waits_;
     // Declared after the lease pool, whose leases it borrows.
     [[no_unique_address]] typename driver_type::state_type state_;
+    task_scope maintenance_scope_;
 };
 
 #ifdef RUVIA_ENABLE_MARIADB

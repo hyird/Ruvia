@@ -198,20 +198,30 @@ inline constexpr std::string_view base64_url_alphabet = "ABCDEFGHIJKLMNOPQRSTUVW
 enum class base64_charset : std::uint8_t {
     standard,  // RFC 4648 section 4: '+' and '/'
     url_safe,  // RFC 4648 section 5: '-' and '_'
-    both,      // Decode only: accept either alphabet, including mixed input.
 };
 
 enum class base64_padding : std::uint8_t {
     required,   // '=' completes the final quantum; length is a multiple of 4
     forbidden,  // unpadded (RFC 4648 section 3.2), e.g. JWS base64url
-    optional,   // Decode only: accept either complete padding or no padding.
+};
+
+enum class base64_decode_charset : std::uint8_t {
+    standard,  // RFC 4648 section 4: '+' and '/'
+    url_safe,  // RFC 4648 section 5: '-' and '_'
+    both,      // Accept either alphabet, including mixed input.
+};
+
+enum class base64_decode_padding : std::uint8_t {
+    required,   // '=' completes the final quantum; length is a multiple of 4
+    forbidden,  // unpadded (RFC 4648 section 3.2), e.g. JWS base64url
+    optional,   // Accept either complete padding or no padding.
 };
 
 // Throws std::length_error on length overflow, std::invalid_argument for
-// decode-only or invalid padding options.
+// invalid padding options.
 [[nodiscard]] constexpr std::size_t base64_encoded_size(std::size_t input_size, base64_padding padding = base64_padding::required) {
     if (padding != base64_padding::required && padding != base64_padding::forbidden) {
-        throw std::invalid_argument("base64 encoding requires an explicit padding policy");
+        throw std::invalid_argument("base64 encoding requires a valid padding policy");
     }
     const auto groups = input_size / 3;
     const auto remainder = input_size % 3;
@@ -224,11 +234,11 @@ enum class base64_padding : std::uint8_t {
 
 // The single base64 encoder. `output` must have room for
 // base64_encoded_size(input.size(), padding) characters and may overlap
-// `input` anywhere, including in place. Decode-only, invalid options or an
-// undersized `output` throw std::invalid_argument before any output is written.
+// `input` anywhere, including in place. Invalid options or an undersized
+// `output` throw std::invalid_argument before any output is written.
 [[nodiscard]] constexpr std::string_view base64_encode(std::span<char> output RUVIA_LIFETIMEBOUND, byte_view input, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required) {
     if ((charset != base64_charset::standard && charset != base64_charset::url_safe) || (padding != base64_padding::required && padding != base64_padding::forbidden)) {
-        throw std::invalid_argument("base64 decode-only options cannot encode");
+        throw std::invalid_argument("invalid base64 encoding options");
     }
     const auto encoded_size = base64_encoded_size(input.size(), padding);
     if (output.size() < encoded_size) {
@@ -281,7 +291,7 @@ enum class base64_padding : std::uint8_t {
 
 [[nodiscard]] inline std::string base64_encode(byte_view input, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required) {
     if ((charset != base64_charset::standard && charset != base64_charset::url_safe) || (padding != base64_padding::required && padding != base64_padding::forbidden)) {
-        throw std::invalid_argument("base64 decode-only options cannot encode");
+        throw std::invalid_argument("invalid base64 encoding options");
     }
     const auto encoded_size = base64_encoded_size(input.size(), padding);
     if (encoded_size == 0) {
@@ -344,12 +354,12 @@ enum class base64_padding : std::uint8_t {
 // characters; one starting inside them, after the first, would overwrite
 // unread input and is rejected with nullopt before any write. Length and
 // ownership policy belongs to the caller.
-[[nodiscard]] constexpr std::optional<std::size_t> base64_decode(std::string_view input, mutable_byte_view output, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required) noexcept {
-    if ((charset != base64_charset::standard && charset != base64_charset::url_safe && charset != base64_charset::both) || (padding != base64_padding::required && padding != base64_padding::forbidden && padding != base64_padding::optional)) {
+[[nodiscard]] constexpr std::optional<std::size_t> base64_decode(std::string_view input, mutable_byte_view output, base64_decode_charset charset = base64_decode_charset::standard, base64_decode_padding padding = base64_decode_padding::required) noexcept {
+    if ((charset != base64_decode_charset::standard && charset != base64_decode_charset::url_safe && charset != base64_decode_charset::both) || (padding != base64_decode_padding::required && padding != base64_decode_padding::forbidden && padding != base64_decode_padding::optional)) {
         return std::nullopt;
     }
     auto data = input;
-    if (padding == base64_padding::required || (padding == base64_padding::optional && input.ends_with('='))) {
+    if (padding == base64_decode_padding::required || (padding == base64_decode_padding::optional && input.ends_with('='))) {
         if (input.size() % 4 != 0) {
             return std::nullopt;
         }
@@ -376,10 +386,10 @@ enum class base64_padding : std::uint8_t {
         return std::nullopt;
     }
     const auto value_of = [charset](char c) noexcept {
-        if (charset == base64_charset::both && (c == '-' || c == '_')) {
+        if (charset == base64_decode_charset::both && (c == '-' || c == '_')) {
             return c == '-' ? 62 : 63;
         }
-        return charset == base64_charset::url_safe ? base64_url_decode_char(c) : base64_decode_char(c);
+        return charset == base64_decode_charset::url_safe ? base64_url_decode_char(c) : base64_decode_char(c);
     };
     std::size_t out = 0;
     std::size_t in = 0;

@@ -43,11 +43,7 @@ public:
 
     task<void> connect(operation_options options = {});
     void close_now() noexcept;
-#ifdef RUVIA_ENABLE_REDIS
-    [[nodiscard]] operation_scope::join_operation join() & noexcept {
-        return cache_scope_.close_and_join();
-    }
-#endif
+    [[nodiscard]] task<void> join() &;
     [[nodiscard]] bool empty() const noexcept;
     // `io_metrics` is the request's counter block, or null outside a request.
     [[nodiscard]] db_executor get(operation_scope& operation_scope, request_io_metrics* io_metrics) const;

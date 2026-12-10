@@ -33,14 +33,10 @@
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_handshake.h"
 #include "static_root_index.h"
+#include "websocket_session.h"
 #include "worker_state.h"
 
 namespace ruvia::detail {
-
-[[nodiscard]] websocket_lifecycle_options normalize_websocket_lifecycle_options(websocket_lifecycle_options options);
-
-enum class request_body_mode : std::uint8_t { buffered,
-    stream };
 
 class router;
 
@@ -58,10 +54,6 @@ public:
         return invoke_;
     }
 
-    [[nodiscard]] detail::request_body_mode request_body_mode() const noexcept {
-        return request_body_mode_;
-    }
-
 private:
     friend class route_endpoint;
 
@@ -69,7 +61,6 @@ private:
         invoke_(invoke) {}
 
     route_handler::invoke_type invoke_;
-    detail::request_body_mode request_body_mode_{detail::request_body_mode::buffered};
 };
 
 class response_stream_route_endpoint final {
@@ -78,19 +69,13 @@ public:
         return invoke_;
     }
 
-    [[nodiscard]] detail::request_body_mode request_body_mode() const noexcept {
-        return request_body_mode_;
-    }
-
 private:
     friend class route_endpoint;
 
-    explicit response_stream_route_endpoint(route_stream_handler::invoke_type invoke, detail::request_body_mode request_body_mode_value = detail::request_body_mode::buffered) noexcept :
-        invoke_(invoke),
-        request_body_mode_(request_body_mode_value) {}
+    explicit response_stream_route_endpoint(route_stream_handler::invoke_type invoke) noexcept :
+        invoke_(invoke) {}
 
     route_stream_handler::invoke_type invoke_;
-    detail::request_body_mode request_body_mode_;
 };
 
 enum class tunnel_request_kind : std::uint8_t {
@@ -208,8 +193,8 @@ public:
         return route_endpoint(buffered_route_endpoint(invoke));
     }
 
-    [[nodiscard]] static route_endpoint response_stream(route_stream_handler::invoke_type invoke, request_body_mode request_body_mode_value = request_body_mode::buffered) {
-        return route_endpoint(response_stream_route_endpoint(invoke, request_body_mode_value));
+    [[nodiscard]] static route_endpoint response_stream(route_stream_handler::invoke_type invoke) {
+        return route_endpoint(response_stream_route_endpoint(invoke));
     }
 
     [[nodiscard]] static route_endpoint websocket(route_stream_handler::invoke_type invoke, const websocket_route_config& options) {
@@ -272,16 +257,6 @@ public:
     }
     [[nodiscard]] const websocket_route_endpoint* websocket() const&& = delete;
 
-    [[nodiscard]] ruvia::detail::request_body_mode request_body_mode() const noexcept {
-        if (const auto* endpoint = buffered()) {
-            return endpoint->request_body_mode();
-        }
-        if (const auto* endpoint = response_stream()) {
-            return endpoint->request_body_mode();
-        }
-        return request_body_mode::buffered;
-    }
-
     // The streaming handler thunk, or null for a buffered-response endpoint.
     [[nodiscard]] route_stream_handler::invoke_type stream_invoke() const noexcept {
         if (const auto* endpoint = response_stream()) {
@@ -298,14 +273,6 @@ public:
 
 private:
     friend class router;
-
-    void select_streamed_request_body() noexcept {
-        if (auto* buffered = std::get_if<buffered_route_endpoint>(&value_)) {
-            buffered->request_body_mode_ = request_body_mode::stream;
-        } else if (auto* streaming = std::get_if<response_stream_route_endpoint>(&value_)) {
-            streaming->request_body_mode_ = request_body_mode::stream;
-        }
-    }
 
     using value_type = std::variant<buffered_route_endpoint, response_stream_route_endpoint, websocket_route_endpoint, tunnel_route_endpoint>;
 
@@ -455,6 +422,10 @@ public:
     compiled_route_plan& operator=(const compiled_route_plan&) = delete;
     compiled_route_plan(compiled_route_plan&&) = delete;
     compiled_route_plan& operator=(compiled_route_plan&&) = delete;
+
+    [[nodiscard]] bool has_route_rate_limit() const noexcept {
+        return has_route_rate_limit_;
+    }
 
 private:
     friend class route_table;
@@ -795,7 +766,8 @@ public:
     // response accounts for that failure. The context dies before this
     // returns, so body completion and the request arena outlive it.
     [[nodiscard]] task<bool> dispatch_resolved_route(const http_request& request, const resolved_route& resolved, const context_services& services, const std::optional<http_request_body_failure>* body_failure, http_response& response) const;
-    task<http_response> respond_error(const http_request& request, http_error_info error, const context_services& services) const;
+    [[nodiscard]] task<error_handler_outcome> respond_error_outcome(const http_request& request, http_error_view error, const context_services& services) const;
+    task<http_response> respond_error(const http_request& request, http_error_view error, const context_services& services) const;
     task<http_response> respond_exception(const http_request& request, std::exception_ptr exception, const context_services& services) const;
     // Absence means the bound output handled the request; a value is the one
     // buffered response produced before a response-stream commit.
@@ -869,7 +841,10 @@ private:
     [[nodiscard]] task<http_response> respond_exception(const http_request& request, std::exception_ptr exception, const context_services& services, http_error_handler_ref error_handler) const;
     [[nodiscard]] static task<http_response> invoke_not_found_terminal(const route_table& table, http_not_found_handler_ref not_found_handler, context& terminal_context);
 
+public:
     [[nodiscard]] http_error_handler_ref error_handler_for(std::string_view path) const noexcept;
+
+private:
     explicit route_table(const compiled_route_plan& plan);
     void build_middleware_instances();
 

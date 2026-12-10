@@ -58,8 +58,7 @@ class streaming_bounds_routes final {
     RUVIA_GET_WS("/budget-websocket", echo_websocket);
     RUVIA_ROUTES_END
 
-    ruvia::task<void> echo_tunnel(ruvia::context& context_value) {
-        auto& tunnel_value = context_value.tunnel();
+    ruvia::task<void> echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel_value) {
         try {
             while (const auto chunk = co_await tunnel_value.read()) {
                 co_await tunnel_value.write(*chunk);
@@ -69,8 +68,7 @@ class streaming_bounds_routes final {
         }
     }
 
-    ruvia::task<void> echo_websocket(ruvia::context& context_value) {
-        auto& websocket_value = context_value.websocket();
+    ruvia::task<void> echo_websocket(ruvia::upgraded_context&, ruvia::websocket& websocket_value) {
         while (auto message = co_await websocket_value.read()) {
             co_await websocket_value.send(std::move(*message));
         }

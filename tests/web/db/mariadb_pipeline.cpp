@@ -19,6 +19,10 @@
 #include "backend_client_fixture.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/event_loop.h"
+#ifdef RUVIA_ENABLE_REDIS
+#include "ruvia/db_query.h"
+#include "ruvia/redis_executor.h"
+#endif
 #include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
@@ -60,7 +64,7 @@ using reply = peer_type::maria_reply;
 inline ruvia::task<void> query_with(ruvia::db_executor executor, std::string_view sql, std::string_view param, pipeline_test::outcome& result) {
     try {
         const ruvia::db_rows rows = co_await executor.query(sql, param);
-        result.value_ = std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
+        result.value_ = std::string(rows.front().at("v").as<std::string_view>().value_or(""));
     } catch (const ruvia::db_error& error) {
         pipeline_test::record_failure(error, result);
     }
@@ -69,7 +73,7 @@ inline ruvia::task<void> query_with(ruvia::db_executor executor, std::string_vie
 inline ruvia::task<void> transaction_query(ruvia::db_transaction& transaction, pipeline_test::outcome& result, bool& completed) {
     try {
         const auto rows = co_await transaction.query("SELECT v FROM delayed_transaction");
-        result.value_ = std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
+        result.value_ = std::string(rows.front().at("v").as<std::string_view>().value_or(""));
     } catch (const ruvia::db_error& error) {
         pipeline_test::record_failure(error, result);
     }
@@ -105,7 +109,7 @@ TEST(Ruvia, db_mariadb_concurrent_statements_are_pipelined_on_one_connection) {
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 4> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
@@ -133,7 +137,7 @@ TEST(Ruvia, db_mariadb_failed_pipelined_statement_does_not_fail_the_others) {
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 4> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
@@ -160,7 +164,7 @@ TEST(Ruvia, db_mariadb_pipelined_executes_report_their_own_affected_rows_and_ins
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 3> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::execute(executor, "INSERT INTO a (v) VALUES (1)", outcomes[0]));
         statements.spawn(pipeline_test::execute(executor, "UPDATE b SET v = 2", outcomes[1]));
@@ -186,7 +190,7 @@ TEST(Ruvia, db_mariadb_procedure_results_are_drained_before_the_next_statement) 
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 2> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "CALL p()", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]));
@@ -196,6 +200,85 @@ TEST(Ruvia, db_mariadb_procedure_results_are_drained_before_the_next_statement) 
     EXPECT_TRUE(outcomes[1].value_ == "after");
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
+
+#ifdef RUVIA_ENABLE_REDIS
+TEST(Ruvia, db_query_result_cache_live_mariadb_partial_batch_invalidates_redis) {
+    using namespace ruvia;
+    const auto config = mariadb_pipeline_test::live_config();
+    const auto* port_text = std::getenv("RUVIA_REDIS_COMMANDS_PORT");
+    if (!config || !port_text) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT and RUVIA_REDIS_COMMANDS_PORT to isolated MariaDB and Redis instances";
+    }
+    const std::string_view port_string(port_text);
+    std::uint16_t port = 0;
+    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, port_string.data() + port_string.size());
+    ASSERT_NE(port, 0);
+
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    redis_client redis(attachment.loop(), {.port_ = port, .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
+    test::drive_backend_client(attachment, redis, [&](redis_client& connected) -> task<void> {
+        const auto store = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto table = test::isolated_name("ruvia_live_partial_batch");
+        db_client database(attachment.loop(), *config, store, {.duration_ = std::chrono::minutes(1), .key_prefix_ = table});
+        auto exercise = [&](db_client& client) -> task<void> {
+            const auto db = client.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+            std::exception_ptr failure;
+            try {
+                const auto expect_value = [](const db_rows& rows, int value) {
+                    ASSERT_EQ(rows.size(), 1U);
+                    EXPECT_EQ(rows.front().at("v").as<int>(), value);
+                };
+                (void)co_await db.execute("CREATE TEMPORARY TABLE " + table + " (v INT NOT NULL) ENGINE=InnoDB");
+                (void)co_await db.execute("INSERT INTO " + table + " VALUES (1)");
+                db_query read;
+                read.select(db_selection::star()).from(table).cache({.id_ = table});
+                expect_value(co_await db.query(read), 1);
+                // The same explicit cache id must hit Redis: this predicate
+                // would return no rows if the first result was never stored.
+                db_query probe;
+                probe.select(db_selection::star()).from(table).where(db_expr::column("v") == -1).cache({.id_ = table});
+                expect_value(co_await db.query(probe), 1);
+
+                auto batch = db.pipeline();
+                batch.execute("UPDATE " + table + " SET v = 2").query("SELECT nonexistent_batch_column");
+                try {
+                    (void)co_await batch.flush();
+                    ADD_FAILURE() << "MariaDB accepted an unknown column";
+                } catch (const db_error& e) {
+                    EXPECT_EQ(e.code(), backend_error_code::command_failed);
+                }
+                expect_value(co_await db.query("SELECT v FROM " + table), 2);
+                expect_value(co_await db.query(read), 2);
+                auto successful = db.pipeline();
+                successful.execute("UPDATE " + table + " SET v = 3");
+                (void)co_await successful.flush();
+                expect_value(co_await db.query(read), 3);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            // The temporary table goes away with the connection. Remove the
+            // test's entry and its otherwise permanent table generation.
+            co_await db.query_result_cache().remove(table);
+            const auto match = "ruvia:qc:*:gen:" + table;
+            std::optional<redis_scan_cursor> cursor;
+            do {
+                const auto page = co_await store.scan({.cursor_ = cursor, .match_ = match, .count_ = 128});
+                cursor = page.next_cursor();
+                for (const auto& key : page.entries()) {
+                    (void)co_await store.del(key);
+                }
+            } while (cursor);
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+        };
+        co_await test::exercise_backend_client(database, exercise);
+    });
+}
+#endif
 
 TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_status) {
     using namespace ruvia;
@@ -208,11 +291,11 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute("CREATE TEMPORARY TABLE pipeline_items (id INT PRIMARY KEY, v INT NOT NULL)");
         (void)co_await db.execute("INSERT INTO pipeline_items VALUES (1, 10), (2, 20)");
         const auto session = co_await db.query("SELECT CONNECTION_ID() AS session_id");
-        const auto session_id = session.front().find("session_id").value_->as<std::uint64_t>().value();
+        const auto session_id = session.front().at("session_id").as<std::uint64_t>().value();
         const std::string procedure = "pipeline_result_drain_" + std::to_string(session_id);
         // One CREATE and one CALL, not a multi-statement query. The procedure
         // returns a row set and then reports its UPDATE in the final status.
@@ -227,8 +310,8 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
             const auto check_item = [&](const db_rows& rows, int id, int value) {
                 EXPECT_TRUE(std::ranges::equal(rows.column_names(), item_names));
                 ASSERT_EQ(rows.size(), 1U);
-                EXPECT_EQ(rows.front().find("item_id").value_->as<int>(), id);
-                EXPECT_EQ(rows.front().find("item_value").value_->as<int>(), value);
+                EXPECT_EQ(rows.front().at("item_id").as<int>(), id);
+                EXPECT_EQ(rows.front().at("item_value").as<int>(), value);
             };
             const auto warm_rows = co_await db.query(select, 1);
             check_item(warm_rows, 1, 10);
@@ -258,12 +341,12 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
             const auto& call_rows = called.value();
             EXPECT_EQ(call_rows.size(), 1U);
             if (!call_rows.empty()) {
-                EXPECT_EQ(call_rows.front().find("previous_value").value_->as<int>(), 10);
+                EXPECT_EQ(call_rows.front().at("previous_value").as<int>(), 10);
             }
             const auto& call_status_rows = call_status.value();
             EXPECT_EQ(call_status_rows.size(), 1U);
             if (!call_status_rows.empty()) {
-                EXPECT_EQ(call_status_rows.front().find("call_affected").value_->as<int>(), 1);
+                EXPECT_EQ(call_status_rows.front().at("call_affected").as<int>(), 1);
             }
             EXPECT_EQ(affected.value().affected_rows(), 1U);
             check_item(updated.value(), 1, 11);
@@ -271,17 +354,17 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
             const auto after = co_await db.query("SELECT CONNECTION_ID() AS session_id, v FROM pipeline_items WHERE id = 2");
             EXPECT_EQ(after.size(), 1U);
             if (!after.empty()) {
-                EXPECT_EQ(after.front().find("session_id").value_->as<std::uint64_t>(), session_id);
-                EXPECT_EQ(after.front().find("v").value_->as<int>(), 22);
+                EXPECT_EQ(after.front().at("session_id").as<std::uint64_t>(), session_id);
+                EXPECT_EQ(after.front().at("v").as<int>(), 22);
             }
             // Three executions of the same SELECT and one parameterized CALL.
             const auto status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
             EXPECT_EQ(status.size(), 2U);
             if (status.size() == 2) {
-                EXPECT_EQ(status[0].find("Variable_name").value_->value(), "Com_stmt_execute");
-                EXPECT_EQ(status[1].find("Variable_name").value_->value(), "Com_stmt_prepare");
-                EXPECT_EQ(status[0].find("Value").value_->as<unsigned int>(), 4U);
-                EXPECT_EQ(status[1].find("Value").value_->as<unsigned int>(), 2U);
+                EXPECT_EQ(status[0].at("Variable_name").raw_text(), "Com_stmt_execute");
+                EXPECT_EQ(status[1].at("Variable_name").raw_text(), "Com_stmt_prepare");
+                EXPECT_EQ(status[0].at("Value").as<unsigned int>(), 4U);
+                EXPECT_EQ(status[1].at("Value").as<unsigned int>(), 2U);
             }
             check_item(warm_rows, 1, 10);
         } catch (...) {
@@ -291,6 +374,43 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
         if (failure) {
             std::rethrow_exception(failure);
         }
+    });
+}
+
+TEST(Ruvia, db_mariadb_live_explicit_pipeline_reuses_only_prepared_no_parameter_statements) {
+    using namespace ruvia;
+    const auto live_config = mariadb_pipeline_test::live_config();
+    if (!live_config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+
+    decltype(auto) context_value = test::new_test_io_context();
+    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+    db_client client(attachment.loop(), *live_config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        constexpr std::string_view cached_sql = "SELECT -41 AS v, CONNECTION_ID() AS session_id";
+        constexpr std::string_view observed_sql = "SELECT -42 AS v, CONNECTION_ID() AS session_id";
+        (void)co_await db.query(cached_sql);
+        const auto warm = co_await db.query(cached_sql);
+        EXPECT_EQ(warm.front().at("v").type(), db_value_type::signed_value);
+        const auto session_id = warm.front().at("session_id").as<std::uint64_t>().value();
+        (void)co_await db.query(observed_sql);
+
+        const auto batch = co_await db.pipeline().query(observed_sql).query(cached_sql).query(observed_sql).flush();
+        [&batch, session_id] {
+            ASSERT_EQ(batch.size(), 3U);
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                SCOPED_TRACE(i);
+                ASSERT_TRUE(batch[i].has_rows());
+                const auto& rows = batch[i].rows();
+                ASSERT_EQ(rows.size(), 1U);
+                const auto row = rows.front();
+                EXPECT_EQ(row.at("session_id").as<std::uint64_t>(), session_id);
+                EXPECT_EQ(row.at("v").type(), i == 1U ? db_value_type::signed_value : db_value_type::string);
+                EXPECT_EQ(row.at("v").as<int>(), i == 1U ? -41 : -42);
+            }
+        }();
     });
 }
 
@@ -305,9 +425,9 @@ TEST(Ruvia, db_mariadb_live_prepared_call_drains_multiple_row_sets) {
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         const auto session = co_await db.query("SELECT CONNECTION_ID() AS session_id");
-        const auto session_id = session.front().find("session_id").value_->as<std::uint64_t>().value();
+        const auto session_id = session.front().at("session_id").as<std::uint64_t>().value();
         const std::string procedure = "pipeline_out_rows_" + std::to_string(session_id);
         (void)co_await db.execute("CREATE PROCEDURE " + procedure +
             "(IN item INT, OUT doubled INT) BEGIN "
@@ -338,8 +458,8 @@ TEST(Ruvia, db_mariadb_live_prepared_call_drains_multiple_row_sets) {
                     EXPECT_STREQ(error.what(), "SQL must not return more than one result set");
                 }
                 const auto after = co_await db.query("SELECT CONNECTION_ID() AS session_id, @doubled AS doubled");
-                EXPECT_EQ(after.front().find("session_id").value_->as<std::uint64_t>(), session_id);
-                EXPECT_EQ(after.front().find("doubled").value_->as<int>(), 2);
+                EXPECT_EQ(after.front().at("session_id").as<std::uint64_t>(), session_id);
+                EXPECT_EQ(after.front().at("doubled").as<int>(), 2);
             }
 
             // Reuse the same prepared CALL with only the OUT result this time.
@@ -348,7 +468,7 @@ TEST(Ruvia, db_mariadb_live_prepared_call_drains_multiple_row_sets) {
             EXPECT_TRUE(std::ranges::equal(out.column_names(), out_alias));
             EXPECT_EQ(out.size(), 1U);
             if (out.size() == 1) {
-                EXPECT_EQ(out.front().find("doubled").value_->as<int>(), -6);
+                EXPECT_EQ(out.front().at("doubled").as<int>(), -6);
             }
         } catch (...) {
             failure = std::current_exception();
@@ -370,7 +490,7 @@ TEST(Ruvia, db_mariadb_live_prepared_stream_preserves_columns_and_releases_waiti
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute("CREATE TEMPORARY TABLE cursor_items (id INT PRIMARY KEY, item_value INT NOT NULL)");
         (void)co_await db.execute("INSERT INTO cursor_items VALUES (1, 42)");
 
@@ -391,8 +511,8 @@ TEST(Ruvia, db_mariadb_live_prepared_stream_preserves_columns_and_releases_waiti
                             EXPECT_TRUE(row.has_value());
                             if (row) {
                                 EXPECT_TRUE(std::ranges::equal(row->column_names(), column_names));
-                                EXPECT_EQ(row->find("Item Value").value_->as<int>(), 42);
-                                EXPECT_EQ(row->find("item_id").value_->as<int>(), 1);
+                                EXPECT_EQ(row->at("Item Value").as<int>(), 42);
+                                EXPECT_EQ(row->at("item_id").as<int>(), 1);
                                 EXPECT_TRUE(stream.active());
                             }
                         }
@@ -424,7 +544,7 @@ TEST(Ruvia, db_mariadb_live_prepared_stream_preserves_columns_and_releases_waiti
                 const auto& rows = buffered.value();
                 EXPECT_EQ(rows.size(), 1U);
                 if (!rows.empty()) {
-                    EXPECT_EQ(rows.front().find("buffered_value").value_->as<int>(), 42);
+                    EXPECT_EQ(rows.front().at("buffered_value").as<int>(), 42);
                 }
             }
         }
@@ -441,7 +561,7 @@ TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute("CREATE TEMPORARY TABLE transaction_frames (id INT PRIMARY KEY, tag VARBINARY(8), payload BLOB) ENGINE=InnoDB");
         (void)co_await db.execute("INSERT INTO transaction_frames VALUES (1, X'6100FF', NULL), (2, NULL, X''), (3, X'', X'00806200')");
 
@@ -458,19 +578,17 @@ TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty
             field_values{std::string_view("\xff\0", 2), std::nullopt},
             original[2],
         };
-        const auto check_row = [](const db_row& row, int id, const field_values& expected, bool native) {
+        const auto check_row = [](const db_row& row, int id, const field_values& expected, bool /*native*/) {
             SCOPED_TRACE(id);
-            EXPECT_EQ(row.find("frame_id").value_->as<int>(), id);
+            EXPECT_EQ(row.at("frame_id").as<int>(), id);
             for (std::size_t i = 0; i < expected.size(); ++i) {
-                const auto& field = row[i + 1];
-                const auto raw = field.bytes();
+                const auto field = row[i + 1];
+                const auto raw = field.raw_bytes();
                 EXPECT_EQ(field.is_null(), !expected[i].has_value());
-                EXPECT_EQ(field.value(), expected[i]);
+                EXPECT_FALSE(field.raw_text().has_value());
                 if (expected[i]) {
+                    EXPECT_EQ(field.type(), db_value_type::bytes);
                     EXPECT_TRUE(raw && std::ranges::equal(*raw, as_bytes(*expected[i])));
-                    if (native) {
-                        EXPECT_EQ(field.type(), db_value_type::bytes);
-                    }
                 } else {
                     EXPECT_FALSE(raw);
                 }
@@ -485,17 +603,21 @@ TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty
         };
 
         const auto text = co_await db.query(text_select);
-        auto tx = co_await db.begin_transaction();
-        const auto initial = co_await tx.query(select, 1);
-        const auto empty = co_await tx.query(select, 4);
-        EXPECT_TRUE(empty.empty());
-        EXPECT_TRUE(std::ranges::equal(empty.column_names(), names));
-        EXPECT_EQ((co_await tx.execute("UPDATE transaction_frames SET tag = X'FF00', payload = NULL WHERE id = 2")).affected_rows(), 1U);
-        const auto updated = co_await tx.query(select, 2);
-        co_await tx.rollback();
+        std::optional<db_rows> initial;
+        std::optional<db_rows> empty;
+        std::optional<db_rows> updated;
+        co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
+            initial.emplace(co_await tx.query(select, 1));
+            empty.emplace(co_await tx.query(select, 4));
+            EXPECT_TRUE(empty->empty());
+            EXPECT_TRUE(std::ranges::equal(empty->column_names(), names));
+            EXPECT_EQ((co_await tx.execute("UPDATE transaction_frames SET tag = X'FF00', payload = NULL WHERE id = 2")).affected_rows(), 1U);
+            updated.emplace(co_await tx.query(select, 2));
+            co_await tx.rollback();
+        });
 
         const auto read_stream = [&](task<db_stream_result> query, bool native) -> task<void> {
-            std::array<std::array<std::optional<std::string>, 2>, original.size()> copied{};
+            std::array<std::array<std::optional<ruvia::bytes>, 2>, original.size()> copied{};
             {
                 auto stream = co_await std::move(query);
                 EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -507,7 +629,7 @@ TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty
                     }
                     check_row(*row, static_cast<int>(i) + 1, original[i], native);
                     // Stream rows borrow storage until the next read; keep only owning copies.
-                    copied[i] = {row->find("tag").value_->as<std::string>(), row->find("payload").value_->as<std::string>()};
+                    copied[i] = {row->at("tag").as<ruvia::bytes>(), row->at("payload").as<ruvia::bytes>()};
                 }
                 if (stream.active()) {
                     EXPECT_FALSE(co_await stream.read());
@@ -515,7 +637,12 @@ TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty
             }
             for (std::size_t i = 0; i < original.size(); ++i) {
                 SCOPED_TRACE(i);
-                EXPECT_TRUE(std::ranges::equal(copied[i], original[i]));
+                for (std::size_t j = 0; j < 2; ++j) {
+                    EXPECT_EQ(copied[i][j].has_value(), original[i][j].has_value());
+                    if (copied[i][j] && original[i][j]) {
+                        EXPECT_TRUE(std::ranges::equal(copied[i][j]->view(), as_bytes(*original[i][j])));
+                    }
+                }
             }
         };
         co_await read_stream(db.query_stream(text_select), false);
@@ -523,10 +650,10 @@ TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty
         check_rows(co_await db.query(select, 1), 1, original, true);
 
         check_rows(text, 1, original, false);
-        check_rows(initial, 1, original, true);
-        EXPECT_TRUE(empty.empty());
-        EXPECT_TRUE(std::ranges::equal(empty.column_names(), names));
-        check_rows(updated, 2, staged, true);
+        check_rows(*initial, 1, original, true);
+        EXPECT_TRUE(empty->empty());
+        EXPECT_TRUE(std::ranges::equal(empty->column_names(), names));
+        check_rows(*updated, 2, staged, true);
     });
 }
 
@@ -540,7 +667,7 @@ TEST(Ruvia, db_mariadb_live_narrow_integer_bounds_match_text_and_native_results)
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE narrow_integers (id INT PRIMARY KEY, "
             "s8 TINYINT, u8 TINYINT UNSIGNED, s16 SMALLINT, u16 SMALLINT UNSIGNED, "
@@ -565,19 +692,19 @@ TEST(Ruvia, db_mariadb_live_narrow_integer_bounds_match_text_and_native_results)
                 EXPECT_EQ(row[column].as<std::int64_t>(), expected[column]);
                 EXPECT_EQ(row[column].as<std::string>(), std::to_string(expected[column]));
             }
-            EXPECT_EQ(row.find("s8").value_->as<std::int8_t>(), expected[0]);
-            EXPECT_EQ(row.find("u8").value_->as<std::uint8_t>(), expected[1]);
-            EXPECT_EQ(row.find("s16").value_->as<std::int16_t>(), expected[2]);
-            EXPECT_EQ(row.find("u16").value_->as<std::uint16_t>(), expected[3]);
-            EXPECT_EQ(row.find("s32").value_->as<std::int32_t>(), expected[6]);
-            EXPECT_EQ(row.find("u32").value_->as<std::uint32_t>(), expected[7]);
-            EXPECT_THROW((void)row.find("s24").value_->as<std::int16_t>(), conversion_error);
+            EXPECT_EQ(row.at("s8").as<std::int8_t>(), expected[0]);
+            EXPECT_EQ(row.at("u8").as<std::uint8_t>(), expected[1]);
+            EXPECT_EQ(row.at("s16").as<std::int16_t>(), expected[2]);
+            EXPECT_EQ(row.at("u16").as<std::uint16_t>(), expected[3]);
+            EXPECT_EQ(row.at("s32").as<std::int32_t>(), expected[6]);
+            EXPECT_EQ(row.at("u32").as<std::uint32_t>(), expected[7]);
+            EXPECT_THROW((void)row.at("s24").as<std::int16_t>(), conversion_error);
             if (index == 0) {
-                EXPECT_THROW((void)row.find("s8").value_->as<std::uint8_t>(), conversion_error);
-                EXPECT_THROW((void)row.find("u8").value_->as<std::int8_t>(), conversion_error);
-                EXPECT_THROW((void)row.find("u16").value_->as<std::int16_t>(), conversion_error);
-                EXPECT_THROW((void)row.find("u24").value_->as<std::uint16_t>(), conversion_error);
-                EXPECT_THROW((void)row.find("u32").value_->as<std::int32_t>(), conversion_error);
+                EXPECT_THROW((void)row.at("s8").as<std::uint8_t>(), conversion_error);
+                EXPECT_THROW((void)row.at("u8").as<std::int8_t>(), conversion_error);
+                EXPECT_THROW((void)row.at("u16").as<std::int16_t>(), conversion_error);
+                EXPECT_THROW((void)row.at("u24").as<std::uint16_t>(), conversion_error);
+                EXPECT_THROW((void)row.at("u32").as<std::int32_t>(), conversion_error);
             }
         };
         const auto check_buffered = [&](const db_rows& rows, bool native) {
@@ -616,7 +743,7 @@ TEST(Ruvia, db_mariadb_live_case_integer_aliases_preserve_exact_values_in_all_re
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         constexpr std::string_view native_select =
             "SELECT CAST(CASE sample WHEN 1 THEN -9223372036854775808 WHEN 3 THEN 9007199254740993 END AS SIGNED) AS `Signed Choice`, "
             "CAST(CASE sample WHEN 1 THEN 18446744073709551615 WHEN 2 THEN 9223372036854775809 END AS UNSIGNED) AS `Unsigned Choice` "
@@ -637,8 +764,8 @@ TEST(Ruvia, db_mariadb_live_case_integer_aliases_preserve_exact_values_in_all_re
         const auto check_row = [](const db_row& row, std::size_t index, bool native) -> void {
             SCOPED_TRACE(index);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            const auto& signed_field = *row.find(names[0]).value_;
-            const auto& unsigned_field = *row.find(names[1]).value_;
+            const auto signed_field = row.at(names[0]);
+            const auto unsigned_field = row.at(names[1]);
             const auto& values = expected[index];
             const auto signed_type = native ? db_value_type::signed_value : db_value_type::string;
             const auto unsigned_type = native ? db_value_type::unsigned_value : db_value_type::string;
@@ -646,8 +773,8 @@ TEST(Ruvia, db_mariadb_live_case_integer_aliases_preserve_exact_values_in_all_re
             EXPECT_EQ(unsigned_field.type(), values.unsigned_value_ ? unsigned_type : db_value_type::null);
             EXPECT_EQ(signed_field.as<std::int64_t>(), values.signed_value_);
             EXPECT_EQ(unsigned_field.as<std::uint64_t>(), values.unsigned_value_);
-            EXPECT_EQ(signed_field.value(), values.signed_text_);
-            EXPECT_EQ(unsigned_field.value(), values.unsigned_text_);
+            EXPECT_EQ(signed_field.as<std::string>(), values.signed_text_);
+            EXPECT_EQ(unsigned_field.as<std::string>(), values.unsigned_text_);
         };
         const auto check_buffered = [&check_row](const db_rows& rows, bool native) -> void {
             SCOPED_TRACE(native ? "buffered prepared" : "buffered text");
@@ -688,7 +815,7 @@ TEST(Ruvia, db_mariadb_live_year_metadata_matches_text_and_native_results) {
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute("CREATE TEMPORARY TABLE model_years (id INT PRIMARY KEY, model_year YEAR)");
         (void)co_await db.execute("INSERT INTO model_years VALUES (1, 0), (2, 1901), (3, 2155), (4, NULL)");
 
@@ -704,12 +831,12 @@ TEST(Ruvia, db_mariadb_live_year_metadata_matches_text_and_native_results) {
         const auto check_row = [&](const db_row& row, std::size_t index, bool native) {
             SCOPED_TRACE(index);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            const auto& stored = *row.find("stored_year").value_;
-            const auto& selected = *row.find("selected_year").value_;
+            const auto stored = row.at("stored_year");
+            const auto selected = row.at("selected_year");
             EXPECT_EQ(stored.type(), years[index] ? db_value_type::string : db_value_type::null);
             EXPECT_EQ(selected.type(), years[index] ? (native ? db_value_type::unsigned_value : db_value_type::string) : db_value_type::null);
-            EXPECT_EQ(stored.value(), padded[index]);
-            EXPECT_EQ(selected.value(), unpadded[index]);
+            EXPECT_EQ(stored.raw_text(), padded[index]);
+            EXPECT_EQ(selected.as<std::string>(), unpadded[index]);
             EXPECT_EQ(stored.as<std::uint16_t>(), years[index]);
             EXPECT_EQ(selected.as<std::uint16_t>(), years[index]);
         };
@@ -746,7 +873,7 @@ TEST(Ruvia, db_mariadb_live_fixed_width_values_match_text_and_native_results) {
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute("CREATE TEMPORARY TABLE fixed_values (id INT PRIMARY KEY, label CHAR(4) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, token BINARY(5))");
         (void)co_await db.execute("INSERT INTO fixed_values VALUES (1, ' a ', X'410020'), (2, ' ', X''), (3, NULL, NULL)");
 
@@ -758,16 +885,16 @@ TEST(Ruvia, db_mariadb_live_fixed_width_values_match_text_and_native_results) {
         constexpr std::array<std::optional<std::string_view>, 3> trimmed{" a", "", std::nullopt};
         constexpr std::array<std::optional<std::string_view>, 3> padded{" a  ", "    ", std::nullopt};
         constexpr std::array<std::optional<std::string_view>, 3> tokens{std::string_view("A\0 \0\0", 5), std::string_view("\0\0\0\0\0", 5), std::nullopt};
-        const auto check_row = [&](const db_row& row, std::size_t index, bool pad, bool native) {
+        const auto check_row = [&](const db_row& row, std::size_t index, bool pad, bool /*native*/) {
             SCOPED_TRACE(index);
-            const auto& label = *row.find("label").value_;
-            const auto& token = *row.find("token").value_;
+            const auto label = row.at("label");
+            const auto token = row.at("token");
             const auto expected_label = (pad ? padded : trimmed)[index];
             EXPECT_EQ(label.type(), expected_label ? db_value_type::string : db_value_type::null);
-            EXPECT_EQ(label.value(), expected_label);
-            EXPECT_EQ(token.type(), tokens[index] ? (native ? db_value_type::bytes : db_value_type::string) : db_value_type::null);
-            EXPECT_EQ(token.value(), tokens[index]);
-            const auto raw = token.bytes();
+            EXPECT_EQ(label.raw_text(), expected_label);
+            EXPECT_EQ(token.type(), tokens[index] ? db_value_type::bytes : db_value_type::null);
+            EXPECT_FALSE(token.raw_text().has_value());
+            const auto raw = token.raw_bytes();
             if (tokens[index]) {
                 EXPECT_TRUE(raw && std::ranges::equal(*raw, as_bytes(*tokens[index])));
             } else {
@@ -812,7 +939,7 @@ TEST(Ruvia, db_mariadb_live_enum_and_set_match_text_and_prepared_stream_results)
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE enum_set_values ("
             "id INT PRIMARY KEY, state ENUM('ready', '', 'draft'), tags SET('zulu', 'alpha', 'mike')) "
@@ -830,10 +957,10 @@ TEST(Ruvia, db_mariadb_live_enum_and_set_match_text_and_prepared_stream_results)
             SCOPED_TRACE(index);
             for (std::size_t column = 0; column < names.size(); ++column) {
                 SCOPED_TRACE(names[column]);
-                const auto& field = *row.find(names[column]).value_;
+                const auto field = row.at(names[column]);
                 const auto value = expected[index][column];
                 EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
-                EXPECT_EQ(field.value(), value);
+                EXPECT_EQ(field.raw_text(), value);
             }
         };
         const auto check_buffered = [&](const db_rows& rows) {
@@ -877,7 +1004,7 @@ TEST(Ruvia, db_mariadb_live_session_time_zone_preserves_timestamp_instant_and_da
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = seconds(5)});
         constexpr std::string_view set_utc = "SET SESSION time_zone = '+00:00'";
         (void)co_await db.execute(set_utc);
         (void)co_await db.execute(
@@ -904,31 +1031,40 @@ TEST(Ruvia, db_mariadb_live_session_time_zone_preserves_timestamp_instant_and_da
         for (const auto& zone : zones) {
             SCOPED_TRACE(zone.set_zone_);
             (void)co_await db.execute(zone.set_zone_);
-            const auto check_row = [&](const db_row& row) {
-                const auto& timestamp = *row.find("ts").value_;
-                const auto& datetime = *row.find("dt").value_;
-                EXPECT_EQ(timestamp.value(), row.find("ts_text").value_->value());
-                EXPECT_EQ(datetime.value(), row.find("dt_text").value_->value());
-                EXPECT_EQ(timestamp.value(), zone.timestamp_text_);
-                EXPECT_EQ(datetime.value(), wall_text);
+            const auto check_row = [&](const db_row& row, bool native) {
+                const auto timestamp = row.at("ts");
+                const auto datetime = row.at("dt");
+                EXPECT_EQ(row.at("ts_text").raw_text(), zone.timestamp_text_);
+                EXPECT_EQ(row.at("dt_text").raw_text(), wall_text);
+                if (native) {
+                    EXPECT_EQ(timestamp.type(), db_value_type::utc_microseconds);
+                    EXPECT_EQ(datetime.type(), db_value_type::utc_microseconds);
+                    EXPECT_FALSE(timestamp.raw_text().has_value());
+                    EXPECT_FALSE(datetime.raw_text().has_value());
+                } else {
+                    EXPECT_EQ(timestamp.type(), db_value_type::string);
+                    EXPECT_EQ(datetime.type(), db_value_type::string);
+                    EXPECT_EQ(timestamp.raw_text(), zone.timestamp_text_);
+                    EXPECT_EQ(datetime.raw_text(), wall_text);
+                }
                 // Neither wire representation carries an offset. as<utc_seconds>()
                 // interprets the displayed wall time as UTC, not the stored instant.
                 EXPECT_EQ(timestamp.as<ruvia::utc_seconds>(), stored + zone.offset_);
                 EXPECT_EQ(datetime.as<ruvia::utc_seconds>(), stored);
-                EXPECT_EQ(row.find("ts_epoch").value_->as<std::int64_t>(), stored.time_since_epoch().count());
-                EXPECT_EQ(row.find("dt_epoch").value_->as<std::int64_t>(), (stored - zone.offset_).time_since_epoch().count());
+                EXPECT_EQ(row.at("ts_epoch").as<std::int64_t>(), stored.time_since_epoch().count());
+                EXPECT_EQ(row.at("dt_epoch").as<std::int64_t>(), (stored - zone.offset_).time_since_epoch().count());
             };
-            const auto check_buffered = [&](const db_rows& rows) {
+            const auto check_buffered = [&](const db_rows& rows, bool native) {
                 ASSERT_EQ(rows.size(), 1U);
-                check_row(rows.front());
+                check_row(rows.front(), native);
             };
             {
                 SCOPED_TRACE("buffered text");
-                check_buffered(co_await db.query(text_select));
+                check_buffered(co_await db.query(text_select), false);
             }
             {
                 SCOPED_TRACE("buffered prepared");
-                check_buffered(co_await db.query(prepared_select, 1));
+                check_buffered(co_await db.query(prepared_select, 1), true);
             }
             for (const bool prepared : {false, true}) {
                 SCOPED_TRACE(prepared ? "streamed prepared" : "streamed text");
@@ -938,7 +1074,7 @@ TEST(Ruvia, db_mariadb_live_session_time_zone_preserves_timestamp_instant_and_da
                     ADD_FAILURE() << "Expected the session's temporal values";
                     co_return;
                 }
-                check_row(*row);
+                check_row(*row, prepared);
                 EXPECT_FALSE(co_await stream.read());
             }
         }
@@ -957,7 +1093,7 @@ TEST(Ruvia, db_mariadb_live_timestamp_zero_precision_truncates_fraction_in_all_r
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = seconds(5)});
         // Select truncation explicitly by leaving TIME_ROUND_FRACTIONAL out.
         (void)co_await db.execute("SET SESSION sql_mode = 'STRICT_TRANS_TABLES'");
         (void)co_await db.execute("CREATE TEMPORARY TABLE second_precision (id INT PRIMARY KEY, recorded TIMESTAMP(0) NOT NULL)");
@@ -966,23 +1102,29 @@ TEST(Ruvia, db_mariadb_live_timestamp_zero_precision_truncates_fraction_in_all_r
         constexpr std::string_view text_select = "SELECT recorded FROM second_precision WHERE id = 1";
         constexpr std::string_view native_select = "SELECT recorded FROM second_precision WHERE id = ?";
         constexpr auto stored = sys_days{year{2024} / April / 18} + hours(12) + minutes(34) + seconds(59);
-        const auto check_row = [&](const db_row& row) {
-            const auto& field = *row.find("recorded").value_;
-            EXPECT_EQ(field.type(), db_value_type::string);
-            EXPECT_EQ(field.value(), "2024-04-18 12:34:59");
+        const auto check_row = [&](const db_row& row, bool native) {
+            const auto field = row.at("recorded");
+            if (native) {
+                EXPECT_EQ(field.type(), db_value_type::utc_microseconds);
+                EXPECT_FALSE(field.raw_text().has_value());
+                EXPECT_EQ(field.as<std::string>(), "2024-04-18T12:34:59Z");
+            } else {
+                EXPECT_EQ(field.type(), db_value_type::string);
+                EXPECT_EQ(field.raw_text(), "2024-04-18 12:34:59");
+            }
             EXPECT_EQ(field.as<ruvia::utc_seconds>(), stored);
         };
-        const auto check_buffered = [&](const db_rows& rows) {
+        const auto check_buffered = [&](const db_rows& rows, bool native) {
             ASSERT_EQ(rows.size(), 1U);
-            check_row(rows.front());
+            check_row(rows.front(), native);
         };
         {
             SCOPED_TRACE("buffered text");
-            check_buffered(co_await db.query(text_select));
+            check_buffered(co_await db.query(text_select), false);
         }
         {
             SCOPED_TRACE("buffered prepared");
-            check_buffered(co_await db.query(native_select, 1));
+            check_buffered(co_await db.query(native_select, 1), true);
         }
         for (const bool prepared : {false, true}) {
             SCOPED_TRACE(prepared ? "streamed prepared" : "streamed text");
@@ -990,7 +1132,7 @@ TEST(Ruvia, db_mariadb_live_timestamp_zero_precision_truncates_fraction_in_all_r
             const auto row = co_await stream.read();
             EXPECT_TRUE(row);
             if (row) {
-                check_row(*row);
+                check_row(*row, prepared);
             }
             EXPECT_FALSE(co_await stream.read());
         }
@@ -1008,7 +1150,7 @@ TEST(Ruvia, db_mariadb_live_nullable_date_and_time_aliases_keep_native_result_me
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = seconds(5)});
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE temporal_aliases (id INT PRIMARY KEY, finished_at DATETIME, measured TIME(2), estimated TIME(4))");
         (void)co_await db.execute(
@@ -1036,14 +1178,14 @@ TEST(Ruvia, db_mariadb_live_nullable_date_and_time_aliases_keep_native_result_me
         }};
         const auto check_row = [](const db_row& row, std::size_t index, bool native) -> void {
             SCOPED_TRACE(index);
-            const auto& date = *row.find(names[0]).value_;
-            const auto& elapsed = *row.find(names[1]).value_;
-            const auto& day_number = *row.find(names[2]).value_;
+            const auto date = row.at(names[0]);
+            const auto elapsed = row.at(names[1]);
+            const auto day_number = row.at(names[2]);
             const auto& values = expected[index];
-            EXPECT_EQ(date.type(), values.date_ ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(date.type(), values.date_ ? (native ? db_value_type::civil_date : db_value_type::string) : db_value_type::null);
             EXPECT_EQ(date.as<civil_date>(), values.date_);
             EXPECT_EQ(elapsed.type(), values.elapsed_ ? db_value_type::string : db_value_type::null);
-            EXPECT_EQ(elapsed.value(), values.elapsed_);
+            EXPECT_EQ(elapsed.raw_text(), values.elapsed_);
             const auto day_type = native ? db_value_type::signed_value : db_value_type::string;
             EXPECT_EQ(day_number.type(), values.date_ ? day_type : db_value_type::null);
             const auto expected_day = values.date_ ? std::optional(static_cast<unsigned>(values.date_->day())) : std::nullopt;
@@ -1087,7 +1229,7 @@ TEST(Ruvia, db_mariadb_live_decimal_scale_and_padding_match_buffered_and_prepare
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE decimal_values ("
             "id INT PRIMARY KEY, balance DECIMAL(65,30), charge DECIMAL(8,3) UNSIGNED ZEROFILL)");
@@ -1111,10 +1253,16 @@ TEST(Ruvia, db_mariadb_live_decimal_scale_and_padding_match_buffered_and_prepare
             SCOPED_TRACE(index);
             for (std::size_t column = 0; column < names.size(); ++column) {
                 SCOPED_TRACE(names[column]);
-                const auto& field = *row.find(names[column]).value_;
+                const auto field = row.at(names[column]);
                 const auto value = expected[index][column];
-                EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
-                EXPECT_EQ(field.value(), value);
+                if (column == 2) {
+                    EXPECT_EQ(field.type(), value ? db_value_type::decimal : db_value_type::null);
+                    EXPECT_FALSE(field.raw_text().has_value());
+                    EXPECT_EQ(field.as<std::string>(), value);
+                } else {
+                    EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
+                    EXPECT_EQ(field.raw_text(), value);
+                }
             }
         };
         const auto check_buffered = [&](const db_rows& rows) {
@@ -1157,7 +1305,7 @@ TEST(Ruvia, db_mariadb_live_nullable_decimal_sign_keeps_its_alias_and_integer_ty
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE decimal_sign_samples (id INT PRIMARY KEY, amount DECIMAL(6,3))");
         (void)co_await db.execute(
@@ -1181,14 +1329,15 @@ TEST(Ruvia, db_mariadb_live_nullable_decimal_sign_keeps_its_alias_and_integer_ty
         const auto check_row = [](const db_row& row, std::size_t index, bool native) -> void {
             SCOPED_TRACE(index);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            const auto& sign = *row.find(names[0]).value_;
-            const auto& amount = *row.find(names[1]).value_;
+            const auto sign = row.at(names[0]);
+            const auto amount = row.at(names[1]);
             const auto& values = expected[index];
             const auto sign_type = native ? db_value_type::signed_value : db_value_type::string;
             EXPECT_EQ(sign.type(), values.sign_ ? sign_type : db_value_type::null);
             EXPECT_EQ(sign.as<std::int64_t>(), values.sign_);
-            EXPECT_EQ(amount.type(), values.amount_ ? db_value_type::string : db_value_type::null);
-            EXPECT_EQ(amount.value(), values.amount_);
+            EXPECT_EQ(amount.type(), values.amount_ ? db_value_type::decimal : db_value_type::null);
+            EXPECT_FALSE(amount.raw_text().has_value());
+            EXPECT_EQ(amount.as<std::string>(), values.amount_);
         };
         const auto check_buffered = [&check_row](const db_rows& rows, bool native) -> void {
             SCOPED_TRACE(native ? "buffered prepared" : "buffered text");
@@ -1229,7 +1378,7 @@ TEST(Ruvia, db_mariadb_live_native_modulo_preserves_decimal_scale_integer_type_a
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE modulo_samples (id INT PRIMARY KEY, amount DECIMAL(6,3), units INT)");
         (void)co_await db.execute(
@@ -1253,11 +1402,12 @@ TEST(Ruvia, db_mariadb_live_native_modulo_preserves_decimal_scale_integer_type_a
         const auto check_row = [](const db_row& row, std::size_t index) {
             SCOPED_TRACE(index);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            const auto& decimal = *row.find(names[0]).value_;
-            const auto& integer = *row.find(names[1]).value_;
+            const auto decimal_field = row.at(names[0]);
+            const auto integer = row.at(names[1]);
             const auto& values = expected[index];
-            EXPECT_EQ(decimal.type(), values.decimal_ ? db_value_type::string : db_value_type::null);
-            EXPECT_EQ(decimal.value(), values.decimal_);
+            EXPECT_EQ(decimal_field.type(), values.decimal_ ? db_value_type::decimal : db_value_type::null);
+            EXPECT_FALSE(decimal_field.raw_text().has_value());
+            EXPECT_EQ(decimal_field.as<std::string>(), values.decimal_);
             EXPECT_EQ(integer.type(), values.integer_ ? db_value_type::signed_value : db_value_type::null);
             EXPECT_EQ(integer.as<std::int64_t>(), values.integer_);
         };
@@ -1296,7 +1446,7 @@ TEST(Ruvia, db_mariadb_live_native_nullif_preserves_first_decimal_scale_and_null
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE nullif_samples (id INT PRIMARY KEY, amount DECIMAL(8,3), cutoff DECIMAL(8,4))");
         (void)co_await db.execute(
@@ -1315,10 +1465,11 @@ TEST(Ruvia, db_mariadb_live_native_nullif_preserves_first_decimal_scale_and_null
         const auto check_row = [](const db_row& row, std::size_t index) {
             SCOPED_TRACE(index);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            const auto& field = *row.find(names[0]).value_;
+            const auto field = row.at(names[0]);
             const auto value = expected[index];
-            EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
-            EXPECT_EQ(field.value(), value);
+            EXPECT_EQ(field.type(), value ? db_value_type::decimal : db_value_type::null);
+            EXPECT_FALSE(field.raw_text().has_value());
+            EXPECT_EQ(field.as<std::string>(), value);
         };
 
         {
@@ -1355,7 +1506,7 @@ TEST(Ruvia, db_mariadb_live_utf8_expression_aliases_keep_exact_names_and_positio
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute("SET NAMES utf8mb4");
 
         constexpr std::string_view text_select =
@@ -1370,10 +1521,10 @@ TEST(Ruvia, db_mariadb_live_utf8_expression_aliases_keep_exact_names_and_positio
             for (std::size_t i = 0; i < names.size(); ++i) {
                 SCOPED_TRACE(names[i]);
                 EXPECT_EQ(row[i].type(), db_value_type::string);
-                EXPECT_EQ(row[i].value(), values[i]);
+                EXPECT_EQ(row[i].raw_text(), values[i]);
                 const auto lookup = row.find(names[i]);
                 EXPECT_EQ(lookup.status_, unique_lookup_status::found);
-                EXPECT_EQ(lookup.value_, &row[i]);
+                EXPECT_EQ(lookup.value_.raw_text(), row[i].raw_text());
             }
             EXPECT_EQ(row.find("ÉTIQUETTE").status_, unique_lookup_status::absent);
         };
@@ -1412,7 +1563,7 @@ TEST(Ruvia, db_mariadb_live_sql_prepare_replacement_refreshes_execute_aliases) {
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         constexpr std::string_view run = "EXECUTE projected_value USING @input_value";
         (void)co_await db.execute("SET @input_value = 41");
         (void)co_await db.execute("PREPARE projected_value FROM 'SELECT CAST(? AS SIGNED) AS original'");
@@ -1421,7 +1572,7 @@ TEST(Ruvia, db_mariadb_live_sql_prepare_replacement_refreshes_execute_aliases) {
             constexpr std::array<std::string_view, 1> names{"original"};
             EXPECT_TRUE(std::ranges::equal(initial.column_names(), names));
             ASSERT_EQ(initial.size(), 1U);
-            EXPECT_EQ(initial.front().find("original").value_->as<int>(), 41);
+            EXPECT_EQ(initial.front().at("original").as<int>(), 41);
         };
         check_initial();
 
@@ -1431,8 +1582,8 @@ TEST(Ruvia, db_mariadb_live_sql_prepare_replacement_refreshes_execute_aliases) {
             "PREPARE projected_value FROM 'SELECT CAST(? AS SIGNED) + 1 AS updated, NULL AS detail'");
         constexpr std::array<std::string_view, 2> names{"updated", "detail"};
         const auto check_updated = [](const db_row& row) {
-            EXPECT_EQ(row.find("updated").value_->as<int>(), 42);
-            EXPECT_EQ(row.find("detail").value_->type(), db_value_type::null);
+            EXPECT_EQ(row.at("updated").as<int>(), 42);
+            EXPECT_EQ(row.at("detail").type(), db_value_type::null);
             EXPECT_EQ(row.find("original").status_, unique_lookup_status::absent);
         };
         const auto updated = co_await db.query(run);
@@ -1465,7 +1616,7 @@ TEST(Ruvia, db_mariadb_live_prepared_aggregates_keep_metadata_and_types_across_c
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), *live_config);
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
-        const auto db = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE transaction_totals (bucket INT NOT NULL, amount DECIMAL(28,8), reading DOUBLE) ENGINE=InnoDB");
         constexpr std::string_view select =
@@ -1481,37 +1632,41 @@ TEST(Ruvia, db_mariadb_live_prepared_aggregates_keep_metadata_and_types_across_c
             ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
             ASSERT_EQ(rows.size(), 1U);
             const auto& row = rows.front();
-            EXPECT_EQ(row.find("Entry Count").value_->type(), db_value_type::unsigned_value);
-            EXPECT_EQ(row.find("Entry Count").value_->as<std::uint64_t>(), exact ? 2U : 0U);
-            EXPECT_EQ(row.find("exact_total").value_->type(), exact ? db_value_type::string : db_value_type::null);
-            EXPECT_EQ(row.find("exact_total").value_->value(), exact);
-            EXPECT_EQ(row.find("measured_total").value_->type(), measured ? db_value_type::double_ : db_value_type::null);
-            EXPECT_EQ(row.find("measured_total").value_->as<double>(), measured);
+            EXPECT_EQ(row.at("Entry Count").type(), db_value_type::unsigned_value);
+            EXPECT_EQ(row.at("Entry Count").as<std::uint64_t>(), exact ? 2U : 0U);
+            EXPECT_EQ(row.at("exact_total").type(), exact ? db_value_type::decimal : db_value_type::null);
+            EXPECT_FALSE(row.at("exact_total").raw_text().has_value());
+            EXPECT_EQ(row.at("exact_total").as<std::string>(), exact);
+            EXPECT_EQ(row.at("measured_total").type(), measured ? db_value_type::double_ : db_value_type::null);
+            EXPECT_EQ(row.at("measured_total").as<double>(), measured);
         };
 
         const auto before_insert = co_await db.query(select, 17);
         check_empty(before_insert);
-        auto insert = co_await db.begin_transaction();
-        EXPECT_EQ((co_await insert.execute(
-                       "INSERT INTO transaction_totals VALUES (?, 12345678901234567890.12345678, 1.125), (?, -0.00000009, -0.25)", 17, 17))
-                      .affected_rows(),
-            2U);
-        const auto inserted = co_await insert.query(select, 17);
-        check_total(inserted, total, 0.875);
-        co_await insert.commit();
+        std::optional<db_rows> inserted;
+        co_await db.in_transaction([&](db_transaction& insert) -> task<void> {
+            EXPECT_EQ((co_await insert.execute(
+                           "INSERT INTO transaction_totals VALUES (?, 12345678901234567890.12345678, 1.125), (?, -0.00000009, -0.25)", 17, 17))
+                          .affected_rows(),
+                2U);
+            inserted.emplace(co_await insert.query(select, 17));
+            check_total(*inserted, total, 0.875);
+            co_await insert.commit();
+        });
         check_total(co_await db.query(select, 17), total, 0.875);
 
         // An existing group with only NULL measures is not an empty result.
-        auto discard = co_await db.begin_transaction();
-        EXPECT_EQ((co_await discard.execute("UPDATE transaction_totals SET amount = NULL, reading = NULL WHERE bucket = ?", 17)).affected_rows(), 2U);
-        check_total(co_await discard.query(select, 17), std::nullopt, std::nullopt);
-        EXPECT_EQ((co_await discard.execute("DELETE FROM transaction_totals WHERE bucket = ?", 17)).affected_rows(), 2U);
-        check_empty(co_await discard.query(select, 17));
-        co_await discard.rollback();
+        co_await db.in_transaction([&](db_transaction& discard) -> task<void> {
+            EXPECT_EQ((co_await discard.execute("UPDATE transaction_totals SET amount = NULL, reading = NULL WHERE bucket = ?", 17)).affected_rows(), 2U);
+            check_total(co_await discard.query(select, 17), std::nullopt, std::nullopt);
+            EXPECT_EQ((co_await discard.execute("DELETE FROM transaction_totals WHERE bucket = ?", 17)).affected_rows(), 2U);
+            check_empty(co_await discard.query(select, 17));
+            co_await discard.rollback();
+        });
 
         check_total(co_await db.query(select, 17), total, 0.875);
         check_empty(before_insert);
-        check_total(inserted, total, 0.875);
+        check_total(*inserted, total, 0.875);
     });
 }
 
@@ -1529,7 +1684,7 @@ TEST(Ruvia, db_mariadb_stream_completion_preserves_result_boundaries_and_pipelin
             db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
             std::array<pipeline_test::outcome, 2> outcomes;
             test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-                const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+                const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
                 const auto kept = co_await executor.query("SELECT v FROM retained");
                 auto stream = co_await executor.query_stream("CALL streamed_rows()");
                 const auto names = stream.column_names();
@@ -1540,7 +1695,7 @@ TEST(Ruvia, db_mariadb_stream_completion_preserves_result_boundaries_and_pipelin
                 } else {
                     std::vector<std::string> values{};
                     while (auto row = co_await stream.read()) {
-                        values.emplace_back(row->find("v").value_->as<std::string_view>().value_or(""));
+                        values.emplace_back(row->at("v").as<std::string_view>().value_or(""));
                     }
                     EXPECT_TRUE((values == (empty ? std::vector<std::string>() : std::vector<std::string>({std::string("first"), std::string("second")}))));
                 }
@@ -1553,8 +1708,8 @@ TEST(Ruvia, db_mariadb_stream_completion_preserves_result_boundaries_and_pipelin
                 statements.spawn(pipeline_test::query(executor, "SELECT v FROM after_b", outcomes[1]));
                 co_await statements.join();
                 EXPECT_EQ(kept.size(), std::size_t{2});
-                EXPECT_TRUE(kept[0].find("v").value_->as<std::string_view>() == "kept");
-                EXPECT_TRUE(kept[1].find("v").value_->as<std::string_view>() == "also kept");
+                EXPECT_TRUE(kept[0].at("v").as<std::string_view>() == "kept");
+                EXPECT_TRUE(kept[1].at("v").as<std::string_view>() == "also kept");
             });
             EXPECT_TRUE(outcomes[0].value_ == "after a");
             EXPECT_TRUE(outcomes[1].value_ == "after b");
@@ -1580,12 +1735,12 @@ TEST(Ruvia, db_mariadb_stream_eof_and_procedure_status_share_one_read_deadline) 
     bool completed = false;
     bool completed_before_status = false;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         auto stream = co_await executor.with_options({.timeout_ = std::chrono::milliseconds(200)}).query_stream("CALL delayed_status()");
         const auto first = co_await stream.read();
         EXPECT_TRUE(first.has_value());
         if (first) {
-            EXPECT_TRUE(first->find("v").value_->as<std::string_view>() == "first");
+            EXPECT_TRUE(first->at("v").as<std::string_view>() == "first");
         }
         task_scope reading(connected.worker());
         reading.spawn(mariadb_pipeline_test::finish_stream(stream, false, result, completed));
@@ -1623,12 +1778,12 @@ TEST(Ruvia, db_mariadb_explicit_stream_close_has_its_own_operation_deadline) {
     bool completed = false;
     bool completed_before_status = true;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         auto stream = co_await executor.with_options({.timeout_ = std::chrono::milliseconds(200)}).query_stream("CALL close_after_idle()");
         const auto first = co_await stream.read();
         EXPECT_TRUE(first.has_value());
         if (first) {
-            EXPECT_TRUE(first->find("v").value_->as<std::string_view>() == "first");
+            EXPECT_TRUE(first->at("v").as<std::string_view>() == "first");
         }
         (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(250));
         EXPECT_TRUE(stream.active());
@@ -1666,7 +1821,7 @@ TEST(Ruvia, db_mariadb_rowless_stream_checks_session_state_before_releasing_its_
         pipeline_test::outcome next;
         bool refused = false;
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             try {
                 (void)co_await executor.query_stream(sql);
             } catch (const std::invalid_argument&) {
@@ -1693,15 +1848,15 @@ TEST(Ruvia, db_mariadb_stream_completion_retires_transactional_connections) {
             db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
             pipeline_test::outcome next;
             test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-                const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+                const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
                 auto stream = co_await executor.query_stream(status == 3 ? "CALL begin_and_select()" : "CALL disable_autocommit_and_select()");
                 auto first = co_await stream.read();
-                EXPECT_TRUE(first && first->find("v").value_->as<std::string_view>() == "first");
+                EXPECT_TRUE(first && first->at("v").as<std::string_view>() == "first");
                 if (close_early) {
                     co_await stream.close();
                 } else {
                     auto second = co_await stream.read();
-                    EXPECT_TRUE(second && second->find("v").value_->as<std::string_view>() == "second");
+                    EXPECT_TRUE(second && second->at("v").as<std::string_view>() == "second");
                     EXPECT_TRUE(!(co_await stream.read()));
                 }
                 EXPECT_TRUE(!stream.active());
@@ -1725,7 +1880,7 @@ TEST(Ruvia, db_mariadb_pipelined_statement_of_the_wrong_shape_is_refused_alone) 
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 3> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::execute(executor, "SELECT v FROM x", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "UPDATE y SET v = 1", outcomes[1]));
@@ -1765,7 +1920,7 @@ TEST(Ruvia, db_mariadb_abandoned_pipelined_statement_does_not_affect_the_others)
             db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
             std::array<pipeline_test::outcome, 4> outcomes;
             test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-                const auto executor = connected.db();
+                const auto executor = connected.executor();
                 stop_source stop;
                 const auto abandoning = cancel ? executor.with_options({.stop_token_ = stop.token()}) : executor.with_options({.timeout_ = std::chrono::milliseconds(100)});
                 task_scope others(connected.worker());
@@ -1812,7 +1967,7 @@ TEST(Ruvia, db_mariadb_connection_is_closed_when_every_pipelined_statement_is_ab
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 3> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db();
+        const auto executor = connected.executor();
         stop_source stop;
         const auto stoppable = executor.with_options({.stop_token_ = stop.token()});
         task_scope statements(connected.worker());
@@ -1843,7 +1998,7 @@ TEST(Ruvia, db_mariadb_waiting_transaction_is_not_starved_by_pipelined_statement
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope work(connected.worker());
         work.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         work.spawn(pipeline_test::begin_and_commit(executor, outcomes[4]));
@@ -1879,7 +2034,7 @@ TEST(Ruvia, db_mariadb_lost_connection_fails_every_pipelined_statement) {
         db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
         std::array<pipeline_test::outcome, 3> outcomes;
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             task_scope statements(connected.worker());
             statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
             statements.spawn(pipeline_test::execute(executor, "UPDATE b SET v = 1", outcomes[1]));
@@ -1909,7 +2064,7 @@ TEST(Ruvia, db_mariadb_close_ends_pipelined_statements_in_every_phase) {
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::vector<pipeline_test::outcome> outcomes(statement_count);
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db();
+        const auto executor = connected.executor();
         task_scope statements(connected.worker());
         for (auto& result : outcomes) {
             statements.spawn(pipeline_test::query(executor, "SELECT v FROM t", result));
@@ -1935,7 +2090,7 @@ TEST(Ruvia, db_mariadb_read_timeout_fails_every_pipelined_statement) {
     db_client client(attachment.loop(), config);
     std::array<pipeline_test::outcome, 4> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db();
+        const auto executor = connected.executor();
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
@@ -1969,17 +2124,20 @@ TEST(Ruvia, db_mariadb_transaction_read_timeout_is_millisecond_bounded_and_retir
     bool completed = false;
     bool completed_before_reply = false;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
-        auto transaction = co_await executor.begin_transaction();
-        EXPECT_TRUE(transaction.active());
-        task_scope querying(connected.worker());
-        querying.spawn(mariadb_pipeline_test::transaction_query(transaction, result, completed));
-        (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(350));
-        completed_before_reply = completed;
-        peer.release_hold(1);
-        co_await querying.join();
-        EXPECT_TRUE(!transaction.active());
-        if (!transaction.active()) {
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        bool tx_retired = false;
+        co_await executor.in_transaction([&](db_transaction& transaction) -> task<void> {
+            EXPECT_TRUE(transaction.active());
+            task_scope querying(connected.worker());
+            querying.spawn(mariadb_pipeline_test::transaction_query(transaction, result, completed));
+            (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(350));
+            completed_before_reply = completed;
+            peer.release_hold(1);
+            co_await querying.join();
+            tx_retired = !transaction.active();
+            EXPECT_TRUE(tx_retired);
+        });
+        if (tx_retired) {
             co_await pipeline_test::query(executor, "SELECT v FROM after_transaction_timeout", next);
         }
     });
@@ -2003,7 +2161,7 @@ TEST(Ruvia, db_mariadb_connection_left_inside_a_transaction_is_closed) {
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 2> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::execute(executor, "BEGIN", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
     });
@@ -2024,7 +2182,7 @@ TEST(Ruvia, db_mariadb_pipelined_server_error_above_the_client_range_fails_alone
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 4> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::execute(executor, "INSERT INTO t (v) VALUES (-1)", outcomes[1]));
@@ -2052,7 +2210,7 @@ TEST(Ruvia, db_mariadb_server_error_ending_the_session_closes_the_connection) {
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 3> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
@@ -2078,7 +2236,7 @@ TEST(Ruvia, db_mariadb_statement_behind_an_sql_mode_change_waits_and_executes_pr
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 3> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::execute(executor, "SET sql_mode = 'NO_BACKSLASH_ESCAPES'", outcomes[0]));
         statements.spawn(mariadb_pipeline_test::query_with(executor, "SELECT ? AS v", "x' , 1 AS w -- ", outcomes[1]));
@@ -2116,7 +2274,7 @@ TEST(Ruvia, db_mariadb_disables_local_infile_even_for_leading_load_command) {
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 4> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::execute(executor, load, outcomes[1]));
@@ -2147,7 +2305,7 @@ TEST(Ruvia, db_mariadb_refused_load_data_local_infile_fails_alone) {
     db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
     std::array<pipeline_test::outcome, 3> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::execute(executor, load, outcomes[1]));
@@ -2181,7 +2339,7 @@ TEST(Ruvia, db_mariadb_multibyte_and_nul_parameters_execute_in_binary_protocol_w
     std::array<pipeline_test::outcome, 4> outcomes;
     const std::string nul_param("a\0\\b", 4);
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::execute(executor, "SET NAMES gbk", outcomes[0]));
         statements.spawn(mariadb_pipeline_test::query_with(executor, "SELECT ? AS v", "\xbf\\' , 1 -- ", outcomes[1]));
@@ -2203,4 +2361,74 @@ TEST(Ruvia, db_mariadb_multibyte_and_nul_parameters_execute_in_binary_protocol_w
                                          std::string("close:2"),
                                          std::string("query:SELECT v FROM done"),
                                      }));
+}
+
+TEST(Ruvia, db_mariadb_explicit_pipeline_drains_batch_errors_and_retires_desynced_multi_results) {
+    using namespace ruvia;
+    using mariadb_pipeline_test::peer_type;
+
+    // 1. Mid-row command_failed on command 0 of a batched COM_QUERY pipeline
+    //    must still drain command 1 so the connection stays synchronized.
+    {
+        peer_type peer(
+            std::vector<peer_type::maria_reply>({
+                {.rows_ = {"a"}, .error_ = "double overflow", .code_ = 1690, .sql_state_ = "22003", .batch_ = 2, .error_after_rows_ = true},
+                {.rows_ = {"b"}},
+                {.rows_ = {"after"}},
+            }),
+            peer_type::after_startup::idle);
+        decltype(auto) context_value = test::new_test_io_context();
+        auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+        db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
+        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+            auto batch = executor.pipeline();
+            batch.query("SELECT v FROM a").query("SELECT v FROM b");
+            try {
+                (void)co_await batch.flush();
+                ADD_FAILURE() << "expected command_failed from mid-row error";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::command_failed);
+            }
+            const auto rows = co_await executor.query("SELECT v FROM after");
+            EXPECT_EQ(rows.size(), std::size_t{1});
+            if (!rows.empty()) {
+                EXPECT_EQ(rows.front().at("v").as<std::string>(), std::optional<std::string>("after"));
+            }
+        });
+        EXPECT_EQ(peer.startups(), std::size_t{1});
+    }
+
+    // 2. When finish_mysql_results fails on a multi-result packet with unread
+    //    batched COM_QUERY responses still on the wire, the desynced connection
+    //    must be retired rather than returned to the pool as reusable.
+    {
+        peer_type peer(
+            std::vector<peer_type::maria_reply>({
+                {.column_ = "", .status_ = 2 | 8, .batch_ = 2},
+                {.rows_ = {"stale"}},
+                {.rows_ = {"fresh"}},
+            }),
+            peer_type::after_startup::reaccept);
+        decltype(auto) context_value = test::new_test_io_context();
+        auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
+        db_client client(attachment.loop(), mariadb_pipeline_test::config(peer));
+        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+            auto batch = executor.pipeline();
+            batch.execute("UPDATE t SET x = 1").query("SELECT v FROM stale");
+            try {
+                (void)co_await batch.flush();
+                ADD_FAILURE() << "expected protocol/io failure on desynced multi-result pipeline";
+            } catch (const db_error& error) {
+                EXPECT_NE(error.code(), backend_error_code::command_failed);
+            }
+            const auto rows = co_await executor.query("SELECT v FROM fresh");
+            EXPECT_EQ(rows.size(), std::size_t{1});
+            if (!rows.empty()) {
+                EXPECT_EQ(rows.front().at("v").as<std::string>(), std::optional<std::string>("fresh"));
+            }
+        });
+        EXPECT_EQ(peer.startups(), std::size_t{2});
+    }
 }

@@ -21,7 +21,7 @@ class body_routes final {
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> read_body(ruvia::context& context) {
-        const auto body = co_await context.request().body_text();
+        const auto body = co_await context.read_body_text();
         co_return context.text(std::to_string(body.size()));
     }
 };

@@ -2,9 +2,9 @@
 
 #include <algorithm>
 #include <array>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -12,7 +12,6 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include <tl/expected.hpp>
 
@@ -62,43 +61,33 @@ public:
     // Appends one field or a span of fields all-or-nothing. A name not permitted
     // in request trailers (RFC 9110 section 6.5.1) reports forbidden_field.
     [[nodiscard]] http_request_trailer_status append(std::string_view name, std::string_view value);
-    [[nodiscard]] http_request_trailer_status append(std::span<const http_header_view> fields);
-    [[nodiscard]] http_request_trailer_status append(std::initializer_list<http_header_view> fields) {
-        return append(std::span<const http_header_view>(fields.begin(), fields.size()));
-    }
+    [[nodiscard]] http_request_trailer_status append(argument_list<http_header_view> fields);
     [[nodiscard]] http_request_trailer_status append(std::span<const http_header> fields);
+    [[nodiscard]] http_request_trailer_status append(const http_field_block& fields);
     // Appends a received trailer section all-or-nothing, as decoded by any
     // protocol version (http1_chunked_body_decoder, HTTP/2 or HTTP/3 message
     // end events). Every field must be a valid regular field with a lowercase
     // name; a pseudo-header field makes the section malformed (RFC 9113
     // section 8.1, RFC 9114 section 4.3) and reports invalid_field. Every
-    // received field is charged to the byte budget; fields not permitted in
-    // request trailers are discarded rather than retained (RFC 9110 section
-    // 6.5.1, RFC 9112 section 7.1.2).
-    [[nodiscard]] http_request_trailer_status append_received(std::span<const http_header> fields);
-    template <std::same_as<std::vector<http_header>> fields_type>
-    [[nodiscard]] http_request_trailer_status append_received(fields_type&& fields) {
-        return append_received_owned(std::move(fields));
-    }
-    template <detail::temporary_owning_contiguous_range<http_header> fields_type>
-        requires(!std::same_as<fields_type, std::vector<http_header>>)
-    http_request_trailer_status append_received(fields_type&&) = delete;
-    [[nodiscard]] std::vector<http_header> take_fields() && noexcept {
+    // received field is charged to the byte and field-count budgets; fields
+    // not permitted in request trailers are discarded rather than retained
+    // (RFC 9110 section 6.5.1, RFC 9112 section 7.1.2). Consumes the source
+    // only on success, taking over its storage when the destination is empty.
+    [[nodiscard]] http_request_trailer_status append_received(http_field_block&& fields);
+    [[nodiscard]] http_field_block take_fields() && noexcept {
         budget_ = http_trailer_section_budget();
         return std::move(fields_);
     }
-    [[nodiscard]] std::span<const http_header> fields() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const http_field_block& fields() const& noexcept RUVIA_LIFETIMEBOUND {
         return fields_;
     }
-    std::span<const http_header> fields() const&& = delete;
+    const http_field_block& fields() const&& = delete;
     // Case-insensitive; the first matching field line wins.
     [[nodiscard]] std::optional<std::string_view> field(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     std::optional<std::string_view> field(std::string_view) const&& = delete;
 
 private:
-    [[nodiscard]] http_request_trailer_status append_received_owned(std::vector<http_header>&& fields);
-
-    std::vector<http_header> fields_;
+    http_field_block fields_;
     http_field_section_budget budget_{http_trailer_section_budget()};
 };
 
@@ -132,28 +121,43 @@ enum class http_field_kind : std::uint8_t;
 struct http_request_access;
 
 // Owns field descriptors and the parser's http_field_kind for each field.
-// Kinds sit in the same allocation so Cookie/Accept scans do not re-classify
-// names. Production parsers reserve the final size once after validating the
-// head. Moving this block never allocates.
+// Kinds sit in the same arrays so Cookie/Accept scans do not re-classify
+// names. Up to 16 fields live inline with zero heap allocation; larger requests
+// spill to heap arrays. Moving this block never allocates.
 class http_request_header_block final {
 public:
+    static constexpr std::uint16_t inline_capacity = 16;
+
     http_request_header_block() noexcept = default;
     http_request_header_block(const http_request_header_block&) = delete;
     http_request_header_block& operator=(const http_request_header_block&) = delete;
     http_request_header_block(http_request_header_block&& other) noexcept :
-        fields_(std::move(other.fields_)),
-        kinds_(std::move(other.kinds_)),
+        heap_fields_(std::move(other.heap_fields_)),
+        heap_kinds_(std::move(other.heap_kinds_)),
         size_(std::exchange(other.size_, std::uint16_t{0})),
-        capacity_(std::exchange(other.capacity_, std::uint16_t{0})),
-        repeated_known_bits_(std::exchange(other.repeated_known_bits_, std::uint32_t{0})) {}
+        capacity_(heap_fields_ != nullptr ? std::exchange(other.capacity_, inline_capacity) : inline_capacity),
+        repeated_known_bits_(std::exchange(other.repeated_known_bits_, std::uint32_t{0})) {
+        if (heap_fields_ == nullptr) {
+            for (std::size_t i = 0; i < size_; ++i) {
+                inline_fields_[i] = other.inline_fields_[i];
+                inline_kinds_[i] = other.inline_kinds_[i];
+            }
+        }
+    }
     http_request_header_block& operator=(http_request_header_block&& other) noexcept {
         if (this != &other) {
             release();
-            fields_ = std::move(other.fields_);
-            kinds_ = std::move(other.kinds_);
+            heap_fields_ = std::move(other.heap_fields_);
+            heap_kinds_ = std::move(other.heap_kinds_);
             size_ = std::exchange(other.size_, std::uint16_t{0});
-            capacity_ = std::exchange(other.capacity_, std::uint16_t{0});
+            capacity_ = heap_fields_ != nullptr ? std::exchange(other.capacity_, inline_capacity) : inline_capacity;
             repeated_known_bits_ = std::exchange(other.repeated_known_bits_, std::uint32_t{0});
+            if (heap_fields_ == nullptr) {
+                for (std::size_t i = 0; i < size_; ++i) {
+                    inline_fields_[i] = other.inline_fields_[i];
+                    inline_kinds_[i] = other.inline_kinds_[i];
+                }
+            }
         }
         return *this;
     }
@@ -166,14 +170,14 @@ public:
         return size_ == 0;
     }
     [[nodiscard]] const http_header_view& operator[](std::size_t index) const& noexcept RUVIA_LIFETIMEBOUND {
-        return fields_[index];
+        return field_data()[index];
     }
     const http_header_view& operator[](std::size_t) const&& = delete;
     [[nodiscard]] http_field_kind kind_at(std::size_t index) const noexcept {
-        return kinds_[index];
+        return kind_data()[index];
     }
     [[nodiscard]] std::span<const http_header_view> fields() const& noexcept RUVIA_LIFETIMEBOUND {
-        return {fields_.get(), size_};
+        return {field_data(), size_};
     }
     std::span<const http_header_view> fields() const&& = delete;
     void mark_repeated_known_slot(std::size_t slot) noexcept {
@@ -194,12 +198,14 @@ public:
         }
         auto replacement = std::make_unique<http_header_view[]>(count);
         auto replacement_kinds = std::make_unique<http_field_kind[]>(count);
+        const auto* const source_fields = field_data();
+        const auto* const source_kinds = kind_data();
         for (std::size_t i = 0; i < size_; ++i) {
-            replacement[i] = fields_[i];
-            replacement_kinds[i] = kinds_[i];
+            replacement[i] = source_fields[i];
+            replacement_kinds[i] = source_kinds[i];
         }
-        fields_ = std::move(replacement);
-        kinds_ = std::move(replacement_kinds);
+        heap_fields_ = std::move(replacement);
+        heap_kinds_ = std::move(replacement_kinds);
         capacity_ = static_cast<std::uint16_t>(count);
     }
 
@@ -208,10 +214,10 @@ public:
             throw std::logic_error("request header block is full");
         }
         if (size_ == capacity_) {
-            reserve((std::min)(static_cast<std::size_t>((std::numeric_limits<std::uint16_t>::max)()), (std::max)(std::size_t{1}, std::size_t(capacity_) * 2)));
+            reserve((std::min)(static_cast<std::size_t>((std::numeric_limits<std::uint16_t>::max)()), static_cast<std::size_t>(capacity_) * 2));
         }
-        fields_[size_] = field;
-        kinds_[size_] = kind;
+        field_data()[size_] = field;
+        kind_data()[size_] = kind;
         ++size_;
     }
 
@@ -225,18 +231,33 @@ public:
     }
 
 private:
+    [[nodiscard]] http_header_view* field_data() noexcept {
+        return heap_fields_ != nullptr ? heap_fields_.get() : inline_fields_.data();
+    }
+    [[nodiscard]] const http_header_view* field_data() const noexcept {
+        return heap_fields_ != nullptr ? heap_fields_.get() : inline_fields_.data();
+    }
+    [[nodiscard]] http_field_kind* kind_data() noexcept {
+        return heap_kinds_ != nullptr ? heap_kinds_.get() : inline_kinds_.data();
+    }
+    [[nodiscard]] const http_field_kind* kind_data() const noexcept {
+        return heap_kinds_ != nullptr ? heap_kinds_.get() : inline_kinds_.data();
+    }
+
     void release() noexcept {
-        fields_.reset();
-        kinds_.reset();
+        heap_fields_.reset();
+        heap_kinds_.reset();
         size_ = 0;
-        capacity_ = 0;
+        capacity_ = inline_capacity;
         repeated_known_bits_ = 0;
     }
 
-    std::unique_ptr<http_header_view[]> fields_;
-    std::unique_ptr<http_field_kind[]> kinds_;
+    std::array<http_header_view, inline_capacity> inline_fields_{};
+    std::array<http_field_kind, inline_capacity> inline_kinds_{};
+    std::unique_ptr<http_header_view[]> heap_fields_;
+    std::unique_ptr<http_field_kind[]> heap_kinds_;
     std::uint16_t size_{0};
-    std::uint16_t capacity_{0};
+    std::uint16_t capacity_{inline_capacity};
     std::uint32_t repeated_known_bits_{0};
 };
 
@@ -410,7 +431,7 @@ struct http_request_options final {
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
 };
 
-[[nodiscard]] tl::expected<http_request, http_parse_error> make_http_request(borrowed_text method, borrowed_text target, argument_list<http_header_view> headers = {}, borrowed_span<std::byte> body = {});
+[[nodiscard]] tl::expected<http_request, http_parse_error> make_http_request(borrowed_text method RUVIA_LIFETIMEBOUND, borrowed_text target RUVIA_LIFETIMEBOUND, argument_list<http_header_view> headers = {}, borrowed_span<std::byte> body RUVIA_LIFETIMEBOUND = {});
 [[nodiscard]] tl::expected<http_request, http_parse_error> make_http_request(const http_request_options& options);
 
 // RFC 9110 CONNECT authority-form requires a nonempty host and explicit port.

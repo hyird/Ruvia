@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_REDIS
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -8,10 +10,16 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_transport_config.h"
+#include "ruvia/entity_storage.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/timeout_duration.h"
 
 namespace ruvia {
+
+enum class redis_protocol_version : std::uint8_t {
+    resp2 = 2,
+    resp3 = 3,
+};
 
 struct redis_config final {
     // Validated unbracketed transport host; DNS names may retain one trailing dot.
@@ -25,11 +33,11 @@ struct redis_config final {
     // Must be greater than zero. Ordinary commands share pooled connections via
     // bounded pipelining when eligible; explicit pipeline and transaction
     // batches acquire one exclusive pooled connection lease for their duration.
-    std::size_t pool_size_per_worker_{4};
+    positive_size pool_size_per_worker_{4};
     // Blocking commands are routed to a separate lazy-connect pool under the
     // same alias, so they cannot consume ordinary request/reply connections.
     // Must be greater than zero.
-    std::size_t blocking_pool_size_per_worker_{1};
+    positive_size blocking_pool_size_per_worker_{1};
     // Absence explicitly disables the corresponding timeout. connect_timeout is one
     // deadline shared by DNS resolution, TCP establishment, AUTH, and SELECT.
     // command_timeout bounds a whole logical command or pipeline on the ordinary
@@ -44,9 +52,9 @@ struct redis_config final {
     std::optional<timeout_duration> command_timeout_{std::chrono::seconds(30)};
     std::optional<timeout_duration> acquire_timeout_{std::chrono::seconds(5)};
     // Absence disables the reply byte limit.
-    std::optional<std::size_t> max_reply_bytes_{64 * 1024 * 1024};
+    std::optional<positive_size> max_reply_bytes_{std::size_t{64} * 1024 * 1024};
     // Must be greater than zero.
-    std::size_t max_array_depth_{64};
+    positive_size max_array_depth_{64};
     client_tcp_config tcp_{.keep_alive_ = tcp_keep_alive_policy::system_default};
     // Liveness of a redis_subscription's dedicated connection while a read()
     // waits: after one interval without input it sends PING (unless a command
@@ -56,6 +64,9 @@ struct redis_config final {
     // PING replies are consumed and never surface as events. Absence disables
     // the probe; a configured interval must be greater than zero.
     std::optional<timeout_duration> subscription_ping_interval_{std::chrono::seconds(30)};
+    // Optional RESP protocol version negotiated on connect via HELLO (2 or 3).
+    // When unset, legacy AUTH/SELECT startup is preserved without HELLO.
+    std::optional<redis_protocol_version> protocol_version_{};
 };
 
 struct redis_registration_config final {
@@ -64,3 +75,5 @@ struct redis_registration_config final {
 };
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_REDIS

@@ -1,16 +1,19 @@
 cmake_minimum_required(VERSION 3.28)
 
 set(prefix "${build_dir}/tests/package-lookup/${config}")
-set(components Development core)
-if(build_http)
-    list(APPEND components http)
+set(package_dir "${prefix}/${libdir}/cmake/ruvia")
+if(NOT DEFINED includedir OR includedir STREQUAL "")
+    set(includedir "include")
 endif()
-if(build_web)
-    list(APPEND components web)
-endif()
-if(build_db)
-    list(APPEND components db)
-endif()
+file(REMOVE_RECURSE "${prefix}/${includedir}" "${prefix}/${libdir}" "${prefix}/installed-headers")
+set(library_components)
+foreach(component IN ITEMS core http web db)
+    if(build_${component})
+        list(APPEND library_components ${component})
+    endif()
+endforeach()
+set(components Development ${library_components})
+set(seen_headers)
 foreach(component IN LISTS components)
     execute_process(
         COMMAND "${CMAKE_COMMAND}" --install "${build_dir}" --config "${config}"
@@ -18,17 +21,55 @@ foreach(component IN LISTS components)
         OUTPUT_QUIET
         COMMAND_ERROR_IS_FATAL ANY
     )
+    if(component IN_LIST library_components)
+        file(GLOB current_headers RELATIVE "${prefix}/${includedir}" "${prefix}/${includedir}/ruvia/*.h")
+        list(SORT current_headers)
+        set(component_headers ${current_headers})
+        if(seen_headers)
+            list(REMOVE_ITEM component_headers ${seen_headers})
+        endif()
+        if(NOT component_headers)
+            message(FATAL_ERROR "Installed component '${component}' did not install any public headers")
+        endif()
+        string(JOIN "\n" component_headers_content ${component_headers})
+        file(WRITE "${prefix}/installed-headers/${component}.txt" "${component_headers_content}\n")
+        list(APPEND seen_headers ${component_headers})
+    endif()
 endforeach()
+
+file(READ "${CMAKE_CURRENT_LIST_DIR}/../../vcpkg.json" manifest)
+string(JSON expected_version GET "${manifest}" version-semver)
+if(expected_version MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+)-")
+    set(stable_version "${CMAKE_MATCH_1}")
+    # Use an optional unknown component so no dependency failure can mask
+    # accidentally accepting the stable version request.
+    find_package(ruvia "${stable_version}" CONFIG QUIET OPTIONAL_COMPONENTS unknown
+        PATHS "${package_dir}" NO_DEFAULT_PATH)
+    if(ruvia_FOUND OR NOT ruvia_CONSIDERED_CONFIGS)
+        message(FATAL_ERROR "Expected the installed ${expected_version} to be considered and rejected for stable ${stable_version}")
+    endif()
+endif()
 
 # A consumer's stale result cannot satisfy an unknown required component.
 set(ruvia_unknown_FOUND TRUE)
 find_package(ruvia CONFIG QUIET COMPONENTS unknown
-    PATHS "${prefix}/${libdir}/cmake/ruvia" NO_DEFAULT_PATH)
+    PATHS "${package_dir}" NO_DEFAULT_PATH)
 if(ruvia_FOUND OR ruvia_unknown_FOUND)
     message(FATAL_ERROR "Ruvia accepted an unknown required component")
 endif()
 
-set(CMAKE_DISABLE_FIND_PACKAGE_asio TRUE)
+# Consumer variables named after components must not alter dependency lookup.
+set(http protocol)
+set(web frontend)
+set(db backend)
+if(build_core)
+    set(missing_component core)
+    set(missing_dependency asio)
+else()
+    set(missing_component http)
+    set(missing_dependency tl-expected)
+endif()
+set(CMAKE_DISABLE_FIND_PACKAGE_${missing_dependency} TRUE)
 foreach(module_path IN ITEMS "unset" "set")
     if(module_path STREQUAL "unset")
         unset(CMAKE_MODULE_PATH)
@@ -37,10 +78,10 @@ foreach(module_path IN ITEMS "unset" "set")
     endif()
     set(expected_module_path "${CMAKE_MODULE_PATH}")
 
-    find_package(ruvia CONFIG QUIET COMPONENTS core
-        PATHS "${prefix}/${libdir}/cmake/ruvia" NO_DEFAULT_PATH)
-    if(ruvia_FOUND OR NOT ruvia_NOT_FOUND_MESSAGE MATCHES "asio")
-        message(FATAL_ERROR "Missing asio was not reported: ${ruvia_NOT_FOUND_MESSAGE}")
+    find_package(ruvia CONFIG QUIET COMPONENTS ${missing_component}
+        PATHS "${package_dir}" NO_DEFAULT_PATH)
+    if(ruvia_FOUND OR NOT ruvia_NOT_FOUND_MESSAGE MATCHES "${missing_dependency}")
+        message(FATAL_ERROR "Missing ${missing_dependency} dependency of ${missing_component} was not reported: ${ruvia_NOT_FOUND_MESSAGE}")
     endif()
     if(module_path STREQUAL "unset")
         if(DEFINED CMAKE_MODULE_PATH)
@@ -51,27 +92,21 @@ foreach(module_path IN ITEMS "unset" "set")
     endif()
 endforeach()
 
-# Consumer variables named after components must not alter dependency lookup.
-set(http protocol)
-set(web frontend)
-set(db backend)
-if("http" IN_LIST components)
+if(build_core AND build_http)
     unset(ruvia_NOT_FOUND_MESSAGE)
-    unset(CMAKE_DISABLE_FIND_PACKAGE_asio)
     set(CMAKE_DISABLE_FIND_PACKAGE_tl-expected TRUE)
     find_package(ruvia CONFIG QUIET COMPONENTS http
-        PATHS "${prefix}/${libdir}/cmake/ruvia" NO_DEFAULT_PATH)
+        PATHS "${package_dir}" NO_DEFAULT_PATH)
     if(ruvia_FOUND OR NOT ruvia_NOT_FOUND_MESSAGE MATCHES "tl-expected")
         message(FATAL_ERROR "Missing tl-expected dependency of http was not reported: ${ruvia_NOT_FOUND_MESSAGE}")
     endif()
     unset(CMAKE_DISABLE_FIND_PACKAGE_tl-expected)
-    set(CMAKE_DISABLE_FIND_PACKAGE_asio TRUE)
 endif()
 foreach(component IN ITEMS web db)
-    if(component IN_LIST components)
+    if(component IN_LIST library_components)
         unset(ruvia_NOT_FOUND_MESSAGE)
         find_package(ruvia CONFIG QUIET COMPONENTS ${component}
-            PATHS "${prefix}/${libdir}/cmake/ruvia" NO_DEFAULT_PATH)
+            PATHS "${package_dir}" NO_DEFAULT_PATH)
         if(ruvia_FOUND OR NOT ruvia_NOT_FOUND_MESSAGE MATCHES "asio")
             message(FATAL_ERROR "Missing transitive asio dependency of ${component} was not reported: ${ruvia_NOT_FOUND_MESSAGE}")
         endif()
@@ -79,15 +114,16 @@ foreach(component IN ITEMS web db)
 endforeach()
 
 set(CMAKE_FIND_REQUIRED TRUE)
-find_package(ruvia CONFIG REQUIRED OPTIONAL_COMPONENTS core
-    PATHS "${prefix}/${libdir}/cmake/ruvia" NO_DEFAULT_PATH)
-if(NOT ruvia_FOUND OR ruvia_core_FOUND OR ruvia_NOT_FOUND_MESSAGE)
-    message(FATAL_ERROR "The missing dependency of optional core should not fail the package lookup")
+find_package(ruvia CONFIG REQUIRED OPTIONAL_COMPONENTS ${missing_component}
+    PATHS "${package_dir}" NO_DEFAULT_PATH)
+if(NOT ruvia_FOUND OR ruvia_${missing_component}_FOUND OR ruvia_NOT_FOUND_MESSAGE)
+    message(FATAL_ERROR "The missing dependency of optional ${missing_component} should not fail the package lookup")
 endif()
 
 # Configure an actual, no-PCH consumer of the installed export using the
 # producer's ABI/toolchain and existing dependency installation.
-set(cache_options CMAKE_TOOLCHAIN_FILE CMAKE_CXX_COMPILER CMAKE_MAKE_PROGRAM CMAKE_PREFIX_PATH
+set(cache_options CMAKE_TOOLCHAIN_FILE CMAKE_CXX_COMPILER CMAKE_CXX_COMPILER_LAUNCHER
+    CMAKE_MAKE_PROGRAM CMAKE_PREFIX_PATH
     CMAKE_CONFIGURATION_TYPES CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS
     VCPKG_CHAINLOAD_TOOLCHAIN_FILE VCPKG_INSTALLED_DIR VCPKG_TARGET_TRIPLET RUVIA_MUSL_ROOT
     asio_DIR mimalloc_DIR)
@@ -102,11 +138,16 @@ load_cache("${build_dir}" READ_WITH_PREFIX producer_
 if(DEFINED producer_CMAKE_CONFIGURATION_TYPES)
     set(producer_CMAKE_CONFIGURATION_TYPES "${config}")
 endif()
-set(consumer_build "${prefix}/allocator-consumer")
-set(configure_args --fresh -S "${CMAKE_CURRENT_LIST_DIR}/allocator_consumer" -B "${consumer_build}"
+string(REPLACE ";" "\\;" escaped_library_components "${library_components}")
+set(consumer_build "${prefix}/package-consumer")
+set(configure_args --fresh -S "${CMAKE_CURRENT_LIST_DIR}/package_consumer" -B "${consumer_build}"
     -G "${producer_CMAKE_GENERATOR}" "-DCMAKE_BUILD_TYPE=${config}"
     "-DCMAKE_MSVC_RUNTIME_LIBRARY=${msvc_runtime_library}"
-    "-Druvia_DIR=${prefix}/${libdir}/cmake/ruvia" -DVCPKG_MANIFEST_MODE=OFF)
+    "-Druvia_DIR=${package_dir}"
+    "-Dinstall_prefix=${prefix}"
+    "-Denabled_components=${escaped_library_components}"
+    "-Dexpected_version=${expected_version}"
+    -DVCPKG_MANIFEST_MODE=OFF)
 if(producer_CMAKE_GENERATOR_PLATFORM)
     list(APPEND configure_args -A "${producer_CMAKE_GENERATOR_PLATFORM}")
 endif()

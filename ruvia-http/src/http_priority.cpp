@@ -29,7 +29,7 @@ tl::expected<void, http_priority_error> parse_priority_members(http_structured_p
         if (key.empty()) {
             return tl::unexpected(http_priority_error::invalid_syntax);
         }
-        item_type item{.kind_ = item_type::kind_type::boolean, .boolean_ = true};
+        auto item = item_type::make_boolean(true);
         if (parser.consume('=')) {
             item = {};
             if (!parser.member(item, false)) {
@@ -39,10 +39,11 @@ tl::expected<void, http_priority_error> parse_priority_members(http_structured_p
             return tl::unexpected(http_priority_error::invalid_syntax);
         }
         if (key == "u") {
-            fields_value.urgency_ = item.kind_ == item_type::kind_type::integer ? http_priority_urgency::try_from_value(item.integer_) : std::nullopt;
+            const auto integer = item.integer();
+            fields_value.urgency_ = integer ? http_priority_urgency::try_from_value(*integer) : std::nullopt;
         }
         if (key == "i") {
-            fields_value.incremental_ = item.kind_ == item_type::kind_type::boolean ? std::optional(item.boolean_) : std::nullopt;
+            fields_value.incremental_ = item.boolean();
         }
         parser.ows();
         if (parser.empty()) {

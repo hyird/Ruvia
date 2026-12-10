@@ -137,7 +137,7 @@ public:
     [[nodiscard]] z_stream& native() noexcept {
         return stream_;
     }
-    void rethrow_allocation_failure() const {
+    void rethrow_allocation_failure() {
         allocation_.rethrow_if_failed();
     }
     [[nodiscard]] bool reset() noexcept;
@@ -199,7 +199,7 @@ public:
     [[nodiscard]] BrotliDecoderState* native() const noexcept {
         return state_.get();
     }
-    void rethrow_allocation_failure() const {
+    void rethrow_allocation_failure() {
         allocation_.rethrow_if_failed();
     }
     [[nodiscard]] bool native_budget_exceeded() const noexcept {
@@ -272,7 +272,7 @@ public:
     [[nodiscard]] ZSTD_DStream* native() const noexcept {
         return stream_.get();
     }
-    void rethrow_allocation_failure() const {
+    void rethrow_allocation_failure() {
         allocation_.rethrow_if_failed();
     }
     [[nodiscard]] bool reset() noexcept;
@@ -342,7 +342,7 @@ public:
     // Callers supply nonempty output, disjoint from compressed input.
     [[nodiscard]] http_content_decode_result decode(std::string_view input, std::span<char> output);
     [[nodiscard]] http_content_decode_result finish_input(empty_coded_input empty_input) noexcept;
-    [[nodiscard]] decoder_state state() const noexcept {
+    [[nodiscard]] codec_state state() const noexcept {
         return phase_;
     }
     [[nodiscard]] bool received_input() const noexcept {
@@ -360,7 +360,7 @@ private:
     http_content_coding coding_;
     http_content_decode_options options_;
     std::optional<decoder_stream> stream_;
-    decoder_state phase_{decoder_state::active};
+    codec_state phase_{codec_state::active};
     http_content_decode_error failure_{http_content_decode_error::invalid_content};
     std::size_t decoded_bytes_{0};
     bool received_input_{false};

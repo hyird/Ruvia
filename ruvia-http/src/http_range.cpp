@@ -230,11 +230,11 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
     if (options.order_policy_ != http_byte_range_order_policy::coalesce && options.order_policy_ != http_byte_range_order_policy::strict_ascending_disjoint) {
         throw std::invalid_argument("invalid byte range order policy");
     }
+    if (options.max_ranges_ == 0) {
+        throw std::invalid_argument("HTTP byte range max_ranges_ must be positive");
+    }
     const auto representation_length = representation_length_value.value();
     http_byte_range_set result;
-    if (options.max_ranges_ == 0) {
-        return result;
-    }
     field_value = http_trim_ows(field_value);
     constexpr std::string_view unit_prefix = "bytes=";
     if (!http_ascii_starts_with_ignore_case(field_value, unit_prefix)) {

@@ -14,7 +14,6 @@
 #include "ruvia/db_repository.h"
 #include "ruvia/db_schema.h"
 #include "ruvia/http_error.h"
-#include "ruvia/middleware.h"
 namespace {
 
 using ruvia::db_expr;
@@ -31,9 +30,9 @@ void print_pg_query(const ruvia::pg_query& query) {
 
 void portable_queries() {
     ruvia::db_query query;
-    const auto amount = db_expr::column("amount", "o");
+    const auto amount = db_expr::table_column("o", "amount");
     const auto total = db_expr::sum(amount);
-    query.select({db_expr::column("name", "u"), total.as("total")}).from("users", "u").join(ruvia::db_join_type::inner, "orders", db_expr::column("id", "u") == db_expr::column("user_id", "o"), "o").where(amount.between(10, 1000)).group_by({db_expr::column("id", "u"), db_expr::column("name", "u")}).having(total > 100).order_by(total, ruvia::order_direction::desc).limit(10).offset(0);
+    query.select({db_expr::table_column("u", "name"), total.as("total")}).from("users", "u").join(ruvia::db_join_type::inner, "orders", "o", db_expr::table_column("u", "id") == db_expr::table_column("o", "user_id")).where(amount.between(10, 1000)).group_by({db_expr::table_column("u", "id"), db_expr::table_column("u", "name")}).having(total > 100).order_by(total, ruvia::order_direction::desc).limit(10).offset(0);
     // Values become parameters; identifier quoting and placeholders follow the
     // selected driver. Never concatenate untrusted input into raw_sql() syntax.
     print_query(query, ruvia::db_driver::postgresql);
@@ -52,9 +51,9 @@ void portable_queries() {
 
 void postgres_queries() {
     ruvia::pg_query candidates;
-    candidates.select(db_expr::column("id")).from("jobs").where(db_expr::column("state") == "ready").order_by(db_expr::column("id")).limit(5).lock({.mode_ = ruvia::db_row_lock::update, .skip_locked_ = true});
+    candidates.select(db_expr::column("id")).from("jobs").where(db_expr::column("state") == "ready").order_by(db_expr::column("id")).limit(5).lock({.mode_ = ruvia::pg_row_lock::update, .skip_locked_ = true});
     ruvia::pg_query claim;
-    claim.with("candidates", candidates).update("jobs", "j").set("state", db_expr::value("running")).update_from("candidates", "c").where(db_expr::column("id", "j") == db_expr::column("id", "c")).returning({db_expr::column("id", "j")});
+    claim.with("candidates", candidates).update("jobs", "j").set("state", db_expr::value("running")).update_from("candidates", "c").where(db_expr::table_column("j", "id") == db_expr::table_column("c", "id")).returning({db_expr::table_column("j", "id")});
     print_pg_query(claim);
 
     ruvia::db_query ranked;
@@ -71,7 +70,7 @@ void migrations() {
     const std::array<std::string_view, 3> quality{"raw", "checked", "invalid"};
     schema.create_enum("sample_quality", quality);
     schema.create_table(ruvia::pg_table_definition{.name_ = "samples", .columns_ = {{.name_ = "device", .type_ = {.data_type_ = ruvia::db_data_type::text}}, {.name_ = "value", .type_ = {.data_type_ = ruvia::db_data_type::double_}}, {.name_ = "quality", .type_ = {.custom_name_ = "sample_quality"}, .default_value_ = db_expr::value("raw")}, {.name_ = "recorded_at", .type_ = {.data_type_ = ruvia::db_data_type::timestamp_tz}}}, .if_not_exists_ = true});
-    schema.add_column("samples", ruvia::pg_schema_column{.name_ = "label", .type_ = {.data_type_ = ruvia::db_data_type::text}, .nullable_ = true}, true);
+    schema.add_column("samples", ruvia::pg_schema_column{.name_ = "label", .type_ = {.data_type_ = ruvia::db_data_type::text}, .nullable_ = true}, {.if_not_exists_ = true});
     schema.set_column_default("samples", "label", db_expr::value("unknown"));
     schema.create_index(ruvia::pg_index_definition{.name_ = "samples_device_time", .table_ = "samples", .keys_ = {{.column_ = "device"}, {.column_ = "recorded_at", .order_ = ruvia::order_direction::desc}}, .if_not_exists_ = true});
     for (const auto& migration : schema.compile("samples_001")) {

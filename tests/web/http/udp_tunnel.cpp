@@ -61,9 +61,8 @@ class udp_tunnel_routes final {
     RUVIA_GET("/udp-tunnel-sibling", sibling);
     RUVIA_ROUTES_END
 
-    ruvia::task<void> retain_capsule(ruvia::context& c) {
+    ruvia::task<void> retain_capsule(ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) {
         auto& retained = c.worker_state<retained_tunnel_results>();
-        auto& tunnel = c.tunnel();
         std::optional stream(tunnel.capsules());
         unsigned adapted_rejected{};
         try {
@@ -116,9 +115,9 @@ class udp_tunnel_routes final {
         retained.cold_operations_expired_ = expired == 3 && adapted_rejected == 5;
     }
 
-    ruvia::task<void> retain_datagram(ruvia::context& c) {
+    ruvia::task<void> retain_datagram(ruvia::upgraded_context& c, ruvia::http_tunnel& raw_tunnel) {
         auto& retained = c.worker_state<retained_tunnel_results>();
-        auto tunnel = c.tunnel().udp();
+        auto tunnel = raw_tunnel.udp();
         retained.datagram_ = co_await tunnel.read();
         co_await tunnel.finish();
     }
@@ -138,16 +137,16 @@ class udp_tunnel_routes final {
         co_return c.text("empty");
     }
 
-    ruvia::task<void> dynamic(ruvia::context& c) {
+    ruvia::task<void> dynamic(ruvia::upgraded_context& c, ruvia::http_tunnel& raw_tunnel) {
         c.worker_state<std::shared_ptr<udp_tunnel_observation>>()->dynamic_invoked_ = true;
-        auto tunnel = c.tunnel().udp();
+        auto tunnel = raw_tunnel.udp();
         co_await tunnel.finish();
     }
 
-    ruvia::task<void> echo(ruvia::context& c) {
+    ruvia::task<void> echo(ruvia::upgraded_context& c, ruvia::http_tunnel& raw_tunnel) {
         auto& observation = *c.worker_state<std::shared_ptr<udp_tunnel_observation>>();
         ruvia::http_capsule_options config{.max_capsule_bytes_ = 13};
-        auto original = c.tunnel().udp(config);
+        auto original = raw_tunnel.udp(config);
         try {
             try {
                 co_await original.write(std::string(13, 'x'));
@@ -201,9 +200,9 @@ class udp_tunnel_routes final {
         }
     }
 
-    ruvia::task<void> delayed(ruvia::context& c) {
+    ruvia::task<void> delayed(ruvia::upgraded_context& c, ruvia::http_tunnel& raw_tunnel) {
         (void)co_await ruvia::sleep_for(c.worker(), std::chrono::milliseconds(30));
-        auto tunnel = c.tunnel().udp();
+        auto tunnel = raw_tunnel.udp();
         co_await tunnel.finish();
     }
 

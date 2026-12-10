@@ -141,7 +141,7 @@ private:
 };
 
 template <typename target_type>
-inline constexpr bool worker_cancellation_post_is_inline = detail::move_only_function_fits_inline<worker_cancellation_post<target_type>> && detail::move_only_function_fits_inline<worker_cancellation_dispatch<target_type>>;
+inline constexpr bool worker_cancellation_post_is_inline = move_only_function_fits_inline<worker_cancellation_post<target_type>> && move_only_function_fits_inline<worker_cancellation_dispatch<target_type>>;
 
 // Worker-affine registration owns the supplied identity until reset(). Bind
 // owner state before arm(), which may deliver an already-requested stop inline.
@@ -154,13 +154,13 @@ class worker_cancellation_registration final {
     static_assert(worker_cancellation_post_is_inline<target_type>);
 
 public:
-    worker_cancellation_registration(const std::shared_ptr<target_type>& target, std::uint64_t& identity) :
+    worker_cancellation_registration(const std::shared_ptr<target_type>& target RUVIA_LIFETIMEBOUND, std::uint64_t& identity RUVIA_LIFETIMEBOUND) :
         target_(target.get()),
         identity_(&identity),
         id_(require_target(target).next_operation_id()) {
         identity = id_;
     }
-    worker_cancellation_registration(const std::shared_ptr<target_type>& target, std::uint64_t& identity, std::uint64_t operation_id) :
+    worker_cancellation_registration(const std::shared_ptr<target_type>& target RUVIA_LIFETIMEBOUND, std::uint64_t& identity RUVIA_LIFETIMEBOUND, std::uint64_t operation_id) :
         target_(target.get()),
         identity_(&identity),
         id_(require_operation_id(require_target(target), operation_id)) {

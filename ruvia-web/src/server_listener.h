@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -15,6 +16,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <asio/bind_executor.hpp>
@@ -33,6 +35,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/crypto.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_server.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -396,12 +399,18 @@ struct prepared_listener_access final {
     }
 };
 
+enum class listener_stage : std::uint8_t {
+    append,
+    replace,
+};
+using listen_config_source = std::variant<std::reference_wrapper<listen_config>, std::span<const listen_config>>;
+using listener_socket_lookup = function_ref<bool(native_socket) const noexcept>;
+
 // 在构造冷任务前接管整批 socket，并拥有全部借用地址及配置副本。
 // load() 将全部 socket 一次性交给唯一 loader；任何失败只关闭每个句柄一次。
 class owned_listen_configs final {
 public:
-    explicit owned_listen_configs(listen_config config);
-    explicit owned_listen_configs(std::span<const listen_config> configs);
+    owned_listen_configs() noexcept = default;
     owned_listen_configs(owned_listen_configs&& other) noexcept :
         configs_(std::move(other.configs_)),
         addresses_(std::move(other.addresses_)),
@@ -411,14 +420,18 @@ public:
     owned_listen_configs& operator=(owned_listen_configs&&) = delete;
     ~owned_listen_configs();
 
+    // Acquires input into an empty owner. On failure any partial configuration
+    // stays here so its resources can be destroyed outside the host lock.
+    void acquire(listen_config_source source, listener_socket_lookup owns_socket);
     [[nodiscard]] std::vector<http_server_listener_definition> load();
+    [[nodiscard]] bool owns_socket(native_socket socket) const noexcept;
     [[nodiscard]] bool needs_tls_preparation() const noexcept;
     std::vector<listen_config> configs_{};
 
 private:
     void own_addresses();
     std::vector<std::string> addresses_{};
-    bool inherited_owned_{true};
+    bool inherited_owned_{};
 };
 
 inline void cleanse_secret(std::string& secret) noexcept {
@@ -506,6 +519,7 @@ struct owned_tls_config final {
 class listener_backend final {
 public:
     struct operations final {
+        owned_listen_configs (*own_)(void*, listen_config_source);
         task<void> (*add_)(void*, worker_ref, owned_listen_configs, std::shared_ptr<prepared_listener_state>);
         task<void> (*remove_)(void*, worker_ref, asio::ip::tcp::endpoint, listener_remove_options);
         task<void> (*wait_connections_)(void*, worker_ref, asio::ip::tcp::endpoint, operation_options);
@@ -523,6 +537,9 @@ public:
     listener_backend(const listener_backend&) = delete;
     listener_backend& operator=(const listener_backend&) = delete;
 
+    [[nodiscard]] owned_listen_configs own(listen_config_source source) {
+        return ops_->own_(target_.get(), source);
+    }
     [[nodiscard]] task<void> add(worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction) {
         return ops_->add_(target_.get(), std::move(caller), std::move(input), std::move(transaction));
     }
@@ -582,6 +599,12 @@ void configure_http_server_client_certificates(SSL_CTX& context_value, const std
 
 // Rejects collisions in their separate TCP and HTTP/3 UDP endpoint namespaces.
 void ensure_new_listener_endpoints(std::span<const http_server_listener_definition> existing, std::span<const http_server_listener_definition> added);
+void ensure_distinct_listen_endpoints(const owned_listen_configs& existing, const owned_listen_configs& added);
+void ensure_distinct_listen_endpoints(const http_server_listener_definition& existing, const owned_listen_configs& added);
+
+struct app_state;
+// Requires app_state::mutex_; only the stopped app's owners are available here.
+[[nodiscard]] bool owns_stopped_app_listener_socket(const app_state& state, native_socket socket) noexcept;
 
 // `listener` prepared for a run with `options`: a clone sharing its loaded
 // credentials and inherited sockets, with a ticket key ring whose epochs

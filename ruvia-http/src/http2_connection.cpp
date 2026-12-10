@@ -226,7 +226,8 @@ int http2_engine::append_data_frame(const nghttp2_frame& frame, std::string_view
     return 0;
 }
 
-http2_engine::http2_engine(http_connection_role role, const http2_connection_options& options) :
+http2_engine::http2_engine(http_connection_role role, const http2_engine_options& options) :
+    memory_(options.max_native_memory_bytes_, false, options.memory_),
     memory_table_(make_c_library_mem_table<nghttp2_mem>(memory_)),
     streams_(options.max_concurrent_streams_),
     local_settings_{
@@ -336,7 +337,6 @@ void http2_engine::record_callback_failure() noexcept {
 void http2_engine::discard_inbound_header_block() noexcept {
     inbound_header_block_bytes_.reset();
     header_block_.reset();
-    push_scratch_.reset();
 }
 
 void http2_engine::fail_connection(http2_error_code error) {
@@ -424,8 +424,9 @@ void http2_engine::begin_connection() {
     if (started_) {
         return;
     }
-    const auto entries = http2_local_settings_entries(enable_push_, local_settings_);
-    check_nghttp2(nghttp2_submit_settings(session_.get(), NGHTTP2_FLAG_NONE, entries.data(), entries.size()));
+    std::array<nghttp2_settings_entry, 8> entries{};
+    const auto entry_count = http2_local_settings_entries(role_, enable_push_, local_settings_, entries);
+    check_nghttp2(nghttp2_submit_settings(session_.get(), NGHTTP2_FLAG_NONE, entries.data(), entry_count));
     check_nghttp2(nghttp2_session_set_local_window_size(session_.get(), NGHTTP2_FLAG_NONE, 0, static_cast<std::int32_t>((std::max)(local_settings_.initial_window_size_, std::uint32_t{65535}))));
     started_ = true;
     flush_session();
@@ -433,7 +434,7 @@ void http2_engine::begin_connection() {
 
 // --- outbound byte buffer (batched writes) ------------------------------------
 
-http2_output_batch_result http2_engine::drain_output_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer_type observer, void* observer_context) {
+http2_output_batch_result http2_engine::drain_output_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer observer, void* observer_context) {
     const auto result_value = output_.drain_batch(max_bytes, into, observer, observer_context);
     if (result_value.status_ == http2_output_batch_status::drained && !output_.wants_write()) {
         undrained_control_frames_ = 0;
@@ -975,10 +976,11 @@ int http2_engine::on_stream_close(std::uint32_t stream_id, std::uint32_t error_c
     if (const auto owner_reset = std::ranges::find(owner_resets_, stream_id); owner_reset != owner_resets_.end()) {
         owner_resets_.erase(owner_reset);
     }
-    if (header_block_.has_value() && header_block_->context_.stream_.id() == stream_id) {
+    auto* stream = streams_.find(stream_id);
+    // PUSH_PROMISE blocks are decoded without a bound stream.
+    if (stream != nullptr && header_block_.has_value() && header_block_->context_.stream_ == stream) {
         header_block_.reset();
     }
-    auto* stream = streams_.find(stream_id);
     // After a connection error the owner learns of every stream's end from
     // connection_error(); nghttp2 closing streams while tearing down (for
     // example on the GOAWAY that caused the error) is not a stream event.
@@ -1279,7 +1281,7 @@ bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_so
     if (stream == nullptr || stream->is_aborted()) {
         return false;
     }
-    if (header_block_.has_value() && &header_block_->context_.stream_ == stream) {
+    if (header_block_.has_value() && header_block_->context_.stream_ == stream) {
         header_block_.reset();
     }
     const auto stream_id = stream->id();

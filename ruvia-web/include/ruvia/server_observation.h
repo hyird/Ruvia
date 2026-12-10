@@ -109,14 +109,15 @@ public:
     }
     std::span<const outbound_io_metric> entries() const&& = delete;
 
-    [[nodiscard]] constexpr outbound_io_metric find(std::string_view category) const noexcept {
+    [[nodiscard]] constexpr outbound_io_metric find(std::string_view category) const& noexcept RUVIA_LIFETIMEBOUND {
         for (std::size_t i = 0; i < size_; ++i) {
             if (entries_[i].category_ == category) {
                 return entries_[i];
             }
         }
-        return outbound_io_metric{.category_ = category};
+        return outbound_io_metric{};
     }
+    outbound_io_metric find(std::string_view) const&& = delete;
 
 private:
     std::array<outbound_io_metric, max_categories> entries_{};
@@ -192,14 +193,15 @@ public:
     }
     std::span<const outbound_io_metric> outbound_io() const&& = delete;
 
-    [[nodiscard]] constexpr outbound_io_metric outbound_io(std::string_view category) const noexcept {
+    [[nodiscard]] constexpr outbound_io_metric outbound_io(std::string_view category) const& noexcept RUVIA_LIFETIMEBOUND {
         for (const auto& metric : outbound_io_) {
             if (metric.category_ == category) {
                 return metric;
             }
         }
-        return outbound_io_metric{.category_ = category};
+        return outbound_io_metric{};
     }
+    outbound_io_metric outbound_io(std::string_view) const&& = delete;
 
     [[nodiscard]] constexpr http_protocol_version protocol_version() const noexcept {
         return protocol_version_;
@@ -270,7 +272,7 @@ private:
 // application-owned access-log listener. Request dispatch receives only an internal,
 // allocation-free callback_ref and never participates in this owner's lifetime.
 // 空函数指针构造空回调；未配置时不得调用。所有权与退役语义同 move_only_function。
-using access_log_callback = move_only_function<void(const access_log_record&) noexcept>;
+using access_log_callback = move_only_function<void(const access_log_record&) const noexcept>;
 
 // One connection lost to an exception that escaped its session: a handler bug
 // past the response's point of no return, an error handler that itself failed,
@@ -312,13 +314,13 @@ private:
 // left to go, so the requirement is enforced at compile time rather than
 // swallowed at runtime.
 // 空函数指针与目标析构重入的契约同 access_log_callback。
-using connection_failure_callback = move_only_function<void(const connection_failure_record&) noexcept>;
+using connection_failure_callback = move_only_function<void(const connection_failure_record&) const noexcept>;
 
 class connection_event final {
 public:
-    constexpr connection_event(std::uint64_t id, ip_endpoint local, ip_endpoint remote, bool quic) noexcept :
+    constexpr connection_event(std::uint64_t id, ip_endpoint local, ip_endpoint remote, connection_carrier carrier = connection_carrier::tcp) noexcept :
         endpoints_(id, local, remote),
-        quic_(quic) {}
+        carrier_(carrier) {}
 
     [[nodiscard]] constexpr std::uint64_t connection_id() const noexcept {
         return endpoints_.connection_id();
@@ -333,13 +335,16 @@ public:
         return endpoints_;
     }
 
+    [[nodiscard]] constexpr connection_carrier carrier() const noexcept {
+        return carrier_;
+    }
     [[nodiscard]] constexpr bool quic() const noexcept {
-        return quic_;
+        return carrier_ == connection_carrier::quic;
     }
 
 private:
     connection_endpoints endpoints_;
-    bool quic_;
+    connection_carrier carrier_{connection_carrier::tcp};
 };
 
 enum class connection_close_reason : std::uint8_t {
@@ -374,9 +379,9 @@ struct connection_close_info final {
 // Close runs after ID retirement, outside locks, before the server releases its
 // state reference. Admission and close must not throw. If open throws, close
 // still runs once with empty state, and the failure reaches the failure sink.
-using connection_admission_callback = move_only_function<bool(const connection_event&) noexcept>;
-using connection_open_callback = move_only_function<std::shared_ptr<void>(const connection_event&)>;
-using connection_close_callback = move_only_function<void(const connection_event&, const std::shared_ptr<void>&, const connection_close_info&) noexcept>;
+using connection_admission_callback = move_only_function<bool(const connection_event&) const noexcept>;
+using connection_open_callback = move_only_function<std::shared_ptr<void>(const connection_event&) const>;
+using connection_close_callback = move_only_function<void(const connection_event&, const std::shared_ptr<void>&, const connection_close_info&) const noexcept>;
 
 namespace detail {
 struct server_observation_access;
@@ -400,36 +405,40 @@ public:
         return endpoints_;
     }
 
-    // True for the TLS of an HTTP/3 (QUIC) connection, false for TLS over TCP.
+    // Transport carrier of this TLS handshake (TCP vs HTTP/3 QUIC).
+    [[nodiscard]] constexpr connection_carrier carrier() const noexcept {
+        return carrier_;
+    }
     [[nodiscard]] constexpr bool quic() const noexcept {
-        return quic_;
+        return carrier_ == connection_carrier::quic;
     }
 
     // The complete handshake message (RFC 9846 §4.1.2, RFC 5246 §7.4.1.2):
     // msg_type 1, the 3-byte length and the body, reassembled from however
     // many records or CRYPTO frames carried it. The second ClientHello after a
     // HelloRetryRequest is delivered again, as its own record.
-    [[nodiscard]] constexpr std::span<const std::byte> message() const noexcept {
+    [[nodiscard]] constexpr std::span<const std::byte> message() const& noexcept RUVIA_LIFETIMEBOUND {
         return message_;
     }
+    std::span<const std::byte> message() const&& = delete;
 
 private:
     friend struct detail::server_observation_access;
 
     struct fields_type final {
         connection_endpoints endpoints_;
-        bool quic_;
+        connection_carrier carrier_{connection_carrier::tcp};
         std::span<const std::byte> message_;
     };
 
     explicit constexpr tls_client_hello_record(const fields_type& fields) noexcept :
         endpoints_(fields.endpoints_),
         message_(fields.message_),
-        quic_(fields.quic_) {}
+        carrier_(fields.carrier_) {}
 
     connection_endpoints endpoints_;
     std::span<const std::byte> message_;
-    bool quic_;
+    connection_carrier carrier_{connection_carrier::tcp};
 };
 
 // One read of decrypted HTTP/2 connection input, passed to http2_input_
@@ -445,9 +454,10 @@ public:
     // The connection's inbound bytes in wire order: the records of one
     // connection concatenate to its input from the client connection preface
     // (RFC 9113 §3.4) on. Boundaries are read boundaries, not frame boundaries.
-    [[nodiscard]] constexpr std::span<const std::byte> bytes() const noexcept {
+    [[nodiscard]] constexpr std::span<const std::byte> bytes() const& noexcept RUVIA_LIFETIMEBOUND {
         return bytes_;
     }
+    std::span<const std::byte> bytes() const&& = delete;
 
 private:
     friend struct detail::server_observation_access;
@@ -472,9 +482,10 @@ public:
     [[nodiscard]] constexpr std::uint64_t connection_id() const noexcept {
         return connection_id_;
     }
-    [[nodiscard]] const http2_frame_metadata& metadata() const noexcept {
+    [[nodiscard]] const http2_frame_metadata& metadata() const& noexcept RUVIA_LIFETIMEBOUND {
         return metadata_;
     }
+    const http2_frame_metadata& metadata() const&& = delete;
 
 private:
     friend struct detail::server_observation_access;
@@ -490,9 +501,10 @@ public:
     [[nodiscard]] constexpr std::uint64_t connection_id() const noexcept {
         return connection_id_;
     }
-    [[nodiscard]] const http2_header_metadata& metadata() const noexcept {
+    [[nodiscard]] const http2_header_metadata& metadata() const& noexcept RUVIA_LIFETIMEBOUND {
         return metadata_;
     }
+    const http2_header_metadata& metadata() const&& = delete;
 
 private:
     friend struct detail::server_observation_access;
@@ -509,9 +521,10 @@ public:
     [[nodiscard]] constexpr std::uint64_t connection_id() const noexcept {
         return connection_id_;
     }
-    [[nodiscard]] const http3_frame_metadata& metadata() const noexcept {
+    [[nodiscard]] const http3_frame_metadata& metadata() const& noexcept RUVIA_LIFETIMEBOUND {
         return metadata_;
     }
+    const http3_frame_metadata& metadata() const&& = delete;
 
 private:
     friend struct detail::server_observation_access;
@@ -527,9 +540,10 @@ public:
     [[nodiscard]] constexpr std::uint64_t connection_id() const noexcept {
         return connection_id_;
     }
-    [[nodiscard]] const http3_field_metadata& metadata() const noexcept {
+    [[nodiscard]] const http3_field_metadata& metadata() const& noexcept RUVIA_LIFETIMEBOUND {
         return metadata_;
     }
+    const http3_field_metadata& metadata() const&& = delete;
 
 private:
     friend struct detail::server_observation_access;
@@ -545,15 +559,15 @@ private:
 // owns the connection; workers call the same target concurrently, so it must
 // be thread-safe. Connections only borrow an allocation-free callback_ref.
 // 空函数指针与目标析构重入的契约同 access_log_callback。
-using tls_client_hello_callback = move_only_function<void(const tls_client_hello_record&) noexcept>;
-using http2_input_callback = move_only_function<void(const http2_input_record&) noexcept>;
+using tls_client_hello_callback = move_only_function<void(const tls_client_hello_record&) const noexcept>;
+using http2_input_callback = move_only_function<void(const http2_input_record&) const noexcept>;
 #if defined(RUVIA_ENABLE_HTTP2)
-using http2_frame_callback = move_only_function<void(const http2_frame_record&) noexcept>;
-using http2_headers_callback = move_only_function<void(const http2_headers_record&) noexcept>;
+using http2_frame_callback = move_only_function<void(const http2_frame_record&) const noexcept>;
+using http2_headers_callback = move_only_function<void(const http2_headers_record&) const noexcept>;
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
-using http3_frame_callback = move_only_function<void(const http3_frame_record&) noexcept>;
-using http3_field_callback = move_only_function<void(const http3_field_record&) noexcept>;
+using http3_frame_callback = move_only_function<void(const http3_frame_record&) const noexcept>;
+using http3_field_callback = move_only_function<void(const http3_field_record&) const noexcept>;
 #endif
 
 }  // namespace ruvia

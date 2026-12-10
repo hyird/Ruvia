@@ -103,7 +103,7 @@ bool is_http_cors_controlled_response_header(std::string_view name) noexcept {
     }
 }
 
-void merge_http_vary_tokens(editable_http_headers headers, std::span<const std::string_view> tokens) {
+void merge_http_vary_tokens(editable_http_headers headers, argument_list<std::string_view> tokens) {
     const auto fields = headers.headers();
     std::array<std::string_view, 8> inline_missing{};
     std::size_t inline_missing_count = 0;
@@ -242,8 +242,8 @@ void http_cors_policy::initialize(config_type&& config) {
     for (const auto& suffix_entry : config.allowed_origin_suffixes_) {
         add_suffix(suffix_entry);
     }
-    if (exact_origins_.empty() && suffix_rules_.empty()) {
-        allow_any_origin_ = true;
+    if (!allow_any_origin_ && exact_origins_.empty() && suffix_rules_.empty()) {
+        throw std::invalid_argument("CORS policy requires explicit allowed origins or allow_any_origin_");
     }
     // Fail closed: reflecting every Origin with credentials would let any site
     // read credentialed responses (Fetch forbids "*" with credentials).
@@ -284,9 +284,6 @@ void http_cors_policy::initialize(config_type&& config) {
         } else {
             allowed_headers_.emplace_back(view);
         }
-    }
-    if (allowed_headers_.empty()) {
-        reflect_request_headers_ = true;
     }
     joined_allowed_headers_ = join_tokens(allowed_headers_);
     for (const auto& expose_name : config.expose_headers_) {

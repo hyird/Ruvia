@@ -10,6 +10,17 @@
 #include <type_traits>
 
 namespace ruvia {
+
+template <typename rep_type>
+concept duration_rep =
+    (std::integral<rep_type> || std::floating_point<rep_type>) &&
+    !std::same_as<std::remove_cv_t<rep_type>, bool> &&
+    !std::same_as<std::remove_cv_t<rep_type>, char> &&
+    !std::same_as<std::remove_cv_t<rep_type>, wchar_t> &&
+    !std::same_as<std::remove_cv_t<rep_type>, char8_t> &&
+    !std::same_as<std::remove_cv_t<rep_type>, char16_t> &&
+    !std::same_as<std::remove_cv_t<rep_type>, char32_t>;
+
 namespace detail {
 
 // Converts directly from the original count domain to the requested tick type.
@@ -19,7 +30,7 @@ namespace detail {
 template <typename target_type, typename rep_type, typename period_type>
 [[nodiscard]] constexpr target_type saturating_tick_cast(std::chrono::duration<rep_type, period_type> value) noexcept {
     if constexpr (std::is_unsigned_v<typename target_type::rep> && !std::is_unsigned_v<rep_type>) {
-        if (value.count() <= 0) {
+        if (!(value.count() > 0)) {
             return target_type::zero();
         }
     }
@@ -132,7 +143,7 @@ template <typename target_type, typename rep_type, typename period_type>
 
 }  // namespace detail
 
-template <typename target_type = std::chrono::steady_clock::duration, typename rep_type, typename period_type>
+template <typename target_type = std::chrono::steady_clock::duration, duration_rep rep_type, typename period_type>
 [[nodiscard]] constexpr target_type saturating_duration_cast(std::chrono::duration<rep_type, period_type> value) noexcept {
     static_assert(std::is_integral_v<typename target_type::rep> && std::is_signed_v<typename target_type::rep>);
     return detail::saturating_tick_cast<target_type>(value);
@@ -142,42 +153,40 @@ template <typename target_type = std::chrono::steady_clock::duration, typename r
 // boundary. Non-positive values remain available to each consumer's policy.
 class timeout_duration final {
 public:
+    using duration_type = std::chrono::steady_clock::duration;
+
     constexpr timeout_duration() noexcept = default;
 
-    template <std::integral rep_type, typename period_type>
+    template <duration_rep rep_type, typename period_type>
     constexpr timeout_duration(std::chrono::duration<rep_type, period_type> value) noexcept :
-        value_(saturating_duration_cast<std::chrono::milliseconds>(value)) {}
+        value_(saturating_duration_cast(value)) {}
 
-    template <std::integral count_type>
-    explicit constexpr timeout_duration(count_type milliseconds) noexcept :
-        timeout_duration(std::chrono::duration<count_type, std::milli>(milliseconds)) {}
-
-    [[nodiscard]] constexpr std::chrono::milliseconds value() const noexcept {
+    [[nodiscard]] constexpr duration_type value() const noexcept {
         return value_;
     }
 
     // Mixed comparisons must unwrap explicitly: rounding elapsed time here
-    // could otherwise make a positive fractional millisecond expire early.
+    // could otherwise make a positive fractional tick expire early.
     template <typename left_type, typename right_type>
         requires std::same_as<std::remove_cvref_t<left_type>, timeout_duration> && std::same_as<std::remove_cvref_t<right_type>, timeout_duration>
-    friend constexpr auto operator<=>(left_type&& left, right_type&& right) noexcept {
+    [[nodiscard]] friend constexpr auto operator<=>(left_type&& left, right_type&& right) noexcept {
         return left.value_ <=> right.value_;
     }
 
     template <typename left_type, typename right_type>
         requires std::same_as<std::remove_cvref_t<left_type>, timeout_duration> && std::same_as<std::remove_cvref_t<right_type>, timeout_duration>
-    friend constexpr bool operator==(left_type&& left, right_type&& right) noexcept {
+    [[nodiscard]] friend constexpr bool operator==(left_type&& left, right_type&& right) noexcept {
         return left.value_ == right.value_;
     }
 
 private:
-    std::chrono::milliseconds value_{};
+    duration_type value_{};
 };
 
 // `now + delay`, saturating: a non-positive delay yields `now`, and a sum
 // past the clock's range yields time_point::max(). The one-argument form
 // starts at steady_clock::now().
-template <typename rep_type, typename period_type>
+template <duration_rep rep_type, typename period_type>
 [[nodiscard]] inline std::chrono::steady_clock::time_point deadline_after(std::chrono::steady_clock::time_point now, std::chrono::duration<rep_type, period_type> delay) noexcept {
     using clock_type = std::chrono::steady_clock;
     using duration = clock_type::duration;
@@ -197,16 +206,16 @@ template <typename rep_type, typename period_type>
     return now + duration(static_cast<duration::rep>(ticks));
 }
 
-template <typename rep_type, typename period_type>
+template <duration_rep rep_type, typename period_type>
 [[nodiscard]] inline std::chrono::steady_clock::time_point deadline_after(std::chrono::duration<rep_type, period_type> delay) noexcept {
     return deadline_after(std::chrono::steady_clock::now(), delay);
 }
 
 // Non-positive delays map to zero; positive delays round up to whole
 // milliseconds and saturate at the representable maximum.
-template <typename rep_type, typename period_type>
+template <duration_rep rep_type, typename period_type>
 [[nodiscard]] constexpr std::chrono::milliseconds ceil_milliseconds(std::chrono::duration<rep_type, period_type> value) noexcept {
-    if (value <= std::chrono::duration<rep_type, period_type>::zero()) {
+    if (!(value > std::chrono::duration<rep_type, period_type>::zero())) {
         return std::chrono::milliseconds::zero();
     }
     return saturating_duration_cast<std::chrono::milliseconds>(value);

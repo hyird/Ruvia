@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_DATABASE
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -35,6 +37,15 @@ namespace ruvia {
 
 template <typename entity_type>
 class db_write_query_builder;
+template <typename entity_type>
+class pg_query_builder;
+template <typename entity_type>
+class pg_write_query_builder;
+
+enum class db_soft_delete_filter : std::uint8_t {
+    active_only,
+    include_deleted,
+};
 
 // span 及元素中的文本均为借用；repository 调用入口同步复制或导入。
 // 独立保存 options 时，数组及文本 owner 必须存活到入口消费完成。
@@ -180,6 +191,10 @@ public:
         return prepare_entity_read(query, keys, root_alias, driver);
     }
 
+    static void append_and_where(db_query& query, const db_predicate& predicate, std::string_view table_name, std::string_view alias) {
+        query.and_where(predicate.expression(query, table_name, alias));
+    }
+
 private:
     [[nodiscard]] std::string normalize(std::string_view root_alias, std::string_view path) const;
     [[nodiscard]] static bool uses_source_name(const db_query& query, std::string_view name);
@@ -238,23 +253,23 @@ private:
         db_expression predicate;
         if constexpr (mapping_type::through_join_table) {
             for_each_descriptor<typename mapping_type::source_columns_type>([&]<typename column_type, std::size_t> {
-                conjunction(query, predicate, query.binary(query.column(column_type::referenced.view(), source_alias), db_binary_operator::equal, query.column(column_type::local.view(), junction_alias)));
+                conjunction(query, predicate, query.binary(query.column(column_type::referenced.view(), source_alias), db_binary_op::equal, query.column(column_type::local.view(), junction_alias)));
             });
-            query.join(join, mapping_type::table_name(), predicate, junction_alias);
+            query.join(join, mapping_type::table_name(), junction_alias, predicate);
             predicate = {};
             for_each_descriptor<typename mapping_type::target_columns_type>([&]<typename column_type, std::size_t> {
-                conjunction(query, predicate, query.binary(query.column(column_type::local.view(), junction_alias), db_binary_operator::equal, query.column(column_type::referenced.view(), target_alias)));
+                conjunction(query, predicate, query.binary(query.column(column_type::local.view(), junction_alias), db_binary_op::equal, query.column(column_type::referenced.view(), target_alias)));
             });
         } else {
             (void)junction_alias;
             for_each_descriptor<typename mapping_type::join_columns_type>([&]<typename column_type, std::size_t> {
-                conjunction(query, predicate, query.binary(query.column(column_type::local.view(), source_alias), db_binary_operator::equal, query.column(column_type::referenced.view(), target_alias)));
+                conjunction(query, predicate, query.binary(query.column(column_type::local.view(), source_alias), db_binary_op::equal, query.column(column_type::referenced.view(), target_alias)));
             });
         }
         if (!extra_condition.empty()) {
             conjunction(query, predicate, query.import_expression(extra_condition));
         }
-        query.join(join, target_type::table_name(), predicate, target_alias);
+        query.join(join, target_type::table_name(), target_alias, predicate);
     }
 
     template <typename entity_type, typename relation_type>
@@ -360,21 +375,21 @@ public:
         if (rows.empty()) {
             return result;
         }
-        resolve_columns<entity_type>(rows.front());
+        resolve_columns<entity_type>(rows[0]);
         identities_.reserve(rows.size());
         for (const auto& row : rows) {
-            const auto key = make_key<entity_type>(row, 0, 0, db_relation_plan::root);
-            if (!key) {
+            const auto made_key = make_key<entity_type>(row, 0, 0, db_relation_plan::root);
+            if (!made_key) {
                 throw conversion_error(conversion_error::code_type::unexpected_null, "NULL root primary key in a relation query");
             }
-            auto position = identities_.find(*key);
+            auto position = identities_.find(made_key->key_);
             db_graph_identity identity;
             if (position == identities_.end()) {
                 identity = {result.size(), next_scope_++};
                 entity_type entity;
                 decode_columns(entity, row, 0);
                 result.push_back(std::move(entity));
-                store_identity<entity_type>(*key, identity);
+                store_identity(*made_key, identity);
             } else {
                 identity = position->second;
             }
@@ -387,15 +402,22 @@ private:
     template <typename entity_type>
     void resolve_columns(const db_row& row) {
         columns_.resize(plan_.column_count());
+        const auto names = row.column_names();
         const auto resolve = [&](std::string_view name) {
-            const auto lookup = row.find(name);
-            if (lookup.status_ == unique_lookup_status::repeated) {
-                throw conversion_error(conversion_error::code_type::invalid_format, "duplicate entity projection name in a relation query");
+            constexpr auto absent = (std::numeric_limits<std::size_t>::max)();
+            std::size_t match_index = absent;
+            for (std::size_t idx = 0; idx < names.size(); ++idx) {
+                if (names[idx] == name) {
+                    if (match_index != absent) {
+                        throw conversion_error(conversion_error::code_type::invalid_format, "duplicate entity projection name in a relation query");
+                    }
+                    match_index = idx;
+                }
             }
-            if (lookup.status_ == unique_lookup_status::absent) {
+            if (match_index == absent) {
                 throw conversion_error(conversion_error::code_type::missing_column, "relation query must select every mapped entity column");
             }
-            return static_cast<std::size_t>(lookup.value_ - row.begin());
+            return match_index;
         };
         for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t i> {
             columns_[i] = resolve(column_type::name.view());
@@ -412,21 +434,44 @@ private:
         for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t i> {
             decode_entity_field<entity_type, column_type>(entity, row[columns_[offset + i]]);
         });
+        entity.clear_dirty();
+    }
+
+    struct lookup_key final {
+        db_graph_key key_;
+        bool ephemeral_{false};
+    };
+
+    [[nodiscard]] static std::optional<std::string_view> field_key_text(const db_field& field, std::string& scratch, bool& used_scratch) {
+        used_scratch = false;
+        if (field.is_null()) {
+            return std::nullopt;
+        }
+        if (const auto text = field.raw_text()) {
+            return text;
+        }
+        if (auto owned = field.template as<std::string>()) {
+            scratch = std::move(*owned);
+            used_scratch = true;
+            return std::string_view(scratch);
+        }
+        return std::nullopt;
     }
 
     template <typename entity_type>
-    std::optional<db_graph_key> make_key(const db_row& row, std::size_t offset, std::size_t owner_value, std::size_t relation) {
+    std::optional<lookup_key> make_key(const db_row& row, std::size_t offset, std::size_t owner_value, std::size_t relation) {
         if constexpr (db_primary_key_count<entity_type>() == 1) {
             std::optional<std::string_view> pk;
+            bool used_scratch = false;
             for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t i> {
                 if constexpr (column_type::options.primary_key_) {
-                    pk = row[columns_[offset + i]].value();
+                    pk = field_key_text(row[columns_[offset + i]], pk_scratch_, used_scratch);
                 }
             });
             if (!pk) {
                 return std::nullopt;
             }
-            return db_graph_key{owner_value, relation, *pk};
+            return lookup_key{db_graph_key{owner_value, relation, *pk}, used_scratch};
         } else {
             key_.clear();
             if (key_.capacity() < 64) {
@@ -435,7 +480,8 @@ private:
             std::size_t nulls = 0;
             for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t i> {
                 if constexpr (column_type::options.primary_key_) {
-                    const auto value = row[columns_[offset + i]].value();
+                    bool used_scratch = false;
+                    const auto value = field_key_text(row[columns_[offset + i]], pk_scratch_, used_scratch);
                     if (!value) {
                         ++nulls;
                         return;
@@ -451,16 +497,15 @@ private:
             if (nulls != 0) {
                 return std::nullopt;
             }
-            return db_graph_key{owner_value, relation, key_};
+            return lookup_key{db_graph_key{owner_value, relation, key_}, true};
         }
     }
 
-    template <typename entity_type>
-    void store_identity(db_graph_key key, db_graph_identity identity) {
-        if constexpr (db_primary_key_count<entity_type>() > 1) {
-            key.pk_ = composite_keys_.emplace_front(key.pk_);
+    void store_identity(lookup_key lookup, db_graph_identity identity) {
+        if (lookup.ephemeral_) {
+            lookup.key_.pk_ = owned_keys_.emplace_front(lookup.key_.pk_);
         }
-        identities_.emplace(key, identity);
+        identities_.emplace(lookup.key_, identity);
     }
 
     template <typename entity_type>
@@ -472,33 +517,33 @@ private:
             }
             const auto& node_value = plan_.nodes()[node_index];
             using target_type = typename relation_type::target_entity_type;
-            const auto key = make_key<target_type>(row, node_value.offset_, scope, node_index);
+            const auto made_key = make_key<target_type>(row, node_value.offset_, scope, node_index);
             if constexpr (relation_type::is_collection) {
                 auto& collection_value = entity.template ensure_relation_collection<relation_type::name>();
-                if (!key) {
+                if (!made_key) {
                     return;
                 }
-                auto position = identities_.find(*key);
+                auto position = identities_.find(made_key->key_);
                 db_graph_identity identity;
                 if (position == identities_.end()) {
                     identity = {collection_value.size(), next_scope_++};
                     target_type child_value;
                     decode_columns(child_value, row, node_value.offset_);
                     collection_value.push_back(std::move(child_value));
-                    store_identity<target_type>(*key, identity);
+                    store_identity(*made_key, identity);
                 } else {
                     identity = position->second;
                 }
                 decode_relations(collection_value[identity.index_], row, node_index, identity.scope_);
             } else {
-                if (!key) {
+                if (!made_key) {
                     if (entity.template is_set<relation_type::name>() && !entity.template is_null<relation_type::name>()) {
                         throw conversion_error(conversion_error::code_type::unexpected_row_count, "inconsistent to-one rows in a relation query");
                     }
                     entity.template set_relation_null<relation_type::name>();
                     return;
                 }
-                auto position = identities_.find(*key);
+                auto position = identities_.find(made_key->key_);
                 db_graph_identity identity;
                 if (position == identities_.end()) {
                     if (entity.template is_set<relation_type::name>()) {
@@ -507,23 +552,23 @@ private:
                     identity = {0, next_scope_++};
                     auto& child_value = entity.template emplace_relation<relation_type::name>();
                     decode_columns(child_value, row, node_value.offset_);
-                    store_identity<target_type>(*key, identity);
+                    store_identity(*made_key, identity);
                 } else {
                     identity = position->second;
                 }
-                decode_relations(entity.template relation<relation_type::name>(), row, node_index, identity.scope_);
+                decode_relations(entity.template mutable_relation<relation_type::name>(), row, node_index, identity.scope_);
             }
         });
     }
 
     const db_relation_plan& plan_;
     std::vector<std::size_t> columns_;
+    std::forward_list<std::string> owned_keys_;
     std::unordered_map<db_graph_key, db_graph_identity, db_graph_key_hash> identities_;
-    std::forward_list<std::string> composite_keys_;
     std::string key_;
+    std::string pk_scratch_;
     std::size_t next_scope_{1};
 };
-
 template <typename entity_type>
 struct db_map_related_entities final {
     db_relation_plan plan_;
@@ -547,79 +592,155 @@ struct db_map_first_related_entity final {
     }
 };
 
-// Imports each source into `query` and passes the staged items to `consume`
-// in one call; small lists stay on the stack.
-template <typename source_type, typename import_type, typename consume_type>
-void import_db_expressions(std::span<const source_type> sources, import_type&& import_one, consume_type&& consume) {
-    using staged_type = std::remove_cvref_t<std::invoke_result_t<import_type&, const source_type&>>;
-    static constexpr std::size_t inline_capacity = 16;
-    if (sources.size() <= inline_capacity) {
-        std::array<staged_type, inline_capacity> imported{};
-        for (std::size_t i = 0; i < sources.size(); ++i) {
-            imported[i] = import_one(sources[i]);
-        }
-        consume(std::span<const staged_type>(imported.data(), sources.size()));
-        return;
-    }
-    std::vector<staged_type> imported;
-    imported.reserve(sources.size());
-    for (const auto& source : sources) {
-        imported.push_back(import_one(source));
-    }
-    consume(std::span<const staged_type>(imported));
-}
-
-}  // namespace detail
-
-class db_values_builder final {
-public:
-    explicit db_values_builder(std::span<const std::string_view> columns) {
-        if (columns.empty()) {
-            throw std::invalid_argument("db_values_builder requires at least one column");
-        }
-        columns_.reserve(columns.size());
-        for (const auto column : columns) {
-            columns_.emplace_back(column);
-        }
-    }
-    explicit db_values_builder(std::initializer_list<std::string_view> columns) :
-        db_values_builder(std::span<const std::string_view>(columns.begin(), columns.size())) {}
-
-    db_values_builder& row(argument_list<db_expr> values) & RUVIA_LIFETIMEBOUND {
-        if (values.span().size() != columns_.size()) {
-            throw std::invalid_argument("db_values_builder row width differs from column count");
-        }
-        query_.values(values.span());
-        return *this;
-    }
-    db_values_builder&& row(argument_list<db_expr> values) && RUVIA_LIFETIMEBOUND {
-        return std::move(row(values.span()));
-    }
-
-    [[nodiscard]] const db_query& query() const& noexcept RUVIA_LIFETIMEBOUND {
-        return query_;
-    }
-    const db_query& query() const&& = delete;
-    [[nodiscard]] db_query take_query() && noexcept {
-        return std::move(query_);
-    }
-    db_query take_query() & = delete;
-    [[nodiscard]] std::span<const std::string> columns() const& noexcept RUVIA_LIFETIMEBOUND {
-        return columns_;
-    }
-    std::span<const std::string> columns() const&& = delete;
-    [[nodiscard]] std::vector<std::string> take_columns() && noexcept {
-        return std::exchange(columns_, {});
-    }
-    std::vector<std::string> take_columns() & = delete;
-
-private:
-    db_query query_;
-    std::vector<std::string> columns_;
+struct db_preload_node final {
+    std::string relation_name_;
+    std::vector<db_preload_node> children_{};
 };
 
-namespace detail {
+[[nodiscard]] db_preload_node& ensure_preload_child(std::vector<db_preload_node>& children, std::string_view name);
 
+template <typename entity_type>
+void add_preload_path_into(std::vector<db_preload_node>& children, std::string_view path, std::size_t depth) {
+    if (path.empty() || depth >= max_db_query_depth) {
+        throw std::invalid_argument("relation path is empty or exceeds query nesting depth");
+    }
+    const auto dot = path.find('.');
+    const auto name = path.substr(0, dot);
+    const auto rest = dot == std::string_view::npos ? std::string_view{} : path.substr(dot + 1);
+    if (name.empty() || (dot != std::string_view::npos && rest.empty())) {
+        throw std::invalid_argument("relation path contains an empty component");
+    }
+    bool found = false;
+    for_each_descriptor<typename entity_type::relations_type>([&]<typename relation_type, std::size_t> {
+        if (name != relation_type::name.view()) {
+            return;
+        }
+        found = true;
+        validate_db_relation<entity_type, relation_type>();
+        auto& node = ensure_preload_child(children, name);
+        if (!rest.empty()) {
+            add_preload_path_into<typename relation_type::target_entity_type>(node.children_, rest, depth + 1);
+        }
+    });
+    if (!found) {
+        throw std::invalid_argument("unknown database entity relation");
+    }
+}
+
+class db_preload_plan final {
+public:
+    db_preload_plan() = default;
+    db_preload_plan(const db_preload_plan&) = default;
+    db_preload_plan& operator=(const db_preload_plan&) = default;
+    db_preload_plan(db_preload_plan&&) noexcept = default;
+    db_preload_plan& operator=(db_preload_plan&&) noexcept = default;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return nodes_.empty();
+    }
+    [[nodiscard]] const std::vector<db_preload_node>& nodes() const& noexcept RUVIA_LIFETIMEBOUND {
+        return nodes_;
+    }
+    std::vector<db_preload_node> nodes() const&& = delete;
+
+    template <typename entity_type>
+    void add(std::string_view path) {
+        add_preload_path_into<entity_type>(nodes_, path, 0);
+    }
+
+private:
+    std::vector<db_preload_node> nodes_{};
+};
+
+template <typename val_type>
+void append_select_in_key_part(std::string& key, const val_type& value) {
+    using type = std::remove_cvref_t<val_type>;
+    if constexpr (std::is_same_v<type, bool>) {
+        key.push_back('b');
+        key.push_back(value ? '1' : '0');
+    } else if constexpr (is_model_integer<type>) {
+        key.push_back('n');
+        if constexpr (std::is_signed_v<type>) {
+            if (value < 0) {
+                append_db_number(key, static_cast<std::int64_t>(value));
+            } else {
+                append_db_number(key, static_cast<std::uint64_t>(value));
+            }
+        } else {
+            append_db_number(key, static_cast<std::uint64_t>(value));
+        }
+        key.push_back(';');
+    } else if constexpr (std::is_floating_point_v<type>) {
+        key.push_back('f');
+        append_db_number(key, static_cast<double>(value));
+        key.push_back(';');
+    } else if constexpr (std::is_same_v<type, std::string> || std::is_same_v<type, string>) {
+        const std::string_view sv(value);
+        key.push_back('s');
+        append_db_number(key, static_cast<std::uint64_t>(sv.size()));
+        key.push_back(':');
+        key.append(sv);
+    } else if constexpr (std::is_same_v<type, bytes>) {
+        const auto bv = value.view();
+        key.push_back('x');
+        append_db_number(key, static_cast<std::uint64_t>(bv.size()));
+        key.push_back(':');
+        key.append(as_chars(bv));
+    } else if constexpr (std::is_same_v<type, uuid>) {
+        key.push_back('u');
+        key.append(value.to_string());
+    } else if constexpr (std::is_same_v<type, decimal>) {
+        key.push_back('d');
+        value.append_to(key);
+        key.push_back(';');
+    } else if constexpr (is_civil_date<type>) {
+        key.push_back('c');
+        append_civil_date(key, value);
+    } else if constexpr (is_chrono_timestamp<type>) {
+        key.push_back('t');
+        append_db_number(key, std::chrono::duration_cast<std::chrono::microseconds>(value.time_since_epoch()).count());
+        key.push_back(';');
+    } else if constexpr (is_ruvia_enum<type>) {
+        const auto name = require_enum_name(value);
+        key.push_back('e');
+        append_db_number(key, static_cast<std::uint64_t>(name.size()));
+        key.push_back(':');
+        key.append(name);
+    } else {
+        static_assert(std::is_same_v<type, void>, "unsupported select_in relation key type");
+    }
+}
+
+template <typename entity_type>
+consteval std::string_view delete_date_column() noexcept {
+    std::string_view result{};
+    for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
+        if constexpr (c_type::options.delete_date_) {
+            result = c_type::name.view();
+        }
+    });
+    return result;
+}
+template <typename entity_type>
+consteval std::string_view update_date_column() noexcept {
+    std::string_view result{};
+    for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
+        if constexpr (c_type::options.update_date_) {
+            result = c_type::name.view();
+        }
+    });
+    return result;
+}
+template <typename entity_type>
+consteval std::string_view version_column() noexcept {
+    std::string_view result{};
+    for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
+        if constexpr (c_type::options.version_) {
+            result = c_type::name.view();
+        }
+    });
+    return result;
+}
 // Runtime column names resolve against one descriptor table per entity.
 struct db_column_info final {
     std::string_view name_;
@@ -635,37 +756,6 @@ inline constexpr auto db_entity_columns = []<typename... columns_type>(std::tupl
 }(static_cast<typename e_type::columns_type*>(nullptr));
 const db_column_info& require_db_column(std::span<const db_column_info> columns, std::string_view name);
 void validate_insert_columns(std::span<const db_column_info> entity_columns, std::span<const std::string_view> columns);
-// Lifecycle columns are writable by the db_column invariant.
-template <typename e_type>
-consteval std::string_view delete_date_column() noexcept {
-    std::string_view result{};
-    for_each_descriptor<typename e_type::columns_type>([&]<typename c_type, std::size_t> {
-        if constexpr (c_type::options.delete_date_) {
-            result = c_type::name.view();
-        }
-    });
-    return result;
-}
-template <typename e_type>
-consteval std::string_view update_date_column() noexcept {
-    std::string_view result{};
-    for_each_descriptor<typename e_type::columns_type>([&]<typename c_type, std::size_t> {
-        if constexpr (c_type::options.update_date_) {
-            result = c_type::name.view();
-        }
-    });
-    return result;
-}
-template <typename e_type>
-consteval std::string_view version_column() noexcept {
-    std::string_view result{};
-    for_each_descriptor<typename e_type::columns_type>([&]<typename c_type, std::size_t> {
-        if constexpr (c_type::options.version_) {
-            result = c_type::name.view();
-        }
-    });
-    return result;
-}
 // The one lifecycle policy for ORM-generated UPDATE and conflict-update
 // assignments: update_date_ takes now() and version_ increments by one, unless
 // the statement assigns that column itself (`assigned`).
@@ -760,7 +850,7 @@ struct db_map_exists final {
         if (rows.size() != 1) {
             throw conversion_error(conversion_error::code_type::unexpected_row_count, "database exists did not return exactly one row");
         }
-        const auto value = rows.front()["exists"].template as<bool>();
+        const auto value = rows[0].at("exists").template as<bool>();
         if (!value) {
             throw conversion_error(conversion_error::code_type::unexpected_null, "database exists column is NULL");
         }
@@ -839,12 +929,7 @@ struct db_map_projection final {
         return result_value;
     }
     entity_rows<e_type> operator()(db_rows&& rows) const {
-        auto result_value = db_result_access::make_entity_rows<e_type>(rows.size());
-        db_entity_row_decoder<e_type> decoder(selected_columns_, wildcard_);
-        for (std::size_t row_index = 0; row_index < rows.size(); ++row_index) {
-            result_value.push_back(decoder.decode(rows, row_index));
-        }
-        return result_value;
+        return (*this)(std::as_const(rows));
     }
 
     std::array<bool, std::tuple_size_v<typename e_type::columns_type>> selected_columns_{};
@@ -858,16 +943,429 @@ struct db_map_first_projection final {
             return std::nullopt;
         }
         db_entity_row_decoder<e_type> decoder(mapper_.selected_columns_, mapper_.wildcard_);
-        return decoder.decode(rows, 0);
+        return decoder.decode(rows[0]);
     }
 };
+
+template <typename entity_type, typename join_columns_type, bool use_local>
+[[nodiscard]] bool extract_join_key(const entity_type& entity, std::string& key_out, std::vector<db_value>* values_out) {
+    key_out.clear();
+    if (values_out != nullptr) {
+        values_out->clear();
+        values_out->reserve(std::tuple_size_v<join_columns_type>);
+    }
+    bool missing_or_null = false;
+    for_each_descriptor<join_columns_type>([&]<typename join_col, std::size_t> {
+        const auto visit_col = [&]<fixed_string col_name>() {
+            if (!entity.template is_set<col_name>()) {
+                throw std::logic_error("select_in relation preload requires join key column to be loaded");
+            }
+            if (entity.template is_null<col_name>()) {
+                missing_or_null = true;
+                return;
+            }
+            if (!missing_or_null) {
+                const auto& val = entity.template get<col_name>();
+                append_select_in_key_part(key_out, val);
+                if (values_out != nullptr) {
+                    values_out->push_back(entity_db_value(val));
+                }
+            }
+        };
+        if constexpr (use_local) {
+            visit_col.template operator()<join_col::local>();
+        } else {
+            visit_col.template operator()<join_col::referenced>();
+        }
+    });
+    if (missing_or_null && values_out != nullptr) {
+        values_out->clear();
+    }
+    return !missing_or_null;
+}
+
+template <typename entity_type>
+[[nodiscard]] task<void> preload_entity_rows(db_statement_runner runner, entity_rows<entity_type>& roots, const std::vector<db_preload_node>& nodes, bool with_deleted);
+
+template <typename source_type, typename relation_type>
+[[nodiscard]] task<void> preload_single_relation(db_statement_runner runner, entity_rows<source_type>& roots, const std::vector<db_preload_node>& children, bool with_deleted) {
+    using target_type = typename relation_type::target_entity_type;
+    using mapping_type = db_relation_mapping<source_type, relation_type>;
+    constexpr std::size_t max_in_chunk = 500U;
+
+    for (auto& owner : roots) {
+        if constexpr (relation_type::is_collection) {
+            (void)owner.template ensure_relation_collection<relation_type::name>();
+        } else {
+            owner.template set_relation_null<relation_type::name>();
+        }
+    }
+
+    const auto append_in_filter = [](db_query& query, std::string_view table_name, std::string_view alias, std::span<const std::string_view> columns, std::span<const std::vector<db_value>> chunk_values) {
+        if (columns.size() == 1U) {
+            std::vector<db_expr> value_exprs;
+            value_exprs.reserve(chunk_values.size());
+            for (const auto& tuple_vals : chunk_values) {
+                value_exprs.push_back(db_expr::value(tuple_vals[0]));
+            }
+            query.and_where(db_expr::binary(db_expr::table_column(alias, columns[0]), db_binary_operator::in, db_expr::list(value_exprs)));
+        } else {
+            std::vector<db_expr> lhs_cols;
+            lhs_cols.reserve(columns.size());
+            for (const auto col : columns) {
+                lhs_cols.push_back(db_expr::table_column(alias, col));
+            }
+            std::vector<std::vector<db_expr>> row_exprs;
+            row_exprs.reserve(chunk_values.size());
+            std::vector<db_tuple> tuple_rows;
+            tuple_rows.reserve(chunk_values.size());
+            for (const auto& tuple_vals : chunk_values) {
+                auto& row_elems = row_exprs.emplace_back();
+                row_elems.reserve(tuple_vals.size());
+                for (const auto& val : tuple_vals) {
+                    row_elems.push_back(db_expr::value(val));
+                }
+                tuple_rows.emplace_back(std::span<const db_expr>(row_elems));
+            }
+            const auto pred = db_tuple(std::span<const db_expr>(lhs_cols)).in(std::span<const db_tuple>(tuple_rows));
+            db_relation_plan::append_and_where(query, pred, table_name, alias);
+        }
+    };
+
+    if constexpr (!mapping_type::through_join_table) {
+        using join_columns_type = typename mapping_type::join_columns_type;
+        constexpr auto join_col_count = std::tuple_size_v<join_columns_type>;
+        std::array<std::string_view, join_col_count> target_columns{};
+        for_each_descriptor<join_columns_type>([&]<typename join_col, std::size_t idx> {
+            target_columns[idx] = join_col::referenced.view();
+        });
+
+        std::unordered_map<std::string, std::vector<std::size_t>> key_to_owners;
+        std::vector<std::vector<db_value>> unique_key_values;
+        key_to_owners.reserve(roots.size());
+        unique_key_values.reserve(roots.size());
+        std::string key_scratch;
+        std::vector<db_value> val_scratch;
+        for (std::size_t owner_idx = 0; owner_idx < roots.size(); ++owner_idx) {
+            if (!extract_join_key<source_type, join_columns_type, true>(roots[owner_idx], key_scratch, &val_scratch)) {
+                continue;
+            }
+            auto [it, inserted] = key_to_owners.try_emplace(key_scratch);
+            if (inserted) {
+                unique_key_values.push_back(std::move(val_scratch));
+            }
+            it->second.push_back(owner_idx);
+        }
+        if (unique_key_values.empty()) {
+            co_return;
+        }
+
+        const auto target_alias = unqualified_db_name(target_type::table_name());
+        entity_rows<target_type> loaded_targets;
+        for (std::size_t offset = 0; offset < unique_key_values.size(); offset += max_in_chunk) {
+            const auto count = (std::min)(max_in_chunk, unique_key_values.size() - offset);
+            const auto chunk = std::span<const std::vector<db_value>>(unique_key_values.data() + offset, count);
+            db_query q;
+            select_entity<target_type>(q, target_alias);
+            append_in_filter(q, target_type::table_name(), target_alias, target_columns, chunk);
+            constexpr auto del_col = delete_date_column<target_type>();
+            if constexpr (!del_col.empty()) {
+                if (!with_deleted) {
+                    db_relation_plan::append_and_where(q, db_expr::table_column(target_alias, del_col).is_null(), target_type::table_name(), target_alias);
+                }
+            }
+            if constexpr (relation_type::is_collection) {
+                for_each_descriptor<typename target_type::columns_type>([&]<typename col_type, std::size_t> {
+                    if constexpr (col_type::options.primary_key_) {
+                        q.add_order_by(db_expr::table_column(target_alias, col_type::name.view()), order_direction::asc);
+                    }
+                });
+            }
+            auto chunk_rows = co_await runner.template query_mapped<entity_rows<target_type>>(q, db_map_projection<target_type>({}));
+            loaded_targets.reserve(loaded_targets.size() + chunk_rows.size());
+            for (auto& item : chunk_rows) {
+                loaded_targets.push_back(std::move(item));
+            }
+        }
+        if (loaded_targets.empty()) {
+            co_return;
+        }
+        if (!children.empty()) {
+            co_await preload_entity_rows<target_type>(runner, loaded_targets, children, with_deleted);
+        }
+        for (auto& target : loaded_targets) {
+            if (!extract_join_key<target_type, join_columns_type, false>(target, key_scratch, nullptr)) {
+                continue;
+            }
+            const auto it = key_to_owners.find(key_scratch);
+            if (it == key_to_owners.end()) {
+                continue;
+            }
+            const auto& owner_indices = it->second;
+            for (std::size_t pos = 0; pos < owner_indices.size(); ++pos) {
+                auto& owner = roots[owner_indices[pos]];
+                const bool last_owner = (pos + 1U == owner_indices.size());
+                if constexpr (relation_type::is_collection) {
+                    auto& collection_value = owner.template ensure_relation_collection<relation_type::name>();
+                    collection_value.push_back(last_owner ? std::move(target) : target.clone());
+                } else {
+                    if (owner.template has_value<relation_type::name>()) {
+                        throw conversion_error(conversion_error::code_type::unexpected_row_count, "to-one relation returned more than one target");
+                    }
+                    owner.template emplace_relation<relation_type::name>() = last_owner ? std::move(target) : target.clone();
+                }
+            }
+        }
+        co_return;
+    } else {
+        using source_cols = typename mapping_type::source_columns_type;
+        using target_cols = typename mapping_type::target_columns_type;
+        constexpr auto source_col_count = std::tuple_size_v<source_cols>;
+        std::array<std::string_view, source_col_count> jt_source_columns{};
+        for_each_descriptor<source_cols>([&]<typename join_col, std::size_t idx> {
+            jt_source_columns[idx] = join_col::local.view();
+        });
+
+        std::unordered_map<std::string, std::vector<std::size_t>> key_to_owners;
+        std::vector<std::vector<db_value>> unique_key_values;
+        key_to_owners.reserve(roots.size());
+        unique_key_values.reserve(roots.size());
+        std::string key_scratch;
+        std::vector<db_value> val_scratch;
+        for (std::size_t owner_idx = 0; owner_idx < roots.size(); ++owner_idx) {
+            if (!extract_join_key<source_type, source_cols, false>(roots[owner_idx], key_scratch, &val_scratch)) {
+                continue;
+            }
+            auto [it, inserted] = key_to_owners.try_emplace(key_scratch);
+            if (inserted) {
+                unique_key_values.push_back(std::move(val_scratch));
+            }
+            it->second.push_back(owner_idx);
+        }
+        if (unique_key_values.empty()) {
+            co_return;
+        }
+
+        std::array<std::string, source_col_count> m2m_aliases{};
+        for (std::size_t idx = 0; idx < source_col_count; ++idx) {
+            m2m_aliases[idx] = "__ruvia_m2m_";
+            append_db_number(m2m_aliases[idx], static_cast<std::uint64_t>(idx));
+        }
+
+        struct m2m_edge final {
+            std::size_t owner_idx_{0};
+            std::size_t target_idx_{0};
+        };
+        entity_rows<target_type> unique_targets;
+        std::unordered_map<std::string, std::size_t> target_pk_map;
+        std::vector<std::size_t> target_ref_counts;
+        std::vector<m2m_edge> edges;
+
+        std::array<bool, std::tuple_size_v<typename target_type::columns_type>> target_selected{};
+        target_selected.fill(true);
+        db_entity_row_decoder<target_type> decoder(target_selected);
+
+        for (std::size_t offset = 0; offset < unique_key_values.size(); offset += max_in_chunk) {
+            const auto count = (std::min)(max_in_chunk, unique_key_values.size() - offset);
+            const auto chunk = std::span<const std::vector<db_value>>(unique_key_values.data() + offset, count);
+
+            db_query q;
+            std::vector<db_selection> projections;
+            projections.reserve(source_col_count + std::tuple_size_v<typename target_type::columns_type>);
+            for_each_descriptor<source_cols>([&]<typename join_col, std::size_t idx> {
+                projections.push_back(db_expr::table_column("__ruvia_jt", join_col::local.view()).as(m2m_aliases[idx]));
+            });
+            for_each_descriptor<typename target_type::columns_type>([&]<typename col_type, std::size_t> {
+                projections.push_back(db_expr::table_column("__ruvia_t", col_type::name.view()));
+            });
+            q.select(projections).from(target_type::table_name(), "__ruvia_t");
+
+            std::optional<db_expr> join_on;
+            for_each_descriptor<target_cols>([&]<typename join_col, std::size_t> {
+                auto term = db_expr::binary(
+                    db_expr::table_column("__ruvia_t", join_col::referenced.view()),
+                    db_binary_operator::equal,
+                    db_expr::table_column("__ruvia_jt", join_col::local.view()));
+                join_on = join_on ? db_expr::binary(*join_on, db_binary_operator::and_, term) : std::move(term);
+            });
+            q.join(db_join_type::inner, mapping_type::table_name(), "__ruvia_jt", *join_on);
+            append_in_filter(q, mapping_type::table_name(), "__ruvia_jt", jt_source_columns, chunk);
+            constexpr auto del_col = delete_date_column<target_type>();
+            if constexpr (!del_col.empty()) {
+                if (!with_deleted) {
+                    db_relation_plan::append_and_where(q, db_expr::table_column("__ruvia_t", del_col).is_null(), target_type::table_name(), "__ruvia_t");
+                }
+            }
+            for_each_descriptor<typename target_type::columns_type>([&]<typename col_type, std::size_t> {
+                if constexpr (col_type::options.primary_key_) {
+                    q.add_order_by(db_expr::table_column("__ruvia_t", col_type::name.view()), order_direction::asc);
+                }
+            });
+
+            const auto rows = co_await runner.query(q);
+            for (const auto& row : rows) {
+                key_scratch.clear();
+                for_each_descriptor<source_cols>([&]<typename join_col, std::size_t idx> {
+                    constexpr auto ref_idx = source_type::template column_index<join_col::referenced>();
+                    using source_key_type = typename std::tuple_element_t<ref_idx, typename source_type::columns_type>::value_type;
+                    auto owner_part = entity_value_slot<source_key_type>::make_value();
+                    decode_db_field(row[idx], owner_part);
+                    append_select_in_key_part(key_scratch, owner_part);
+                });
+                const auto owner_it = key_to_owners.find(key_scratch);
+                if (owner_it == key_to_owners.end()) {
+                    continue;
+                }
+                auto target_entity = decoder.decode(row);
+                std::size_t target_idx = 0;
+                if constexpr (db_primary_key_count<target_type>() > 0) {
+                    std::string target_pk;
+                    for_each_descriptor<typename target_type::columns_type>([&]<typename col_type, std::size_t> {
+                        if constexpr (col_type::options.primary_key_) {
+                            append_select_in_key_part(target_pk, target_entity.template get<col_type::name>());
+                        }
+                    });
+                    auto [pk_it, inserted] = target_pk_map.try_emplace(std::move(target_pk), unique_targets.size());
+                    if (inserted) {
+                        unique_targets.push_back(std::move(target_entity));
+                        target_ref_counts.push_back(0);
+                    }
+                    target_idx = pk_it->second;
+                } else {
+                    target_idx = unique_targets.size();
+                    unique_targets.push_back(std::move(target_entity));
+                    target_ref_counts.push_back(0);
+                }
+                for (const auto owner_idx : owner_it->second) {
+                    edges.push_back({owner_idx, target_idx});
+                    ++target_ref_counts[target_idx];
+                }
+            }
+        }
+        if (unique_targets.empty()) {
+            co_return;
+        }
+        if (!children.empty()) {
+            co_await preload_entity_rows<target_type>(runner, unique_targets, children, with_deleted);
+        }
+        for (const auto& edge : edges) {
+            auto& remaining = target_ref_counts[edge.target_idx_];
+            auto& collection_value = roots[edge.owner_idx_].template ensure_relation_collection<relation_type::name>();
+            if (--remaining == 0) {
+                collection_value.push_back(std::move(unique_targets[edge.target_idx_]));
+            } else {
+                collection_value.push_back(unique_targets[edge.target_idx_].clone());
+            }
+        }
+        co_return;
+    }
+}
+
+template <typename entity_type>
+task<void> preload_entity_rows(db_statement_runner runner, entity_rows<entity_type>& roots, const std::vector<db_preload_node>& nodes, bool with_deleted) {
+    if (roots.empty() || nodes.empty()) {
+        co_return;
+    }
+    for (const auto& node : nodes) {
+        std::optional<task<void>> step;
+        for_each_descriptor<typename entity_type::relations_type>([&]<typename relation_type, std::size_t> {
+            if (node.relation_name_ == relation_type::name.view()) {
+                step.emplace(preload_single_relation<entity_type, relation_type>(runner, roots, node.children_, with_deleted));
+            }
+        });
+        if (!step) {
+            throw std::invalid_argument("unknown database entity relation");
+        }
+        co_await std::move(*step);
+    }
+}
+
+[[nodiscard]] inline task<db_exec_result> completed_db_exec_result(std::uint64_t affected_rows) {
+    co_return db_result_access::make_exec_result(affected_rows);
+}
+
+// Imports each source into `query` and passes the staged items to `consume`
+// in one call; small lists stay on the stack.
+template <typename source_type, typename import_type, typename consume_type>
+void import_db_expressions(std::span<const source_type> sources, import_type&& import_one, consume_type&& consume) {
+    using staged_type = std::remove_cvref_t<std::invoke_result_t<import_type&, const source_type&>>;
+    static constexpr std::size_t inline_capacity = 16;
+    if (sources.size() <= inline_capacity) {
+        std::array<staged_type, inline_capacity> imported{};
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+            imported[i] = import_one(sources[i]);
+        }
+        consume(std::span<const staged_type>(imported.data(), sources.size()));
+        return;
+    }
+    std::vector<staged_type> imported;
+    imported.reserve(sources.size());
+    for (const auto& source : sources) {
+        imported.push_back(import_one(source));
+    }
+    consume(std::span<const staged_type>(imported));
+}
+
+}  // namespace detail
+
+class db_values_builder final {
+public:
+    explicit db_values_builder(argument_list<std::string_view> column_list) {
+        const auto columns = column_list.span();
+        if (columns.empty()) {
+            throw std::invalid_argument("db_values_builder requires at least one column");
+        }
+        columns_.reserve(columns.size());
+        for (const auto column : columns) {
+            columns_.emplace_back(column);
+        }
+    }
+
+    db_values_builder& row(argument_list<db_expr> values) & RUVIA_LIFETIMEBOUND {
+        if (values.span().size() != columns_.size()) {
+            throw std::invalid_argument("db_values_builder row width differs from column count");
+        }
+        query_.values(values.span());
+        return *this;
+    }
+    db_values_builder&& row(argument_list<db_expr> values) && RUVIA_LIFETIMEBOUND {
+        return std::move(row(values.span()));
+    }
+
+    [[nodiscard]] const db_query& query() const& noexcept RUVIA_LIFETIMEBOUND {
+        return query_;
+    }
+    const db_query& query() const&& = delete;
+    [[nodiscard]] db_query take_query() && noexcept {
+        return std::move(query_);
+    }
+    db_query take_query() & = delete;
+    [[nodiscard]] std::span<const std::string> columns() const& noexcept RUVIA_LIFETIMEBOUND {
+        return columns_;
+    }
+    std::span<const std::string> columns() const&& = delete;
+    [[nodiscard]] std::vector<std::string> take_columns() && noexcept {
+        return std::exchange(columns_, {});
+    }
+    std::vector<std::string> take_columns() & = delete;
+
+private:
+    db_query query_;
+    std::vector<std::string> columns_;
+};
+
+namespace detail {
+
 template <db_mapped_value scalar_type>
 struct db_map_scalar final {
     std::optional<scalar_type> operator()(db_rows&& rows) const {
         if (rows.empty()) {
             return std::nullopt;
         }
-        auto& field = db_result_access::first_field(rows, 0);
+        if (rows[0].size() == 0) {
+            throw conversion_error(conversion_error::code_type::missing_column, "database scalar result has no column");
+        }
+        const auto field = rows[0][std::size_t{0}];
         if (field.is_null()) {
             return std::nullopt;
         }
@@ -882,7 +1380,10 @@ struct db_map_scalars final {
         std::vector<scalar_type> result;
         result.reserve(rows.size());
         for (std::size_t row_index = 0; row_index < rows.size(); ++row_index) {
-            auto& field = db_result_access::first_field(rows, row_index);
+            if (rows[row_index].size() == 0) {
+                throw conversion_error(conversion_error::code_type::missing_column, "database scalar result has no column");
+            }
+            const auto field = rows[row_index][std::size_t{0}];
             if (field.is_null()) {
                 throw conversion_error(conversion_error::code_type::unexpected_null, "database scalar column is NULL");
             }
@@ -899,17 +1400,6 @@ struct db_map_raw_and_entities final {
     std::pair<entity_rows<e_type>, db_rows> operator()(db_rows&& rows) const {
         auto entities = mapper_(rows);
         return {std::move(entities), std::move(rows)};
-    }
-};
-template <typename e_type>
-struct db_map_required_one final {
-    db_map_projection<e_type> mapper_;
-    e_type operator()(db_rows&& rows) const {
-        if (rows.size() != 1) {
-            throw conversion_error(conversion_error::code_type::unexpected_row_count, "database save did not return the saved row");
-        }
-        db_entity_row_decoder<e_type> decoder(mapper_.selected_columns_, mapper_.wildcard_);
-        return decoder.decode(rows, 0);
     }
 };
 struct db_selected_projection final {
@@ -944,7 +1434,7 @@ public:
 
     db_query_builder& select(argument_list<db_selection> field_list) & RUVIA_LIFETIMEBOUND {
         const auto fields_value = field_list.span();
-        require_plain_projection();
+        require_no_join_hydration();
         for (const auto& field : fields_value) {
             if (!field.has_expression() && !field.is_wildcard()) {
                 detail::require_db_column(detail::db_entity_columns<entity_type>, field.column_);
@@ -964,7 +1454,7 @@ public:
     }
     db_query_builder& add_select(argument_list<db_selection> field_list) & RUVIA_LIFETIMEBOUND {
         const auto fields_value = field_list.span();
-        require_plain_projection();
+        require_no_join_hydration();
         if (fields_value.empty()) {
             throw std::invalid_argument("add_select requires at least one field");
         }
@@ -1005,7 +1495,7 @@ public:
     template <typename joined_type>
     db_query_builder& join(db_join_type type, std::string_view alias, const db_predicate& on = {}) & RUVIA_LIFETIMEBOUND {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
-        query_.join(type, joined_type::table_name(), detail::import_join_predicate<joined_type, entity_type>(query_, on, alias_, alias), alias);
+        query_.join(type, joined_type::table_name(), alias, detail::import_join_predicate<joined_type, entity_type>(query_, on, alias_, alias));
         return *this;
     }
     template <typename joined_type>
@@ -1013,28 +1503,20 @@ public:
         return std::move(join<joined_type>(type, alias, on));
     }
     template <typename joined_type>
-    db_query_builder& join(db_join_type type, std::string_view alias, std::span<const std::string_view> using_columns) & RUVIA_LIFETIMEBOUND {
+    db_query_builder& join_using(db_join_type type, std::string_view alias, argument_list<std::string_view> using_columns) & RUVIA_LIFETIMEBOUND {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
-        query_.join(type, joined_type::table_name(), {}, alias, using_columns);
+        query_.join_using(type, joined_type::table_name(), alias, using_columns.span());
         return *this;
     }
     template <typename joined_type>
-    db_query_builder&& join(db_join_type type, std::string_view alias, std::span<const std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
-        return std::move(join<joined_type>(type, alias, using_columns));
-    }
-    template <typename joined_type>
-    db_query_builder& join(db_join_type type, std::string_view alias, std::initializer_list<std::string_view> using_columns) & RUVIA_LIFETIMEBOUND {
-        return join<joined_type>(type, alias, std::span<const std::string_view>(using_columns.begin(), using_columns.size()));
-    }
-    template <typename joined_type>
-    db_query_builder&& join(db_join_type type, std::string_view alias, std::initializer_list<std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
-        return std::move(join<joined_type>(type, alias, using_columns));
+    db_query_builder&& join_using(db_join_type type, std::string_view alias, argument_list<std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
+        return std::move(join_using<joined_type>(type, alias, using_columns.span()));
     }
     template <typename source>
     db_query_builder& join(db_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND {
         source_value.require_plain_projection();
         std::optional<db_query> scratch;
-        query_.join(type, source_value.target(scratch), detail::import_join_predicate<source, entity_type>(query_, on, alias_, alias), alias, options);
+        query_.join(type, source_value.target(scratch), alias, detail::import_join_predicate<source, entity_type>(query_, on, alias_, alias), options);
         return *this;
     }
     template <typename source>
@@ -1042,38 +1524,25 @@ public:
         return std::move(join(type, source_value, alias, on, options));
     }
     db_query_builder& join(db_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND {
-        query_.join(type, source_value, on.expression(query_, entity_type::table_name(), alias_), alias, options);
+        query_.join(type, source_value, alias, on.expression(query_, entity_type::table_name(), alias_), options);
         return *this;
     }
     db_query_builder&& join(db_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
         return std::move(join(type, source_value, alias, on, options));
     }
     db_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {}) & RUVIA_LIFETIMEBOUND {
-        query_.join(type, name, on.expression(query_, entity_type::table_name(), alias_), alias);
+        query_.join(type, name, alias, on.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
     db_query_builder&& join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {}) && RUVIA_LIFETIMEBOUND {
         return std::move(join_cte(type, name, alias, on));
     }
-    db_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, std::span<const std::string_view> using_columns) & RUVIA_LIFETIMEBOUND {
-        query_.join(type, name, {}, alias, using_columns);
+    db_query_builder& join_cte_using(db_join_type type, std::string_view name, std::string_view alias, argument_list<std::string_view> using_columns) & RUVIA_LIFETIMEBOUND {
+        query_.join_using(type, name, alias, using_columns.span());
         return *this;
     }
-    db_query_builder&& join_cte(db_join_type type, std::string_view name, std::string_view alias, std::span<const std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
-        return std::move(join_cte(type, name, alias, using_columns));
-    }
-    db_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, std::initializer_list<std::string_view> using_columns) & RUVIA_LIFETIMEBOUND {
-        return join_cte(type, name, alias, std::span<const std::string_view>(using_columns.begin(), using_columns.size()));
-    }
-    db_query_builder&& join_cte(db_join_type type, std::string_view name, std::string_view alias, std::initializer_list<std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
-        return std::move(join_cte(type, name, alias, using_columns));
-    }
-    db_query_builder& join_function(db_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND {
-        query_.do_join_function(type, function, on.expression(query_, entity_type::table_name(), alias_), alias, options);
-        return *this;
-    }
-    db_query_builder&& join_function(db_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join_function(type, function, alias, on, options));
+    db_query_builder&& join_cte_using(db_join_type type, std::string_view name, std::string_view alias, argument_list<std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
+        return std::move(join_cte_using(type, name, alias, using_columns.span()));
     }
     db_query_builder& left_join(std::string_view relation, std::string_view alias, const db_predicate& condition = {}) & RUVIA_LIFETIMEBOUND {
         detail::db_relation_plan::template join_relation<entity_type>(query_, alias_, relation, alias, db_join_type::left, condition.expression(query_, entity_type::table_name(), alias_));
@@ -1133,6 +1602,43 @@ public:
     db_query_builder&& inner_join(const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
         return std::move(inner_join(source_value, alias, on, options));
     }
+    template <fixed_string... paths>
+        requires(sizeof...(paths) > 0)
+    db_query_builder& with() & RUVIA_LIFETIMEBOUND {
+        static_assert((detail::db_has_relation_path<entity_type, paths>() && ...), "unknown database entity relation");
+        if (query_.has_writes()) {
+            throw std::invalid_argument("write CTEs require flat result mapping");
+        }
+        (preloads_.template add<entity_type>(paths.view()), ...);
+        return *this;
+    }
+    template <fixed_string... paths>
+        requires(sizeof...(paths) > 0)
+    db_query_builder&& with() && RUVIA_LIFETIMEBOUND {
+        return std::move(with<paths...>());
+    }
+    template <fixed_string... paths>
+        requires(sizeof...(paths) > 0)
+    db_query_builder& with(db_relation_reference<entity_type, paths>...) & RUVIA_LIFETIMEBOUND {
+        return with<paths...>();
+    }
+    template <fixed_string... paths>
+        requires(sizeof...(paths) > 0)
+    db_query_builder&& with(db_relation_reference<entity_type, paths>... refs) && RUVIA_LIFETIMEBOUND {
+        return std::move(with(refs...));
+    }
+    db_query_builder& with_relations(argument_list<std::string_view> paths) & RUVIA_LIFETIMEBOUND {
+        if (query_.has_writes()) {
+            throw std::invalid_argument("write CTEs require flat result mapping");
+        }
+        for (const auto path : paths.span()) {
+            preloads_.template add<entity_type>(path);
+        }
+        return *this;
+    }
+    db_query_builder&& with_relations(argument_list<std::string_view> paths) && RUVIA_LIFETIMEBOUND {
+        return std::move(with_relations(paths.span()));
+    }
     template <typename source_type>
         requires requires(const source_type& source) {
             { source.query() } -> std::same_as<const db_query&>;
@@ -1157,12 +1663,12 @@ public:
     db_query_builder&& with(std::string_view name, const db_query& source_value, const db_cte_options& options = {}) && RUVIA_LIFETIMEBOUND {
         return std::move(with(name, source_value, options));
     }
-    db_query_builder& with(std::string_view name, const db_values_builder& values, db_materialization materialization = db_materialization::default_) & RUVIA_LIFETIMEBOUND {
-        query_.with_columns(name, values.query(), materialization, values.columns());
+    db_query_builder& with(std::string_view name, const db_values_builder& values) & RUVIA_LIFETIMEBOUND {
+        query_.with_columns(name, values.query(), detail::db_cte_materialization::default_, values.columns());
         return *this;
     }
-    db_query_builder&& with(std::string_view name, const db_values_builder& values, db_materialization materialization = db_materialization::default_) && RUVIA_LIFETIMEBOUND {
-        return std::move(with(name, values, materialization));
+    db_query_builder&& with(std::string_view name, const db_values_builder& values) && RUVIA_LIFETIMEBOUND {
+        return std::move(with(name, values));
     }
     db_query_builder& from_cte(std::string_view name) & RUVIA_LIFETIMEBOUND {
         require_plain_projection();
@@ -1171,14 +1677,6 @@ public:
     }
     db_query_builder&& from_cte(std::string_view name) && RUVIA_LIFETIMEBOUND {
         return std::move(from_cte(name));
-    }
-    db_query_builder& from_function(const db_expr& function, std::string_view alias = {}, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND {
-        require_plain_projection();
-        query_.do_from_function(function, alias.empty() ? std::string_view(alias_) : alias, options);
-        return *this;
-    }
-    db_query_builder&& from_function(const db_expr& function, std::string_view alias = {}, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(from_function(function, alias, options));
     }
     // Borrows the flat AST, without applying execution-time soft-delete filtering.
     // Copies the source values AST before returning, so the view's lifetime ends at this call.
@@ -1272,13 +1770,18 @@ public:
     db_query_builder&& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) && RUVIA_LIFETIMEBOUND {
         return std::move(add_order_by(expression, direction, nulls));
     }
-    db_query_builder& order_by(const db_order_term& term) & RUVIA_LIFETIMEBOUND {
+    template <typename term_type>
+        requires std::same_as<std::remove_cvref_t<term_type>, db_order_term>
+    db_query_builder& order_by(term_type&& term) & RUVIA_LIFETIMEBOUND {
         return order_by(term.expression_, term.direction_, term.nulls_);
     }
-    db_query_builder&& order_by(const db_order_term& term) && RUVIA_LIFETIMEBOUND {
+    template <typename term_type>
+        requires std::same_as<std::remove_cvref_t<term_type>, db_order_term>
+    db_query_builder&& order_by(term_type&& term) && RUVIA_LIFETIMEBOUND {
         return std::move(order_by(term));
     }
-    db_query_builder& order_by(std::span<const db_order_term> terms) & RUVIA_LIFETIMEBOUND {
+    db_query_builder& order_by(argument_list<db_order_term> term_list) & RUVIA_LIFETIMEBOUND {
+        const auto terms = term_list.span();
         for (const auto& term : terms) {
             if (term.expression_.empty()) {
                 throw std::invalid_argument("cannot evaluate an empty database expression");
@@ -1290,53 +1793,34 @@ public:
         }
         return *this;
     }
-    db_query_builder&& order_by(std::span<const db_order_term> terms) && RUVIA_LIFETIMEBOUND {
-        return std::move(order_by(terms));
+    db_query_builder&& order_by(argument_list<db_order_term> term_list) && RUVIA_LIFETIMEBOUND {
+        return std::move(order_by(term_list.span()));
     }
-    db_query_builder& order_by(std::initializer_list<db_order_term> terms) & RUVIA_LIFETIMEBOUND {
-        return order_by(std::span<const db_order_term>(terms.begin(), terms.size()));
-    }
-    db_query_builder&& order_by(std::initializer_list<db_order_term> terms) && RUVIA_LIFETIMEBOUND {
-        return std::move(order_by(terms));
-    }
-    db_query_builder& add_order_by(const db_order_term& term) & RUVIA_LIFETIMEBOUND {
+    template <typename term_type>
+        requires std::same_as<std::remove_cvref_t<term_type>, db_order_term>
+    db_query_builder& add_order_by(term_type&& term) & RUVIA_LIFETIMEBOUND {
         return add_order_by(term.expression_, term.direction_, term.nulls_);
     }
-    db_query_builder&& add_order_by(const db_order_term& term) && RUVIA_LIFETIMEBOUND {
+    template <typename term_type>
+        requires std::same_as<std::remove_cvref_t<term_type>, db_order_term>
+    db_query_builder&& add_order_by(term_type&& term) && RUVIA_LIFETIMEBOUND {
         return std::move(add_order_by(term));
     }
-    db_query_builder& add_order_by(std::span<const db_order_term> terms) & RUVIA_LIFETIMEBOUND {
-        for (const auto& term : terms) {
+    db_query_builder& add_order_by(argument_list<db_order_term> term_list) & RUVIA_LIFETIMEBOUND {
+        for (const auto& term : term_list.span()) {
             add_order_by(term);
         }
         return *this;
     }
-    db_query_builder&& add_order_by(std::span<const db_order_term> terms) && RUVIA_LIFETIMEBOUND {
-        return std::move(add_order_by(terms));
+    db_query_builder&& add_order_by(argument_list<db_order_term> term_list) && RUVIA_LIFETIMEBOUND {
+        return std::move(add_order_by(term_list.span()));
     }
-    db_query_builder& add_order_by(std::initializer_list<db_order_term> terms) & RUVIA_LIFETIMEBOUND {
-        return add_order_by(std::span<const db_order_term>(terms.begin(), terms.size()));
-    }
-    db_query_builder&& add_order_by(std::initializer_list<db_order_term> terms) && RUVIA_LIFETIMEBOUND {
-        return std::move(add_order_by(terms));
-    }
-    db_query_builder& distinct(bool enabled = true) & RUVIA_LIFETIMEBOUND {
-        query_.distinct(enabled);
+    db_query_builder& distinct(db_set_quantifier quantifier = db_set_quantifier::distinct) & RUVIA_LIFETIMEBOUND {
+        query_.distinct(quantifier);
         return *this;
     }
-    db_query_builder&& distinct(bool enabled = true) && RUVIA_LIFETIMEBOUND {
-        return std::move(distinct(enabled));
-    }
-    db_query_builder& distinct_on(argument_list<db_expr> expressions) & RUVIA_LIFETIMEBOUND {
-        detail::import_db_expressions(expressions.span(), [this](const db_expr& expression) {
-            return db_expr(import_entity_expression(expression));
-        }, [this](std::span<const db_expr> imported) {
-            query_.do_distinct_on(imported);
-        });
-        return *this;
-    }
-    db_query_builder&& distinct_on(argument_list<db_expr> expressions) && RUVIA_LIFETIMEBOUND {
-        return std::move(distinct_on(expressions.span()));
+    db_query_builder&& distinct(db_set_quantifier quantifier = db_set_quantifier::distinct) && RUVIA_LIFETIMEBOUND {
+        return std::move(distinct(quantifier));
     }
     db_query_builder& where(const db_predicate& predicate) & RUVIA_LIFETIMEBOUND {
         query_.where(predicate.expression(query_, entity_type::table_name(), alias_));
@@ -1387,12 +1871,12 @@ public:
     db_query_builder&& limit(std::optional<query_row_count> count) && RUVIA_LIFETIMEBOUND {
         return std::move(limit(count));
     }
-    db_query_builder& with_deleted(bool enabled = true) & noexcept RUVIA_LIFETIMEBOUND {
-        with_deleted_ = enabled;
+    db_query_builder& with_deleted(db_soft_delete_filter filter = db_soft_delete_filter::include_deleted) & noexcept RUVIA_LIFETIMEBOUND {
+        with_deleted_ = filter == db_soft_delete_filter::include_deleted;
         return *this;
     }
-    db_query_builder&& with_deleted(bool enabled = true) && noexcept RUVIA_LIFETIMEBOUND {
-        return std::move(with_deleted(enabled));
+    db_query_builder&& with_deleted(db_soft_delete_filter filter = db_soft_delete_filter::include_deleted) && noexcept RUVIA_LIFETIMEBOUND {
+        return std::move(with_deleted(filter));
     }
     db_query_builder& left_join_and_select(std::string_view relation, std::string_view alias, const db_predicate& condition = {}) & RUVIA_LIFETIMEBOUND {
         return join_and_select(relation, alias, db_join_type::left, condition.expression(query_, entity_type::table_name(), alias_));
@@ -1434,9 +1918,13 @@ public:
         std::optional<db_query> active_query;
         const auto& target_query = target(active_query);
         if constexpr (std::same_as<output_type, entity_type>) {
-            if (hydrates()) {
+            if (hydrates_joins() || hydrates_preloads()) {
                 auto prepared = prepare_relation_query(target_query);
-                return runner_.template query_mapped<entity_rows<entity_type>>(prepared ? *prepared : target_query, detail::db_map_related_entities<entity_type>{relations_->clone()});
+                const auto& effective = prepared ? *prepared : target_query;
+                if (hydrates_preloads()) {
+                    return run_many_with_preload(runner_, effective.clone(), hydrates_joins() ? std::optional(relations_->clone()) : std::nullopt, std::move(mapper), preloads_, with_deleted_);
+                }
+                return runner_.template query_mapped<entity_rows<entity_type>>(effective, detail::db_map_related_entities<entity_type>{relations_->clone()});
             }
         }
         return runner_.template query_mapped<entity_rows<output_type>>(target_query, std::move(mapper));
@@ -1446,9 +1934,13 @@ public:
         auto mapper = projection_mapper<output_type>();
         auto query = single_row_query();
         if constexpr (std::same_as<output_type, entity_type>) {
-            if (hydrates()) {
+            if (hydrates_joins() || hydrates_preloads()) {
                 auto prepared = prepare_relation_query(query);
-                return runner_.template query_mapped<std::optional<entity_type>>(prepared ? *prepared : query, detail::db_map_first_related_entity<entity_type>{relations_->clone()});
+                const auto& effective = prepared ? *prepared : query;
+                if (hydrates_preloads()) {
+                    return run_first_with_preload(runner_, effective.clone(), hydrates_joins() ? std::optional(relations_->clone()) : std::nullopt, std::move(mapper), preloads_, with_deleted_);
+                }
+                return runner_.template query_mapped<std::optional<entity_type>>(effective, detail::db_map_first_related_entity<entity_type>{relations_->clone()});
             }
         }
         return runner_.template query_mapped<std::optional<output_type>>(query, detail::db_map_first_projection<output_type>{std::move(mapper)});
@@ -1464,10 +1956,15 @@ public:
         const auto& target_query = target(active_query);
         using result_type = std::pair<entity_rows<output_type>, db_rows>;
         if constexpr (std::same_as<output_type, entity_type>) {
-            if (hydrates()) {
-                using mapper_type = detail::db_map_related_entities<entity_type>;
+            if (hydrates_joins() || hydrates_preloads()) {
                 auto prepared = prepare_relation_query(target_query);
-                return runner_.template query_mapped<result_type>(prepared ? *prepared : target_query, detail::db_map_raw_and_entities<output_type, mapper_type>{{relations_->clone()}});
+                const auto& effective = prepared ? *prepared : target_query;
+                if (hydrates_preloads()) {
+                    auto mapper = projection_mapper<entity_type>(true);
+                    return run_raw_with_preload(runner_, effective.clone(), hydrates_joins() ? std::optional(relations_->clone()) : std::nullopt, std::move(mapper), preloads_, with_deleted_);
+                }
+                using mapper_type = detail::db_map_related_entities<entity_type>;
+                return runner_.template query_mapped<result_type>(effective, detail::db_map_raw_and_entities<output_type, mapper_type>{{relations_->clone()}});
             }
         }
         auto mapper = projection_mapper<output_type>(true);
@@ -1514,9 +2011,13 @@ public:
         const auto& target_query = target(active_query);
         auto count = count_query();
         if constexpr (std::same_as<output_type, entity_type>) {
-            if (hydrates()) {
+            if (hydrates_joins() || hydrates_preloads()) {
                 auto prepared = prepare_relation_query(target_query);
-                return runner_.template query_mapped_and_count<entity_rows<entity_type>>(prepared ? *prepared : target_query, count, detail::db_map_related_entities<entity_type>{relations_->clone()});
+                const auto& effective = prepared ? *prepared : target_query;
+                if (hydrates_preloads()) {
+                    return run_many_and_count_with_preload(runner_, effective.clone(), std::move(count), hydrates_joins() ? std::optional(relations_->clone()) : std::nullopt, std::move(mapper), preloads_, with_deleted_);
+                }
+                return runner_.template query_mapped_and_count<entity_rows<entity_type>>(effective, count, detail::db_map_related_entities<entity_type>{relations_->clone()});
             }
         }
         return runner_.template query_mapped_and_count<entity_rows<output_type>>(target_query, count, std::move(mapper));
@@ -1535,10 +2036,52 @@ private:
     friend class db_query_builder;
     template <typename>
     friend class db_write_query_builder;
+    template <typename>
+    friend class pg_query_builder;
+    template <typename>
+    friend class pg_write_query_builder;
     void require_plain_projection() const {
         if (hydrates()) {
             throw std::invalid_argument("explicit projections and subqueries require joins without relation hydration");
         }
+    }
+    void require_no_join_hydration() const {
+        if (hydrates_joins()) {
+            throw std::invalid_argument("explicit projections and subqueries require joins without relation hydration");
+        }
+    }
+    [[nodiscard]] static task<entity_rows<entity_type>> run_many_with_preload(db_statement_runner runner, db_query target_query, std::optional<detail::db_relation_plan> join_plan, detail::db_map_projection<entity_type> mapper, detail::db_preload_plan preloads, bool with_deleted) {
+        auto roots = join_plan
+            ? co_await runner.template query_mapped<entity_rows<entity_type>>(target_query, detail::db_map_related_entities<entity_type>{std::move(*join_plan)})
+            : co_await runner.template query_mapped<entity_rows<entity_type>>(target_query, std::move(mapper));
+        co_await detail::preload_entity_rows<entity_type>(runner, roots, preloads.nodes(), with_deleted);
+        co_return roots;
+    }
+    [[nodiscard]] static task<std::optional<entity_type>> run_first_with_preload(db_statement_runner runner, db_query query, std::optional<detail::db_relation_plan> join_plan, detail::db_map_projection<entity_type> mapper, detail::db_preload_plan preloads, bool with_deleted) {
+        auto one = join_plan
+            ? co_await runner.template query_mapped<std::optional<entity_type>>(query, detail::db_map_first_related_entity<entity_type>{std::move(*join_plan)})
+            : co_await runner.template query_mapped<std::optional<entity_type>>(query, detail::db_map_first_projection<entity_type>{std::move(mapper)});
+        if (one.has_value()) {
+            auto single = detail::db_result_access::make_entity_rows<entity_type>(1);
+            single.push_back(std::move(*one));
+            co_await detail::preload_entity_rows<entity_type>(runner, single, preloads.nodes(), with_deleted);
+            one.emplace(std::move(single[0]));
+        }
+        co_return one;
+    }
+    [[nodiscard]] static task<std::pair<entity_rows<entity_type>, db_rows>> run_raw_with_preload(db_statement_runner runner, db_query target_query, std::optional<detail::db_relation_plan> join_plan, detail::db_map_projection<entity_type> mapper, detail::db_preload_plan preloads, bool with_deleted) {
+        auto result_pair = join_plan
+            ? co_await runner.template query_mapped<std::pair<entity_rows<entity_type>, db_rows>>(target_query, detail::db_map_raw_and_entities<entity_type, detail::db_map_related_entities<entity_type>>{{std::move(*join_plan)}})
+            : co_await runner.template query_mapped<std::pair<entity_rows<entity_type>, db_rows>>(target_query, detail::db_map_raw_and_entities<entity_type, detail::db_map_projection<entity_type>>{std::move(mapper)});
+        co_await detail::preload_entity_rows<entity_type>(runner, result_pair.first, preloads.nodes(), with_deleted);
+        co_return result_pair;
+    }
+    [[nodiscard]] static task<std::pair<entity_rows<entity_type>, std::uint64_t>> run_many_and_count_with_preload(db_statement_runner runner, db_query target_query, db_query count_query_value, std::optional<detail::db_relation_plan> join_plan, detail::db_map_projection<entity_type> mapper, detail::db_preload_plan preloads, bool with_deleted) {
+        auto result_pair = join_plan
+            ? co_await runner.template query_mapped_and_count<entity_rows<entity_type>>(target_query, count_query_value, detail::db_map_related_entities<entity_type>{std::move(*join_plan)})
+            : co_await runner.template query_mapped_and_count<entity_rows<entity_type>>(target_query, count_query_value, std::move(mapper));
+        co_await detail::preload_entity_rows<entity_type>(runner, result_pair.first, preloads.nodes(), with_deleted);
+        co_return result_pair;
     }
     [[nodiscard]] db_expression import_entity_expression(const db_expr& expression) {
         return expression.expression(query_, entity_type::table_name(), alias_);
@@ -1558,8 +2101,14 @@ private:
         alias_(alias.empty() ? detail::unqualified_db_name(entity_type::table_name()) : alias) {
         detail::select_entity<entity_type>(query_, alias_);
     }
-    [[nodiscard]] bool hydrates() const noexcept {
+    [[nodiscard]] bool hydrates_joins() const noexcept {
         return relations_ && !relations_->empty();
+    }
+    [[nodiscard]] bool hydrates_preloads() const noexcept {
+        return !preloads_.empty();
+    }
+    [[nodiscard]] bool hydrates() const noexcept {
+        return hydrates_joins() || hydrates_preloads();
     }
     [[nodiscard]] const db_query& target(std::optional<db_query>& scratch) const {
         scratch = effective_query();
@@ -1592,14 +2141,14 @@ private:
         return std::nullopt;
     }
     [[nodiscard]] std::optional<db_query> prepare_relation_query(const db_query& target_query) const {
-        if (hydrates()) {
+        if (hydrates_joins()) {
             return relations_->template prepare<entity_type>(target_query, alias_, runner_.query_driver());
         }
         return std::nullopt;
     }
     [[nodiscard]] db_query count_query() const {
         auto source_value = unpaged_source();
-        if (hydrates()) {
+        if (hydrates_joins()) {
             db_query roots;
             constexpr auto keys = detail::db_primary_key_columns<entity_type>();
             for (const auto key : keys) {
@@ -1635,6 +2184,7 @@ private:
     std::string alias_;
     detail::db_selected_projection selected_;
     std::optional<detail::db_relation_plan> relations_{};
+    detail::db_preload_plan preloads_{};
     bool with_deleted_{false};
 };
 
@@ -1670,14 +2220,19 @@ public:
     db_write_query_builder&& or_where(const db_predicate& predicate) && RUVIA_LIFETIMEBOUND {
         return std::move(or_where(predicate));
     }
-    db_write_query_builder& set(const db_assignment& assignment) & RUVIA_LIFETIMEBOUND {
+    template <typename assignment_type>
+        requires std::same_as<std::remove_cvref_t<assignment_type>, db_assignment>
+    db_write_query_builder& set(assignment_type&& assignment) & RUVIA_LIFETIMEBOUND {
         query_.set(prepare_assignment(assignment));
         return *this;
     }
-    db_write_query_builder&& set(const db_assignment& assignment) && RUVIA_LIFETIMEBOUND {
+    template <typename assignment_type>
+        requires std::same_as<std::remove_cvref_t<assignment_type>, db_assignment>
+    db_write_query_builder&& set(assignment_type&& assignment) && RUVIA_LIFETIMEBOUND {
         return std::move(set(assignment));
     }
-    db_write_query_builder& set(std::span<const db_assignment> assignments) & RUVIA_LIFETIMEBOUND {
+    db_write_query_builder& set(argument_list<db_assignment> assignment_list) & RUVIA_LIFETIMEBOUND {
+        const auto assignments = assignment_list.span();
         if (assignments.empty()) {
             throw std::invalid_argument("SET requires at least one writable column");
         }
@@ -1693,25 +2248,19 @@ public:
         for (std::size_t index = 0; index < assignments.size(); ++index) {
             staged[index] = prepare_assignment(assignments[index]);
         }
-        query_.set(staged);
+        query_.set(std::span<const db_assignment>(staged.data(), staged.size()));
         return *this;
     }
-    db_write_query_builder&& set(std::span<const db_assignment> assignments) && RUVIA_LIFETIMEBOUND {
-        return std::move(set(assignments));
-    }
-    db_write_query_builder& set(std::initializer_list<db_assignment> assignments) & RUVIA_LIFETIMEBOUND {
-        return set(std::span<const db_assignment>(assignments.begin(), assignments.size()));
-    }
-    db_write_query_builder&& set(std::initializer_list<db_assignment> assignments) && RUVIA_LIFETIMEBOUND {
-        return std::move(set(assignments));
+    db_write_query_builder&& set(argument_list<db_assignment> assignment_list) && RUVIA_LIFETIMEBOUND {
+        return std::move(set(assignment_list.span()));
     }
     db_write_query_builder& set(const entity_type& changes) & RUVIA_LIFETIMEBOUND {
         std::array<db_assignment, column_capacity> staged{};
         std::size_t count = 0;
         detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
             if constexpr (detail::is_writable_db_column<c_type>()) {
-                if (changes.template is_set<c_type::name>()) {
-                    staged[count++] = {c_type::name.view(), db_expr(detail::entity_column_value<entity_type, c_type>(query_, changes), {}, true)};
+                if (changes.template is_dirty<c_type::name>()) {
+                    staged[count++] = {c_type::name.view(), db_expr(detail::entity_column_value<entity_type, c_type>(query_, changes), {}, db_qualifier_binding::explicit_alias)};
                 }
             }
         });
@@ -1724,66 +2273,10 @@ public:
     db_write_query_builder&& set(const entity_type& changes) && RUVIA_LIFETIMEBOUND {
         return std::move(set(changes));
     }
-    template <typename source>
-    db_write_query_builder& update_from(std::string_view alias = {}) & RUVIA_LIFETIMEBOUND {
-        static_assert(db_entity<source>, "SQL update sources require a DB entity");
-        query_.do_update_from(source::table_name(), alias);
-        return *this;
-    }
-    template <typename source>
-    db_write_query_builder&& update_from(std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(update_from<source>(alias));
-    }
-    template <typename source>
-    db_write_query_builder& update_from(const db_query_builder<source>& source_value, std::string_view alias) & RUVIA_LIFETIMEBOUND {
-        source_value.require_plain_projection();
-        std::optional<db_query> scratch;
-        query_.do_update_from(source_value.target(scratch), alias);
-        return *this;
-    }
-    template <typename source>
-    db_write_query_builder&& update_from(const db_query_builder<source>& source_value, std::string_view alias) && RUVIA_LIFETIMEBOUND {
-        return std::move(update_from(source_value, alias));
-    }
-    db_write_query_builder& update_from_cte(std::string_view name, std::string_view alias = {}) & RUVIA_LIFETIMEBOUND {
-        query_.do_update_from(name, alias);
-        return *this;
-    }
-    db_write_query_builder&& update_from_cte(std::string_view name, std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(update_from_cte(name, alias));
-    }
-    template <typename source>
-    db_write_query_builder& delete_using(std::string_view alias = {}) & RUVIA_LIFETIMEBOUND {
-        static_assert(db_entity<source>, "SQL delete sources require a DB entity");
-        query_.do_delete_using(source::table_name(), alias);
-        return *this;
-    }
-    template <typename source>
-    db_write_query_builder&& delete_using(std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(delete_using<source>(alias));
-    }
-    template <typename source>
-    db_write_query_builder& delete_using(const db_query_builder<source>& source_value, std::string_view alias) & RUVIA_LIFETIMEBOUND {
-        source_value.require_plain_projection();
-        std::optional<db_query> scratch;
-        query_.do_delete_using(source_value.target(scratch), alias);
-        return *this;
-    }
-    template <typename source>
-    db_write_query_builder&& delete_using(const db_query_builder<source>& source_value, std::string_view alias) && RUVIA_LIFETIMEBOUND {
-        return std::move(delete_using(source_value, alias));
-    }
-    db_write_query_builder& delete_using_cte(std::string_view name, std::string_view alias = {}) & RUVIA_LIFETIMEBOUND {
-        query_.do_delete_using(name, alias);
-        return *this;
-    }
-    db_write_query_builder&& delete_using_cte(std::string_view name, std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(delete_using_cte(name, alias));
-    }
     template <typename joined_type>
     db_write_query_builder& join(db_join_type type, std::string_view alias, const db_predicate& on = {}) & RUVIA_LIFETIMEBOUND {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
-        query_.join(type, joined_type::table_name(), detail::import_join_predicate<joined_type, entity_type>(query_, on, alias_, alias), alias);
+        query_.join(type, joined_type::table_name(), alias, detail::import_join_predicate<joined_type, entity_type>(query_, on, alias_, alias));
         return *this;
     }
     template <typename joined_type>
@@ -1794,7 +2287,7 @@ public:
     db_write_query_builder& join(db_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND {
         source_value.require_plain_projection();
         std::optional<db_query> scratch;
-        query_.join(type, source_value.target(scratch), detail::import_join_predicate<source, entity_type>(query_, on, alias_, alias), alias, options);
+        query_.join(type, source_value.target(scratch), alias, detail::import_join_predicate<source, entity_type>(query_, on, alias_, alias), options);
         return *this;
     }
     template <typename source>
@@ -1802,25 +2295,18 @@ public:
         return std::move(join(type, source_value, alias, on, options));
     }
     db_write_query_builder& join(db_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND {
-        query_.join(type, source_value, on.expression(query_, entity_type::table_name(), alias_), alias, options);
+        query_.join(type, source_value, alias, on.expression(query_, entity_type::table_name(), alias_), options);
         return *this;
     }
     db_write_query_builder&& join(db_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
         return std::move(join(type, source_value, alias, on, options));
     }
     db_write_query_builder& join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {}) & RUVIA_LIFETIMEBOUND {
-        query_.join(type, name, on.expression(query_, entity_type::table_name(), alias_), alias);
+        query_.join(type, name, alias, on.expression(query_, entity_type::table_name(), alias_));
         return *this;
     }
     db_write_query_builder&& join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {}) && RUVIA_LIFETIMEBOUND {
         return std::move(join_cte(type, name, alias, on));
-    }
-    db_write_query_builder& join_function(db_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND {
-        query_.do_join_function(type, function, on.expression(query_, entity_type::table_name(), alias_), alias, options);
-        return *this;
-    }
-    db_write_query_builder&& join_function(db_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join_function(type, function, alias, on, options));
     }
     db_write_query_builder& values(const entity_type& entity) & RUVIA_LIFETIMEBOUND {
         return values(std::span<const entity_type>(&entity, 1));
@@ -1916,12 +2402,12 @@ public:
     db_write_query_builder&& with(std::string_view name, const db_query& source_value, const db_cte_options& options = {}) && RUVIA_LIFETIMEBOUND {
         return std::move(with(name, source_value, options));
     }
-    db_write_query_builder& with(std::string_view name, const db_values_builder& values, db_materialization materialization = db_materialization::default_) & RUVIA_LIFETIMEBOUND {
-        query_.with_columns(name, values.query(), materialization, values.columns());
+    db_write_query_builder& with(std::string_view name, const db_values_builder& values) & RUVIA_LIFETIMEBOUND {
+        query_.with_columns(name, values.query(), detail::db_cte_materialization::default_, values.columns());
         return *this;
     }
-    db_write_query_builder&& with(std::string_view name, const db_values_builder& values, db_materialization materialization = db_materialization::default_) && RUVIA_LIFETIMEBOUND {
-        return std::move(with(name, values, materialization));
+    db_write_query_builder&& with(std::string_view name, const db_values_builder& values) && RUVIA_LIFETIMEBOUND {
+        return std::move(with(name, values));
     }
     db_write_query_builder& returning(argument_list<db_selection> field_list = {}) & RUVIA_LIFETIMEBOUND {
         const auto fields = field_list.span();
@@ -1994,6 +2480,8 @@ private:
     friend class db_query_builder;
     template <typename>
     friend class db_write_query_builder;
+    template <typename>
+    friend class pg_write_query_builder;
     db_write_query_builder(const db_statement_runner& runner, db_query query, bool inserting, std::string_view alias = {}, std::span<const std::string_view> inserted_columns = {}) :
         runner_(runner),
         query_(std::move(query)),
@@ -2009,7 +2497,7 @@ private:
         if (!detail::require_db_column(detail::db_entity_columns<entity_type>, assignment.column_).writable_ || assignment.empty()) {
             throw std::invalid_argument("SET requires a writable entity column and expression");
         }
-        return {assignment.column_, db_expr(assignment.expression(query_, entity_type::table_name(), alias_), {}, true)};
+        return {assignment.column_, db_expr(assignment.expression(query_, entity_type::table_name(), alias_), {}, db_qualifier_binding::explicit_alias)};
     }
     void record_inserted_columns(std::span<const std::string_view> columns) noexcept {
         for (const auto& column : detail::db_entity_columns<entity_type>) {
@@ -2053,6 +2541,9 @@ private:
 };
 
 template <typename entity_type>
+concept db_soft_deletable_entity = db_entity<entity_type> && !detail::delete_date_column<entity_type>().empty();
+
+template <typename entity_type>
 class db_repository final {
     static_assert(db_entity<entity_type>, "SQL repositories require a db_entity_base (RUVIA_DB_ENTITY) declaration");
 
@@ -2091,11 +2582,29 @@ public:
     [[nodiscard]] task<entity_rows<entity_type>> find(const db_find_options& options = {}) const {
         return find_builder(options).get_many();
     }
+    template <fixed_string... relations>
+        requires(sizeof...(relations) > 0)
+    [[nodiscard]] task<entity_rows<entity_type>> find(const db_find_options& options = {}) const {
+        static_assert((detail::db_has_relation_path<entity_type, relations>() && ...), "unknown database entity relation");
+        return find_builder(options).template with<relations...>().get_many();
+    }
     [[nodiscard]] task<std::optional<entity_type>> find_first(const db_find_options& options = {}) const {
         return find_builder(options).get_first();
     }
+    template <fixed_string... relations>
+        requires(sizeof...(relations) > 0)
+    [[nodiscard]] task<std::optional<entity_type>> find_first(const db_find_options& options = {}) const {
+        static_assert((detail::db_has_relation_path<entity_type, relations>() && ...), "unknown database entity relation");
+        return find_builder(options).template with<relations...>().get_first();
+    }
     [[nodiscard]] task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const db_find_options& options = {}) const {
         return find_builder(options).get_many_and_count();
+    }
+    template <fixed_string... relations>
+        requires(sizeof...(relations) > 0)
+    [[nodiscard]] task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const db_find_options& options = {}) const {
+        static_assert((detail::db_has_relation_path<entity_type, relations>() && ...), "unknown database entity relation");
+        return find_builder(options).template with<relations...>().get_many_and_count();
     }
     [[nodiscard]] task<std::uint64_t> count(const db_find_options& options = {}) const {
         return find_builder(options).get_count();
@@ -2103,16 +2612,8 @@ public:
     [[nodiscard]] task<bool> exists(const db_find_options& options = {}) const {
         return find_builder(options).get_exists();
     }
-    [[nodiscard]] task<entity_type> save(const entity_type& entity) const {
-        auto builder = save_builder(std::span<const entity_type>(&entity, 1));
-        builder.returning();
-        return runner_.template query_mapped<entity_type>(builder.query(), detail::db_map_required_one<entity_type>{detail::db_map_projection<entity_type>({})});
-    }
-    [[nodiscard]] task<entity_rows<entity_type>> save(std::span<const entity_type> entities) const {
-        return save_builder(entities).returning().get_many();
-    }
     [[nodiscard]] task<db_exec_result> soft_delete(const db_predicate& predicate) const
-        requires(!detail::delete_date_column<entity_type>().empty())
+        requires db_soft_deletable_entity<entity_type>
     {
         if (predicate.empty()) {
             throw std::invalid_argument("repository soft_delete requires a condition");
@@ -2123,7 +2624,7 @@ public:
         return builder.execute();
     }
     [[nodiscard]] task<db_exec_result> restore(const db_predicate& predicate) const
-        requires(!detail::delete_date_column<entity_type>().empty())
+        requires db_soft_deletable_entity<entity_type>
     {
         if (predicate.empty()) {
             throw std::invalid_argument("repository restore requires a condition");
@@ -2133,7 +2634,7 @@ public:
         builder.where(predicate);
         return builder.execute();
     }
-    [[nodiscard]] task<db_exec_result> clear() const {
+    [[nodiscard]] task<db_exec_result> truncate() const {
         auto sql = detail::format_truncate_table(entity_type::table_name(), runner_.query_driver());
         return runner_.execute_prepared(std::move(sql));
     }
@@ -2142,6 +2643,39 @@ public:
     }
     [[nodiscard]] task<db_exec_result> insert(std::span<const entity_type> entities) const {
         return insert_builder(entities).execute();
+    }
+    // Incremental dirty-field UPDATE keyed by primary key; short-circuits
+    // without touching the database when no writable non-key column is dirty.
+    [[nodiscard]] task<db_exec_result> update(const entity_type& entity) const {
+        if constexpr (detail::db_primary_key_count<entity_type>() == 0) {
+            throw std::invalid_argument("repository update requires an entity primary key");
+        }
+        db_query query;
+        query.update(entity_type::table_name(), {});
+        detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
+            if constexpr (c_type::options.primary_key_) {
+                if (!entity.template is_set<c_type::name>() || entity.template is_null<c_type::name>()) {
+                    throw std::invalid_argument("repository update requires all primary key values");
+                }
+                query.and_where(query.binary(query.column(c_type::name.view()), detail::db_binary_op::equal, detail::entity_column_value<entity_type, c_type>(query, entity)));
+            }
+        });
+        std::array<db_assignment, column_capacity> dirty_assignments{};
+        std::size_t dirty_count = 0;
+        detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
+            if constexpr (!c_type::options.primary_key_ && detail::is_writable_db_column<c_type>()) {
+                if (entity.template is_dirty<c_type::name>()) {
+                    dirty_assignments[dirty_count++] = {c_type::name.view(), db_expr(detail::entity_column_value<entity_type, c_type>(query, entity), {}, db_qualifier_binding::explicit_alias)};
+                }
+            }
+        });
+        if (dirty_count == 0) {
+            runner_.require_active();
+            return detail::completed_db_exec_result(0);
+        }
+        detail::stamp_lifecycle_columns<entity_type>(query, entity_type::table_name());
+        query.set(std::span<const db_assignment>(dirty_assignments.data(), dirty_count));
+        return runner_.execute(query);
     }
     [[nodiscard]] task<db_exec_result> update(const db_predicate& predicate, const entity_type& changes) const {
         return update_builder().set(changes).where(predicate).execute();
@@ -2157,7 +2691,7 @@ public:
                 if (!entity.template is_set<c_type::name>() || entity.template is_null<c_type::name>()) {
                     throw std::invalid_argument("remove requires all primary key values");
                 }
-                query.and_where(query.binary(query.column(c_type::name.view()), db_binary_operator::equal, detail::entity_column_value<entity_type, c_type>(query, entity)));
+                query.and_where(query.binary(query.column(c_type::name.view()), detail::db_binary_op::equal, detail::entity_column_value<entity_type, c_type>(query, entity)));
             }
         });
         if (!query.has_where()) {
@@ -2165,84 +2699,67 @@ public:
         }
         return runner_.execute(query);
     }
-    // An empty PostgreSQL conflict target with an update action defaults to the
-    // primary key, the target save() uses.
-    [[nodiscard]] task<db_exec_result> upsert(const entity_type& entity, const db_conflict_options& options = {}) const {
+    [[nodiscard]] task<db_exec_result> upsert(const entity_type& entity, borrowed_text conflict_target, const db_conflict_options& options = {}) const {
+        return upsert(std::span<const entity_type>(&entity, 1), conflict_target, options);
+    }
+    [[nodiscard]] task<db_exec_result> upsert(std::span<const entity_type> entities, borrowed_text conflict_target, const db_conflict_options& options = {}) const {
+        if (conflict_target.view().empty()) {
+            throw std::invalid_argument("upsert requires a nonempty conflict_target column");
+        }
+        if (!options.conflict_target_.empty() || !options.constraint_.empty()) {
+            throw std::invalid_argument("upsert conflict_target cannot also be specified in options");
+        }
+        const std::array<borrowed_text, 1> target{conflict_target};
+        db_conflict_options resolved = options;
+        resolved.conflict_target_ = target;
+        auto query = upsert_query(entities, resolved);
+        return runner_.execute(query);
+    }
+    [[nodiscard]] task<db_exec_result> upsert(const entity_type& entity, argument_list<std::string_view> conflict_target, const db_conflict_options& options = {}) const {
+        return upsert(std::span<const entity_type>(&entity, 1), conflict_target.span(), options);
+    }
+    [[nodiscard]] task<db_exec_result> upsert(std::span<const entity_type> entities, argument_list<std::string_view> conflict_target, const db_conflict_options& options = {}) const {
+        const auto cols = conflict_target.span();
+        if (cols.empty()) {
+            throw std::invalid_argument("upsert requires at least one conflict_target column");
+        }
+        if (!options.conflict_target_.empty() || !options.constraint_.empty()) {
+            throw std::invalid_argument("upsert conflict_target cannot also be specified in options");
+        }
+        std::vector<borrowed_text> target;
+        target.reserve(cols.size());
+        for (const auto col : cols) {
+            target.emplace_back(col);
+        }
+        db_conflict_options resolved = options;
+        resolved.conflict_target_ = target;
+        auto query = upsert_query(entities, resolved);
+        return runner_.execute(query);
+    }
+    [[nodiscard]] task<db_exec_result> upsert(const entity_type& entity, const db_conflict_options& options) const {
         return upsert(std::span<const entity_type>(&entity, 1), options);
     }
-    [[nodiscard]] task<db_exec_result> upsert(std::span<const entity_type> entities, const db_conflict_options& options = {}) const {
+    [[nodiscard]] task<db_exec_result> upsert(std::span<const entity_type> entities, const db_conflict_options& options) const {
         auto query = upsert_query(entities, options);
         return runner_.execute(query);
     }
 
-    [[nodiscard]] task<db_exec_result> update(const db_predicate& predicate, std::span<const db_assignment> changes) const {
-        return update_builder().set(changes).where(predicate).execute();
-    }
-    [[nodiscard]] task<db_exec_result> update(const db_predicate& predicate, std::initializer_list<db_assignment> changes) const {
-        return update(predicate, std::span<const db_assignment>(changes.begin(), changes.size()));
+    [[nodiscard]] task<db_exec_result> update(const db_predicate& predicate, argument_list<db_assignment> changes) const {
+        return update_builder().set(changes.span()).where(predicate).execute();
     }
 
 private:
     static constexpr std::size_t column_capacity = std::tuple_size_v<typename entity_type::columns_type>;
-    [[nodiscard]] db_write_query_builder<entity_type> save_builder(std::span<const entity_type> entities) const {
-        constexpr auto keys = detail::db_primary_key_columns<entity_type>();
-        if constexpr (keys.empty()) {
-            return insert_builder(entities);
-        } else {
-            bool all_keys_set = true;
-            detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
-                if constexpr (c_type::options.primary_key_) {
-                    for (const auto& entity : entities) {
-                        all_keys_set &= entity.template is_set<c_type::name>() && !entity.template is_null<c_type::name>();
-                    }
-                }
-            });
-            if (!all_keys_set) {
-                return insert_builder(entities);
-            }
-            auto builder = insert_builder(entities);
-            const auto driver = runner_.query_driver();
-            detail::require_uniform_set_columns<entity_type>(entities, {});
-            if (driver == db_driver::postgresql) {
-                constexpr auto& columns = detail::db_entity_columns<entity_type>;
-                constexpr auto keep = [] {
-                    const auto& entity_columns = detail::db_entity_columns<entity_type>;
-                    const auto key = std::ranges::find_if(entity_columns, [](const auto& column) {
-                        return column.primary_key_ && column.writable_;
-                    });
-                    return key != entity_columns.end() ? key : std::ranges::find(entity_columns, true, &detail::db_column_info::writable_);
-                }();
-                if constexpr (keep != columns.end()) {
-                    const auto inserted = std::span(builder.inserted_columns_).first(builder.inserted_column_count_);
-                    if (std::ranges::none_of(columns, [inserted](const auto& column) {
-                        return column.conflict_updatable_ && std::ranges::find(inserted, column.name_) != inserted.end();
-                    })) {
-                        // DO NOTHING would omit existing rows from RETURNING. Keep the
-                        // stored value without stamping lifecycle columns.
-                        constexpr auto target = std::apply([](auto... key) {
-                            return std::array{borrowed_text(key)...};
-                        }, keys);
-                        const db_assignment assignment[]{{keep->name_, db_expr::column(keep->name_, builder.qualifier())}};
-                        builder.query_.on_conflict({.conflict_target_ = target, .update_set_ = assignment});
-                        return builder;
-                    }
-                }
-            }
-            builder.on_conflict({.any_unique_key_ = driver != db_driver::postgresql});
-            return builder;
-        }
-    }
     [[nodiscard]] db_query_builder<entity_type> find_builder(const db_find_options& options) const {
         auto builder = query_builder();
-        builder.with_deleted(options.with_deleted_);
+        builder.with_deleted(options.with_deleted_ ? db_soft_delete_filter::include_deleted : db_soft_delete_filter::active_only);
         if (!options.select_.empty()) {
             builder.select(options.select_.view());
         }
         detail::apply_find_options<entity_type>(builder.query_, options, builder.alias_);
         if (!options.relations_.empty()) {
-            builder.relations_.emplace();
             for (const auto& path : options.relations_) {
-                builder.relations_->template add<entity_type>(builder.query_, builder.alias_, path);
+                builder.preloads_.template add<entity_type>(path);
             }
         }
         return builder;
@@ -2288,3 +2805,5 @@ db_repository<entity_type> db_transaction_operations::repository() const {
 }
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_DATABASE

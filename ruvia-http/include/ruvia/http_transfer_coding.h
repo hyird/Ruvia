@@ -214,7 +214,7 @@ using http_transfer_coding_decode_result = decode_step<decode_need_input, decode
 // subsequent decode() or finish_input() reports invalid_content until reset().
 class http_transfer_coding_stack_decoder final {
 public:
-    http_transfer_coding_stack_decoder(std::span<const http_content_coding> codings, protocol_byte_limit decoded_limit, http_codec_memory* memory = nullptr);
+    http_transfer_coding_stack_decoder(argument_list<http_content_coding> codings, protocol_byte_limit decoded_limit, http_codec_memory* memory = nullptr);
     ~http_transfer_coding_stack_decoder();
     http_transfer_coding_stack_decoder(const http_transfer_coding_stack_decoder&) = delete;
     http_transfer_coding_stack_decoder& operator=(const http_transfer_coding_stack_decoder&) = delete;
@@ -225,7 +225,7 @@ public:
     [[nodiscard]] http_transfer_coding_decode_result finish_input() & noexcept;
     http_transfer_coding_decode_result finish_input() && = delete;
 
-    [[nodiscard]] decoder_state state() const noexcept;
+    [[nodiscard]] codec_state state() const noexcept;
     // Starts a new coded body with the constructed codings and limit, keeping
     // the codec storage. Throws http_content_codec_error when a codec cannot
     // restart; the decoder is then unusable.

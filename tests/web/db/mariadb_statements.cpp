@@ -129,8 +129,7 @@ inline ruvia::task<void> twice(ruvia::db_executor executor, std::string_view sql
     std::vector<std::optional<std::string>> result{};
     for (std::size_t row = 0; row < rows.size(); ++row) {
         for (std::size_t field = 0; field < rows[row].size(); ++field) {
-            const auto value = rows[row][field].value();
-            result.push_back(value.has_value() ? std::optional<std::string>(std::string(*value)) : std::nullopt);
+            result.push_back(rows[row][field].as<std::string>());
         }
     }
     return result;
@@ -144,7 +143,7 @@ inline ruvia::task<void> twice(ruvia::db_executor executor, std::string_view sql
     std::string joined{};
     for (std::size_t field = 0; field < rows.front().size(); ++field) {
         joined += field == 0 ? "" : "|";
-        joined += rows.front()[field].value().value_or("");
+        joined += rows.front()[field].as<std::string>().value_or("");
     }
     return joined;
 }
@@ -218,7 +217,7 @@ TEST(Ruvia, db_mariadb_repeated_statement_runs_prepared_and_reuses_cached_handle
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         for (std::size_t i = 0; i < 3; ++i) {
             co_await pipeline_test::query_id(executor, "SELECT v FROM t WHERE id = ?", 7, outcomes[i]);
         }
@@ -252,13 +251,13 @@ TEST(Ruvia, db_mariadb_prepared_parameters_keep_their_types) {
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<std::string, 2> results{std::string(), std::string()};
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         for (auto& result : results) {
             const auto rows = co_await executor.query(
                 "SELECT v FROM t WHERE a = ? AND b = ? AND c = ? AND d <=> ? "
                 "AND e = ? AND f = ?",
                 std::int64_t{42}, std::string_view("it's"), 1.5, nullptr, true, std::uint64_t{7});
-            result = std::string(rows.front().find("v").value_->value().value_or(""));
+            result = std::string(rows.front().at("v").raw_text().value_or(""));
         }
     });
     EXPECT_TRUE(results[0] == "a");
@@ -302,25 +301,25 @@ TEST(Ruvia, db_mariadb_prepared_reals_decode_as_typed_scalars) {
     std::optional<db_rows> text_rows;
     std::optional<db_rows> prepared_rows;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        co_await twice(connected.db().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT d, f, edge FROM reals", text_rows, prepared_rows);
+        co_await twice(connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT d, f, edge FROM reals", text_rows, prepared_rows);
     });
     ASSERT_TRUE(prepared_rows.has_value());
     ASSERT_EQ(prepared_rows->size(), doubles.size());
     for (std::size_t index = 0; index < 4; ++index) {
-        const auto& row = (*prepared_rows)[index];
-        EXPECT_EQ(row.find("d").value_->type(), db_value_type::double_);
-        EXPECT_EQ(row.find("f").value_->type(), db_value_type::double_);
-        EXPECT_DOUBLE_EQ(row.find("d").value_->as<double>().value(), doubles[index]);
-        EXPECT_FLOAT_EQ(row.find("f").value_->as<float>().value(), floats[index]);
+        const auto row = (*prepared_rows)[index];
+        EXPECT_EQ(row.at("d").type(), db_value_type::double_);
+        EXPECT_EQ(row.at("f").type(), db_value_type::double_);
+        EXPECT_DOUBLE_EQ(row.at("d").as<double>().value(), doubles[index]);
+        EXPECT_FLOAT_EQ(row.at("f").as<float>().value(), floats[index]);
     }
-    EXPECT_EQ((*prepared_rows)[0].find("d").value_->value(), std::optional<std::string_view>("0.1"));
-    EXPECT_EQ((*prepared_rows)[0].find("f").value_->value(), std::optional<std::string_view>("0.1"));
+    EXPECT_EQ((*prepared_rows)[0].at("d").as<std::string>(), std::optional<std::string>("0.1"));
+    EXPECT_EQ((*prepared_rows)[0].at("f").as<std::string>(), std::optional<std::string>("0.1"));
     for (std::size_t index = 4; index < doubles.size(); ++index) {
-        EXPECT_THROW((void)(*prepared_rows)[index].find("d").value_->as<double>(), conversion_error);
-        EXPECT_THROW((void)(*prepared_rows)[index].find("f").value_->as<float>(), conversion_error);
+        EXPECT_THROW((void)(*prepared_rows)[index].at("d").as<double>(), conversion_error);
+        EXPECT_THROW((void)(*prepared_rows)[index].at("f").as<float>(), conversion_error);
     }
     for (std::size_t index = 0; index < boundaries.size(); ++index) {
-        const auto& field = *(*prepared_rows)[index].find("edge").value_;
+        const auto field = (*prepared_rows)[index].at("edge");
         if (index < 3) {
             EXPECT_EQ(field.as<float>(), static_cast<float>(boundaries[index]));
         } else {
@@ -346,38 +345,51 @@ TEST(Ruvia, db_mariadb_prepared_values_decode_typed_scalars_and_temporals) {
     std::optional<db_rows> text_rows;
     std::optional<db_rows> prepared_rows;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        co_await twice(connected.db().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT * FROM typed", text_rows, prepared_rows);
+        co_await twice(connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT * FROM typed", text_rows, prepared_rows);
     });
     ASSERT_TRUE(prepared_rows.has_value());
     ASSERT_EQ(prepared_rows->size(), std::size_t{2});
-    const auto& r0 = (*prepared_rows)[0];
-    EXPECT_DOUBLE_EQ(r0.find("dd").value_->as<double>().value(), 1.5);
-    EXPECT_FLOAT_EQ(r0.find("fd").value_->as<float>().value(), 1.5F);
-    EXPECT_EQ(r0.find("z").value_->value(), std::optional<std::string_view>("00000042"));
-    EXPECT_EQ(r0.find("z").value_->as<std::uint32_t>(), std::optional<std::uint32_t>(42));
-    EXPECT_EQ(r0.find("dt3").value_->value(), std::optional<std::string_view>("2001-02-03 04:05:06.789"));
-    EXPECT_EQ(r0.find("t3").value_->value(), std::optional<std::string_view>("-838:59:59.500"));
-    EXPECT_EQ(r0.find("t").value_->value(), std::optional<std::string_view>("25:00:00"));
-    EXPECT_EQ(r0.find("da").value_->value(), std::optional<std::string_view>("0000-00-00"));
-    EXPECT_EQ(r0.find("de").value_->value(), std::optional<std::string_view>("-1.5000000000"));
-    EXPECT_EQ(r0.find("bu").value_->type(), db_value_type::unsigned_value);
-    EXPECT_EQ(r0.find("bu").value_->as<std::uint64_t>(), std::optional<std::uint64_t>(18446744073709551615ULL));
-    EXPECT_EQ(r0.find("b").value_->type(), db_value_type::signed_value);
-    EXPECT_EQ(r0.find("b").value_->as<std::int64_t>(), std::optional<std::int64_t>(INT64_MIN));
-    EXPECT_EQ(r0.find("bl").value_->value(), std::optional<std::string_view>(std::string_view("\0\xff\x10", 3)));
-    EXPECT_TRUE(r0.find("n").value_->is_null());
+    const auto r0 = (*prepared_rows)[0];
+    EXPECT_DOUBLE_EQ(r0.at("dd").as<double>().value(), 1.5);
+    EXPECT_FLOAT_EQ(r0.at("fd").as<float>().value(), 1.5F);
+    EXPECT_EQ(r0.at("z").raw_text(), std::optional<std::string_view>("00000042"));
+    EXPECT_EQ(r0.at("z").as<std::uint32_t>(), std::optional<std::uint32_t>(42));
+    EXPECT_EQ(r0.at("dt3").type(), db_value_type::utc_microseconds);
+    EXPECT_FALSE(r0.at("dt3").raw_text().has_value());
+    EXPECT_EQ(r0.at("dt3").as<std::string>(), std::optional<std::string>("2001-02-03T04:05:06.789000Z"));
+    EXPECT_EQ(r0.at("dt3").as<utc_microseconds>(), std::chrono::sys_days{std::chrono::year{2001} / 2 / 3} + std::chrono::hours{4} + std::chrono::minutes{5} + std::chrono::seconds{6} + std::chrono::milliseconds{789});
+    EXPECT_EQ(r0.at("t3").raw_text(), std::optional<std::string_view>("-838:59:59.500"));
+    EXPECT_EQ(r0.at("t").raw_text(), std::optional<std::string_view>("25:00:00"));
+    EXPECT_EQ(r0.at("da").raw_text(), std::optional<std::string_view>("0000-00-00"));
+    EXPECT_EQ(r0.at("de").type(), db_value_type::decimal);
+    EXPECT_FALSE(r0.at("de").raw_text().has_value());
+    EXPECT_EQ(r0.at("de").as<std::string>(), std::optional<std::string>("-1.5000000000"));
+    EXPECT_EQ(r0.at("bu").type(), db_value_type::unsigned_value);
+    EXPECT_EQ(r0.at("bu").as<std::uint64_t>(), std::optional<std::uint64_t>(18446744073709551615ULL));
+    EXPECT_EQ(r0.at("b").type(), db_value_type::signed_value);
+    EXPECT_EQ(r0.at("b").as<std::int64_t>(), std::optional<std::int64_t>(INT64_MIN));
+    EXPECT_EQ(r0.at("bl").type(), db_value_type::bytes);
+    EXPECT_FALSE(r0.at("bl").raw_text().has_value());
+    EXPECT_TRUE(r0.at("bl").raw_bytes() && std::ranges::equal(*r0.at("bl").raw_bytes(), as_bytes(std::string_view("\0\xff\x10", 3))));
+    EXPECT_TRUE(r0.at("n").is_null());
 
-    const auto& r1 = (*prepared_rows)[1];
-    EXPECT_DOUBLE_EQ(r1.find("dd").value_->as<double>().value(), 123456789.125);
-    EXPECT_FLOAT_EQ(r1.find("fd").value_->as<float>().value(), 0.1F);
-    EXPECT_EQ(r1.find("z").value_->value(), std::optional<std::string_view>("00000000"));
-    EXPECT_EQ(r1.find("dt3").value_->value(), std::optional<std::string_view>("0000-00-00 00:00:00.000"));
-    EXPECT_EQ(r1.find("t3").value_->value(), std::optional<std::string_view>("-00:00:00.500"));
-    EXPECT_EQ(r1.find("t").value_->value(), std::optional<std::string_view>("838:59:59"));
-    EXPECT_EQ(r1.find("da").value_->value(), std::optional<std::string_view>("2024-02-29"));
-    EXPECT_EQ(r1.find("bu").value_->as<std::uint64_t>(), std::optional<std::uint64_t>(0));
-    EXPECT_EQ(r1.find("b").value_->as<std::int64_t>(), std::optional<std::int64_t>(7));
-    EXPECT_EQ(r1.find("n").value_->as<double>(), std::optional<double>(0.1));
+    const auto r1 = (*prepared_rows)[1];
+    EXPECT_DOUBLE_EQ(r1.at("dd").as<double>().value(), 123456789.125);
+    EXPECT_FLOAT_EQ(r1.at("fd").as<float>().value(), 0.1F);
+    EXPECT_EQ(r1.at("z").raw_text(), std::optional<std::string_view>("00000000"));
+    EXPECT_EQ(r1.at("dt3").raw_text(), std::optional<std::string_view>("0000-00-00 00:00:00.000"));
+    EXPECT_EQ(r1.at("t3").raw_text(), std::optional<std::string_view>("-00:00:00.500"));
+    EXPECT_EQ(r1.at("t").raw_text(), std::optional<std::string_view>("838:59:59"));
+    EXPECT_EQ(r1.at("da").type(), db_value_type::civil_date);
+    EXPECT_FALSE(r1.at("da").raw_text().has_value());
+    EXPECT_EQ(r1.at("da").as<std::string>(), std::optional<std::string>("2024-02-29"));
+    EXPECT_EQ(r1.at("da").as<civil_date>(), std::optional<civil_date>(std::chrono::year{2024} / 2 / 29));
+    EXPECT_EQ(r1.at("bu").as<std::uint64_t>(), std::optional<std::uint64_t>(0));
+    EXPECT_EQ(r1.at("b").as<std::int64_t>(), std::optional<std::int64_t>(7));
+    EXPECT_EQ(r1.at("de").type(), db_value_type::decimal);
+    EXPECT_EQ(r1.at("de").as<std::string>(), std::optional<std::string>("0.0000000001"));
+    EXPECT_EQ(r1.at("n").type(), db_value_type::double_);
+    EXPECT_EQ(r1.at("n").as<double>(), std::optional<double>(0.1));
 }
 
 TEST(Ruvia, db_mariadb_prepared_bit_columns_return_bytes) {
@@ -395,16 +407,16 @@ TEST(Ruvia, db_mariadb_prepared_bit_columns_return_bytes) {
     db_client client(attachment.loop(), config(peer));
     std::optional<db_rows> rows;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        rows.emplace(co_await connected.db().query("SELECT bits FROM values_table WHERE id >= ?", 1));
+        rows.emplace(co_await connected.executor().query("SELECT bits FROM values_table WHERE id >= ?", 1));
     });
     ASSERT_TRUE(rows.has_value());
     ASSERT_EQ(rows->size(), std::size_t{2});
-    const auto& field = *rows->front().find("bits").value_;
+    const auto field = rows->front().at("bits");
     EXPECT_EQ(field.type(), db_value_type::bytes);
     constexpr std::array expected{std::byte{0}, std::byte{0xbc}};
-    const auto raw = field.bytes();
+    const auto raw = field.raw_bytes();
     EXPECT_TRUE(raw && std::ranges::equal(*raw, expected));
-    EXPECT_TRUE((*rows)[1].find("bits").value_->is_null());
+    EXPECT_TRUE((*rows)[1].at("bits").is_null());
 }
 
 TEST(Ruvia, db_mariadb_prepared_zerofill_reals_match_text_results) {
@@ -420,25 +432,25 @@ TEST(Ruvia, db_mariadb_prepared_zerofill_reals_match_text_results) {
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         constexpr std::string_view sql = "SELECT f, d, n FROM fixed_values";
         const auto text_rows = co_await executor.query(sql);
-        const auto expected = text_rows[0][0].value();
+        const auto expected = text_rows[0][0].raw_text();
         EXPECT_EQ(expected, "001.250");
         const auto check_first = [&](const db_row& row) {
-            EXPECT_EQ(row.find("f").value_->value(), expected);
-            EXPECT_EQ(row.find("d").value_->value(), expected);
-            EXPECT_EQ(row.find("f").value_->as<float>(), 1.25F);
-            EXPECT_EQ(row.find("d").value_->as<double>(), 1.25);
-            EXPECT_EQ(row.find("n").value_->value(), "0001.250");
+            EXPECT_EQ(row.at("f").raw_text(), expected);
+            EXPECT_EQ(row.at("d").raw_text(), expected);
+            EXPECT_EQ(row.at("f").as<float>(), 1.25F);
+            EXPECT_EQ(row.at("d").as<double>(), 1.25);
+            EXPECT_EQ(row.at("n").raw_text(), "0001.250");
         };
         for (int i = 0; i < 2; ++i) {
             const auto rows = co_await executor.query(sql);
             EXPECT_EQ(rows.size(), std::size_t{2});
             if (rows.size() == 2) {
                 check_first(rows[0]);
-                EXPECT_TRUE(rows[1].find("f").value_->is_null());
-                EXPECT_EQ(rows[1].find("d").value_->value(), "000.000");
+                EXPECT_TRUE(rows[1].at("f").is_null());
+                EXPECT_EQ(rows[1].at("d").raw_text(), "000.000");
             }
         }
         auto stream = co_await executor.query_stream("SELECT f, d, n FROM fixed_values WHERE ?", true);
@@ -450,8 +462,8 @@ TEST(Ruvia, db_mariadb_prepared_zerofill_reals_match_text_results) {
         const auto second = co_await stream.read();
         EXPECT_TRUE(second.has_value());
         if (second) {
-            EXPECT_TRUE(second->find("f").value_->is_null());
-            EXPECT_EQ(second->find("d").value_->value(), "000.000");
+            EXPECT_TRUE(second->at("f").is_null());
+            EXPECT_EQ(second->at("d").raw_text(), "000.000");
         }
         EXPECT_FALSE(co_await stream.read());
     });
@@ -467,7 +479,7 @@ TEST(Ruvia, db_mariadb_statement_the_server_will_not_prepare_runs_as_text) {
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<pipeline_test::outcome, 3> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         for (auto& result : outcomes) {
             co_await pipeline_test::query(executor, "SHOW v", result);
         }
@@ -490,7 +502,7 @@ TEST(Ruvia, db_mariadb_stale_prepared_statement_is_prepared_again_once) {
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<pipeline_test::outcome, 4> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         for (auto& result : outcomes) {
             co_await pipeline_test::query(executor, "SELECT v FROM t", result);
         }
@@ -517,7 +529,7 @@ TEST(Ruvia, db_mariadb_cached_statements_arriving_together_run_as_pipelined_text
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
         task_scope together(connected.worker());
@@ -544,12 +556,13 @@ TEST(Ruvia, db_mariadb_transaction_statement_runs_prepared_and_reuses_handle) {
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<std::string, 2> results{std::string(), std::string()};
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        auto transaction = co_await connected.db().with_options({.timeout_ = std::chrono::seconds(5)}).begin_transaction();
-        for (auto& result : results) {
-            const auto rows = co_await transaction.query("SELECT v FROM t WHERE id = ?", std::int64_t{3});
-            result = std::string(rows.front().find("v").value_->value().value_or(""));
-        }
-        co_await transaction.commit();
+        co_await connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}).in_transaction([&](db_transaction& transaction) -> task<void> {
+            for (auto& result : results) {
+                const auto rows = co_await transaction.query("SELECT v FROM t WHERE id = ?", std::int64_t{3});
+                result = std::string(rows.front().at("v").raw_text().value_or(""));
+            }
+            co_await transaction.commit();
+        });
     });
     EXPECT_TRUE(results[0] == "a");
     EXPECT_TRUE(results[1] == "b");
@@ -569,7 +582,7 @@ TEST(Ruvia, db_mariadb_least_recently_used_prepared_statement_is_closed_for_a_ne
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::size_t failures = 0;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         for (std::size_t index = 0; index < statements; ++index) {
             const auto sql = "SELECT v FROM t" + std::string(std::to_string(index));
             for (int use = 0; use < 2; ++use) {
@@ -599,7 +612,7 @@ TEST(Ruvia, db_mariadb_prepared_server_error_above_the_client_range_is_the_state
     db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<pipeline_test::outcome, 3> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         for (auto& result : outcomes) {
             co_await pipeline_test::execute(executor, "INSERT INTO t (v) VALUES (1)", result);
         }
@@ -626,7 +639,7 @@ TEST(Ruvia, db_mariadb_all_parameter_types_and_edge_values_execute_in_binary_pro
     std::array<pipeline_test::outcome, 9> outcomes;
     const std::string with_nul("a\0b", 3);
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await query_with(executor, sql, outcomes[0], std::int64_t{5});
         co_await query_with(executor, sql, outcomes[1], std::int64_t{-1});
         co_await query_with(executor, sql, outcomes[2], (std::numeric_limits<std::int64_t>::min)());
@@ -660,7 +673,7 @@ TEST(Ruvia, db_mariadb_all_parameter_types_and_edge_values_execute_in_binary_pro
 TEST(Ruvia, db_mariadb_live_prepared_affected_rows_and_empty_selects) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute("CREATE TEMPORARY TABLE prepared_affected_rows (id INT PRIMARY KEY, v INT NOT NULL)");
         (void)co_await db.execute("INSERT INTO prepared_affected_rows VALUES (1, 7), (2, 8)");
 
@@ -714,7 +727,7 @@ TEST(Ruvia, db_mariadb_live_prepared_affected_rows_and_empty_selects) {
 TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         const auto table = test::isolated_name("prepared_reparse");
         const auto select = "SELECT t.id AS item_id, t.* FROM " + table + " AS t WHERE t.id >= ? ORDER BY t.id";
         const auto drop_table = "DROP TABLE IF EXISTS " + table;
@@ -736,16 +749,16 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl)
                     ASSERT_EQ(actual_names[i], names[i]) << "column " << i;
                 }
                 ASSERT_EQ(rows.size(), 2U);
-                EXPECT_EQ(rows[0].find("item_id").value_->as<int>(), 1);
-                EXPECT_EQ(rows[1].find("item_id").value_->as<int>(), 2);
+                EXPECT_EQ(rows[0].at("item_id").as<int>(), 1);
+                EXPECT_EQ(rows[1].at("item_id").as<int>(), 2);
                 if (names.size() == added_names.size()) {
-                    EXPECT_EQ(rows[0].find("note").value_->value(), "ready");
-                    EXPECT_TRUE(rows[1].find("note").value_->is_null());
+                    EXPECT_EQ(rows[0].at("note").raw_text(), "ready");
+                    EXPECT_TRUE(rows[1].at("note").is_null());
                 }
                 const auto amount = names.back();
-                EXPECT_EQ(rows[0].find(amount).value_->type(), amount_type);
-                EXPECT_EQ(rows[0].find(amount).value_->as<decltype(expected_amount)>(), expected_amount);
-                EXPECT_TRUE(rows[1].find(amount).value_->is_null());
+                EXPECT_EQ(rows[0].at(amount).type(), amount_type);
+                EXPECT_EQ(rows[0].at(amount).as<decltype(expected_amount)>(), expected_amount);
+                EXPECT_TRUE(rows[1].at(amount).is_null());
             };
 
             const auto expect_width_change = [&]() -> task<void> {
@@ -754,7 +767,7 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl)
                     ADD_FAILURE() << "The cached statement accepted a different column count";
                 } catch (const db_error& error) {
                     EXPECT_EQ(error.code(), backend_error_code::command_failed);
-                    EXPECT_EQ(error.native_code(), 2057);  // CR_NEW_STMT_METADATA
+                    EXPECT_EQ(error.vendor_code(), 2057);  // CR_NEW_STMT_METADATA
                 }
             };
             const auto session_before = co_await db.query("SELECT CONNECTION_ID() AS session_id");
@@ -780,16 +793,16 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl)
                 "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare', 'Com_stmt_reprepare')");
             // MariaDB counts the automatic reprepare in both totals: three
             // client executions without replay and only one new client prepare.
-            EXPECT_EQ(after[0].find("Value").value_->as<int>(), before[0].find("Value").value_->as<int>().value() + 4);
-            EXPECT_EQ(after[1].find("Value").value_->as<int>(), before[1].find("Value").value_->as<int>().value() + 2);
-            EXPECT_EQ(after[2].find("Value").value_->as<int>(), before[2].find("Value").value_->as<int>().value() + 1);
+            EXPECT_EQ(after[0].at("Value").as<int>(), before[0].at("Value").as<int>().value() + 4);
+            EXPECT_EQ(after[1].at("Value").as<int>(), before[1].at("Value").as<int>().value() + 2);
+            EXPECT_EQ(after[2].at("Value").as<int>(), before[2].at("Value").as<int>().value() + 1);
             check_rows(added, added_names, db_value_type::signed_value, 42);
 
             (void)co_await db.execute("ALTER TABLE " + table + " DROP COLUMN note");
             co_await expect_width_change();
             check_rows(co_await db.query(select, 1), final_names, db_value_type::unsigned_value, large_quantity);
             const auto session_after = co_await db.query("SELECT CONNECTION_ID() AS session_id");
-            EXPECT_EQ(session_after[0].find("session_id").value_->as<std::uint64_t>(), session_before[0].find("session_id").value_->as<std::uint64_t>());
+            EXPECT_EQ(session_after[0].at("session_id").as<std::uint64_t>(), session_before[0].at("session_id").as<std::uint64_t>());
         } catch (...) {
             failure = std::current_exception();
         }
@@ -803,7 +816,7 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl)
 TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_types_without_renaming_aliases) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         const auto table = test::isolated_name("prepared_retype");
         const auto drop_table = "DROP TABLE IF EXISTS " + table;
         const auto select =
@@ -822,19 +835,25 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_types_without_renam
                 constexpr std::array<std::string_view, 5> names{"item", "fraction", "payload", "moment", "padded_item"};
                 ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
                 ASSERT_EQ(rows.size(), 2U);
-                const auto& row = rows[0];
-                EXPECT_EQ(row.find("item").value_->type(), retyped ? db_value_type::unsigned_value : db_value_type::signed_value);
-                EXPECT_EQ(row.find("item").value_->as<std::uint64_t>(), retyped ? std::uint64_t{1} << 63 : 42U);
-                EXPECT_EQ(row.find("fraction").value_->type(), retyped ? db_value_type::double_ : db_value_type::string);
-                EXPECT_EQ(row.find("fraction").value_->as<double>(), 1.25);
-                EXPECT_EQ(row.find("payload").value_->type(), retyped ? db_value_type::bytes : db_value_type::string);
-                EXPECT_EQ(row.find("payload").value_->value(), "hello");
-                EXPECT_EQ(row.find("moment").value_->type(), db_value_type::string);
-                EXPECT_EQ(row.find("moment").value_->value(), retyped ? "2024-02-29 12:03:04.123000" : "2024-02-29 12:03:04");
-                EXPECT_EQ(row.find("padded_item").value_->type(), retyped ? db_value_type::string : db_value_type::signed_value);
-                EXPECT_EQ(row.find("padded_item").value_->value(), retyped ? "00042" : "42");
+                const auto row = rows[0];
+                EXPECT_EQ(row.at("item").type(), retyped ? db_value_type::unsigned_value : db_value_type::signed_value);
+                EXPECT_EQ(row.at("item").as<std::uint64_t>(), retyped ? std::uint64_t{1} << 63 : 42U);
+                EXPECT_EQ(row.at("fraction").type(), retyped ? db_value_type::double_ : db_value_type::decimal);
+                EXPECT_EQ(row.at("fraction").as<double>(), 1.25);
+                EXPECT_EQ(row.at("payload").type(), retyped ? db_value_type::bytes : db_value_type::string);
+                if (retyped) {
+                    EXPECT_FALSE(row.at("payload").raw_text().has_value());
+                    EXPECT_TRUE(row.at("payload").raw_bytes() && std::ranges::equal(*row.at("payload").raw_bytes(), as_bytes(std::string_view("hello"))));
+                } else {
+                    EXPECT_EQ(row.at("payload").raw_text(), "hello");
+                }
+                EXPECT_EQ(row.at("moment").type(), db_value_type::utc_microseconds);
+                EXPECT_FALSE(row.at("moment").raw_text().has_value());
+                EXPECT_EQ(row.at("moment").as<std::string>(), retyped ? "2024-02-29T12:03:04.123000Z" : "2024-02-29T12:03:04.000000Z");
+                EXPECT_EQ(row.at("padded_item").type(), retyped ? db_value_type::string : db_value_type::signed_value);
+                EXPECT_EQ(row.at("padded_item").as<std::string>(), retyped ? "00042" : "42");
                 for (const auto name : names) {
-                    EXPECT_TRUE(rows[1].find(name).value_->is_null()) << name;
+                    EXPECT_TRUE(rows[1].at(name).is_null()) << name;
                 }
             };
             check_rows(co_await db.query(select, 1), false);
@@ -853,9 +872,9 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_types_without_renam
                 "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_prepare', 'Com_stmt_reprepare', 'Resultset_metadata_skipped')");
             // The only prepare is the server's automatic reprepare. The
             // following executions reuse it with omitted result metadata.
-            EXPECT_EQ(after[0].find("Value").value_->as<int>(), before[0].find("Value").value_->as<int>().value() + 1);
-            EXPECT_EQ(after[1].find("Value").value_->as<int>(), before[1].find("Value").value_->as<int>().value() + 1);
-            EXPECT_GE(after[2].find("Value").value_->as<int>(), before[2].find("Value").value_->as<int>().value() + 2);
+            EXPECT_EQ(after[0].at("Value").as<int>(), before[0].at("Value").as<int>().value() + 1);
+            EXPECT_EQ(after[1].at("Value").as<int>(), before[1].at("Value").as<int>().value() + 1);
+            EXPECT_GE(after[2].at("Value").as<int>(), before[2].at("Value").as<int>().value() + 2);
         } catch (...) {
             failure = std::current_exception();
         }
@@ -869,7 +888,7 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_types_without_renam
 TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_transactions) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_pipeline_order (id INT PRIMARY KEY, tier INT, score INT) ENGINE=InnoDB");
         (void)co_await db.execute(
@@ -899,9 +918,9 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_trans
             ASSERT_EQ(rows.size(), expected.size());
             for (std::size_t i = 0; i < expected.size(); ++i) {
                 SCOPED_TRACE(i);
-                EXPECT_EQ(rows[i].find("item_id").value_->as<int>(), expected[i].id_);
-                EXPECT_EQ(rows[i].find("bucket").value_->as<int>(), expected[i].bucket_);
-                EXPECT_EQ(rows[i].find("rank_score").value_->as<int>(), expected[i].score_);
+                EXPECT_EQ(rows[i].at("item_id").as<int>(), expected[i].id_);
+                EXPECT_EQ(rows[i].at("bucket").as<int>(), expected[i].bucket_);
+                EXPECT_EQ(rows[i].at("rank_score").as<int>(), expected[i].score_);
             }
         };
         constexpr std::string_view insert = "INSERT INTO prepared_pipeline_order VALUES (?, ?, ?)";
@@ -911,8 +930,8 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_trans
                 ADD_FAILURE() << "MariaDB accepted a duplicate primary key";
             } catch (const db_error& error) {
                 EXPECT_EQ(error.code(), backend_error_code::command_failed);
-                EXPECT_EQ(error.native_code(), 1062);
-                EXPECT_EQ(error.sql_state(), "23000");
+                EXPECT_EQ(error.vendor_code(), 1062);
+                EXPECT_EQ(error.sqlstate(), "23000");
             }
         };
         const auto first_page = make_page(1);
@@ -930,30 +949,32 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_trans
         queries.spawn(collect(tail_page, tail));
         co_await queries.join();
         const auto after = co_await db.query("SHOW SESSION STATUS WHERE Variable_name = 'Com_stmt_execute'");
-        EXPECT_EQ(after[0].find("Value").value_->as<int>(), before[0].find("Value").value_->as<int>().value() + 5);
+        EXPECT_EQ(after[0].at("Value").as<int>(), before[0].at("Value").as<int>().value() + 5);
 
-        auto tx = co_await db.begin_transaction();
-        expect_page(co_await tx.query(first_page), all);
-        expect_page(co_await tx.query(tail_page), tail);
-        EXPECT_EQ((co_await tx.execute(insert, 7, 0, nullptr)).affected_rows(), 1U);
-        constexpr std::array<ranked_row, 5> staged{{{7, 0, {}}, {3, 1, {}}, {2, 1, 7}, {5, 1, 7}, {6, 2, 99}}};
-        expect_page(co_await tx.query(first_page), staged);
-        co_await tx.rollback();
+        co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
+            expect_page(co_await tx.query(first_page), all);
+            expect_page(co_await tx.query(tail_page), tail);
+            EXPECT_EQ((co_await tx.execute(insert, 7, 0, nullptr)).affected_rows(), 1U);
+            constexpr std::array<ranked_row, 5> staged{{{7, 0, {}}, {3, 1, {}}, {2, 1, 7}, {5, 1, 7}, {6, 2, 99}}};
+            expect_page(co_await tx.query(first_page), staged);
+            co_await tx.rollback();
+        });
         // The temporary table survives the successful rollback, but its staged row does not.
         expect_page(co_await db.query(first_page), all);
 
         // A direct error without a savepoint rolls back the transaction
         // before the connection returns to the shared lane.
         constexpr std::string_view session = "SELECT @@in_transaction AS in_tx WHERE ? = 1";
-        auto failed = co_await db.begin_transaction();
-        EXPECT_EQ((co_await failed.execute(insert, 7, 0, nullptr)).affected_rows(), 1U);
-        co_await duplicate(failed.with_options({}));
-        EXPECT_FALSE(failed.active());
-        if (failed.active()) {
-            co_await failed.rollback();
-        }
+        co_await db.in_transaction([&](db_transaction& failed) -> task<void> {
+            EXPECT_EQ((co_await failed.execute(insert, 7, 0, nullptr)).affected_rows(), 1U);
+            co_await duplicate(failed.with_options({}));
+            EXPECT_FALSE(failed.active());
+            if (failed.active()) {
+                co_await failed.rollback();
+            }
+        });
         const auto recovered = co_await db.query(session, 1);
-        EXPECT_EQ(recovered[0].find("in_tx").value_->as<int>(), 0);
+        EXPECT_EQ(recovered[0].at("in_tx").as<int>(), 0);
         expect_page(co_await db.query(first_page), all);
     });
 }
@@ -961,78 +982,95 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_trans
 TEST(Ruvia, db_mariadb_live_prepared_cancellation_retires_session_after_transaction) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         // Hold the second lease throughout so session identity is meaningful
         // on both sides of the cancellation.
-        auto observer = co_await db.begin_transaction();
-        constexpr std::string_view session = "SELECT CONNECTION_ID() AS id, @@in_transaction AS in_tx, @@autocommit AS autocommit WHERE ? = 1";
-        for (const bool exclusive : {false, true}) {
-            SCOPED_TRACE(exclusive ? "exclusive" : "shared");
-            auto tx = co_await db.begin_transaction();
-            const auto before = co_await tx.query(session, 1);
-            const auto id = before[0].find("id").value_->as<std::uint64_t>().value();
-            EXPECT_EQ(before[0].find("in_tx").value_->as<int>(), 1);
-            if (!exclusive) {
-                co_await tx.commit();
-            }
-            const auto gate = "ruvia_prepared_cancel_" + std::to_string(id);
-            const auto locked = co_await observer.query("SELECT GET_LOCK(?, 0) AS acquired", gate);
-            EXPECT_EQ(locked[0].find("acquired").value_->as<int>(), 1);
-            stop_source stop;
-            const auto wait = [&gate](auto commands) -> task<void> {
-                try {
-                    // Only a cancellation should end the wait in this test.
-                    (void)co_await commands.query("SELECT GET_LOCK(?, 25)", gate);
-                    ADD_FAILURE() << "The blocked MariaDB query completed without cancellation";
-                } catch (const db_error& error) {
-                    EXPECT_EQ(error.code(), backend_error_code::cancelled);
-                }
-            };
-            task_scope pending(connected.worker());
-            if (exclusive) {
-                pending.spawn(wait(tx.with_options({.stop_token_ = stop.token()})));
-            } else {
-                pending.spawn(wait(db.with_options({.stop_token_ = stop.token()})));
-            }
-            const auto observe_session = [&](bool blocked) -> task<bool> {
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-                do {
-                    const auto rows = co_await observer.query("SELECT STATE FROM information_schema.PROCESSLIST WHERE ID = ?", id);
-                    if (blocked ? !rows.empty() && rows[0].find("STATE").value_->value() == "User lock" : rows.empty()) {
-                        co_return true;
+        co_await db.in_transaction([&](db_transaction& observer) -> task<void> {
+            constexpr std::string_view session = "SELECT CONNECTION_ID() AS id, @@in_transaction AS in_tx, @@autocommit AS autocommit WHERE ? = 1";
+            for (const bool exclusive : {false, true}) {
+                SCOPED_TRACE(exclusive ? "exclusive" : "shared");
+                std::uint64_t id = 0;
+                const auto observe_session = [&](bool blocked) -> task<bool> {
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+                    do {
+                        const auto rows = co_await observer.query("SELECT STATE FROM information_schema.PROCESSLIST WHERE ID = ?", id);
+                        if (blocked ? !rows.empty() && rows[0].at("STATE").raw_text() == "User lock" : rows.empty()) {
+                            co_return true;
+                        }
+                        (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(10));
+                    } while (std::chrono::steady_clock::now() < deadline);
+                    co_return false;
+                };
+                const auto wait = [](std::string gate_name, auto commands) -> task<void> {
+                    try {
+                        // Only a cancellation should end the wait in this test.
+                        (void)co_await commands.query("SELECT GET_LOCK(?, 25)", gate_name);
+                        ADD_FAILURE() << "The blocked MariaDB query completed without cancellation";
+                    } catch (const db_error& error) {
+                        EXPECT_EQ(error.code(), backend_error_code::cancelled);
                     }
-                    (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(10));
-                } while (std::chrono::steady_clock::now() < deadline);
-                co_return false;
-            };
-            const bool entered = co_await observe_session(true);
-            EXPECT_TRUE(entered) << "The prepared statement never reached the server lock wait";
-            stop.request_stop();
-            co_await pending.join();
-            EXPECT_FALSE(tx.active());
-            if (tx.active()) {
-                co_await tx.rollback();
+                };
+                bool entered = false;
+                std::string gate;
+                if (exclusive) {
+                    co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
+                        const auto before = co_await tx.query(session, 1);
+                        id = before[0].at("id").as<std::uint64_t>().value();
+                        EXPECT_EQ(before[0].at("in_tx").as<int>(), 1);
+                        gate = "ruvia_prepared_cancel_" + std::to_string(id);
+                        const auto locked = co_await observer.query("SELECT GET_LOCK(?, 0) AS acquired", gate);
+                        EXPECT_EQ(locked[0].at("acquired").as<int>(), 1);
+                        stop_source stop;
+                        task_scope pending(connected.worker());
+                        pending.spawn(wait(gate, tx.with_options({.stop_token_ = stop.token()})));
+                        entered = co_await observe_session(true);
+                        EXPECT_TRUE(entered) << "The prepared statement never reached the server lock wait";
+                        stop.request_stop();
+                        co_await pending.join();
+                        EXPECT_FALSE(tx.active());
+                        if (tx.active()) {
+                            co_await tx.rollback();
+                        }
+                    });
+                } else {
+                    co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
+                        const auto before = co_await tx.query(session, 1);
+                        id = before[0].at("id").as<std::uint64_t>().value();
+                        EXPECT_EQ(before[0].at("in_tx").as<int>(), 1);
+                        co_await tx.commit();
+                    });
+                    gate = "ruvia_prepared_cancel_" + std::to_string(id);
+                    const auto locked = co_await observer.query("SELECT GET_LOCK(?, 0) AS acquired", gate);
+                    EXPECT_EQ(locked[0].at("acquired").as<int>(), 1);
+                    stop_source stop;
+                    task_scope pending(connected.worker());
+                    pending.spawn(wait(gate, db.with_options({.stop_token_ = stop.token()})));
+                    entered = co_await observe_session(true);
+                    EXPECT_TRUE(entered) << "The prepared statement never reached the server lock wait";
+                    stop.request_stop();
+                    co_await pending.join();
+                }
+                const auto released = co_await observer.query("SELECT RELEASE_LOCK(?) AS released", gate);
+                EXPECT_EQ(released[0].at("released").as<int>(), 1);
+                if (!entered) {
+                    co_await observer.rollback();
+                    co_return;
+                }
+                EXPECT_TRUE(co_await observe_session(false));
+                const auto after = co_await db.query(session, 1);
+                EXPECT_NE(after[0].at("id").as<std::uint64_t>(), id);
+                EXPECT_EQ(after[0].at("in_tx").as<int>(), 0);
+                EXPECT_EQ(after[0].at("autocommit").as<int>(), 1);
             }
-            const auto released = co_await observer.query("SELECT RELEASE_LOCK(?) AS released", gate);
-            EXPECT_EQ(released[0].find("released").value_->as<int>(), 1);
-            if (!entered) {
-                co_await observer.rollback();
-                co_return;
-            }
-            EXPECT_TRUE(co_await observe_session(false));
-            const auto after = co_await db.query(session, 1);
-            EXPECT_NE(after[0].find("id").value_->as<std::uint64_t>(), id);
-            EXPECT_EQ(after[0].find("in_tx").value_->as<int>(), 0);
-            EXPECT_EQ(after[0].find("autocommit").value_->as<int>(), 1);
-        }
-        co_await observer.rollback();
+            co_await observer.rollback();
+        });
     }, 2);
 }
 
 TEST(Ruvia, db_mariadb_live_prepared_retry_after_nested_savepoint_constraint_failure) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_savepoint_rows ("
             "id BIGINT UNSIGNED PRIMARY KEY, payload VARCHAR(32) NOT NULL CHECK (CHAR_LENGTH(payload) > 0)) ENGINE=InnoDB");
@@ -1041,30 +1079,31 @@ TEST(Ruvia, db_mariadb_live_prepared_retry_after_nested_savepoint_constraint_fai
         constexpr auto scratch_id = std::numeric_limits<std::uint64_t>::max();
         constexpr auto retry_id = scratch_id - 1;
 
-        auto transaction = co_await db.begin_transaction();
-        (void)co_await transaction.execute<insert>(std::uint64_t{1}, std::string_view("original"));
-        co_await transaction.savepoint("batch");
-        (void)co_await transaction.execute<insert>(std::uint64_t{2}, std::string_view("staged"));
-        try {
-            co_await transaction.in_savepoint("attempt", [&]() -> task<void> {
-                (void)co_await transaction.execute<insert>(scratch_id, std::string_view("discarded"));
-                (void)co_await transaction.execute<insert>(retry_id, std::string_view{});
-            });
-            ADD_FAILURE() << "MariaDB accepted a row violating the CHECK constraint";
-        } catch (const db_error& error) {
-            EXPECT_EQ(error.code(), backend_error_code::command_failed);
-            EXPECT_EQ(error.native_code(), 4025);
-            EXPECT_EQ(error.sql_state(), "23000");
-        }
+        co_await db.in_transaction([&](db_transaction& transaction) -> task<void> {
+            (void)co_await transaction.execute<insert>(std::uint64_t{1}, std::string_view("original"));
+            co_await transaction.savepoint("batch");
+            (void)co_await transaction.execute<insert>(std::uint64_t{2}, std::string_view("staged"));
+            try {
+                co_await transaction.in_savepoint("attempt", [&]() -> task<void> {
+                    (void)co_await transaction.execute<insert>(scratch_id, std::string_view("discarded"));
+                    (void)co_await transaction.execute<insert>(retry_id, std::string_view{});
+                });
+                ADD_FAILURE() << "MariaDB accepted a row violating the CHECK constraint";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::command_failed);
+                EXPECT_EQ(error.vendor_code(), 4025);
+                EXPECT_EQ(error.sqlstate(), "23000");
+            }
 
-        const auto recovered = co_await transaction.query(select);
-        EXPECT_EQ(mariadb_statement_test::values(recovered), (std::vector<std::optional<std::string>>{"1", "original", "2", "staged"}));
+            const auto recovered = co_await transaction.query(select);
+            EXPECT_EQ(mariadb_statement_test::values(recovered), (std::vector<std::optional<std::string>>{"1", "original", "2", "staged"}));
 
-        // The failed scope rolls back its writes without discarding the outer savepoint.
-        co_await transaction.rollback_to_savepoint("batch");
-        EXPECT_EQ((co_await transaction.execute<insert>(retry_id, std::string_view("retried"))).affected_rows(), 1U);
-        co_await transaction.release_savepoint("batch");
-        co_await transaction.commit();
+            // The failed scope rolls back its writes without discarding the outer savepoint.
+            co_await transaction.rollback_to_savepoint("batch");
+            EXPECT_EQ((co_await transaction.execute<insert>(retry_id, std::string_view("retried"))).affected_rows(), 1U);
+            co_await transaction.release_savepoint("batch");
+            co_await transaction.commit();
+        });
 
         // The temporary table proves the pool returned the same connection.
         // The counters show both savepoints were released and the prepared handle stayed cached.
@@ -1082,7 +1121,7 @@ TEST(Ruvia, db_mariadb_live_nested_savepoints_release_before_outer_rollback_and_
     using mariadb_statement_test::values;
     using fields = std::vector<std::optional<std::string>>;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute("CREATE TEMPORARY TABLE prepared_savepoint_order (id INT PRIMARY KEY) ENGINE=InnoDB");
         constexpr std::string_view insert = "INSERT INTO prepared_savepoint_order VALUES (?)";
         constexpr std::string_view select = "SELECT id FROM prepared_savepoint_order ORDER BY id";
@@ -1090,29 +1129,32 @@ TEST(Ruvia, db_mariadb_live_nested_savepoints_release_before_outer_rollback_and_
 
         for (const bool commit : {false, true}) {
             SCOPED_TRACE(commit ? "commit" : "rollback");
-            auto tx = co_await db.begin_transaction();
-            co_await tx.savepoint("outer_stage");
-            (void)co_await tx.execute(insert, 2);
-            const auto kept = co_await tx.in_savepoint("inner_stage", [&]() -> task<db_exec_result> {
-                (void)co_await tx.execute(insert, 3);
-                co_await tx.rollback_to_savepoint("inner_stage");
-                co_return co_await tx.execute(insert, 4);
-            });
-            EXPECT_EQ(kept.affected_rows(), 1U);
-            EXPECT_EQ(values(co_await tx.query(select)), (fields{"1", "2", "4"}));
+            bool tx_active = true;
+            co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
+                co_await tx.savepoint("outer_stage");
+                (void)co_await tx.execute(insert, 2);
+                const auto kept = co_await tx.in_savepoint("inner_stage", [&]() -> task<db_exec_result> {
+                    (void)co_await tx.execute(insert, 3);
+                    co_await tx.rollback_to_savepoint("inner_stage");
+                    co_return co_await tx.execute(insert, 4);
+                });
+                EXPECT_EQ(kept.affected_rows(), 1U);
+                EXPECT_EQ(values(co_await tx.query(select)), (fields{"1", "2", "4"}));
 
-            // Releasing the inner savepoint preserves its writes until the
-            // outer savepoint is rolled back.
-            co_await tx.rollback_to_savepoint("outer_stage");
-            EXPECT_EQ(values(co_await tx.query(select)), (fields{"1"}));
-            (void)co_await tx.execute(insert, 5);
-            co_await tx.release_savepoint("outer_stage");
-            if (commit) {
-                co_await tx.commit();
-            } else {
-                co_await tx.rollback();
-            }
-            EXPECT_FALSE(tx.active());
+                // Releasing the inner savepoint preserves its writes until the
+                // outer savepoint is rolled back.
+                co_await tx.rollback_to_savepoint("outer_stage");
+                EXPECT_EQ(values(co_await tx.query(select)), (fields{"1"}));
+                (void)co_await tx.execute(insert, 5);
+                co_await tx.release_savepoint("outer_stage");
+                if (commit) {
+                    co_await tx.commit();
+                } else {
+                    co_await tx.rollback();
+                }
+                tx_active = tx.active();
+            });
+            EXPECT_FALSE(tx_active);
 
             // The temporary table survives only on the original connection.
             EXPECT_EQ(values(co_await db.query(select)), (commit ? fields{"1", "5"} : fields{"1"}));
@@ -1130,12 +1172,12 @@ TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
         std::vector<std::byte> wide_bytes(70 * 1024, std::byte{0xff});
         wide_bytes.back() = std::byte{0};
         constexpr std::array short_bytes{std::byte{0}, std::byte{0xff}, std::byte{0x80}};
-        const auto db = connected.db();
+        const auto db = connected.executor();
         const auto check = [](const db_row& row, std::string_view expected_text, byte_view expected_bytes, double expected_real) {
             EXPECT_EQ(row[0].type(), db_value_type::string);
-            EXPECT_EQ(row[0].value(), expected_text);
+            EXPECT_EQ(row[0].raw_text(), expected_text);
             EXPECT_EQ(row[1].type(), db_value_type::bytes);
-            const auto raw = row[1].bytes();
+            const auto raw = row[1].raw_bytes();
             ASSERT_TRUE(raw.has_value());
             EXPECT_TRUE(std::ranges::equal(*raw, expected_bytes));
             EXPECT_TRUE(row[2].is_null());
@@ -1176,9 +1218,9 @@ TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
         (void)co_await db.execute("INSERT INTO prepared_binary_types VALUES (0xabc, ?)", 0.125);
         const auto typed = co_await db.query("SELECT bits, fraction FROM prepared_binary_types WHERE fraction = ?", 0.125);
         if (typed.size() == 1) {
-            const auto& row = typed.front();
+            const auto row = typed.front();
             EXPECT_EQ(row[0].type(), db_value_type::bytes);
-            const auto bits = row[0].bytes();
+            const auto bits = row[0].raw_bytes();
             constexpr std::array expected_bits{std::byte{0x0a}, std::byte{0xbc}};
             EXPECT_TRUE(bits && std::ranges::equal(*bits, expected_bits));
             EXPECT_EQ(row[1].type(), db_value_type::double_);
@@ -1192,7 +1234,7 @@ TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
 TEST(Ruvia, db_mariadb_live_prepared_unsigned_keys_preserve_fixed_width_nullable_results) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_unsigned_keys (id BIGINT UNSIGNED PRIMARY KEY, "
             "amount DECIMAL(30, 10), flags BIT(64), marker BINARY(4))");
@@ -1223,26 +1265,27 @@ TEST(Ruvia, db_mariadb_live_prepared_unsigned_keys_preserve_fixed_width_nullable
         constexpr std::string_view select = "SELECT id AS item_id, amount, flags, marker FROM prepared_unsigned_keys WHERE id = ?";
         constexpr std::array<std::string_view, 4> names{"item_id", "amount", "flags", "marker"};
         const auto check = [](const db_row& row, const expected_row& expected_value) {
-            const auto& id = *row.find("item_id").value_;
+            const auto id = row.at("item_id");
             EXPECT_EQ(id.type(), db_value_type::unsigned_value);
             EXPECT_EQ(id.as<std::uint64_t>(), expected_value.id_);
-            EXPECT_EQ(id.value(), expected_value.id_text_);
+            EXPECT_EQ(id.as<std::string>(), expected_value.id_text_);
             if (expected_value.id_ > signed_max) {
                 EXPECT_THROW((void)id.as<std::int64_t>(), conversion_error);
             }
             if (!expected_value.amount_) {
                 for (const auto name : {"amount", "flags", "marker"}) {
-                    EXPECT_TRUE(row.find(name).value_->is_null()) << name;
-                    EXPECT_FALSE(row.find(name).value_->value()) << name;
+                    EXPECT_TRUE(row.at(name).is_null()) << name;
+                    EXPECT_FALSE(row.at(name).raw_text()) << name;
+                    EXPECT_FALSE(row.at(name).raw_bytes()) << name;
                 }
                 return;
             }
-            EXPECT_EQ(row.find("amount").value_->type(), db_value_type::string);
-            EXPECT_EQ(row.find("amount").value_->value(), expected_value.amount_);
-            EXPECT_EQ(row.find("flags").value_->type(), db_value_type::bytes);
-            EXPECT_EQ(row.find("flags").value_->value(), expected_value.flag_bytes_);
-            EXPECT_EQ(row.find("marker").value_->type(), db_value_type::bytes);
-            EXPECT_EQ(row.find("marker").value_->value(), std::string_view("x\0\0\0", 4));
+            EXPECT_EQ(row.at("amount").type(), expected_value.id_ == 0 ? db_value_type::decimal : db_value_type::string);
+            EXPECT_EQ(row.at("amount").as<std::string>(), expected_value.amount_);
+            EXPECT_EQ(row.at("flags").type(), db_value_type::bytes);
+            EXPECT_TRUE(row.at("flags").raw_bytes() && std::ranges::equal(*row.at("flags").raw_bytes(), as_bytes(expected_value.flag_bytes_)));
+            EXPECT_EQ(row.at("marker").type(), db_value_type::bytes);
+            EXPECT_TRUE(row.at("marker").raw_bytes() && std::ranges::equal(*row.at("marker").raw_bytes(), as_bytes(std::string_view("x\0\0\0", 4))));
         };
         for (const auto& row : expected) {
             SCOPED_TRACE(row.id_);
@@ -1275,7 +1318,7 @@ TEST(Ruvia, db_mariadb_live_prepared_unsigned_keys_preserve_fixed_width_nullable
 TEST(Ruvia, db_mariadb_live_bit_widths_preserve_raw_bytes_in_text_and_prepared_results) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_bit_widths (id INT PRIMARY KEY, "
             "b1 BIT(1), b8 BIT(8), b9 BIT(9), b17 BIT(17))");
@@ -1302,8 +1345,8 @@ TEST(Ruvia, db_mariadb_live_bit_widths_preserve_raw_bytes_in_text_and_prepared_r
                 const auto& row = rows[i];
                 for (std::size_t j = 0; j < names.size(); ++j) {
                     SCOPED_TRACE(names[j]);
-                    const auto& field = *row.find(names[j]).value_;
-                    const auto raw = field.bytes();
+                    const auto field = row.at(names[j]);
+                    const auto raw = field.raw_bytes();
                     if (const auto value = expected[i][j]) {
                         if (prepared) {
                             EXPECT_EQ(field.type(), db_value_type::bytes);
@@ -1322,7 +1365,7 @@ TEST(Ruvia, db_mariadb_live_bit_widths_preserve_raw_bytes_in_text_and_prepared_r
 TEST(Ruvia, db_mariadb_live_boolean_and_tinyint_truth_values_in_text_and_prepared_results) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_truth_values (id INT PRIMARY KEY, flag BOOLEAN, signal_value TINYINT(1))");
         (void)co_await db.execute(
@@ -1346,16 +1389,16 @@ TEST(Ruvia, db_mariadb_live_boolean_and_tinyint_truth_values_in_text_and_prepare
                 SCOPED_TRACE(i);
                 for (std::size_t j = 0; j < names.size(); ++j) {
                     SCOPED_TRACE(names[j]);
-                    const auto& field = *rows[i].find(names[j]).value_;
+                    const auto field = rows[i].at(names[j]);
                     const auto value = expected[i][j];
                     EXPECT_EQ(field.as<std::int64_t>(), value);
                     if (!value) {
                         EXPECT_TRUE(field.is_null());
-                        EXPECT_FALSE(field.value());
+                        EXPECT_FALSE(field.raw_text());
                         EXPECT_FALSE(field.as<bool>().has_value());
                         continue;
                     }
-                    EXPECT_EQ(field.value(), std::to_string(*value));
+                    EXPECT_EQ(field.as<std::string>(), std::to_string(*value));
                     if (!prepared) {
                         EXPECT_EQ(field.type(), db_value_type::string);
                     } else if (j < 2) {
@@ -1380,7 +1423,7 @@ TEST(Ruvia, db_mariadb_live_boolean_and_tinyint_truth_values_in_text_and_prepare
 TEST(Ruvia, db_mariadb_live_prepared_numeric_pages_respect_ordinal_null_order) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         db_schema schema({.driver_ = db_driver::mariadb});
         schema.create_table({
             .name_ = "prepared_numeric_pages",
@@ -1412,20 +1455,20 @@ TEST(Ruvia, db_mariadb_live_prepared_numeric_pages_respect_ordinal_null_order) {
 
         const auto check_ascending = [&](const db_rows& rows) {
             ASSERT_EQ(rows.size(), 2U);
-            EXPECT_EQ(rows[0].find("row_id").value_->as<std::int64_t>(), wide_id);
-            EXPECT_EQ(rows[0].find("3").value_->value(), lower);
-            EXPECT_EQ(rows[0].find("weight").value_->as<double>(), 1.25);
-            EXPECT_EQ(rows[1].find("row_id").value_->as<std::int64_t>(), 8);
-            EXPECT_EQ(rows[1].find("3").value_->value(), upper);
-            EXPECT_TRUE(rows[1].find("weight").value_->is_null());
+            EXPECT_EQ(rows[0].at("row_id").as<std::int64_t>(), wide_id);
+            EXPECT_EQ(rows[0].at("3").raw_text(), lower);
+            EXPECT_EQ(rows[0].at("weight").as<double>(), 1.25);
+            EXPECT_EQ(rows[1].at("row_id").as<std::int64_t>(), 8);
+            EXPECT_EQ(rows[1].at("3").raw_text(), upper);
+            EXPECT_TRUE(rows[1].at("weight").is_null());
         };
         const auto check_descending = [&](const db_rows& rows) {
             ASSERT_EQ(rows.size(), 2U);
-            EXPECT_EQ(rows[0].find("row_id").value_->as<std::int64_t>(), 7);
-            EXPECT_TRUE(rows[0].find("3").value_->is_null());
-            EXPECT_EQ(rows[0].find("weight").value_->as<double>(), 2.5);
-            EXPECT_EQ(rows[1].find("row_id").value_->as<std::int64_t>(), 8);
-            EXPECT_EQ(rows[1].find("3").value_->value(), upper);
+            EXPECT_EQ(rows[0].at("row_id").as<std::int64_t>(), 7);
+            EXPECT_TRUE(rows[0].at("3").is_null());
+            EXPECT_EQ(rows[0].at("weight").as<double>(), 2.5);
+            EXPECT_EQ(rows[1].at("row_id").as<std::int64_t>(), 8);
+            EXPECT_EQ(rows[1].at("3").raw_text(), upper);
         };
         // The alias "3" names projection two, not the third projection.
         const std::array orders{db_expr::column("3"), db_expr::raw_sql(" (+02) "), db_expr::value(2), db_expr::value(std::uint64_t{2})};
@@ -1441,8 +1484,8 @@ TEST(Ruvia, db_mariadb_live_prepared_numeric_pages_respect_ordinal_null_order) {
         const auto scalar_order = co_await db.query(query);
         EXPECT_EQ(scalar_order.size(), 2U);
         if (scalar_order.size() == 2U) {
-            EXPECT_EQ(scalar_order[0].find("row_id").value_->as<std::int64_t>(), 7);
-            EXPECT_EQ(scalar_order[1].find("row_id").value_->as<std::int64_t>(), 8);
+            EXPECT_EQ(scalar_order[0].at("row_id").as<std::int64_t>(), 7);
+            EXPECT_EQ(scalar_order[1].at("row_id").as<std::int64_t>(), 8);
         }
 
         db_query wildcard;
@@ -1452,7 +1495,7 @@ TEST(Ruvia, db_mariadb_live_prepared_numeric_pages_respect_ordinal_null_order) {
         const auto native_null_order = co_await db.query(wildcard);
         EXPECT_EQ(native_null_order.size(), 1U);
         if (!native_null_order.empty()) {
-            EXPECT_EQ(native_null_order[0].find("id").value_->as<std::int64_t>(), 7);
+            EXPECT_EQ(native_null_order[0].at("id").as<std::int64_t>(), 7);
         }
     });
 }
@@ -1460,7 +1503,7 @@ TEST(Ruvia, db_mariadb_live_prepared_numeric_pages_respect_ordinal_null_order) {
 TEST(Ruvia, db_mariadb_live_buffered_and_streamed_prepared_payloads_match) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
 
         // Exercise the same prepared SELECT in both modes with variable-width
         // columns on either side of the stream's initial result buffer size.
@@ -1496,23 +1539,23 @@ TEST(Ruvia, db_mariadb_live_buffered_and_streamed_prepared_payloads_match) {
         const auto check_payload = [&](const db_row& row, std::size_t id) {
             SCOPED_TRACE(id);
             EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
-            EXPECT_EQ(row.find("id").value_->as<std::size_t>(), id);
+            EXPECT_EQ(row.at("id").as<std::size_t>(), id);
             if (id == null_id) {
                 for (const auto name : {"payload", "token", "amount"}) {
-                    EXPECT_TRUE(row.find(name).value_->is_null()) << name;
-                    EXPECT_FALSE(row.find(name).value_->value().has_value()) << name;
-                    EXPECT_FALSE(row.find(name).value_->bytes().has_value()) << name;
+                    EXPECT_TRUE(row.at(name).is_null()) << name;
+                    EXPECT_FALSE(row.at(name).raw_text().has_value()) << name;
+                    EXPECT_FALSE(row.at(name).raw_bytes().has_value()) << name;
                 }
                 return;
             }
-            EXPECT_EQ(row.find("payload").value_->type(), db_value_type::bytes);
-            EXPECT_EQ(row.find("token").value_->type(), db_value_type::bytes);
-            const auto payload = row.find("payload").value_->bytes();
-            const auto token = row.find("token").value_->bytes();
+            EXPECT_EQ(row.at("payload").type(), db_value_type::bytes);
+            EXPECT_EQ(row.at("token").type(), db_value_type::bytes);
+            const auto payload = row.at("payload").raw_bytes();
+            const auto token = row.at("token").raw_bytes();
             EXPECT_TRUE(payload && std::ranges::equal(*payload, payloads[id]));
             EXPECT_TRUE(token && std::ranges::equal(*token, tokens[id]));
-            EXPECT_EQ(row.find("amount").value_->type(), db_value_type::string);
-            EXPECT_EQ(row.find("amount").value_->value(), amounts[id % amounts.size()]);
+            EXPECT_EQ(row.at("amount").type(), db_value_type::string);
+            EXPECT_EQ(row.at("amount").raw_text(), amounts[id % amounts.size()]);
         };
         constexpr std::string_view payload_query = "SELECT id, payload, token, amount FROM prepared_payloads WHERE id >= ? ORDER BY id";
         for (const auto first : {std::size_t{0}, std::size_t{3}, lengths.size(), std::size_t{1}}) {
@@ -1546,7 +1589,7 @@ TEST(Ruvia, db_mariadb_live_buffered_and_streamed_prepared_payloads_match) {
 TEST(Ruvia, db_mariadb_live_prepared_float_and_double_round_trip) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_reals (id INT PRIMARY KEY, f FLOAT, d DOUBLE)");
         // MariaDB 11.8 stores both zero signs as positive zero in these columns.
@@ -1568,7 +1611,7 @@ TEST(Ruvia, db_mariadb_live_prepared_float_and_double_round_trip) {
             if (!expected_value) {
                 EXPECT_EQ(field.type(), db_value_type::null);
                 EXPECT_TRUE(field.is_null());
-                EXPECT_FALSE(field.value());
+                EXPECT_FALSE(field.raw_text());
                 EXPECT_FALSE(field.as<real_type>());
                 return;
             }
@@ -1580,7 +1623,7 @@ TEST(Ruvia, db_mariadb_live_prepared_float_and_double_round_trip) {
 
             // The field's decimal representation must also round-trip at
             // the column's own precision rather than collapsing adjacent values.
-            const auto text = field.value();
+            const auto text = field.as<std::string>();
             ASSERT_TRUE(text);
             real_type parsed{};
             const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), parsed);
@@ -1591,9 +1634,9 @@ TEST(Ruvia, db_mariadb_live_prepared_float_and_double_round_trip) {
         };
         const auto check_row = [&](const db_row& row, std::size_t id) {
             SCOPED_TRACE(id);
-            EXPECT_EQ(row.find("id").value_->as<std::size_t>(), id);
-            check_real(*row.find("f").value_, expected[id].first);
-            check_real(*row.find("d").value_, expected[id].second);
+            EXPECT_EQ(row.at("id").as<std::size_t>(), id);
+            check_real(row.at("f"), expected[id].first);
+            check_real(row.at("d"), expected[id].second);
         };
         constexpr std::string_view select = "SELECT id, f, d FROM prepared_reals WHERE id >= ? ORDER BY id";
         {
@@ -1638,7 +1681,7 @@ TEST(Ruvia, db_mariadb_live_prepared_float_and_double_round_trip) {
 TEST(Ruvia, db_mariadb_live_prepared_fixed_binary_padding_distinguishes_empty_and_null) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_binary_widths ("
             "id INT PRIMARY KEY, fixed_bytes BINARY(255), varying_bytes VARBINARY(255))");
@@ -1656,7 +1699,7 @@ TEST(Ruvia, db_mariadb_live_prepared_fixed_binary_padding_distinguishes_empty_an
         constexpr std::array<std::string_view, 3> names{"row_id", "padded", "unpadded"};
         const auto check_bytes = [](const db_field& field, std::optional<byte_view> expected) {
             EXPECT_EQ(field.type(), expected ? db_value_type::bytes : db_value_type::null);
-            const auto actual = field.bytes();
+            const auto actual = field.raw_bytes();
             if (expected) {
                 EXPECT_TRUE(actual && std::ranges::equal(*actual, *expected));
             } else {
@@ -1668,9 +1711,9 @@ TEST(Ruvia, db_mariadb_live_prepared_fixed_binary_padding_distinguishes_empty_an
         const auto check_row = [&](const db_row& row, std::size_t id) {
             SCOPED_TRACE(id);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            EXPECT_EQ(row.find("row_id").value_->as<std::size_t>(), id);
-            check_bytes(*row.find("padded").value_, fixed[id]);
-            check_bytes(*row.find("unpadded").value_, varying[id]);
+            EXPECT_EQ(row.at("row_id").as<std::size_t>(), id);
+            check_bytes(row.at("padded"), fixed[id]);
+            check_bytes(row.at("unpadded"), varying[id]);
         };
         constexpr std::string_view select =
             "SELECT id AS row_id, fixed_bytes AS padded, varying_bytes AS unpadded "
@@ -1705,7 +1748,7 @@ TEST(Ruvia, db_mariadb_live_prepared_fixed_binary_padding_distinguishes_empty_an
 TEST(Ruvia, db_mariadb_live_prepared_char_and_binary_casts_keep_result_types_and_lengths) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         constexpr std::string_view sql =
             "SELECT CAST(? AS CHAR(3) CHARACTER SET utf8mb4) COLLATE utf8mb4_bin AS utf8_text, "
             "CAST(? AS BINARY(5)) AS padded, CAST(? AS BINARY) AS unpadded, "
@@ -1719,16 +1762,16 @@ TEST(Ruvia, db_mariadb_live_prepared_char_and_binary_casts_keep_result_types_and
 
         const auto check = [&](const db_row& row, std::string_view input_text, byte_view expected_bytes) {
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            EXPECT_EQ(row.find("utf8_text").value_->type(), db_value_type::string);
-            EXPECT_EQ(row.find("utf8_text").value_->value(), input_text.empty() ? std::string_view{} : truncated);
+            EXPECT_EQ(row.at("utf8_text").type(), db_value_type::string);
+            EXPECT_EQ(row.at("utf8_text").raw_text(), input_text.empty() ? std::string_view{} : truncated);
 
             std::array<std::byte, 5> padded{};
             std::ranges::copy(expected_bytes.first((std::min)(expected_bytes.size(), padded.size())), padded.begin());
             const auto check_bytes = [&](std::string_view name, byte_view expected) {
                 SCOPED_TRACE(name);
-                const auto& field = *row.find(name).value_;
+                const auto field = row.at(name);
                 EXPECT_EQ(field.type(), db_value_type::bytes);
-                const auto actual = field.bytes();
+                const auto actual = field.raw_bytes();
                 EXPECT_TRUE(actual && std::ranges::equal(*actual, expected));
             };
             check_bytes("padded", byte_view(padded));
@@ -1736,9 +1779,9 @@ TEST(Ruvia, db_mariadb_live_prepared_char_and_binary_casts_keep_result_types_and
             check_bytes("binary_charset", as_bytes(input_text));
             for (const auto name : {"missing_text", "missing_bytes"}) {
                 SCOPED_TRACE(name);
-                EXPECT_EQ(row.find(name).value_->type(), db_value_type::null);
-                EXPECT_FALSE(row.find(name).value_->value());
-                EXPECT_FALSE(row.find(name).value_->bytes());
+                EXPECT_EQ(row.at(name).type(), db_value_type::null);
+                EXPECT_FALSE(row.at(name).raw_text());
+                EXPECT_FALSE(row.at(name).raw_bytes());
             }
         };
 
@@ -1773,7 +1816,7 @@ TEST(Ruvia, db_mariadb_live_prepared_char_and_binary_casts_keep_result_types_and
 TEST(Ruvia, db_mariadb_live_prepared_decimal_parameters_preserve_sign_scale_and_precision) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         constexpr std::string_view sql =
             "SELECT amount, amount = 12345678901234567890.12345678 AS exact_match, "
             "amount = 12345678901234567890.12345679 AS adjacent_match "
@@ -1802,17 +1845,18 @@ TEST(Ruvia, db_mariadb_live_prepared_decimal_parameters_preserve_sign_scale_and_
             const auto rows = co_await db.query(sql, expected.input_ ? db_value(*expected.input_) : db_value(nullptr));
             const auto check = [&] {
                 ASSERT_EQ(rows.size(), 1U);
-                const auto& row = rows.front();
-                EXPECT_EQ(row.find("amount").value_->value(), expected.result_);
-                EXPECT_EQ(row.find("amount").value_->template as<decimal>(), expected.input_);
+                const auto row = rows.front();
+                EXPECT_EQ(row.at("amount").template as<std::string>(), expected.result_);
+                EXPECT_EQ(row.at("amount").template as<decimal>(), expected.input_);
                 if (expected.input_) {
-                    EXPECT_EQ(row.find("amount").value_->type(), db_value_type::string);
-                    EXPECT_EQ(row.find("exact_match").value_->template as<bool>(), expected.exact_match_);
-                    EXPECT_EQ(row.find("adjacent_match").value_->template as<bool>(), expected.adjacent_match_);
+                    EXPECT_EQ(row.at("amount").type(), db_value_type::decimal);
+                    EXPECT_FALSE(row.at("amount").raw_text().has_value());
+                    EXPECT_EQ(row.at("exact_match").template as<bool>(), expected.exact_match_);
+                    EXPECT_EQ(row.at("adjacent_match").template as<bool>(), expected.adjacent_match_);
                 } else {
-                    EXPECT_TRUE(row.find("amount").value_->is_null());
-                    EXPECT_TRUE(row.find("exact_match").value_->is_null());
-                    EXPECT_TRUE(row.find("adjacent_match").value_->is_null());
+                    EXPECT_TRUE(row.at("amount").is_null());
+                    EXPECT_TRUE(row.at("exact_match").is_null());
+                    EXPECT_TRUE(row.at("adjacent_match").is_null());
                 }
             };
             check();
@@ -1830,7 +1874,7 @@ TEST(Ruvia, db_mariadb_live_prepared_decimal_parameters_preserve_sign_scale_and_
 TEST(Ruvia, db_mariadb_live_prepared_text_preserves_nulls_charsets_and_binary_values) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         constexpr std::string_view accent = "\xC3\xA9";
         constexpr std::string_view latin1_accent = "\xE9";
         const std::string wide = std::string(64, 'x') + "\xE6\xBC\xA2" + std::string(64, 'y') + "\xF0\x9F\x8C\x8D" + std::string(128, 'z');
@@ -1853,22 +1897,22 @@ TEST(Ruvia, db_mariadb_live_prepared_text_preserves_nulls_charsets_and_binary_va
         constexpr std::array<std::string_view, 4> names{"id", "txt", "legacy", "payload"};
         const auto check = [&](const db_row& row, int id, std::string_view expected_legacy, std::string_view expected_accent) {
             SCOPED_TRACE(id);
-            EXPECT_EQ(row.find("id").value_->as<int>(), id);
+            EXPECT_EQ(row.at("id").as<int>(), id);
             if (id == 2) {
                 for (const auto name : {"txt", "legacy", "payload"}) {
-                    EXPECT_TRUE(row.find(name).value_->is_null()) << name;
-                    EXPECT_FALSE(row.find(name).value_->value()) << name;
-                    EXPECT_FALSE(row.find(name).value_->bytes()) << name;
+                    EXPECT_TRUE(row.at(name).is_null()) << name;
+                    EXPECT_FALSE(row.at(name).raw_text()) << name;
+                    EXPECT_FALSE(row.at(name).raw_bytes()) << name;
                 }
                 return;
             }
-            EXPECT_EQ(row.find("txt").value_->type(), db_value_type::string);
+            EXPECT_EQ(row.at("txt").type(), db_value_type::string);
             const auto text = id == 0 ? std::string_view(wide) : expected_accent;
-            EXPECT_EQ(row.find("txt").value_->value(), id == 1 ? std::string_view{} : text);
-            EXPECT_EQ(row.find("legacy").value_->type(), db_value_type::string);
-            EXPECT_EQ(row.find("legacy").value_->value(), id == 1 ? std::string_view{} : expected_legacy);
-            EXPECT_EQ(row.find("payload").value_->type(), db_value_type::bytes);
-            const auto bytes = row.find("payload").value_->bytes();
+            EXPECT_EQ(row.at("txt").raw_text(), id == 1 ? std::string_view{} : text);
+            EXPECT_EQ(row.at("legacy").type(), db_value_type::string);
+            EXPECT_EQ(row.at("legacy").raw_text(), id == 1 ? std::string_view{} : expected_legacy);
+            EXPECT_EQ(row.at("payload").type(), db_value_type::bytes);
+            const auto bytes = row.at("payload").raw_bytes();
             EXPECT_TRUE(bytes && std::ranges::equal(*bytes, id == 1 ? byte_view{} : byte_view(raw)));
         };
         const auto check_results = [&](int first, std::string_view expected_legacy, std::string_view expected_accent) -> task<void> {
@@ -1922,7 +1966,7 @@ TEST(Ruvia, db_mariadb_live_prepared_text_preserves_nulls_charsets_and_binary_va
 TEST(Ruvia, db_mariadb_live_multibyte_substring_of_coalesced_text_stays_nullable) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_text_scalars (id INT PRIMARY KEY, "
             "preferred VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, "
@@ -1947,9 +1991,9 @@ TEST(Ruvia, db_mariadb_live_multibyte_substring_of_coalesced_text_stays_nullable
             ASSERT_EQ(rows.size(), expected.size());
             for (std::size_t i = 0; i < expected.size(); ++i) {
                 SCOPED_TRACE(i);
-                const auto& field = *rows[i].find(names.front()).value_;
+                const auto field = rows[i].at(names.front());
                 EXPECT_EQ(field.type(), expected[i] ? db_value_type::string : db_value_type::null);
-                EXPECT_EQ(field.value(), expected[i]);
+                EXPECT_EQ(field.raw_text(), expected[i]);
             }
         };
 
@@ -1964,7 +2008,7 @@ TEST(Ruvia, db_mariadb_live_multibyte_substring_of_coalesced_text_stays_nullable
 TEST(Ruvia, db_mariadb_live_multibyte_concat_ws_and_trim_distinguish_blank_and_null) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_text_join (id INT PRIMARY KEY, "
             "separator_text VARCHAR(8), first_text VARCHAR(16), second_text VARCHAR(16)) "
@@ -1994,9 +2038,9 @@ TEST(Ruvia, db_mariadb_live_multibyte_concat_ws_and_trim_distinguish_blank_and_n
             for (std::size_t column = 0; column < names.size(); ++column) {
                 SCOPED_TRACE(names[column]);
                 const auto& value = expected[index][column];
-                const auto& field = *row.find(names[column]).value_;
+                const auto field = row.at(names[column]);
                 EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
-                EXPECT_EQ(field.value(), value);
+                EXPECT_EQ(field.raw_text(), value);
             }
         };
         const auto check_rows = [](const db_rows& rows, const auto& check_row) -> void {
@@ -2030,7 +2074,7 @@ TEST(Ruvia, db_mariadb_live_multibyte_concat_ws_and_trim_distinguish_blank_and_n
 TEST(Ruvia, db_mariadb_live_multibyte_padding_counts_characters_in_text_and_prepared_results) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_text_padding (id INT PRIMARY KEY, "
             "source_text VARCHAR(16), target_chars INT) "
@@ -2062,9 +2106,9 @@ TEST(Ruvia, db_mariadb_live_multibyte_padding_counts_characters_in_text_and_prep
                 for (std::size_t column = 0; column < names.size(); ++column) {
                     SCOPED_TRACE(names[column]);
                     const auto& value = expected[i][column];
-                    const auto& field = *rows[i].find(names[column]).value_;
+                    const auto field = rows[i].at(names[column]);
                     EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
-                    EXPECT_EQ(field.value(), value);
+                    EXPECT_EQ(field.raw_text(), value);
                 }
             }
         };
@@ -2079,7 +2123,7 @@ TEST(Ruvia, db_mariadb_live_multibyte_padding_counts_characters_in_text_and_prep
 TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reuse) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_nul_payloads (id INT PRIMARY KEY, "
             "body TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, payload BLOB)");
@@ -2117,13 +2161,13 @@ TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reu
         const auto check_row = [&](const db_row& row, std::size_t id) {
             SCOPED_TRACE(id);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            EXPECT_EQ(row.find("row_key").value_->as<std::size_t>(), id);
+            EXPECT_EQ(row.at("row_key").as<std::size_t>(), id);
             const auto& expected = payloads[id];
-            EXPECT_EQ(row.find("body_alias").value_->type(), expected.text_ ? db_value_type::string : db_value_type::null);
-            EXPECT_EQ(row.find("body_alias").value_->value(), expected.text_);
-            const auto& blob = *row.find("payload_alias").value_;
+            EXPECT_EQ(row.at("body_alias").type(), expected.text_ ? db_value_type::string : db_value_type::null);
+            EXPECT_EQ(row.at("body_alias").raw_text(), expected.text_);
+            const auto blob = row.at("payload_alias");
             EXPECT_EQ(blob.type(), expected.binary_ ? db_value_type::bytes : db_value_type::null);
-            const auto raw = blob.bytes();
+            const auto raw = blob.raw_bytes();
             if (expected.binary_) {
                 EXPECT_TRUE(raw && std::ranges::equal(*raw, as_bytes(*expected.binary_)));
             } else {
@@ -2188,7 +2232,7 @@ TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reu
 TEST(Ruvia, db_mariadb_live_blob_family_keeps_text_and_bytes_distinct) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_blob_family (id INT PRIMARY KEY, "
             "tiny_text TINYTEXT, medium_text MEDIUMTEXT, long_text LONGTEXT, "
@@ -2221,24 +2265,24 @@ TEST(Ruvia, db_mariadb_live_blob_family_keeps_text_and_bytes_distinct) {
         const auto check_row = [&](const db_row& row, int id, bool prepared) {
             SCOPED_TRACE(id);
             ASSERT_TRUE(std::ranges::equal(row.column_names(), names));
-            EXPECT_EQ(row.find("id").value_->as<int>(), id);
+            EXPECT_EQ(row.at("id").as<int>(), id);
             for (std::size_t i = 0; i < text.size(); ++i) {
                 const auto text_name = names[i + 1];
                 const auto blob_name = names[i + 1 + text.size()];
-                const auto& body = *row.find(text_name).value_;
-                const auto& blob = *row.find(blob_name).value_;
+                const auto body = row.at(text_name);
+                const auto blob = row.at(blob_name);
                 if (id == 2) {
                     EXPECT_TRUE(body.is_null()) << text_name;
                     EXPECT_TRUE(blob.is_null()) << blob_name;
-                    EXPECT_FALSE(body.value()) << text_name;
-                    EXPECT_FALSE(blob.bytes()) << blob_name;
+                    EXPECT_FALSE(body.raw_text()) << text_name;
+                    EXPECT_FALSE(blob.raw_bytes()) << blob_name;
                 } else {
                     EXPECT_EQ(body.type(), db_value_type::string) << text_name;
-                    EXPECT_EQ(body.value(), id == 0 ? text[i] : std::string_view{}) << text_name;
+                    EXPECT_EQ(body.raw_text(), id == 0 ? text[i] : std::string_view{}) << text_name;
                     if (prepared) {
                         EXPECT_EQ(blob.type(), db_value_type::bytes) << blob_name;
                     }
-                    const auto raw = blob.bytes();
+                    const auto raw = blob.raw_bytes();
                     EXPECT_TRUE(raw && std::ranges::equal(*raw, as_bytes(id == 0 ? bytes[i] : std::string_view{}))) << blob_name;
                 }
             }
@@ -2291,7 +2335,7 @@ TEST(Ruvia, db_mariadb_live_blob_family_keeps_text_and_bytes_distinct) {
 TEST(Ruvia, db_mariadb_live_prepared_enum_set_and_json_keep_native_text_and_nulls) {
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_native_text ("
             "id INT PRIMARY KEY, body TEXT, state ENUM('', 'draft', 'ready'), "
@@ -2327,12 +2371,12 @@ TEST(Ruvia, db_mariadb_live_prepared_enum_set_and_json_keep_native_text_and_null
         static constexpr std::array<std::string_view, 6> names{"id", "body", "state", "tags", "document", "body_hex"};
         const auto check_row = [](const db_row& row, std::size_t id, const input& in) {
             SCOPED_TRACE(id);
-            EXPECT_EQ(row.find("id").value_->template as<std::size_t>(), id);
+            EXPECT_EQ(row.at("id").template as<std::size_t>(), id);
             const std::array<text, 5> expected{in.body_, in.state_, id == 1 ? text("alpha,beta") : in.tags_, in.document_, in.hex_};
             for (std::size_t i = 0; i < expected.size(); ++i) {
                 const auto name = names[i + 1];
-                EXPECT_EQ(row.find(name).value_->type(), expected[i] ? db_value_type::string : db_value_type::null) << name;
-                EXPECT_EQ(row.find(name).value_->value(), expected[i]) << name;
+                EXPECT_EQ(row.at(name).type(), expected[i] ? db_value_type::string : db_value_type::null) << name;
+                EXPECT_EQ(row.at(name).raw_text(), expected[i]) << name;
             }
         };
         const auto rows = co_await db.query(select, std::size_t{0});
@@ -2366,14 +2410,15 @@ TEST(Ruvia, db_mariadb_utc_parameters_preserve_precision_without_rewriting_strin
     constexpr std::string_view plain = "2024-02-29T00:00:00.123456Z";
     const db_value timestamp(micros);
     const std::array parameters{db_value(seconds), db_value(millis), timestamp, db_value(plain)};
-    EXPECT_EQ(timestamp.text(), plain);
+    EXPECT_EQ(timestamp.type(), db_value_type::utc_microseconds);
+    EXPECT_EQ(timestamp.utc_microseconds_value(), micros);
     constexpr std::string_view sql = "SELECT CAST(? AS DATETIME(6)), CAST(? AS DATETIME(6)), CAST(? AS DATETIME(6)), ?";
     peer_type peer(std::vector<reply>(4, reply{.rows_ = {"v"}}), peer_type::after_startup::idle);
     decltype(auto) context_value = test::new_test_io_context();
     auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
     db_client client(attachment.loop(), config(peer));
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await executor.query(sql, parameters);
         (void)co_await executor.query(sql, seconds, millis, timestamp, plain);
         auto stream = co_await executor.query_stream(sql, std::span<const db_value>(parameters));
@@ -2389,15 +2434,15 @@ TEST(Ruvia, db_mariadb_utc_parameters_preserve_precision_without_rewriting_strin
             bound_values.push_back(command.substr(command.find(':', std::string_view("execute:").size()) + 1));
         }
     }
-    const std::string expected = "s:2024-02-29T00:00:00,s:2024-02-29T00:00:00.123,s:2024-02-29T00:00:00.123456,s:2024-02-29T00:00:00.123456Z";
-    EXPECT_EQ(bound_values, (std::vector<std::string>{expected, expected, expected, "s:2024-02-29T00:00:00.123456"}));
+    const std::string expected = "dt:2024-02-29,dt:2024-02-29T00:00:00.123000,dt:2024-02-29T00:00:00.123456,s:2024-02-29T00:00:00.123456Z";
+    EXPECT_EQ(bound_values, (std::vector<std::string>{expected, expected, expected, "dt:2024-02-29T00:00:00.123456"}));
 }
 
 TEST(Ruvia, db_mariadb_live_prepared_signed_temporals_match_text_and_stream) {
     using namespace std::chrono;
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         (void)co_await db.execute("SET SESSION time_zone = '+00:00', sql_mode = 'STRICT_ALL_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE'");
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_temporals ("
@@ -2412,39 +2457,45 @@ TEST(Ruvia, db_mariadb_live_prepared_signed_temporals_match_text_and_stream) {
         (void)co_await db.execute(insert, 3, "838:59:59.000007", leap_day, after_midnight);
         (void)co_await db.execute(insert, 4, "-25:01:02.003400", leap_day, after_midnight);
 
-        const auto check_temporals = [&](const db_row& row, int id) {
+        const auto check_temporals = [&](const db_row& row, int id, bool native) {
             SCOPED_TRACE(id);
-            EXPECT_EQ(row.find("id").value_->as<int>(), id);
+            EXPECT_EQ(row.at("id").as<int>(), id);
             if (id == 2) {
                 for (const auto name : {"elapsed", "day", "recorded"}) {
-                    EXPECT_TRUE(row.find(name).value_->is_null()) << name;
-                    EXPECT_FALSE(row.find(name).value_->value()) << name;
+                    EXPECT_TRUE(row.at(name).is_null()) << name;
+                    EXPECT_FALSE(row.at(name).raw_text()) << name;
                 }
                 return;
             }
             constexpr std::array<std::string_view, 4> durations{"-00:00:00.000001", "", "838:59:59.000007", "-25:01:02.003400"};
-            EXPECT_EQ(row.find("elapsed").value_->value(), durations[static_cast<std::size_t>(id - 1)]);
+            EXPECT_EQ(row.at("elapsed").raw_text(), durations[static_cast<std::size_t>(id - 1)]);
             const auto expected = id == 1 ? before_midnight : after_midnight;
-            EXPECT_EQ(row.find("day").value_->value(), id == 1 ? "1969-12-31" : "2024-02-29");
-            EXPECT_EQ(row.find("day").value_->as<civil_date>(), id == 1 ? before_epoch : leap_day);
-            EXPECT_EQ(row.find("recorded").value_->value(), id == 1 ? "1969-12-31 23:59:59.999999" : "2024-02-29 00:00:00.000007");
-            EXPECT_EQ(row.find("recorded").value_->as<utc_microseconds>(), expected);
-            EXPECT_EQ(row.find("recorded").value_->as<utc_milliseconds>(), floor<milliseconds>(expected));
-            EXPECT_EQ(row.find("recorded").value_->as<ruvia::utc_seconds>(), floor<seconds>(expected));
+            EXPECT_EQ(row.at("day").type(), native ? db_value_type::civil_date : db_value_type::string);
+            EXPECT_EQ(row.at("day").as<std::string>(), id == 1 ? "1969-12-31" : "2024-02-29");
+            EXPECT_EQ(row.at("day").as<civil_date>(), id == 1 ? before_epoch : leap_day);
+            EXPECT_EQ(row.at("recorded").type(), native ? db_value_type::utc_microseconds : db_value_type::string);
+            if (native) {
+                EXPECT_FALSE(row.at("recorded").raw_text().has_value());
+            } else {
+                EXPECT_EQ(row.at("recorded").raw_text(), id == 1 ? "1969-12-31 23:59:59.999999" : "2024-02-29 00:00:00.000007");
+            }
+            EXPECT_EQ(row.at("recorded").as<utc_microseconds>(), expected);
+            EXPECT_EQ(row.at("recorded").as<utc_milliseconds>(), floor<milliseconds>(expected));
+            EXPECT_EQ(row.at("recorded").as<ruvia::utc_seconds>(), floor<seconds>(expected));
         };
-        const auto check_rows = [&](const db_rows& rows) {
+        const auto check_rows = [&](const db_rows& rows, bool native) {
             ASSERT_EQ(rows.size(), 4U);
             for (int id = 1; id <= 4; ++id) {
-                check_temporals(rows[static_cast<std::size_t>(id - 1)], id);
+                check_temporals(rows[static_cast<std::size_t>(id - 1)], id, native);
             }
         };
 
         // The first parameterless query provides the text baseline. The
         // parameterized query uses MYSQL_STMT in both buffered and stream modes.
-        check_rows(co_await db.query("SELECT id, elapsed, day, recorded FROM prepared_temporals ORDER BY id"));
+        check_rows(co_await db.query("SELECT id, elapsed, day, recorded FROM prepared_temporals ORDER BY id"), false);
         const auto before = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
         constexpr std::string_view query = "SELECT id, elapsed, day, recorded FROM prepared_temporals WHERE id >= ? ORDER BY id";
-        check_rows(co_await db.query(query, 1));
+        check_rows(co_await db.query(query, 1), true);
         auto stream = co_await db.query_stream(query, 1);
         for (int id = 1; id <= 4; ++id) {
             const auto row = co_await stream.read();
@@ -2452,7 +2503,7 @@ TEST(Ruvia, db_mariadb_live_prepared_signed_temporals_match_text_and_stream) {
                 ADD_FAILURE() << "Premature EOF before temporal row " << id;
                 break;
             }
-            check_temporals(*row, id);
+            check_temporals(*row, id, true);
         }
         if (stream.active()) {
             EXPECT_FALSE(co_await stream.read());
@@ -2477,45 +2528,52 @@ TEST(Ruvia, db_mariadb_live_prepared_temporal_casts_keep_declared_precision_on_r
     using namespace std::chrono;
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         constexpr std::string_view query = "SELECT CAST(? AS TIME(3)) AS elapsed, CAST(? AS DATETIME(2)) AS recorded";
         const utc_microseconds whole = sys_days{year{2024} / 2 / 29} + hours{12} + minutes{34} + seconds{56};
         const auto fractional = whole + milliseconds{40};
         const auto check_case = [&](std::string_view text_sql, std::array<db_value, 2> params,
                                     std::optional<std::string_view> elapsed, std::optional<std::string_view> recorded,
                                     std::optional<utc_microseconds> instant) -> task<void> {
-            const auto check = [&](const db_row& row) {
-                EXPECT_EQ(row.find("elapsed").value_->value(), elapsed);
-                EXPECT_EQ(row.find("elapsed").value_->is_null(), !elapsed.has_value());
-                EXPECT_EQ(row.find("recorded").value_->value(), recorded);
-                EXPECT_EQ(row.find("recorded").value_->is_null(), !recorded.has_value());
-                EXPECT_EQ(row.find("recorded").value_->as<utc_microseconds>(), instant);
+            const auto check = [&](const db_row& row, bool native) {
+                EXPECT_EQ(row.at("elapsed").raw_text(), elapsed);
+                EXPECT_EQ(row.at("elapsed").is_null(), !elapsed.has_value());
+                EXPECT_EQ(row.at("recorded").is_null(), !recorded.has_value());
+                if (recorded) {
+                    if (native) {
+                        EXPECT_EQ(row.at("recorded").type(), db_value_type::utc_microseconds);
+                        EXPECT_FALSE(row.at("recorded").raw_text().has_value());
+                    } else {
+                        EXPECT_EQ(row.at("recorded").type(), db_value_type::string);
+                        EXPECT_EQ(row.at("recorded").raw_text(), recorded);
+                    }
+                }
+                EXPECT_EQ(row.at("recorded").as<utc_microseconds>(), instant);
             };
-            const auto check_buffered = [&](const db_rows& rows) {
+            const auto check_buffered = [&](const db_rows& rows, bool native) {
                 ASSERT_EQ(rows.size(), 1U);
-                check(rows.front());
+                check(rows.front(), native);
             };
             {
                 SCOPED_TRACE("text");
-                check_buffered(co_await db.query(text_sql));
+                check_buffered(co_await db.query(text_sql), false);
             }
             const std::span<const db_value> bindings(params);
             {
                 SCOPED_TRACE("prepared");
-                check_buffered(co_await db.query(query, bindings));
+                check_buffered(co_await db.query(query, bindings), true);
             }
             {
                 SCOPED_TRACE("prepared stream");
                 auto stream = co_await db.query_stream(query, bindings);
                 if (const auto row = co_await stream.read()) {
-                    check(*row);
+                    check(*row, true);
                     EXPECT_FALSE(co_await stream.read());
                 } else {
                     ADD_FAILURE() << "No row for " << text_sql;
                 }
             }
         };
-
         const auto before = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
         co_await check_case("SELECT CAST('09:10:11.24' AS TIME(3)) AS elapsed, CAST('2024-02-29 12:34:56.04' AS DATETIME(2)) AS recorded",
             {db_value("09:10:11.24"), db_value(fractional)}, "09:10:11.240", "2024-02-29 12:34:56.04", fractional);
@@ -2527,10 +2585,10 @@ TEST(Ruvia, db_mariadb_live_prepared_temporal_casts_keep_declared_precision_on_r
         // executions of the temporal CASTs count here.
         const auto after = co_await db.query("SHOW SESSION STATUS WHERE Variable_name = 'Com_stmt_execute'");
         if (before.size() == 1 && after.size() == 1) {
-            const auto count = before.front().find("Value").value_->as<unsigned>();
+            const auto count = before.front().at("Value").as<unsigned>();
             EXPECT_TRUE(count);
             if (count) {
-                EXPECT_EQ(after.front().find("Value").value_->as<unsigned>(), *count + 6);
+                EXPECT_EQ(after.front().at("Value").as<unsigned>(), *count + 6);
             }
         } else {
             ADD_FAILURE() << "Missing MariaDB session statement counters";
@@ -2542,16 +2600,26 @@ TEST(Ruvia, db_mariadb_live_prepared_interval_results_keep_calendar_types_and_pr
     using namespace std::chrono;
     using namespace ruvia;
     mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.db();
+        const auto db = connected.executor();
         constexpr std::string_view query =
             "SELECT DATE '2024-01-31' + INTERVAL ? MONTH AS billing_date, "
             "TIMESTAMP '2024-02-29 23:59:59.999998' + INTERVAL ? MICROSECOND AS recorded";
         const auto check = [](const db_row& row, std::string_view date_text, civil_date date,
-                               std::string_view timestamp_text, utc_microseconds timestamp) {
-            EXPECT_EQ(row.find("billing_date").value_->value(), date_text);
-            EXPECT_EQ(row.find("billing_date").value_->as<civil_date>(), date);
-            EXPECT_EQ(row.find("recorded").value_->value(), timestamp_text);
-            EXPECT_EQ(row.find("recorded").value_->as<utc_microseconds>(), timestamp);
+                               std::string_view timestamp_text, utc_microseconds timestamp, bool native) {
+            EXPECT_EQ(row.at("billing_date").type(), native ? db_value_type::civil_date : db_value_type::string);
+            if (!native) {
+                EXPECT_EQ(row.at("billing_date").raw_text(), date_text);
+            } else {
+                EXPECT_FALSE(row.at("billing_date").raw_text().has_value());
+            }
+            EXPECT_EQ(row.at("billing_date").as<civil_date>(), date);
+            EXPECT_EQ(row.at("recorded").type(), native ? db_value_type::utc_microseconds : db_value_type::string);
+            if (!native) {
+                EXPECT_EQ(row.at("recorded").raw_text(), timestamp_text);
+            } else {
+                EXPECT_FALSE(row.at("recorded").raw_text().has_value());
+            }
+            EXPECT_EQ(row.at("recorded").as<utc_microseconds>(), timestamp);
         };
 
         const auto before = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
@@ -2560,19 +2628,22 @@ TEST(Ruvia, db_mariadb_live_prepared_interval_results_keep_calendar_types_and_pr
             "TIMESTAMP '2024-02-29 23:59:59.999998' + INTERVAL 5 MICROSECOND AS recorded");
         const auto prepared = co_await db.query(query, 1, 5);
         const auto march = sys_days{year{2024} / 3 / 1};
-        for (const auto* rows : {&text, &prepared}) {
-            if (rows->size() != 1) {
-                ADD_FAILURE() << "Expected one interval result row, got " << rows->size();
-                continue;
-            }
-            check(rows->front(), "2024-02-29", year{2024} / 2 / 29, "2024-03-01 00:00:00.000003", march + microseconds{3});
+        if (text.size() != 1) {
+            ADD_FAILURE() << "Expected one interval result row, got " << text.size();
+        } else {
+            check(text.front(), "2024-02-29", year{2024} / 2 / 29, "2024-03-01 00:00:00.000003", march + microseconds{3}, false);
+        }
+        if (prepared.size() != 1) {
+            ADD_FAILURE() << "Expected one interval result row, got " << prepared.size();
+        } else {
+            check(prepared.front(), "2024-02-29", year{2024} / 2 / 29, "2024-03-01 00:00:00.000003", march + microseconds{3}, true);
         }
 
         // Reuse the integer bindings with a negative month and an exact
         // midnight: DATETIME(6) must still include all six fractional digits.
         auto stream = co_await db.query_stream(query, -1, 2);
         if (const auto row = co_await stream.read()) {
-            check(*row, "2023-12-31", year{2023} / 12 / 31, "2024-03-01 00:00:00.000000", march);
+            check(*row, "2023-12-31", year{2023} / 12 / 31, "2024-03-01 00:00:00.000000", march, true);
             EXPECT_FALSE(co_await stream.read());
         } else {
             ADD_FAILURE() << "Missing streamed interval result";
@@ -2580,18 +2651,18 @@ TEST(Ruvia, db_mariadb_live_prepared_interval_results_keep_calendar_types_and_pr
 
         const auto nulls = co_await db.query(query, nullptr, nullptr);
         if (nulls.size() == 1) {
-            EXPECT_TRUE(nulls.front().find("billing_date").value_->is_null());
-            EXPECT_TRUE(nulls.front().find("recorded").value_->is_null());
+            EXPECT_TRUE(nulls.front().at("billing_date").is_null());
+            EXPECT_TRUE(nulls.front().at("recorded").is_null());
         } else {
             ADD_FAILURE() << "Missing nullable interval result";
         }
         // Different SQL keeps the counter read on COM_QUERY.
         const auto after = co_await db.query("SHOW SESSION STATUS WHERE Variable_name = 'Com_stmt_execute'");
         if (before.size() == 1 && after.size() == 1) {
-            const auto count = before.front().find("Value").value_->as<unsigned>();
+            const auto count = before.front().at("Value").as<unsigned>();
             EXPECT_TRUE(count);
             if (count) {
-                EXPECT_EQ(after.front().find("Value").value_->as<unsigned>(), *count + 3);
+                EXPECT_EQ(after.front().at("Value").as<unsigned>(), *count + 3);
             }
         } else {
             ADD_FAILURE() << "Missing MariaDB session statement counter";
@@ -2623,7 +2694,7 @@ TEST(Ruvia, db_mariadb_concurrent_connections_run_prepared_and_parameterized_str
         std::array<pipeline_test::outcome, 2> warm;
         std::array<pipeline_test::outcome, 2> concurrent;
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             co_await query_with(executor, "SELECT v FROM t WHERE id = ?", warm[0], std::int64_t{10});
             task_scope parallel(connected.worker());
             parallel.spawn(query_with(executor, "SELECT v FROM t WHERE id = ?", concurrent[0], std::int64_t{11}));
@@ -2665,10 +2736,10 @@ TEST(Ruvia, db_mariadb_concurrent_connections_run_prepared_and_parameterized_str
         std::vector<std::pair<std::int64_t, std::string>> streamed;
         pipeline_test::outcome after;
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             auto stream = co_await executor.query_stream("SELECT id, payload FROM items WHERE k = ?", std::string_view("alpha"));
             while (auto row = co_await stream.read()) {
-                streamed.emplace_back(row->find("id").value_->as<std::int64_t>().value(), std::string(row->find("payload").value_->value().value()));
+                streamed.emplace_back(row->at("id").as<std::int64_t>().value(), std::string(row->at("payload").raw_text().value()));
             }
             co_await pipeline_test::query(executor, "SELECT v FROM after_stream", after);
         });
@@ -2702,7 +2773,7 @@ TEST(Ruvia, db_mariadb_statements_the_binary_protocol_runs_otherwise_are_never_p
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 11> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         auto* result = outcomes.data();
         for (const auto sql : text_only) {
             for (int use = 0; use < 2; ++use) {
@@ -2752,17 +2823,20 @@ TEST(Ruvia, db_mariadb_prepared_auto_fractional_temporals_format_cleanly) {
     std::optional<db_rows> text_rows;
     std::optional<db_rows> prepared_rows;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        co_await twice(connected.db().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT * FROM auto", text_rows, prepared_rows);
+        co_await twice(connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT * FROM auto", text_rows, prepared_rows);
     });
     ASSERT_TRUE(prepared_rows.has_value());
     ASSERT_EQ(prepared_rows->size(), std::size_t{3});
-    EXPECT_THROW((void)(*prepared_rows)[0].find("dd").value_->as<double>(), conversion_error);
-    EXPECT_EQ((*prepared_rows)[0].find("dt").value_->value(), std::optional<std::string_view>("1970-01-01 00:00:01.500000"));
-    EXPECT_EQ((*prepared_rows)[0].find("t").value_->value(), std::optional<std::string_view>("00:00:01.500000"));
-    EXPECT_EQ((*prepared_rows)[1].find("dt").value_->value(), std::optional<std::string_view>("1970-01-01 00:00:01"));
-    EXPECT_EQ((*prepared_rows)[1].find("t").value_->value(), std::optional<std::string_view>("01:02:03"));
-    EXPECT_EQ((*prepared_rows)[2].find("dt").value_->value(), std::optional<std::string_view>("2020-01-01 10:00:00.000010"));
-    EXPECT_EQ((*prepared_rows)[2].find("t").value_->value(), std::optional<std::string_view>("-34:00:00.250000"));
+    EXPECT_THROW((void)(*prepared_rows)[0].at("dd").as<double>(), conversion_error);
+    EXPECT_EQ((*prepared_rows)[0].at("dt").type(), db_value_type::utc_microseconds);
+    EXPECT_EQ((*prepared_rows)[0].at("dt").as<std::string>(), std::optional<std::string>("1970-01-01T00:00:01.500000Z"));
+    EXPECT_EQ((*prepared_rows)[0].at("t").raw_text(), std::optional<std::string_view>("00:00:01.500000"));
+    EXPECT_EQ((*prepared_rows)[1].at("dt").type(), db_value_type::utc_microseconds);
+    EXPECT_EQ((*prepared_rows)[1].at("dt").as<std::string>(), std::optional<std::string>("1970-01-01T00:00:01.000000Z"));
+    EXPECT_EQ((*prepared_rows)[1].at("t").raw_text(), std::optional<std::string_view>("01:02:03"));
+    EXPECT_EQ((*prepared_rows)[2].at("dt").type(), db_value_type::utc_microseconds);
+    EXPECT_EQ((*prepared_rows)[2].at("dt").as<std::string>(), std::optional<std::string>("2020-01-01T10:00:00.000010Z"));
+    EXPECT_EQ((*prepared_rows)[2].at("t").raw_text(), std::optional<std::string_view>("-34:00:00.250000"));
 }
 
 // YEAR columns execute natively in MYSQL_STMT without falling back to text:
@@ -2789,7 +2863,7 @@ TEST(Ruvia, db_mariadb_year_columns_execute_natively_in_prepared_protocol) {
     std::optional<db_rows> text_plain;
     std::optional<db_rows> prep_plain;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await twice(executor, "SELECT y FROM t", text_padded, prep_padded);
         co_await twice(executor, "SELECT MIN(y) AS y FROM t", text_plain, prep_plain);
     });
@@ -2797,9 +2871,9 @@ TEST(Ruvia, db_mariadb_year_columns_execute_natively_in_prepared_protocol) {
     EXPECT_TRUE((values(*prep_padded) == std::vector<std::optional<std::string>>({std::string("0000"), std::string("2155")})));
     ASSERT_TRUE(prep_plain.has_value());
     ASSERT_EQ(prep_plain->size(), std::size_t{2});
-    EXPECT_EQ((*prep_plain)[0].find("y").value_->type(), db_value_type::unsigned_value);
-    EXPECT_EQ((*prep_plain)[0].find("y").value_->as<std::uint16_t>(), std::optional<std::uint16_t>(0));
-    EXPECT_EQ((*prep_plain)[1].find("y").value_->as<std::uint16_t>(), std::optional<std::uint16_t>(2026));
+    EXPECT_EQ((*prep_plain)[0].at("y").type(), db_value_type::unsigned_value);
+    EXPECT_EQ((*prep_plain)[0].at("y").as<std::uint16_t>(), std::optional<std::uint16_t>(0));
+    EXPECT_EQ((*prep_plain)[1].at("y").as<std::uint16_t>(), std::optional<std::uint16_t>(2026));
     EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
                                               std::string("query:SELECT y FROM t"),
                                               std::string("prepare:SELECT y FROM t"),
@@ -2827,7 +2901,7 @@ TEST(Ruvia, db_mariadb_statement_whose_result_changed_shape_fails_once_and_is_pr
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 4> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         for (auto& result : outcomes) {
             co_await query_with(executor, "SELECT NEXTVAL(s), t.* FROM t", result);
         }
@@ -2857,13 +2931,14 @@ TEST(Ruvia, db_mariadb_statement_whose_result_changed_shape_fails_inside_a_trans
     std::optional<std::error_code> failure;
     pipeline_test::outcome after;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         try {
-            auto transaction = co_await executor.begin_transaction();
-            for (int use = 0; use < 3; ++use) {
-                results.push_back(first_row(co_await transaction.query("SELECT * FROM t")));
-            }
-            co_await transaction.commit();
+            co_await executor.in_transaction([&](db_transaction& transaction) -> task<void> {
+                for (int use = 0; use < 3; ++use) {
+                    results.push_back(first_row(co_await transaction.query("SELECT * FROM t")));
+                }
+                co_await transaction.commit();
+            });
         } catch (const db_error& error) {
             failure = error.code();
         }
@@ -2894,7 +2969,7 @@ TEST(Ruvia, db_mariadb_abandoned_prepare_is_finished_from_the_cached_statement_t
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 4> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(20)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(20)});
         co_await pipeline_test::query(executor, sql, outcomes[0]);
         stop_source stop;
         const auto stoppable = executor.with_options({.stop_token_ = stop.token()});
@@ -2935,7 +3010,7 @@ TEST(Ruvia, db_mariadb_prepared_statement_failing_in_its_rows_leaves_the_others_
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::query(executor, "SELECT v * 3 FROM t", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v * 3 FROM t", outcomes[1]);
         for (std::size_t index = 2; index < outcomes.size(); ++index) {
@@ -2965,7 +3040,7 @@ TEST(Ruvia, db_mariadb_prepared_statement_runs_again_after_its_rows_failed) {
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::query(executor, "SELECT (SELECT v FROM t)", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT (SELECT v FROM t)", outcomes[1]);
         task_scope together(connected.worker());
@@ -2997,7 +3072,7 @@ TEST(Ruvia, db_mariadb_session_change_drops_the_cached_statements) {
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::query(executor, "SELECT 'a' || 'b' AS v", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT 'a' || 'b' AS v", outcomes[1]);
         co_await pipeline_test::execute(executor, "SET SESSION sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT,ANSI_QUOTES')", outcomes[2]);
@@ -3026,7 +3101,7 @@ TEST(Ruvia, db_mariadb_rowless_stream_preserves_session_changes_and_invalidates_
     std::array<pipeline_test::outcome, 4> outcomes;
     bool refused = false;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::query(executor, "SELECT 'a' || 'b' AS v", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT 'a' || 'b' AS v", outcomes[1]);
         try {
@@ -3065,7 +3140,7 @@ TEST(Ruvia, db_mariadb_statements_run_as_text_while_the_client_character_set_dif
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 7> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::execute(executor, "SET NAMES gbk", outcomes[0]);
         for (std::size_t index = 1; index < 4; ++index) {
             co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[index]);
@@ -3094,7 +3169,7 @@ TEST(Ruvia, db_mariadb_set_and_use_are_not_cached) {
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 8> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
         co_await pipeline_test::execute(executor, "USE other", outcomes[2]);
@@ -3149,7 +3224,7 @@ TEST(Ruvia, db_mariadb_one_character_set_variable_off_utf8mb4_uses_transient_pre
         db_client client(attachment.loop(), config(peer));
         std::array<pipeline_test::outcome, 4> outcomes;
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             pipeline_test::outcome ignored;
             co_await pipeline_test::query(executor, "SELECT v FROM t", ignored);
             co_await pipeline_test::query(executor, "SELECT v FROM t", ignored);
@@ -3200,7 +3275,7 @@ TEST(Ruvia, db_mariadb_untracked_session_runs_nothing_prepared) {
         db_client client(attachment.loop(), config(peer));
         std::array<pipeline_test::outcome, 3> outcomes;
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             for (auto& result : outcomes) {
                 co_await pipeline_test::query(executor, "SELECT v FROM t", result);
             }
@@ -3220,7 +3295,7 @@ TEST(Ruvia, db_mariadb_untracked_session_runs_nothing_prepared) {
         db_client client(attachment.loop(), config(peer));
         std::array<pipeline_test::outcome, 5> outcomes;
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[0]);
             co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
             co_await pipeline_test::execute(executor, "SET SESSION session_track_system_variables = ''", outcomes[2]);
@@ -3255,7 +3330,7 @@ TEST(Ruvia, db_mariadb_statements_that_run_as_text_take_no_cache_places) {
         return "SELECT v FROM t" + std::string(std::to_string(index));
     };
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         const auto run = [&](std::string sql) -> task<void> {
             pipeline_test::outcome result;
             co_await pipeline_test::query(executor, sql, result);
@@ -3300,7 +3375,7 @@ TEST(Ruvia, db_mariadb_reports_of_other_variables_keep_the_cached_statements) {
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
         co_await pipeline_test::execute(executor, "INSERT INTO t (v) VALUES ('w')", outcomes[2]);
@@ -3325,7 +3400,7 @@ TEST(Ruvia, db_mariadb_call_has_the_tracked_variables_read_back) {
     db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 7> outcomes;
     test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.db().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
         co_await pipeline_test::execute(executor, "CALL p()", outcomes[2]);

@@ -98,19 +98,19 @@ void http1_body_decoder::start() {
     eof_ = false;
     chunked_phase_ = chunked_phase_type::reading;
     transfer_phase_ = transfer_phase_type::needs_framed_input;
-    state_ = decoder_state::active;
+    state_ = codec_state::active;
 }
 
 void http1_body_decoder::reset() {
     start();
 }
 
-decoder_state http1_body_decoder::state() const noexcept {
+codec_state http1_body_decoder::state() const noexcept {
     return state_;
 }
 
-std::vector<http_header> http1_body_decoder::take_trailers() & noexcept {
-    return chunked_ ? chunked_->take_trailers() : std::vector<http_header>{};
+http_field_block http1_body_decoder::extract_trailers() & noexcept {
+    return chunked_ ? chunked_->extract_trailers() : http_field_block{};
 }
 
 void http1_body_decoder::discard_content() noexcept {
@@ -131,10 +131,10 @@ http1_body_decode_result http1_body_decoder::run(std::string_view available, std
     if (max_output_bytes == 0) {
         throw std::invalid_argument("HTTP/1 body decoder output quota must be greater than zero");
     }
-    if (state_ == decoder_state::failed) {
+    if (state_ == codec_state::failed) {
         return http1_body_decode_result(0, http1_body_decode_failure(error_));
     }
-    if (state_ == decoder_state::finished) {
+    if (state_ == codec_state::finished) {
         return http1_body_decode_result(0, decode_complete{});
     }
     if (transfer_ && scratch.empty()) {
@@ -146,7 +146,7 @@ http1_body_decode_result http1_body_decoder::run(std::string_view available, std
     } catch (...) {
         // Transfer faults cannot report wire progress. A trailer allocation
         // failure instead leaves the chunk decoder ready to retry.
-        if (transfer_ && transfer_->state() == decoder_state::failed) {
+        if (transfer_ && transfer_->state() == codec_state::failed) {
             (void)fail(http1_body_decode_error::invalid_transfer_coding, 0);
         }
         throw;
@@ -280,7 +280,7 @@ http1_body_decode_result http1_body_decoder::step_chunked(std::string_view avail
             chunked_phase_ = chunked_phase_type::trailers_published;
             return http1_body_decode_result(chunk_consumed, http1_body_trailers(chunked_end->trailers()));
         }
-        const auto body = decoded.get_if<decode_output>()->bytes();
+        const auto body = decoded.get_if<decode_output>()->text();
         if (!transfer_) {
             if (discard_content_) {
                 consumed = chunk_consumed;
@@ -353,7 +353,7 @@ http1_body_decode_result http1_body_decoder::drive_transfer(std::string_view inp
     const auto decoded = transfer_->decode(input, scratch);
     const auto consumed = wire_prefix + decoded.consumed_bytes();
     if (const auto* output = decoded.get_if<decode_output>()) {
-        return emit_transfer_output(consumed, output->bytes());
+        return emit_transfer_output(consumed, output->text());
     }
     if (decoded.holds<decode_need_input>()) {
         transfer_phase_ = transfer_phase_type::needs_framed_input;
@@ -378,7 +378,7 @@ http1_body_decode_result http1_body_decoder::finish_transfer(std::size_t consume
     const auto drained = transfer_->decode({}, scratch);
     const auto decoded = drained.holds<decode_need_input>() ? transfer_->finish_input() : drained;
     if (const auto* output = decoded.get_if<decode_output>()) {
-        return emit_transfer_output(consumed, output->bytes());
+        return emit_transfer_output(consumed, output->text());
     }
     if (decoded.holds<decode_complete>()) {
         transfer_phase_ = transfer_phase_type::ended;
@@ -402,12 +402,12 @@ http1_body_decode_result http1_body_decoder::emit_transfer_output(std::size_t co
 }
 
 http1_body_decode_result http1_body_decoder::complete(std::size_t consumed) noexcept {
-    state_ = decoder_state::finished;
+    state_ = codec_state::finished;
     return http1_body_decode_result(consumed, decode_complete{});
 }
 
 http1_body_decode_result http1_body_decoder::fail(http1_body_decode_error error, std::size_t consumed) noexcept {
-    state_ = decoder_state::failed;
+    state_ = codec_state::failed;
     error_ = error;
     return http1_body_decode_result(consumed, http1_body_decode_failure(error));
 }

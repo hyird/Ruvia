@@ -24,7 +24,7 @@ namespace ruvia {
 //   transfer-coding stack, http1_body_decoder, the capsule decoder and
 //   multipart_parser::poll()) repeats its terminal step with zero consumed
 //   bytes and leaves its state unchanged.
-enum class decoder_state : std::uint8_t {
+enum class codec_state : std::uint8_t {
     active,
     finished,
     failed,
@@ -40,20 +40,24 @@ struct decode_complete final {};
 // produced it: its input, or the caller's scratch.
 class decode_output final {
 public:
-    explicit constexpr decode_output(std::string_view bytes) noexcept :
-        bytes_(bytes) {}
+    explicit constexpr decode_output(std::string_view text) noexcept :
+        text_(text) {}
     template <detail::http_temporary_owning_char_string text_type>
     decode_output(text_type&&) = delete;
     template <typename element_type>
         requires std::same_as<std::remove_cv_t<element_type>, char>
     decode_output(std::initializer_list<element_type>) = delete;
 
-    [[nodiscard]] constexpr std::string_view bytes() const noexcept {
-        return bytes_;
+    [[nodiscard]] constexpr std::string_view text() const noexcept {
+        return text_;
+    }
+
+    [[nodiscard]] byte_view bytes() const noexcept {
+        return as_bytes(text_);
     }
 
 private:
-    std::string_view bytes_;
+    std::string_view text_;
 };
 
 // A data failure, carrying the error enum of the family that reported it.

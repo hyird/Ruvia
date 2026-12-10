@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -85,7 +86,7 @@ TEST(Ruvia, model_narrow_value_types_preserve_boundaries) {
 }
 
 TEST(Ruvia, model_narrow_values_parse_json_form_and_reject_float_as_integer) {
-    auto json = ruvia::parse_json<narrow_values>(R"({"i8":-128,"u8":255,"i16":-32768,"u16":65535,"real":1.5})").take_value();
+    auto json = ruvia::parse_json<narrow_values>(R"({"i8":-128,"u8":255,"i16":-32768,"u16":65535,"real":1.5})").value();
     EXPECT_EQ(json.get<"i8">(), std::int8_t{-128});
     EXPECT_EQ(json.get<"u16">(), std::uint16_t{65535});
     EXPECT_EQ(json.get<"real">(), 1.5);
@@ -141,7 +142,7 @@ TEST(Ruvia, model_narrow_values_parse_json_form_and_reject_float_as_integer) {
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code(), ruvia::model_parse_error::code_type::invalid_format);
     }
-    auto form = ruvia::parse_form<narrow_values>("i8=-128&u8=255&i16=-32768&u16=65535&real=1.5").take_value();
+    auto form = ruvia::parse_form<narrow_values>("i8=-128&u8=255&i16=-32768&u16=65535&real=1.5").value();
     EXPECT_EQ(form.get<"i8">(), std::int8_t{-128});
 }
 
@@ -164,7 +165,7 @@ TEST(Ruvia, model_narrow_assignment_checks_native_and_model_scalars_before_repla
     check_rejected(256);
     check_rejected(std::int32_t{-1});
     check_rejected(std::uint64_t{256});
-    auto parsed_value = ruvia::parse_json<narrow_nullable>(R"({"value":null})").take_value();
+    auto parsed_value = ruvia::parse_json<narrow_nullable>(R"({"value":null})").value();
     bool rejected = false;
     try {
         parsed_value.set<"value">(std::int64_t{-1});
@@ -219,8 +220,8 @@ TEST(Ruvia, model_integer_assignment_rejects_out_of_range_without_replacing_valu
 }
 
 TEST(Ruvia, model_floating_assignment_rejects_overflow_without_replacing_values_or_null) {
-    auto value = ruvia::parse_json<floating_nullable>(R"({"single":7,"real":9})").take_value();
-    auto null_value = ruvia::parse_json<floating_nullable>(R"({"single":null,"real":null})").take_value();
+    auto value = ruvia::parse_json<floating_nullable>(R"({"single":7,"real":9})").value();
+    auto null_value = ruvia::parse_json<floating_nullable>(R"({"single":null,"real":null})").value();
     const auto check_rejected = [&](auto assign) {
         for (auto* model : {&value, &null_value}) {
             bool rejected = false;
@@ -363,21 +364,21 @@ TEST(Ruvia, model_json_bytes_roundtrip_empty_and_all_octets) {
     EXPECT_TRUE(encoded.front() == '"' && encoded.back() == '"');
     EXPECT_TRUE(encoded.find("AAECAwQF") != std::string::npos);
     EXPECT_TRUE(encoded.find("/w==") != std::string::npos);
-    auto parsed_value = ruvia::parse_json<ruvia::bytes>(encoded).take_value();
+    auto parsed_value = ruvia::parse_json<ruvia::bytes>(encoded).value();
     EXPECT_EQ(parsed_value.size(), octets.size());
     EXPECT_TRUE(std::equal(parsed_value.view().begin(), parsed_value.view().end(), octets.begin()));
-    auto empty = ruvia::parse_json<ruvia::bytes>(R"("")").take_value();
+    auto empty = ruvia::parse_json<ruvia::bytes>(R"("")").value();
     EXPECT_TRUE(empty.empty());
     EXPECT_EQ(std::string_view(ruvia::to_json(ruvia::bytes{})), R"("")");
 }
 
 TEST(Ruvia, model_json_bytes_accepts_padding_and_rejects_noncanonical_inputs) {
-    auto one = ruvia::parse_json<ruvia::bytes>(R"("Zg==")").take_value();
-    auto two = ruvia::parse_json<ruvia::bytes>(R"("Zm8=")").take_value();
+    auto one = ruvia::parse_json<ruvia::bytes>(R"("Zg==")").value();
+    auto two = ruvia::parse_json<ruvia::bytes>(R"("Zm8=")").value();
     EXPECT_TRUE(one.size() == 1 && two.size() == 2);
     EXPECT_EQ(one.view().front(), std::byte{0x66});
     EXPECT_EQ(two.view().back(), std::byte{0x6f});
-    auto escaped = ruvia::parse_json<ruvia::bytes>(R"("\u005ag\u003d=")").take_value();
+    auto escaped = ruvia::parse_json<ruvia::bytes>(R"("\u005ag\u003d=")").value();
     EXPECT_EQ(escaped.view().front(), std::byte{0x66});
     for (const auto input : {R"("Zg")", R"("Zh==")", R"("Zm=9")", R"("Zm9v=")", R"("Zm-v")", R"("Zm_v")", R"("Zm9v\n")", R"("Zm9=")", R"("====")", R"("Zg==AAAA")", R"("AA== ")", "null", "[1]", "123"}) {
         {
@@ -398,11 +399,11 @@ TEST(Ruvia, model_json_bytes_accepts_padding_and_rejects_noncanonical_inputs) {
 }
 
 TEST(Ruvia, model_json_bytes_supports_nested_arrays_nullable_and_omit_empty) {
-    auto nested = ruvia::parse_json<binary_array_model>(R"({"items":["AQI=",""],"boxed":["/w=="]})").take_value();
+    auto nested = ruvia::parse_json<binary_array_model>(R"({"items":["AQI=",""],"boxed":["/w=="]})").value();
     EXPECT_EQ(nested.get<"items">().size(), std::size_t{2});
     EXPECT_EQ(nested.get<"items">()[0].view().size(), std::size_t{2});
     EXPECT_EQ(nested.get<"boxed">().front().view().front(), std::byte{255});
-    auto model = ruvia::parse_json<binary_model>(R"({"bytes":"AQI=","optional":null,"empty":""})").take_value();
+    auto model = ruvia::parse_json<binary_model>(R"({"bytes":"AQI=","optional":null,"empty":""})").value();
     EXPECT_TRUE(model.is_null<"optional">());
     EXPECT_EQ(std::string_view(ruvia::to_json(model)), R"({"bytes":"AQI=","optional":null})");
 }
@@ -419,7 +420,7 @@ TEST(Ruvia, model_bytes_repeated_operations_reclaim_storage_and_keep_results) {
         const auto saved = ruvia::to_json(retained.get<"bytes">());
         for (int i = 0; i < 32; ++i) {
             {
-                auto parsed_value = ruvia::parse_json<ruvia::bytes>(saved).take_value();
+                auto parsed_value = ruvia::parse_json<ruvia::bytes>(saved).value();
                 EXPECT_TRUE(parsed_value == retained.get<"bytes">());
                 const auto output = ruvia::to_json(parsed_value);
                 EXPECT_EQ(output, saved);
@@ -556,13 +557,13 @@ RUVIA_MODEL(wrapped_scalars, RUVIA_OPTIONAL_FIELD(count, std::uint32_t), RUVIA_O
 TEST(Ruvia, model_wrapper_scalar_fields_parse_json_and_forms) {
     constexpr std::string_view body = R"({"count":36,"ratio":9.5,"enabled":true,"delta":-7})";
 
-    const auto wrapped = ruvia::parse_json<wrapped_scalars>(body).take_value();
+    const auto wrapped = ruvia::parse_json<wrapped_scalars>(body).value();
     EXPECT_EQ(wrapped.get<"count">().value(), std::uint32_t{36});
     EXPECT_TRUE(wrapped.get<"ratio">().value() == 9.5);
     EXPECT_TRUE(wrapped.get<"enabled">().value());
     EXPECT_EQ(wrapped.get<"delta">().value(), std::int64_t{-7});
 
-    const auto form = ruvia::parse_form<wrapped_scalars>("count=41&ratio=2.5&enabled=true&delta=-9").take_value();
+    const auto form = ruvia::parse_form<wrapped_scalars>("count=41&ratio=2.5&enabled=true&delta=-9").value();
     EXPECT_EQ(form.get<"count">().value(), std::uint32_t{41});
     EXPECT_TRUE(form.get<"ratio">().value() == 2.5);
     EXPECT_TRUE(form.get<"enabled">().value());
@@ -602,7 +603,7 @@ TEST(Ruvia, model_equality_compares_state_and_value_but_not_presence) {
     expected_value.set<"number">(7);
     EXPECT_TRUE(missing != expected_value);
 
-    auto parsed_value = ruvia::parse_json<comparable_model>(R"({"number":7})").take_value();
+    auto parsed_value = ruvia::parse_json<comparable_model>(R"({"number":7})").value();
     EXPECT_TRUE(parsed_value.is_present<"number">());
     EXPECT_TRUE(parsed_value == expected_value);
 
@@ -625,8 +626,8 @@ TEST(Ruvia, model_equality_distinguishes_missing_and_null) {
 TEST(Ruvia, model_equality_compares_nested_arrays_and_recursive_boxed_values) {
     constexpr auto input = R"({"value":1,"items":[{"text":"a"},{"text":"b"}],"children":[{"value":2,"children":[{"value":3}]}]})";
     {
-        auto first = ruvia::parse_json<comparable_tree>(input).take_value();
-        auto second = ruvia::parse_json<comparable_tree>(input).take_value();
+        auto first = ruvia::parse_json<comparable_tree>(input).value();
+        auto second = ruvia::parse_json<comparable_tree>(input).value();
         EXPECT_TRUE(first == second);
         second.ensure<"items">()[0].set<"text">("b");
         EXPECT_TRUE(first != second);
@@ -658,7 +659,7 @@ std::string owned_default_value() {
 
 ruvia::json_value dynamic_null_default() {
     ++evaluations;
-    return ruvia::json_value::parse("null").take_value();
+    return ruvia::json_value::parse("null").value();
 }
 
 RUVIA_MODEL(optional_default, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_DEFAULT(evaluated_default()), RUVIA_MIN(5, "too small")));
@@ -676,7 +677,7 @@ TEST(Ruvia, model_default_expression_is_not_evaluated_for_supplied_or_invalid_in
     optional_default constructed;
     EXPECT_TRUE(!constructed.optional<"value">());
     EXPECT_EQ(evaluations, std::size_t{0});
-    const auto valid_json = ruvia::parse_json<optional_default>(R"({"value":9})").take_value();
+    const auto valid_json = ruvia::parse_json<optional_default>(R"({"value":9})").value();
     EXPECT_EQ(evaluations, std::size_t{0});
     EXPECT_EQ(valid_json.get<"value">(), 9);
     for (auto input : {R"({"value":null})", R"({"value":"wrong"})", R"({"value":8,"value":9})", R"({"value":)"}) {
@@ -687,7 +688,7 @@ TEST(Ruvia, model_default_expression_is_not_evaluated_for_supplied_or_invalid_in
         }
         EXPECT_EQ(evaluations, std::size_t{0});
     }
-    auto null = ruvia::parse_json<nullable_default>(R"({"value":null})").take_value();
+    auto null = ruvia::parse_json<nullable_default>(R"({"value":null})").value();
     EXPECT_TRUE(null.is_null<"value">());
     EXPECT_EQ(evaluations, std::size_t{0});
     const auto invalid_rule = ruvia::parse_json<optional_default>(R"({"value":3})");
@@ -696,7 +697,7 @@ TEST(Ruvia, model_default_expression_is_not_evaluated_for_supplied_or_invalid_in
     ASSERT_FALSE(invalid_rule.error().issues().empty());
     EXPECT_EQ(invalid_rule.error().issues().front().field(), "value");
     EXPECT_EQ(evaluations, std::size_t{0});
-    const auto valid_form = ruvia::parse_form<optional_default>("value=9").take_value();
+    const auto valid_form = ruvia::parse_form<optional_default>("value=9").value();
     EXPECT_EQ(valid_form.get<"value">(), 9);
     {
         const auto result = ruvia::parse_form<optional_default>("value=wrong");
@@ -713,7 +714,7 @@ TEST(Ruvia, model_default_expression_is_not_evaluated_for_supplied_or_invalid_in
 
 TEST(Ruvia, model_default_expression_runs_once_for_absence_not_for_moves) {
     evaluations = 0;
-    auto parsed_value = ruvia::parse_json<optional_default>("{}").take_value();
+    auto parsed_value = ruvia::parse_json<optional_default>("{}").value();
     EXPECT_EQ(evaluations, std::size_t{1});
     EXPECT_TRUE(!parsed_value.is_present<"value">());
     EXPECT_EQ(parsed_value.get<"value">(), std::int32_t{7});
@@ -725,7 +726,7 @@ TEST(Ruvia, model_default_expression_runs_once_for_absence_not_for_moves) {
     assigned.reset<"value">();
     EXPECT_TRUE(!assigned.optional<"value">());
     EXPECT_EQ(evaluations, std::size_t{1});
-    const auto form = ruvia::parse_form<optional_default>("").take_value();
+    const auto form = ruvia::parse_form<optional_default>("").value();
     EXPECT_TRUE(!form.is_present<"value">() && form.get<"value">() == 7);
     EXPECT_EQ(evaluations, std::size_t{2});
 }
@@ -734,7 +735,7 @@ TEST(Ruvia, model_default_expression_exceptions_unwind_partial_owned_fields) {
     evaluations = 0;
     const std::string prefix("{\"name\":\"" + std::string(128, 'n') + "\"");
     {
-        auto supplied = ruvia::parse_json<failing_default_model>(std::string(prefix) + ",\"value\":9}").take_value();
+        auto supplied = ruvia::parse_json<failing_default_model>(std::string(prefix) + ",\"value\":9}").value();
         EXPECT_EQ(supplied.get<"value">(), 9);
         EXPECT_EQ(evaluations, std::size_t{0});
     }
@@ -752,14 +753,14 @@ TEST(Ruvia, model_default_expression_exceptions_unwind_partial_owned_fields) {
 
 TEST(Ruvia, model_default_assignment_obeys_field_nullability) {
     evaluations = 0;
-    auto null = ruvia::parse_json<null_default>("{}").take_value();
+    auto null = ruvia::parse_json<null_default>("{}").value();
     EXPECT_TRUE(null.is_null<"value">() && !null.is_present<"value">());
-    auto supplied = ruvia::parse_json<null_default>(R"({"value":9})").take_value();
+    auto supplied = ruvia::parse_json<null_default>(R"({"value":9})").value();
     EXPECT_TRUE(!supplied.is_null<"value">() && *supplied.get<"value">() == 9);
-    auto dynamic = ruvia::parse_json<nullable_dynamic_default>("{}").take_value();
+    auto dynamic = ruvia::parse_json<nullable_dynamic_default>("{}").value();
     EXPECT_TRUE(dynamic.is_null<"value">() && !dynamic.is_present<"value">());
     EXPECT_EQ(evaluations, std::size_t{1});
-    auto valid = ruvia::parse_json<nonnullable_dynamic_default>(R"({"value":1})").take_value();
+    auto valid = ruvia::parse_json<nonnullable_dynamic_default>(R"({"value":1})").value();
     EXPECT_TRUE(!valid.is_null<"value">());
     EXPECT_EQ(evaluations, std::size_t{1});
     bool rejected = false;
@@ -777,7 +778,7 @@ TEST(Ruvia, model_owned_default_is_normalized_to_the_model_resource) {
     {
         owned_default_model retained;
         {
-            auto parsed_value = ruvia::parse_json<owned_default_model>("{}").take_value();
+            auto parsed_value = ruvia::parse_json<owned_default_model>("{}").value();
             EXPECT_EQ(evaluations, std::size_t{1});
             retained = std::move(parsed_value);
         }
@@ -793,12 +794,12 @@ namespace {
 
 RUVIA_MODEL(json_bag_request, RUVIA_OPTIONAL_FIELD(payload, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(object, ruvia::json_object, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(items, ruvia::array<ruvia::json_value>));
 
-RUVIA_MODEL(emission_options, RUVIA_OPTIONAL_FIELD_NAME("p\"lain", plain, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(omitted, ruvia::string, RUVIA_NULLABLE, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(emitted, ruvia::string, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(both, ruvia::string, RUVIA_NULLABLE, RUVIA_OMIT_EMPTY, RUVIA_EMIT_NULL));
+RUVIA_MODEL(emission_options, RUVIA_OPTIONAL_FIELD_NAME("p\"lain", plain, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(omitted, ruvia::string, RUVIA_NULLABLE, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(emitted, ruvia::string, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(trailing, ruvia::string, RUVIA_NULLABLE, RUVIA_OMIT_EMPTY));
 
 }  // namespace
 
 TEST(Ruvia, json_value_model_fields_accept_any_json_token) {
-    const auto parsed_value = ruvia::parse_json<json_bag_request>(R"({"payload":[1,{"k":null}],"object":{"a":true},"items":[null,"x",{"z":2}]})").take_value();
+    const auto parsed_value = ruvia::parse_json<json_bag_request>(R"({"payload":[1,{"k":null}],"object":{"a":true},"items":[null,"x",{"z":2}]})").value();
     if (!parsed_value.get<"payload">() || !parsed_value.get<"object">() || !parsed_value.get<"items">()) {
         return;
     }
@@ -814,7 +815,7 @@ TEST(Ruvia, json_value_model_fields_accept_any_json_token) {
 TEST(Ruvia, model_json_emission_options_write_expected_output_for_all_states) {
     // Each pair of bits selects missing, explicit null, empty, or text. The
     // Cartesian product also covers every comma position after omitted fields.
-    constexpr std::string_view names[] = {R"("p\"lain")", R"("omitted")", R"("emitted")", R"("both")"};
+    constexpr std::string_view names[] = {R"("p\"lain")", R"("omitted")", R"("emitted")", R"("trailing")"};
     for (unsigned combination = 0; combination != 256; ++combination) {
         emission_options value;
         const auto assign = [&]<ruvia::fixed_string field>(unsigned state_value) {
@@ -829,12 +830,12 @@ TEST(Ruvia, model_json_emission_options_write_expected_output_for_all_states) {
         assign.template operator()<"plain">(combination & 3);
         assign.template operator()<"omitted">((combination >> 2) & 3);
         assign.template operator()<"emitted">((combination >> 4) & 3);
-        assign.template operator()<"both">((combination >> 6) & 3);
+        assign.template operator()<"trailing">((combination >> 6) & 3);
 
         std::string expected("{");
         for (unsigned index = 0; index != 4; ++index) {
             const auto state_value = (combination >> (index * 2)) & 3;
-            if ((state_value == 0 && index < 2) || (state_value == 2 && (index == 1 || index == 3))) {
+            if ((state_value == 0 && index != 2) || (state_value == 2 && (index == 1 || index == 3))) {
                 continue;
             }
             if (expected.size() != 1) {
@@ -919,8 +920,8 @@ TEST(Ruvia, model_field_presence_and_nullability_are_independent) {
     check_presence_matrix<optional_value>(false, false);
     check_presence_matrix<required_nullable_value>(true, true);
     check_presence_matrix<optional_nullable_value>(false, true);
-    auto null = ruvia::parse_json<required_nullable_value>(R"({"value":null})").take_value();
-    auto text = ruvia::parse_json<required_nullable_value>(R"({"value":"note"})").take_value();
+    auto null = ruvia::parse_json<required_nullable_value>(R"({"value":null})").value();
+    auto text = ruvia::parse_json<required_nullable_value>(R"({"value":"note"})").value();
     EXPECT_TRUE(!null.get<"value">());
     EXPECT_TRUE(text.get<"value">()->view() == "note");
 }
@@ -928,7 +929,7 @@ TEST(Ruvia, model_field_presence_and_nullability_are_independent) {
 TEST(Ruvia, model_patch_public_states_distinguish_omission_clear_and_assignment) {
     std::optional<std::string> remark(std::in_place, "original");
     auto apply = [&](std::string_view json) {
-        const auto patch = ruvia::parse_json<patch_value>(json).take_value();
+        const auto patch = ruvia::parse_json<patch_value>(json).value();
         if (!patch.is_present<"remark">()) {
             return;
         }
@@ -951,16 +952,16 @@ TEST(Ruvia, model_patch_public_states_distinguish_omission_clear_and_assignment)
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code(), ruvia::model_parse_error::code_type::invalid_format);
     }
-    const auto disabled = ruvia::parse_json<patch_value>(R"({"enabled":false})").take_value();
+    const auto disabled = ruvia::parse_json<patch_value>(R"({"enabled":false})").value();
     EXPECT_TRUE(disabled.is_present<"enabled">() && !disabled.is_null<"enabled">());
     EXPECT_TRUE(!bool(*disabled.get<"enabled">()));
 }
 
 TEST(Ruvia, model_defaults_only_fill_optional_missing_values) {
-    auto missing = ruvia::parse_json<nullable_default_value>("{}").take_value();
+    auto missing = ruvia::parse_json<nullable_default_value>("{}").value();
     EXPECT_TRUE(missing.get<"value">()->view() == "fallback");
     EXPECT_TRUE(!missing.is_present<"value">());
-    auto form = ruvia::parse_form<default_value>("").take_value();
+    auto form = ruvia::parse_form<default_value>("").value();
     EXPECT_TRUE(!form.is_present<"value">() && form.get<"value">().view() == "fallback");
     const auto invalid = ruvia::parse_form<invalid_default_value>("");
     ASSERT_FALSE(invalid.has_value());
@@ -970,8 +971,8 @@ TEST(Ruvia, model_defaults_only_fill_optional_missing_values) {
 }
 
 TEST(Ruvia, model_input_presence_survives_application_mutation_and_moves) {
-    auto absent = ruvia::parse_json<nullable_default_value>("{}").take_value();
-    auto present = ruvia::parse_json<nullable_default_value>(R"({"value":null})").take_value();
+    auto absent = ruvia::parse_json<nullable_default_value>("{}").value();
+    auto present = ruvia::parse_json<nullable_default_value>(R"({"value":null})").value();
     absent.set<"value">("application value");
     EXPECT_TRUE(!absent.is_present<"value">());
     present.ensure<"value">().assign(std::string_view("replacement"));
@@ -988,9 +989,9 @@ TEST(Ruvia, model_input_presence_survives_application_mutation_and_moves) {
 }
 
 TEST(Ruvia, model_named_form_and_nested_fields_keep_input_presence) {
-    auto named = ruvia::parse_json<named_value>(R"({"wire_value":null})").take_value();
+    auto named = ruvia::parse_json<named_value>(R"({"wire_value":null})").value();
     EXPECT_TRUE(named.is_present<"value">() && named.is_null<"value">());
-    auto text = ruvia::parse_form<named_value>("wire_value=null").take_value();
+    auto text = ruvia::parse_form<named_value>("wire_value=null").value();
     EXPECT_TRUE(text.is_present<"value">() && !text.is_null<"value">());
     EXPECT_TRUE(text.get<"value">()->view() == "null");
     {
@@ -998,7 +999,7 @@ TEST(Ruvia, model_named_form_and_nested_fields_keep_input_presence) {
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code(), ruvia::model_parse_error::code_type::invalid_format);
     }
-    auto nested = ruvia::parse_json<nested_values>(R"({"children":[{},{"value":null},{"value":"note"}]})").take_value();
+    auto nested = ruvia::parse_json<nested_values>(R"({"children":[{},{"value":null},{"value":"note"}]})").value();
     const auto& children = nested.get<"children">();
     EXPECT_TRUE(!children[0].is_present<"value">() && children[0].get<"value">()->view() == "fallback");
     EXPECT_TRUE(children[1].is_present<"value">() && children[1].is_null<"value">());
@@ -1006,9 +1007,9 @@ TEST(Ruvia, model_named_form_and_nested_fields_keep_input_presence) {
 }
 
 TEST(Ruvia, model_form_rejects_values_for_fields_without_form_representation) {
-    auto absent = ruvia::parse_form<form_unrepresentable_values>("note=a&unknown=b").take_value();
+    auto absent = ruvia::parse_form<form_unrepresentable_values>("note=a&unknown=b").value();
     EXPECT_TRUE(absent.is_present<"note">() && !absent.is_present<"tags">());
-    auto repeated = ruvia::parse_form<form_unrepresentable_values>("tags=a&tags=b").take_value();
+    auto repeated = ruvia::parse_form<form_unrepresentable_values>("tags=a&tags=b").value();
     ASSERT_TRUE(repeated.has_value<"tags">());
     ASSERT_EQ(repeated.get<"tags">()->size(), std::size_t{2});
     EXPECT_EQ((*repeated.get<"tags">())[0].view(), "a");
@@ -1023,7 +1024,7 @@ TEST(Ruvia, model_form_rejects_values_for_fields_without_form_representation) {
 }
 
 TEST(Ruvia, model_nullable_applies_to_scalar_container_nested_and_dynamic_types) {
-    auto parsed_value = ruvia::parse_json<nullable_kinds>(R"({"flag":null,"number":null,"child":null,"items":null,"boxes":null,"payload":null,"object":null})").take_value();
+    auto parsed_value = ruvia::parse_json<nullable_kinds>(R"({"flag":null,"number":null,"child":null,"items":null,"boxes":null,"payload":null,"object":null})").value();
     EXPECT_TRUE(parsed_value.is_present<"flag">() && parsed_value.is_null<"flag">() && !parsed_value.get<"flag">());
     EXPECT_TRUE(parsed_value.is_null<"number">() && !parsed_value.get<"number">());
     EXPECT_TRUE(parsed_value.is_null<"child">() && !parsed_value.get<"child">());
@@ -1052,8 +1053,8 @@ TEST(Ruvia, model_nullable_applies_to_scalar_container_nested_and_dynamic_types)
 }
 
 TEST(Ruvia, model_nonnullable_dynamic_assignment_rejects_null_without_changing_value) {
-    auto model = ruvia::parse_json<dynamic_value>(R"({"value":1})").take_value();
-    auto null = ruvia::json_value::parse("null").take_value();
+    auto model = ruvia::parse_json<dynamic_value>(R"({"value":1})").value();
+    auto null = ruvia::json_value::parse("null").value();
     bool rejected = false;
     try {
         model.set<"value">(std::move(null));
@@ -1072,7 +1073,7 @@ TEST(Ruvia, model_nonnullable_dynamic_setter_preserves_absence_on_null_rejection
     dynamic_value model;
     bool rejected = false;
     try {
-        model.set<"value">(ruvia::json_value::parse("null").take_value());
+        model.set<"value">(ruvia::json_value::parse("null").value());
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
@@ -1081,7 +1082,7 @@ TEST(Ruvia, model_nonnullable_dynamic_setter_preserves_absence_on_null_rejection
     EXPECT_TRUE(!model.is_null<"value">() && !model.is_present<"value">());
     EXPECT_EQ(std::string_view(ruvia::to_json(model)), std::string_view("{}"));
 
-    model.set<"value">(ruvia::json_value::parse(R"({"nested":null})").take_value());
+    model.set<"value">(ruvia::json_value::parse(R"({"nested":null})").value());
     EXPECT_EQ(model.get<"value">()->view(), std::string_view(R"({"nested":null})"));
     EXPECT_TRUE(!model.is_null<"value">() && !model.is_present<"value">());
     EXPECT_EQ(std::string_view(ruvia::to_json(model)), std::string_view(R"({"value":{"nested":null}})"));
@@ -1089,7 +1090,7 @@ TEST(Ruvia, model_nonnullable_dynamic_setter_preserves_absence_on_null_rejection
 
 TEST(Ruvia, model_nullable_dynamic_setter_keeps_value_null_and_input_presence_consistent) {
     for (const auto input : {"{}", R"({"value":null})"}) {
-        auto model = ruvia::parse_json<nullable_dynamic_value>(input).take_value();
+        auto model = ruvia::parse_json<nullable_dynamic_value>(input).value();
         const bool present = model.is_present<"value">();
         model.reset<"value">();
         EXPECT_TRUE(!model.get<"value">() && !model.is_null<"value">());
@@ -1101,7 +1102,7 @@ TEST(Ruvia, model_nullable_dynamic_setter_keeps_value_null_and_input_presence_co
         EXPECT_EQ(model.is_present<"value">(), present);
         EXPECT_EQ(std::string_view(ruvia::to_json(model)), std::string_view(R"({"value":null})"));
 
-        model.set<"value">(ruvia::json_value::parse("[null,false,1]").take_value());
+        model.set<"value">(ruvia::json_value::parse("[null,false,1]").value());
         EXPECT_EQ(model.get<"value">()->view(), std::string_view("[null,false,1]"));
         EXPECT_TRUE(!model.is_null<"value">());
         EXPECT_EQ(model.is_present<"value">(), present);
@@ -1112,8 +1113,8 @@ TEST(Ruvia, model_nullable_dynamic_setter_keeps_value_null_and_input_presence_co
         EXPECT_EQ(model.is_present<"value">(), present);
         EXPECT_EQ(std::string_view(ruvia::to_json(model)), std::string_view("{}"));
 
-        model.set<"value">(ruvia::json_value::parse("true").take_value());
-        const auto null = ruvia::json_value::parse("null").take_value();
+        model.set<"value">(ruvia::json_value::parse("true").value());
+        const auto null = ruvia::json_value::parse("null").value();
         model.set<"value">(null);
         EXPECT_TRUE(!model.get<"value">() && model.is_null<"value">());
         EXPECT_EQ(model.is_present<"value">(), present);
@@ -1137,10 +1138,10 @@ TEST(Ruvia, model_required_dynamic_setters_preserve_required_and_nullable_contra
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code(), ruvia::model_parse_error::code_type::invalid_format);
     }
-    auto model = ruvia::parse_json<required_dynamic_value>(R"({"value":1})").take_value();
+    auto model = ruvia::parse_json<required_dynamic_value>(R"({"value":1})").value();
     bool rejected = false;
     try {
-        model.set<"value">(ruvia::json_value::parse("null").take_value());
+        model.set<"value">(ruvia::json_value::parse("null").value());
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
@@ -1148,7 +1149,7 @@ TEST(Ruvia, model_required_dynamic_setters_preserve_required_and_nullable_contra
     EXPECT_EQ(model.get<"value">().view(), std::string_view("1"));
     EXPECT_TRUE(model.is_present<"value">() && !model.is_null<"value">());
     EXPECT_EQ(std::string_view(ruvia::to_json(model)), std::string_view(R"({"value":1})"));
-    model.set<"value">(ruvia::json_value::parse("false").take_value());
+    model.set<"value">(ruvia::json_value::parse("false").value());
     EXPECT_EQ(model.get<"value">().view(), std::string_view("false"));
     EXPECT_EQ(std::string_view(ruvia::to_json(model)), std::string_view(R"({"value":false})"));
 
@@ -1163,12 +1164,12 @@ TEST(Ruvia, model_required_dynamic_setters_preserve_required_and_nullable_contra
     ruvia::validator valid;
     ruvia::validate_model(response, valid);
     EXPECT_TRUE(valid.ok());
-    auto parsed = ruvia::parse_json<required_nullable_dynamic_value>(R"({"value":null})").take_value();
-    parsed.set<"value">(ruvia::json_value::parse("42").take_value());
+    auto parsed = ruvia::parse_json<required_nullable_dynamic_value>(R"({"value":null})").value();
+    parsed.set<"value">(ruvia::json_value::parse("42").value());
     EXPECT_EQ(parsed.get<"value">()->view(), std::string_view("42"));
     EXPECT_TRUE(parsed.is_present<"value">() && !parsed.is_null<"value">());
     EXPECT_EQ(std::string_view(ruvia::to_json(parsed)), std::string_view(R"({"value":42})"));
-    parsed.set<"value">(ruvia::json_value::parse("null").take_value());
+    parsed.set<"value">(ruvia::json_value::parse("null").value());
     EXPECT_TRUE(!parsed.get<"value">() && parsed.is_null<"value">() && parsed.is_present<"value">());
     EXPECT_EQ(std::string_view(ruvia::to_json(parsed)), std::string_view(R"({"value":null})"));
 }
@@ -1179,7 +1180,7 @@ TEST(Ruvia, model_nullable_response_emits_explicit_null_without_emitting_absence
     EXPECT_TRUE(response.is_null<"required">());
     EXPECT_EQ(std::string_view(ruvia::to_json(response)), std::string_view(R"({"required":null})"));
     response.set<"optional">(nullptr);
-    auto token = ruvia::json_value::parse("null").take_value();
+    auto token = ruvia::json_value::parse("null").value();
     response.set<"dynamic">(std::move(token));
     EXPECT_TRUE(response.is_null<"dynamic">());
     EXPECT_EQ(std::string_view(ruvia::to_json(response)), std::string_view(R"({"required":null,"optional":null,"dynamic":null})"));
@@ -1202,7 +1203,7 @@ TEST(Ruvia, model_dynamic_owned_tokens_and_presence_survive_rebinding_and_reclai
         owned_values retained;
         {
             auto input = body;
-            auto parsed_value = ruvia::parse_json<owned_values>(input).take_value();
+            auto parsed_value = ruvia::parse_json<owned_values>(input).value();
             input.assign(input.size(), '?');
             owned_values moved(std::move(parsed_value));
             EXPECT_TRUE(moved.is_present<"value">() && !moved.is_present<"note">());
@@ -1213,7 +1214,7 @@ TEST(Ruvia, model_dynamic_owned_tokens_and_presence_survive_rebinding_and_reclai
         EXPECT_TRUE(retained.get<"value">()->get<ruvia::string>("text").take_value()->view() == text);
         for (int index = 0; index < 32; ++index) {
             {
-                auto parsed_value = ruvia::parse_json<owned_values>(body).take_value();
+                auto parsed_value = ruvia::parse_json<owned_values>(body).value();
                 EXPECT_TRUE(parsed_value.is_present<"value">());
             }
             for (const auto& invalid : {std::string(std::string_view(body).substr(0, body.size() - 1)) + ",\"value\":null}", std::string(std::string_view(body).substr(0, body.size() - 1)) + ",\"note\":42}", std::string(std::string_view(body).substr(0, body.size() - 1))}) {
@@ -1234,7 +1235,12 @@ RUVIA_MODEL(resource_child, RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_OPT
 RUVIA_MODEL(resource_parent, RUVIA_REQUIRED_FIELD(title, ruvia::string), RUVIA_OPTIONAL_FIELD(child, resource_child), RUVIA_OPTIONAL_FIELD(children, ruvia::array<resource_child>), RUVIA_OPTIONAL_FIELD(boxed, ruvia::boxed_array<resource_child>));
 RUVIA_MODEL(resource_node, RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(children, ruvia::boxed_array<resource_node>));
 RUVIA_MODEL(resource_dense_node, RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(children, ruvia::array<resource_dense_node>));
+RUVIA_MODEL(resource_map_node, RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(children, ruvia::map<resource_map_node>));
+struct resource_variant_node;
+using resource_branch = ruvia::tagged_variant<"kind", ruvia::tagged_case<"node", resource_variant_node>, ruvia::tagged_case<"leaf", resource_child>>;
+RUVIA_MODEL(resource_variant_node, RUVIA_OPTIONAL_FIELD(children, ruvia::boxed_array<resource_branch>));
 RUVIA_MODEL(resource_text_sequences, RUVIA_OPTIONAL_FIELD(dense, ruvia::array<ruvia::boxed_array<ruvia::string>>), RUVIA_OPTIONAL_FIELD(boxed, ruvia::boxed_array<ruvia::string>));
+RUVIA_MODEL(resource_json_node, RUVIA_OPTIONAL_FIELD(text, ruvia::string), RUVIA_OPTIONAL_FIELD(tokens, ruvia::array<ruvia::json_object>), RUVIA_OPTIONAL_FIELD(children, ruvia::boxed_array<resource_json_node>));
 
 }  // namespace
 
@@ -1325,75 +1331,169 @@ TEST(Ruvia, model_recursive_assignment_can_promote_an_owned_child) {
     EXPECT_EQ(dense_children.front().get<"name">().view(), std::string_view(text));
 }
 
-TEST(Ruvia, model_moves_reject_a_source_that_owns_the_destination) {
-    const std::string text(160, 'f');
-    const auto rejects = [](auto&& operation) {
-        try {
-            operation();
-        } catch (const std::invalid_argument&) {
-            return true;
-        }
-        return false;
-    };
+TEST(Ruvia, model_moves_reject_an_owned_destination_before_changing_either_value) {
+    const auto check = []<typename node_type>() {
+        node_type root;
+        root.template set<"name">("root");
+        auto& children = root.template ensure<"children">();
+        auto& child = children.emplace_back();
+        child.template set<"name">("child");
+        auto& grandchildren = child.template ensure<"children">();
+        auto& grandchild = grandchildren.emplace_back();
+        grandchild.template set<"name">("grandchild");
 
+        ASSERT_THROW(grandchild = std::move(root), std::invalid_argument);
+        ASSERT_THROW(grandchildren = std::move(children), std::invalid_argument);
+        ASSERT_THROW(child.template set<"children">(std::move(children)), std::invalid_argument);
+        ASSERT_THROW(grandchildren.push_back(std::move(root)), std::invalid_argument);
+        ASSERT_THROW(children.emplace_back(std::move(root)), std::invalid_argument);
+        EXPECT_EQ(root.template get<"name">().view(), "root");
+        ASSERT_EQ(children.size(), 1U);
+        EXPECT_EQ(children.front().template get<"name">().view(), "child");
+        ASSERT_EQ(grandchildren.size(), 1U);
+        EXPECT_EQ(grandchildren.front().template get<"name">().view(), "grandchild");
+    };
+    check.template operator()<resource_node>();
+    check.template operator()<resource_dense_node>();
+}
+
+TEST(Ruvia, model_map_rejects_recursive_moves_and_allows_child_promotion) {
+    resource_map_node root;
+    auto& children = root.ensure<"children">();
+    auto& child = children.insert_or_assign("child");
+    child.set<"name">("promoted");
+    auto& grandchildren = child.ensure<"children">();
+    grandchildren.insert_or_assign("keep").set<"name">("grandchild");
+    ASSERT_THROW(child = std::move(root), std::invalid_argument);
+    ASSERT_THROW(grandchildren = std::move(children), std::invalid_argument);
+    ASSERT_THROW(grandchildren.insert_or_assign("keep", std::move(root)), std::invalid_argument);
+    ASSERT_THROW(grandchildren.insert_or_assign("new", std::move(root)), std::invalid_argument);
+    EXPECT_FALSE(grandchildren.contains("new"));
+    root = std::move(child);
+    EXPECT_EQ(root.get<"name">().view(), "promoted");
+    EXPECT_EQ(root.get<"children">()->at("keep").get<"name">().view(), "grandchild");
+}
+
+TEST(Ruvia, model_tagged_variant_rejects_moving_an_ancestor_into_a_nested_case) {
+    resource_branch root;
+    auto& node = root.get<resource_variant_node>();
+    auto& children = node.ensure<"children">();
+    resource_child leaf;
+    leaf.set<"name">("leaf");
+    auto& child = children.emplace_back(std::move(leaf));
+    ASSERT_THROW(child = std::move(root), std::invalid_argument);
+    ASSERT_THROW(child.emplace<resource_variant_node>(std::move(node)), std::invalid_argument);
+    ASSERT_THROW(children.emplace_back(std::move(node)), std::invalid_argument);
+    root = std::move(child);
+    ASSERT_TRUE(root.is<resource_child>());
+    EXPECT_EQ(root.get<resource_child>().get<"name">().view(), "leaf");
+}
+
+TEST(Ruvia, model_array_cannot_adopt_a_vector_containing_the_destination) {
+    std::vector<resource_dense_node> nodes(1);
+    auto& children = nodes.front().ensure<"children">();
+    children.emplace_back().set<"name">("keep");
+    ASSERT_THROW(children.assign(std::move(nodes)), std::invalid_argument);
+    ASSERT_EQ(nodes.size(), 1U);
+    EXPECT_EQ(nodes.front().get<"children">()->front().get<"name">().view(), "keep");
+}
+
+TEST(Ruvia, model_container_replacement_owns_nested_borrows_before_releasing_destination) {
+    const std::string text = R"({"value":17})";
+    const auto set_borrow = [](resource_json_node& node, std::string_view input) {
+        node.ensure<"children">().emplace_back().ensure<"tokens">().emplace_back() =
+            ruvia::json_object::parse(input).value();
+    };
+    const auto result = [](const resource_json_node& node) -> const ruvia::json_object& {
+        return node.get<"children">()->front().get<"tokens">()->front();
+    };
+    const auto check_sequence = [&]<typename sequence>() {
+        sequence target, source;
+        target.emplace_back().template set<"text">(text);
+        const auto input = target.front().template get<"text">()->view();
+        const auto original = reinterpret_cast<std::uintptr_t>(input.data());
+        set_borrow(source.emplace_back(), input);
+        target = std::move(source);
+        ASSERT_NE(reinterpret_cast<std::uintptr_t>(result(target.front()).view().data()), original);
+        EXPECT_EQ(result(target.front()).view(), text);
+    };
+    check_sequence.template operator()<ruvia::array<resource_json_node>>();
+    check_sequence.template operator()<ruvia::boxed_array<resource_json_node>>();
+
+    ruvia::array<resource_json_node> array;
+    array.emplace_back().set<"text">(text);
+    std::vector<resource_json_node> native(1);
+    const auto input = array.front().get<"text">()->view();
+    const auto original = reinterpret_cast<std::uintptr_t>(input.data());
+    set_borrow(native.front(), input);
+    const auto* storage = native.data();
+    array.assign(std::move(native));
+    EXPECT_EQ(array.items().data(), storage);
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(result(array.front()).view().data()), original);
+    EXPECT_EQ(result(array.front()).view(), text);
+
+    ruvia::map<resource_json_node> target, source;
+    target.insert_or_assign(text);
+    const auto key = target.begin()->key_.view();
+    const auto original_key = reinterpret_cast<std::uintptr_t>(key.data());
+    set_borrow(source.insert_or_assign("new"), key);
+    target = std::move(source);
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(result(target.at("new")).view().data()), original_key);
+    EXPECT_EQ(result(target.at("new")).view(), text);
+
+    resource_json_node model, replacement;
+    model.set<"text">(text);
+    const auto field = model.get<"text">()->view();
+    const auto original_field = reinterpret_cast<std::uintptr_t>(field.data());
+    set_borrow(replacement, field);
+    model = std::move(replacement);
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(result(model).view().data()), original_field);
+    EXPECT_EQ(result(model).view(), text);
+
+    using choice = ruvia::tagged_variant<"kind", ruvia::tagged_case<"text", resource_child>, ruvia::tagged_case<"json", resource_json_node>>;
+    choice first, second;
+    first.get<resource_child>().set<"name">(text);
+    const auto name = first.get<resource_child>().get<"name">().view();
+    const auto original_name = reinterpret_cast<std::uintptr_t>(name.data());
+    set_borrow(second.emplace<resource_json_node>(), name);
+    first = std::move(second);
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(result(first.get<resource_json_node>()).view().data()), original_name);
+    EXPECT_EQ(result(first.get<resource_json_node>()).view(), text);
+}
+
+TEST(Ruvia, model_indexed_map_iteration_keeps_keys_read_only_and_values_writable) {
+    using map_type = ruvia::map<int>;
+    using key_type = decltype(std::declval<map_type&>().begin()->key_);
+    static_assert(!std::is_move_constructible_v<key_type> && !std::is_move_assignable_v<key_type>);
+    static_assert(!std::is_move_constructible_v<map_type::entry_type>);
+    static_assert(!std::is_move_assignable_v<map_type::entry_type>);
+    static_assert(std::random_access_iterator<map_type::iterator>);
+    map_type values;
+    for (int i = 0; i < 12; ++i) {
+        values.insert_or_assign(std::to_string(i), i);
+    }
+    for (auto& [key, value] : values) {
+        EXPECT_TRUE(values.contains(key.view()));
+        value += 10;
+    }
+    EXPECT_TRUE(values.erase("4"));
+    for (int i = 0; i < 12; ++i) {
+        if (i != 4) {
+            EXPECT_EQ(values.at(std::to_string(i)), i + 10);
+        }
+    }
+}
+
+TEST(Ruvia, model_self_field_moves_preserve_values) {
+    const std::string text(160, 'f');
     resource_node root;
     root.set<"name">(text);
     auto& child_value = root.ensure<"children">().emplace_back();
     child_value.set<"name">("child");
-    auto& grandchildren = child_value.ensure<"children">();
-    grandchildren.emplace_back().set<"name">("grandchild");
 
-    EXPECT_TRUE(rejects([&] {
-        child_value = std::move(root);
-    }));
-    EXPECT_TRUE(rejects([&] {
-        grandchildren = std::move(root.ensure<"children">());
-    }));
-    EXPECT_TRUE(rejects([&] {
-        grandchildren.push_back(std::move(root));
-    }));
-    EXPECT_TRUE(rejects([&] {
-        root.ensure<"children">().emplace_back(std::move(root));
-    }));
-    EXPECT_TRUE(rejects([&] {
-        child_value.set<"children">(std::move(root.ensure<"children">()));
-    }));
-
-    EXPECT_EQ(root.get<"name">().view(), std::string_view(text));
-    EXPECT_EQ(root.get<"children">()->size(), std::size_t{1});
-    EXPECT_TRUE(&root.get<"children">()->front() == &child_value);
-    EXPECT_EQ(child_value.get<"name">().view(), std::string_view("child"));
-    EXPECT_EQ(grandchildren.size(), std::size_t{1});
-    EXPECT_EQ(grandchildren.front().get<"name">().view(), std::string_view("grandchild"));
-
-    // A field reassigned from its own value does not own its destination.
+    // Reassigning a field from its own nested container preserves values via stack temporary move.
     root.set<"children">(std::move(root.ensure<"children">()));
     EXPECT_EQ(root.get<"children">()->front().get<"name">().view(), std::string_view("child"));
-
-    resource_dense_node dense;
-    dense.set<"name">(text);
-    auto& dense_children = dense.ensure<"children">();
-    auto& dense_child = dense_children.emplace_back();
-    dense_child.set<"name">("child");
-    auto& dense_grandchildren = dense_child.ensure<"children">();
-
-    EXPECT_TRUE(rejects([&] {
-        dense_child = std::move(dense);
-    }));
-    EXPECT_TRUE(rejects([&] {
-        dense_grandchildren = std::move(dense_children);
-    }));
-    EXPECT_TRUE(rejects([&] {
-        dense_grandchildren.emplace_back(std::move(dense));
-    }));
-    EXPECT_TRUE(rejects([&] {
-        dense_children.emplace_back(std::move(dense));
-    }));
-
-    EXPECT_EQ(dense.get<"name">().view(), std::string_view(text));
-    EXPECT_EQ(dense_children.size(), std::size_t{1});
-    EXPECT_EQ(dense_child.get<"name">().view(), std::string_view("child"));
-    EXPECT_TRUE(dense_grandchildren.empty());
 }
 
 TEST(Ruvia, model_self_field_and_aliased_element_moves_preserve_values) {
@@ -1469,6 +1569,42 @@ TEST(Ruvia, model_owned_moves_preserve_buffers) {
 namespace {
 
 static_assert(!std::is_copy_constructible_v<resource_parent>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::string>);
+static_assert(std::is_nothrow_move_assignable_v<ruvia::string>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::bytes>);
+static_assert(std::is_nothrow_move_assignable_v<ruvia::bytes>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::array<ruvia::string>>);
+static_assert(std::is_nothrow_move_assignable_v<ruvia::array<ruvia::string>>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::boxed_array<resource_node>>);
+static_assert(!std::is_nothrow_move_assignable_v<ruvia::boxed_array<resource_node>>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::map<resource_parent>>);
+static_assert(!std::is_nothrow_move_assignable_v<ruvia::map<resource_parent>>);
+static_assert(std::is_nothrow_move_constructible_v<resource_parent>);
+static_assert(!std::is_nothrow_move_assignable_v<resource_parent>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::json_value>);
+static_assert(!std::is_nothrow_move_assignable_v<ruvia::json_value>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::json_object>);
+static_assert(!std::is_nothrow_move_assignable_v<ruvia::json_object>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::model_parse_error>);
+static_assert(std::is_nothrow_move_assignable_v<ruvia::model_parse_error>);
+
+RUVIA_MODEL(compact_required_scalars,
+    RUVIA_REQUIRED_FIELD(f0, std::int32_t),
+    RUVIA_REQUIRED_FIELD(f1, std::int32_t),
+    RUVIA_REQUIRED_FIELD(f2, std::int32_t),
+    RUVIA_REQUIRED_FIELD(f3, std::int32_t),
+    RUVIA_REQUIRED_FIELD(f4, std::int32_t),
+    RUVIA_REQUIRED_FIELD(f5, std::int32_t),
+    RUVIA_REQUIRED_FIELD(f6, std::int32_t),
+    RUVIA_REQUIRED_FIELD(f7, std::int32_t));
+static_assert(sizeof(compact_required_scalars) <= 48);
+
+using compact_tagged_union = ruvia::tagged_variant<
+    "kind",
+    ruvia::tagged_case<"a", resource_parent>,
+    ruvia::tagged_case<"b", resource_node>>;
+static_assert(std::is_nothrow_move_constructible_v<compact_tagged_union>);
+static_assert(!std::is_nothrow_move_assignable_v<compact_tagged_union>);
 
 static_assert(!std::is_move_assignable_v<ruvia::json_field_lookup<ruvia::string>>);
 
@@ -1561,7 +1697,7 @@ TEST(Ruvia, model_value_contracts_try_from_value_array_assign_and_error_take_mes
 
     auto failed = ruvia::parse_json<narrow_values>("{invalid");
     ASSERT_FALSE(failed.has_value());
-    auto parse_err = std::move(failed).take_error();
+    auto parse_err = std::move(failed).error();
     const std::string expected_msg(parse_err.message());
     EXPECT_FALSE(expected_msg.empty());
     const std::string moved_msg = std::move(parse_err).take_message();
@@ -1582,4 +1718,107 @@ TEST(Ruvia, map_insert_or_assign_accepts_key_borrowed_from_moved_value_and_conve
     ASSERT_EQ(mapping.size(), std::size_t{1});
     EXPECT_EQ(mapping.begin()->key_.view(), long_text);
     EXPECT_TRUE(mapping.contains(long_text));
+}
+
+TEST(Ruvia, model_array_bool_provides_real_references_contiguous_span_growth_move_and_json_roundtrip) {
+    ruvia::array<bool> arr;
+    static_assert(std::same_as<decltype(arr[0]), bool&>);
+    static_assert(std::same_as<decltype(std::as_const(arr)[0]), const bool&>);
+    static_assert(std::same_as<decltype(arr.front()), bool&>);
+    static_assert(std::same_as<decltype(arr.back()), bool&>);
+    static_assert(std::same_as<decltype(std::as_const(arr).items()), std::span<const bool>>);
+
+    for (int index = 0; index < 17; ++index) {
+        arr.push_back((index % 2) == 0);
+    }
+    ASSERT_EQ(arr.size(), std::size_t{17});
+    bool& first_ref = arr[0];
+    EXPECT_TRUE(first_ref);
+    first_ref = false;
+    EXPECT_FALSE(arr[0]);
+
+    const std::span<const bool> view = std::as_const(arr).items();
+    ASSERT_EQ(view.size(), std::size_t{17});
+    EXPECT_FALSE(view[0]);
+    EXPECT_FALSE(view[1]);
+    EXPECT_TRUE(view[2]);
+
+    const bool* const original_storage = view.data();
+    ruvia::array<bool> moved_constructed(std::move(arr));
+    EXPECT_TRUE(arr.empty());
+    EXPECT_EQ(std::as_const(moved_constructed).items().data(), original_storage);
+    EXPECT_EQ(moved_constructed.size(), std::size_t{17});
+
+    ruvia::array<bool> moved_assigned;
+    moved_assigned.push_back(true);
+    moved_assigned = std::move(moved_constructed);
+    EXPECT_TRUE(moved_constructed.empty());
+    EXPECT_EQ(std::as_const(moved_assigned).items().data(), original_storage);
+    EXPECT_EQ(moved_assigned.size(), std::size_t{17});
+
+    moved_assigned.resize(20, true);
+    EXPECT_EQ(moved_assigned.size(), std::size_t{20});
+    EXPECT_TRUE(moved_assigned.back());
+
+    moved_assigned.assign(std::vector<bool>{true, false, true});
+    ASSERT_EQ(moved_assigned.size(), std::size_t{3});
+    EXPECT_EQ(ruvia::to_json(moved_assigned), "[true,false,true]");
+
+    auto parsed = ruvia::parse_json<ruvia::array<bool>>("[true,false]");
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed.value().size(), std::size_t{2});
+    EXPECT_TRUE(parsed.value()[0]);
+    EXPECT_FALSE(parsed.value()[1]);
+    EXPECT_EQ(ruvia::to_json(parsed.value()), "[true,false]");
+
+    const std::vector<bool> taken = std::move(parsed.value()).take_items();
+    ASSERT_EQ(taken.size(), std::size_t{2});
+    EXPECT_TRUE(taken[0]);
+    EXPECT_FALSE(taken[1]);
+    EXPECT_TRUE(parsed.value().empty());
+}
+
+TEST(Ruvia, decimal_try_from_scaled_and_format_to_enforce_bounds_and_exact_representation) {
+    const auto neg = ruvia::decimal::try_from_scaled(-25, 1);
+    ASSERT_TRUE(neg.has_value());
+    EXPECT_EQ(*neg, ruvia::decimal("-2.5"));
+    EXPECT_EQ(neg->to_string(), "-2.5");
+
+    const auto zero_scaled = ruvia::decimal::try_from_scaled(0, 3);
+    ASSERT_TRUE(zero_scaled.has_value());
+    EXPECT_FALSE(zero_scaled->is_negative());
+    EXPECT_TRUE(zero_scaled->is_zero());
+    EXPECT_EQ(zero_scaled->scale(), std::uint8_t{3});
+    EXPECT_EQ(zero_scaled->to_string(), "0.000");
+
+    const auto max_i64 = ruvia::decimal::try_from_scaled((std::numeric_limits<std::int64_t>::max)(), 2);
+    ASSERT_TRUE(max_i64.has_value());
+    EXPECT_EQ(max_i64->to_string(), "92233720368547758.07");
+
+    const auto min_i64 = ruvia::decimal::try_from_scaled((std::numeric_limits<std::int64_t>::min)(), 2);
+    ASSERT_TRUE(min_i64.has_value());
+    EXPECT_EQ(min_i64->to_string(), "-92233720368547758.08");
+
+    EXPECT_FALSE(ruvia::decimal::try_from_scaled(1, -1).has_value());
+    EXPECT_FALSE(ruvia::decimal::try_from_scaled(1, 29).has_value());
+    constexpr auto over_i64_max = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()) + 1ULL;
+    EXPECT_FALSE(ruvia::decimal::try_from_scaled(over_i64_max, 0).has_value());
+    EXPECT_FALSE(ruvia::decimal::try_from_scaled((std::numeric_limits<std::uint64_t>::max)(), 0).has_value());
+
+    for (const std::string_view text : {
+             "0",
+             "0.000",
+             "-7",
+             "12.3400",
+             "-0.0000000000000000000000000001",
+             "9999999999999999999999999999",
+             "-9999999999999999999999999999",
+         }) {
+        SCOPED_TRACE(text);
+        const ruvia::decimal dec(text);
+        std::array<char, ruvia::decimal::max_text_size> buffer{};
+        const std::string_view formatted = dec.format_to(buffer);
+        EXPECT_EQ(formatted.data(), buffer.data());
+        EXPECT_EQ(formatted, text);
+    }
 }

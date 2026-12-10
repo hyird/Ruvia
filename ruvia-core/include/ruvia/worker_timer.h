@@ -18,7 +18,6 @@
 
 namespace ruvia::detail {
 class worker_dispatcher;
-struct timer_slot;
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -31,19 +30,16 @@ public:
 
     void cancel() const noexcept;
     [[nodiscard]] bool valid() const noexcept {
-        return dispatcher_ != nullptr && generation_ != 0;
+        return !dispatcher_.expired() && generation_ != 0;
     }
 
 private:
-    // Borrows the dispatcher kept alive by the awaiter's stable worker_ref.
-    // Stop callback teardown synchronizes the borrow; cancellation dispatch owns
-    // any continuation it posts.
-    worker_timer_cancellation(detail::worker_dispatcher& dispatcher, std::size_t slot, std::uint64_t generation) noexcept :
-        dispatcher_(&dispatcher),
+    worker_timer_cancellation(std::weak_ptr<detail::worker_dispatcher> dispatcher, std::size_t slot, std::uint64_t generation) noexcept :
+        dispatcher_(std::move(dispatcher)),
         slot_(slot),
         generation_(generation) {}
 
-    detail::worker_dispatcher* dispatcher_{nullptr};
+    std::weak_ptr<detail::worker_dispatcher> dispatcher_{};
     std::size_t slot_{0};
     std::uint64_t generation_{0};
 
@@ -74,18 +70,15 @@ public:
     worker_timer_registration(worker_timer_registration&&) = delete;
     worker_timer_registration& operator=(worker_timer_registration&&) = delete;
 
-    // Schedules this registration on `worker`, which must outlive it;
-    // destruction quietly cancels a still-pending timer. Shutdown is a normal
+    // Destruction quietly cancels a still-pending timer. Shutdown is a normal
     // state, not a failure: once that worker's timer queue has stopped (even
     // while the completion is being moved in), returns false, stores nothing,
     // never invokes the completion, and leaves the registration unbound -- the
     // corresponding pending timers receive worker_timer_status::cancelled.
     // Rescheduling a still-pending registration throws std::logic_error;
-    // an empty worker_ref throws std::invalid_argument.
-    [[nodiscard]] bool schedule(const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status)> completion) &;
-    bool schedule(const worker_ref&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) && = delete;
-    bool schedule(worker_ref&&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) & = delete;
-    bool schedule(const worker_ref&&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status)>) & = delete;
+    // an empty worker_ref or empty completion throws std::invalid_argument.
+    [[nodiscard]] bool schedule(const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) &;
+    bool schedule(const worker_ref&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status) noexcept>) && = delete;
 
     // Suppresses a completion not yet claimed by the worker. Remote quiet
     // cancellation is not a barrier for an already claimed callback: any
@@ -104,16 +97,11 @@ public:
 
 private:
     void unregister(bool notify) noexcept;
-    void bind(detail::worker_dispatcher& dispatcher, std::size_t slot, detail::timer_slot& slot_state) noexcept;
+    void bind(detail::worker_dispatcher& dispatcher, std::size_t slot, std::uint64_t generation) noexcept;
     void release() noexcept;
     [[nodiscard]] bool pending() const noexcept;
 
-    // The worker_ref supplied to schedule() must outlive this registration.
-    // Destruction only removes it; it never queues a callback referencing the
-    // destroyed owner.
-    detail::worker_dispatcher* dispatcher_{nullptr};
-    // Borrows only the slot's atomic activity marker, not its worker-local state.
-    std::atomic<std::uint64_t>* active_generation_{nullptr};
+    std::weak_ptr<detail::worker_dispatcher> dispatcher_{};
     std::size_t slot_{0};
     std::uint64_t generation_{0};
     bool scheduling_{false};
@@ -165,19 +153,17 @@ public:
 
     // Arms the deadline timer: `end` runs on the worker with timed_out at the
     // deadline, or worker_stopping when the timer queue stops first. Without a
-    // deadline nothing is armed, unless watch_worker: the timer then waits at
-    // time_point::max() so a timer-queue stop still ends the wait. Returns
-    // false, storing nothing and never running `end`, once the worker's timer
-    // queue has stopped; the owner then ends the wait as worker_stopping.
-    // Allocation may throw; the owner rolls back.
+    // deadline nothing is armed. Returns false, storing nothing and never
+    // running `end`, once the worker's timer queue has stopped; the owner then
+    // ends the wait as worker_stopping. Allocation may throw; the owner rolls back.
     template <typename owner_type, void (owner_type::*end)(wait_status) noexcept>
-    [[nodiscard]] bool arm_deadline(owner_type& owner, bool watch_worker = false) & {
+    [[nodiscard]] bool arm_deadline(owner_type& owner) & {
         return arm_deadline(std::addressof(owner), [](void* target, wait_status status) noexcept {
             (static_cast<owner_type*>(target)->*end)(status);
-        }, watch_worker);
+        });
     }
     template <typename owner_type, void (owner_type::*end)(wait_status) noexcept>
-    bool arm_deadline(owner_type&, bool = false) && = delete;
+    bool arm_deadline(owner_type&) && = delete;
 
     void cancel_deadline() noexcept {
         timer_.cancel();
@@ -192,7 +178,7 @@ public:
 private:
     using end_type = void (*)(void*, wait_status) noexcept;
 
-    [[nodiscard]] bool arm_deadline(void* owner, end_type end, bool watch_worker) &;
+    [[nodiscard]] bool arm_deadline(void* owner, end_type end) &;
 
     std::optional<operation_timeout> timeout_;
     stop_token token_;
@@ -203,25 +189,24 @@ private:
 
 enum class sleep_status : std::uint8_t {
     elapsed,
-    // The sleep was cut short because a stop was requested: the worker is
-    // shutting down, or -- when a stop_token was passed -- whatever else owns
-    // that token asked the work to stop. Named for the request rather than
-    // for one of its causes, because a caller reacts to it the same way either
-    // way: give up the rest of the wait.
-    stop_requested,
+    // The sleep was cut short because the caller's stop_token was cancelled.
+    cancelled,
+    // The sleep ended because its bound worker stopped its timer queue.
+    worker_stopping,
 };
 
 class sleep_operation;
 
 // Suspend the current coroutine on its bound worker for `duration`, or until
 // `deadline`. The result distinguishes a normal elapsed delay from
-// cancellation caused by worker shutdown (stop_timers): a sleep pending at
-// that point, or started after the worker's timer queue stopped, returns
-// stop_requested without throwing. The duration is the sleep's target, not
-// an operation bound (operation_timeout): sleep_for(d) is sleep_until(now +
-// d), so a non-positive duration, like a deadline that has passed, elapses
-// without suspending. Durations saturate, so an effectively unbounded delay such as
-// hours::max() waits for stop instead of overflowing.
+// cancellation via `stop_token_value` (`cancelled`) and worker timer-queue
+// shutdown (`worker_stopping`): a sleep pending at shutdown, or started after
+// the worker's timer queue stopped, returns worker_stopping without throwing
+// (if stop_token_value was already cancelled first, it returns cancelled). The
+// duration is the sleep's target, not an operation bound (operation_timeout):
+// sleep_for(d) is sleep_until(now + d), so a non-positive duration, like a
+// deadline that has passed, elapses without suspending. Durations saturate, so
+// an effectively unbounded delay such as hours::max() waits until stopped.
 //
 // The sleep is also cut short when `stop_token_value` is stopped. A
 // framework-provided wait that ignores the caller's stop token is a hole in
@@ -249,6 +234,7 @@ sleep_operation sleep_until(const worker_ref&&, std::chrono::steady_clock::time_
 // is requested.
 class sleep_operation final {
 public:
+    ~sleep_operation();
     sleep_operation(const sleep_operation&) = delete;
     sleep_operation& operator=(const sleep_operation&) = delete;
     sleep_operation(sleep_operation&& other) noexcept;
@@ -257,7 +243,7 @@ public:
 
     [[nodiscard]] bool await_ready();
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
-    [[nodiscard]] sleep_status await_resume() const noexcept;
+    [[nodiscard]] sleep_status await_resume() noexcept;
 
 private:
     friend sleep_operation sleep_for(const worker_ref&, timeout_duration, stop_token) noexcept;
@@ -273,8 +259,10 @@ private:
     wait_bounds bounds_;
     std::coroutine_handle<> continuation_{};
     sleep_status result_{sleep_status::elapsed};
-    // Declared last so callback teardown completes before the timer
-    // registration and the borrowed worker begin destruction.
+    bool suspended_{false};
+    worker_timer_cancellation cancellation_;
+    // Declared last so callback teardown completes before cancellation_ and
+    // the timer registration begin destruction.
     stop_registration stop_registration_;
 };
 

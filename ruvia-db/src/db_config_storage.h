@@ -49,22 +49,12 @@ private:
 
 inline void validate_db_config(const db_config& config) {
     validate_client_tls_config(config.tls_);
-    if (!config.tls_.ca_pem_.empty() || (config.tls_.identity_.has_value() && (!config.tls_.identity_->certificate_chain_pem_.empty() || !config.tls_.identity_->private_key_pem_.empty()))) {
-        throw std::invalid_argument("database client TLS credentials must be PEM files, not in-memory PEM");
-    }
-    // Both drivers are configured with key files only; refuse a password they
-    // would silently ignore.
-    if (config.tls_.identity_.has_value() && !config.tls_.identity_->private_key_password_.empty()) {
-        throw std::invalid_argument("database TLS does not support encrypted private keys");
-    }
     const auto driver = config.driver_;
-    if (driver == db_driver::mariadb && config.tls_.mode_ == client_tls_mode::verify_identity) {
-        if (!is_client_ip_address(config.host_) || config.tls_.server_name_.has_value()) {
-            throw std::invalid_argument("MariaDB authenticated TLS requires a numeric host with an IP certificate; server_name is unsupported");
-        }
-    }
     if (driver != db_driver::mariadb && driver != db_driver::postgresql) {
         throw std::invalid_argument("database driver must be selected");
+    }
+    if (config.statement_policy_ != db_statement_policy::cached && config.statement_policy_ != db_statement_policy::unnamed_one_shot) {
+        throw std::invalid_argument("database statement policy is invalid");
     }
 #ifndef RUVIA_ENABLE_MARIADB
     if (driver == db_driver::mariadb) {
@@ -85,7 +75,7 @@ inline void validate_db_config(const db_config& config) {
         }
     }
     detail::ensure_non_zero_port(configured_db_port(config), "database port must not be zero");
-    detail::ensure_positive_size(config.pool_size_per_worker_, "database pool size must be greater than zero");
+    detail::ensure_positive_size(config.pool_size_per_worker_.value(), "database pool size must be greater than zero");
     detail::ensure_positive_optional_durations("configured database timeouts must be greater than zero", config.connect_timeout_, config.read_timeout_, config.write_timeout_, config.command_timeout_, config.acquire_timeout_, config.transaction_timeout_);
 }
 
@@ -100,8 +90,7 @@ validated_db_config_view validated_db_config(const db_config&&) = delete;
 struct db_cache_config_storage final {
     template <typename config_type>
     db_cache_config_storage(const config_type& source_value) :
-        duration_(source_value.duration_),
-        always_enabled_(source_value.always_enabled_),
+        duration_(ceil_milliseconds(source_value.duration_.value())),
         ignore_errors_(source_value.ignore_errors_),
         key_prefix_(source_value.key_prefix_) {
         if (duration_.count() <= 0 || key_prefix_.empty()) {
@@ -109,7 +98,6 @@ struct db_cache_config_storage final {
         }
     }
     std::chrono::milliseconds duration_;
-    bool always_enabled_;
     bool ignore_errors_;
     std::string key_prefix_;
 };
@@ -141,6 +129,14 @@ struct db_config_storage final {
     // migrator's): a statement on a lost session then fails rather than run
     // on a new one that lacks the old one's session-scoped state.
     bool reconnect_{true};
+    db_statement_policy statement_policy_{db_statement_policy::cached};
+
+    [[nodiscard]] std::string_view tls_host() const noexcept {
+        if (tls_.server_name_.has_value() && !tls_.server_name_->empty()) {
+            return *tls_.server_name_;
+        }
+        return host_;
+    }
 
 private:
     struct validated_config_tag_type final {};
@@ -153,13 +149,14 @@ private:
         password_(source_value.password_),
         tls_(source_value.tls_),
         database_(source_value.database_),
-        pool_size_per_worker_(source_value.pool_size_per_worker_),
+        pool_size_per_worker_(source_value.pool_size_per_worker_.value()),
         connect_timeout_(source_value.connect_timeout_),
         read_timeout_(source_value.read_timeout_),
         write_timeout_(source_value.write_timeout_),
         command_timeout_(source_value.command_timeout_),
         acquire_timeout_(source_value.acquire_timeout_),
-        transaction_timeout_(source_value.transaction_timeout_) {}
+        transaction_timeout_(source_value.transaction_timeout_),
+        statement_policy_(source_value.statement_policy_) {}
 };
 
 struct db_query_cache_registration_storage final {

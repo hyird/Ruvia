@@ -188,6 +188,7 @@ TEST(RuviaHttpPublicApi, cors_preflight_merges_already_listed_vary_and_respects_
     const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{
         .allowed_origins_ = {"https://app.example.com"},
         .allowed_methods_ = {"Report"},
+        .reflect_request_headers_ = true,
     });
     const std::array fields{
         ruvia::http_header_view{"oRiGiN", "https://app.example.com"},
@@ -204,7 +205,7 @@ TEST(RuviaHttpPublicApi, cors_preflight_merges_already_listed_vary_and_respects_
 
     ruvia::http_response response;
     response.header("Vary", "Accept-Encoding, origin");
-    response.header("Vary", "access-control-request-method, access-control-request-headers", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("Vary", "access-control-request-method, access-control-request-headers", ruvia::http_response_header_mode::append);
     ASSERT_TRUE(policy.apply_response_headers(request, response));
     EXPECT_EQ(response.header("Access-Control-Allow-Methods"), "Report");
     EXPECT_EQ(response.header("Access-Control-Allow-Headers"), "x-report-format, x-timezone");
@@ -216,6 +217,7 @@ TEST(RuviaHttpPublicApi, cors_preflight_merges_already_listed_vary_and_respects_
 TEST(RuviaHttpPublicApi, cors_preflight_promotes_first_allow_without_overwriting_route_headers) {
     const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{
         .allowed_origins_ = {"https://app.example.com"},
+        .reflect_request_headers_ = true,
         .allow_credentials_ = true,
         .max_age_ = std::chrono::seconds{60},
     });
@@ -229,7 +231,7 @@ TEST(RuviaHttpPublicApi, cors_preflight_promotes_first_allow_without_overwriting
         SCOPED_TRACE(has_route_header);
         ruvia::http_response response;
         response.header("Allow", "GET, HEAD, POST, OPTIONS");
-        response.header("allow", "DELETE", {.mode_ = ruvia::http_response_header_mode::append});
+        response.header("allow", "DELETE", ruvia::http_response_header_mode::append);
         if (has_route_header) {
             response.header("access-control-allow-headers", "X-Route");
         }
@@ -266,7 +268,7 @@ TEST(RuviaHttpPublicApi, cors_preflight_raw_fields_reject_repeated_singletons) {
 }
 
 TEST(RuviaHttpPublicApi, cors_preflight_matches_the_exact_method_token) {
-    const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{.allowed_methods_ = {"Report"}});
+    const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{.allow_any_origin_ = true, .allowed_methods_ = {"Report"}});
     for (const std::string_view method : {"Report", "REPORT", "report"}) {
         SCOPED_TRACE(method);
         const std::array fields{
@@ -307,7 +309,8 @@ TEST(RuviaHttpPublicApi, cors_preflight_wildcard_supersedes_explicit_methods) {
 // Fetch forbids credentials with a wildcard origin, so a policy that would
 // answer any origin cannot also allow credentials.
 TEST(RuviaHttpPublicApi, cors_policy_rejects_credentials_with_any_origin) {
-    EXPECT_THROW((void)ruvia::http_cors_policy(ruvia::http_cors_policy_options{.allow_credentials_ = true}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_cors_policy(ruvia::http_cors_policy_options{}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_cors_policy(ruvia::http_cors_policy_options{.allow_any_origin_ = true, .allow_credentials_ = true}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::http_cors_policy(ruvia::http_cors_policy_options{.allowed_origins_ = {"*"}, .allow_credentials_ = true}), std::invalid_argument);
 
     const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{.allowed_origins_ = {"https://example.com"}, .allow_credentials_ = true});
@@ -354,4 +357,51 @@ TEST(RuviaHttpPublicApi, cors_policy_trims_origin_ows_normalizes_default_ports_a
     EXPECT_FALSE(same_origin_res.header("Access-Control-Allow-Origin").has_value());
     EXPECT_FALSE(same_origin_res.header("Access-Control-Allow-Credentials").has_value());
     EXPECT_FALSE(same_origin_res.header("Access-Control-Expose-Headers").has_value());
+}
+
+TEST(RuviaHttpPublicApi, cors_policy_enforces_explicit_any_origin_header_reflection_and_preflight_header_cap) {
+    EXPECT_THROW((void)ruvia::http_cors_policy(ruvia::http_cors_policy_options{.allowed_methods_ = {"GET"}, .max_age_ = std::chrono::seconds{60}}), std::invalid_argument);
+
+    const ruvia::http_cors_policy closed_headers_policy(ruvia::http_cors_policy_options{
+        .allow_any_origin_ = true,
+        .allowed_methods_ = {"POST"},
+    });
+    const std::array custom_header_fields{
+        ruvia::http_header_view{"Origin", "https://app.example.com"},
+        ruvia::http_header_view{"Access-Control-Request-Method", "POST"},
+        ruvia::http_header_view{"Access-Control-Request-Headers", "X-Custom"},
+    };
+    const auto custom_header_req = ruvia::make_http_request("OPTIONS", "/v1", custom_header_fields, {}).value();
+    EXPECT_FALSE(closed_headers_policy.evaluate_preflight(custom_header_req).accepted());
+
+    const ruvia::http_cors_policy reflect_policy(ruvia::http_cors_policy_options{
+        .allow_any_origin_ = true,
+        .allowed_methods_ = {"POST"},
+        .reflect_request_headers_ = true,
+    });
+    EXPECT_TRUE(reflect_policy.evaluate_preflight(custom_header_req).accepted());
+
+    std::string at_cap_headers;
+    for (std::size_t i = 0; i < ruvia::max_http_header_fields; ++i) {
+        if (i != 0) {
+            at_cap_headers.append(", ");
+        }
+        at_cap_headers.append("x-h").append(std::to_string(i));
+    }
+    const std::array at_cap_fields{
+        ruvia::http_header_view{"Origin", "https://app.example.com"},
+        ruvia::http_header_view{"Access-Control-Request-Method", "POST"},
+        ruvia::http_header_view{"Access-Control-Request-Headers", at_cap_headers},
+    };
+    const auto at_cap_req = ruvia::make_http_request("OPTIONS", "/v1", at_cap_fields, {}).value();
+    EXPECT_TRUE(reflect_policy.evaluate_preflight(at_cap_req).accepted());
+
+    std::string over_cap_headers = at_cap_headers + ", x-overflow";
+    const std::array over_cap_fields{
+        ruvia::http_header_view{"Origin", "https://app.example.com"},
+        ruvia::http_header_view{"Access-Control-Request-Method", "POST"},
+        ruvia::http_header_view{"Access-Control-Request-Headers", over_cap_headers},
+    };
+    const auto over_cap_req = ruvia::make_http_request("OPTIONS", "/v1", over_cap_fields, {}).value();
+    EXPECT_FALSE(reflect_policy.evaluate_preflight(over_cap_req).accepted());
 }

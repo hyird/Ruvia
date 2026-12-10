@@ -40,7 +40,9 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
+#ifdef RUVIA_ENABLE_DATABASE
 #include "ruvia/db_executor.h"
+#endif
 #include "ruvia/event_loop.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_orm.h"
@@ -424,6 +426,11 @@ private:
             std::vector<unsigned char> startup(size - 4);
             co_await asio::async_read(socket, asio::buffer(startup), asio::use_awaitable);
             const auto code = integer(startup.data());
+            if (code == 80877102) {
+                std::error_code ignored;
+                socket.close(ignored);
+                co_return;
+            }
             if (code == 80877103 || code == 80877104) {
                 const char no = 'N';
                 co_await asio::async_write(socket, asio::buffer(&no, 1), asio::use_awaitable);
@@ -794,6 +801,24 @@ private:
         co_await asio::async_write(socket, asio::buffer(bytes), asio::use_awaitable);
     }
 
+    static asio::awaitable<std::optional<std::string>> read_maria_startup_query(asio::ip::tcp::socket& socket) {
+        std::array<unsigned char, 4> setup_header{};
+        co_await asio::async_read(socket, asio::buffer(setup_header), asio::use_awaitable);
+        const auto setup_size = std::size_t{setup_header[0]} | (std::size_t{setup_header[1]} << 8) | (std::size_t{setup_header[2]} << 16);
+        if (setup_size == 0 || setup_size > 65536) {
+            throw std::runtime_error("invalid MariaDB startup query length");
+        }
+        std::string setup(setup_size, '\0');
+        co_await asio::async_read(socket, asio::buffer(setup), asio::use_awaitable);
+        // mysql_close() may send COM_QUIT when startup was cancelled before
+        // the deferred authentication reply. That is a normal disconnect.
+        if (setup == "\x01") {
+            socket.close();
+            co_return std::nullopt;
+        }
+        co_return setup;
+    }
+
     asio::awaitable<void> maria_startup(asio::ip::tcp::socket& socket) {
         // Protocol 10 greeting, protocol-41 secure connection and native auth.
         std::string greeting(1, '\x0a');
@@ -825,23 +850,25 @@ private:
             co_return;
         }
         co_await maria_packet(socket, std::string_view("\0\0\0\x02\0\0\0", 7), static_cast<unsigned char>(header[3] + 1));
+        const auto timezone_setup = co_await read_maria_startup_query(socket);
+        if (!timezone_setup) {
+            co_return;
+        }
+        if (*timezone_setup != "\x03SET time_zone = '+00:00'") {
+            throw std::runtime_error("MariaDB client did not set session time_zone to UTC");
+        }
+        co_await maria_packet(socket, maria_ok(0, 0, 2, {}), 1);
         if (!maria_session_tracking_) {
             co_return;
         }
         // The client turns on tracking of the variables its statements depend
         // on, by name, before anything else; the peer reports the change as
         // the server does.
-        std::array<unsigned char, 4> setup_header{};
-        co_await asio::async_read(socket, asio::buffer(setup_header), asio::use_awaitable);
-        const auto setup_size = std::size_t{setup_header[0]} | (std::size_t{setup_header[1]} << 8) | (std::size_t{setup_header[2]} << 16);
-        std::string setup(setup_size, '\0');
-        co_await asio::async_read(socket, asio::buffer(setup), asio::use_awaitable);
-        // mysql_close() may send COM_QUIT when startup was cancelled before
-        // the deferred authentication reply. That is a normal disconnect.
-        if (setup == "\x01") {
-            socket.close();
+        const auto tracking_setup = co_await read_maria_startup_query(socket);
+        if (!tracking_setup) {
             co_return;
         }
+        const auto& setup = *tracking_setup;
         constexpr std::string_view setup_start = "\x03SET SESSION session_track_system_variables = '";
         constexpr std::string_view setup_end = "', session_track_schema = ON";
         if (!setup.starts_with(setup_start) || !setup.ends_with(setup_end) || setup.find("sql_mode,") == std::string::npos || setup.find('*') != std::string::npos) {
@@ -1036,6 +1063,49 @@ private:
                 case 0x01:
                     logged.append(std::string("t:") + std::to_string(maria_integer(payload, offset++, 1)).c_str());
                     break;
+                case 0x0a:
+                case 0x0c: {
+                    const auto len = static_cast<std::size_t>(maria_integer(payload, offset++, 1));
+                    if (len != 0 && len != 4 && len != 7 && len != 11) {
+                        throw std::runtime_error("unexpected MariaDB temporal length");
+                    }
+                    if (offset + len > payload.size()) {
+                        throw std::runtime_error("truncated MariaDB temporal value");
+                    }
+                    const auto append_padded = [&](std::uint64_t value, std::size_t width) {
+                        std::array<char, 16> digits{};
+                        const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(), value);
+                        const auto count = static_cast<std::size_t>(converted.ptr - digits.data());
+                        if (count < width) {
+                            logged.append(width - count, '0');
+                        }
+                        logged.append(digits.data(), count);
+                    };
+                    logged.append("dt:");
+                    if (len == 0) {
+                        logged.append("0000-00-00");
+                    } else {
+                        append_padded(maria_integer(payload, offset, 2), 4);
+                        logged.push_back('-');
+                        append_padded(maria_integer(payload, offset + 2, 1), 2);
+                        logged.push_back('-');
+                        append_padded(maria_integer(payload, offset + 3, 1), 2);
+                        if (len >= 7) {
+                            logged.push_back('T');
+                            append_padded(maria_integer(payload, offset + 4, 1), 2);
+                            logged.push_back(':');
+                            append_padded(maria_integer(payload, offset + 5, 1), 2);
+                            logged.push_back(':');
+                            append_padded(maria_integer(payload, offset + 6, 1), 2);
+                            if (len == 11) {
+                                logged.push_back('.');
+                                append_padded(maria_integer(payload, offset + 7, 4), 6);
+                            }
+                        }
+                    }
+                    offset += len;
+                    break;
+                }
                 default: {
                     auto length = maria_integer(payload, offset++, 1);
                     if (length == 0xfc) {
@@ -1059,7 +1129,7 @@ private:
         }
         column.push_back('\x0c');
         // utf8mb4 for text, binary otherwise.
-        column.append(definition.type_ >= 0xf5 ? std::string_view("\x2d\0", 2) : std::string_view("\x3f\0", 2));
+        column.append((definition.type_ >= 0xf5 && (definition.flags_ & 128) == 0) ? std::string_view("\x2d\0", 2) : std::string_view("\x3f\0", 2));
         for (int shift = 0; shift < 32; shift += 8) {
             column.push_back(static_cast<char>((definition.length_ >> shift) & 255));
         }
@@ -1521,7 +1591,7 @@ inline void drive_backend_client(event_loop_attachment& attachment, client_type&
 #ifdef RUVIA_ENABLE_DATABASE
 template <typename callback_type>
 inline void with_connected_db_client(event_loop_attachment& attachment, db_config config, backend_startup_peer::after_startup behavior, callback_type&& callback) {
-    backend_startup_peer peer(config.driver_ == db_driver::postgresql ? backend_startup_peer::protocol::postgresql : backend_startup_peer::protocol::mariadb, false, behavior, {}, config.pool_size_per_worker_);
+    backend_startup_peer peer(config.driver_ == db_driver::postgresql ? backend_startup_peer::protocol::postgresql : backend_startup_peer::protocol::mariadb, false, behavior, {}, config.pool_size_per_worker_.value());
     config.host_ = "127.0.0.1";
     config.port_ = peer.port();
     config.username_ = "test";
@@ -1574,13 +1644,16 @@ struct outcome final {
 
 inline void record_failure(const ruvia::db_error& error, outcome& result) {
     result.error_ = error.code();
-    result.sql_state_ = error.sql_state().value_or("");
+    result.sql_state_ = std::string(error.sqlstate().value_or(""));
 }
 
 inline ruvia::task<void> query(ruvia::db_executor executor, std::string_view sql, outcome& result) {
     try {
         const ruvia::db_rows rows = co_await executor.query(sql);
-        result.value_ = std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
+        const auto field = rows.front().find("v");
+        if (field.status_ == ruvia::unique_lookup_status::found) {
+            result.value_ = std::string(field.value_.as<std::string_view>().value_or(""));
+        }
     } catch (const ruvia::db_error& error) {
         record_failure(error, result);
     } catch (const std::invalid_argument&) {
@@ -1591,7 +1664,10 @@ inline ruvia::task<void> query(ruvia::db_executor executor, std::string_view sql
 inline ruvia::task<void> query_id(ruvia::db_executor executor, std::string_view sql, std::int64_t id, outcome& result) {
     try {
         const ruvia::db_rows rows = co_await executor.query(sql, id);
-        result.value_ = std::string(rows.front().find("v").value_->as<std::string_view>().value_or(""));
+        const auto field = rows.front().find("v");
+        if (field.status_ == ruvia::unique_lookup_status::found) {
+            result.value_ = std::string(field.value_.as<std::string_view>().value_or(""));
+        }
     } catch (const ruvia::db_error& error) {
         record_failure(error, result);
     }
@@ -1609,10 +1685,13 @@ inline ruvia::task<void> execute(ruvia::db_executor executor, std::string_view s
     }
 }
 
+inline ruvia::task<void> commit_empty_transaction(ruvia::db_transaction& transaction) {
+    co_await transaction.commit();
+}
+
 inline ruvia::task<void> begin_and_commit(ruvia::db_executor executor, outcome& result) {
     try {
-        auto transaction = co_await executor.begin_transaction();
-        co_await transaction.commit();
+        co_await executor.in_transaction(commit_empty_transaction);
         result.value_ = "committed";
     } catch (const ruvia::db_error& error) {
         record_failure(error, result);

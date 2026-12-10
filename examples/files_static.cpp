@@ -83,7 +83,7 @@ int main() {
         // .refresh_interval_ = std::chrono::milliseconds(500),
         // .precompress_gzip_ refresh-builds gzip variants for changed text assets.
         // Configure resident files through .static_options_.resident_max_bytes_
-        // and .static_options_.resident_budget_bytes_; zero disables them.
+        // and .static_options_.resident_budget_bytes_; std::nullopt disables them.
         // The application blocking pool is enabled by default; file opens and
         // reads run on it.
 

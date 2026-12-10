@@ -10,12 +10,9 @@
 #include <thread>
 #include <vector>
 
-#if defined(_WIN32)
-#include <coroutine>
-#endif
-
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 
 namespace asio {
@@ -46,7 +43,7 @@ enum class worker_io_policy : std::uint8_t {
 
 struct worker_runtime_options final {
     std::size_t queue_capacity_{4096};
-    worker_io_policy io_policy_{worker_io_policy::synchronized};
+    worker_io_policy io_policy_{worker_io_policy::single_owner};
     // Borrowed pool for run_blocking() on this worker; it must outlive the
     // runtime. Null leaves the worker without one.
     blocking_pool* blocking_pool_{nullptr};
@@ -63,16 +60,17 @@ struct worker_runtime_hooks final {
     // Runs on the owner after dispatcher admission and shutdown notifications
     // close. A custom policy must eventually call finalize(), after its external
     // producers are quiescent. Without a policy, stopping finalizes immediately.
-    move_only_function<void()> stop_admission_{};
+    move_only_function<void() noexcept> stop_admission_{};
     // Owner thread, once, when finalization releases the work guard. Retires
     // domain resources; pending I/O and continuations still drain afterwards.
     // During finalization, its target's move and destruction may reenter finalize().
-    move_only_function<void()> finalize_{};
+    move_only_function<void() noexcept> finalize_{};
     // Runs once, for the first failure only, on the thread that reported it:
     // the owner for escaped failures, the caller for fail().
-    move_only_function<void(std::exception_ptr)> failure_{};
-    // Terminal owner-thread cleanup, after I/O and completion handlers drain.
-    move_only_function<void()> shutdown_{};
+    move_only_function<void(std::exception_ptr) noexcept> failure_{};
+    // Terminal cleanup on the owner thread, after I/O and accepted
+    // completions drain and the worker endpoint detaches. No new work.
+    move_only_function<void() noexcept> shutdown_{};
 };
 
 // The unique owner of a worker's thread, io_context, dispatcher, and generic
@@ -130,39 +128,12 @@ public:
     // from its owner, a stop notification, or the stack holding an unfinished
     // admission for this worker throws logic_error instead of waiting on itself.
     void join();
-#if defined(_WIN32)
-    class thread_join_operation final {
-    public:
-        thread_join_operation(const thread_join_operation&) = delete;
-        thread_join_operation& operator=(const thread_join_operation&) = delete;
-        void operator&() const = delete;
-        ~thread_join_operation();
-        [[nodiscard]] bool await_ready();
-        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) noexcept;
-        [[nodiscard]] std::uintptr_t await_resume();
-
-    private:
-        thread_join_operation(worker_runtime& owner, worker_ref caller) noexcept;
-        worker_runtime* owner_;
-        worker_ref caller_;
-        thread_join_operation* next_{};
-        std::coroutine_handle<> continuation_{};
-        bool started_{};
-        bool suspended_{};
-        friend class worker_runtime;
-        friend class impl_type;
-    };
-    // Await on caller: requests stop and joins any external stop dispatch
-    // without blocking its event loop. Launches a cold owner's drain thread
-    // if needed, then returns an owned SYNCHRONIZE HANDLE as uintptr_t.
-    // Wait asynchronously for that HANDLE, close it, and call join() to reap
-    // the exited thread. Zero means already joined. Runtime must outlive the
-    // operation; concurrent join() is not permitted.
-    // Like join(), rejects the owner, its shutdown notifications, or a
-    // caller still holding an unfinished admission for this runtime.
-    [[nodiscard]] thread_join_operation prepare_thread_join(worker_ref caller) & noexcept RUVIA_LIFETIMEBOUND;
-    thread_join_operation prepare_thread_join(worker_ref) && = delete;
-#endif
+    // Requests stop, drains a cold runtime on an owner thread if needed, waits
+    // asynchronously for the owner run to complete, and joins the owner thread
+    // before resuming on caller. Rejects non-caller threads and join-dependency
+    // violations with std::logic_error without blocking caller's event loop.
+    [[nodiscard]] task<void> async_join(const worker_ref& caller) & RUVIA_LIFETIMEBOUND;
+    task<void> async_join(const worker_ref&) && = delete;
     // Takes reporting ownership of the first failure, if any: destruction no
     // longer reports a failure observed here. Later calls return the same failure.
     [[nodiscard]] std::exception_ptr observe_failure() noexcept;
@@ -191,7 +162,7 @@ private:
     // admission the gate deferred.
     void finish_loop_stop_admission() noexcept;
 
-    std::unique_ptr<impl_type> impl_;
+    std::shared_ptr<impl_type> impl_;
 };
 
 // Sequences a set of worker_runtime owners through one lifecycle:
@@ -219,7 +190,7 @@ public:
 
     // Cold setup before start() or stop. Each member belongs to one group and
     // may be added once.
-    void add(worker_runtime& member);
+    void add(worker_runtime& member RUVIA_LIFETIME_CAPTURE_BY_THIS);
     // Launches every member without waiting for readiness; a thread creation
     // failure stops and joins the group before rethrowing.
     void launch();

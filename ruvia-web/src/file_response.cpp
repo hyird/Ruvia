@@ -14,6 +14,8 @@
 #include <utility>
 #include <variant>
 
+#include <tl/expected.hpp>
+
 #include "connection_lifecycle.h"
 #include "context_access.h"
 #include "response_coding_policy.h"
@@ -44,9 +46,9 @@ namespace {
 // native form: a borrowed std::filesystem::path's native string as is, text
 // terminated and, on Windows, widened. Reject empty paths, embedded NULs and
 // malformed UTF-8 in the text form.
-[[nodiscard]] bool assign_native_file_path(borrowed_file_path path, http_native_path_string_type& output) {
+[[nodiscard]] bool assign_native_file_path(borrowed_file_path path, http_native_path_string& output) {
     if (const auto native = path.native(); !native.empty()) {
-        if (native.find(http_native_path_char_type{}) != http_native_path_view_type::npos) {
+        if (native.find(http_native_path_char{}) != http_native_path_view::npos) {
             return false;
         }
         output.assign(native);
@@ -92,8 +94,12 @@ namespace {
 
 inline constexpr std::size_t file_response_header_reserve = 7;
 
-[[nodiscard]] http_error static_file_changed_error() {
-    return http_error({.status_ = ruvia::http_status::internal_server_error, .code_ = "static_file_changed", .message_ = "static file changed since its index was built"});
+[[nodiscard]] constexpr http_error_view static_file_changed_error() noexcept {
+    return {.status_ = ruvia::http_status::internal_server_error, .code_ = "static_file_changed", .message_ = "static file changed since its index was built"};
+}
+
+[[nodiscard]] constexpr http_error_view invalid_static_file_path_error() noexcept {
+    return {.status_ = ruvia::http_status::forbidden, .code_ = "invalid_path", .message_ = "invalid static file path"};
 }
 
 // context::file's open, run on the blocking pool. The path travels with it in
@@ -101,7 +107,7 @@ inline constexpr std::size_t file_response_header_reserve = 7;
 // thread -- and comes back with the opened file, so the response is framed
 // from the same copy.
 struct opened_file_path final {
-    http_native_path_string_type path_;
+    http_native_path_string path_;
     detail::opened_response_file file_{};
     std::error_code error_{};
 };
@@ -116,16 +122,16 @@ template <typename open_type>
     return run_blocking(context_value.worker(), std::move(open), {.timeout_ = detail::context_access::services(context_value).file_io_timeout(), .stop_token_ = context_value.stop_token()});
 }
 
-// The open's value. An open that never completed is answered as a file body
-// read that did not complete: 503 file_read_unavailable, after a real fault
-// (no blocking pool, a stalled open) went to the connection failure outlet.
-// The callable's own exception is rethrown unchanged.
+// The open's value, or a typed error info when the open could not complete
+// after logging a real fault (missing blocking pool, stalled open) to the
+// connection failure outlet. Callable exceptions rethrow unchanged.
 template <typename value_type>
-[[nodiscard]] value_type take_file_open(context& context_value, blocking_result<value_type>&& result) {
+[[nodiscard]] tl::expected<value_type, http_error_view> take_file_open(context& context_value, blocking_result<value_type>&& result) {
     if (!result.completed() && !result.failed()) {
         const auto failure = detail::response_file_failure::read_not_completed(result.status());
         detail::context_access::services(context_value).connection_failure().invoke(detail::context_access::services(context_value).remote_address(), failure.fault());
-        std::rethrow_exception(failure.response_error());
+        const auto err = failure.response_error();
+        return tl::unexpected(http_error_view{.status_ = err.status(), .code_ = err.code(), .message_ = err.message()});
     }
     return std::move(result).take_value();
 }
@@ -133,7 +139,7 @@ template <typename value_type>
 // The validated handle travels with the path. An indexed path is copied only
 // when a file body is published; a direct open has already paid for ownership.
 class file_response_path final {
-    using native_path_type = std::variant<http_native_path_view_type, http_native_path_string_type>;
+    using native_path_type = std::variant<http_native_path_view, http_native_path_string>;
 
 public:
     file_response_path(native_path_type path, http_response_file_identity identity, http_response_file_descriptor opened) :
@@ -146,7 +152,7 @@ public:
     }
 
     void set_body(http_response& response, std::uint64_t size, std::uint64_t offset, std::uint64_t length) {
-        response.file_body(take_path(), size, offset, length, identity_, std::move(opened_));
+        response.file_body(take_path(), http_file_slice{.size_ = size, .offset_ = offset, .length_ = length}, identity_, std::move(opened_));
     }
 
     void set_multipart_body(http_response& response, std::uint64_t size, http_multipart_byte_range_plan&& plan) {
@@ -154,11 +160,11 @@ public:
     }
 
 private:
-    [[nodiscard]] http_native_path_string_type take_path() {
-        if (auto* owned = std::get_if<http_native_path_string_type>(&path_)) {
+    [[nodiscard]] http_native_path_string take_path() {
+        if (auto* owned = std::get_if<http_native_path_string>(&path_)) {
             return std::move(*owned);
         }
-        return http_native_path_string_type(std::get<http_native_path_view_type>(path_));
+        return http_native_path_string(std::get<http_native_path_view>(path_));
     }
 
     native_path_type path_;
@@ -488,11 +494,11 @@ void apply_file_response_state(const http_response& head, const file_response_so
 
 // Builds the response `planned` selected. An indexed file behind a response
 // that sends none of its bytes was already checked by its open.
-[[nodiscard]] http_response make_file_response(const http_response& head, const file_response_source& source_value, file_response_body_source& body, const file_response_plan& planned) {
+[[nodiscard]] tl::expected<http_response, http_error_view> make_file_response(const http_response& head, const file_response_source& source_value, file_response_body_source& body, const file_response_plan& planned) {
     const auto& validators = planned.validators();
     const auto& plan = planned.representation();
     if (plan.precondition_failed()) {
-        throw http_error({.status_ = plan.status(), .code_ = "precondition_failed", .message_ = "file precondition failed"});
+        return tl::unexpected(http_error_view{.status_ = plan.status(), .code_ = "precondition_failed", .message_ = "file precondition failed"});
     }
     if (plan.not_modified()) {
         return make_not_modified_response(head, source_value, validators, plan.status());
@@ -512,22 +518,22 @@ void apply_file_response_state(const http_response& head, const file_response_so
         add_file_headers(response, source_value, validators, partial_file_header_set(plan));
         body.set_body(response, source_value.size_, range->offset_, range->length_);
         apply_file_response_state(head, source_value, response, plan.status());
-        response.content_range(range->offset_, range->length_, source_value.size_);
+        response.content_range(http_content_range_spec{.offset_ = range->offset_, .length_ = range->length_, .total_ = source_value.size_});
         return response;
     }
     return make_full_file_response(head, source_value, body, validators, plan.status());
 }
 
-[[nodiscard]] http_error file_not_found_error() {
-    return http_error({.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "file not found"});
+[[nodiscard]] constexpr http_error_view file_not_found_error() noexcept {
+    return {.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "file not found"};
 }
 
 // context::file once its inputs are owned: `native_path` in the process
 // resource, since it travels to the pool thread, and `content_type` in the
 // request pool. An empty `content_type` selects the type guessed from the
 // path. `head` carries the caller's response_options.
-[[nodiscard]] task<http_response> serve_file(context& context_value, http_native_path_string_type native_path, std::string content_type, http_response head) {
-    const auto content_type_value = content_type.empty() ? detail::guess_static_file_content_type_from_path_view(http_native_path_view_type(native_path)) : std::string_view(content_type);
+[[nodiscard]] task<http_response> serve_file(context& context_value, http_native_path_string native_path, std::string content_type, http_response head) {
+    const auto content_type_value = content_type.empty() ? detail::guess_static_file_content_type_from_path_view(http_native_path_view(native_path)) : std::string_view(content_type);
     // Open once, on the blocking pool: the response is framed from this
     // handle's metadata, and the body comes from the same handle, so no path
     // is resolved twice.
@@ -536,10 +542,13 @@ void apply_file_response_state(const http_response& head, const file_response_so
         result.file_ = detail::open_response_file(result.path_.c_str(), result.error_);
         return result;
     }));
-    if (opened.error_) {
-        throw file_not_found_error();
+    if (!opened) {
+        co_return co_await detail::context_access::make_error_response(context_value, opened.error());
     }
-    const auto& snapshot = opened.file_.snapshot_;
+    if (opened->error_) {
+        co_return co_await detail::context_access::make_error_response(context_value, file_not_found_error());
+    }
+    const auto& snapshot = opened->file_.snapshot_;
     const file_response_source source_value{
         .size_ = snapshot.size_,
         .modified_token_ = snapshot.modified_token_,
@@ -555,15 +564,18 @@ void apply_file_response_state(const http_response& head, const file_response_so
         .negotiates_encoding_ = false,
     };
     const file_response_plan planned(context_value, source_value, head);
-    auto body = file_response_body_source::file(file_response_path(std::move(opened.path_), snapshot.identity_, std::move(opened.file_.descriptor_)));
-    co_return make_file_response(head, source_value, body, planned);
+    auto body = file_response_body_source::file(file_response_path(std::move(opened->path_), snapshot.identity_, std::move(opened->file_.descriptor_)));
+    auto built = make_file_response(head, source_value, body, planned);
+    if (!built) {
+        co_return co_await detail::context_access::make_error_response(context_value, built.error());
+    }
+    co_return std::move(*built);
 }
 
-// static_file once its representation is selected. `served` and `base_entry`
-// view `root`'s snapshot, which the caller keeps alive until this completes;
-// `content_type` is owned in the request pool, and an empty one selects the
-// base entry's type. `head` carries the caller's response_options.
-[[nodiscard]] task<http_response> serve_static_file(context& context_value, const static_root& root, detail::static_file_representation served, detail::static_root_entry_view base_entry, std::string content_type, http_response head) {
+// static_file once its representation is selected. `state_owner` pins the
+// immutable snapshot so moving or destroying the caller's `static_root` after
+// creating the cold task cannot dangle `served` or `base_entry`.
+[[nodiscard]] task<http_response> serve_static_file(context& context_value, std::shared_ptr<const detail::static_root_state> state_owner, detail::static_file_representation served, detail::static_root_entry_view base_entry, std::string content_type, http_response head) {
     const auto& served_entry = served.entry();
     const auto* const memory_variant = served.memory_variant();
     // A document-root snapshot keeps small files' bytes; they describe exactly
@@ -593,15 +605,23 @@ void apply_file_response_state(const http_response& head, const file_response_so
     // of its bytes checks the opened handle against the index there too.
     http_response_file_descriptor opened;
     if (file_backed) {
-        opened = take_file_open(context_value, co_await run_file_open(context_value, detail::static_root_access::entry_open(root, served_entry, !planned.sends_file_bytes())));
+        auto open_result = take_file_open(context_value, co_await run_file_open(context_value, detail::static_root_access::entry_open(*state_owner, served_entry, !planned.sends_file_bytes())));
+        if (!open_result) {
+            co_return co_await detail::context_access::make_error_response(context_value, open_result.error());
+        }
+        opened = std::move(*open_result);
         if (!opened) {
-            throw static_file_changed_error();
+            co_return co_await detail::context_access::make_error_response(context_value, static_file_changed_error());
         }
     }
     auto body = resident_bytes != nullptr
         ? file_response_body_source::bytes_value(*resident_bytes)
-        : file_response_body_source::file(file_response_path(http_native_path_view_type(served_entry.file_path()), served_entry.identity(), std::move(opened)));
-    co_return make_file_response(head, source_value, body, planned);
+        : file_response_body_source::file(file_response_path(http_native_path_view(served_entry.file_path()), served_entry.identity(), std::move(opened)));
+    auto built = make_file_response(head, source_value, body, planned);
+    if (!built) {
+        co_return co_await detail::context_access::make_error_response(context_value, built.error());
+    }
+    co_return std::move(*built);
 }
 
 }  // namespace
@@ -609,17 +629,20 @@ void apply_file_response_state(const http_response& head, const file_response_so
 // Not a coroutine: the options are owned before the task is returned, so a
 // stored task never reads the caller's path, content type or head.
 task<http_response> detail::context_access::file(context& context_value, file_response_options options, response_options head) {
-    http_native_path_string_type native_path;
+    http_native_path_string native_path;
     if (!assign_native_file_path(options.path_, native_path)) {
-        throw file_not_found_error();
+        return make_error_response(context_value, file_not_found_error(), head);
     }
     auto head_response = detail::make_response(head);
     return serve_file(context_value, std::move(native_path), std::string(options.content_type_.view()), std::move(head_response));
 }
 
-// Not a coroutine: the path is resolved and the content type and head owned
-// before the task is returned; only `root` stays borrowed.
+// Not a coroutine: the path is resolved, the immutable snapshot pinned, and the
+// content type and head owned before the task is returned.
 task<http_response> detail::context_access::static_file(context& context_value, const static_root& root, static_file_response_options options, response_options head) {
+    if (!root.valid()) {
+        throw std::logic_error("static_root is empty");
+    }
     // relative_path_ is a decoded file path -- a wildcard capture from
     // req().param("*") is passed as is -- so it is never percent-decoded here:
     // a second decode would turn "%252E%252E" into a ".." no route or path
@@ -630,10 +653,10 @@ task<http_response> detail::context_access::static_file(context& context_value, 
     auto relative = options.relative_path_.view();
     const auto resolved = detail::static_root_access::resolve(root, relative, relative_storage);
     if (resolved.status_ == detail::static_root_lookup_status::invalid_path || resolved.status_ == detail::static_root_lookup_status::no_directory_index) {
-        detail::throw_invalid_static_file_path();
+        return make_error_response(context_value, invalid_static_file_path_error(), head);
     }
     if (!resolved.entry_.has_value()) {
-        throw file_not_found_error();
+        return make_error_response(context_value, file_not_found_error(), head);
     }
     const bool allow_precompressed = options.negotiate_precompressed_.value_or(context_value.runtime_services().precompressed_static_files());
     const auto mode = allow_precompressed ? detail::static_file_selection_mode::precompressed : detail::static_file_selection_mode::identity_only;
@@ -641,6 +664,10 @@ task<http_response> detail::context_access::static_file(context& context_value, 
 }
 
 task<http_response> detail::context_access::static_file_resolved(context& context_value, const static_root& root, std::string_view relative, std::string_view content_type_value, detail::static_root_entry_view base_entry, detail::static_file_selection_mode mode, http_response head) {
+    auto state_owner = detail::static_root_access::state_owner(root);
+    if (!state_owner) {
+        throw std::logic_error("static_root is empty");
+    }
     // Serve a precompressed variant when the client accepts one; the bytes and
     // validators come from the variant, the Content-Type from the base entry.
     // Admission already folded Accept-Encoding; only a context created outside
@@ -655,9 +682,9 @@ task<http_response> detail::context_access::static_file_resolved(context& contex
         return detail::select_static_file_representation(root, relative, http_response_coding_selection_for(context_value.request_), base_entry);
     }();
     if (!served.has_value()) {
-        throw http_error(detail::http_not_acceptable_coding_error());
+        return make_error_response(context_value, detail::http_not_acceptable_coding_error());
     }
-    return serve_static_file(context_value, root, *served, base_entry, std::string(content_type_value), std::move(head));
+    return serve_static_file(context_value, std::move(state_owner), *served, base_entry, std::string(content_type_value), std::move(head));
 }
 
 }  // namespace ruvia

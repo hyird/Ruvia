@@ -253,10 +253,14 @@ template <typename duration_type>
     return std::chrono::floor<duration_type>(total_micros);
 }
 
+}  // namespace ruvia::detail
+
+namespace ruvia {
+
 template <typename t_type>
 concept text_scalar = std::is_same_v<t_type, std::remove_cv_t<t_type>> &&
     (std::is_same_v<t_type, bool> ||
-        is_model_integer<t_type> ||
+        standard_integer<t_type> ||
         std::is_floating_point_v<t_type> ||
         std::is_same_v<t_type, std::string> ||
         std::is_same_v<t_type, string> ||
@@ -264,9 +268,58 @@ concept text_scalar = std::is_same_v<t_type, std::remove_cv_t<t_type>> &&
         std::is_same_v<t_type, bytes> ||
         std::is_same_v<t_type, uuid> ||
         std::is_same_v<t_type, decimal> ||
-        is_civil_date<t_type> ||
-        is_chrono_timestamp<t_type> ||
-        is_ruvia_enum<t_type>);
+        std::is_same_v<t_type, civil_date> ||
+        std::is_same_v<t_type, utc_seconds> ||
+        std::is_same_v<t_type, utc_milliseconds> ||
+        std::is_same_v<t_type, utc_microseconds> ||
+        enum_model<t_type>);
+
+struct positive_size_policy final {
+    static constexpr std::size_t default_value = 1;
+    static constexpr bool implicit_conversion = true;
+    static constexpr const char* invalid_value_message = "configured size must be greater than zero";
+
+    template <std::integral integer_type>
+    [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
+        return std::cmp_greater(value, 0) && std::in_range<std::size_t>(value);
+    }
+};
+
+// Non-zero size for pool capacities, reply byte budgets, and nesting limits.
+class positive_size final : public checked_integer<positive_size, std::size_t, positive_size_policy> {
+public:
+    using checked_integer::checked_integer;
+};
+
+static_assert(std::is_trivially_copyable_v<positive_size>);
+static_assert(sizeof(positive_size) == sizeof(std::size_t));
+
+struct query_row_count_policy final {
+    static constexpr std::uint64_t default_value = 0;
+    static constexpr bool implicit_conversion = true;
+    static constexpr const char* invalid_value_message = "query row count must be in 0..9223372036854775807";
+
+    template <std::integral integer_type>
+    [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
+        return std::cmp_greater_equal(+value, 0) && std::in_range<std::int64_t>(+value);
+    }
+};
+
+// Non-negative row count or offset in SQL and RediSearch 64-bit signed range.
+// Checked before narrowing so negative integers cannot wrap into huge counts.
+class query_row_count final : public checked_integer<query_row_count, std::uint64_t, query_row_count_policy> {
+public:
+    using checked_integer::checked_integer;
+};
+
+static_assert(std::is_trivially_copyable_v<query_row_count>);
+static_assert(sizeof(query_row_count) == sizeof(std::uint64_t));
+
+}  // namespace ruvia
+
+namespace ruvia::detail {
+
+using ::ruvia::text_scalar;
 
 // The one text-to-scalar syntax shared by database results and Redis replies:
 // boolean tokens 1/t/true/TRUE and 0/f/false/FALSE, strict decimal integers
@@ -345,22 +398,36 @@ template <text_scalar t_type>
 
 // The one text-to-scalar conversion for database fields and Redis replies.
 template <text_scalar t_type>
-[[nodiscard]] t_type convert_text(std::string_view text) {
+[[nodiscard]] conversion_error make_text_scalar_conversion_error(text_scalar_parse_error error) {
+    if constexpr (std::is_same_v<t_type, bool>) {
+        return conversion_error(conversion_error::code_type::invalid_format, "text is not a boolean");
+    } else if constexpr (std::is_same_v<t_type, uuid>) {
+        return conversion_error(conversion_error::code_type::invalid_format, "text is not a valid UUID");
+    } else if constexpr (std::is_same_v<t_type, decimal>) {
+        return conversion_error(error == text_scalar_parse_error::out_of_range ? conversion_error::code_type::out_of_range : conversion_error::code_type::invalid_format, "text is not a valid decimal");
+    } else if constexpr (is_civil_date<t_type> || is_chrono_timestamp<t_type>) {
+        return conversion_error(conversion_error::code_type::invalid_format, "text is not a valid date or timestamp");
+    } else if constexpr (is_ruvia_enum<t_type>) {
+        return conversion_error(conversion_error::code_type::invalid_format, "text is not a valid enum value");
+    } else {
+        return conversion_error(error == text_scalar_parse_error::out_of_range ? conversion_error::code_type::out_of_range : conversion_error::code_type::invalid_format, "text is not a valid number");
+    }
+}
+
+template <text_scalar t_type>
+[[nodiscard]] tl::expected<t_type, conversion_error> try_convert_text(std::string_view text) {
     auto parsed = parse_text_scalar<t_type>(text);
     if (!parsed) {
-        if constexpr (std::is_same_v<t_type, bool>) {
-            throw conversion_error(conversion_error::code_type::invalid_format, "text is not a boolean");
-        } else if constexpr (std::is_same_v<t_type, uuid>) {
-            throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid UUID");
-        } else if constexpr (std::is_same_v<t_type, decimal>) {
-            throw conversion_error(parsed.error() == text_scalar_parse_error::out_of_range ? conversion_error::code_type::out_of_range : conversion_error::code_type::invalid_format, "text is not a valid decimal");
-        } else if constexpr (is_civil_date<t_type> || is_chrono_timestamp<t_type>) {
-            throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid date or timestamp");
-        } else if constexpr (is_ruvia_enum<t_type>) {
-            throw conversion_error(conversion_error::code_type::invalid_format, "text is not a valid enum value");
-        } else {
-            throw conversion_error(parsed.error() == text_scalar_parse_error::out_of_range ? conversion_error::code_type::out_of_range : conversion_error::code_type::invalid_format, "text is not a valid number");
-        }
+        return tl::unexpected(make_text_scalar_conversion_error<t_type>(parsed.error()));
+    }
+    return tl::expected<t_type, conversion_error>(tl::in_place, std::move(*parsed));
+}
+
+template <text_scalar t_type>
+[[nodiscard]] t_type convert_text(std::string_view text) {
+    auto parsed = try_convert_text<t_type>(text);
+    if (!parsed) {
+        throw parsed.error();
     }
     return std::move(*parsed);
 }
@@ -423,18 +490,29 @@ struct entity_value_slot final {
     entity_value_slot& operator=(const entity_value_slot&) = delete;
     entity_value_slot(entity_value_slot&& other) noexcept :
         state_(std::exchange(other.state_, state_type::unset)),
-        value_(std::move(other.value_)) {}
+        value_(std::move(other.value_)) {
+        other.value_.reset();
+    }
     entity_value_slot& operator=(entity_value_slot&& other) noexcept {
         if (this != &other) {
-            commit_entity_value(value_, std::move(other.value_));
+            if (other.state_ == state_type::value && other.value_.has_value()) {
+                if (value_.has_value()) {
+                    commit_entity_value(*value_, std::move(*other.value_));
+                } else {
+                    value_.emplace(std::move(*other.value_));
+                }
+            } else {
+                value_.reset();
+            }
+            other.value_.reset();
             state_ = std::exchange(other.state_, state_type::unset);
         }
         return *this;
     }
     [[nodiscard]] entity_value_slot clone() const {
         entity_value_slot copy;
-        if (state_ == state_type::value) {
-            copy.value_ = clone_entity_value(value_);
+        if (state_ == state_type::value && value_.has_value()) {
+            copy.value_.emplace(clone_entity_value(*value_));
         }
         copy.state_ = state_;
         return copy;
@@ -442,12 +520,11 @@ struct entity_value_slot final {
     static t_type make_value() noexcept(std::is_nothrow_default_constructible_v<t_type>) {
         return t_type{};
     }
-    void clear() noexcept(std::is_nothrow_default_constructible_v<t_type>) {
-        auto empty = make_value();
-        commit_entity_value(value_, std::move(empty));
+    void clear() noexcept {
+        value_.reset();
     }
     state_type state_{state_type::unset};
-    t_type value_{};
+    std::optional<t_type> value_{};
 };
 
 // Position of the descriptor named `name` in a descriptor tuple (entity
@@ -517,7 +594,7 @@ void assign_entity_value(t_type& out, v_type&& value) {
         }
     } else if constexpr (std::is_same_v<t_type, string>) {
         if constexpr (movable_rvalue && std::is_same_v<raw_v_type, string>) {
-            commit_entity_value(out, rebind_model_value(std::move(value)));
+            commit_entity_value(out, std::move(value));
         } else if constexpr (movable_rvalue && std::is_same_v<raw_v_type, std::string>) {
             commit_entity_value(out, string(std::move(value)));
         } else {
@@ -625,20 +702,14 @@ void assign_entity_value(t_type& out, v_type&& value) {
 namespace ruvia {
 
 // Owning three-state (unset / null / value) storage for entity column
-// descriptors. Each descriptor provides `name` (fixed_string) and
-// `value_type`; set_null additionally requires `options.nullable_`.
+// descriptors with field-level dirty tracking. Each descriptor provides `name`
+// (fixed_string) and `value_type`; set_null additionally requires `options.nullable_`.
 template <typename... columns>
 class entity_value_storage final {
     static_assert(detail::unique_entity_columns<columns...>(), "duplicate entity column name");
     using slots_type = std::tuple<detail::entity_value_slot<typename columns::value_type>...>;
-    template <fixed_string name>
-    auto& slot() noexcept {
-        return std::get<column_index<name>()>(slots_);
-    }
-    template <fixed_string name>
-    const auto& slot() const noexcept {
-        return std::get<column_index<name>()>(slots_);
-    }
+    static constexpr std::size_t column_count = sizeof...(columns);
+    static constexpr std::size_t dirty_word_count = (column_count + 63U) / 64U;
 
 public:
     using columns_type = std::tuple<columns...>;
@@ -652,63 +723,120 @@ public:
     static consteval std::string_view column_name() noexcept {
         return std::tuple_element_t<column_index<name>(), columns_type>::name.view();
     }
+    template <fixed_string name>
+    using column_value_type = typename std::tuple_element_t<column_index<name>(), std::tuple<columns...>>::value_type;
+    template <fixed_string name>
+    using field_value_type = column_value_type<name>;
+
+private:
+    template <fixed_string name>
+    auto& slot() noexcept {
+        return std::get<column_index<name>()>(slots_);
+    }
+    template <fixed_string name>
+    const auto& slot() const noexcept {
+        return std::get<column_index<name>()>(slots_);
+    }
+    template <std::size_t index>
+    void set_dirty_bit(bool dirty) noexcept {
+        if constexpr (dirty_word_count != 0) {
+            const auto word = index / 64U;
+            const auto mask = std::uint64_t{1} << (index % 64U);
+            if (dirty) {
+                dirty_[word] |= mask;
+            } else {
+                dirty_[word] &= ~mask;
+            }
+        }
+    }
+
+public:
     entity_value_storage() = default;
     entity_value_storage(const entity_value_storage&) = delete;
     entity_value_storage& operator=(const entity_value_storage&) = delete;
-    entity_value_storage(entity_value_storage&&) noexcept = default;
-    entity_value_storage& operator=(entity_value_storage&&) noexcept = default;
+    entity_value_storage(entity_value_storage&& other) noexcept :
+        slots_(std::move(other.slots_)),
+        dirty_(std::exchange(other.dirty_, {})) {}
+    entity_value_storage& operator=(entity_value_storage&& other) noexcept {
+        if (this != &other) {
+            slots_ = std::move(other.slots_);
+            dirty_ = std::exchange(other.dirty_, {});
+        }
+        return *this;
+    }
     [[nodiscard]] entity_value_storage clone() const {
         entity_value_storage copy;
         [&]<std::size_t... i>(std::index_sequence<i...>) {
             ((std::get<i>(copy.slots_) = std::get<i>(slots_).clone()), ...);
         }(std::make_index_sequence<sizeof...(columns)>{});
+        copy.dirty_ = dirty_;
         return copy;
     }
     template <fixed_string name>
-    [[nodiscard]] const auto& get() const& RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const column_value_type<name>& get() const& RUVIA_LIFETIMEBOUND {
         const auto& value = slot<name>();
-        if (value.state_ != decltype(value.state_)::value) {
-            throw std::logic_error("entity value is not set");
+        if (value.state_ == decltype(value.state_)::unset) {
+            throw std::logic_error("entity column is not loaded");
         }
-        return value.value_;
+        if (value.state_ == decltype(value.state_)::null || !value.value_.has_value()) {
+            throw std::logic_error("entity column is null");
+        }
+        return *value.value_;
     }
     template <fixed_string name>
-    const auto& get() const&& = delete;
+    const column_value_type<name>& get() const&& = delete;
     template <fixed_string name>
-    [[nodiscard]] auto take() && {
+    [[nodiscard]] column_value_type<name> take() && {
         auto& value = slot<name>();
-        if (value.state_ != decltype(value.state_)::value) {
-            throw std::logic_error("entity value is not set");
+        if (value.state_ == decltype(value.state_)::unset) {
+            throw std::logic_error("entity column is not loaded");
         }
-        auto taken = std::move(value.value_);
+        if (value.state_ == decltype(value.state_)::null || !value.value_.has_value()) {
+            throw std::logic_error("entity column is null");
+        }
+        auto taken = std::move(*value.value_);
         value.clear();
         value.state_ = decltype(value.state_)::unset;
+        set_dirty_bit<column_index<name>()>(false);
         return taken;
     }
     template <fixed_string name, typename value_type>
     void set(value_type&& value) {
         auto& target = slot<name>();
-        detail::assign_entity_value(target.value_, std::forward<value_type>(value));
+        if (target.value_.has_value()) {
+            detail::assign_entity_value(*target.value_, std::forward<value_type>(value));
+        } else {
+            auto owned = detail::entity_value_slot<column_value_type<name>>::make_value();
+            detail::assign_entity_value(owned, std::forward<value_type>(value));
+            target.value_.emplace(std::move(owned));
+        }
         target.state_ = decltype(target.state_)::value;
+        set_dirty_bit<column_index<name>()>(true);
     }
     template <fixed_string name>
-    void set_null() noexcept(noexcept(slot<name>().clear()))
+    void set_null() noexcept
         requires(std::tuple_element_t<column_index<name>(), columns_type>::options.nullable_)
     {
         auto& value = slot<name>();
         value.clear();
         value.state_ = decltype(value.state_)::null;
+        set_dirty_bit<column_index<name>()>(true);
     }
     template <fixed_string name>
-    void reset() noexcept(noexcept(slot<name>().clear())) {
+    void reset() noexcept {
         auto& value = slot<name>();
         value.clear();
         value.state_ = decltype(value.state_)::unset;
+        set_dirty_bit<column_index<name>()>(false);
     }
     template <fixed_string name>
     [[nodiscard]] bool is_set() const noexcept {
         const auto& value = slot<name>();
         return value.state_ != decltype(value.state_)::unset;
+    }
+    template <fixed_string name>
+    [[nodiscard]] bool is_loaded() const noexcept {
+        return is_set<name>();
     }
     template <fixed_string name>
     [[nodiscard]] bool is_null() const noexcept {
@@ -720,9 +848,44 @@ public:
         const auto& value = slot<name>();
         return value.state_ == decltype(value.state_)::value;
     }
+    [[nodiscard]] bool is_dirty() const noexcept {
+        for (const auto word : dirty_) {
+            if (word != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    template <fixed_string name>
+    [[nodiscard]] bool is_dirty() const noexcept {
+        constexpr auto index = column_index<name>();
+        if constexpr (dirty_word_count == 0) {
+            return false;
+        } else {
+            return (dirty_[index / 64U] & (std::uint64_t{1} << (index % 64U))) != 0;
+        }
+    }
+    [[nodiscard]] bool is_column_dirty(std::size_t index) const noexcept {
+        if (index >= column_count) {
+            return false;
+        }
+        return (dirty_[index / 64U] & (std::uint64_t{1} << (index % 64U))) != 0;
+    }
+    template <fixed_string name>
+    void mark_dirty() noexcept {
+        set_dirty_bit<column_index<name>()>(true);
+    }
+    void clear_dirty() noexcept {
+        dirty_.fill(0);
+    }
+    template <fixed_string name>
+    void clear_dirty() noexcept {
+        set_dirty_bit<column_index<name>()>(false);
+    }
 
 private:
     slots_type slots_;
+    std::array<std::uint64_t, dirty_word_count> dirty_{};
 };
 
 // Zero-overhead CRTP host shared by every entity kind (SQL entity, SQL
@@ -734,6 +897,8 @@ template <typename derived_type, typename storage_type>
 class entity_owner {
 public:
     using columns_type = typename storage_type::columns_type;
+    template <fixed_string name>
+    using field_value_type = typename storage_type::template field_value_type<name>;
 
     entity_owner() = default;
     entity_owner(const entity_owner&) = delete;
@@ -755,13 +920,13 @@ public:
         return storage_type::template column_name<name>();
     }
     template <fixed_string name>
-    [[nodiscard]] const auto& get() const& RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const field_value_type<name>& get() const& RUVIA_LIFETIMEBOUND {
         return storage_.template get<name>();
     }
     template <fixed_string name>
-    const auto& get() const&& = delete;
+    const field_value_type<name>& get() const&& = delete;
     template <fixed_string name>
-    [[nodiscard]] auto take() && {
+    [[nodiscard]] field_value_type<name> take() && {
         return std::move(storage_).template take<name>();
     }
     template <fixed_string name, typename value_type>
@@ -794,6 +959,10 @@ public:
         return storage_.template is_set<name>();
     }
     template <fixed_string name>
+    [[nodiscard]] bool is_loaded() const noexcept {
+        return storage_.template is_loaded<name>();
+    }
+    template <fixed_string name>
     [[nodiscard]] bool is_null() const noexcept {
         return storage_.template is_null<name>();
     }
@@ -801,6 +970,35 @@ public:
     [[nodiscard]] bool has_value() const noexcept {
         return storage_.template has_value<name>();
     }
+    [[nodiscard]] bool is_dirty() const noexcept {
+        return storage_.is_dirty();
+    }
+    template <fixed_string name>
+    [[nodiscard]] bool is_dirty() const noexcept {
+        return storage_.template is_dirty<name>();
+    }
+    [[nodiscard]] bool is_column_dirty(std::size_t index) const noexcept {
+        return storage_.is_column_dirty(index);
+    }
+    template <fixed_string name>
+    derived_type& mark_dirty() & noexcept RUVIA_LIFETIMEBOUND {
+        storage_.template mark_dirty<name>();
+        return static_cast<derived_type&>(*this);
+    }
+    template <fixed_string name>
+    derived_type& mark_dirty() && = delete;
+    derived_type& clear_dirty() & noexcept RUVIA_LIFETIMEBOUND {
+        storage_.clear_dirty();
+        return static_cast<derived_type&>(*this);
+    }
+    derived_type& clear_dirty() && = delete;
+    template <fixed_string name>
+    derived_type& clear_dirty() & noexcept RUVIA_LIFETIMEBOUND {
+        storage_.template clear_dirty<name>();
+        return static_cast<derived_type&>(*this);
+    }
+    template <fixed_string name>
+    derived_type& clear_dirty() && = delete;
 
 protected:
     [[nodiscard]] storage_type& storage() & noexcept {
@@ -818,28 +1016,7 @@ template <typename... columns>
 struct entity_storage_from_tuple<std::tuple<columns...>> {
     using type = entity_value_storage<columns...>;
 };
-
-struct query_row_count_policy final {
-    static constexpr std::uint64_t default_value = 0;
-    static constexpr bool implicit_conversion = true;
-    static constexpr const char* invalid_value_message = "query row count must be in 0..9223372036854775807";
-
-    template <std::integral integer_type>
-    [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        return std::cmp_greater_equal(+value, 0) && std::in_range<std::int64_t>(+value);
-    }
-};
 }  // namespace detail
-
-// Non-negative row count or offset in SQL and RediSearch 64-bit signed range.
-// Checked before narrowing so negative integers cannot wrap into huge counts.
-class query_row_count final : public checked_integer<query_row_count, std::uint64_t, detail::query_row_count_policy> {
-public:
-    using checked_integer::checked_integer;
-};
-
-static_assert(std::is_trivially_copyable_v<query_row_count>);
-static_assert(sizeof(query_row_count) == sizeof(std::uint64_t));
 
 // A move-only entity collection.
 template <typename entity_type>
@@ -1102,8 +1279,7 @@ template <any_entity entity_type>
     return output;
 }
 
-template <typename model_type, any_entity entity_type>
-    requires detail::is_model<model_type>
+template <ruvia_model model_type, any_entity entity_type>
 [[nodiscard]] model_type from_entity(const entity_type& source);
 
 namespace detail {
@@ -1151,13 +1327,13 @@ template <typename field_type, typename source_type>
         if (!parsed.has_value()) {
             throw conversion_error(conversion_error::code_type::invalid_format, "entity JSON field is not valid JSON");
         }
-        return std::move(parsed).take_value();
+        return std::move(*parsed);
     } else if constexpr (std::is_same_v<field_type, json_object> && (std::is_same_v<source_type, std::string> || std::is_same_v<source_type, string>)) {
         auto parsed = json_object::parse(std::string(std::string_view(value)));
         if (!parsed.has_value()) {
             throw conversion_error(conversion_error::code_type::invalid_format, "entity JSON field is not a valid JSON object");
         }
-        return std::move(parsed).take_value();
+        return std::move(*parsed);
     } else if constexpr (std::is_same_v<field_type, string>) {
         return string(std::string_view(value));
     } else if constexpr (std::is_same_v<field_type, bytes>) {
@@ -1190,8 +1366,7 @@ template <typename field_type, typename source_type>
 // - Explicit `null` model fields call `set_null()` (or throw std::invalid_argument if non-nullable).
 // - Present values convert and assign onto matching writable entity columns.
 // On any exception, `target` remains completely unchanged.
-template <writable_entity entity_type, typename model_type>
-    requires detail::is_model<model_type>
+template <writable_entity entity_type, ruvia_model model_type>
 void apply_model_patch(entity_type& target, const model_type& patch) {
     using columns_type = typename entity_type::columns_type;
     using staged_storage_type = typename detail::entity_storage_from_tuple<columns_type>::type;
@@ -1240,8 +1415,7 @@ void apply_model_patch(entity_type& target, const model_type& patch) {
 
 // Maps set columns (and loaded relations on db_entity) of `source` into a RUVIA_MODEL.
 // Unset columns/unloaded relations leave the corresponding model fields unset.
-template <typename model_type, any_entity entity_type>
-    requires detail::is_model<model_type>
+template <ruvia_model model_type, any_entity entity_type>
 [[nodiscard]] model_type from_entity(const entity_type& source) {
     model_type result{};
     visit_model_fields(result, [&](const auto& descriptor, auto& slot) {

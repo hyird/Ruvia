@@ -1,11 +1,15 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -20,6 +24,26 @@
 #include "ruvia/function_ref.h"
 
 namespace ruvia {
+
+namespace {
+
+[[nodiscard]] std::int64_t checked_scale_micros(std::int64_t count, std::int64_t factor) {
+    constexpr auto min_v = (std::numeric_limits<std::int64_t>::min)();
+    constexpr auto max_v = (std::numeric_limits<std::int64_t>::max)();
+    if (count > max_v / factor || count < min_v / factor) {
+        throw std::out_of_range("database timestamp value is out of range");
+    }
+    return count * factor;
+}
+
+[[nodiscard]] constexpr civil_date unpack_date(const detail::db_cell_slot& slot) noexcept {
+    const int year = static_cast<std::int32_t>(static_cast<std::uint32_t>(slot.primary_));
+    const unsigned month = (slot.secondary_ >> 8) & 0xFFU;
+    const unsigned day = slot.secondary_ & 0xFFU;
+    return civil_date{std::chrono::year{year}, std::chrono::month{month}, std::chrono::day{day}};
+}
+
+}  // namespace
 
 db_value::db_value(std::nullptr_t) noexcept :
     storage_(std::monostate{}) {}
@@ -42,85 +66,83 @@ db_value::db_value(std::in_place_type_t<std::string>, std::string value) noexcep
 db_value::db_value(std::in_place_type_t<ruvia::bytes>, ruvia::bytes value) noexcept :
     storage_(std::in_place_type<ruvia::bytes>, std::move(value)) {}
 
-db_value::db_value(const uuid& value) :
-    storage_(std::in_place_type<std::string>, value.to_string()) {}
+db_value::db_value(const uuid& value) noexcept :
+    storage_(std::in_place_type<uuid>, value) {}
 
-db_value::db_value(const decimal& value) :
-    storage_(std::in_place_type<std::string>) {
-    value.append_to(std::get<std::string>(storage_));
-}
+db_value::db_value(const decimal& value) noexcept :
+    storage_(std::in_place_type<decimal>, value) {}
 
-db_value::db_value(civil_date value) :
-    storage_(std::in_place_type<std::string>) {
-    detail::append_civil_date(std::get<std::string>(storage_), value);
-}
+db_value::db_value(civil_date value) noexcept :
+    storage_(std::in_place_type<civil_date>, value) {}
 
 db_value::db_value(utc_seconds value) :
-    storage_(std::in_place_type<utc_timestamp_text>) {
-    detail::append_rfc3339(std::get<utc_timestamp_text>(storage_).value_, value);
-}
+    storage_(std::in_place_type<utc_microseconds>, std::chrono::microseconds(checked_scale_micros(value.time_since_epoch().count(), 1'000'000LL))) {}
 
 db_value::db_value(utc_milliseconds value) :
-    storage_(std::in_place_type<utc_timestamp_text>) {
-    detail::append_rfc3339(std::get<utc_timestamp_text>(storage_).value_, value);
-}
+    storage_(std::in_place_type<utc_microseconds>, std::chrono::microseconds(checked_scale_micros(value.time_since_epoch().count(), 1'000LL))) {}
 
-db_value::db_value(utc_microseconds value) :
-    storage_(std::in_place_type<utc_timestamp_text>) {
-    detail::append_rfc3339(std::get<utc_timestamp_text>(storage_).value_, value);
-}
+db_value::db_value(utc_microseconds value) noexcept :
+    storage_(std::in_place_type<utc_microseconds>, value) {}
 
 db_value::db_value(const db_value& other) :
-    storage_(std::visit([](const auto& value) -> storage_type {
-        using value_type = std::remove_cvref_t<decltype(value)>;
-        if constexpr (std::is_same_v<value_type, std::string>) {
-            return storage_type(std::in_place_type<value_type>, value, value.get_allocator());
-        } else if constexpr (std::is_same_v<value_type, ruvia::bytes>) {
-            return storage_type(std::in_place_type<value_type>, value.clone());
-        } else {
-            return storage_type(std::in_place_type<value_type>, value);
-        }
-    }, other.storage_)) {}
+    storage_(std::visit(
+        [](const auto& value) -> storage_type {
+            using value_type = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<value_type, ruvia::bytes>) {
+                return storage_type(std::in_place_type<ruvia::bytes>, value.clone());
+            } else {
+                return storage_type(std::in_place_type<value_type>, value);
+            }
+        },
+        other.storage_)),
+    pg_contextual_(other.pg_contextual_) {}
 
 db_value::db_value(bool value) noexcept :
     storage_(std::in_place_type<bool>, value) {}
 
 db_value_type db_value::type() const noexcept {
-    return std::visit([](const auto& value) noexcept {
-        using value_type = std::remove_cvref_t<decltype(value)>;
+    return std::visit(
+        [](const auto& value) noexcept -> db_value_type {
+        using value_type = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<value_type, std::monostate>) {
             return db_value_type::null;
-        } else if constexpr (std::is_same_v<value_type, borrowed_text> || std::is_same_v<value_type, std::string> || std::is_same_v<value_type, utc_timestamp_text>) {
-            return db_value_type::string;
-        } else if constexpr (std::is_same_v<value_type, borrowed_bytes> || std::is_same_v<value_type, ruvia::bytes>) {
-            return db_value_type::bytes;
         } else if constexpr (std::is_same_v<value_type, std::int64_t>) {
             return db_value_type::signed_value;
         } else if constexpr (std::is_same_v<value_type, std::uint64_t>) {
             return db_value_type::unsigned_value;
         } else if constexpr (std::is_same_v<value_type, double>) {
             return db_value_type::double_;
-        } else {
+        } else if constexpr (std::is_same_v<value_type, bool>) {
             return db_value_type::bool_;
+        } else if constexpr (std::is_same_v<value_type, borrowed_bytes> || std::is_same_v<value_type, ruvia::bytes>) {
+            return db_value_type::bytes;
+        } else if constexpr (std::is_same_v<value_type, ::ruvia::civil_date>) {
+            return db_value_type::civil_date;
+        } else if constexpr (std::is_same_v<value_type, ::ruvia::utc_microseconds>) {
+            return db_value_type::utc_microseconds;
+        } else if constexpr (std::is_same_v<value_type, ::ruvia::uuid>) {
+            return db_value_type::uuid;
+        } else if constexpr (std::is_same_v<value_type, ::ruvia::decimal>) {
+            return db_value_type::decimal;
+        } else {
+            return db_value_type::string;
         }
-    }, storage_);
+    },
+        storage_);
 }
 
 std::string_view db_value::text() const& {
-    if (const auto* borrowed = std::get_if<borrowed_text>(&storage_)) {
-        return borrowed->view();
+    if (const auto* owned = std::get_if<std::string>(&storage_)) {
+        return *owned;
     }
-    if (const auto* timestamp = std::get_if<utc_timestamp_text>(&storage_)) {
-        return timestamp->value_;
-    }
-    return std::get<std::string>(storage_);
+    return std::get<borrowed_text>(storage_).view();
 }
 
 byte_view db_value::bytes() const& {
-    if (const auto* borrowed = std::get_if<borrowed_bytes>(&storage_)) {
-        return borrowed->view();
+    if (const auto* owned = std::get_if<ruvia::bytes>(&storage_)) {
+        return owned->view();
     }
-    return std::get<ruvia::bytes>(storage_).view();
+    return std::get<borrowed_bytes>(storage_).view();
 }
 
 std::int64_t db_value::signed_value() const {
@@ -139,259 +161,694 @@ bool db_value::bool_value() const {
     return std::get<bool>(storage_);
 }
 
-db_field::db_field() noexcept = default;
-
-db_field::db_field(std::nullptr_t) noexcept {}
-
-db_field::db_field(std::string_view value) :
-    storage_(std::in_place_type<std::string>, value) {}
-
-db_field::db_field(std::string&& value) noexcept :
-    storage_(std::in_place_type<std::string>, std::move(value)) {}
-
-db_field::db_field(ruvia::bytes&& value) noexcept :
-    storage_(std::in_place_type<ruvia::bytes>, std::move(value)) {}
-
-db_field::db_field(borrowed_tag_type, std::string_view value) noexcept :
-    storage_(std::in_place_type<borrowed_text>, value) {}
-
-db_field::db_field(signed_tag_type, std::int64_t value) noexcept :
-    storage_(std::in_place_type<signed_scalar_type>) {
-    auto& scalar = std::get<signed_scalar_type>(storage_);
-    scalar.value_ = value;
-    const auto converted = std::to_chars(scalar.text_.data(), scalar.text_.data() + scalar.text_.size(), value);
-    scalar.length_ = static_cast<std::uint8_t>(converted.ptr - scalar.text_.data());
+civil_date db_value::civil_date_value() const {
+    return std::get<::ruvia::civil_date>(storage_);
 }
 
-db_field::db_field(unsigned_tag_type, std::uint64_t value) noexcept :
-    storage_(std::in_place_type<unsigned_scalar_type>) {
-    auto& scalar = std::get<unsigned_scalar_type>(storage_);
-    scalar.value_ = value;
-    const auto converted = std::to_chars(scalar.text_.data(), scalar.text_.data() + scalar.text_.size(), value);
-    scalar.length_ = static_cast<std::uint8_t>(converted.ptr - scalar.text_.data());
+utc_microseconds db_value::utc_microseconds_value() const {
+    return std::get<::ruvia::utc_microseconds>(storage_);
 }
 
-db_field::db_field(double_tag_type, double value) noexcept :
-    storage_(std::in_place_type<double_scalar_type>) {
-    auto& scalar = std::get<double_scalar_type>(storage_);
-    scalar.value_ = value;
-    scalar.single_precision_ = false;
-    const auto converted = std::to_chars(scalar.text_.data(), scalar.text_.data() + scalar.text_.size(), value);
-    scalar.length_ = static_cast<std::uint8_t>(converted.ptr - scalar.text_.data());
+uuid db_value::uuid_value() const {
+    return std::get<::ruvia::uuid>(storage_);
 }
 
-db_field::db_field(float_tag_type, float value) noexcept :
-    storage_(std::in_place_type<double_scalar_type>) {
-    auto& scalar = std::get<double_scalar_type>(storage_);
-    scalar.value_ = static_cast<double>(value);
-    scalar.single_precision_ = true;
-    const auto converted = std::to_chars(scalar.text_.data(), scalar.text_.data() + scalar.text_.size(), value);
-    scalar.length_ = static_cast<std::uint8_t>(converted.ptr - scalar.text_.data());
+decimal db_value::decimal_value() const {
+    return std::get<::ruvia::decimal>(storage_);
 }
 
-db_field::db_field(bool_tag_type, bool value) noexcept :
-    storage_(std::in_place_type<bool>, value) {}
-
-db_field db_field::borrowed(std::string_view value) noexcept {
-    return db_field(borrowed_tag_type{}, value);
+const detail::db_cell_slot* db_field::slot_ptr() const noexcept {
+    if (storage_ == nullptr || row_index_ >= storage_->row_count_ || column_index_ >= storage_->column_names_.size()) {
+        return nullptr;
+    }
+    const auto cell_index = static_cast<std::size_t>(row_index_) * storage_->column_names_.size() + column_index_;
+    if (cell_index >= storage_->cells_.size()) {
+        return nullptr;
+    }
+    return &storage_->cells_[cell_index];
 }
 
-db_field::db_field(db_field&& other) noexcept :
-    storage_(std::move(other.storage_)) {
-    other.storage_.emplace<std::monostate>();
+bool db_field::is_null() const noexcept {
+    const auto* slot = slot_ptr();
+    return slot == nullptr || slot->kind_ == detail::db_cell_kind::null_value;
 }
-
-// NOLINTNEXTLINE(performance-noexcept-move-constructor)
-db_field& db_field::operator=(db_field&& other) noexcept = default;
 
 db_value_type db_field::type() const noexcept {
-    return std::visit([](const auto& current) noexcept {
-        using current_type = std::remove_cvref_t<decltype(current)>;
-        if constexpr (std::is_same_v<current_type, std::monostate>) {
+    const auto* slot = slot_ptr();
+    if (slot == nullptr) {
+        return db_value_type::null;
+    }
+    switch (slot->kind_) {
+        case detail::db_cell_kind::null_value:
             return db_value_type::null;
-        } else if constexpr (std::is_same_v<current_type, std::string> || std::is_same_v<current_type, borrowed_text>) {
+        case detail::db_cell_kind::wire_text:
             return db_value_type::string;
-        } else if constexpr (std::is_same_v<current_type, signed_scalar_type>) {
-            return db_value_type::signed_value;
-        } else if constexpr (std::is_same_v<current_type, unsigned_scalar_type>) {
-            return db_value_type::unsigned_value;
-        } else if constexpr (std::is_same_v<current_type, double_scalar_type>) {
-            return db_value_type::double_;
-        } else if constexpr (std::is_same_v<current_type, bool>) {
-            return db_value_type::bool_;
-        } else {
+        case detail::db_cell_kind::wire_bytes:
             return db_value_type::bytes;
-        }
-    }, storage_);
+        case detail::db_cell_kind::boolean:
+            return db_value_type::bool_;
+        case detail::db_cell_kind::signed_int:
+            return db_value_type::signed_value;
+        case detail::db_cell_kind::unsigned_int:
+            return db_value_type::unsigned_value;
+        case detail::db_cell_kind::float32:
+        case detail::db_cell_kind::float64:
+            return db_value_type::double_;
+        case detail::db_cell_kind::date:
+            return db_value_type::civil_date;
+        case detail::db_cell_kind::timestamp:
+            return db_value_type::utc_microseconds;
+        case detail::db_cell_kind::uuid:
+            return db_value_type::uuid;
+        case detail::db_cell_kind::decimal:
+            return db_value_type::decimal;
+    }
+    return db_value_type::null;
 }
 
-std::optional<std::string_view> db_field::value() const& noexcept {
-    if (const auto* owned = std::get_if<std::string>(&storage_)) {
-        return *owned;
+std::optional<std::string_view> db_field::raw_text() const noexcept {
+    const auto* slot = slot_ptr();
+    if (slot == nullptr || slot->kind_ != detail::db_cell_kind::wire_text) {
+        return std::nullopt;
     }
-    if (const auto* borrowed_val = std::get_if<borrowed_text>(&storage_)) {
-        return borrowed_val->view();
-    }
-    if (const auto* signed_val = std::get_if<signed_scalar_type>(&storage_)) {
-        return std::string_view(signed_val->text_.data(), signed_val->length_);
-    }
-    if (const auto* unsigned_val = std::get_if<unsigned_scalar_type>(&storage_)) {
-        return std::string_view(unsigned_val->text_.data(), unsigned_val->length_);
-    }
-    if (const auto* double_val = std::get_if<double_scalar_type>(&storage_)) {
-        return std::string_view(double_val->text_.data(), double_val->length_);
-    }
-    if (const auto* bool_val = std::get_if<bool>(&storage_)) {
-        return *bool_val ? std::string_view("1") : std::string_view("0");
-    }
-    if (const auto* bytes_val = std::get_if<ruvia::bytes>(&storage_)) {
-        return as_chars(bytes_val->view());
-    }
-    return std::nullopt;
+    return std::string_view(storage_->text_arena_.data() + slot->primary_, slot->secondary_);
 }
 
-std::optional<byte_view> db_field::bytes() const& noexcept {
-    if (const auto* bytes_val = std::get_if<ruvia::bytes>(&storage_)) {
-        return bytes_val->view();
+std::optional<byte_view> db_field::raw_bytes() const noexcept {
+    const auto* slot = slot_ptr();
+    if (slot == nullptr || (slot->kind_ != detail::db_cell_kind::wire_bytes && slot->kind_ != detail::db_cell_kind::uuid)) {
+        return std::nullopt;
     }
-    if (const auto raw = value()) {
-        return as_bytes(*raw);
-    }
-    return std::nullopt;
-}
-
-db_row::db_row(const db_field* fields_value, std::size_t size, const std::string* column_names, std::size_t column_count) noexcept :
-    fields_(fields_value, size),
-    column_names_(column_names, column_count) {}
-
-db_row::db_row(db_row&& other) noexcept :
-    fields_(std::exchange(other.fields_, {})),
-    column_names_(std::exchange(other.column_names_, {})) {}
-
-db_row& db_row::operator=(db_row&& other) noexcept {
-    if (this != &other) {
-        fields_ = std::exchange(other.fields_, {});
-        column_names_ = std::exchange(other.column_names_, {});
-    }
-    return *this;
+    return byte_view(storage_->byte_arena_.data() + slot->primary_, slot->secondary_);
 }
 
 bool db_row::empty() const noexcept {
-    return fields_.empty();
+    return size() == 0;
 }
 
 std::size_t db_row::size() const noexcept {
-    return fields_.size();
+    return storage_ != nullptr ? storage_->column_names_.size() : 0;
 }
 
-const db_field& db_row::operator[](std::size_t index) const& noexcept {
-    return fields_[index];
-}
-
-db_field_lookup db_row::find(std::string_view column) const& noexcept {
-    db_field_lookup result;
-    const auto count = (std::min)(fields_.size(), column_names_.size());
-    for (std::size_t index = 0; index < count; ++index) {
-        if (column_names_[index] != column) {
-            continue;
-        }
-        result.add_occurrence(&fields_[index]);
-        if (result.status_ == unique_lookup_status::repeated) {
-            break;
-        }
+db_field db_row::operator[](std::size_t index) const {
+    if (index >= size()) {
+        throw std::out_of_range("database row column index is out of range");
     }
-    return result;
+    return db_field(storage_, row_index_, static_cast<std::uint32_t>(index));
 }
 
-const db_field& db_row::operator[](std::string_view column) const& {
+db_field_lookup db_row::find(std::string_view column) const noexcept {
+    if (storage_ == nullptr || storage_->sorted_columns_.empty()) {
+        return {};
+    }
+    const auto& names = storage_->column_names_;
+    const auto& sorted = storage_->sorted_columns_;
+    const auto it = std::ranges::lower_bound(sorted, column, {}, [&names](std::uint32_t idx) noexcept -> std::string_view {
+        return names[idx];
+    });
+    if (it == sorted.end() || names[*it] != column) {
+        return {};
+    }
+    const auto next_it = std::next(it);
+    if (next_it != sorted.end() && names[*next_it] == column) {
+        return {unique_lookup_status::repeated, {}};
+    }
+    return {unique_lookup_status::found, db_field(storage_, row_index_, *it)};
+}
+
+db_field db_row::at(std::string_view column) const {
     const auto lookup = find(column);
     if (lookup.status_ == unique_lookup_status::repeated) {
-        throw conversion_error(conversion_error::code_type::invalid_format, "database result has ambiguous column names");
+        throw std::invalid_argument("database result column name is ambiguous");
     }
     if (lookup.status_ == unique_lookup_status::absent) {
-        throw conversion_error(conversion_error::code_type::missing_column, "database result has no such column");
+        throw std::out_of_range("database result column does not exist");
     }
-    return *lookup.value_;
+    return lookup.value_;
 }
 
-const db_field* db_row::begin() const& noexcept {
-    return fields_.data();
-}
-
-const db_field* db_row::end() const& noexcept {
-    return begin() + fields_.size();
-}
-
-std::span<const std::string> db_row::column_names() const& noexcept {
-    return column_names_;
+std::span<const std::string> db_row::column_names() const noexcept {
+    return storage_ != nullptr ? std::span<const std::string>(storage_->column_names_) : std::span<const std::string>{};
 }
 
 db_rows::db_rows() noexcept = default;
-
-db_rows::db_rows(db_rows&& other) noexcept :
-    rows_(std::move(other.rows_)),
-    fields_(std::move(other.fields_)),
-    column_names_(std::move(other.column_names_)),
-    raw_result_(other.raw_result_) {
-    other.raw_result_.template emplace<no_raw_result_type>();
-}
-
-db_rows::~db_rows() {
-    if (const auto* owned = std::get_if<owned_raw_result_type>(&raw_result_)) {
-        owned->release_(owned->value_);
-    }
-}
-
-db_rows& db_rows::operator=(db_rows&& other) noexcept {
-    if (this == &other) {
-        return *this;
-    }
-    if (const auto* owned = std::get_if<owned_raw_result_type>(&raw_result_)) {
-        owned->release_(owned->value_);
-    }
-    rows_ = std::move(other.rows_);
-    fields_ = std::move(other.fields_);
-    column_names_ = std::move(other.column_names_);
-    raw_result_ = other.raw_result_;
-    other.raw_result_.template emplace<no_raw_result_type>();
-    return *this;
-}
+db_rows::db_rows(db_rows&& other) noexcept = default;
+db_rows& db_rows::operator=(db_rows&& other) noexcept = default;
+db_rows::~db_rows() = default;
 
 bool db_rows::empty() const noexcept {
-    return rows_.empty();
+    return storage_.row_count_ == 0;
 }
 
 std::size_t db_rows::size() const noexcept {
-    return rows_.size();
+    return storage_.row_count_;
 }
 
-const db_row& db_rows::operator[](std::size_t index) const& noexcept {
-    return rows_[index];
+db_row db_rows::operator[](std::size_t index) const& {
+    if (index >= storage_.row_count_) {
+        throw std::out_of_range("database row index is out of range");
+    }
+    return db_row(&storage_, static_cast<std::uint32_t>(index));
 }
 
-const db_row* db_rows::begin() const& noexcept {
-    return rows_.data();
+db_rows::const_iterator db_rows::begin() const& noexcept {
+    return const_iterator(&storage_, 0);
 }
 
-const db_row* db_rows::end() const& noexcept {
-    return begin() + rows_.size();
+db_rows::const_iterator db_rows::end() const& noexcept {
+    return const_iterator(&storage_, static_cast<std::uint32_t>(storage_.row_count_));
 }
 
-const db_row& db_rows::front() const& noexcept {
-    return rows_.front();
+db_row db_rows::front() const& {
+    if (empty()) {
+        throw std::out_of_range("database rows are empty");
+    }
+    return db_row(&storage_, 0);
 }
 
-const db_row& db_rows::back() const& noexcept {
-    return rows_.back();
+db_row db_rows::back() const& {
+    if (empty()) {
+        throw std::out_of_range("database rows are empty");
+    }
+    return db_row(&storage_, static_cast<std::uint32_t>(storage_.row_count_ - 1));
 }
 
 std::span<const std::string> db_rows::column_names() const& noexcept {
-    return column_names_;
+    return storage_.column_names_;
 }
 
 }  // namespace ruvia
 
 namespace ruvia::detail {
+
+namespace {
+
+template <typename t_type>
+using decode_result = tl::expected<std::optional<t_type>, conversion_error>;
+
+[[nodiscard]] decode_result<std::string> format_float_string(double value, bool single_precision) {
+    if (!std::isfinite(value)) {
+        return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "database floating-point value is not finite"));
+    }
+    std::array<char, 64> buf{};
+    std::to_chars_result res{};
+    if (single_precision) {
+        res = std::to_chars(buf.data(), buf.data() + buf.size(), static_cast<float>(value));
+    } else {
+        res = std::to_chars(buf.data(), buf.data() + buf.size(), value);
+    }
+    if (res.ec != std::errc{}) {
+        return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "database floating-point value cannot be formatted"));
+    }
+    return decode_result<std::string>(tl::in_place, std::in_place, buf.data(), res.ptr);
+}
+
+}  // namespace
+
+tl::expected<std::optional<bool>, conversion_error> db_field_decoder::to_bool(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<bool>(tl::in_place, std::nullopt);
+    }
+    switch (slot->kind_) {
+        case db_cell_kind::boolean:
+            return decode_result<bool>(tl::in_place, std::in_place, slot->primary_ != 0);
+        case db_cell_kind::signed_int: {
+            const auto v = static_cast<std::int64_t>(slot->primary_);
+            if (v == 1) {
+                return decode_result<bool>(tl::in_place, std::in_place, true);
+            }
+            if (v == 0) {
+                return decode_result<bool>(tl::in_place, std::in_place, false);
+            }
+            return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a boolean"));
+        }
+        case db_cell_kind::unsigned_int:
+            if (slot->primary_ == 1) {
+                return decode_result<bool>(tl::in_place, std::in_place, true);
+            }
+            if (slot->primary_ == 0) {
+                return decode_result<bool>(tl::in_place, std::in_place, false);
+            }
+            return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a boolean"));
+        case db_cell_kind::wire_text:
+            return from_text<bool>(*field.raw_text());
+        default:
+            return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "database field is not a boolean"));
+    }
+}
+
+tl::expected<std::optional<std::int64_t>, conversion_error> db_field_decoder::to_signed(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<std::int64_t>(tl::in_place, std::nullopt);
+    }
+    switch (slot->kind_) {
+        case db_cell_kind::signed_int:
+            return decode_result<std::int64_t>(tl::in_place, std::in_place, static_cast<std::int64_t>(slot->primary_));
+        case db_cell_kind::unsigned_int:
+            if (!std::in_range<std::int64_t>(slot->primary_)) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number"));
+            }
+            return decode_result<std::int64_t>(tl::in_place, std::in_place, static_cast<std::int64_t>(slot->primary_));
+        case db_cell_kind::boolean:
+            return decode_result<std::int64_t>(tl::in_place, std::in_place, slot->primary_ != 0 ? 1 : 0);
+        case db_cell_kind::decimal: {
+            std::array<char, decimal::max_text_size> buf{};
+            return from_text<std::int64_t>(field.storage_->decimals_[static_cast<std::size_t>(slot->primary_)].format_to(buf));
+        }
+        case db_cell_kind::wire_text:
+            return from_text<std::int64_t>(*field.raw_text());
+        default:
+            return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number"));
+    }
+}
+
+tl::expected<std::optional<std::uint64_t>, conversion_error> db_field_decoder::to_unsigned(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<std::uint64_t>(tl::in_place, std::nullopt);
+    }
+    switch (slot->kind_) {
+        case db_cell_kind::unsigned_int:
+            return decode_result<std::uint64_t>(tl::in_place, std::in_place, slot->primary_);
+        case db_cell_kind::signed_int: {
+            const auto v = static_cast<std::int64_t>(slot->primary_);
+            if (v < 0) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number"));
+            }
+            return decode_result<std::uint64_t>(tl::in_place, std::in_place, static_cast<std::uint64_t>(v));
+        }
+        case db_cell_kind::boolean:
+            return decode_result<std::uint64_t>(tl::in_place, std::in_place, slot->primary_ != 0 ? 1ULL : 0ULL);
+        case db_cell_kind::decimal: {
+            std::array<char, decimal::max_text_size> buf{};
+            return from_text<std::uint64_t>(field.storage_->decimals_[static_cast<std::size_t>(slot->primary_)].format_to(buf));
+        }
+        case db_cell_kind::wire_text:
+            return from_text<std::uint64_t>(*field.raw_text());
+        default:
+            return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number"));
+    }
+}
+
+tl::expected<std::optional<float>, conversion_error> db_field_decoder::to_float(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<float>(tl::in_place, std::nullopt);
+    }
+    switch (slot->kind_) {
+        case db_cell_kind::float32: {
+            const float value = std::bit_cast<float>(static_cast<std::uint32_t>(slot->primary_));
+            if (!std::isfinite(value)) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number"));
+            }
+            return decode_result<float>(tl::in_place, std::in_place, value);
+        }
+        case db_cell_kind::float64: {
+            const double value = std::bit_cast<double>(slot->primary_);
+            if (!std::isfinite(value)) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number"));
+            }
+            if (value < std::numeric_limits<float>::lowest() || value > (std::numeric_limits<float>::max)()) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number"));
+            }
+            const float narrowed = static_cast<float>(value);
+            if (narrowed == 0.0f && value != 0.0) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::out_of_range, "text is not a valid number"));
+            }
+            return decode_result<float>(tl::in_place, std::in_place, narrowed);
+        }
+        case db_cell_kind::signed_int:
+            return decode_result<float>(tl::in_place, std::in_place, static_cast<float>(static_cast<std::int64_t>(slot->primary_)));
+        case db_cell_kind::unsigned_int:
+            return decode_result<float>(tl::in_place, std::in_place, static_cast<float>(slot->primary_));
+        case db_cell_kind::decimal: {
+            std::array<char, decimal::max_text_size> buf{};
+            return from_text<float>(field.storage_->decimals_[static_cast<std::size_t>(slot->primary_)].format_to(buf));
+        }
+        case db_cell_kind::wire_text:
+            return from_text<float>(*field.raw_text());
+        default:
+            return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number"));
+    }
+}
+
+tl::expected<std::optional<double>, conversion_error> db_field_decoder::to_double(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<double>(tl::in_place, std::nullopt);
+    }
+    switch (slot->kind_) {
+        case db_cell_kind::float32: {
+            const double value = static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(slot->primary_)));
+            if (!std::isfinite(value)) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number"));
+            }
+            return decode_result<double>(tl::in_place, std::in_place, value);
+        }
+        case db_cell_kind::float64: {
+            const double value = std::bit_cast<double>(slot->primary_);
+            if (!std::isfinite(value)) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number"));
+            }
+            return decode_result<double>(tl::in_place, std::in_place, value);
+        }
+        case db_cell_kind::signed_int:
+            return decode_result<double>(tl::in_place, std::in_place, static_cast<double>(static_cast<std::int64_t>(slot->primary_)));
+        case db_cell_kind::unsigned_int:
+            return decode_result<double>(tl::in_place, std::in_place, static_cast<double>(slot->primary_));
+        case db_cell_kind::decimal: {
+            std::array<char, decimal::max_text_size> buf{};
+            return from_text<double>(field.storage_->decimals_[static_cast<std::size_t>(slot->primary_)].format_to(buf));
+        }
+        case db_cell_kind::wire_text:
+            return from_text<double>(*field.raw_text());
+        default:
+            return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid number"));
+    }
+}
+
+tl::expected<std::optional<std::string>, conversion_error> db_field_decoder::to_string(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<std::string>(tl::in_place, std::nullopt);
+    }
+    switch (slot->kind_) {
+        case db_cell_kind::wire_text:
+            return decode_result<std::string>(tl::in_place, std::in_place, *field.raw_text());
+        case db_cell_kind::signed_int: {
+            std::string out;
+            append_decimal(out, static_cast<std::int64_t>(slot->primary_));
+            return decode_result<std::string>(tl::in_place, std::in_place, std::move(out));
+        }
+        case db_cell_kind::unsigned_int: {
+            std::string out;
+            append_decimal(out, slot->primary_);
+            return decode_result<std::string>(tl::in_place, std::in_place, std::move(out));
+        }
+        case db_cell_kind::float32:
+            return format_float_string(static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(slot->primary_))), true);
+        case db_cell_kind::float64:
+            return format_float_string(std::bit_cast<double>(slot->primary_), false);
+        case db_cell_kind::boolean:
+            return decode_result<std::string>(tl::in_place, std::in_place, slot->primary_ != 0 ? "true" : "false");
+        case db_cell_kind::date: {
+            const auto date = unpack_date(*slot);
+            if (!date.ok() || date.year() < std::chrono::year{0} || date.year() > std::chrono::year{9999}) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::out_of_range, "date is outside years 0000..9999"));
+            }
+            std::string out;
+            append_civil_date(out, date);
+            return decode_result<std::string>(tl::in_place, std::in_place, std::move(out));
+        }
+        case db_cell_kind::timestamp: {
+            const auto tp = utc_microseconds(std::chrono::microseconds(static_cast<std::int64_t>(slot->primary_)));
+            std::array<char, rfc3339_utc_max_size> buf{};
+            const auto digits = slot->secondary_;
+            const auto precision = digits == 0 ? rfc3339_subsecond_precision::seconds : rfc3339_subsecond_precision::microseconds;
+            const auto formatted = format_rfc3339_utc_to(tp, buf, precision);
+            if (!formatted.has_value()) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::out_of_range, "timestamp is outside years 0000..9999"));
+            }
+            if (digits > 0 && digits < 6) {
+                const auto length = formatted->size() - (6 - digits);
+                buf[length - 1] = 'Z';
+                return decode_result<std::string>(tl::in_place, std::in_place, buf.data(), length);
+            }
+            return decode_result<std::string>(tl::in_place, std::in_place, *formatted);
+        }
+        case db_cell_kind::uuid: {
+            const auto parsed = uuid::try_from_value(*field.raw_bytes());
+            if (!parsed) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid UUID"));
+            }
+            return decode_result<std::string>(tl::in_place, std::in_place, parsed->to_string());
+        }
+        case db_cell_kind::decimal:
+            return decode_result<std::string>(tl::in_place, std::in_place, field.storage_->decimals_[static_cast<std::size_t>(slot->primary_)].to_string());
+        default:
+            return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "database binary field cannot be converted to string"));
+    }
+}
+
+tl::expected<std::optional<std::string_view>, conversion_error> db_field_decoder::to_string_view(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<std::string_view>(tl::in_place, std::nullopt);
+    }
+    if (slot->kind_ == db_cell_kind::wire_text) {
+        return decode_result<std::string_view>(tl::in_place, std::in_place, *field.raw_text());
+    }
+    return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "database field has no raw text view"));
+}
+
+tl::expected<std::optional<ruvia::bytes>, conversion_error> db_field_decoder::to_bytes(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<ruvia::bytes>(tl::in_place, std::nullopt);
+    }
+    if (slot->kind_ == db_cell_kind::wire_bytes || slot->kind_ == db_cell_kind::uuid) {
+        return decode_result<ruvia::bytes>(tl::in_place, std::in_place, ruvia::bytes(*field.raw_bytes()));
+    }
+    if (slot->kind_ == db_cell_kind::wire_text) {
+        return decode_result<ruvia::bytes>(tl::in_place, std::in_place, ruvia::bytes(as_bytes(*field.raw_text())));
+    }
+    return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "database field cannot be converted to bytes"));
+}
+
+tl::expected<std::optional<byte_view>, conversion_error> db_field_decoder::to_byte_view(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<byte_view>(tl::in_place, std::nullopt);
+    }
+    if (slot->kind_ == db_cell_kind::wire_bytes || slot->kind_ == db_cell_kind::uuid) {
+        return decode_result<byte_view>(tl::in_place, std::in_place, *field.raw_bytes());
+    }
+    return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "database field has no raw byte view"));
+}
+
+tl::expected<std::optional<civil_date>, conversion_error> db_field_decoder::to_civil_date(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<civil_date>(tl::in_place, std::nullopt);
+    }
+    if (slot->kind_ == db_cell_kind::date) {
+        return decode_result<civil_date>(tl::in_place, std::in_place, unpack_date(*slot));
+    }
+    if (slot->kind_ == db_cell_kind::wire_text) {
+        return from_text<civil_date>(*field.raw_text());
+    }
+    return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid date or timestamp"));
+}
+
+tl::expected<std::optional<utc_microseconds>, conversion_error> db_field_decoder::to_utc_microseconds(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<utc_microseconds>(tl::in_place, std::nullopt);
+    }
+    if (slot->kind_ == db_cell_kind::timestamp) {
+        const auto tp = utc_microseconds(std::chrono::microseconds(static_cast<std::int64_t>(slot->primary_)));
+        if (!try_rfc3339_microseconds(tp).has_value()) {
+            return tl::unexpected(conversion_error(conversion_error::code_type::out_of_range, "timestamp is outside years 0000..9999"));
+        }
+        return decode_result<utc_microseconds>(tl::in_place, std::in_place, tp);
+    }
+    if (slot->kind_ == db_cell_kind::wire_text) {
+        return from_text<utc_microseconds>(*field.raw_text());
+    }
+    return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid date or timestamp"));
+}
+
+tl::expected<std::optional<uuid>, conversion_error> db_field_decoder::to_uuid(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<uuid>(tl::in_place, std::nullopt);
+    }
+    if (slot->kind_ == db_cell_kind::uuid || slot->kind_ == db_cell_kind::wire_bytes) {
+        const auto raw = *field.raw_bytes();
+        if (const auto parsed = uuid::try_from_value(raw)) {
+            return decode_result<uuid>(tl::in_place, std::in_place, *parsed);
+        }
+        return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid UUID"));
+    }
+    if (slot->kind_ == db_cell_kind::wire_text) {
+        return from_text<uuid>(*field.raw_text());
+    }
+    return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid UUID"));
+}
+
+tl::expected<std::optional<decimal>, conversion_error> db_field_decoder::to_decimal(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<decimal>(tl::in_place, std::nullopt);
+    }
+    switch (slot->kind_) {
+        case db_cell_kind::decimal:
+            return decode_result<decimal>(tl::in_place, std::in_place, field.storage_->decimals_[static_cast<std::size_t>(slot->primary_)]);
+        case db_cell_kind::signed_int: {
+            const auto signed_val = static_cast<std::int64_t>(slot->primary_);
+            const bool negative = signed_val < 0;
+            const std::uint64_t mag = negative ? (std::uint64_t{0} - static_cast<std::uint64_t>(signed_val)) : static_cast<std::uint64_t>(signed_val);
+            return decode_result<decimal>(tl::in_place, std::in_place, decimal_parse_access::from_parts(0, mag, 0, negative));
+        }
+        case db_cell_kind::unsigned_int:
+            return decode_result<decimal>(tl::in_place, std::in_place, decimal_parse_access::from_parts(0, slot->primary_, 0, false));
+        case db_cell_kind::wire_text:
+            return from_text<decimal>(*field.raw_text());
+        default:
+            return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid decimal"));
+    }
+}
+
+tl::expected<std::optional<db_value>, conversion_error> db_field_decoder::to_db_value(const db_field& field) {
+    const auto* slot = field.slot_ptr();
+    if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
+        return decode_result<db_value>(tl::in_place, std::nullopt);
+    }
+    switch (slot->kind_) {
+        case db_cell_kind::null_value:
+            return decode_result<db_value>(tl::in_place, std::nullopt);
+        case db_cell_kind::wire_text:
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value_access::owned_string(std::string(*field.raw_text())));
+        case db_cell_kind::wire_bytes:
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value_access::owned_bytes(ruvia::bytes(*field.raw_bytes())));
+        case db_cell_kind::boolean:
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value(slot->primary_ != 0));
+        case db_cell_kind::signed_int:
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value(static_cast<std::int64_t>(slot->primary_)));
+        case db_cell_kind::unsigned_int:
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value(slot->primary_));
+        case db_cell_kind::float32:
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value(static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(slot->primary_)))));
+        case db_cell_kind::float64:
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value(std::bit_cast<double>(slot->primary_)));
+        case db_cell_kind::date:
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value(unpack_date(*slot)));
+        case db_cell_kind::timestamp:
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value(utc_microseconds(std::chrono::microseconds(static_cast<std::int64_t>(slot->primary_)))));
+        case db_cell_kind::uuid: {
+            const auto parsed = uuid::try_from_value(*field.raw_bytes());
+            if (!parsed) {
+                return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a valid UUID"));
+            }
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value(*parsed));
+        }
+        case db_cell_kind::decimal:
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value(field.storage_->decimals_[static_cast<std::size_t>(slot->primary_)]));
+    }
+    return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "unsupported database field"));
+}
+
+void db_result_access::clear_stream_row(db_rows_storage& storage) noexcept {
+    constexpr std::size_t max_retained_capacity = 64U * 1024U;
+    storage.cells_.clear();
+    if (storage.text_arena_.capacity() > max_retained_capacity) {
+        std::string{}.swap(storage.text_arena_);
+    } else {
+        storage.text_arena_.clear();
+    }
+    if (storage.byte_arena_.capacity() > max_retained_capacity) {
+        std::vector<std::byte>{}.swap(storage.byte_arena_);
+    } else {
+        storage.byte_arena_.clear();
+    }
+    storage.decimals_.clear();
+    storage.row_count_ = 0;
+}
+
+void db_result_access::finalize_columns(db_rows_storage& storage) {
+    const auto count = storage.column_names_.size();
+    storage.sorted_columns_.resize(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        storage.sorted_columns_[i] = static_cast<std::uint32_t>(i);
+    }
+    std::ranges::sort(storage.sorted_columns_, [&names = storage.column_names_](std::uint32_t a, std::uint32_t b) noexcept {
+        if (names[a] != names[b]) {
+            return names[a] < names[b];
+        }
+        return a < b;
+    });
+}
+
+void db_result_access::reserve_result(db_rows_storage& storage, std::size_t row_count, std::size_t field_count) {
+    if (field_count != 0 && row_count > (std::numeric_limits<std::size_t>::max)() / field_count) {
+        throw std::length_error("database result dimensions overflow");
+    }
+    storage.column_names_.reserve(field_count);
+    storage.cells_.reserve(row_count * field_count);
+}
+
+void db_result_access::finish_row(db_rows_storage& storage) {
+    ++storage.row_count_;
+}
+
+void db_result_access::append_null(db_rows_storage& storage) {
+    storage.cells_.push_back({0, 0, db_cell_kind::null_value});
+}
+
+void db_result_access::append_text(db_rows_storage& storage, std::string_view value) {
+    if (!std::in_range<std::uint32_t>(value.size())) {
+        throw std::length_error("database text field exceeds supported slice size");
+    }
+    const auto offset = static_cast<std::uint64_t>(storage.text_arena_.size());
+    storage.text_arena_.append(value);
+    storage.cells_.push_back({offset, static_cast<std::uint32_t>(value.size()), db_cell_kind::wire_text});
+}
+
+void db_result_access::append_bytes(db_rows_storage& storage, byte_view value) {
+    if (!std::in_range<std::uint32_t>(value.size())) {
+        throw std::length_error("database binary field exceeds supported slice size");
+    }
+    const auto offset = static_cast<std::uint64_t>(storage.byte_arena_.size());
+    storage.byte_arena_.insert(storage.byte_arena_.end(), value.begin(), value.end());
+    storage.cells_.push_back({offset, static_cast<std::uint32_t>(value.size()), db_cell_kind::wire_bytes});
+}
+
+void db_result_access::append_signed(db_rows_storage& storage, std::int64_t value) {
+    storage.cells_.push_back({static_cast<std::uint64_t>(value), 0, db_cell_kind::signed_int});
+}
+
+void db_result_access::append_unsigned(db_rows_storage& storage, std::uint64_t value) {
+    storage.cells_.push_back({value, 0, db_cell_kind::unsigned_int});
+}
+
+void db_result_access::append_double(db_rows_storage& storage, double value) {
+    storage.cells_.push_back({std::bit_cast<std::uint64_t>(value), 0, db_cell_kind::float64});
+}
+
+void db_result_access::append_float(db_rows_storage& storage, float value) {
+    storage.cells_.push_back({static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(value)), 0, db_cell_kind::float32});
+}
+
+void db_result_access::append_bool(db_rows_storage& storage, bool value) {
+    storage.cells_.push_back({value ? 1ULL : 0ULL, 0, db_cell_kind::boolean});
+}
+
+void db_result_access::append_date(db_rows_storage& storage, civil_date value) {
+    const auto year = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<int>(value.year())));
+    const auto md = (static_cast<std::uint32_t>(static_cast<unsigned>(value.month())) << 8) | static_cast<std::uint32_t>(static_cast<unsigned>(value.day()));
+    storage.cells_.push_back({static_cast<std::uint64_t>(year), md, db_cell_kind::date});
+}
+
+void db_result_access::append_timestamp(db_rows_storage& storage, utc_microseconds value, unsigned fractional_digits) {
+    storage.cells_.push_back({static_cast<std::uint64_t>(value.time_since_epoch().count()), fractional_digits, db_cell_kind::timestamp});
+}
+
+void db_result_access::append_uuid(db_rows_storage& storage, byte_view sixteen_bytes) {
+    if (sixteen_bytes.size() != 16) {
+        throw std::invalid_argument("database UUID field requires 16 bytes");
+    }
+    const auto offset = static_cast<std::uint64_t>(storage.byte_arena_.size());
+    storage.byte_arena_.insert(storage.byte_arena_.end(), sixteen_bytes.begin(), sixteen_bytes.end());
+    storage.cells_.push_back({offset, 16U, db_cell_kind::uuid});
+}
+
+void db_result_access::append_decimal(db_rows_storage& storage, const decimal& value) {
+    const auto idx = static_cast<std::uint64_t>(storage.decimals_.size());
+    storage.decimals_.push_back(value);
+    storage.cells_.push_back({idx, 0, db_cell_kind::decimal});
+}
 
 [[noreturn]] void throw_invalid_postgresql_array() {
     throw conversion_error(conversion_error::code_type::invalid_format, "malformed one-dimensional PostgreSQL array");
@@ -486,7 +943,6 @@ void for_each_postgresql_array_element_raw(std::string_view source, function_ref
     std::size_t element_count = 0;
     std::size_t token_start = 1;
     std::size_t chunk_start = 1;
-    // Unquoted, unescaped trailing whitespace does not extend the token.
     std::size_t token_end = 1;
     bool quoted = false;
     bool quoted_token = false;

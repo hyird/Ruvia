@@ -100,8 +100,8 @@ std::atomic<bool>& release_tunnel_read() {
 class inbound_memory_routes final {
     RUVIA_ROUTES_BEGIN(inbound_memory_routes)
     RUVIA_POST("/inbound-buffered", buffered_body);
-    RUVIA_POST("/inbound-stream", stream_body, ruvia::stream_body);
-    RUVIA_POST("/inbound-held-view", held_view_body, ruvia::stream_body);
+    RUVIA_POST("/inbound-stream", stream_body);
+    RUVIA_POST("/inbound-held-view", held_view_body);
     RUVIA_CONNECT("inbound-tunnel.test:443", tunnel);
 #if defined(RUVIA_ENABLE_HTTP2)
     RUVIA_CONNECT("inbound-budget.test:443", gated_echo_tunnel);
@@ -112,12 +112,12 @@ class inbound_memory_routes final {
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> buffered_body(ruvia::context& context_value) {
-        const auto body = co_await context_value.request().body_text();
+        const auto body = co_await context_value.read_body_text();
         co_return context_value.text(std::string(std::to_string(body.size())));
     }
 
     ruvia::task<ruvia::http_response> stream_body(ruvia::context& context_value) {
-        auto& reader = context_value.request_body();
+        auto& reader = context_value.body_stream();
         std::size_t received = 0;
         while (const auto chunk = co_await reader.read()) {
             received += chunk->size();
@@ -128,7 +128,7 @@ class inbound_memory_routes final {
     // Keeps the view of its first read until the test has seen the rest of
     // the body exhaust the inbound budget, then reads again.
     ruvia::task<ruvia::http_response> held_view_body(ruvia::context& context_value) {
-        auto& reader = context_value.request_body();
+        auto& reader = context_value.body_stream();
         const auto first = co_await reader.read();
         if (!first || first->empty()) {
             throw std::runtime_error("held view request carried no content");
@@ -168,8 +168,7 @@ class inbound_memory_routes final {
     }
 
     // Acknowledges each borrowed chunk and reports inbound budget exhaustion.
-    ruvia::task<void> tunnel(ruvia::context& context_value) {
-        auto& tunnel_value = context_value.tunnel();
+    ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel_value) {
         bool limited = false;
         for (;;) {
             std::optional<std::span<const std::byte>> chunk;
@@ -191,13 +190,12 @@ class inbound_memory_routes final {
     }
 
 #if defined(RUVIA_ENABLE_HTTP2)
-    ruvia::task<void> gated_echo_tunnel(ruvia::context& context_value) {
+    ruvia::task<void> gated_echo_tunnel(ruvia::upgraded_context& context_value, ruvia::http_tunnel& stream) {
         while (!release_tunnel_read().load()) {
             if (co_await ruvia::sleep_for(context_value.worker(), std::chrono::milliseconds(1), context_value.stop_token()) != ruvia::sleep_status::elapsed) {
                 co_return;
             }
         }
-        auto& stream = context_value.tunnel();
         while (const auto chunk = co_await stream.read()) {
             co_await stream.write(*chunk);
         }
@@ -602,9 +600,9 @@ TEST(Ruvia, http2_request_body_inbound_budget_exhaustion_answers_with_503) {
         ruvia::http_client client(attachment.loop(), {.base_url_ = url, .versions_ = {.http1_ = false, .http2_ = true}});
         const std::string payload(12000, 'h');
         for (const std::string_view path : {"/inbound-buffered", "/inbound-stream"}) {
-            auto response = co_await client.ref().post(path).body(payload).send();
+            auto response = (co_await client.ref().post(path).body(payload).send()).value();
             EXPECT_EQ(response.status(), ruvia::http_status::service_unavailable);
-            const auto body = co_await response.collect_body();
+            const auto body = (co_await response.bytes()).value();
             EXPECT_NE(body.text().find("inbound_buffer_limit"), std::string_view::npos);
         }
         co_await client.shutdown();

@@ -34,6 +34,7 @@
 #include <gtest/gtest.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <tl/expected.hpp>
 
 #include "content_decoding_fixture.h"
 #include "http_client_fixture.h"
@@ -55,6 +56,19 @@
 #include "ruvia/worker_timer.h"
 #include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
+
+namespace {
+
+template <typename value_type>
+[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure> result) {
+    if (!result) {
+        const auto& error = result.error();
+        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
+    }
+    return *std::move(result);
+}
+
+}  // namespace
 
 namespace client_tls_reconnect_tests {
 using namespace ruvia::http_client_test;
@@ -109,8 +123,8 @@ void exercise_tls_response_retirement(bool join_before_reuse) {
     auto operation = [&]() -> ruvia::task<void> {
         ruvia::stop_source cancellation;
         {
-            auto response = co_await client.ref().with_options({.stop_token_ = cancellation.token()}).get("/partial").send();
-            const auto first = co_await response.body().read_text();
+            auto response = unwrap_client(co_await client.ref().with_options({.stop_token_ = cancellation.token()}).get("/partial").send());
+            const auto first = unwrap_client(co_await response.body().read_text());
             EXPECT_TRUE(first.has_value());
             EXPECT_TRUE(!first->empty());
             EXPECT_TRUE(first->size() < large.size());
@@ -134,11 +148,11 @@ void exercise_tls_response_retirement(bool join_before_reuse) {
             EXPECT_EQ(client.ref().stats().failed_requests_, std::size_t{1});
         }
         for (const auto body : expected) {
-            auto response = co_await client.ref().get("/next?exact=body").send();
+            auto response = unwrap_client(co_await client.ref().get("/next?exact=body").send());
             EXPECT_TRUE(response.protocol_version() == ruvia::http_protocol_version::http11);
-            const auto bytes_value = co_await response.collect_body();
+            const auto bytes_value = unwrap_client(co_await response.bytes());
             EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(bytes_value.bytes().data()), bytes_value.size()), body);
-            EXPECT_TRUE(!(co_await response.body().read()));
+            EXPECT_TRUE(!unwrap_client(co_await response.body().read()));
         }
         co_await peer_done.wait();
         if (peer_failure) {
@@ -202,11 +216,11 @@ TEST(Ruvia, http1_tls_close_delimited_response_requires_close_notify) {
         ruvia::http_client client(worker.attachment_.loop(), config);
         auto operation = [&]() -> ruvia::task<void> {
             const acceptor_closer closer{acceptor};
-            auto response = co_await client.ref().get("/close-delimited").send();
+            auto response = unwrap_client(co_await client.ref().get("/close-delimited").send());
             std::optional<std::string> body;
             bool truncated = false;
             try {
-                const auto bytes_value = co_await response.collect_body();
+                const auto bytes_value = unwrap_client(co_await response.bytes());
                 body.emplace(reinterpret_cast<const char*>(bytes_value.bytes().data()), bytes_value.size());
             } catch (const ruvia::http_client_error& error) {
                 truncated = error.code() == ruvia::make_error_code(ruvia::http_client_errc::io_error);
@@ -234,6 +248,22 @@ TEST(Ruvia, native_tls_scope_rejects_invalid_hosts) {
     for (const auto host : hosts) {
         EXPECT_THROW((ruvia::native_tls_context_scope{host, ruvia::max_outgoing_tls_records}), std::invalid_argument);
     }
+}
+
+TEST(Ruvia, native_tls_scope_rejects_unprepared_client_tls_storage) {
+    const ruvia::client_tls_config default_config{};
+    const ruvia::client_tls_config_storage unprepared_default(default_config);
+    EXPECT_THROW((ruvia::native_tls_context_scope{"example.com", unprepared_default}), std::logic_error);
+
+    ruvia::client_tls_config custom_ca{};
+    custom_ca.ca_file_ = std::filesystem::path("nonexistent-ca.pem");
+    const ruvia::client_tls_config_storage unprepared_ca(custom_ca);
+    EXPECT_THROW((ruvia::native_tls_context_scope{"example.com", unprepared_ca}), std::logic_error);
+
+    ruvia::client_tls_config disabled{};
+    disabled.mode_ = ruvia::client_tls_mode::disabled;
+    const ruvia::client_tls_config_storage disabled_storage(disabled);
+    EXPECT_NO_THROW((ruvia::native_tls_context_scope{"example.com", disabled_storage}));
 }
 
 TEST(Ruvia, client_tls_stream_rejects_invalid_hosts) {
@@ -300,9 +330,9 @@ TEST(Ruvia, http_client_tls_matches_dns_names_only_against_dns_id_subject_alt_na
             const acceptor_closer closer{acceptor};
             std::optional<std::error_code> failure;
             try {
-                auto response = co_await client.ref().get("/identity").send();
+                auto response = unwrap_client(co_await client.ref().get("/identity").send());
                 EXPECT_EQ(response.status().value(), std::uint16_t{200});
-                (void)co_await response.collect_body();
+                (void)unwrap_client(co_await response.bytes());
             } catch (const ruvia::http_client_error& error) {
                 failure = error.code();
             }
@@ -315,6 +345,328 @@ TEST(Ruvia, http_client_tls_matches_dns_names_only_against_dns_id_subject_alt_na
         };
         run_operation(worker, io, operation);
     }
+}
+
+TEST(Ruvia, dns_cache_distinguishes_search_names_from_absolute_names) {
+    ruvia::blocking_pool lookups({.thread_count_ = 1});
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &lookups});
+    const auto loop = attachment.loop();
+    const auto exercise = [&]() -> ruvia::task<void> {
+        ruvia::dns_resolver resolver(loop.worker());
+        auto first = resolver.resolve("localhost", 80, {});
+        const auto resolved = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(first));
+        EXPECT_FALSE(resolved.error_);
+        // A new query is cold: this check doesn't depend on system DNS for
+        // the absolute name, or on any particular configured search domain.
+        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(resolver.resolve("localhost.", 80, {})));
+        resolver.invalidate_cache("LOCALHOST.");
+        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(resolver.resolve("LOCALHOST", 80, {})));
+        resolver.invalidate_cache("LOCALHOST");
+        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(resolver.resolve("localhost", 80, {})));
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise());
+}
+
+TEST(Ruvia, dns_disabled_cache_leaves_shared_entries_intact) {
+    ruvia::blocking_pool lookups({.thread_count_ = 1});
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &lookups});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    const auto exercise = [&worker]() -> ruvia::task<void> {
+        ruvia::dns_resolver cached(worker);
+        auto first = cached.resolve("localhost", 80, {});
+        const auto populated = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(first));
+        EXPECT_FALSE(populated.error_);
+
+        ruvia::dns_resolver disabled(worker, {.cache_ = {.enabled_ = false}});
+        auto uncached = disabled.resolve("localhost", 80, {});
+        const auto resolved = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(uncached));
+        EXPECT_FALSE(resolved.error_);
+        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(cached.resolve("localhost", 80, {})));
+
+        ruvia::dns_resolver no_cache(worker, {.cache_ = {.enabled_ = false, .max_entries_ = 0, .positive_ttl_ = {}, .negative_ttl_ = {}}});
+        auto refresh = no_cache.resolve("localhost", 80, {}, {.mode_ = ruvia::dns_resolve_mode::refresh});
+        const auto refreshed = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(refresh));
+        EXPECT_FALSE(refreshed.error_);
+        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(cached.resolve("localhost", 80, {})));
+
+        no_cache.invalidate_cache("localhost", 80);
+        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(cached.resolve("localhost", 80, {})));
+        co_return;
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise());
+}
+
+enum class dns_lookup_change : std::uint8_t { refresh,
+    invalidate,
+    clear };
+
+void exercise_superseded_lookup(dns_lookup_change change) {
+    ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 1});
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &pool});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    std::promise<void> entered, release;
+    ASSERT_EQ(pool.post([&entered, gate = release.get_future()] {
+        entered.set_value();
+        gate.wait();
+    }),
+        ruvia::post_status::accepted);
+    entered.get_future().wait();
+    const auto exercise = [&]() -> ruvia::task<void> {
+        ruvia::dns_resolver original(worker);
+        ruvia::dns_resolver refresh(worker, {.cache_ = {.positive_ttl_ = (std::chrono::seconds::max)()}});
+        ruvia::worker_signal submitted(worker);
+        bool started = false;
+        const auto lookup = [&]() -> ruvia::task<void> {
+            started = true;
+            submitted.notify();
+            auto op = original.resolve("localhost", 80, {});
+            const auto result = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(op));
+            EXPECT_FALSE(result.error_);
+        };
+        ruvia::task_scope scope(worker);
+        scope.spawn(lookup());
+        while (!started) {
+            co_await submitted.wait();
+        }
+        auto mode = ruvia::dns_resolve_mode::cached;
+        switch (change) {
+            case dns_lookup_change::refresh:
+                mode = ruvia::dns_resolve_mode::refresh;
+                break;
+            case dns_lookup_change::invalidate:
+                refresh.invalidate_cache("LOCALHOST", 80);
+                break;
+            case dns_lookup_change::clear:
+                refresh.clear_cache();
+                break;
+        }
+        // A new lookup is refused by the full queue; joining the old one
+        // would instead wait for the deadline because its worker is gated.
+        const ruvia::operation_deadline deadline(std::chrono::steady_clock::now() + std::chrono::seconds(3));
+        auto op = refresh.resolve("localhost", 80, deadline, {.mode_ = mode});
+        const auto refused = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(op));
+        release.set_value();
+        EXPECT_EQ(refused.error_, asio::error::no_buffer_space);
+        co_await scope.join();
+        auto retry = refresh.resolve("localhost", 80, {});
+        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(retry));
+        if (auto* query = std::get_if<ruvia::task<ruvia::dns_resolve_result>>(&retry)) {
+            EXPECT_FALSE((co_await std::move(*query)).error_);
+        }
+        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(refresh.resolve("localhost", 80, {})));
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise());
+}
+
+TEST(Ruvia, dns_superseded_lookup_replies_to_caller_without_republishing) {
+    exercise_superseded_lookup(dns_lookup_change::refresh);
+}
+
+TEST(Ruvia, dns_invalidation_detaches_pending_lookup) {
+    exercise_superseded_lookup(dns_lookup_change::invalidate);
+}
+
+TEST(Ruvia, dns_clear_detaches_pending_lookup) {
+    exercise_superseded_lookup(dns_lookup_change::clear);
+}
+
+namespace {
+
+class scoped_blocking_gate final {
+public:
+    scoped_blocking_gate() = default;
+    scoped_blocking_gate(const scoped_blocking_gate&) = delete;
+    scoped_blocking_gate& operator=(const scoped_blocking_gate&) = delete;
+
+    ~scoped_blocking_gate() {
+        release();
+    }
+
+    [[nodiscard]] bool block(ruvia::blocking_pool& pool) {
+        std::promise<void> entered;
+        const auto status = pool.post([&entered, gate = release_.get_future()] {
+            entered.set_value();
+            gate.wait();
+        });
+        if (status != ruvia::post_status::accepted) {
+            return false;
+        }
+        entered.get_future().wait();
+        return true;
+    }
+
+    void release() {
+        if (!released_) {
+            released_ = true;
+            release_.set_value();
+        }
+    }
+
+private:
+    std::promise<void> release_;
+    bool released_{false};
+};
+
+}  // namespace
+
+TEST(Ruvia, dns_bypass_cache_does_not_pollute_cache_or_singleflight) {
+    // 1. bypass_cache never populates cache and never shares singleflight with cached lookups.
+    {
+        ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 1});
+        scoped_blocking_gate gate;
+        ASSERT_TRUE(gate.block(pool));
+
+        asio::io_context io;
+        ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &pool});
+        const auto loop = attachment.loop();
+        const auto worker = loop.worker();
+        const auto exercise = [&]() -> ruvia::task<void> {
+            ruvia::dns_resolver bypass_resolver(worker);
+            ruvia::dns_resolver cached_resolver(worker);
+            ruvia::worker_signal started_signal(worker);
+            bool started = false;
+            const auto run_bypass = [&]() -> ruvia::task<void> {
+                started = true;
+                started_signal.notify();
+                auto op = bypass_resolver.resolve("localhost", 80, {}, {.mode_ = ruvia::dns_resolve_mode::bypass_cache});
+                const auto result = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(op));
+                EXPECT_FALSE(result.error_);
+            };
+            ruvia::task_scope scope(worker);
+            scope.spawn(run_bypass());
+            while (!started) {
+                co_await started_signal.wait();
+            }
+            // A cached query must not join the in-flight bypass_cache query; with a full 1-slot queue it is rejected immediately.
+            const ruvia::operation_deadline deadline(std::chrono::steady_clock::now() + std::chrono::seconds(3));
+            auto cached_op = cached_resolver.resolve("localhost", 80, deadline);
+            const auto refused = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(cached_op));
+            gate.release();
+            EXPECT_EQ(refused.error_, asio::error::no_buffer_space);
+            co_await scope.join();
+            // Completing bypass_cache must not populate the worker cache.
+            EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(cached_resolver.resolve("localhost", 80, {})));
+        };
+        ruvia::test::run_worker_tasks(attachment, exercise());
+    }
+
+    // 2. bypass_cache does not join an active cached flight.
+    {
+        ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 1});
+        scoped_blocking_gate gate;
+        ASSERT_TRUE(gate.block(pool));
+
+        asio::io_context io;
+        ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &pool});
+        const auto loop = attachment.loop();
+        const auto worker = loop.worker();
+        const auto exercise = [&]() -> ruvia::task<void> {
+            ruvia::dns_resolver cached_resolver(worker);
+            ruvia::dns_resolver bypass_resolver(worker);
+            ruvia::worker_signal started_signal(worker);
+            bool started = false;
+            const auto run_cached = [&]() -> ruvia::task<void> {
+                started = true;
+                started_signal.notify();
+                auto op = cached_resolver.resolve("localhost", 80, {});
+                const auto result = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(op));
+                EXPECT_FALSE(result.error_);
+            };
+            ruvia::task_scope scope(worker);
+            scope.spawn(run_cached());
+            while (!started) {
+                co_await started_signal.wait();
+            }
+            const ruvia::operation_deadline deadline(std::chrono::steady_clock::now() + std::chrono::seconds(3));
+            auto bypass_op = bypass_resolver.resolve("localhost", 80, deadline, {.mode_ = ruvia::dns_resolve_mode::bypass_cache});
+            const auto refused = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(bypass_op));
+            gate.release();
+            EXPECT_EQ(refused.error_, asio::error::no_buffer_space);
+            co_await scope.join();
+            EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(cached_resolver.resolve("localhost", 80, {})));
+        };
+        ruvia::test::run_worker_tasks(attachment, exercise());
+    }
+
+    // 3. Concurrent refresh queries coalesce onto the active refresh flight instead of overwriting or failing with queue_full.
+    {
+        ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 1});
+        scoped_blocking_gate gate;
+        ASSERT_TRUE(gate.block(pool));
+
+        asio::io_context io;
+        ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &pool});
+        const auto loop = attachment.loop();
+        const auto worker = loop.worker();
+        const auto exercise = [&]() -> ruvia::task<void> {
+            ruvia::dns_resolver first_refresh(worker);
+            ruvia::dns_resolver second_refresh(worker);
+            ruvia::worker_signal started_signal(worker);
+            unsigned started = 0;
+            const auto launch_refresh = [&](ruvia::dns_resolver& resolver) -> ruvia::task<void> {
+                ++started;
+                started_signal.notify();
+                auto op = resolver.resolve("localhost", 80, {}, {.mode_ = ruvia::dns_resolve_mode::refresh});
+                const auto result = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(op));
+                EXPECT_FALSE(result.error_);
+            };
+            ruvia::task_scope scope(worker);
+            scope.spawn(launch_refresh(first_refresh));
+            scope.spawn(launch_refresh(second_refresh));
+            while (started < 2) {
+                co_await started_signal.wait();
+            }
+            gate.release();
+            co_await scope.join();
+            EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(first_refresh.resolve("localhost", 80, {})));
+        };
+        ruvia::test::run_worker_tasks(attachment, exercise());
+    }
+}
+
+TEST(Ruvia, dns_worker_stop_aborts_pending_leader_and_follower_cleanly) {
+    ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 1});
+    scoped_blocking_gate gate;
+    ASSERT_TRUE(gate.block(pool));
+
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &pool});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    std::error_code leader_error;
+    std::error_code follower_error;
+    const auto exercise = [&]() -> ruvia::task<void> {
+        ruvia::dns_resolver leader(worker);
+        ruvia::dns_resolver follower(worker);
+        ruvia::worker_signal started_signal(worker);
+        unsigned started = 0;
+        const auto run_query = [&](ruvia::dns_resolver& resolver, std::error_code& out_error) -> ruvia::task<void> {
+            ++started;
+            started_signal.notify();
+            auto op = resolver.resolve("localhost", 80, {});
+            const auto result = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(op));
+            out_error = result.error_;
+        };
+        ruvia::task_scope scope(worker);
+        scope.spawn(run_query(leader, leader_error));
+        scope.spawn(run_query(follower, follower_error));
+        while (started < 2) {
+            co_await started_signal.wait();
+        }
+        attachment.request_stop();
+        co_await scope.join();
+    };
+    auto root = loop.submit(exercise()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+    EXPECT_EQ(leader_error, asio::error::operation_aborted);
+    EXPECT_EQ(follower_error, asio::error::operation_aborted);
+    gate.release();
 }
 
 TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_endpoint) {
@@ -373,7 +725,7 @@ TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_en
     // to replace it during the initial connection's handshake.
     unsigned loopback_validations = 0;
     bool primed = false;
-    config.address_validator_ = std::make_shared<ruvia::http_client_address_validator>([&](const ruvia::ip_address& address, std::uint16_t) {
+    config.address_validator_ = std::make_shared<ruvia::http_client_address_validator>([&](const ruvia::ip_address& address, ruvia::port_number) {
         return primed || address != loopback.ip_ || ++loopback_validations <= 2;
     });
     // Configuring DNS refresh must not require the external event loop to be running.
@@ -383,10 +735,10 @@ TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_en
         const auto origin_ref = client.ref();
         const std::array initial{loopback, extra};
         origin_ref.update_dns(initial);
-        auto first = co_await origin_ref.get("/prime").send();
+        auto first = unwrap_client(co_await origin_ref.get("/prime").send());
         const auto original_id = first.connection_info().id_;
         EXPECT_EQ(first.connection_info().remote_.port(), port);
-        const auto first_body = co_await first.collect_body();
+        const auto first_body = unwrap_client(co_await first.bytes());
         EXPECT_EQ(first_body.text(), "ok");
         primed = true;
         const auto deadline = std::chrono::steady_clock::now() + 2s;
@@ -399,8 +751,8 @@ TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_en
             }
             (void)co_await ruvia::sleep_for(worker.worker_, 5ms);
         }
-        auto next = co_await origin_ref.get("/after-refresh").send();
-        const auto next_body = co_await next.collect_body();
+        auto next = unwrap_client(co_await origin_ref.get("/after-refresh").send());
+        const auto next_body = unwrap_client(co_await next.bytes());
         EXPECT_EQ(next_body.text(), "ok");
         EXPECT_EQ(next.connection_info().id_, original_id);
         EXPECT_TRUE(next.connection_info().reused_);
@@ -457,7 +809,7 @@ struct tunnel_peer final {
         unsigned completed = 0;
         bool failed = false;
         try {
-            auto result = co_await client.ref().connect("target.test:443").open();
+            auto result = unwrap_client(co_await client.ref().connect("target.test:443").open());
             auto tunnel = std::move(*result.tunnel());
             for (; completed != 64; ++completed) {
                 co_await tunnel.stream().write("x");
@@ -634,8 +986,8 @@ void exercise_concurrent_tls_preparation(std::optional<std::size_t> cancelled, b
             ++started;
             progress.notify();
             try {
-                auto response = co_await client.ref().with_options({.stop_token_ = cancelled == index ? stop.token() : ruvia::stop_token{}}).get("/").send();
-                const auto bytes = co_await response.collect_body();
+                auto response = unwrap_client(co_await client.ref().with_options({.stop_token_ = cancelled == index ? stop.token() : ruvia::stop_token{}}).get("/").send());
+                const auto bytes = unwrap_client(co_await response.bytes());
                 bodies[index].assign(bytes.text());
             } catch (...) {
                 failures[index] = std::current_exception();
@@ -749,7 +1101,7 @@ TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation
             ruvia::post_status::accepted);
         std::exception_ptr unexpected;
         try {
-            (void)co_await client.ref().get("/").send();
+            (void)unwrap_client(co_await client.ref().get("/").send());
             ADD_FAILURE() << "TLS preparation bypassed the full blocking queue";
         } catch (const ruvia::blocking_operation_rejected& error) {
             EXPECT_EQ(error.status(), ruvia::blocking_status::queue_full);
@@ -762,7 +1114,7 @@ TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation
         // A rejected attempt did not read the file. A later admitted attempt
         // must now report the missing CA, not replay the old queue rejection.
         try {
-            (void)co_await client.ref().get("/").send();
+            (void)unwrap_client(co_await client.ref().get("/").send());
             ADD_FAILURE() << "TLS preparation ignored a missing CA file";
         } catch (const std::system_error&) {
         } catch (...) {
@@ -824,7 +1176,7 @@ void exercise_initial_tls_cancellation(bool raw_tcp, tls_startup_cancel mode) {
                 if (tcp) {
                     co_await tcp->connect(options);
                 } else {
-                    (void)co_await http->ref().with_options(options).get("/").send();
+                    (void)unwrap_client(co_await http->ref().with_options(options).get("/").send());
                 }
                 ADD_FAILURE() << "cancelled TLS startup succeeded";
             } catch (const ruvia::http_client_error& error) {
@@ -918,8 +1270,8 @@ TEST(Ruvia, http_client_tls_refuses_server_initiated_renegotiation) {
     ruvia::http_client client(worker.attachment_.loop(), config);
     auto operation = [&]() -> ruvia::task<void> {
         const acceptor_closer closer{acceptor};
-        auto response = co_await client.ref().get("/renegotiate").send();
-        const auto bytes_value = co_await response.collect_body();
+        auto response = unwrap_client(co_await client.ref().get("/renegotiate").send());
+        const auto bytes_value = unwrap_client(co_await response.bytes());
         EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(bytes_value.bytes().data()), bytes_value.size()), "ok");
         co_await client.shutdown();
         while (!peer_finished) {
@@ -987,7 +1339,7 @@ TEST(Ruvia, tls_client_sends_close_notify_before_closing) {
                             ruvia::http_response response;
                             response.body("ok");
                             (void)connection.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(built.known_method(), response));
-                            (void)connection.submit_data(stream_id, response.body(), ruvia::http2_end_stream::end_stream, 65535);
+                            (void)connection.submit_data(stream_id, response.body(), ruvia::http_stream_end::end_stream, 65535);
                         }
                     }
                 }
@@ -1017,8 +1369,8 @@ TEST(Ruvia, tls_client_sends_close_notify_before_closing) {
         ruvia::http_client client(worker.attachment_.loop(), config);
         auto operation = [&]() -> ruvia::task<void> {
             const acceptor_closer closer{acceptor};
-            auto response = co_await client.ref().get("/close-notify").send();
-            const auto bytes_value = co_await response.collect_body();
+            auto response = unwrap_client(co_await client.ref().get("/close-notify").send());
+            const auto bytes_value = unwrap_client(co_await response.bytes());
             EXPECT_EQ(bytes_value.size(), std::size_t{2});
             co_await client.shutdown();
             while (!peer_finished) {
@@ -1097,8 +1449,8 @@ TEST(Ruvia, http_client_tls_idle_probe_retires_a_connection_with_unread_peer_rec
         auto operation = [&]() -> ruvia::task<void> {
             const acceptor_closer closer{acceptor};
             for (const std::string_view expected : {std::string_view("first"), std::string_view("second")}) {
-                auto response = co_await client.ref().get("/idle").send();
-                const auto bytes_value = co_await response.collect_body();
+                auto response = unwrap_client(co_await client.ref().get("/idle").send());
+                const auto bytes_value = unwrap_client(co_await response.bytes());
                 EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(bytes_value.bytes().data()), bytes_value.size()), expected);
                 while (!idle_sent) {
                     co_await idle_sent_signal.wait();

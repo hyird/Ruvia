@@ -14,7 +14,7 @@
 
 namespace ruvia {
 
-using worker_id_type = std::uint64_t;
+using worker_id = std::uint64_t;
 
 // Stable worker-selection hash of `key` (64-bit FNV-1a; identical on every platform).
 [[nodiscard]] std::uint64_t worker_selection_hash(std::string_view key) noexcept;
@@ -97,6 +97,14 @@ private:
     bool linked_{false};
 };
 
+// 16-byte intrusive completion item posted onto a worker without heap
+// allocation. The caller keeps the node at a stable address until `run_`
+// executes or enqueue_completion() returns false.
+struct worker_completion_node {
+    worker_completion_node* next_{nullptr};
+    void (*run_)(worker_completion_node*) noexcept {nullptr};
+};
+
 class worker_ref final {
 public:
     worker_ref() noexcept = default;
@@ -107,7 +115,7 @@ public:
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] bool accepting() const noexcept;
     [[nodiscard]] bool is_current() const noexcept;
-    [[nodiscard]] worker_id_type id() const noexcept;
+    [[nodiscard]] worker_id id() const noexcept;
 
     // Borrows the active worker's blocking pool, or null if none is bound or
     // the endpoint is empty or detached. The pointer does not extend the pool's
@@ -162,7 +170,7 @@ public:
     // it untouched in the result. An empty callable throws
     // std::invalid_argument before admission, whatever the worker's state.
     template <typename fn_type>
-        requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && detail::move_only_function_target<void, fn_type>
+        requires move_only_function_target<void(), fn_type>
     [[nodiscard]] post_result<> post(fn_type&& fn) const {
         if constexpr (detail::move_only_function_borrow_safe_input<void(), fn_type>) {
             return post_task(move_only_function<void()>(std::forward<fn_type>(fn)));
@@ -176,6 +184,13 @@ public:
     // Resumes `continuation` on the worker in a later turn, never inline --
     // for a coroutine suspended in an operation this worker already runs.
     void defer_resume(std::coroutine_handle<> continuation) const noexcept;
+
+    // Enqueues an intrusive caller-owned completion node on the worker without
+    // allocation; returns false once the execution context has detached.
+    [[nodiscard]] bool enqueue_completion(worker_completion_node& node) const noexcept;
+
+    // Like enqueue_completion(), terminating if the worker has already detached.
+    void enqueue_completion_or_terminate(worker_completion_node& node) const noexcept;
 
     // The completion lane of an operation the worker already admitted:
     // cancellation, cleanup, or result delivery.
@@ -194,6 +209,10 @@ namespace detail {
 
 // What core's own inline headers need beyond the public worker_ref surface.
 struct worker_ref_access final {
+    // On the start worker: keep it runnable and attached through publication
+    // of an Asio-initiated task's completion, even without a root_task owner.
+    static void retain_task_worker(const worker_ref& worker) noexcept;
+    static void release_task_worker(const worker_ref& worker) noexcept;
     static void defer_or_terminate(const worker_ref& worker, move_only_function<void()> task) noexcept;
     // Resumes `continuation` in a later turn of `worker`; inline when the worker
     // has no attached context or posting cannot allocate, rather than strand it.

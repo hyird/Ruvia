@@ -17,7 +17,7 @@ struct http_status_code_policy final {
     static constexpr bool implicit_conversion = false;
     static constexpr const char* invalid_value_message = "HTTP status code must be in 100..599";
 
-    template <detail::standard_integer integer_type>
+    template <standard_integer integer_type>
     [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
         return std::cmp_greater_equal(value, 100) && std::cmp_less_equal(value, 599);
     }
@@ -144,7 +144,7 @@ inline constexpr auto network_authentication_required = http_status_code(511);
 class http_received_status final {
 public:
     // Validate the original integer before narrowing the three-digit code.
-    template <detail::standard_integer integer_type>
+    template <standard_integer integer_type>
     [[nodiscard]] static constexpr std::optional<http_received_status> try_from_value(integer_type value) noexcept {
         if (std::cmp_less(value, 0) || std::cmp_greater(value, 999)) {
             return std::nullopt;
@@ -172,7 +172,7 @@ public:
         return try_from_value(value);
     }
 
-    template <detail::standard_integer integer_type>
+    template <standard_integer integer_type>
     explicit constexpr http_received_status(integer_type value) :
         http_received_status(checked_from_value(value)) {}
 
@@ -196,7 +196,7 @@ public:
     friend constexpr bool operator==(http_received_status, http_received_status) = default;
 
 private:
-    template <detail::standard_integer integer_type>
+    template <standard_integer integer_type>
     [[nodiscard]] static constexpr http_received_status checked_from_value(integer_type value) {
         const auto parsed = try_from_value(value);
         if (!parsed) {

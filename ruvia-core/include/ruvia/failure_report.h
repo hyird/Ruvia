@@ -72,6 +72,10 @@ unhandled_failure_sink set_unhandled_failure_sink(unhandled_failure_sink sink) n
 // so the line stays UTF-8 on Windows.
 void report_unhandled_failure(std::string_view context_value, std::exception_ptr exception, std::size_t occurrences = 1) noexcept;
 
+namespace detail {
+void report_unhandled_failure_detail(std::string_view context_value, std::string_view detail, std::size_t occurrences = 1) noexcept;
+}  // namespace detail
+
 // True for the same exception object, or for two std::exception objects of the
 // same dynamic type with the same what(): the same fault seen by several units.
 [[nodiscard]] bool equivalent_failures(const std::exception_ptr& left, const std::exception_ptr& right) noexcept;

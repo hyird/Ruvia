@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_DATABASE
+
 #include <array>
 #include <concepts>
 #include <cstddef>
@@ -7,6 +9,7 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -142,6 +145,9 @@ struct db_many_to_many final {
     using join_columns_type = std::tuple<>;
 };
 
+template <typename... relations_type>
+struct db_relation_pack final {};
+
 enum class db_generated_type : unsigned char { none,
     stored,
     virtual_ };
@@ -274,7 +280,7 @@ struct db_entity_type_traits<utc_microseconds> {
     static constexpr db_data_type data_type = db_data_type::timestamp_tz;
 };
 template <typename enum_type>
-    requires is_ruvia_enum<enum_type>
+    requires enum_model<enum_type>
 struct db_entity_type_traits<enum_type> {
     using value_type = enum_type;
     static constexpr db_data_type data_type = db_data_type::text;
@@ -380,23 +386,111 @@ struct tuple_filter<predicate_type, t_type, ts_type...> {
     using tail = typename tuple_filter<predicate_type, ts_type...>::type;
     using type = std::conditional_t<predicate_type<t_type>::value, decltype(std::tuple_cat(std::declval<std::tuple<t_type>>(), std::declval<tail>())), tail>;
 };
+template <template <typename> class predicate_type, typename tuple_type>
+struct tuple_filter_from_tuple;
+template <template <typename> class predicate_type, typename... ts_type>
+struct tuple_filter_from_tuple<predicate_type, std::tuple<ts_type...>> {
+    using type = typename tuple_filter<predicate_type, ts_type...>::type;
+};
 template <template <typename> class predicate_type, typename... ts_type>
 using tuple_filter_t = typename tuple_filter<predicate_type, ts_type...>::type;
 
+template <typename t_type>
+struct is_db_relation_pack : std::false_type {};
+template <typename... relations_type>
+struct is_db_relation_pack<::ruvia::db_relation_pack<relations_type...>> : std::true_type {};
+
+template <typename... members_type>
+struct flatten_db_members;
+template <>
+struct flatten_db_members<> {
+    using type = std::tuple<>;
+};
+template <typename head_type, typename... tail_type>
+struct flatten_db_members<head_type, tail_type...> {
+    using tail = typename flatten_db_members<tail_type...>::type;
+    using type = decltype(std::tuple_cat(std::declval<std::tuple<head_type>>(), std::declval<tail>()));
+};
+template <typename... relations_type, typename... tail_type>
+struct flatten_db_members<::ruvia::db_relation_pack<relations_type...>, tail_type...> {
+    using tail = typename flatten_db_members<tail_type...>::type;
+    using type = decltype(std::tuple_cat(std::declval<std::tuple<relations_type...>>(), std::declval<tail>()));
+};
+
+template <typename tuple_type>
+consteval bool unique_entity_tuple_members() {
+    return []<std::size_t... i>(std::index_sequence<i...>) consteval {
+        return unique_entity_columns<std::tuple_element_t<i, tuple_type>...>();
+    }(std::make_index_sequence<std::tuple_size_v<tuple_type>>{});
+}
+
+template <typename tuple_type, template <typename> class predicate_type>
+consteval bool all_tuple_members() {
+    return []<std::size_t... i>(std::index_sequence<i...>) consteval {
+        return (predicate_type<std::tuple_element_t<i, tuple_type>>::value && ...);
+    }(std::make_index_sequence<std::tuple_size_v<tuple_type>>{});
+}
+
+template <std::size_t pos, std::size_t len, std::size_t n>
+consteval fixed_string<len + 1> slice_fixed_string(const fixed_string<n>& source) noexcept {
+    fixed_string<len + 1> result{};
+    for (std::size_t i = 0; i < len; ++i) {
+        result.value_[i] = source.value_[pos + i];
+    }
+    result.value_[len] = '\0';
+    return result;
+}
+
+template <typename entity_type, fixed_string path>
+consteval bool db_has_relation_path() {
+    constexpr std::string_view sv = path.view();
+    if constexpr (sv.empty() || sv.front() == '.' || sv.back() == '.') {
+        return false;
+    } else {
+        constexpr auto dot = sv.find('.');
+        if constexpr (dot == std::string_view::npos) {
+            return detail::descriptor_index<typename entity_type::relations_type, path>() <
+                std::tuple_size_v<typename entity_type::relations_type>;
+        } else {
+            constexpr fixed_string head = slice_fixed_string<0, dot>(path);
+            constexpr auto idx = detail::descriptor_index<typename entity_type::relations_type, head>();
+            if constexpr (idx >= std::tuple_size_v<typename entity_type::relations_type>) {
+                return false;
+            } else {
+                using rel_type = std::tuple_element_t<idx, typename entity_type::relations_type>;
+                using target_type = typename rel_type::target_entity_type;
+                constexpr fixed_string tail = slice_fixed_string<dot + 1, sv.size() - dot - 1>(path);
+                return db_has_relation_path<target_type, tail>();
+            }
+        }
+    }
+}
+
 }  // namespace detail
+
+template <db_mapped_value t_type>
+[[nodiscard]] consteval bool valid_db_column_options(const auto& options) noexcept {
+    return detail::valid_db_column_options<t_type>(options);
+}
 
 // Columns and projections require db_mapped_value: all text is owned.
 // PostgreSQL arrays use std::vector of owning scalar or optional elements.
 // Decoding retains one-dimensional element order and discards the lower bound;
 // multidimensional arrays are rejected with conversion_error.
-// Option combinations that cannot hold (see valid_db_column_options) do not
-// name a column type, so the declaration fails to compile.
 template <fixed_string field_name, db_mapped_value t_type, db_column_options options_type = db_column_options{}>
-    requires(detail::valid_db_column_options<t_type>(options_type))
 struct db_column final {
     static_assert(!detail::is_optional<t_type>::value, "use nullable column options and set_null for entity fields; optional is only for array elements");
     static constexpr auto name = field_name;
     using value_type = t_type;
+    static constexpr db_data_type data_type = options_type.data_type_ == db_data_type::inferred ? detail::db_entity_type_traits<t_type>::data_type : options_type.data_type_;
+    static_assert(!(options_type.identity_ && options_type.generated_type_ != db_generated_type::none), "db_column cannot combine identity_ with generated_type_");
+    static_assert(!(options_type.read_only_ && (options_type.identity_ || options_type.generated_type_ != db_generated_type::none)), "db_column read_only_ cannot be combined with identity_ or generated_type_");
+    static_assert(options_type.enum_name_.view().empty() || options_type.data_type_ == db_data_type::inferred || options_type.data_type_ == db_data_type::array, "db_column enum_name_ cannot override an explicit non-array data_type_");
+    static_assert(!options_type.identity_ || (!detail::is_std_vector<t_type>::value && detail::is_integer_db_data_type(data_type) && !options_type.nullable_), "db_column identity_ requires a non-null integer column");
+    static_assert(!options_type.version_ || (!detail::is_std_vector<t_type>::value && detail::is_integer_db_data_type(data_type) && !options_type.nullable_), "db_column version_ requires a non-null integer column");
+    static_assert(!options_type.primary_key_ || (!options_type.nullable_ && !options_type.delete_date_), "db_column primary_key_ cannot be nullable_ or delete_date_");
+    static_assert((int{options_type.create_date_} + int{options_type.update_date_} + int{options_type.delete_date_} + int{options_type.version_}) <= 1, "db_column may declare at most one lifecycle role (create_date_, update_date_, delete_date_, or version_)");
+    static_assert(!(options_type.update_date_ || options_type.delete_date_ || options_type.version_) || (options_type.generated_type_ == db_generated_type::none && !options_type.read_only_), "db_column update_date_, delete_date_, and version_ require a writable column");
     static consteval auto normalize_options(auto opts) noexcept {
         if (opts.delete_date_) {
             opts.nullable_ = true;
@@ -404,7 +498,6 @@ struct db_column final {
         return opts;
     }
     static constexpr auto options = normalize_options(options_type);
-    static constexpr db_data_type data_type = options_type.data_type_ == db_data_type::inferred ? detail::db_entity_type_traits<t_type>::data_type : options_type.data_type_;
 };
 
 template <typename t_type>
@@ -422,16 +515,23 @@ struct is_db_relation<db_one_to_many<name, target_type, inverse>> : std::true_ty
 template <fixed_string name, typename target_type, typename mapping_type>
 struct is_db_relation<db_many_to_many<name, target_type, mapping_type>> : std::true_type {};
 
+namespace detail {
+template <typename t_type>
+struct is_db_member_valid : std::bool_constant<is_db_column<t_type>::value || is_db_relation<t_type>::value> {};
+}  // namespace detail
+
 // Owning SQL entity storage: three-state column values plus relation slots
 // (to-one target or entity_rows collection, each unset / null / loaded).
 // Members are db_column and SQL relation descriptors with unique names;
 // db_entity_base mixes it into an entity host.
 template <fixed_string table, typename... members_type>
 class db_entity_storage final {
-    static_assert(((is_db_column<members_type>::value || is_db_relation<members_type>::value) && ...), "SQL entities require RUVIA_DB_COLUMN or SQL relation descriptors");
-    using columns_tuple_type = detail::tuple_filter_t<is_db_column, members_type...>;
-    using relations_tuple_type = detail::tuple_filter_t<is_db_relation, members_type...>;
-    static_assert(detail::unique_entity_columns<members_type...>(), "duplicate database entity member name");
+    using flat_members_type = typename detail::flatten_db_members<members_type...>::type;
+    static_assert(detail::all_tuple_members<flat_members_type, detail::is_db_member_valid>(), "SQL entities require RUVIA_DB_COLUMN or SQL relation descriptors");
+    static_assert(((is_db_column<members_type>::value || is_db_relation<members_type>::value || detail::is_db_relation_pack<members_type>::value) && ...), "SQL entities require RUVIA_DB_COLUMN, SQL relation, or RUVIA_DB_RELATIONS descriptors");
+    using columns_tuple_type = typename detail::tuple_filter_from_tuple<is_db_column, flat_members_type>::type;
+    using relations_tuple_type = typename detail::tuple_filter_from_tuple<is_db_relation, flat_members_type>::type;
+    static_assert(detail::unique_entity_tuple_members<flat_members_type>(), "duplicate database entity member name");
     static consteval std::size_t count_lifecycle_columns(auto predicate) noexcept {
         return [&]<typename... cols>(std::tuple<cols...>*) {
             return (std::size_t{predicate(cols::options)} + ... + std::size_t{0});
@@ -489,10 +589,31 @@ class db_entity_storage final {
             return noexcept(std::declval<column_storage&>().template reset<name>());
         }
     }
+    template <fixed_string name, bool relation = is_relation<name>()>
+    struct relation_value_traits {};
+    template <fixed_string name>
+    struct relation_value_traits<name, true> {
+        using descriptor_type = std::tuple_element_t<detail::descriptor_index<relations_tuple_type, name>(), relations_tuple_type>;
+        using stored_type = typename relation_slot_type<descriptor_type>::stored_type;
+    };
+    template <fixed_string name, bool relation = is_relation<name>()>
+    struct member_value_traits {
+        using type = typename column_storage::template column_value_type<name>;
+    };
+    template <fixed_string name>
+    struct member_value_traits<name, true> {
+        using type = typename relation_value_traits<name>::stored_type;
+    };
 
 public:
     using columns_type = columns_tuple_type;
     using relations_type = relations_tuple_type;
+    template <fixed_string name>
+    using member_value_type = typename member_value_traits<name>::type;
+    template <fixed_string name>
+    using field_value_type = member_value_type<name>;
+    template <fixed_string name>
+    using relation_value_type = typename relation_value_traits<name>::stored_type;
     static constexpr std::string_view table_name() noexcept {
         return table.view();
     }
@@ -518,7 +639,7 @@ public:
         return copy;
     }
     template <fixed_string name>
-    [[nodiscard]] const auto& get() const& RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const member_value_type<name>& get() const& RUVIA_LIFETIMEBOUND {
         if constexpr (is_relation<name>()) {
             const auto& s = relation_slot<name>();
             if (s.state_ != decltype(s.state_)::value) {
@@ -530,9 +651,9 @@ public:
         }
     }
     template <fixed_string name>
-    const auto& get() const&& = delete;
+    const member_value_type<name>& get() const&& = delete;
     template <fixed_string name>
-    [[nodiscard]] auto take() && {
+    [[nodiscard]] member_value_type<name> take() && {
         if constexpr (is_relation<name>()) {
             auto& s = relation_slot<name>();
             if (s.state_ != decltype(s.state_)::value) {
@@ -546,9 +667,8 @@ public:
         }
     }
     template <fixed_string name>
-    auto& emplace_relation() & RUVIA_LIFETIMEBOUND
-        requires(is_relation<name>() && !std::tuple_element_t<relation_index<name>(), relations_type>::is_collection)
-    {
+        requires(is_relation<name>() && !relation_value_traits<name>::descriptor_type::is_collection)
+    [[nodiscard]] relation_value_type<name>& emplace_relation() & RUVIA_LIFETIMEBOUND {
         auto& slot = relation_slot<name>();
         using stored_type = typename std::remove_reference_t<decltype(slot)>::stored_type;
         slot.value_ = std::make_unique<stored_type>();
@@ -556,11 +676,11 @@ public:
         return *slot.value_;
     }
     template <fixed_string name>
-    auto& emplace_relation() && = delete;
+        requires(is_relation<name>() && !relation_value_traits<name>::descriptor_type::is_collection)
+    relation_value_type<name>& emplace_relation() && = delete;
     template <fixed_string name>
-    auto& ensure_relation_collection() & RUVIA_LIFETIMEBOUND
-        requires(is_relation<name>() && std::tuple_element_t<relation_index<name>(), relations_type>::is_collection)
-    {
+        requires(is_relation<name>() && relation_value_traits<name>::descriptor_type::is_collection)
+    [[nodiscard]] relation_value_type<name>& ensure_relation_collection() & RUVIA_LIFETIMEBOUND {
         auto& slot = relation_slot<name>();
         if (slot.state_ != decltype(slot.state_)::value) {
             using stored_type = typename std::remove_reference_t<decltype(slot)>::stored_type;
@@ -570,13 +690,13 @@ public:
         return *slot.value_;
     }
     template <fixed_string name>
-    auto& ensure_relation_collection() && = delete;
+        requires(is_relation<name>() && relation_value_traits<name>::descriptor_type::is_collection)
+    relation_value_type<name>& ensure_relation_collection() && = delete;
     // Mutable access to a loaded relation: the to-one target or the
     // entity_rows collection. Throws std::logic_error when not loaded.
     template <fixed_string name>
-    auto& relation() & RUVIA_LIFETIMEBOUND
         requires(is_relation<name>())
-    {
+    [[nodiscard]] relation_value_type<name>& mutable_relation() & RUVIA_LIFETIMEBOUND {
         auto& slot = relation_slot<name>();
         if (slot.state_ != decltype(slot.state_)::value) {
             throw std::logic_error("database entity relation is not loaded");
@@ -584,7 +704,8 @@ public:
         return *slot.value_;
     }
     template <fixed_string name>
-    auto& relation() && = delete;
+        requires(is_relation<name>())
+    relation_value_type<name>& mutable_relation() && = delete;
     template <fixed_string name>
     void set_relation_null() noexcept
         requires(is_relation<name>() && !std::tuple_element_t<relation_index<name>(), relations_type>::is_collection)
@@ -621,6 +742,10 @@ public:
         }
     }
     template <fixed_string name>
+    [[nodiscard]] bool is_loaded() const noexcept {
+        return is_set<name>();
+    }
+    template <fixed_string name>
     [[nodiscard]] bool is_null() const noexcept {
         if constexpr (is_relation<name>()) {
             return relation_slot<name>().state_ == decltype(relation_slot<name>().state_)::null;
@@ -635,6 +760,33 @@ public:
         } else {
             return columns_.template has_value<name>();
         }
+    }
+    [[nodiscard]] bool is_dirty() const noexcept {
+        return columns_.is_dirty();
+    }
+    template <fixed_string name>
+    [[nodiscard]] bool is_dirty() const noexcept
+        requires(!is_relation<name>())
+    {
+        return columns_.template is_dirty<name>();
+    }
+    [[nodiscard]] bool is_column_dirty(std::size_t index) const noexcept {
+        return columns_.is_column_dirty(index);
+    }
+    template <fixed_string name>
+    void mark_dirty() noexcept
+        requires(!is_relation<name>())
+    {
+        columns_.template mark_dirty<name>();
+    }
+    void clear_dirty() noexcept {
+        columns_.clear_dirty();
+    }
+    template <fixed_string name>
+    void clear_dirty() noexcept
+        requires(!is_relation<name>())
+    {
+        columns_.template clear_dirty<name>();
     }
 
 private:
@@ -674,10 +826,18 @@ class db_field_reference final {
     static_assert(db_entity<e_type>, "SQL field references require a DB entity");
     static_assert(e_type::template column_index<field_name>() < std::tuple_size_v<typename e_type::columns_type>);
     using column_type = std::tuple_element_t<e_type::template column_index<field_name>(), typename e_type::columns_type>;
+    using raw_value_type = typename column_type::value_type;
     static constexpr bool is_writable = detail::is_writable_db_column<column_type>();
     static constexpr bool is_numeric = detail::is_numeric_db_column<column_type>();
+    static constexpr bool is_array = detail::is_std_vector<raw_value_type>::value;
 
 public:
+    using entity_type = e_type;
+    using in_value_type = std::conditional_t<
+        std::same_as<raw_value_type, std::string> || std::same_as<raw_value_type, string>,
+        std::string_view,
+        std::conditional_t<std::same_as<raw_value_type, bytes>, byte_view, raw_value_type>>;
+
     constexpr db_field_reference() noexcept = default;
     explicit constexpr db_field_reference(borrowed_text alias) noexcept :
         alias_(alias) {}
@@ -713,79 +873,18 @@ public:
     [[nodiscard]] db_order_term desc(db_nulls_order nulls = db_nulls_order::default_) const {
         return to_expr().desc(nulls);
     }
-
-    [[nodiscard]] db_predicate operator==(const db_expr& rhs) const {
-        return to_expr() == rhs;
+    [[nodiscard]] db_expr operator-() const {
+        return -to_expr();
     }
-    [[nodiscard]] db_predicate operator!=(const db_expr& rhs) const {
-        return to_expr() != rhs;
-    }
-    [[nodiscard]] db_predicate operator<(const db_expr& rhs) const {
-        return to_expr() < rhs;
-    }
-    [[nodiscard]] db_predicate operator<=(const db_expr& rhs) const {
-        return to_expr() <= rhs;
-    }
-    [[nodiscard]] db_predicate operator>(const db_expr& rhs) const {
-        return to_expr() > rhs;
-    }
-    [[nodiscard]] db_predicate operator>=(const db_expr& rhs) const {
-        return to_expr() >= rhs;
-    }
-    template <typename other_e_type, fixed_string other_field>
-    [[nodiscard]] db_predicate operator==(const db_field_reference<other_e_type, other_field>& rhs) const {
-        return to_expr() == rhs.to_expr();
-    }
-    template <typename other_e_type, fixed_string other_field>
-    [[nodiscard]] db_predicate operator!=(const db_field_reference<other_e_type, other_field>& rhs) const {
-        return to_expr() != rhs.to_expr();
-    }
-    template <typename other_e_type, fixed_string other_field>
-    [[nodiscard]] db_predicate operator<(const db_field_reference<other_e_type, other_field>& rhs) const {
-        return to_expr() < rhs.to_expr();
-    }
-    template <typename other_e_type, fixed_string other_field>
-    [[nodiscard]] db_predicate operator<=(const db_field_reference<other_e_type, other_field>& rhs) const {
-        return to_expr() <= rhs.to_expr();
-    }
-    template <typename other_e_type, fixed_string other_field>
-    [[nodiscard]] db_predicate operator>(const db_field_reference<other_e_type, other_field>& rhs) const {
-        return to_expr() > rhs.to_expr();
-    }
-    template <typename other_e_type, fixed_string other_field>
-    [[nodiscard]] db_predicate operator>=(const db_field_reference<other_e_type, other_field>& rhs) const {
-        return to_expr() >= rhs.to_expr();
-    }
-    template <detail::db_parameter v_type>
-    [[nodiscard]] db_predicate operator==(v_type&& rhs) const {
-        return to_expr() == std::forward<v_type>(rhs);
-    }
-    template <detail::db_parameter v_type>
-    [[nodiscard]] db_predicate operator!=(v_type&& rhs) const {
-        return to_expr() != std::forward<v_type>(rhs);
-    }
-    template <detail::db_parameter v_type>
-    [[nodiscard]] db_predicate operator<(v_type&& rhs) const {
-        return to_expr() < std::forward<v_type>(rhs);
-    }
-    template <detail::db_parameter v_type>
-    [[nodiscard]] db_predicate operator<=(v_type&& rhs) const {
-        return to_expr() <= std::forward<v_type>(rhs);
-    }
-    template <detail::db_parameter v_type>
-    [[nodiscard]] db_predicate operator>(v_type&& rhs) const {
-        return to_expr() > std::forward<v_type>(rhs);
-    }
-    template <detail::db_parameter v_type>
-    [[nodiscard]] db_predicate operator>=(v_type&& rhs) const {
-        return to_expr() >= std::forward<v_type>(rhs);
+    [[nodiscard]] db_expr operator~() const {
+        return ~to_expr();
     }
 
-    template <detail::db_parameter v_type>
+    template <db_parameter v_type>
     [[nodiscard]] db_predicate is_distinct_from(v_type&& value) const {
         return to_expr().is_distinct_from(std::forward<v_type>(value));
     }
-    template <detail::db_parameter v_type>
+    template <db_parameter v_type>
     [[nodiscard]] db_predicate is_not_distinct_from(v_type&& value) const {
         return to_expr().is_not_distinct_from(std::forward<v_type>(value));
     }
@@ -802,23 +901,11 @@ public:
     [[nodiscard]] db_predicate not_like(std::string_view pattern) const {
         return to_expr().not_like(pattern);
     }
-    [[nodiscard]] db_predicate ilike(std::string_view pattern) const {
-        return to_expr().ilike(pattern);
-    }
-    [[nodiscard]] db_predicate not_ilike(std::string_view pattern) const {
-        return to_expr().not_ilike(pattern);
-    }
-    [[nodiscard]] db_predicate regex(std::string_view pattern) const {
-        return to_expr().regex(pattern);
-    }
-    [[nodiscard]] db_predicate iregex(std::string_view pattern) const {
-        return to_expr().iregex(pattern);
-    }
-    template <detail::db_parameter lower_type, detail::db_parameter upper_type>
+    template <db_parameter lower_type, db_parameter upper_type>
     [[nodiscard]] db_predicate between(lower_type&& lower, upper_type&& upper) const {
         return to_expr().between(std::forward<lower_type>(lower), std::forward<upper_type>(upper));
     }
-    template <detail::db_parameter lower_type, detail::db_parameter upper_type>
+    template <db_parameter lower_type, db_parameter upper_type>
     [[nodiscard]] db_predicate not_between(lower_type&& lower, upper_type&& upper) const {
         return to_expr().not_between(std::forward<lower_type>(lower), std::forward<upper_type>(upper));
     }
@@ -840,88 +927,52 @@ public:
     [[nodiscard]] db_predicate is_not_false() const {
         return to_expr().is_not_false();
     }
-    template <typename t_type>
-    [[nodiscard]] db_predicate in(std::span<const t_type> values) const {
-        return compare_list(db_binary_operator::in, values);
+
+    [[nodiscard]] db_predicate in(argument_list<in_value_type> values) const
+        requires(!is_array && db_parameter<const in_value_type&>)
+    {
+        return compare_list(detail::db_binary_op::in, values.span());
     }
-    template <typename t_type>
-    [[nodiscard]] db_predicate in(std::initializer_list<t_type> values) const {
-        return in(std::span<const t_type>(values.begin(), values.size()));
+    template <std::ranges::contiguous_range range_type>
+        requires(!is_array) && std::ranges::sized_range<range_type> &&
+        (!std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, in_value_type>) &&
+        db_parameter<const std::ranges::range_value_t<range_type>&>
+    [[nodiscard]] db_predicate in(range_type&& values) const {
+        using element_type = std::remove_cv_t<std::ranges::range_value_t<range_type>>;
+        return compare_list(detail::db_binary_op::in, std::span<const element_type>(std::ranges::data(values), std::ranges::size(values)));
     }
-    template <typename t_type>
-    [[nodiscard]] db_predicate not_in(std::span<const t_type> values) const {
-        return compare_list(db_binary_operator::not_in, values);
+    [[nodiscard]] db_predicate not_in(argument_list<in_value_type> values) const
+        requires(!is_array && db_parameter<const in_value_type&>)
+    {
+        return compare_list(detail::db_binary_op::not_in, values.span());
     }
-    template <typename t_type>
-    [[nodiscard]] db_predicate not_in(std::initializer_list<t_type> values) const {
-        return not_in(std::span<const t_type>(values.begin(), values.size()));
+    template <std::ranges::contiguous_range range_type>
+        requires(!is_array) && std::ranges::sized_range<range_type> &&
+        (!std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, in_value_type>) &&
+        db_parameter<const std::ranges::range_value_t<range_type>&>
+    [[nodiscard]] db_predicate not_in(range_type&& values) const {
+        using element_type = std::remove_cv_t<std::ranges::range_value_t<range_type>>;
+        return compare_list(detail::db_binary_op::not_in, std::span<const element_type>(std::ranges::data(values), std::ranges::size(values)));
     }
     [[nodiscard]] db_predicate in(const db_query& subquery) const {
-        return compare_subquery(db_binary_operator::in, subquery);
+        return compare_subquery(detail::db_binary_op::in, subquery);
     }
     [[nodiscard]] db_predicate not_in(const db_query& subquery) const {
-        return compare_subquery(db_binary_operator::not_in, subquery);
+        return compare_subquery(detail::db_binary_op::not_in, subquery);
     }
     template <typename subquery_type>
         requires requires(const subquery_type& s) {
             { s.query() } -> std::same_as<const db_query&>;
         }
     [[nodiscard]] db_predicate in(const subquery_type& subquery) const {
-        return compare_subquery(db_binary_operator::in, subquery.query());
+        return compare_subquery(detail::db_binary_op::in, subquery.query());
     }
     template <typename subquery_type>
         requires requires(const subquery_type& s) {
             { s.query() } -> std::same_as<const db_query&>;
         }
     [[nodiscard]] db_predicate not_in(const subquery_type& subquery) const {
-        return compare_subquery(db_binary_operator::not_in, subquery.query());
-    }
-
-    template <typename t_type>
-    [[nodiscard]] db_predicate array_contains(std::span<const t_type> values) const {
-        return compare_array(db_binary_operator::array_contains, values);
-    }
-    template <typename t_type>
-    [[nodiscard]] db_predicate array_contains(std::initializer_list<t_type> values) const {
-        return array_contains(std::span<const t_type>(values.begin(), values.size()));
-    }
-    template <typename t_type>
-    [[nodiscard]] db_predicate array_contained_by(std::span<const t_type> values) const {
-        return compare_array(db_binary_operator::array_contained_by, values);
-    }
-    template <typename t_type>
-    [[nodiscard]] db_predicate array_contained_by(std::initializer_list<t_type> values) const {
-        return array_contained_by(std::span<const t_type>(values.begin(), values.size()));
-    }
-    template <typename t_type>
-    [[nodiscard]] db_predicate array_overlap(std::span<const t_type> values) const {
-        return compare_array(db_binary_operator::array_overlap, values);
-    }
-    template <typename t_type>
-    [[nodiscard]] db_predicate array_overlap(std::initializer_list<t_type> values) const {
-        return array_overlap(std::span<const t_type>(values.begin(), values.size()));
-    }
-
-    [[nodiscard]] db_predicate json_contains(std::string_view json_text) const {
-        return compare_json(db_binary_operator::json_contains, json_text);
-    }
-    [[nodiscard]] db_predicate json_contained_by(std::string_view json_text) const {
-        return compare_json(db_binary_operator::json_contained_by, json_text);
-    }
-    [[nodiscard]] db_predicate json_has_key(std::string_view key) const {
-        return to_expr().compare_expr(db_binary_operator::json_has_key, db_expr::value(key));
-    }
-    [[nodiscard]] db_predicate json_has_any_key(argument_list<std::string_view> keys) const {
-        return compare_json_keys(db_binary_operator::json_has_any_key, keys.span());
-    }
-    [[nodiscard]] db_predicate json_has_all_keys(argument_list<std::string_view> keys) const {
-        return compare_json_keys(db_binary_operator::json_has_all_keys, keys.span());
-    }
-    [[nodiscard]] db_predicate json_text_equals(std::string_view key, std::string_view value) const {
-        return to_expr().json_get_text(key) == value;
-    }
-    [[nodiscard]] db_predicate json_path_text_equals(argument_list<std::string_view> path, std::string_view value) const {
-        return to_expr().json_path_text(path.span()) == value;
+        return compare_subquery(detail::db_binary_op::not_in, subquery.query());
     }
 
     [[nodiscard]] db_selection select() const {
@@ -930,7 +981,7 @@ public:
     [[nodiscard]] db_selection as(borrowed_text alias_name) const {
         return to_expr().as(alias_name);
     }
-    template <detail::db_parameter v_type>
+    template <db_parameter v_type>
     [[nodiscard]] db_selection coalesce(v_type&& fallback, borrowed_text alias_name = field_name.view()) const {
         return db_expr::coalesce({to_expr(), db_expr::value(std::forward<v_type>(fallback))}).as(alias_name);
     }
@@ -942,15 +993,10 @@ public:
         return db_expr::coalesce({col_expr, db_expr::value(fallback)}).as(alias_name);
     }
 
-    template <detail::db_parameter v_type>
+    template <db_parameter v_type>
         requires(is_writable && (!std::same_as<std::remove_cvref_t<v_type>, std::nullptr_t> || column_type::options.nullable_))
     [[nodiscard]] db_assignment set(v_type&& value) const {
         return db_assignment{field_name.view(), db_expr::value(std::forward<v_type>(value))};
-    }
-    template <detail::db_parameter v_type>
-        requires(is_writable && (!std::same_as<std::remove_cvref_t<v_type>, std::nullptr_t> || column_type::options.nullable_))
-    [[nodiscard]] db_assignment operator=(v_type&& value) const {
-        return set(std::forward<v_type>(value));
     }
     [[nodiscard]] db_assignment set(const db_expr& value) const
         requires is_writable
@@ -959,11 +1005,6 @@ public:
             throw std::invalid_argument("cannot assign an empty database expression");
         }
         return db_assignment{field_name.view(), value};
-    }
-    [[nodiscard]] db_assignment operator=(const db_expr& value) const
-        requires is_writable
-    {
-        return set(value);
     }
     [[nodiscard]] db_assignment set_null() const
         requires(is_writable && column_type::options.nullable_)
@@ -1001,53 +1042,144 @@ public:
     [[nodiscard]] db_assignment increment(number_type value = number_type{1}) const {
         return db_assignment{field_name.view(), to_expr() + value};
     }
-    template <typename number_type>
-        requires(is_writable && is_numeric && (std::integral<number_type> || std::floating_point<number_type>) && !std::same_as<number_type, bool>)
-    [[nodiscard]] db_assignment operator+=(number_type value) const {
-        return increment(value);
-    }
     template <typename number_type = std::int64_t>
         requires(is_writable && is_numeric && (std::integral<number_type> || std::floating_point<number_type>) && !std::same_as<number_type, bool>)
     [[nodiscard]] db_assignment decrement(number_type value = number_type{1}) const {
         return db_assignment{field_name.view(), to_expr() - value};
     }
-    template <typename number_type>
-        requires(is_writable && is_numeric && (std::integral<number_type> || std::floating_point<number_type>) && !std::same_as<number_type, bool>)
-    [[nodiscard]] db_assignment operator-=(number_type value) const {
-        return decrement(value);
-    }
 
 private:
+    template <typename, fixed_string>
+    friend class pg_field_reference;
+
     template <typename t_type>
-    [[nodiscard]] db_predicate compare_list(db_binary_operator op, std::span<const t_type> values) const {
+    [[nodiscard]] db_predicate compare_list(detail::db_binary_op op, std::span<const t_type> values) const {
         return db_predicate(detail::db_owned_expression::make_in_list(to_expr().owned(), op, values));
     }
-    [[nodiscard]] db_predicate compare_subquery(db_binary_operator op, const db_query& subquery) const {
+    [[nodiscard]] db_predicate compare_subquery(detail::db_binary_op op, const db_query& subquery) const {
         return db_predicate(detail::db_owned_expression::make_in_subquery(to_expr().owned(), op, subquery));
-    }
-    [[nodiscard]] db_predicate compare_json(db_binary_operator op, std::string_view json_text) const {
-        return to_expr().compare_expr(op, db_expr::value(json_text).cast(db_data_type::jsonb));
-    }
-    [[nodiscard]] db_predicate compare_json_keys(db_binary_operator op, std::span<const std::string_view> keys) const {
-        return db_predicate(detail::db_owned_expression::make_json_path_op(to_expr().owned(), op, keys));
-    }
-    template <typename t_type>
-    db_predicate compare_array(db_binary_operator op, std::span<const t_type> values) const {
-        static_assert(detail::is_std_vector<typename column_type::value_type>::value, "array predicates require an array column");
-        using item_type = typename detail::is_std_vector<typename column_type::value_type>::value_type;
-        constexpr auto type = column_type::options.data_type_ == db_data_type::inferred || column_type::options.data_type_ == db_data_type::array ? detail::db_entity_type_traits<item_type>::data_type : column_type::options.data_type_;
-        const db_type_definition array_type{
-            .data_type_ = type,
-            .length_ = column_type::options.length_,
-            .precision_ = column_type::options.precision_,
-            .scale_ = column_type::options.scale_,
-            .array_ = true,
-        };
-        return db_predicate(detail::db_owned_expression::make_array_op(to_expr().owned(), op, values, array_type));
     }
 
     borrowed_text alias_{};
 };
+
+namespace detail {
+template <typename e_type, fixed_string field_name>
+inline constexpr bool is_db_field_reference_v<db_field_reference<e_type, field_name>> = true;
+}  // namespace detail
+
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator+(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() + std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator+(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) + rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator-(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() - std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator-(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) - rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator*(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() * std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator*(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) * rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator/(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() / std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator/(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) / rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator%(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() % std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator%(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) % rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator&(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() & std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator&(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) & rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator|(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() | std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator|(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) | rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator^(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() ^ std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_expr operator^(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) ^ rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator==(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() == std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator==(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) == rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator!=(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() != std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator!=(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) != rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator<(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() < std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator<(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) < rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator<=(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() <= std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator<=(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) <= rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator>(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() > std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator>(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) > rhs.to_expr();
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator>=(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
+    return lhs.to_expr() >= std::forward<v_type>(rhs);
+}
+template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
+[[nodiscard]] db_predicate operator>=(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
+    return std::forward<v_type>(lhs) >= rhs.to_expr();
+}
 
 #define RUVIA_DB_COLUMN(name, value_type, ...) ::ruvia::db_column<::ruvia::fixed_string{#name}, value_type __VA_OPT__(, ) __VA_ARGS__>
 #define RUVIA_DB_JOIN_COLUMN(local, referenced) ::ruvia::db_join_column<::ruvia::fixed_string{#local}, ::ruvia::fixed_string{#referenced}>
@@ -1058,6 +1190,25 @@ private:
 #define RUVIA_DB_ONE_TO_ONE(name, target, ...) ::ruvia::db_one_to_one<::ruvia::fixed_string{#name}, target, __VA_ARGS__>
 #define RUVIA_DB_ONE_TO_MANY(name, target, inverse) ::ruvia::db_one_to_many<::ruvia::fixed_string{#name}, target, ::ruvia::fixed_string{#inverse}>
 #define RUVIA_DB_MANY_TO_MANY(name, target, mapping_type) ::ruvia::db_many_to_many<::ruvia::fixed_string{#name}, target, mapping_type>
+#define RUVIA_DB_RELATIONS(...) ::ruvia::db_relation_pack<__VA_ARGS__>
+
+template <typename e_type, fixed_string relation_path>
+class db_relation_reference final {
+    static_assert(db_entity<e_type>, "SQL relation references require a DB entity");
+    static_assert(detail::db_has_relation_path<e_type, relation_path>(), "unknown database entity relation");
+
+public:
+    using entity_type = e_type;
+
+    constexpr db_relation_reference() noexcept = default;
+
+    [[nodiscard]] static constexpr std::string_view path() noexcept {
+        return relation_path.view();
+    }
+    [[nodiscard]] constexpr operator borrowed_text() const noexcept {
+        return borrowed_text(relation_path.view());
+    }
+};
 
 // Zero-overhead CRTP host of a SQL entity: `struct user final :
 // db_entity_base<user, "users", members...> {};` satisfies db_entity.
@@ -1071,37 +1222,44 @@ public:
     using db_entity_type = derived_type;
     using relations_type = typename storage_type::relations_type;
 
+    template <fixed_string relation_name>
+    using relation_value_type = typename storage_type::template relation_value_type<relation_name>;
+
     static constexpr std::string_view table_name() noexcept {
         return storage_type::table_name();
     }
     template <fixed_string field_name>
-    static constexpr db_field_reference<derived_type, field_name> column(borrowed_text alias = {}) noexcept {
+    [[nodiscard]] static constexpr db_field_reference<derived_type, field_name> column(borrowed_text alias = {}) noexcept {
         return db_field_reference<derived_type, field_name>(alias);
     }
+    template <fixed_string relation_path>
+    [[nodiscard]] static consteval db_relation_reference<derived_type, relation_path> relation() noexcept {
+        return db_relation_reference<derived_type, relation_path>{};
+    }
     template <fixed_string relation_name>
-    auto& emplace_relation() & RUVIA_LIFETIMEBOUND
         requires requires(storage_type& owned) { owned.template emplace_relation<relation_name>(); }
-    {
+    [[nodiscard]] relation_value_type<relation_name>& emplace_relation() & RUVIA_LIFETIMEBOUND {
         return this->storage().template emplace_relation<relation_name>();
     }
     template <fixed_string relation_name>
-    auto& emplace_relation() && = delete;
+        requires requires(storage_type& owned) { owned.template emplace_relation<relation_name>(); }
+    relation_value_type<relation_name>& emplace_relation() && = delete;
     template <fixed_string relation_name>
-    auto& ensure_relation_collection() & RUVIA_LIFETIMEBOUND
         requires requires(storage_type& owned) { owned.template ensure_relation_collection<relation_name>(); }
-    {
+    [[nodiscard]] relation_value_type<relation_name>& ensure_relation_collection() & RUVIA_LIFETIMEBOUND {
         return this->storage().template ensure_relation_collection<relation_name>();
     }
     template <fixed_string relation_name>
-    auto& ensure_relation_collection() && = delete;
+        requires requires(storage_type& owned) { owned.template ensure_relation_collection<relation_name>(); }
+    relation_value_type<relation_name>& ensure_relation_collection() && = delete;
     template <fixed_string relation_name>
-    auto& relation() & RUVIA_LIFETIMEBOUND
-        requires requires(storage_type& owned) { owned.template relation<relation_name>(); }
-    {
-        return this->storage().template relation<relation_name>();
+        requires requires(storage_type& owned) { owned.template mutable_relation<relation_name>(); }
+    [[nodiscard]] relation_value_type<relation_name>& mutable_relation() & RUVIA_LIFETIMEBOUND {
+        return this->storage().template mutable_relation<relation_name>();
     }
     template <fixed_string relation_name>
-    auto& relation() && = delete;
+        requires requires(storage_type& owned) { owned.template mutable_relation<relation_name>(); }
+    relation_value_type<relation_name>& mutable_relation() && = delete;
     template <fixed_string relation_name>
     derived_type& set_relation_null() & noexcept RUVIA_LIFETIMEBOUND
         requires requires(storage_type& owned) { owned.template set_relation_null<relation_name>(); }
@@ -1124,10 +1282,10 @@ public:
 };
 
 #define RUVIA_DB_ENTITY(name, table, ...) \
-    struct name final : ::ruvia::db_entity_base<name, ::ruvia::fixed_string{table}, __VA_ARGS__> {};
+    struct name final : ::ruvia::db_entity_base<name, ::ruvia::fixed_string{table}, __VA_ARGS__> {}
 
 #define RUVIA_DB_PROJECTION(name, ...) \
-    struct name final : ::ruvia::db_projection_base<name, __VA_ARGS__> {};
+    struct name final : ::ruvia::db_projection_base<name, __VA_ARGS__> {}
 
 }  // namespace ruvia
 
@@ -1287,3 +1445,5 @@ consteval auto db_primary_key_columns() {
 }
 
 }  // namespace ruvia::detail
+
+#endif  // RUVIA_ENABLE_DATABASE

@@ -1,8 +1,13 @@
 #include "ruvia/middleware.h"
 
+#include <array>
+#include <coroutine>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
+#include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -25,45 +30,8 @@ namespace {
 
 void store_next_misuse_error(context& context_value, const char* message, std::string_view code) {
     detail::context_access::set_error(context_value, std::make_exception_ptr(std::logic_error(message)));
-    detail::context_access::set_response(context_value, detail::make_default_error_response(http_error_info({.status_ = ruvia::http_status::internal_server_error, .code_ = code, .message_ = message})));
+    detail::context_access::set_response(context_value, detail::make_default_error_response(http_error_view{.status_ = ruvia::http_status::internal_server_error, .code_ = code, .message_ = message}));
 }
-
-[[nodiscard]] bool validate_next_invocation(const detail::next_state& state_value) {
-    auto& context_value = *state_value.context_;
-    if (state_value.invocation_ != detail::next_state::invocation_type::ready) {
-        store_next_misuse_error(context_value, "next() called multiple times", "next_called_multiple_times");
-        return false;
-    }
-    if (detail::context_access::has_response(context_value)) {
-        store_next_misuse_error(context_value, "next() called after respond()", "next_called_after_response");
-        return false;
-    }
-    return true;
-}
-
-task<void> ignore_expired_next(detail::next_state) {
-    co_return;
-}
-
-// Expires a hop's next() when the frame that received it completes, so a
-// stored next() called later is ignored.
-class next_control_scope final {
-public:
-    explicit next_control_scope(detail::next_state::control_type& control) noexcept :
-        control_(control) {}
-
-    next_control_scope(const next_control_scope&) = delete;
-    next_control_scope& operator=(const next_control_scope&) = delete;
-
-    ~next_control_scope() {
-        control_.expire();
-    }
-
-private:
-    detail::next_state::control_type& control_;
-};
-
-task<void> run_chain_hop(detail::next_state state_value);
 
 [[nodiscard]] std::size_t applicable_frame(const detail::middleware_chain& chain, std::size_t index, const context& context_value) noexcept {
     if (chain.scopes_.empty()) {
@@ -77,51 +45,280 @@ task<void> run_chain_hop(detail::next_state state_value);
     return index;
 }
 
-// One coroutine per hop: the entry hop (no control) lets failures propagate to
-// the dispatcher; every hop reached through next() validates the single-shot
-// invocation first and contains failures below it through the chain's policy.
-task<void> run_chain_hop(detail::next_state state_value) {
+}  // namespace
+
+namespace detail {
+
+struct next_access final {
+    [[nodiscard]] static next* construct_at(void* storage, next_state state_value) noexcept {
+        return ::new (storage) next(state_value);
+    }
+};
+
+struct pipeline_coordinator_state final {
+    enum class step_event : std::uint8_t {
+        none,
+        next_requested,
+        task_completed,
+    };
+
+    struct hop_slot final {
+        hop_slot() noexcept = default;
+        hop_slot(const hop_slot&) = delete;
+        hop_slot& operator=(const hop_slot&) = delete;
+        ~hop_slot() {
+            reset_next();
+            reset_awaiter();
+        }
+
+        void emplace_awaiter(task<void>&& task_value) {
+            awaiter_ = ::new (static_cast<void*>(awaiter_storage_)) task_awaiter<void>(std::move(task_value).operator co_await());
+        }
+
+        void reset_awaiter() noexcept {
+            if (awaiter_ != nullptr) {
+                std::exchange(awaiter_, nullptr)->~task_awaiter<void>();
+            }
+        }
+
+        void emplace_next(next_state state_value) noexcept {
+            reset_next();
+            next_ = next_access::construct_at(static_cast<void*>(next_storage_), state_value);
+        }
+
+        void reset_next() noexcept {
+            if (next_ != nullptr) {
+                std::exchange(next_, nullptr)->~next();
+            }
+        }
+
+        alignas(task_awaiter<void>) std::byte awaiter_storage_[sizeof(task_awaiter<void>)]{};
+        task_awaiter<void>* awaiter_{nullptr};
+        next_state::control_type control_{};
+        alignas(next) std::byte next_storage_[sizeof(next)]{};
+        next* next_{nullptr};
+        std::coroutine_handle<> paused_continuation_{};
+        std::exception_ptr next_exception_{};
+    };
+
+    static constexpr std::size_t inline_capacity = 8;
+
+    pipeline_coordinator_state(const middleware_chain& chain, context& context_value, std::size_t max_hops) :
+        chain_(chain),
+        context_(context_value) {
+        if (max_hops > inline_capacity) {
+            heap_hops_ = std::make_unique<hop_slot[]>(max_hops);
+        }
+    }
+
+    pipeline_coordinator_state(const pipeline_coordinator_state&) = delete;
+    pipeline_coordinator_state& operator=(const pipeline_coordinator_state&) = delete;
+
+    [[nodiscard]] hop_slot& slot_at(std::size_t index) noexcept {
+        return heap_hops_ != nullptr ? heap_hops_[index] : inline_hops_[index];
+    }
+
+    const middleware_chain& chain_;
+    context& context_;
+    std::coroutine_handle<> coordinator_handle_{};
+    step_event event_{step_event::none};
+    std::coroutine_handle<> incoming_continuation_{};
+    std::size_t depth_{0};
+    std::array<hop_slot, inline_capacity> inline_hops_{};
+    std::unique_ptr<hop_slot[]> heap_hops_{};
+};
+
+namespace {
+
+struct pipeline_step_awaiter final {
+    pipeline_coordinator_state& coordinator_;
+    pipeline_coordinator_state::hop_slot& slot_;
+    bool starting_;
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        return starting_ && slot_.awaiter_->await_ready();
+    }
+
+    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> self_handle) noexcept {
+        coordinator_.coordinator_handle_ = self_handle;
+        coordinator_.event_ = pipeline_coordinator_state::step_event::none;
+        coordinator_.incoming_continuation_ = {};
+        if (starting_) {
+            return slot_.awaiter_->await_suspend(self_handle);
+        }
+        return slot_.paused_continuation_;
+    }
+
+    void await_resume() noexcept {}
+};
+
+}  // namespace
+
+bool prepare_next_await(next_state& state_value) {
+    if (state_value.invocation_ == next_state::invocation_type::expired || state_value.coordinator_ == nullptr || state_value.context_ == nullptr) {
+        return true;
+    }
     auto& context_value = *state_value.context_;
-    const auto& chain = *state_value.chain_;
-    const bool contained = state_value.control_ != nullptr;
-    if (contained && !validate_next_invocation(state_value)) {
-        co_return;
+    if (state_value.invocation_ != next_state::invocation_type::ready) {
+        store_next_misuse_error(context_value, "next() called multiple times", "next_called_multiple_times");
+        return true;
     }
-    std::exception_ptr exception;
-    try {
-        const auto index = applicable_frame(chain, state_value.index_, context_value);
-        if (index >= chain.frames_.size()) {
-            co_await chain.terminal_(context_value);
-        } else {
-            auto& hop = detail::context_access::emplace_next_hop(context_value, chain, index + 1, &run_chain_hop);
-            const next_control_scope control_scope(hop.control_);
-            co_await chain.frames_[index](context_value, hop.next_);
-        }
-    } catch (...) {
-        if (!contained) {
-            throw;
-        }
-        exception = std::current_exception();
+    if (detail::context_access::has_response(context_value)) {
+        store_next_misuse_error(context_value, "next() called after respond()", "next_called_after_response");
+        return true;
     }
-    if (exception != nullptr) {
-        co_await chain.table_.finalize_failure<void>(context_value, std::move(exception));
+    return false;
+}
+
+std::coroutine_handle<> suspend_next_await(const next_state& state_value, std::coroutine_handle<> continuation) noexcept {
+    auto& coord = *state_value.coordinator_;
+    coord.event_ = pipeline_coordinator_state::step_event::next_requested;
+    coord.incoming_continuation_ = continuation;
+    return coord.coordinator_handle_;
+}
+
+void resume_next_await(const next_state& state_value) {
+    if (state_value.coordinator_ == nullptr) {
+        return;
+    }
+    auto& slot = state_value.coordinator_->slot_at(state_value.slot_index_);
+    if (slot.next_exception_ != nullptr) {
+        std::rethrow_exception(std::exchange(slot.next_exception_, nullptr));
     }
 }
 
-}  // namespace
+task<void> run_chain(const middleware_chain& chain, context& context_value) {
+    enum class pipeline_phase : std::uint8_t {
+        before,
+        terminal,
+        after,
+    };
+
+    const std::size_t frame_count = chain.frames_.size();
+    pipeline_coordinator_state coord(chain, context_value, frame_count);
+    std::size_t index = 0;
+    pipeline_phase phase = pipeline_phase::before;
+
+    for (;;) {
+        std::exception_ptr failure;
+        if (phase == pipeline_phase::before) {
+            index = applicable_frame(chain, index, context_value);
+            if (index >= frame_count) {
+                phase = pipeline_phase::terminal;
+                continue;
+            }
+            auto& slot = coord.slot_at(coord.depth_);
+            slot.control_ = next_state::control_type{};
+            slot.paused_continuation_ = {};
+            slot.next_exception_ = {};
+            slot.emplace_next(next_state{
+                .coordinator_ = &coord,
+                .context_ = &context_value,
+                .control_ = &slot.control_,
+                .slot_index_ = coord.depth_,
+                .invocation_ = next_state::invocation_type::ready,
+            });
+            try {
+                auto mw_task = chain.frames_[index](context_value, *slot.next_);
+                slot.emplace_awaiter(std::move(mw_task));
+            } catch (...) {
+                slot.control_.expire();
+                slot.reset_next();
+                slot.reset_awaiter();
+                failure = std::current_exception();
+            }
+            if (failure == nullptr) {
+                co_await pipeline_step_awaiter{coord, slot, /*starting_=*/true};
+                if (coord.event_ == pipeline_coordinator_state::step_event::next_requested) {
+                    slot.paused_continuation_ = coord.incoming_continuation_;
+                    ++coord.depth_;
+                    ++index;
+                    continue;
+                }
+                slot.control_.expire();
+                slot.reset_next();
+                try {
+                    slot.awaiter_->await_resume();
+                } catch (...) {
+                    failure = std::current_exception();
+                }
+                slot.reset_awaiter();
+                if (failure == nullptr) {
+                    if (coord.depth_ == 0) {
+                        co_return;
+                    }
+                    phase = pipeline_phase::after;
+                    continue;
+                }
+            }
+        } else if (phase == pipeline_phase::terminal) {
+            try {
+                co_await chain.terminal_(context_value);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            if (failure == nullptr) {
+                if (coord.depth_ == 0) {
+                    co_return;
+                }
+                phase = pipeline_phase::after;
+                continue;
+            }
+        } else {
+            // pipeline_phase::after: resume each paused middleware frame in LIFO order.
+            --coord.depth_;
+            auto& slot = coord.slot_at(coord.depth_);
+            co_await pipeline_step_awaiter{coord, slot, /*starting_=*/false};
+            slot.control_.expire();
+            slot.reset_next();
+            try {
+                slot.awaiter_->await_resume();
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            slot.reset_awaiter();
+            if (failure == nullptr) {
+                if (coord.depth_ == 0) {
+                    co_return;
+                }
+                continue;
+            }
+        }
+
+        // Handle captured failure outside catch blocks (C++20 forbids co_await in catch).
+        if (coord.depth_ == 0) {
+            std::rethrow_exception(failure);
+        }
+        std::exception_ptr finalize_failure;
+        try {
+            co_await chain.table_.finalize_failure<void>(context_value, std::move(failure));
+        } catch (...) {
+            finalize_failure = std::current_exception();
+        }
+        if (finalize_failure != nullptr) {
+            coord.slot_at(coord.depth_ - 1).next_exception_ = std::move(finalize_failure);
+        }
+        phase = pipeline_phase::after;
+    }
+}
+
+}  // namespace detail
 
 next::awaitable next::operator()() & {
     auto state_value = state_;
     auto* control = state_value.control_;
     state_value.invocation_ = control == nullptr ? detail::next_state::invocation_type::expired : control->begin_invocation();
-    if (state_value.invocation_ == detail::next_state::invocation_type::expired) {
-        return awaitable(state_value, &ignore_expired_next);
-    }
-    return awaitable(state_value, invoke_);
+    return awaitable(state_value);
 }
 
-task<void> detail::run_chain(const middleware_chain& chain, context& context_value) {
-    return run_chain_hop(next_state{.chain_ = &chain, .context_ = &context_value});
+next::awaitable::awaiter next::awaitable::operator co_await() && {
+    auto state_value = state_;
+    if (phase_ == phase_type::awaited) {
+        state_value.invocation_ = detail::next_state::invocation_type::repeated;
+    }
+    phase_ = phase_type::awaited;
+    const bool ready = detail::prepare_next_await(state_value);
+    return awaiter(state_value, ready);
 }
 
 detail::middleware_chain detail::route_table::route_chain(const route_entry& route) const noexcept {
@@ -197,5 +394,6 @@ task<result_type> detail::route_table::finalize_failure(context& context_value, 
 }
 
 template task<http_response> detail::route_table::finalize_failure<http_response>(context&, std::exception_ptr) const;
+template task<void> detail::route_table::finalize_failure<void>(context&, std::exception_ptr) const;
 
 }  // namespace ruvia

@@ -1,17 +1,19 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <exception>
-#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/task.h"
 #include "ruvia/validation_issue.h"
@@ -19,106 +21,309 @@
 namespace ruvia {
 
 class context;
+class http_error_value;
 
-struct http_error_info_options final {
+// Non-owning Web application error view used by context and custom error
+// handlers. Designated-initialized at call sites; basic_string rvalues and
+// temporary owning validation-issue ranges are rejected by borrowed_text /
+// borrowed_validation_issues.
+struct http_error_view final {
     http_status_code status_{http_status::internal_server_error};
     borrowed_text code_{};
     borrowed_text message_{};
+    borrowed_text details_{};
     borrowed_text status_text_{};
     borrowed_validation_issues validation_issues_{};
-};
-
-// Non-owning Web application error metadata used by context and custom error
-// handlers. Every borrowed value must outlive this view; basic_string rvalues
-// and temporary owning validation-issue ranges are rejected. The JSON error
-// envelope is a framework product concern, not an HTTP protocol primitive, so
-// this type belongs to ruvia-web.
-class http_error_info final {
-public:
-    constexpr explicit http_error_info(http_error_info_options options = {}) noexcept :
-        status_(options.status_),
-        status_text_(options.status_text_.view()),
-        code_(options.code_.view()),
-        message_(options.message_.view()),
-        validation_issues_(options.validation_issues_.view()) {}
+    borrowed_text accepted_codings_{};
 
     [[nodiscard]] constexpr http_status_code status() const noexcept {
         return status_;
     }
 
     [[nodiscard]] constexpr std::string_view status_text() const noexcept {
-        return status_text_;
+        return status_text_.view();
     }
 
     [[nodiscard]] constexpr std::string_view code() const noexcept {
-        return code_;
+        return code_.view();
     }
 
     [[nodiscard]] constexpr std::string_view message() const noexcept {
-        return message_;
+        return message_.view();
+    }
+
+    [[nodiscard]] constexpr std::string_view details() const noexcept {
+        return details_.view();
     }
 
     [[nodiscard]] constexpr std::span<const validation_issue> validation_issues() const noexcept {
-        return validation_issues_;
+        return validation_issues_.view();
     }
 
-private:
-    http_status_code status_{http_status::internal_server_error};
-    std::string_view status_text_{};
-    std::string_view code_{};
-    std::string_view message_{};
-    std::span<const validation_issue> validation_issues_{};
+    [[nodiscard]] constexpr std::string_view accepted_codings() const noexcept {
+        return accepted_codings_.view();
+    }
+
+    [[nodiscard]] http_error_value to_owned() const;
 };
 
-// The owning Web application error: status, code, message, status text and
-// validation issues are deep-copied from the options.
-class http_error final : public std::exception {
+// Owning Web application error value (pure value type; never thrown). Carries
+// HTTP status, stable code, message, optional diagnostic details, status text,
+// field validation issues, and accepted content codings safely across
+// asynchronous boundaries.
+class http_error_value final {
 public:
-    explicit http_error(http_error_info_options options);
-    // 接管已由领域验证收集的诊断；文本参数仍复制拥有。
-    http_error(http_status_code status, std::string_view code, std::string_view message, std::string_view status_text, std::vector<validation_issue>&& issues);
-    http_error(const http_error&) noexcept = default;
-    http_error& operator=(const http_error&) noexcept = default;
-    http_error(http_error&&) noexcept = default;
-    http_error& operator=(http_error&&) noexcept = default;
-    [[nodiscard]] const char* what() const noexcept RUVIA_LIFETIMEBOUND override;
-    [[nodiscard]] http_error_info info() const& noexcept RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] http_error_info info() const&& = delete;
+    http_error_value() noexcept = default;
 
-    [[nodiscard]] http_status_code status() const noexcept {
+    explicit http_error_value(http_status_code status) noexcept :
+        status_(status) {}
+
+    explicit http_error_value(http_error_view view_value) :
+        status_(view_value.status()),
+        status_text_(view_value.status_text()),
+        code_(view_value.code()),
+        message_(view_value.message()),
+        details_(view_value.details()),
+        validation_issues_(view_value.validation_issues().begin(), view_value.validation_issues().end()),
+        accepted_codings_(view_value.accepted_codings()) {}
+
+    explicit http_error_value(http_status_code status, std::string code, std::string message = {}, std::string details = {}, std::string status_text = {}, std::vector<validation_issue> validation_issues = {}, std::string accepted_codings = {}) noexcept :
+        status_(status),
+        status_text_(std::move(status_text)),
+        code_(std::move(code)),
+        message_(std::move(message)),
+        details_(std::move(details)),
+        validation_issues_(std::move(validation_issues)),
+        accepted_codings_(std::move(accepted_codings)) {}
+
+    [[nodiscard]] http_error_view view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return {
+            .status_ = status_,
+            .code_ = code_,
+            .message_ = message_,
+            .details_ = details_,
+            .status_text_ = status_text_,
+            .validation_issues_ = validation_issues_,
+            .accepted_codings_ = accepted_codings_,
+        };
+    }
+    http_error_view view() const&& = delete;
+
+    [[nodiscard]] operator http_error_view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return view();
+    }
+    operator http_error_view() const&& = delete;
+
+    [[nodiscard]] constexpr http_status_code status() const noexcept {
         return status_;
     }
 
     [[nodiscard]] std::string_view status_text() const& noexcept RUVIA_LIFETIMEBOUND {
-        return payload_ != nullptr ? std::string_view(payload_->status_text_) : std::string_view{};
+        return status_text_;
     }
-    [[nodiscard]] std::string_view status_text() const&& = delete;
+    std::string_view status_text() const&& = delete;
 
     [[nodiscard]] std::string_view code() const& noexcept RUVIA_LIFETIMEBOUND {
-        return payload_ != nullptr ? std::string_view(payload_->code_) : std::string_view{};
+        return code_;
     }
-    [[nodiscard]] std::string_view code() const&& = delete;
+    std::string_view code() const&& = delete;
 
     [[nodiscard]] std::string_view message() const& noexcept RUVIA_LIFETIMEBOUND {
-        return payload_ != nullptr ? std::string_view(payload_->message_) : std::string_view{};
+        return message_;
     }
-    [[nodiscard]] std::string_view message() const&& = delete;
+    std::string_view message() const&& = delete;
+
+    [[nodiscard]] std::string_view details() const& noexcept RUVIA_LIFETIMEBOUND {
+        return details_;
+    }
+    std::string_view details() const&& = delete;
 
     [[nodiscard]] std::span<const validation_issue> validation_issues() const& noexcept RUVIA_LIFETIMEBOUND {
-        return payload_ != nullptr ? std::span<const validation_issue>(payload_->validation_issues_) : std::span<const validation_issue>{};
+        return validation_issues_;
     }
-    [[nodiscard]] std::span<const validation_issue> validation_issues() const&& = delete;
+    std::span<const validation_issue> validation_issues() const&& = delete;
+
+    [[nodiscard]] std::string_view accepted_codings() const& noexcept RUVIA_LIFETIMEBOUND {
+        return accepted_codings_;
+    }
+    std::string_view accepted_codings() const&& = delete;
 
 private:
-    struct payload_type final {
-        std::string status_text_;
-        std::string code_;
-        std::string message_;
-        std::vector<validation_issue> validation_issues_;
-    };
-
     http_status_code status_{http_status::internal_server_error};
-    std::shared_ptr<const payload_type> payload_;
+    std::string status_text_{};
+    std::string code_{};
+    std::string message_{};
+    std::string details_{};
+    std::vector<validation_issue> validation_issues_{};
+    std::string accepted_codings_{};
+};
+
+inline http_error_value http_error_view::to_owned() const {
+    return http_error_value(*this);
+}
+
+enum class request_param_error_code : std::uint8_t {
+    invalid_value,
+    out_of_range,
+};
+
+// Non-throwing parameter parse/conversion failure returned by
+// request.query<T>() and request.param<T>().
+class request_param_error final {
+public:
+    request_param_error() noexcept = default;
+
+    explicit request_param_error(request_param_error_code error_code_value, std::string parameter_value, std::string code_value, std::string message_value, std::string details_value = {}) noexcept :
+        error_code_(error_code_value),
+        parameter_(std::move(parameter_value)),
+        code_(std::move(code_value)),
+        message_(std::move(message_value)),
+        details_(std::move(details_value)) {}
+
+    [[nodiscard]] constexpr http_status_code status() const noexcept {
+        return status_;
+    }
+
+    [[nodiscard]] constexpr request_param_error_code error_code() const noexcept {
+        return error_code_;
+    }
+
+    [[nodiscard]] std::string_view parameter() const& noexcept RUVIA_LIFETIMEBOUND {
+        return parameter_;
+    }
+    std::string_view parameter() const&& = delete;
+
+    [[nodiscard]] std::string_view code() const& noexcept RUVIA_LIFETIMEBOUND {
+        return code_;
+    }
+    std::string_view code() const&& = delete;
+
+    [[nodiscard]] std::string_view message() const& noexcept RUVIA_LIFETIMEBOUND {
+        return message_;
+    }
+    std::string_view message() const&& = delete;
+
+    [[nodiscard]] std::string_view details() const& noexcept RUVIA_LIFETIMEBOUND {
+        return details_;
+    }
+    std::string_view details() const&& = delete;
+
+    [[nodiscard]] http_error_view view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return {
+            .status_ = status_,
+            .code_ = code_,
+            .message_ = message_,
+            .details_ = details_,
+        };
+    }
+    http_error_view view() const&& = delete;
+
+    [[nodiscard]] operator http_error_view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return view();
+    }
+    operator http_error_view() const&& = delete;
+
+    [[nodiscard]] http_error_value to_owned() const {
+        return http_error_value(status_, code_, message_, details_);
+    }
+
+private:
+    http_status_code status_{http_status::bad_request};
+    request_param_error_code error_code_{request_param_error_code::invalid_value};
+    std::string parameter_{};
+    std::string code_{};
+    std::string message_{};
+    std::string details_{};
+};
+
+enum class request_bind_error_code : std::uint8_t {
+    missing_body,
+    unsupported_media_type,
+    unsupported_content_coding,
+    payload_too_large,
+    buffer_limit_exceeded,
+    read_failed,
+    invalid_format,
+    validation_failed,
+};
+
+// Non-throwing request payload / model binding failure returned by
+// context::read_json<T>(), read_form<T>(), read_json_if<T>(), and read_form_if<T>().
+class request_bind_error final {
+public:
+    request_bind_error() noexcept = default;
+
+    explicit request_bind_error(http_status_code status_value, request_bind_error_code error_code_value, std::string code_value, std::string message_value, std::string details_value = {}, std::vector<validation_issue> validation_issues = {}, std::string accepted_codings = {}) noexcept :
+        status_(status_value),
+        error_code_(error_code_value),
+        code_(std::move(code_value)),
+        message_(std::move(message_value)),
+        details_(std::move(details_value)),
+        validation_issues_(std::move(validation_issues)),
+        accepted_codings_(std::move(accepted_codings)) {}
+
+    [[nodiscard]] constexpr http_status_code status() const noexcept {
+        return status_;
+    }
+
+    [[nodiscard]] constexpr request_bind_error_code error_code() const noexcept {
+        return error_code_;
+    }
+
+    [[nodiscard]] std::string_view code() const& noexcept RUVIA_LIFETIMEBOUND {
+        return code_;
+    }
+    std::string_view code() const&& = delete;
+
+    [[nodiscard]] std::string_view message() const& noexcept RUVIA_LIFETIMEBOUND {
+        return message_;
+    }
+    std::string_view message() const&& = delete;
+
+    [[nodiscard]] std::string_view details() const& noexcept RUVIA_LIFETIMEBOUND {
+        return details_;
+    }
+    std::string_view details() const&& = delete;
+
+    [[nodiscard]] std::string_view accepted_codings() const& noexcept RUVIA_LIFETIMEBOUND {
+        return accepted_codings_;
+    }
+    std::string_view accepted_codings() const&& = delete;
+
+    [[nodiscard]] std::span<const validation_issue> validation_issues() const& noexcept RUVIA_LIFETIMEBOUND {
+        return validation_issues_;
+    }
+    std::span<const validation_issue> validation_issues() const&& = delete;
+
+    [[nodiscard]] http_error_view view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return {
+            .status_ = status_,
+            .code_ = code_,
+            .message_ = message_,
+            .details_ = details_,
+            .validation_issues_ = validation_issues_,
+            .accepted_codings_ = error_code_ == request_bind_error_code::unsupported_content_coding ? std::string_view(accepted_codings_) : std::string_view{},
+        };
+    }
+    http_error_view view() const&& = delete;
+
+    [[nodiscard]] operator http_error_view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return view();
+    }
+    operator http_error_view() const&& = delete;
+
+    [[nodiscard]] http_error_value to_owned() const {
+        return http_error_value(status_, code_, message_, details_, {}, validation_issues_, error_code_ == request_bind_error_code::unsupported_content_coding ? accepted_codings_ : std::string{});
+    }
+
+private:
+    http_status_code status_{http_status::bad_request};
+    request_bind_error_code error_code_{request_bind_error_code::invalid_format};
+    std::string code_{};
+    std::string message_{};
+    std::string details_{};
+    std::vector<validation_issue> validation_issues_{};
+    std::string accepted_codings_{};
 };
 
 [[nodiscard]] std::string_view default_error_code(http_status_code status) noexcept;
@@ -137,7 +342,7 @@ private:
 // callable is owned by the handler value; references captured by that callable
 // must still outlive the registered handler.
 // 空函数指针构造空处理器；未配置时不得调用。所有权与退役语义同 move_only_function。
-using http_error_handler = move_only_function<task<http_response>(context&, http_error_info)>;
+using http_error_handler = move_only_function<task<http_response>(context&, http_error_view)>;
 
 // Answers a request that matched no route.
 // 空函数指针与目标析构重入的契约同 http_error_handler。

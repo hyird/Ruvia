@@ -29,9 +29,13 @@
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop.h"
+#if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
+#endif
+#if defined(RUVIA_ENABLE_HTTP3)
 #include "ruvia/http3_connection.h"
+#endif
 #include "ruvia/http_request.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
@@ -60,6 +64,7 @@ public:
 
 struct client_hello_copy final {
     ruvia::connection_endpoints endpoints_;
+    ruvia::connection_carrier carrier_;
     bool quic_;
     std::string message_;
 };
@@ -70,7 +75,7 @@ public:
     void add(const ruvia::tls_client_hello_record& hello) {
         const auto message = hello.message();
         std::lock_guard lock(mutex_);
-        client_hellos_.push_back({hello.endpoint_snapshot(), hello.quic(), std::string(reinterpret_cast<const char*>(message.data()), message.size())});
+        client_hellos_.push_back({hello.endpoint_snapshot(), hello.carrier(), hello.quic(), std::string(reinterpret_cast<const char*>(message.data()), message.size())});
     }
 
     void add(const ruvia::http2_input_record& input) {
@@ -305,7 +310,7 @@ TEST(Ruvia, server_observers_see_client_hellos_and_http2_input_by_connection_id)
 
     auto& app = ruvia::app();
     app.workers({.worker_count_ = 2})
-        .listen(listener)
+        .set_listeners({listener})
         .on_start([] {
         started().release();
     });
@@ -342,6 +347,7 @@ TEST(Ruvia, server_observers_see_client_hellos_and_http2_input_by_connection_id)
             for (std::size_t i = 0; i < hellos.size(); ++i) {
                 EXPECT_TRUE(well_formed_client_hello(hellos[i].message_));
                 EXPECT_EQ(hellos[i].message_, exchange.client_hellos_[i]);
+                EXPECT_EQ(hellos[i].carrier_, ruvia::connection_carrier::tcp);
                 EXPECT_FALSE(hellos[i].quic_);
                 EXPECT_EQ(hellos[i].endpoints_.local().address().to_string(), "127.0.0.1");
                 EXPECT_EQ(hellos[i].endpoints_.local().port(), https_endpoint.port());
@@ -366,6 +372,7 @@ TEST(Ruvia, server_observers_see_client_hellos_and_http2_input_by_connection_id)
         // reassembled message once.
         const auto hellos = records().client_hellos(quic_id);
         ASSERT_EQ(hellos.size(), 1U);
+        EXPECT_EQ(hellos[0].carrier_, ruvia::connection_carrier::quic);
         EXPECT_TRUE(hellos[0].quic_);
         EXPECT_TRUE(well_formed_client_hello(hellos[0].message_));
         EXPECT_EQ(hellos[0].endpoints_.local().address().to_string(), "127.0.0.1");

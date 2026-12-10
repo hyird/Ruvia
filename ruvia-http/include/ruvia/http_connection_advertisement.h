@@ -10,6 +10,7 @@
 
 #include <tl/expected.hpp>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 
 namespace ruvia {
@@ -45,9 +46,9 @@ enum class http_connection_advertisement_error : std::uint8_t {
 // origins are ignored on decode; truncated length-delimited entries reject the
 // payload. Origin authority and connection coalescing require TLS identity.
 [[nodiscard]] tl::expected<http_origin_advertisement, http_connection_advertisement_error> decode_http_origin_advertisement(byte_view payload_value);
-[[nodiscard]] tl::expected<std::size_t, http_connection_advertisement_error> http_origin_payload_size(std::span<const std::string_view> origins, std::size_t max_payload_bytes = 16384) noexcept;
-[[nodiscard]] tl::expected<std::size_t, http_connection_advertisement_error> encode_http_origin_payload(mutable_byte_view output, std::span<const std::string_view> origins, std::size_t max_payload_bytes = (std::numeric_limits<std::size_t>::max)()) noexcept;
-[[nodiscard]] tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_origin_frame(std::span<const std::string_view> origins, std::uint32_t max_frame_size = 16384);
+[[nodiscard]] tl::expected<std::size_t, http_connection_advertisement_error> http_origin_payload_size(argument_list<std::string_view> origins, std::size_t max_payload_bytes = 16384) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_connection_advertisement_error> encode_http_origin_payload(mutable_byte_view output, argument_list<std::string_view> origins, std::size_t max_payload_bytes = (std::numeric_limits<std::size_t>::max)()) noexcept;
+[[nodiscard]] tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_origin_frame(argument_list<std::string_view> origins, std::uint32_t max_frame_size = 16384);
 // RFC 7838 ALTSVC. Stream 0 carries an explicit origin; a request stream
 // carries an empty origin and inherits the request origin. The value is an
 // Alt-Svc field value; transport authority and cache policy are external.

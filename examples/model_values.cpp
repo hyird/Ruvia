@@ -39,7 +39,7 @@ int main() {
             print_parse_error(parsed.error());
             return 1;
         }
-        auto owned = std::move(parsed).take_value();
+        auto owned = std::move(*parsed);
         {
             // parse() borrows input. Keep input unchanged and keep nested
             // views inside this scope.
@@ -48,7 +48,7 @@ int main() {
                 print_parse_error(parsed_object.error());
                 return 1;
             }
-            auto object = std::move(parsed_object).take_value();
+            auto object = std::move(*parsed_object);
             if (!object.for_each_field([](std::string_view name, const ruvia::json_value& value) {
                 std::cout << name << "=" << value.view() << '\n';
                 return true;  // false intentionally stops traversal.
@@ -81,7 +81,7 @@ int main() {
         // Validator accepts optional values, just like query/header lookups.
         const std::optional<std::string_view> name{owned.get<"name">().view()};
         const std::optional<std::int64_t> count{owned.get<"count">()};
-        validation.required(name, "name").min_length(name, "name", 2).range(count, "count", 1, 100);
+        validation.required(name, "name").check(name, "name", RUVIA_MIN_BYTES(2, "name is too short"){}).range(count, "count", 1, 100);
         if (!validation.ok()) {
             print_issues(validation.issues());
             return 1;
@@ -95,7 +95,7 @@ int main() {
             print_parse_error(parsed_form.error());
             return 1;
         }
-        auto form = std::move(parsed_form).take_value();
+        auto form = std::move(*parsed_form);
         std::cout << ruvia::to_json(form) << '\n';
 
         // Scalar and array codecs do not require a wrapper model. Integer
@@ -105,7 +105,7 @@ int main() {
             print_parse_error(parsed_numbers.error());
             return 1;
         }
-        auto numbers = std::move(parsed_numbers).take_value();
+        auto numbers = std::move(*parsed_numbers);
         const auto overflow = ruvia::parse_json<std::uint8_t>("256");
         if (overflow.has_value()) {
             std::cerr << "integer bounds were not enforced\n";

@@ -258,7 +258,7 @@ TEST(Ruvia, connection_listeners_serve_byte_streams_beside_routes) {
     observed().clear();
     auto& app = ruvia::app();
     app.workers({.worker_count_ = 2})
-        .listen({raw_listener, routes_listener})
+        .set_listeners({raw_listener, routes_listener})
         .on_start(nullptr)
         .on_start([] {
         started().release();
@@ -385,7 +385,7 @@ TEST(Ruvia, raw_connection_abort_cancels_outputs_without_reporting_faults) {
     listener.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}};
     auto& app = ruvia::app();
     app.workers({.worker_count_ = 1})
-        .listen(listener)
+        .set_listeners({listener})
         .on_start(nullptr)
         .on_start([] {
         started().release();
@@ -523,7 +523,7 @@ TEST(Ruvia, connection_idle_timeout_closes_raw_connection) {
     const auto endpoint = reservation.endpoint();
     observed().clear();
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 1}).server({.idle_timeout_ = 300ms, .connection_scan_interval_ = 50ms}).listen(connection_listener(endpoint)).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 1}).server({.idle_timeout_ = 300ms, .connection_scan_interval_ = 50ms}).set_listeners({connection_listener(endpoint)}).on_start(nullptr).on_start([] {
         started().release();
     }).callbacks({.connection_ = &wait_for_input});
 
@@ -558,7 +558,7 @@ TEST(Ruvia, stop_disconnects_raw_connections) {
     observed().clear();
     auto& app = ruvia::app();
     app.workers({.worker_count_ = 2})
-        .listen(connection_listener(endpoint))
+        .set_listeners({connection_listener(endpoint)})
         .on_start(nullptr)
         .on_start([] {
         started().release();
@@ -593,7 +593,7 @@ TEST(Ruvia, raw_handler_failure_reaches_connection_failure_hook) {
     const auto endpoint = reservation.endpoint();
     auto& app = ruvia::app();
     app.workers({.worker_count_ = 1})
-        .listen(connection_listener(endpoint))
+        .set_listeners({connection_listener(endpoint)})
         .on_start(nullptr)
         .on_start([] {
         started().release();
@@ -625,7 +625,7 @@ TEST(Ruvia, raw_connection_return_expires_unstarted_read_write_and_finish) {
     const auto pending = std::make_shared<unstarted_connection_operations>();
     auto& app = ruvia::app();
     app.workers({.worker_count_ = 1})
-        .listen(connection_listener(endpoint))
+        .set_listeners({connection_listener(endpoint)})
         .on_start(nullptr)
         .on_start([] {
         started().release();
@@ -695,8 +695,9 @@ TEST(Ruvia, connection_dispatch_configuration_is_validated) {
     ruvia::test::tls_identity identity("localhost");
     const ruvia::tls_config tls{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}};
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 1}).listen(connection_listener(endpoint)).on_start(nullptr).callbacks({});
+    app.workers({.worker_count_ = 1}).set_listeners({connection_listener(endpoint)}).on_start(nullptr).callbacks({});
     EXPECT_THROW(app.run(), std::invalid_argument);
+    app.listen(nullptr);
 
     auto with_http3 = connection_listener(endpoint);
     with_http3.https_ = tls_port;
@@ -767,7 +768,7 @@ TEST(Ruvia, raw_connection_operation_options_bound_each_wait) {
     };
     auto& app = ruvia::app();
     app.workers({.worker_count_ = 1})
-        .listen(listener)
+        .set_listeners({listener})
         .on_start(nullptr)
         .on_start([] {
         started().release();

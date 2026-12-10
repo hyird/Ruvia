@@ -207,20 +207,16 @@ std::optional<std::string_view> http_response::header(std::string_view name) con
     return headers_.header(name);
 }
 
-void http_response::header(std::string_view key, std::string_view value) {
-    headers_.header(key, value);
-}
-
-void http_response::header(std::string_view key, std::string_view value, http_response_header_options options) {
-    headers_.header(key, value, options);
+void http_response::header(std::string_view key, std::string_view value, http_response_header_mode mode) {
+    headers_.header(key, value, mode);
 }
 
 void http_response::content_type(http_content_type type) {
     headers_.content_type(type);
 }
 
-void http_response::allow_methods(std::uint32_t method_mask, std::span<const std::string_view> extension_methods) {
-    headers_.allow_methods(method_mask, extension_methods);
+void http_response::allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods) {
+    headers_.allow_methods(method_mask, extension_methods.span());
 }
 
 void http_response::remove_header(std::string_view key) {
@@ -322,30 +318,30 @@ void http_response::apply_encoded_representation(std::string_view content_encodi
     update.publish();
 }
 
-void http_response::file_body(http_native_path_string_type file, http_content_length size, http_content_length offset, http_content_length length, http_response_file_identity identity, http_response_file_descriptor opened) {
+void http_response::file_body(http_native_path_string file, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened) {
     if (file.empty()) {
         throw std::invalid_argument("file response path must not be empty");
     }
-    if (offset.value() > size.value() || length.value() > size.value() - offset.value()) {
+    if (slice.offset_.value() > slice.size_.value() || slice.length_.value() > slice.size_.value() - slice.offset_.value()) {
         throw std::invalid_argument("file response byte range is outside the file");
     }
 
-    body_.set_owned_file(std::move(file), size.value(), offset.value(), length.value(), identity, std::move(opened));
+    body_.set_owned_file(std::move(file), slice.size_.value(), slice.offset_.value(), slice.length_.value(), identity, std::move(opened));
 }
 
-void http_response::multipart_file_body(http_native_path_string_type file, http_content_length size, http_response_file_identity identity, http_multipart_byte_range_plan&& plan, http_response_file_descriptor opened) {
+void http_response::multipart_file_body(http_native_path_string file, http_content_length size, http_response_file_identity identity, http_multipart_byte_range_plan&& plan, http_response_file_descriptor opened) {
     if (file.empty()) {
         throw std::invalid_argument("file response path must not be empty");
     }
     body_.set_multipart(std::move(file), size.value(), identity, std::move(plan), std::move(opened));
 }
 
-void http_response::content_range(http_content_length offset, http_content_length length, http_content_length size) {
-    headers_.content_range(offset, length, size);
+void http_response::content_range(http_content_range_spec range) {
+    headers_.content_range(range);
 }
 
-void http_response::content_range_unsatisfied(http_content_length size) {
-    headers_.content_range_unsatisfied(size);
+void http_response::content_range_unsatisfied(http_content_length total) {
+    headers_.content_range_unsatisfied(total);
 }
 
 void http_response::add_vary_token(std::string_view token) {

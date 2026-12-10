@@ -39,6 +39,10 @@ private:
     friend class detail::http_c_library_memory;
     [[nodiscard]] void* allocate(std::size_t payload_bytes, std::size_t total_bytes, std::size_t alignment);
     void deallocate(void* pointer, std::size_t payload_bytes, std::size_t total_bytes, std::size_t alignment) noexcept;
+    void reserve_bytes(std::size_t payload_bytes);
+    void release_bytes(std::size_t payload_bytes) noexcept;
+    [[nodiscard]] void* allocate_storage(std::size_t total_bytes, std::size_t alignment);
+    void deallocate_storage(void* pointer, std::size_t total_bytes, std::size_t alignment) noexcept;
 
     std::size_t max_bytes_;
     std::size_t live_bytes_{0};

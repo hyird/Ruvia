@@ -63,7 +63,11 @@ public:
         }
     }
 
-    [[nodiscard]] hpack_decode_status decode(byte_view fragment, bool end_headers, void* target, bool (*callback)(void*, std::string_view, std::string_view, bool)) {
+    [[nodiscard]] hpack_decode_status decode(byte_view fragment, hpack_header_block_end block_end, void* target, bool (*callback)(void*, std::string_view, std::string_view, hpack_indexing_policy)) {
+        if (block_end != hpack_header_block_end::more_fragments && block_end != hpack_header_block_end::end_headers) {
+            throw std::invalid_argument("invalid HPACK header block end");
+        }
+        const bool end_headers = block_end == hpack_header_block_end::end_headers;
         if (decoding_) {
             throw std::logic_error("nested HPACK decode on the same decoder");
         }
@@ -101,7 +105,7 @@ public:
             }
             cursor += consumed;
             remaining -= static_cast<std::size_t>(consumed);
-            if ((flags & NGHTTP2_HD_INFLATE_EMIT) != 0 && !current_block_rejected_ && !callback(target, std::string_view(reinterpret_cast<const char*>(field.name), field.namelen), std::string_view(reinterpret_cast<const char*>(field.value), field.valuelen), (field.flags & NGHTTP2_NV_FLAG_NO_INDEX) != 0)) {
+            if ((flags & NGHTTP2_HD_INFLATE_EMIT) != 0 && !current_block_rejected_ && !callback(target, std::string_view(reinterpret_cast<const char*>(field.name), field.namelen), std::string_view(reinterpret_cast<const char*>(field.value), field.valuelen), (field.flags & NGHTTP2_NV_FLAG_NO_INDEX) != 0 ? hpack_indexing_policy::never_indexed : hpack_indexing_policy::allow_indexing)) {
                 current_block_rejected_ = true;
             }
             if ((flags & NGHTTP2_HD_INFLATE_FINAL) != 0) {
@@ -315,8 +319,8 @@ void hpack_decoder::set_max_dynamic_table_size(hpack_table_size bytes_value) {
     impl_->set_max_dynamic_table_size(bytes_value.value());
 }
 
-hpack_decode_status hpack_decoder::decode_with_callback(byte_view fragment, bool end_headers, void* target, header_callback_type callback_value) {
-    return impl_->decode(fragment, end_headers, target, callback_value);
+hpack_decode_status hpack_decoder::decode_with_callback(byte_view fragment, hpack_header_block_end block_end, void* target, header_callback_type callback_value) {
+    return impl_->decode(fragment, block_end, target, callback_value);
 }
 
 void hpack_decoder::poison() noexcept {
@@ -339,12 +343,15 @@ void hpack_encoder::set_max_dynamic_table_size(hpack_table_size bytes) {
     impl_->set_max_dynamic_table_size(bytes.value());
 }
 
-void hpack_encoder::encode_field(std::string& output, std::string_view name, std::string_view value, bool never_index) {
-    impl_->encode_one(output, name, value, never_index);
+void hpack_encoder::encode_field(std::string& output, std::string_view name, std::string_view value, hpack_indexing_policy indexing) {
+    if (indexing != hpack_indexing_policy::allow_indexing && indexing != hpack_indexing_policy::never_indexed) {
+        throw std::invalid_argument("invalid HPACK indexing policy");
+    }
+    impl_->encode_one(output, name, value, indexing == hpack_indexing_policy::never_indexed);
 }
 
-void hpack_encoder::encode_headers(std::string& output, std::span<const http_header_view> headers) {
-    impl_->encode_block(output, headers);
+void hpack_encoder::encode_headers(std::string& output, argument_list<http_header_view> headers) {
+    impl_->encode_block(output, headers.span());
 }
 
 void hpack_encoder::encode_status_field(std::string& output, http_status_code status) {

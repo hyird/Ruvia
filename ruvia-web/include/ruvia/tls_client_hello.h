@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/connection_transport.h"
 
 namespace ruvia {
 
@@ -100,10 +101,10 @@ public:
 
     [[nodiscard]] std::string ja3_raw() const;
     [[nodiscard]] std::string ja3() const;
-    [[nodiscard]] std::string ja4(bool quic = false) const;
+    [[nodiscard]] std::string ja4(connection_carrier carrier = connection_carrier::tcp) const;
     [[nodiscard]] std::string peetprint() const;
     [[nodiscard]] std::string peetprint_hash() const;
-    [[nodiscard]] tls_client_hello_fingerprints fingerprints(bool quic = false) const;
+    [[nodiscard]] tls_client_hello_fingerprints fingerprints(connection_carrier carrier = connection_carrier::tcp) const;
 
 private:
     friend std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte> message);
@@ -122,6 +123,6 @@ private:
 [[nodiscard]] std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte> message);
 [[nodiscard]] std::optional<tls_client_hello> parse_tls_client_hello(std::string_view message);
 
-[[nodiscard]] std::optional<tls_client_hello_fingerprints> compute_tls_client_hello_fingerprints(std::span<const std::byte> message, bool quic = false);
-[[nodiscard]] std::optional<tls_client_hello_fingerprints> compute_tls_client_hello_fingerprints(std::string_view message, bool quic = false);
+[[nodiscard]] std::optional<tls_client_hello_fingerprints> compute_tls_client_hello_fingerprints(std::span<const std::byte> message, connection_carrier carrier = connection_carrier::tcp);
+[[nodiscard]] std::optional<tls_client_hello_fingerprints> compute_tls_client_hello_fingerprints(std::string_view message, connection_carrier carrier = connection_carrier::tcp);
 }  // namespace ruvia

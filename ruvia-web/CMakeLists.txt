@@ -32,8 +32,11 @@ set(ruvia_web_sources
     src/http_server.cpp
     src/http_tunnel.cpp
     src/http_tunnel_session.cpp
+    src/json_codec.cpp
     src/jwt.cpp
     src/middleware.cpp
+    src/model.cpp
+    src/model_value.cpp
     src/rate_limiting.cpp
     src/request_stream.cpp
     src/response_coding_policy.cpp
@@ -114,10 +117,16 @@ set(ruvia_web_headers
     include/ruvia/http_server.h
     include/ruvia/http_tunnel.h
     include/ruvia/inbound_buffer.h
+    include/ruvia/json_codec.h
+    include/ruvia/json_value.h
     include/ruvia/jwt.h
     include/ruvia/jwt_model.h
     include/ruvia/middleware.h
     include/ruvia/model_binding.h
+    include/ruvia/model_form.h
+    include/ruvia/model_json.h
+    include/ruvia/model_schema.h
+    include/ruvia/model_value.h
     include/ruvia/rate_limiting.h
     include/ruvia/request_stream.h
     include/ruvia/router.h
@@ -132,6 +141,7 @@ set(ruvia_web_headers
     include/ruvia/tls_certificate_store.h
     include/ruvia/tls_client_hello.h
     include/ruvia/tls_config.h
+    include/ruvia/validation_issue.h
     include/ruvia/web_worker.h
     include/ruvia/websocket.h
     include/ruvia/websocket_session.h

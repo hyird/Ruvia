@@ -67,17 +67,21 @@ void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity
     if (options.do_nothing_ && !options.update_where_.empty()) {
         throw std::invalid_argument("upsert update condition requires an update action");
     }
-    // DO UPDATE needs a conflict target on PostgreSQL; the primary key is the
-    // one save() upserts by. Targetless DO NOTHING keeps PostgreSQL's meaning.
-    std::vector<borrowed_text> primary_key;
-    auto conflict_target = options.conflict_target_.view();
-    if (conflict_target.empty() && options.constraint_.empty() && !options.do_nothing_ && driver == db_driver::postgresql) {
-        for (const auto& column : entity_columns) {
-            if (column.primary_key_) {
-                primary_key.emplace_back(column.name_);
-            }
+    const auto conflict_target = options.conflict_target_.view();
+    if (driver == db_driver::postgresql) {
+        if (conflict_target.empty() && options.constraint_.empty() && !options.do_nothing_) {
+            throw std::invalid_argument("PostgreSQL upsert requires an explicit conflict_target or constraint");
         }
-        conflict_target = primary_key;
+        if (options.any_unique_key_) {
+            throw std::invalid_argument("any_unique_key is specific to MariaDB");
+        }
+    } else {
+        if (options.do_nothing_ || !options.constraint_.empty()) {
+            throw std::invalid_argument("MariaDB upsert does not support ON CONSTRAINT or DO NOTHING");
+        }
+        if (conflict_target.empty() && !options.any_unique_key_) {
+            throw std::invalid_argument("MariaDB upsert requires an explicit conflict_target or any_unique_key_");
+        }
     }
     const auto alias = qualifier == table ? std::string_view{} : qualifier;
     std::size_t update_count = 0;
@@ -97,10 +101,10 @@ void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity
                 continue;
             }
             const auto value = custom == options.update_set_.end() ? query.excluded(name) : custom->expression(query, table, alias);
-            updates[update_count++] = {name, db_expr(value, {}, true)};
+            updates[update_count++] = {name, db_expr(value, {}, db_qualifier_binding::explicit_alias)};
             if (options.skip_update_if_no_values_changed_) {
-                const auto changed = query.binary(query.column(name, qualifier), db_binary_operator::is_distinct_from, value);
-                update_where = update_where.empty() ? changed : query.binary(update_where, db_binary_operator::or_, changed);
+                const auto changed = query.binary(query.column(name, qualifier), db_binary_op::is_distinct_from, value);
+                update_where = update_where.empty() ? changed : query.binary(update_where, db_binary_op::or_, changed);
             }
         }
         if (update_count != 0) {
@@ -119,7 +123,17 @@ void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity
     }
     if (!options.update_where_.empty()) {
         const auto condition = options.update_where_.expression(query, table, alias);
-        update_where = update_where.empty() ? condition : query.binary(update_where, db_binary_operator::and_, condition);
+        update_where = update_where.empty() ? condition : query.binary(update_where, db_binary_op::and_, condition);
+    }
+    if (driver == db_driver::mariadb) {
+        if (update_count == 0) {
+            throw std::invalid_argument("MariaDB ON DUPLICATE KEY UPDATE requires at least one updatable column");
+        }
+        query.on_conflict({
+            .update_set_ = std::span<const db_assignment>(updates.data(), update_count),
+            .any_unique_key_ = true,
+        });
+        return;
     }
     query.on_conflict({
         .conflict_target_ = conflict_target,
@@ -128,8 +142,18 @@ void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity
         .do_nothing_ = do_nothing,
         .update_set_ = std::span<const db_assignment>(updates.data(), update_count),
         .update_where_ = update_where,
-        .any_unique_key_ = options.any_unique_key_,
+        .any_unique_key_ = false,
     });
+}
+
+db_preload_node& ensure_preload_child(std::vector<db_preload_node>& children, std::string_view name) {
+    for (auto& existing : children) {
+        if (existing.relation_name_ == name) {
+            return existing;
+        }
+    }
+    children.push_back(db_preload_node{.relation_name_ = std::string(name), .children_ = {}});
+    return children.back();
 }
 
 std::size_t db_relation_plan::find(std::size_t parent_value, std::size_t relation) const noexcept {
@@ -278,7 +302,7 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
     for (std::size_t i = 0; i < window_orders.size(); ++i) {
         page.add_order_by(page.column(ranked_name(primary_key.size() + i), "__ruvia_ranked"), window_orders[i].direction_, window_orders[i].nulls_);
     }
-    page.where(page.binary(page.column("__ruvia_page_rank", "__ruvia_ranked"), db_binary_operator::equal, page.value(1)));
+    page.where(page.binary(page.column("__ruvia_page_rank", "__ruvia_ranked"), db_binary_op::equal, page.value(1)));
     // Break ordering ties using the complete primary key, including composite keys.
     for (std::size_t i = 0; i < primary_key.size(); ++i) {
         page.add_order_by(page.column(ranked_name(i), "__ruvia_ranked"));
@@ -288,7 +312,7 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
     const auto page_alias = root_alias == "__ruvia_page" ? "__ruvia_page_1" : "__ruvia_page";
     included.select(db_expr(included.value(1)));
     for (std::size_t i = 0; i < primary_key.size(); ++i) {
-        included.and_where(included.binary(included.column(ranked_name(i), page_alias), db_binary_operator::equal, included.column(primary_key[i], root_alias)));
+        included.and_where(included.binary(included.column(ranked_name(i), page_alias), db_binary_op::equal, included.column(primary_key[i], root_alias)));
     }
     page.from(std::move(ranked), "__ruvia_ranked");
     included.from(std::move(page), page_alias);
@@ -326,7 +350,7 @@ std::string db_relation_plan::unique_projection(const db_query& query) {
 }
 
 void db_relation_plan::conjunction(db_query& query, db_expression& predicate, db_expression term) {
-    predicate = predicate.empty() ? term : query.binary(predicate, db_binary_operator::and_, term);
+    predicate = predicate.empty() ? term : query.binary(predicate, db_binary_op::and_, term);
 }
 
 db_selected_projection apply_projection(db_query& query, std::span<const db_selection> selection, std::string_view qualifier, bool returning, std::string_view root_table, const db_selected_projection* previous) {

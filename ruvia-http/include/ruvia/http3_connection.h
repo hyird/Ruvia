@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <ctime>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,7 +22,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_observation.h"
-#include "ruvia/http3_request_head.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_header.h"
@@ -40,35 +40,12 @@
 namespace ruvia {
 
 class http3_quic_connection;
+class http_codec_memory;
 
-// HTTP/3 error codes (RFC 9114 §8.1), the QPACK codes (RFC 9204 §6) and
-// H3_DATAGRAM_ERROR (RFC 9297 §5.2), carried by RESET_STREAM, STOP_SENDING
-// and CONNECTION_CLOSE. A received code outside this list, including the
-// reserved 0x1f * N + 0x21 values, keeps its exact value; RFC 9114 §9 makes
-// an unknown code equivalent to H3_NO_ERROR.
-enum class http3_error_code : std::uint64_t {
-    no_error = 0x0100,
-    general_protocol_error = 0x0101,
-    internal_error = 0x0102,
-    stream_creation_error = 0x0103,
-    closed_critical_stream = 0x0104,
-    frame_unexpected = 0x0105,
-    frame_error = 0x0106,
-    excessive_load = 0x0107,
-    id_error = 0x0108,
-    settings_error = 0x0109,
-    missing_settings = 0x010a,
-    request_rejected = 0x010b,
-    request_cancelled = 0x010c,
-    request_incomplete = 0x010d,
-    message_error = 0x010e,
-    connect_error = 0x010f,
-    version_fallback = 0x0110,
-    qpack_decompression_failed = 0x0200,
-    qpack_encoder_stream_error = 0x0201,
-    qpack_decoder_stream_error = 0x0202,
-    datagram_error = 0x33,
-};
+namespace detail {
+class http_c_library_memory;
+struct http3_engine_options;
+}  // namespace detail
 
 // Codec input and output driven by the QUIC owner: read_stream(),
 // read_datagram(), peek_output() and the stream bookkeeping calls.
@@ -98,34 +75,11 @@ struct http3_transport_result final {
     std::size_t credit_bytes_{0};
 };
 
-// Server: a request head that passed validation (see http3_request_head).
-class http3_request_head_event final {
-public:
-    http3_request_head_event(http3_request_head_event&&) noexcept = default;
-    http3_request_head_event& operator=(http3_request_head_event&&) = delete;
-    [[nodiscard]] http_stream_id stream_id() const noexcept {
-        return head_.stream_id();
-    }
-    [[nodiscard]] const http3_request_head& head() const& noexcept RUVIA_LIFETIMEBOUND {
-        return head_;
-    }
-    const http3_request_head& head() const&& = delete;
-    [[nodiscard]] http3_request_head take_head() && noexcept {
-        return std::move(head_);
-    }
-
-private:
-    friend class http3_connection;
-    explicit http3_request_head_event(http3_request_head head) noexcept :
-        head_(std::move(head)) {}
-    http3_request_head head_;
-};
-
 // Stream events shared with http2_connection (http_multiplexed_stream.h):
 // - http_stream_data_event owns its bytes with own_data_events_ and otherwise
 //   borrows the read_stream() input. A CONNECT tunnel's bytes carry
 //   http_stream_data_kind::tunnel and the end of its receive direction is a
-//   http_stream_message_end_event.
+//   http_stream_tunnel_end_event.
 // - A server receives decoded regular trailer fields in
 //   http_stream_message_end_event (nghttp3 rejects pseudo-header fields in a
 //   trailer section, RFC 9114 §4.3).
@@ -219,7 +173,7 @@ private:
 };
 
 // An HTTP/3 Datagram (RFC 9297 §2.1) for a request stream whose head this
-// codec decoded; payload() follows the Quarter Stream ID. With
+// codec decoded; bytes() follows the Quarter Stream ID. With
 // own_data_events_ disabled, payload borrows the read_datagram() input;
 // otherwise it owns its bytes.
 class http3_datagram_event final {
@@ -229,18 +183,18 @@ public:
     [[nodiscard]] http_stream_id stream_id() const noexcept {
         return stream_id_;
     }
-    [[nodiscard]] byte_view payload_bytes() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND {
         if (const auto* borrowed = std::get_if<byte_view>(&payload_)) {
             return *borrowed;
         }
         return byte_view(std::get<std::vector<std::byte>>(payload_));
     }
-    byte_view payload_bytes() const&& = delete;
-    [[nodiscard]] std::string_view payload() const& noexcept RUVIA_LIFETIMEBOUND {
-        return as_chars(payload_bytes());
+    byte_view bytes() const&& = delete;
+    [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND {
+        return as_chars(bytes());
     }
-    std::string_view payload() const&& = delete;
-    [[nodiscard]] std::vector<std::byte> take_payload_bytes() && {
+    std::string_view text() const&& = delete;
+    [[nodiscard]] std::vector<std::byte> take_bytes() && {
         if (auto* owned = std::get_if<std::vector<std::byte>>(&payload_)) {
             auto result = std::move(*owned);
             payload_ = byte_view{};
@@ -250,8 +204,8 @@ public:
         payload_ = byte_view{};
         return std::vector<std::byte>(borrowed.begin(), borrowed.end());
     }
-    [[nodiscard]] std::string take_payload() && {
-        const auto view = payload();
+    [[nodiscard]] std::string take_text() && {
+        const auto view = text();
         std::string result(view);
         payload_ = byte_view{};
         return result;
@@ -277,13 +231,13 @@ public:
     http3_event(http3_event&&) noexcept = default;
     http3_event& operator=(http3_event&&) = delete;
 
-    [[nodiscard]] http3_request_head_event* request_head() & noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http3_request_head_event>(&value_);
+    [[nodiscard]] http_stream_request_head_event* request_head() & noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_request_head_event>(&value_);
     }
-    [[nodiscard]] const http3_request_head_event* request_head() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http3_request_head_event>(&value_);
+    [[nodiscard]] const http_stream_request_head_event* request_head() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_request_head_event>(&value_);
     }
-    const http3_request_head_event* request_head() const&& = delete;
+    const http_stream_request_head_event* request_head() const&& = delete;
     [[nodiscard]] http_stream_informational_head_event* informational_head() & noexcept RUVIA_LIFETIMEBOUND {
         return std::get_if<http_stream_informational_head_event>(&value_);
     }
@@ -312,6 +266,10 @@ public:
         return std::get_if<http_stream_message_end_event>(&value_);
     }
     const http_stream_message_end_event* message_end() const&& = delete;
+    [[nodiscard]] const http_stream_tunnel_end_event* tunnel_end() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_tunnel_end_event>(&value_);
+    }
+    const http_stream_tunnel_end_event* tunnel_end() const&& = delete;
     [[nodiscard]] const http3_transport_action_event* transport_action() const& noexcept RUVIA_LIFETIMEBOUND {
         return std::get_if<http3_transport_action_event>(&value_);
     }
@@ -349,7 +307,7 @@ public:
 
 private:
     friend class http3_connection;
-    using value_type = std::variant<http3_request_head_event, http_stream_informational_head_event, http_stream_response_head_event, http_stream_data_event, http_stream_message_end_event, http3_transport_action_event, http3_deferred_consume_event, http_stream_closed_event, http_stream_request_unprocessed_event, http3_goaway_event, http3_datagram_event, http_origin_advertisement>;
+    using value_type = std::variant<http_stream_request_head_event, http_stream_informational_head_event, http_stream_response_head_event, http_stream_data_event, http_stream_message_end_event, http_stream_tunnel_end_event, http3_transport_action_event, http3_deferred_consume_event, http_stream_closed_event, http_stream_request_unprocessed_event, http3_goaway_event, http3_datagram_event, http_origin_advertisement>;
     template <typename event_type>
     explicit http3_event(event_type event) noexcept :
         value_(std::move(event)) {}
@@ -393,9 +351,9 @@ struct http3_stream_output final {
 // connection receive windows by that amount (RFC 9000 §4.1). Called
 // synchronously while a credit is destroyed; it must not throw or re-enter
 // the codec.
-using http3_received_data_credit_sink_type = void (*)(void* context, http_stream_id stream_id, std::size_t bytes) noexcept;
+using http3_received_data_credit_sink = void (*)(void* context, http_stream_id stream_id, std::size_t bytes) noexcept;
 
-struct http3_connection_options final {
+struct http3_server_options final {
     std::uint64_t max_field_section_size_{64 * 1024};
     std::size_t max_concurrent_streams_{100};
     std::uint64_t qpack_max_dtable_capacity_{4096};
@@ -412,21 +370,39 @@ struct http3_connection_options final {
     // max_datagram_frame_size transport parameter (http3_quic_connection
     // does so whenever this is set).
     bool enable_h3_datagram_{false};
-    // Copies DATA into event-owned storage. QUIC enables this because its
-    // decrypted stream callback storage expires before receive_datagram returns.
+    // Copies DATA into event-owned storage.
     bool own_data_events_{false};
-    // Server only: serialized origins (RFC 9412 §2) sent in an ORIGIN frame on
-    // the control stream immediately after SETTINGS.
+    // Serialized origins (RFC 9412 §2) sent in an ORIGIN frame on the control
+    // stream immediately after SETTINGS.
     borrowed_span<std::string_view> origins_{};
     // Where returned DATA credit goes; without a sink it is dropped.
-    // http3_quic_connection installs its own and rejects one set here.
-    http3_received_data_credit_sink_type received_data_credit_sink_{nullptr};
+    http3_received_data_credit_sink received_data_credit_sink_{nullptr};
     void* received_data_credit_context_{nullptr};
     // Independent synchronous wire and QPACK observations.
-    http3_frame_observer_type frame_observer_{nullptr};
-    http3_field_observer_type field_observer_{nullptr};
+    http3_frame_observer frame_observer_{nullptr};
+    http3_field_observer field_observer_{nullptr};
     void* observer_context_{nullptr};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
+    http_codec_memory* memory_{nullptr};
+    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+};
+
+struct http3_client_options final {
+    std::uint64_t max_field_section_size_{64 * 1024};
+    std::size_t max_concurrent_streams_{100};
+    std::uint64_t qpack_max_dtable_capacity_{4096};
+    std::uint64_t qpack_blocked_streams_{16};
+    std::size_t max_stream_output_bytes_{256 * 1024};
+    bool enable_h3_datagram_{false};
+    bool own_data_events_{false};
+    http3_received_data_credit_sink received_data_credit_sink_{nullptr};
+    void* received_data_credit_context_{nullptr};
+    http3_frame_observer frame_observer_{nullptr};
+    http3_field_observer field_observer_{nullptr};
+    void* observer_context_{nullptr};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
+    http_codec_memory* memory_{nullptr};
+    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
 };
 
 // HTTP/3 stream codec. QUIC owns stream identifiers, retransmission, flow
@@ -434,15 +410,15 @@ struct http3_connection_options final {
 // streams through nghttp3. With own_data_events_ disabled, input DATA views
 // remain valid until next_event() has drained every event from the
 // corresponding read_stream() call.
-// A server validates every received request head (see http3_request_head)
+// A server validates every received request head (see http_stream_request_head_event)
 // and a client every response head and trailer section; a malformed message
 // is a stream error of type H3_MESSAGE_ERROR (RFC 9114 §4.1.2), which the
 // codec answers with local STOP_SENDING and RESET_STREAM transport actions.
 // After that no message event names the stream.
 class http3_connection final {
 public:
-    [[nodiscard]] static http3_connection client(http3_connection_options options = {});
-    [[nodiscard]] static http3_connection server(http3_connection_options options = {});
+    [[nodiscard]] static http3_connection client(http3_client_options options = {});
+    [[nodiscard]] static http3_connection server(http3_server_options options = {});
 
     ~http3_connection();
     http3_connection(const http3_connection&) = delete;
@@ -456,11 +432,12 @@ public:
     [[nodiscard]] http3_transport_status bind_control_streams(http_stream_id control_stream_id, http_stream_id qpack_encoder_stream_id, http_stream_id qpack_decoder_stream_id);
 
     // ts_nanoseconds uses one monotonic clock and never decreases.
-    [[nodiscard]] http3_transport_result read_stream(http_stream_id stream_id, std::span<const std::byte> bytes, bool fin, std::uint64_t ts_nanoseconds);
+    [[nodiscard]] http3_transport_result read_stream(http_stream_id stream_id, std::span<const std::byte> bytes, http_stream_end end_stream, std::uint64_t ts_nanoseconds) &;
+    http3_transport_result read_stream(http_stream_id, std::span<const std::byte>, http_stream_end, std::uint64_t) && = delete;
     template <detail::temporary_owning_contiguous_range<std::byte> bytes_type>
         requires(!std::same_as<std::remove_cvref_t<bytes_type>, borrowed_span<std::byte>>)
-    http3_transport_result read_stream(http_stream_id, bytes_type&&, bool, std::uint64_t) = delete;
-    http3_transport_result read_stream(http_stream_id, std::initializer_list<std::byte>, bool, std::uint64_t) = delete;
+    http3_transport_result read_stream(http_stream_id, bytes_type&&, http_stream_end, std::uint64_t) = delete;
+    http3_transport_result read_stream(http_stream_id, std::initializer_list<std::byte>, http_stream_end, std::uint64_t) = delete;
     // Transport actions tell local commands (execute them) from peer
     // notifications (already applied) by http3_transport_action_event::origin().
     [[nodiscard]] std::optional<http3_event> next_event() &;
@@ -530,23 +507,23 @@ public:
     // returns invalid_message for DATA beyond it before copying anything.
     // Submitting to a stream whose content is not open (no head, a head that
     // ended the stream, or content already finished) throws std::logic_error.
-    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, std::string_view bytes);
+    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, std::string_view bytes, http_stream_end end_stream = http_stream_end::keep_open);
     template <std::same_as<std::string> string_type>
-    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, string_type&& bytes) {
-        return submit_data_owned(stream_id, outbound_bytes(std::move(bytes)));
+    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, string_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
+        return submit_data_owned(stream_id, outbound_bytes(std::move(bytes)), end_stream);
     }
     template <std::same_as<std::vector<std::byte>> bytes_vector_type>
-    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_vector_type&& bytes) {
-        return submit_data_owned(stream_id, outbound_bytes(std::move(bytes)));
+    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_vector_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
+        return submit_data_owned(stream_id, outbound_bytes(std::move(bytes)), end_stream);
     }
     template <std::same_as<outbound_bytes> owned_bytes_type>
-    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, owned_bytes_type&& bytes) {
-        return submit_data_owned(stream_id, std::move(bytes));
+    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, owned_bytes_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
+        return submit_data_owned(stream_id, std::move(bytes), end_stream);
     }
     template <typename bytes_type>
         requires(!std::convertible_to<bytes_type&&, std::string_view> && !std::same_as<std::remove_cvref_t<bytes_type>, std::vector<std::byte>> && !std::same_as<std::remove_cvref_t<bytes_type>, outbound_bytes> && std::convertible_to<bytes_type&&, byte_view>)
-    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_type&& bytes) {
-        return submit_data(stream_id, as_chars(byte_view(std::forward<bytes_type>(bytes))));
+    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
+        return submit_data(stream_id, as_chars(byte_view(std::forward<bytes_type>(bytes))), end_stream);
     }
     [[nodiscard]] http_request_content_release_status release_request_content(http_stream_id stream_id) noexcept;
     // DATA payload submit_data() accepted on the stream that the peer has
@@ -566,7 +543,7 @@ public:
     // `trailers` is nonempty. Trailer fields must be valid fields a sender may
     // place in request trailers (RFC 9110 §6.5.1) within the field section
     // limits.
-    [[nodiscard]] http_finish_status finish_request(http_stream_id stream_id, std::span<const http_header_view> trailers = {});
+    [[nodiscard]] http_finish_status finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers = {});
 
     // Server response mapping (RFC 9114 §4.1-§4.3). The final head carries
     // :status, the response fields with lowercase names (§4.2), a generated
@@ -612,7 +589,12 @@ public:
     // dropped (RFC 9297 §2.1); a malformed one, or any while
     // enable_h3_datagram_ is off, is a connection error of type
     // H3_DATAGRAM_ERROR.
-    [[nodiscard]] http3_transport_result read_datagram(std::span<const std::byte> payload);
+    [[nodiscard]] http3_transport_result read_datagram(std::span<const std::byte> payload) &;
+    http3_transport_result read_datagram(std::span<const std::byte>) && = delete;
+    template <detail::temporary_owning_contiguous_range<std::byte> bytes_type>
+        requires(!std::same_as<std::remove_cvref_t<bytes_type>, borrowed_span<std::byte>>)
+    http3_transport_result read_datagram(bytes_type&&) = delete;
+    http3_transport_result read_datagram(std::initializer_list<std::byte>) = delete;
     // The prefix of HTTP/3 Datagrams on `stream_id`, or nullopt unless both
     // endpoints enabled them (RFC 9297 §2.1.1) and the stream is a
     // client-initiated bidirectional stream this codec still tracks.
@@ -623,7 +605,7 @@ public:
     [[nodiscard]] std::uint64_t received_stream_progress() const noexcept;
 
     // Server only: queues an RFC 9412 ORIGIN frame on the bound control stream.
-    [[nodiscard]] http_submit_status submit_origin_advertisement(std::span<const std::string_view> origins);
+    [[nodiscard]] http_submit_status submit_origin_advertisement(argument_list<std::string_view> origins);
     // Client only: queues an RFC 9218 PRIORITY_UPDATE frame on the bound
     // control stream for an open client-initiated bidirectional request stream.
     [[nodiscard]] http_submit_status submit_priority_update(http_stream_id stream_id, http_priority_fields fields);
@@ -658,11 +640,12 @@ public:
     // to have been accepted by QUIC, but does not wait for acknowledgements.
     [[nodiscard]] bool drained() const noexcept;
     [[nodiscard]] std::optional<http3_error_code> connection_error() const noexcept;
+    [[nodiscard]] std::size_t live_native_memory_bytes() const noexcept;
 
 private:
     friend class http3_quic_connection;
-    [[nodiscard]] http_data_submit_result submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes);
-    [[nodiscard]] http_data_submit_result submit_data_impl(http_stream_id stream_id, byte_view bytes, outbound_bytes* owned_bytes);
+    [[nodiscard]] http_data_submit_result submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes, http_stream_end end_stream);
+    [[nodiscard]] http_data_submit_result submit_data_impl(http_stream_id stream_id, byte_view bytes, outbound_bytes* owned_bytes, http_stream_end end_stream);
     void begin_packet_input() noexcept;
     void end_packet_input() noexcept;
     void mark_early_data(http_stream_id stream_id);
@@ -670,7 +653,7 @@ private:
     [[nodiscard]] bool events_pending() const noexcept;
     void rethrow_if_failed();
     class impl;
-    http3_connection(http_connection_role role, const http3_connection_options& options, std::uint64_t initial_client_stream_limit);
+    http3_connection(http_connection_role role, const detail::http3_engine_options& options, std::uint64_t initial_client_stream_limit, detail::http_c_library_memory* shared_memory = nullptr);
     std::unique_ptr<impl> impl_;
 };
 

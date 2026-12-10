@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <string>
-#include <vector>
 
 #include "ruvia/http_header.h"
 #include "ruvia/http_multiplexed_stream.h"
@@ -24,7 +23,7 @@ struct http2_push_request final {
     std::string scheme_;
     std::string authority_;
     std::string target_;
-    std::vector<http_header> headers_;
+    http_field_block headers_;
 };
 
 struct http2_push_promise_event final {

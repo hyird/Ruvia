@@ -38,8 +38,7 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<void> echo(ruvia::context& c) {
-        auto& ws = c.websocket();
+    ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
         while (auto message = co_await ws.read()) {
             // Zero-copy echo: the frame borrows the read buffer and keeps the
             // read lane until it is written, preserving the message opcode.
@@ -47,11 +46,10 @@ private:
         }
     }
 
-    ruvia::task<void> chat(ruvia::context& c) {
-        auto& ws = c.websocket();
+    ruvia::task<void> chat(ruvia::upgraded_context&, ruvia::websocket& ws) {
         co_await ws.text("welcome");
         while (auto message = co_await ws.read()) {
-            if (message->text()) {
+            if (message->is_text()) {
                 co_await ws.send(std::move(*message));
             }
         }
@@ -60,8 +58,7 @@ private:
 
     // close() claims only the write lane, so the pending read below returns
     // nullopt once the peer answers the 4001 Close (or abort() ends it).
-    ruvia::task<void> ticker(ruvia::context& c) {
-        auto& ws = c.websocket();
+    ruvia::task<void> ticker(ruvia::upgraded_context& c, ruvia::websocket& ws) {
         ruvia::task_scope readers(c.worker());
         readers.spawn(drain(ws));
         std::exception_ptr failure;

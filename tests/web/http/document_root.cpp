@@ -34,7 +34,8 @@ class document_root_guard final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
         if (!c.request().header("X-Test-Credential").has_value()) {
-            throw ruvia::http_error({.status_ = ruvia::http_status::unauthorized});
+            co_await c.respond_error({.status_ = ruvia::http_status::unauthorized});
+            co_return;
         }
         co_await next_value();
     }
@@ -45,7 +46,7 @@ public:
     static constexpr bool ruvia_runs_on_unmatched_requests = true;
 
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
-        c.policy().header("X-Static-Middleware", "entered");
+        c.response_policy().header("X-Static-Middleware", "entered");
         co_await next_value();
         if (const auto* selected = c.response(); selected != nullptr && selected->status() == ruvia::http_status::precondition_failed) {
             c.edit_response().header("X-Static-Status", "precondition-failed");

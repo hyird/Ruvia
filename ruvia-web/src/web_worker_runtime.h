@@ -17,6 +17,7 @@
 #include "response_coding_policy.h"
 #include "route_table.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/event_loop.h"
 #include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/move_only_function.h"
@@ -65,7 +66,7 @@ public:
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] bool accepting() const noexcept;
     [[nodiscard]] bool is_current() const noexcept;
-    [[nodiscard]] worker_id_type id() const noexcept;
+    [[nodiscard]] worker_id id() const noexcept;
     [[nodiscard]] web_worker_post_result post(job_type job, completion_type* tracked = nullptr);
     [[nodiscard]] web_worker_stats stats() const noexcept;
 
@@ -188,6 +189,7 @@ private:
     );
 
     void serve_on_context();
+    void stop_service_on_context() noexcept;
     void stop_admission_on_context() noexcept;
     void finalize_on_context() noexcept;
     task<void> run_worker();
@@ -204,8 +206,10 @@ private:
     worker_codecs codecs_;
     task_scope background_tasks_;
     http_server_worker_state worker_state_{http_server_worker_state::fresh};
+    bool service_stopped_{false};
     http_server_options options_;
     static_root_runtime static_roots_;
+    event_loop_stop_registration loop_stop_;
     worker_capabilities capabilities_;
     worker_connections connections_;
     // Shared only with escaped public handles: their terminal queries outlive

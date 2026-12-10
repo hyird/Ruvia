@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -53,15 +55,21 @@ private:
     bool* active_;
 };
 
-[[nodiscard]] inline operation_lane_lease claim_operation_lane(bool& active RUVIA_LIFETIMEBOUND, const char* in_progress_message) {
+[[nodiscard]] inline operation_lane_lease acquire_operation_lane(bool& active RUVIA_LIFETIMEBOUND, const char* in_progress_message) {
     operation_lane_lease lease(active);
     if (!lease) {
-        throw std::logic_error(in_progress_message);
+        throw std::logic_error(in_progress_message != nullptr ? in_progress_message : "operation lane is already active");
     }
     return lease;
 }
 
 namespace detail {
+
+template <typename t_type>
+inline constexpr bool is_linked_operation_task_v = false;
+
+template <typename value_type>
+inline constexpr bool is_linked_operation_task_v<task<value_type>> = true;
 
 template <typename result_type, typename start_type>
 [[nodiscard]] task<result_type> run_linked_operation(operation_options options, stop_token host_stop, start_type start) {
@@ -71,12 +79,15 @@ template <typename result_type, typename start_type>
 
 }  // namespace detail
 
+template <typename start_type>
+concept linked_operation_starter = (!std::is_reference_v<start_type>) && std::move_constructible<start_type> && std::invocable<start_type&, const operation_options&> && detail::is_linked_operation_task_v<std::invoke_result_t<start_type&, const operation_options&>>;
+
 // Starts one operation of a host-bound handle: the handle's own options with
 // the host's cancellation linked, never replaced by a user token. When the
 // tokens are the same or either side cannot stop, `start` receives one
 // directly, without a wrapper coroutine frame or allocation; otherwise a
 // wrapper frame owns the link until the operation completes.
-template <typename start_type>
+template <linked_operation_starter start_type>
 [[nodiscard]] std::invoke_result_t<start_type&, const operation_options&> start_linked_operation(const operation_options& options, const stop_token& host_stop, start_type start) {
     if (!host_stop.stoppable() || options.stop_token_ == host_stop) {
         return start(options);
@@ -119,6 +130,8 @@ public:
     operation_interrupt_source() noexcept = default;
     operation_interrupt_source(const operation_interrupt_source&) = delete;
     operation_interrupt_source& operator=(const operation_interrupt_source&) = delete;
+    operation_interrupt_source(operation_interrupt_source&&) = delete;
+    operation_interrupt_source& operator=(operation_interrupt_source&&) = delete;
     ~operation_interrupt_source() {
         if (target_) {
             target_->detach(*this);
@@ -130,7 +143,7 @@ public:
 private:
     friend class operation_interrupt;
 
-    static void require_worker(worker_id_type bound, worker_id_type current) {
+    static void require_worker(worker_id bound, worker_id current) {
         if (bound != 0 && bound != current) {
             throw std::logic_error("operation interrupt source belongs to another worker");
         }
@@ -138,7 +151,7 @@ private:
 
     // The first caller publishes the identity before accessing worker state,
     // so competing attempts from another worker never touch the target/list.
-    std::atomic<worker_id_type> worker_id_{0};
+    std::atomic<worker_id> worker_id_{0};
     std::shared_ptr<worker_cancellation_target<operation_interrupt_source>> target_;
     operation_interrupt* running_{};
 };
@@ -146,6 +159,7 @@ private:
 enum class operation_interrupt_cause : std::uint8_t {
     cancelled,
     timed_out,
+    worker_stopping,
 };
 
 // The deadline and stop token of one running operation. Both are delivered on
@@ -193,10 +207,10 @@ public:
                 if (outcome == worker_timer_status::expired) {
                     fire(operation_interrupt_cause::timed_out);
                 } else if (outcome == worker_timer_status::cancelled) {
-                    fire(operation_interrupt_cause::cancelled);
+                    fire(operation_interrupt_cause::worker_stopping);
                 }
             })) {
-                throw_cause(operation_interrupt_cause::cancelled, operation_name_);
+                throw_cause(operation_interrupt_cause::worker_stopping, operation_name_);
             }
         }
         if (stoppable) {
@@ -214,11 +228,71 @@ public:
         }
     }
 
+    template <typename fn_type, fn_type interrupt_fn, typename target_type>
+        requires std::is_nothrow_invocable_v<fn_type, target_type&>
+    operation_interrupt(
+        operation_interrupt_source& source RUVIA_LIFETIMEBOUND,
+        const worker_ref& worker_value RUVIA_LIFETIMEBOUND,
+        const operation_options& options,
+        target_type& target RUVIA_LIFETIMEBOUND,
+        std::integral_constant<fn_type, interrupt_fn>,
+        const char* operation_name RUVIA_LIFETIMEBOUND) :
+        operation_interrupt(
+            source,
+            worker_value,
+            options,
+            std::addressof(target),
+            [](void* raw) noexcept {
+                std::invoke(interrupt_fn, *static_cast<target_type*>(raw));
+            },
+            operation_name) {}
+
+    template <typename fn_type, fn_type interrupt_fn, typename target_type>
+    operation_interrupt(operation_interrupt_source&&, const worker_ref&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
+    template <typename fn_type, fn_type interrupt_fn, typename target_type>
+    operation_interrupt(operation_interrupt_source&, worker_ref&&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
+    template <typename fn_type, fn_type interrupt_fn, typename target_type>
+    operation_interrupt(operation_interrupt_source&, const worker_ref&&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
+    template <typename fn_type, fn_type interrupt_fn, typename target_type>
+        requires(!std::is_lvalue_reference_v<target_type>)
+    operation_interrupt(operation_interrupt_source&, const worker_ref&, const operation_options&, target_type&&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
+
+    template <auto interrupt_fn, typename target_type>
+        requires std::is_nothrow_invocable_v<decltype(interrupt_fn), target_type&>
+    [[nodiscard]] static operation_interrupt bind(
+        operation_interrupt_source& source RUVIA_LIFETIMEBOUND,
+        const worker_ref& worker_value RUVIA_LIFETIMEBOUND,
+        const operation_options& options,
+        target_type& target RUVIA_LIFETIMEBOUND,
+        const char* operation_name RUVIA_LIFETIMEBOUND) {
+        return operation_interrupt(
+            source,
+            worker_value,
+            options,
+            std::addressof(target),
+            [](void* raw) noexcept {
+            std::invoke(interrupt_fn, *static_cast<target_type*>(raw));
+        },
+            operation_name);
+    }
+
+    template <auto interrupt_fn, typename target_type>
+    static operation_interrupt bind(operation_interrupt_source&&, const worker_ref&, const operation_options&, target_type&, const char*) = delete;
+    template <auto interrupt_fn, typename target_type>
+    static operation_interrupt bind(operation_interrupt_source&, worker_ref&&, const operation_options&, target_type&, const char*) = delete;
+    template <auto interrupt_fn, typename target_type>
+    static operation_interrupt bind(operation_interrupt_source&, const worker_ref&&, const operation_options&, target_type&, const char*) = delete;
+    template <auto interrupt_fn, typename target_type>
+        requires(!std::is_lvalue_reference_v<target_type>)
+    static operation_interrupt bind(operation_interrupt_source&, const worker_ref&, const operation_options&, target_type&&, const char*) = delete;
+
     operation_interrupt(operation_interrupt_source&&, const worker_ref&, const operation_options&, void*, interrupt_type, const char*) = delete;
     operation_interrupt(operation_interrupt_source&, worker_ref&&, const operation_options&, void*, interrupt_type, const char*) = delete;
     operation_interrupt(operation_interrupt_source&, const worker_ref&&, const operation_options&, void*, interrupt_type, const char*) = delete;
     operation_interrupt(const operation_interrupt&) = delete;
     operation_interrupt& operator=(const operation_interrupt&) = delete;
+    operation_interrupt(operation_interrupt&&) = delete;
+    operation_interrupt& operator=(operation_interrupt&&) = delete;
 
     ~operation_interrupt() {
         if (cancellation_.has_value()) {
@@ -244,7 +318,7 @@ public:
     }
 
     [[noreturn]] static void throw_cause(operation_interrupt_cause cause, const char* operation_name) {
-        throw std::system_error(std::make_error_code(cause == operation_interrupt_cause::timed_out ? std::errc::timed_out : std::errc::operation_canceled), operation_name);
+        throw std::system_error(std::make_error_code(cause == operation_interrupt_cause::timed_out ? std::errc::timed_out : std::errc::operation_canceled), operation_name != nullptr ? operation_name : "operation interrupted");
     }
 
 private:
@@ -311,7 +385,15 @@ public:
 
     // Whether this operation's own deadline or stop token accounts for `cause`.
     [[nodiscard]] bool interrupted_by(operation_interrupt_cause cause) const noexcept {
-        return cause == operation_interrupt_cause::timed_out ? deadline_.expired() : stop_.stop_requested();
+        switch (cause) {
+            case operation_interrupt_cause::timed_out:
+                return deadline_.expired();
+            case operation_interrupt_cause::cancelled:
+                return stop_.stop_requested();
+            case operation_interrupt_cause::worker_stopping:
+                return false;
+        }
+        return false;
     }
 
     // Whether `error` is a step interrupted by this operation's deadline or stop token.

@@ -25,6 +25,7 @@
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/http_server.h"
+#include "ruvia/rate_limiting.h"
 #include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
 // Multiple client connections share one application rate-limit budget.
@@ -44,7 +45,7 @@ constexpr auto phase_timeout = std::chrono::milliseconds(200);
 // client coroutine reads after the response arrives.
 std::atomic<int> error_handler_calls{0};
 
-ruvia::task<ruvia::http_response> counted_error(ruvia::context& c, ruvia::http_error_info error) {
+ruvia::task<ruvia::http_response> counted_error(ruvia::context& c, ruvia::http_error_view error) {
     ++error_handler_calls;
     co_return c.text("rejected", {.status_ = error.status()});
 }
@@ -73,7 +74,7 @@ class admission_routes final {
     }
 
     ruvia::task<ruvia::http_response> upload(ruvia::context& context_value) {
-        (void)co_await context_value.request().body_text();
+        (void)co_await context_value.read_body_text();
         co_return context_value.text("uploaded");
     }
 
@@ -334,6 +335,64 @@ TEST(Ruvia, http1_unread_buffered_body_keeps_the_connection) {
     EXPECT_EQ(status_codes(limited_partial), std::string("200200200200429"));
     EXPECT_TRUE(limited_partial.find("Connection: close\r\n") != std::string::npos);
     server.finish();
+}
+
+TEST(Ruvia, sliding_window_rate_limiter_enforces_zero_rule_default_rule_and_moved_from_contracts) {
+    using namespace std::chrono_literals;
+
+    // Invalid capacity or zero/non-positive rule parameters throw std::invalid_argument.
+    EXPECT_THROW((void)ruvia::sliding_window_rate_limiter(std::size_t{0}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::sliding_window_rate_limiter(std::size_t{3}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::sliding_window_rate_limiter(ruvia::rate_limit_config{
+                     .rule_ = {.max_requests_ = 0, .window_ = 1s},
+                     .capacity_per_worker_ = 64,
+                 }),
+        std::invalid_argument);
+    EXPECT_THROW((void)ruvia::sliding_window_rate_limiter(ruvia::rate_limit_config{
+                     .rule_ = {.max_requests_ = 2, .window_ = 0ms},
+                     .capacity_per_worker_ = 64,
+                 }),
+        std::invalid_argument);
+    EXPECT_THROW((void)ruvia::sliding_window_rate_limiter(ruvia::rate_limit_config{
+                     .rule_ = {.max_requests_ = 2, .window_ = -5ms},
+                     .capacity_per_worker_ = 64,
+                 }),
+        std::invalid_argument);
+
+    // Without a default rule, single-argument decide(key) / decide(ip) throws std::logic_error.
+    ruvia::sliding_window_rate_limiter keyless_default(64);
+    EXPECT_FALSE(keyless_default.has_default_rule());
+    EXPECT_EQ(keyless_default.capacity(), std::size_t{64});
+    EXPECT_THROW((void)keyless_default.decide("user-1"), std::logic_error);
+    EXPECT_THROW((void)keyless_default.decide(ruvia::ip_address("127.0.0.1")), std::logic_error);
+
+    // Explicit zero/invalid rule passed to decide(key, rule) throws std::invalid_argument.
+    EXPECT_THROW((void)keyless_default.decide("user-1", {.max_requests_ = 0, .window_ = 1s}), std::invalid_argument);
+    EXPECT_THROW((void)keyless_default.decide("user-1", {.max_requests_ = 1, .window_ = 0ms}), std::invalid_argument);
+
+    const ruvia::rate_limit_rule explicit_rule{.max_requests_ = 1, .window_ = 10s};
+    const auto now = std::chrono::steady_clock::now();
+    EXPECT_TRUE(keyless_default.decide("user-1", explicit_rule, 1, now).allowed());
+    EXPECT_FALSE(keyless_default.decide("user-1", explicit_rule, 1, now).allowed());
+
+    // Moved-from empty state throws std::logic_error on decide(), while target keeps state.
+    ruvia::sliding_window_rate_limiter with_default(ruvia::rate_limit_config{
+        .rule_ = {.max_requests_ = 1, .window_ = 10s},
+        .capacity_per_worker_ = 64,
+    });
+    EXPECT_TRUE(with_default.has_default_rule());
+    EXPECT_TRUE(with_default.decide("user-2", now).allowed());
+
+    ruvia::sliding_window_rate_limiter moved(std::move(with_default));
+    EXPECT_TRUE(moved.has_default_rule());
+    EXPECT_FALSE(moved.decide("user-2", now).allowed());
+
+    EXPECT_FALSE(with_default.has_default_rule());
+    EXPECT_EQ(with_default.capacity(), std::size_t{0});
+    EXPECT_THROW((void)with_default.decide("user-2", now), std::logic_error);
+    EXPECT_THROW((void)with_default.decide(ruvia::ip_address("127.0.0.1"), now), std::logic_error);
+    EXPECT_THROW((void)with_default.decide("user-2", explicit_rule, 1, now), std::logic_error);
+    EXPECT_THROW((void)with_default.decide(ruvia::ip_address("127.0.0.1"), explicit_rule, 1, now), std::logic_error);
 }
 
 }  // namespace server_admission_tests

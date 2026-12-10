@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -23,8 +24,20 @@
 // RFC 9651 Structured Field Values: item / parameter / inner-list scanner.
 // Contiguous tokens and unescaped strings borrow input; strings spanning field
 // lines own their text; copy-on-unescape allocates only when escapes exist.
-// Callers own the top-level list or dictionary walk.
+// Callers own the top-level list or dictionary walk, bounded by member and
+// parameter budgets.
 namespace ruvia {
+
+inline constexpr std::size_t max_http_structured_members = 256;
+inline constexpr std::size_t max_http_structured_parameters = 64;
+
+struct http_structured_parser_options final {
+    // Maximum total structured members (items, dictionary entries, inner lists,
+    // and inner-list elements) accepted by one parser.
+    std::size_t max_members_{max_http_structured_members};
+    // Maximum total parameters accepted across one parser.
+    std::size_t max_parameters_{max_http_structured_parameters};
+};
 
 // Exact RFC 9651 §3.3.2 decimal: signed fixed-point scaled by 1000 (up to 12
 // integer digits and 3 fractional digits).
@@ -38,7 +51,11 @@ struct http_structured_decimal final {
     [[nodiscard]] friend constexpr bool operator==(const http_structured_decimal&, const http_structured_decimal&) noexcept = default;
 };
 
-struct http_structured_item final {
+template <typename input_type>
+class http_structured_parser;
+
+class http_structured_item final {
+public:
     enum class kind_type : std::uint8_t {
         other,
         integer,
@@ -50,39 +67,116 @@ struct http_structured_item final {
         inner_list,
         date,
         display_string,
-    } kind_{kind_type::other};
-    // Integer value, or seconds relative to the Unix epoch for a Date.
-    std::int64_t integer_{0};
-    http_structured_decimal decimal_{};
-    bool boolean_{false};
-    std::variant<std::string_view, std::string> text_{std::string_view{}};
-    std::vector<std::byte> bytes_{};
-    bool has_escapes_{false};
+    };
+
+    constexpr http_structured_item() noexcept = default;
+
+    [[nodiscard]] static constexpr http_structured_item make_boolean(bool value) noexcept {
+        return http_structured_item(boolean_value{value});
+    }
+
+    [[nodiscard]] static constexpr http_structured_item make_inner_list() noexcept {
+        return http_structured_item(inner_list_value{});
+    }
+
+    [[nodiscard]] constexpr kind_type kind() const noexcept {
+        return kind_for_index_[value_.index()];
+    }
+
+    [[nodiscard]] constexpr std::optional<std::int64_t> integer() const noexcept {
+        if (const auto* value = std::get_if<integer_value>(&value_)) {
+            return value->value_;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] constexpr std::optional<http_structured_decimal> decimal() const noexcept {
+        if (const auto* value = std::get_if<http_structured_decimal>(&value_)) {
+            return *value;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] constexpr std::optional<bool> boolean() const noexcept {
+        if (const auto* value = std::get_if<boolean_value>(&value_)) {
+            return value->value_;
+        }
+        return std::nullopt;
+    }
+
+    // Seconds relative to the Unix epoch for an RFC 9651 Date item.
+    [[nodiscard]] constexpr std::optional<std::int64_t> date() const noexcept {
+        if (const auto* value = std::get_if<date_value>(&value_)) {
+            return value->seconds_;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] constexpr bool has_escapes() const noexcept {
+        if (const auto* value = std::get_if<borrowed_string_value>(&value_)) {
+            return value->has_escapes_;
+        }
+        if (const auto* value = std::get_if<owned_string_value>(&value_)) {
+            return value->has_escapes_;
+        }
+        return false;
+    }
 
     [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND {
-        if (const auto* borrowed = std::get_if<std::string_view>(&text_)) {
-            return *borrowed;
+        if (const auto* value = std::get_if<token_value>(&value_)) {
+            return value->value_;
         }
-        return std::get<std::string>(text_);
+        if (const auto* value = std::get_if<borrowed_string_value>(&value_)) {
+            return value->value_;
+        }
+        if (const auto* value = std::get_if<owned_string_value>(&value_)) {
+            return value->value_;
+        }
+        if (const auto* value = std::get_if<borrowed_display_value>(&value_)) {
+            return value->value_;
+        }
+        if (const auto* value = std::get_if<owned_display_value>(&value_)) {
+            return value->value_;
+        }
+        return {};
     }
     std::string_view text() const&& = delete;
 
     [[nodiscard]] std::string take_text() && {
-        if (auto* owned = std::get_if<std::string>(&text_)) {
-            auto result = std::move(*owned);
-            text_ = std::string_view{};
+        if (auto* value = std::get_if<owned_string_value>(&value_)) {
+            auto result = std::move(value->value_);
+            value_.emplace<borrowed_string_value>();
             return result;
         }
-        std::string copied(std::get<std::string_view>(text_));
-        text_ = std::string_view{};
-        return copied;
+        if (auto* value = std::get_if<owned_display_value>(&value_)) {
+            auto result = std::move(value->value_);
+            value_.emplace<borrowed_display_value>();
+            return result;
+        }
+        if (auto* value = std::get_if<token_value>(&value_)) {
+            std::string copied(value->value_);
+            value->value_ = {};
+            return copied;
+        }
+        if (auto* value = std::get_if<borrowed_string_value>(&value_)) {
+            std::string copied(value->value_);
+            value->value_ = {};
+            value->has_escapes_ = false;
+            return copied;
+        }
+        if (auto* value = std::get_if<borrowed_display_value>(&value_)) {
+            std::string copied(value->value_);
+            value->value_ = {};
+            return copied;
+        }
+        return {};
     }
 
     // Copy-on-unescape for sf-string: borrows text() directly when no backslash
     // escapes are present, otherwise unescapes into caller-supplied `storage`.
     [[nodiscard]] std::string_view unescape(std::string& storage RUVIA_LIFETIMEBOUND) const& RUVIA_LIFETIMEBOUND {
         const auto raw = text();
-        if (!has_escapes_) {
+        if (!has_escapes()) {
             return raw;
         }
         std::string unescaped;
@@ -101,17 +195,118 @@ struct http_structured_item final {
     [[nodiscard]] std::string unescaped_string() const {
         std::string storage;
         const auto view = unescape(storage);
-        return has_escapes_ ? std::move(storage) : std::string(view);
+        return has_escapes() ? std::move(storage) : std::string(view);
     }
 
     [[nodiscard]] byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND {
-        return byte_view(bytes_);
+        if (const auto* value = std::get_if<std::vector<std::byte>>(&value_)) {
+            return byte_view(*value);
+        }
+        return {};
     }
     byte_view bytes() const&& = delete;
 
     [[nodiscard]] std::vector<std::byte> take_bytes() && noexcept {
-        return std::exchange(bytes_, {});
+        if (auto* value = std::get_if<std::vector<std::byte>>(&value_)) {
+            return std::exchange(*value, {});
+        }
+        return {};
     }
+
+    [[nodiscard]] friend bool operator==(const http_structured_item& lhs, const http_structured_item& rhs) noexcept {
+        const auto k = lhs.kind();
+        if (k != rhs.kind()) {
+            return false;
+        }
+        switch (k) {
+            case kind_type::other:
+            case kind_type::inner_list:
+                return true;
+            case kind_type::integer:
+                return lhs.integer() == rhs.integer();
+            case kind_type::decimal:
+                return lhs.decimal() == rhs.decimal();
+            case kind_type::boolean:
+                return lhs.boolean() == rhs.boolean();
+            case kind_type::date:
+                return lhs.date() == rhs.date();
+            case kind_type::token:
+            case kind_type::display_string:
+                return lhs.text() == rhs.text();
+            case kind_type::string:
+                return lhs.text() == rhs.text() && lhs.has_escapes() == rhs.has_escapes();
+            case kind_type::byte_sequence:
+                return std::ranges::equal(lhs.bytes(), rhs.bytes());
+        }
+        return false;
+    }
+
+private:
+    template <typename input_type>
+    friend class http_structured_parser;
+
+    struct integer_value final {
+        std::int64_t value_{0};
+    };
+    struct boolean_value final {
+        bool value_{false};
+    };
+    struct token_value final {
+        std::string_view value_{};
+    };
+    struct borrowed_string_value final {
+        std::string_view value_{};
+        bool has_escapes_{false};
+    };
+    struct owned_string_value final {
+        std::string value_{};
+        bool has_escapes_{false};
+    };
+    struct inner_list_value final {};
+    struct date_value final {
+        std::int64_t seconds_{0};
+    };
+    struct borrowed_display_value final {
+        std::string_view value_{};
+    };
+    struct owned_display_value final {
+        std::string value_{};
+    };
+
+    using storage_type = std::variant<
+        std::monostate,
+        integer_value,
+        http_structured_decimal,
+        boolean_value,
+        token_value,
+        borrowed_string_value,
+        owned_string_value,
+        std::vector<std::byte>,
+        inner_list_value,
+        date_value,
+        borrowed_display_value,
+        owned_display_value>;
+
+    static constexpr std::array<kind_type, std::variant_size_v<storage_type>> kind_for_index_{
+        kind_type::other,
+        kind_type::integer,
+        kind_type::decimal,
+        kind_type::boolean,
+        kind_type::token,
+        kind_type::string,
+        kind_type::string,
+        kind_type::byte_sequence,
+        kind_type::inner_list,
+        kind_type::date,
+        kind_type::display_string,
+        kind_type::display_string,
+    };
+
+    template <typename alternative_type>
+    explicit constexpr http_structured_item(alternative_type&& value) noexcept(std::is_nothrow_constructible_v<storage_type, alternative_type&&>) :
+        value_(std::forward<alternative_type>(value)) {}
+
+    storage_type value_{};
 };
 
 struct http_structured_text_input final {
@@ -199,13 +394,32 @@ private:
 };
 
 template <typename input_type>
-struct http_structured_parser final {
-    input_type input_;
+class http_structured_parser final {
+public:
+    constexpr explicit http_structured_parser(input_type input, http_structured_parser_options options = {}) :
+        input_(std::move(input)),
+        options_(options) {
+        if (options_.max_members_ == 0 || options_.max_parameters_ == 0) {
+            throw std::invalid_argument("HTTP structured parser budgets must be positive");
+        }
+    }
 
     [[nodiscard]] bool empty() const noexcept {
         return input_.empty();
     }
-    bool consume(char ch) {
+    [[nodiscard]] char peek() const noexcept {
+        return input_.peek();
+    }
+    [[nodiscard]] std::size_t member_count() const noexcept {
+        return member_count_;
+    }
+    [[nodiscard]] std::size_t parameter_count() const noexcept {
+        return parameter_count_;
+    }
+    [[nodiscard]] bool budget_exceeded() const noexcept {
+        return budget_exceeded_;
+    }
+    [[nodiscard]] bool consume(char ch) {
         if (!input_.empty() && input_.peek() == ch) {
             input_.advance();
             return true;
@@ -222,227 +436,38 @@ struct http_structured_parser final {
         }
     }
     [[nodiscard]] std::string_view key() RUVIA_LIFETIMEBOUND {
-        if (input_.empty() || !((input_.peek() >= 'a' && input_.peek() <= 'z') || input_.peek() == '*')) {
+        pending_dictionary_member_ = false;
+        if (!can_consume_member()) {
             return {};
         }
-        const auto* const start = input_.data();
-        std::size_t length = 1;
-        input_.advance();
-        while (!input_.empty()) {
-            const auto ch = input_.peek();
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.' || ch == '*')) {
-                break;
-            }
-            ++length;
-            input_.advance();
+        const auto parsed = read_key();
+        if (!parsed.empty()) {
+            ++member_count_;
+            pending_dictionary_member_ = true;
         }
-        // Field-line boundaries inject commas, so a key always stays contiguous.
-        return {start, length};
+        return parsed;
     }
 
     // Strings retain their backslash escapes; Display Strings retain decoded UTF-8.
     // Passing false validates and classifies without retaining text or bytes.
     [[nodiscard]] bool item(http_structured_item& value, bool retain_text = true) {
-        if (input_.empty()) {
-            return false;
-        }
-        http_structured_item candidate;
-        if (consume('%')) {
-            if (!display_string(candidate, retain_text)) {
-                return false;
-            }
-            value = std::move(candidate);
-            return true;
-        }
-        if (consume('?')) {
-            candidate.kind_ = http_structured_item::kind_type::boolean;
-            if (consume('1')) {
-                candidate.boolean_ = true;
-                value = std::move(candidate);
-                return true;
-            }
-            if (!consume('0')) {
-                return false;
-            }
-            value = std::move(candidate);
-            return true;
-        }
-        if (consume('"')) {
-            const char* chunk = input_.data();
-            std::size_t length = 0;
-            std::optional<std::string> fragmented;
-            const auto advance_text = [&] {
-                if (!retain_text) {
-                    input_.advance();
-                    return;
-                }
-                const bool boundary = input_.contiguous_size() == 1;
-                ++length;
-                input_.advance();
-                if (boundary && !input_.empty()) {
-                    if (!fragmented) {
-                        fragmented.emplace();
-                    }
-                    fragmented->append(chunk, length);
-                    chunk = input_.data();
-                    length = 0;
-                }
-            };
-            while (!input_.empty()) {
-                const auto ch = static_cast<unsigned char>(input_.peek());
-                if (ch == '"') {
-                    candidate.kind_ = http_structured_item::kind_type::string;
-                    if (fragmented) {
-                        fragmented->append(chunk, length);
-                        candidate.text_ = std::move(*fragmented);
-                    } else if (retain_text) {
-                        candidate.text_ = std::string_view(chunk, length);
-                    }
-                    input_.advance();
-                    value = std::move(candidate);
-                    return true;
-                }
-                if (ch == '\\') {
-                    advance_text();
-                    if (input_.empty() || (input_.peek() != '\\' && input_.peek() != '"')) {
-                        return false;
-                    }
-                    candidate.has_escapes_ = true;
-                    advance_text();
-                } else if (ch < 0x20 || ch > 0x7e) {
-                    return false;
-                } else {
-                    advance_text();
-                }
-            }
-            return false;
-        }
-        if (consume(':')) {
-            std::size_t data_count = 0;
-            std::size_t padding = 0;
-            std::array<int, 4> quartet{};
-            std::vector<std::byte> decoded;
-            while (!input_.empty() && input_.peek() != ':') {
-                const auto ch = input_.peek();
-                input_.advance();
-                if (ch == '=') {
-                    if (++padding > 2) {
-                        return false;
-                    }
-                } else {
-                    const int sextet = base64_decode_char(ch);
-                    if (padding != 0 || sextet < 0) {
-                        return false;
-                    }
-                    if (retain_text) {
-                        const auto slot = data_count % 4;
-                        quartet[slot] = sextet;
-                        if (slot == 3) {
-                            decoded.push_back(static_cast<std::byte>((quartet[0] << 2) | (quartet[1] >> 4)));
-                            decoded.push_back(static_cast<std::byte>((quartet[1] << 4) | (quartet[2] >> 2)));
-                            decoded.push_back(static_cast<std::byte>((quartet[2] << 6) | quartet[3]));
-                        }
-                    }
-                    ++data_count;
-                }
-            }
-            // RFC 9651 §4.2.7 permits missing/partial '=' padding and ignores
-            // non-zero unused bits in the final quantum.
-            const auto data_remainder = data_count % 4;
-            if (!consume(':') || data_remainder == 1 || padding > (4 - data_remainder) % 4) {
-                return false;
-            }
-            if (retain_text) {
-                if (data_remainder >= 2) {
-                    decoded.push_back(static_cast<std::byte>((quartet[0] << 2) | (quartet[1] >> 4)));
-                }
-                if (data_remainder == 3) {
-                    decoded.push_back(static_cast<std::byte>((quartet[1] << 4) | (quartet[2] >> 2)));
-                }
-                candidate.bytes_ = std::move(decoded);
-            }
-            candidate.kind_ = http_structured_item::kind_type::byte_sequence;
-            value = std::move(candidate);
-            return true;
-        }
-        const bool is_date = consume('@');
-        if (is_date || input_.peek() == '-' || (input_.peek() >= '0' && input_.peek() <= '9')) {
-            const bool negative = consume('-');
-            std::size_t digits = 0;
-            std::int64_t number = 0;
-            while (!input_.empty() && input_.peek() >= '0' && input_.peek() <= '9') {
-                if (++digits > 15) {
-                    return false;
-                }
-                number = number * 10 + (input_.peek() - '0');
-                input_.advance();
-            }
-            if (digits == 0) {
-                return false;
-            }
-            if (consume('.')) {
-                if (is_date || digits > 12) {
-                    return false;
-                }
-                std::size_t fraction_digits = 0;
-                std::int64_t fraction = 0;
-                while (!input_.empty() && input_.peek() >= '0' && input_.peek() <= '9') {
-                    if (++fraction_digits > 3) {
-                        return false;
-                    }
-                    fraction = fraction * 10 + (input_.peek() - '0');
-                    input_.advance();
-                }
-                if (fraction_digits == 0) {
-                    return false;
-                }
-                while (fraction_digits++ < 3) {
-                    fraction *= 10;
-                }
-                const auto scaled = number * 1000 + fraction;
-                candidate.kind_ = http_structured_item::kind_type::decimal;
-                candidate.decimal_ = http_structured_decimal{negative ? -scaled : scaled};
-                value = std::move(candidate);
-                return true;
-            }
-            candidate.kind_ = is_date ? http_structured_item::kind_type::date : http_structured_item::kind_type::integer;
-            candidate.integer_ = negative ? -number : number;
-            value = std::move(candidate);
-            return true;
-        }
-        const auto* const start = input_.data();
-        const auto first = input_.peek();
-        input_.advance();
-        if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '*')) {
-            return false;
-        }
-        std::size_t length = 1;
-        // sf-token = ( ALPHA / "*" ) *( tchar / ":" / "/" )
-        while (!input_.empty()) {
-            const auto ch = input_.peek();
-            if (!is_http_token_char(static_cast<unsigned char>(ch)) && ch != ':' && ch != '/') {
-                break;
-            }
-            ++length;
-            input_.advance();
-        }
-        candidate.kind_ = http_structured_item::kind_type::token;
-        if (retain_text) {
-            candidate.text_ = std::string_view(start, length);
-        }
-        value = std::move(candidate);
-        return true;
+        const bool count_member = !std::exchange(pending_dictionary_member_, false);
+        return parse_item(value, retain_text, count_member);
     }
 
     [[nodiscard]] bool parameters() {
+        pending_dictionary_member_ = false;
         while (consume(';')) {
+            if (!consume_parameter()) {
+                return false;
+            }
             spaces();
-            if (key().empty()) {
+            if (read_key().empty()) {
                 return false;
             }
             if (consume('=')) {
                 http_structured_item ignored;
-                if (!item(ignored, false)) {
+                if (!parse_item(ignored, false, false)) {
                     return false;
                 }
             }
@@ -453,20 +478,24 @@ struct http_structured_parser final {
     template <typename visitor_type>
         requires std::invocable<visitor_type&, std::string_view, const http_structured_item&>
     [[nodiscard]] bool parameters(visitor_type&& visitor, bool retain_text = true) {
+        pending_dictionary_member_ = false;
         if (!consume(';')) {
             return true;
         }
         using parameter_type = std::pair<std::string_view, http_structured_item>;
         const auto read_parameter = [&](parameter_type& param) {
+            if (!consume_parameter()) {
+                return false;
+            }
             spaces();
-            param.first = key();
+            param.first = read_key();
             if (param.first.empty()) {
                 return false;
             }
             if (consume('=')) {
-                return item(param.second, retain_text);
+                return parse_item(param.second, retain_text, false);
             }
-            param.second = {.kind_ = http_structured_item::kind_type::boolean, .boolean_ = true};
+            param.second = http_structured_item::make_boolean(true);
             return true;
         };
         parameter_type first;
@@ -520,11 +549,251 @@ struct http_structured_parser final {
         if (!inner_list([](const http_structured_item&) noexcept {}, false)) {
             return false;
         }
-        value = {.kind_ = http_structured_item::kind_type::inner_list};
+        value = http_structured_item::make_inner_list();
         return true;
     }
 
 private:
+    [[nodiscard]] bool can_consume_member() noexcept {
+        if (member_count_ >= options_.max_members_) {
+            budget_exceeded_ = true;
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool consume_member() noexcept {
+        if (!can_consume_member()) {
+            return false;
+        }
+        ++member_count_;
+        return true;
+    }
+
+    [[nodiscard]] bool consume_parameter() noexcept {
+        if (parameter_count_ >= options_.max_parameters_) {
+            budget_exceeded_ = true;
+            return false;
+        }
+        ++parameter_count_;
+        return true;
+    }
+
+    [[nodiscard]] std::string_view read_key() noexcept {
+        if (input_.empty() || !((input_.peek() >= 'a' && input_.peek() <= 'z') || input_.peek() == '*')) {
+            return {};
+        }
+        const auto* const start = input_.data();
+        std::size_t length = 1;
+        input_.advance();
+        while (!input_.empty()) {
+            const auto ch = input_.peek();
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.' || ch == '*')) {
+                break;
+            }
+            ++length;
+            input_.advance();
+        }
+        // Field-line boundaries inject commas, so a key always stays contiguous.
+        return {start, length};
+    }
+
+    [[nodiscard]] bool parse_item(http_structured_item& value, bool retain_text, bool count_member) {
+        if (input_.empty()) {
+            return false;
+        }
+        if (count_member && !consume_member()) {
+            return false;
+        }
+        http_structured_item candidate;
+        if (consume('%')) {
+            if (!display_string(candidate, retain_text)) {
+                return false;
+            }
+            value = std::move(candidate);
+            return true;
+        }
+        if (consume('?')) {
+            if (consume('1')) {
+                candidate = http_structured_item::make_boolean(true);
+                value = std::move(candidate);
+                return true;
+            }
+            if (!consume('0')) {
+                return false;
+            }
+            candidate = http_structured_item::make_boolean(false);
+            value = std::move(candidate);
+            return true;
+        }
+        if (consume('"')) {
+            const char* chunk = input_.data();
+            std::size_t length = 0;
+            std::optional<std::string> fragmented;
+            bool has_escapes = false;
+            const auto advance_text = [&] {
+                if (!retain_text) {
+                    input_.advance();
+                    return;
+                }
+                const bool boundary = input_.contiguous_size() == 1;
+                ++length;
+                input_.advance();
+                if (boundary && !input_.empty()) {
+                    if (!fragmented) {
+                        fragmented.emplace();
+                    }
+                    fragmented->append(chunk, length);
+                    chunk = input_.data();
+                    length = 0;
+                }
+            };
+            while (!input_.empty()) {
+                const auto ch = static_cast<unsigned char>(input_.peek());
+                if (ch == '"') {
+                    if (fragmented) {
+                        fragmented->append(chunk, length);
+                        candidate = http_structured_item(http_structured_item::owned_string_value{std::move(*fragmented), has_escapes});
+                    } else if (retain_text) {
+                        candidate = http_structured_item(http_structured_item::borrowed_string_value{std::string_view(chunk, length), has_escapes});
+                    } else {
+                        candidate = http_structured_item(http_structured_item::borrowed_string_value{{}, has_escapes});
+                    }
+                    input_.advance();
+                    value = std::move(candidate);
+                    return true;
+                }
+                if (ch == '\\') {
+                    advance_text();
+                    if (input_.empty() || (input_.peek() != '\\' && input_.peek() != '"')) {
+                        return false;
+                    }
+                    has_escapes = true;
+                    advance_text();
+                } else if (ch < 0x20 || ch > 0x7e) {
+                    return false;
+                } else {
+                    advance_text();
+                }
+            }
+            return false;
+        }
+        if (consume(':')) {
+            std::size_t data_count = 0;
+            std::size_t padding = 0;
+            std::array<int, 4> quartet{};
+            std::vector<std::byte> decoded;
+            while (!input_.empty() && input_.peek() != ':') {
+                const auto ch = input_.peek();
+                input_.advance();
+                if (ch == '=') {
+                    if (++padding > 2) {
+                        return false;
+                    }
+                } else {
+                    const int sextet = base64_decode_char(ch);
+                    if (padding != 0 || sextet < 0) {
+                        return false;
+                    }
+                    if (retain_text) {
+                        const auto slot = data_count % 4;
+                        quartet[slot] = sextet;
+                        if (slot == 3) {
+                            decoded.push_back(static_cast<std::byte>((quartet[0] << 2) | (quartet[1] >> 4)));
+                            decoded.push_back(static_cast<std::byte>((quartet[1] << 4) | (quartet[2] >> 2)));
+                            decoded.push_back(static_cast<std::byte>((quartet[2] << 6) | quartet[3]));
+                        }
+                    }
+                    ++data_count;
+                }
+            }
+            // RFC 9651 §4.2.7 permits missing/partial '=' padding and ignores
+            // non-zero unused bits in the final quantum.
+            const auto data_remainder = data_count % 4;
+            if (!consume(':') || data_remainder == 1 || padding > (4 - data_remainder) % 4) {
+                return false;
+            }
+            if (retain_text) {
+                if (data_remainder >= 2) {
+                    decoded.push_back(static_cast<std::byte>((quartet[0] << 2) | (quartet[1] >> 4)));
+                }
+                if (data_remainder == 3) {
+                    decoded.push_back(static_cast<std::byte>((quartet[1] << 4) | (quartet[2] >> 2)));
+                }
+            }
+            candidate = http_structured_item(std::move(decoded));
+            value = std::move(candidate);
+            return true;
+        }
+        const bool is_date = consume('@');
+        if (is_date || input_.peek() == '-' || (input_.peek() >= '0' && input_.peek() <= '9')) {
+            const bool negative = consume('-');
+            std::size_t digits = 0;
+            std::int64_t number = 0;
+            while (!input_.empty() && input_.peek() >= '0' && input_.peek() <= '9') {
+                if (++digits > 15) {
+                    return false;
+                }
+                number = number * 10 + (input_.peek() - '0');
+                input_.advance();
+            }
+            if (digits == 0) {
+                return false;
+            }
+            if (consume('.')) {
+                if (is_date || digits > 12) {
+                    return false;
+                }
+                std::size_t fraction_digits = 0;
+                std::int64_t fraction = 0;
+                while (!input_.empty() && input_.peek() >= '0' && input_.peek() <= '9') {
+                    if (++fraction_digits > 3) {
+                        return false;
+                    }
+                    fraction = fraction * 10 + (input_.peek() - '0');
+                    input_.advance();
+                }
+                if (fraction_digits == 0) {
+                    return false;
+                }
+                while (fraction_digits++ < 3) {
+                    fraction *= 10;
+                }
+                const auto scaled = number * 1000 + fraction;
+                candidate = http_structured_item(http_structured_decimal{negative ? -scaled : scaled});
+                value = std::move(candidate);
+                return true;
+            }
+            const auto signed_number = negative ? -number : number;
+            if (is_date) {
+                candidate = http_structured_item(http_structured_item::date_value{signed_number});
+            } else {
+                candidate = http_structured_item(http_structured_item::integer_value{signed_number});
+            }
+            value = std::move(candidate);
+            return true;
+        }
+        const auto* const start = input_.data();
+        const auto first = input_.peek();
+        input_.advance();
+        if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '*')) {
+            return false;
+        }
+        std::size_t length = 1;
+        // sf-token = ( ALPHA / "*" ) *( tchar / ":" / "/" )
+        while (!input_.empty()) {
+            const auto ch = input_.peek();
+            if (!is_http_token_char(static_cast<unsigned char>(ch)) && ch != ':' && ch != '/') {
+                break;
+            }
+            ++length;
+            input_.advance();
+        }
+        candidate = http_structured_item(http_structured_item::token_value{retain_text ? std::string_view(start, length) : std::string_view{}});
+        value = std::move(candidate);
+        return true;
+    }
+
     bool display_string(http_structured_item& value, bool retain_text) {
         if (!consume('"')) {
             return false;
@@ -563,11 +832,12 @@ private:
                 if (!complete_codepoint()) {
                     return false;
                 }
-                value.kind_ = http_structured_item::kind_type::display_string;
                 if (decoded) {
-                    value.text_ = std::move(*decoded);
+                    value = http_structured_item(http_structured_item::owned_display_value{std::move(*decoded)});
                 } else if (retain_text) {
-                    value.text_ = std::string_view(start, length);
+                    value = http_structured_item(http_structured_item::borrowed_display_value{std::string_view(start, length)});
+                } else {
+                    value = http_structured_item(http_structured_item::borrowed_display_value{});
                 }
                 return true;
             }
@@ -609,13 +879,17 @@ private:
 
     template <typename element_visitor_type>
     bool inner_list_elements(element_visitor_type&& on_element, bool retain_text) {
+        const bool count_list_member = !std::exchange(pending_dictionary_member_, false);
         if (!consume('(')) {
+            return false;
+        }
+        if (count_list_member && !consume_member()) {
             return false;
         }
         spaces();
         while (!consume(')')) {
             http_structured_item element;
-            if (!item(element, retain_text)) {
+            if (!parse_item(element, retain_text, true)) {
                 return false;
             }
             if constexpr (std::invocable<element_visitor_type&, const http_structured_item&, http_structured_parser&>) {
@@ -645,6 +919,13 @@ private:
         }
         return true;
     }
+
+    input_type input_;
+    http_structured_parser_options options_{};
+    std::size_t member_count_{0};
+    std::size_t parameter_count_{0};
+    bool pending_dictionary_member_{false};
+    bool budget_exceeded_{false};
 };
 
 }  // namespace ruvia

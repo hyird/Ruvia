@@ -1,5 +1,6 @@
 #include "ruvia/router.h"
 
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include "inbound_buffer_ops.h"
 #include "rate_limit.h"
 #include "route_table.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/function_ref.h"
@@ -54,10 +56,15 @@ namespace {
 // advertised length. Storage counts against the same inbound budget.
 class routed_body final {
 public:
-    routed_body(body_reader* source, std::optional<std::size_t> limit, inbound_buffer_account* inbound) :
+    routed_body(body_reader* source, void* upstream_read_all_target, context_request_services::wire_read_all_fn_type upstream_read_all_fn, std::optional<std::size_t> limit) :
         source_(source),
-        limit_(limit),
-        reservation_(inbound) {}
+        upstream_read_all_target_(upstream_read_all_target),
+        upstream_read_all_fn_(upstream_read_all_fn),
+        limit_(limit) {}
+
+    [[nodiscard]] static task<std::string_view> read_all_body(void* target, std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation) {
+        return static_cast<routed_body*>(target)->read_all(body, reservation, max_bytes, std::move(operation));
+    }
 
     task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) {
         if (failure_) {
@@ -90,31 +97,55 @@ public:
         }
     }
 
-    // Chunks already appended stay in bytes_ when a read is interrupted.
-    task<std::string_view> read_all(operation_options operation) {
-        const operation_steps steps(std::move(operation));
-        for (;;) {
-            auto chunk = co_await read(detail::next_step_or_timeout(steps, "request body read"));
-            if (!chunk) {
-                break;
-            }
-            inbound_append(bytes_, reservation_, std::string_view(reinterpret_cast<const char*>(chunk->data()), chunk->size()));
+    task<std::string_view> read_all(std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation = {}) {
+        if (failure_) {
+            std::rethrow_exception(failure_);
         }
-        co_return std::string_view(bytes_);
-    }
-
-    task<void> discard(operation_options operation) {
-        const operation_steps steps(std::move(operation));
-        while (co_await read(detail::next_step_or_timeout(steps, "request body read"))) {
+        // An Upgrade/CONNECT request has no HTTP content; subsequent bytes
+        // belong exclusively to the transport's tunnel acceptance operation.
+        if (source_ == nullptr) {
+            co_return std::string_view(body);
+        }
+        const operation_steps steps(operation);
+        try {
+            if (upstream_read_all_fn_ != nullptr && consumed_ == 0) {
+                const auto effective_limit = limit_ ? (std::min)(max_bytes, *limit_) : max_bytes;
+                auto result = co_await upstream_read_all_fn_(upstream_read_all_target_, body, reservation, effective_limit, std::move(operation));
+                consumed_ = result.size();
+                co_return result;
+            }
+            if (body.size() > max_bytes) {
+                throw make_http_protocol_error(http_request_body_failure::too_large);
+            }
+            for (;;) {
+                auto chunk = co_await read(next_step_or_timeout(steps, "request body read"));
+                if (!chunk) {
+                    break;
+                }
+                if (chunk->size() > max_bytes - body.size()) {
+                    throw make_http_protocol_error(http_request_body_failure::too_large);
+                }
+                inbound_append(body, reservation, as_chars(*chunk));
+            }
+            co_return std::string_view(body);
+        } catch (const std::system_error& error) {
+            // An interrupted read leaves the underlying stream readable.
+            if (!steps.interrupted(error)) {
+                failure_ = std::current_exception();
+            }
+            throw;
+        } catch (...) {
+            failure_ = std::current_exception();
+            throw;
         }
     }
 
 private:
     body_reader* source_;
+    void* upstream_read_all_target_{nullptr};
+    context_request_services::wire_read_all_fn_type upstream_read_all_fn_{nullptr};
     std::optional<std::size_t> limit_;
     std::size_t consumed_{0};
-    std::string bytes_;
-    inbound_buffer_reservation reservation_;
     std::exception_ptr failure_;
 };
 
@@ -219,10 +250,10 @@ public:
             for (std::size_t slot = 0; slot < controller_registrars_.size(); ++slot) {
                 targets.push_back(controllers.instance(slot));
             }
-            for (const auto& route : registrations_) {
+            for (auto& route : registrations_) {
                 const auto method = classify_http_method(route.method_);
                 const auto token = method == http_known_method::unknown ? std::string_view(route.method_) : std::string_view{};
-                std::visit([&](const auto& handler) {
+                std::visit([&](auto& handler) {
                     using view_type = std::conditional_t<std::same_as<std::remove_cvref_t<decltype(handler)>, router_handler>, route_handler, route_stream_handler>;
                     const view_type view(handler);
                     auto endpoint = [&] {
@@ -238,8 +269,7 @@ public:
             }
             configuration_.apply(builder);
             auto plan = builder.compile();
-            auto table = std::make_unique<route_table>(*plan, std::span<void* const>(targets));
-            const auto route_limits = table->has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent;
+            const auto route_limits = plan->has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent;
             const auto& rate_limit = configuration_.rate_limit();
             auto limiter = rate_limit || route_limits == route_rate_limit_presence::present ? std::make_unique<rate_limiter>(rate_limit ? std::optional<rate_limit_rule>(rate_limit->rule_) : std::nullopt, route_limits, rate_limit ? rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker) : std::unique_ptr<rate_limiter>{};
             std::unique_ptr<document_root_generation> initial_document_root;
@@ -251,6 +281,7 @@ public:
             if (!configuration_.worker_states().empty()) {
                 worker_states_.emplace(configuration_.worker_states());
             }
+            auto table = std::make_unique<route_table>(*plan, std::span<void* const>(targets));
             controllers_ = std::move(controllers);
             plan_ = std::move(plan);
             table_ = std::move(table);
@@ -259,6 +290,7 @@ public:
             adopted_document_root_generation_ = initial_document_root_generation;
             phase_ = phase::frozen;
         } catch (...) {
+            worker_states_.reset();
             phase_ = phase::editable;
             throw;
         }
@@ -300,9 +332,11 @@ public:
         // Only this router's own rule: the host's application-wide rule never
         // covers a request stream.
         if (const auto rejection = decide_request_rate_limit(self->limiter_.get(), context_value.connection().client().address(), services.pinned_arrival())) {
-            auto response = co_await table.respond_error(request, rate_limit_rejection_error(), services);
-            apply_rate_limit_headers(response, *rejection);
-            context_access::set_response(context_value, std::move(response));
+            auto outcome = co_await table.respond_error_outcome(request, rate_limit_rejection_error(), services);
+            if (!outcome.handler_failed_) {
+                apply_rate_limit_headers(outcome.response_, *rejection);
+            }
+            context_access::set_response(context_value, std::move(outcome.response_));
             co_return;
         }
         if (resolved == nullptr) {
@@ -322,14 +356,13 @@ public:
         }
         services.bind_route_body_limit(route.max_request_body_bytes());
         const auto* buffered = route.endpoint().buffered();
-        const auto mode = buffered ? buffered->request_body_mode() : route.endpoint().response_stream()->request_body_mode();
-        const auto limit = mode == request_body_mode::buffered
-            ? std::optional<std::size_t>(services.max_decoded_request_body_bytes())
-            : route.max_request_body_bytes() != 0
+        const auto limit = route.max_request_body_bytes() != 0
             ? std::optional<std::size_t>(route.max_request_body_bytes())
             : std::nullopt;
         const auto request_services = services;
-        auto* const body_source = stream.tunnel_requested() ? nullptr : &stream.request_body();
+        auto* const body_source = stream.tunnel_requested() ? nullptr : services.wire_request_body();
+        auto* const read_all_target = stream.tunnel_requested() ? nullptr : request_services.wire_read_all_target();
+        const auto read_all_fn = stream.tunnel_requested() ? nullptr : request_services.wire_read_all_fn();
         std::exception_ptr failure;
         try {
             // The transport already validated and normalized this field. Do not
@@ -341,13 +374,13 @@ public:
                     }
                 }
             }
-            routed_body body(body_source, limit, services.inbound_buffers());
-            auto reader = make_body_reader_facade(body);
-            auto loader = make_request_body_loader_facade(body);
-            if (mode == request_body_mode::stream) {
-                services.bind_streaming_request_body(reader);
-            } else {
-                services.bind_lazy_request_body(loader);
+            if (limit && body_source == nullptr && !stream.tunnel_requested() && request.body_bytes().size() > *limit) {
+                throw make_http_protocol_error(http_request_body_failure::too_large);
+            }
+            routed_body body(body_source, read_all_target, read_all_fn, limit);
+            auto reader = make_body_reader_facade(services.worker(), body);
+            if (body_source != nullptr || stream.tunnel_requested()) {
+                services.bind_request_body(reader, &body, &routed_body::read_all_body);
             }
             if (buffered != nullptr) {
                 const auto output = services.response_output();
@@ -435,7 +468,7 @@ private:
             co_return;
         }
         const auto status = stream.request().known_method() == http_known_method::connect ? http_status::ok : http_status::switching_protocols;
-        auto& tunnel = (co_await stream.accept_tunnel_impl(status, endpoint.tunnel()->config())).get();
+        auto& tunnel = *(co_await stream.accept_tunnel_impl(status, endpoint.tunnel()->config()));
         context_tunnel_binding tunnel_binding(context_value, tunnel);
         co_await resolved.stream_handler()(context_value);
     }
@@ -447,7 +480,12 @@ private:
         // The route exists only for the upgrade its endpoint names: a plain
         // GET, or an upgrade request carrying content, cannot reach it.
         if (websocket_route ? stream.accept_websocket_ == nullptr : !stream.tunnel_requested()) {
-            auto response = co_await table.respond_error(request, websocket_route ? http_error_info({.status_ = http_status::bad_request, .code_ = "invalid_websocket_handshake", .message_ = "invalid WebSocket handshake"}) : http_error_info({.status_ = http_status::bad_request, .message_ = "tunnel route requires a CONNECT or upgrade request without content"}), services);
+            auto response = co_await table.respond_error(
+                request,
+                websocket_route
+                    ? http_error_view{.status_ = http_status::bad_request, .code_ = "invalid_websocket_handshake", .message_ = "invalid WebSocket handshake"}
+                    : http_error_view{.status_ = http_status::bad_request, .message_ = "tunnel route requires a CONNECT or upgrade request without content"},
+                services);
             context_access::set_response(context_value, std::move(response));
             co_return;
         }
@@ -523,7 +561,7 @@ namespace ruvia {
     return *this;
 }
 
-::ruvia::router& ::ruvia::router::bind_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & {
+::ruvia::router& ::ruvia::router::bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & {
     state_->require_editable();
     state_->clients_.bind_extension(kind_key, state_->worker_, client_worker, alias, client);
     return *this;

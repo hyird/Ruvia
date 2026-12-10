@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include <tl/expected.hpp>
+
 #include "connection_lifecycle.h"
 #include "http_client_request_storage.h"
 #include "ruvia/http2_push.h"
@@ -78,32 +80,6 @@ private:
     std::size_t in_flight_bytes_{0};
 };
 
-// Move-only reservation carried by an escaped result. It owns the budget domain
-// independently of the client and releases its exact charge at destruction.
-class http_client_result_budget_lease final {
-public:
-    http_client_result_budget_lease(const http_client_result_budget_lease&) = delete;
-    http_client_result_budget_lease& operator=(const http_client_result_budget_lease&) = delete;
-    http_client_result_budget_lease(http_client_result_budget_lease&& other) noexcept;
-    ~http_client_result_budget_lease();
-
-    [[nodiscard]] static std::optional<http_client_result_budget_lease> try_acquire(const std::shared_ptr<http_client_result_budget_domain>& domain, std::size_t bytes) noexcept;
-    [[nodiscard]] std::size_t size() const noexcept {
-        return bytes_;
-    }
-    [[nodiscard]] std::shared_ptr<http_client_result_budget_domain> take_domain() && noexcept {
-        bytes_ = 0;
-        return std::move(domain_);
-    }
-
-private:
-    http_client_result_budget_lease(const std::shared_ptr<http_client_result_budget_domain>& domain, std::size_t bytes_value) noexcept;
-
-    // Keep the domain alive until after releasing the reservation.
-    std::shared_ptr<http_client_result_budget_domain> domain_;
-    std::size_t bytes_{0};
-};
-
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -143,11 +119,10 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
 
 // Validates an RFC 8441 Extended CONNECT WebSocket response head (HTTP/2 or
 // HTTP/3) and records the negotiated subprotocol and compression on `websocket`.
-void accept_extended_connect_websocket_response(http_client_websocket_handshake& websocket, http_status_code status, std::span<const http_header> headers, bool stream_ended, std::string_view error_message);
+void accept_extended_connect_websocket_response(http_client_websocket_handshake& websocket, http_status_code status, const http_field_block& headers, bool stream_ended, std::string_view error_message);
 
-// Ends a received body: decodes a collected Content-Encoding within the
-// response byte limit, failing with timeout when `timeout` expired before or
-// during decoding.
+// Ends a received body: finishes any remaining incremental Content-Encoding
+// state if clean EOF was reached, failing cleanly on malformed/truncated data.
 void finish_http_client_response_body(http_client_response_state& state_value, const operation_deadline& timeout, bool content_semantics_present, std::size_t max_decoded_bytes);
 
 class http_client_result_budget_domain;
@@ -310,7 +285,8 @@ class http_client_output_queue final {
 public:
     http_client_output_queue(const worker_ref& worker_value) :
         chunk_signal_(worker_value),
-        space_(worker_value) {}
+        space_(worker_value),
+        output_scope_(worker_value) {}
     void notify_chunk() noexcept {
         chunk_signal_.notify();
         if (wake_ != nullptr) {
@@ -384,6 +360,13 @@ public:
 // started receive runs at a time, and the owner retiring closes the cold ones.
 class http_client_response_handoff final {
 public:
+    explicit http_client_response_handoff(const worker_ref& worker_value) noexcept :
+        scope_(worker_value) {}
+    http_client_response_handoff(worker_ref&&) = delete;
+    http_client_response_handoff(const worker_ref&&) = delete;
+    http_client_response_handoff(const http_client_response_handoff&) = delete;
+    http_client_response_handoff& operator=(const http_client_response_handoff&) = delete;
+
     [[nodiscard]] bool taken() const noexcept {
         return taken_;
     }
@@ -393,13 +376,13 @@ public:
     // A cold receive of `pin`'s response, bound to this handoff's scope;
     // `head_message` (static text) reports a failure before the head. Its
     // own `operation` interrupts only this wait.
-    [[nodiscard]] task<http_client_response> receive(http_client_response pin, std::string_view head_message, operation_options operation);
+    [[nodiscard]] task<tl::expected<http_client_response, http_client_failure>> receive(http_client_response pin, std::string_view head_message, operation_options operation);
     // The owner retires: its pending receives close, and once the response was
     // transferred the owner's handle no longer consumes it.
     void release(http_client_response& owner) noexcept;
 
 private:
-    [[nodiscard]] task<http_client_response> receive_owned(http_client_response pin, std::string_view head_message, operation_options operation);
+    [[nodiscard]] task<tl::expected<http_client_response, http_client_failure>> receive_owned(http_client_response pin, std::string_view head_message, operation_options operation);
 
     operation_scope scope_;
     bool taken_{false};
@@ -426,14 +409,12 @@ public:
 private:
     // The http_tunnel entries; `target` is the response state embedding this
     // tunnel. Each validates when called and returns a cold operation:
-    // - read: an operation of the response's body scope, which the owner's
-    //   release closes. It holds no pin; its caller keeps the state alive.
-    // - write, finish: operations of output_'s scope that pin the response
-    //   state until they complete or are retired cold.
-    // - read_datagram, write_datagram: pool operations outside both scopes
-    //   that hold no pin. Only a capsule operation runs them, and it pins the
-    //   response state for its whole duration.
+    // - read, write, finish: the body/output scopes expire unstarted tasks
+    //   with the tunnel. Each task takes its own state pin before return.
+    // - native datagram callbacks are only run by a capsule operation, which
+    //   pins the response state for its whole duration.
     static task<std::optional<std::span<const std::byte>>> read(void* target, operation_options operation);
+    static task<std::optional<std::span<const std::byte>>> read_pinned(http_client_response pin, operation_options operation);
     static task<void> write(void* target, std::string&& bytes, operation_options operation);
     static task<void> finish(void* target, operation_options operation);
     static void abort(void* target, bool malformed) noexcept;
@@ -447,7 +428,8 @@ class http_client_upload_state final {
 public:
     http_client_upload_state(const worker_ref& worker_value, http_client_upload_config config) :
         output_(worker_value),
-        config_(config) {}
+        config_(config),
+        response_(worker_value) {}
     http_client_upload_state(worker_ref&&, http_client_upload_config) = delete;
     http_client_upload_state(const worker_ref&&, http_client_upload_config) = delete;
     http_client_output_queue output_;
@@ -597,6 +579,8 @@ template <typename wake_fn_type, typename stop_predicate_type, typename release_
     }
 }
 
+class http_client_content_decoder;
+
 enum class http_client_response_transport : std::uint8_t {
     unassigned,
     http1,
@@ -620,17 +604,18 @@ struct http_client_response_output final {
 class http_client_response_state final {
 public:
     explicit http_client_response_state(http_client_response_memory_domain& memory_domain);
+    ~http_client_response_state();
 
     // Body algorithms run on the address-stable storage owner. The public
     // facade tracks cold frames in body_operation_scope_; the algorithms claim
     // body_operation_active_ only when their lazy task starts. `operation` is
     // validated by the facade and timed from here.
     template <typename view>
-    [[nodiscard]] task<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>> consume_body(operation_options operation, std::conditional_t<std::is_void_v<view>, http_client_response_output, std::nullptr_t> output = {});
+    [[nodiscard]] task<tl::expected<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>, http_client_failure>> consume_body(operation_options operation, std::conditional_t<std::is_void_v<view>, http_client_response_output, std::nullptr_t> output = {});
     template <typename result_type>
-    [[nodiscard]] task<result_type> collect_body(std::size_t max_bytes, operation_options operation, function_ref<void(std::string_view)> parse = {});
+    [[nodiscard]] task<tl::expected<result_type, http_client_failure>> collect_body(std::size_t max_bytes, operation_options operation, http_client_json_parser parse = {});
     template <typename result_type>
-    [[nodiscard]] result_type finish_collection(std::size_t effective_limit, function_ref<void(std::string_view)> parse = {});
+    [[nodiscard]] result_type finish_collection(std::size_t effective_limit, http_client_json_parser parse = {});
     void retain_reference() noexcept;
     void release_reference() noexcept;
     [[nodiscard]] http_client_response_memory_domain& memory_domain() const noexcept {
@@ -683,15 +668,6 @@ public:
         static const std::size_t sso_capacity = std::string{}.capacity();
         return value.capacity() > sso_capacity ? value.capacity() : 0;
     }
-    // An owned http_header keeps name and value in one heap block; there is no
-    // small-string storage to exclude.
-    [[nodiscard]] static std::size_t headers_heap_bytes(std::span<const http_header> fields, std::size_t capacity) noexcept {
-        std::size_t total = saturating_mul(capacity, sizeof(http_header));
-        for (const auto& field : fields) {
-            total = saturating_add(total, saturating_add(field.name().size(), field.value().size()));
-        }
-        return total;
-    }
     void shrink_body_in_flight() noexcept {
         body_reservation_.shrink_to(saturating_add(string_heap_bytes(buffered_), string_heap_bytes(pending_)));
     }
@@ -723,37 +699,22 @@ public:
         pending_.append(bytes_value);
         body_reservation_.resize_to(saturating_add(string_heap_bytes(buffered_), string_heap_bytes(pending_)));
     }
-    void set_headers(std::vector<http_header>&& fields) {
-        const auto bytes_value = headers_heap_bytes(fields, fields.capacity());
-        headers_reservation_.resize_to(bytes_value);
+    void set_headers(http_field_block&& fields) {
+        headers_reservation_.resize_to(fields.heap_bytes());
         headers_ = std::move(fields);
     }
-    void append_trailers(std::span<const http_header> fields) {
-        if (fields.empty()) {
-            return;
-        }
-        std::vector<http_header> candidate = std::move(trailers_);
-        try {
-            candidate.reserve(candidate.size() + fields.size());
-            for (const auto& field : fields) {
-                candidate.emplace_back(field.name(), field.value());
-            }
-            const auto bytes_value = headers_heap_bytes(candidate, candidate.capacity());
-            trailers_reservation_.resize_to(bytes_value);
-            trailers_ = std::move(candidate);
-        } catch (...) {
-            trailers_ = std::move(candidate);
-            trailers_reservation_.shrink_to(headers_heap_bytes(trailers_, trailers_.capacity()));
-            throw;
-        }
+    void set_trailers(http_field_block&& fields) {
+        trailers_reservation_.resize_to(fields.heap_bytes());
+        trailers_ = std::move(fields);
     }
     void reset_for_retry() noexcept {
-        headers_.clear();
-        headers_reservation_.shrink_to(headers_heap_bytes(headers_, headers_.capacity()));
-        trailers_.clear();
-        trailers_reservation_.shrink_to(headers_heap_bytes(trailers_, trailers_.capacity()));
+        headers_ = {};
+        headers_reservation_.clear();
+        trailers_ = {};
+        trailers_reservation_.clear();
         informational_.clear();
         informational_budget_ = {};
+        informational_heap_ = 0;
         informational_delivered_ = 0;
         informational_reservation_.shrink_to(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)));
     }
@@ -761,21 +722,59 @@ public:
     void note_alt_svc_request_start() noexcept;
 #endif
     void release_consumed_body_prefix();
+    // Raw responses borrow buffered_; encoded responses borrow decoder-owned
+    // output. Compressed input is never part of the decoded representation.
+    [[nodiscard]] std::string_view buffered_body() const noexcept;
     void promote_pending_body();
+    void promote_pending_for_collection(std::size_t limit);
+    void compact_pending_body() noexcept {
+        if (pending_offset_ == 0) {
+            return;
+        }
+        if (pending_offset_ >= pending_.size()) {
+            pending_.clear();
+        } else {
+            pending_.erase(0, pending_offset_);
+        }
+        pending_offset_ = 0;
+    }
+    [[nodiscard]] bool has_pending_decoder_work() const noexcept;
+    [[nodiscard]] bool finish_decoder_at_eof();
+    [[nodiscard]] std::size_t unread_pending_bytes() const noexcept {
+        return pending_.size() - pending_offset_;
+    }
     [[nodiscard]] bool exceeds_body_limit(std::size_t limit) const noexcept {
-        return pending_.size() > limit || buffered_.size() - offset_ > limit - pending_.size();
+        if (content_decoder_ != nullptr) {
+            return buffered_body().size() - offset_ > limit;
+        }
+        const auto unread_pending = unread_pending_bytes();
+        return unread_pending > limit || buffered_.size() - offset_ > limit - unread_pending;
     }
     [[nodiscard]] bool collecting_body() const noexcept {
-        return body_decode_required_ || (collection_limit_ && !exceeds_body_limit(*collection_limit_));
+        return collection_limit_ && !exceeds_body_limit(*collection_limit_);
+    }
+    // A raw collector can let producers append directly to its result. A
+    // decoded collector still has to drain bounded wire input between reads.
+    [[nodiscard]] bool collecting_wire_body() const noexcept {
+        return !content_decoder_ && collecting_body();
+    }
+    [[nodiscard]] bool awaiting_body_space() const noexcept {
+        if (collecting_body()) {
+            return content_decoder_ && !pending_.empty();
+        }
+        return !pending_.empty() || !buffered_body().empty();
     }
     [[nodiscard]] bool awaiting_body_delivery() const noexcept {
-        return !receive_complete() && (body_decode_required_ || (buffered_.empty() && pending_.empty()));
+        return !receive_complete() && buffered_body().size() == offset_ && pending_offset_ == pending_.size() && !has_pending_decoder_work();
     }
     [[nodiscard]] bool append_received_body(std::string_view bytes_value, std::size_t max_response_bytes) {
-        const auto retained = buffered_.size() - offset_ + pending_.size();
-        if (collecting_body() && bytes_value.size() > max_response_bytes - (std::min)(retained, max_response_bytes)) {
-            discard_response_body();
-            return false;
+        compact_pending_body();
+        if (collecting_wire_body()) {
+            const auto retained = buffered_.size() - offset_ + pending_.size();
+            if (bytes_value.size() > max_response_bytes - (std::min)(retained, max_response_bytes)) {
+                discard_response_body();
+                return false;
+            }
         }
         // The consumer's last borrowed view lives in buffered, not pending.
         // Appending producer output must never relocate that view.
@@ -784,11 +783,10 @@ public:
         return true;
     }
     // Keeps the receive credit of DATA appended for a consumer that takes it
-    // piecewise, until it does. False when nothing is held back -- the body
-    // is collected whole, or the chunk carried no credit -- so the stream's
-    // read stays active.
+    // piecewise, until it does. Raw whole-body collection can return credit
+    // immediately; decoded collection returns it after consuming wire input.
     [[nodiscard]] bool retain_data_credit(::ruvia::http_received_data_credit&& credit) {
-        if (collecting_body() || !credit.valid()) {
+        if (collecting_wire_body() || !credit.valid()) {
             return false;
         }
         if (data_credit_) {
@@ -810,7 +808,7 @@ public:
 
     // Transfer parsed fields only after checking their retained-byte budget.
     // A 100 (Continue) releases request content gated on it.
-    void retain_informational(http_status_code status, std::vector<http_header>&& fields_value, std::optional<http_client_request_content_signal> request_content_signal) {
+    void retain_informational(http_status_code status, http_field_block&& fields_value, std::optional<http_client_request_content_signal> request_content_signal) {
         http_client_informational_response head(status);
         // Fieldless heads still consume response-budgeted vector storage.
         // Each head's own field count is bounded by its decoder; across heads
@@ -822,18 +820,23 @@ public:
                 throw http_client_error(make_error_code(http_client_errc::protocol_error), "informational response metadata exceeds byte limit");
             }
         }
-        const auto next_count = informational_.size() + 1;
-        const auto target_capacity = (std::max)(informational_.capacity(), next_count);
-        informational_reservation_.resize_to(saturating_add(saturating_mul(target_capacity, sizeof(http_client_informational_response)), budget.bytes()));
-        head.headers_ = std::move(fields_value);
+        const auto heap = saturating_add(informational_heap_, fields_value.heap_bytes());
+        auto capacity = informational_.capacity();
+        if (capacity == informational_.size()) {
+            capacity = (std::max)(capacity + 1, (std::min)(informational_.max_size(), saturating_mul(capacity, 2)));
+        }
+        informational_reservation_.resize_to(saturating_add(saturating_mul(capacity, sizeof(head)), heap));
         try {
-            informational_.push_back(std::move(head));
+            informational_.reserve(capacity);
+            informational_reservation_.resize_to(saturating_add(saturating_mul(informational_.capacity(), sizeof(head)), heap));
         } catch (...) {
-            informational_reservation_.shrink_to(saturating_add(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)), informational_budget_.bytes()));
+            informational_reservation_.shrink_to(saturating_add(saturating_mul(informational_.capacity(), sizeof(head)), informational_heap_));
             throw;
         }
+        head.headers_ = std::move(fields_value);
+        informational_.push_back(std::move(head));
         informational_budget_ = budget;
-        informational_reservation_.resize_to(saturating_add(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)), informational_budget_.bytes()));
+        informational_heap_ = heap;
         if (upload_ && request_content_signal == http_client_request_content_signal::continue_) {
             upload_->content_released_ = true;
             upload_->output_.notify_chunk();
@@ -879,17 +882,21 @@ public:
     std::vector<http_client_informational_response> informational_;
     // One aggregate byte budget across every retained interim head.
     http_field_section_budget informational_budget_;
+    std::size_t informational_heap_{};
     std::size_t informational_delivered_{};
-    std::vector<http_header> headers_;
-    std::vector<http_header> trailers_;
+    http_field_block headers_;
+    http_field_block trailers_;
     std::string buffered_;
     // Producers only append here. The consumer swaps it with `buffered` before
     // returning a view, so later network progress cannot invalidate that view.
     std::string pending_;
     std::size_t offset_{0};
+    std::size_t pending_offset_{0};
     // Successful consumption survives buffer compaction and whole-body collection.
     std::uint64_t consumed_body_bytes_{0};
     std::size_t buffered_limit_{default_max_buffered_body_bytes};
+    std::size_t max_decompression_ratio_{100};
+    std::size_t max_decompressed_response_bytes_{std::size_t{64} * 1024 * 1024};
     std::exception_ptr failure_;
     // The pool retired before the exchange completed; consumers report
     // http_client_error::closing with their own operation message.
@@ -906,11 +913,9 @@ public:
     // while none runs. Their source routes stop requests on this worker.
     const operation_interrupt* read_operation_{};
     const operation_interrupt* output_operation_{};
-    bool body_decode_required_{false};
     bool body_decoded_{false};
     bool body_decode_blocks_forwarding_{false};
-    // Content-Encoding parsed with the final head while decoding is pending.
-    std::optional<http_content_coding_field_result> content_coding_{};
+    std::unique_ptr<http_client_content_decoder> content_decoder_;
     http_client_response_transport transport_{http_client_response_transport::unassigned};
     // Receive credit of buffered HTTP/2 or HTTP/3 response DATA, returned as
     // the consumer takes it (RFC 9113 §6.9, RFC 9000 §4.1).
@@ -950,18 +955,6 @@ private:
 
     friend class http_client_response_memory_domain;
 };
-
-// Stores a received HTTP/2 or HTTP/3 trailer section in the state, replacing
-// any earlier one.
-inline void retain_http_client_trailers(http_client_response_state& state_value, std::span<const http_header> trailers) {
-    std::vector<http_header> replacement;
-    replacement.reserve(trailers.size());
-    for (const auto& trailer : trailers) {
-        replacement.emplace_back(trailer.name(), trailer.value());
-    }
-    state_value.trailers_reservation_.resize_to(http_client_response_state::headers_heap_bytes(replacement, replacement.capacity()));
-    state_value.trailers_ = std::move(replacement);
-}
 
 // task_scope::spawn starts its child immediately. Yield before running user
 // code so informational callbacks cannot reenter the transport's event pump.
@@ -1042,11 +1035,10 @@ enum class http_client_data_receive_status : std::uint8_t {
     return http_client_data_receive_status::waiting_for_credit;
 }
 
-inline void finish_multiplexed_client_body(http_client_response_state& response, const http_stream_message_end_event& end, const operation_deadline& timeout, std::size_t max_decoded_bytes) {
-    if (!end.trailers().empty()) {
-        retain_http_client_trailers(response, end.trailers());
-    }
-    finish_http_client_response_body(response, timeout, end.content_semantics() == http_message_content_semantics::content, max_decoded_bytes);
+inline void finish_multiplexed_client_body(http_client_response_state& response, http_stream_message_end_event& end, const operation_deadline& timeout, std::size_t max_decoded_bytes) {
+    const bool has_content = end.content_semantics() == http_message_content_semantics::content;
+    response.set_trailers(std::move(end).take_trailers());
+    finish_http_client_response_body(response, timeout, has_content, max_decoded_bytes);
     response.complete_ = true;
 }
 

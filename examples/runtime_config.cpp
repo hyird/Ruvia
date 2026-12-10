@@ -82,6 +82,7 @@ int main() {
         std::optional<ruvia::http_cors_policy_options> cors;
         if (env_value.get<bool>("RUVIA_CORS").value_or(false)) {
             ruvia::http_cors_policy_options policy;
+            policy.allow_any_origin_ = true;
             policy.allowed_headers_ = {"content-type", "authorization"};
             policy.max_age_ = std::chrono::seconds(600);
             cors = std::move(policy);

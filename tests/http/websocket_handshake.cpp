@@ -39,7 +39,7 @@ using ruvia::test::parse_http1_request_message;
 
 http_request parse_request(std::string_view raw_request) {
     auto parsed_value = parse_http1_request_message(raw_request);
-    return std::move(parsed_value.state_).take_request();
+    return std::move(parsed_value.state_).take_parsed_request().request_;
 }
 
 [[nodiscard]] auto validate_request(std::string_view raw_request) {
@@ -547,7 +547,9 @@ private:
 };
 
 template <typename head_type>
-concept ws_client_negotiation_accepts_response_head = requires(const ruvia::websocket_client_negotiation& negotiation, head_type&& head) { ruvia::validate_extended_connect_websocket_client_response(negotiation, std::forward<head_type>(head), true); };
+concept ws_client_negotiation_accepts_response_head = requires(const ruvia::websocket_client_negotiation& negotiation, head_type&& head) {
+    ruvia::validate_extended_connect_websocket_client_response(negotiation, std::forward<head_type>(head), ruvia::http_stream_end::keep_open);
+};
 
 static_assert(ws_client_negotiation_accepts_response_head<const ruvia::http_client_response_head&>);
 static_assert(!ws_client_negotiation_accepts_response_head<ruvia::http_client_response_head>);
@@ -990,7 +992,7 @@ static_assert(!ws_client_negotiation_accepts_fields<std::array<ruvia::http_heade
 
 using namespace ruvia;
 
-bool zero_mask(void*, websocket_mask_key_type& key) noexcept {
+bool zero_mask(void*, websocket_mask_key& key) noexcept {
     key = {};
     return true;
 }
@@ -1007,8 +1009,8 @@ struct client_endpoint final {
 template <typename sender_type>
 [[nodiscard]] std::string drain(sender_type& sender) {
     const auto plan = sender.output_plan();
-    std::string bytes_value(plan.bytes());
-    bytes_value.append(plan.borrowed_bytes());
+    std::string bytes_value(plan.frame_text());
+    bytes_value.append(plan.borrowed_payload_text());
     EXPECT_TRUE(sender.consume_output(bytes_value.size()) == websocket_output_consume_status::drained);
     return bytes_value;
 }
@@ -1032,7 +1034,7 @@ struct server_endpoint final {
 struct mask_source final {
     unsigned calls_{0};
     bool fail_{false};
-    static bool generate(void* context_value, websocket_mask_key_type& key) noexcept {
+    static bool generate(void* context_value, websocket_mask_key& key) noexcept {
         auto& self = *static_cast<mask_source*>(context_value);
         ++self.calls_;
         key = {static_cast<std::byte>(self.calls_), std::byte{0x23}, std::byte{0x45}, std::byte{0x67}};
@@ -1045,7 +1047,7 @@ websocket_connection client(http_io_buffer& input, mask_source& source_value, pr
 }
 
 std::string drain(websocket_connection& connection) {
-    const std::string bytes_value(connection.output_plan().bytes());
+    const std::string bytes_value(connection.output_plan().frame_text());
     if (connection.consume_output(bytes_value.size()) != websocket_output_consume_status::drained) {
         throw std::runtime_error("output did not drain");
     }
@@ -1077,10 +1079,10 @@ void expect_eight_bit_window_output(websocket_connection& sender, websocket_fram
     input.append(drain(sender));
     std::size_t pending = 0;
     const auto parsed = websocket_try_read_frame(input, pending, protocol_byte_limit::unlimited(), {.permessage_deflate_ = true, .masking_ = masking});
-    const auto* frame = parsed.frame();
+    const auto* frame = parsed.get_if<websocket_frame_view>();
     ASSERT_TRUE(frame && frame->compressed());
 
-    std::string compressed(frame->payload());
+    std::string compressed(frame->text());
     compressed.append("\0\0\xff\xff", 4);
     std::string decoded(payload.size() + 1, '\0');
     z_stream stream{};
@@ -1135,7 +1137,7 @@ TEST(Ruvia, ws_public_checked_close_codes_preserve_wire_value_and_role_rules) {
         EXPECT_TRUE(sender.submit_close(code, "checked") == websocket_close_submit_status::accepted);
         server_input.append(drain(sender));
         const auto event = receiver.next_event();
-        EXPECT_TRUE(event && event->close() && event->close()->close_code() == input);
+        EXPECT_TRUE(event && event->close() && event->close()->close_code() == code);
         EXPECT_TRUE(event && event->close() && event->close()->reason() == "checked");
     }
 
@@ -1152,9 +1154,9 @@ TEST(Ruvia, ws_public_checked_close_codes_preserve_wire_value_and_role_rules) {
     auto receiver = client(client_input, source);
     client_input.append(drain(sender));
     const auto message = receiver.next_event();
-    EXPECT_TRUE(message && message->message() && message->message()->payload() == "still-open");
+    EXPECT_TRUE(message && message->message() && message->message()->text() == "still-open");
     const auto closed = receiver.next_event();
-    EXPECT_TRUE(closed && closed->close() && closed->close()->close_code() == 1000);
+    EXPECT_TRUE(closed && closed->close() && closed->close()->close_code() == websocket_close_status::normal_closure);
     EXPECT_TRUE(closed && closed->close() && closed->close()->reason() == reason);
 }
 
@@ -1169,17 +1171,17 @@ TEST(Ruvia, ws_server_acknowledges_client_extension_close_without_echoing_client
     ASSERT_EQ(server.feed(drain(client_side)), websocket_feed_status::accepted);
     const auto request = server.next_event();
     ASSERT_TRUE(request && request->close());
-    EXPECT_EQ(request->close()->close_code(), 1010);
+    EXPECT_EQ(request->close()->close_code(), websocket_close_code(1010));
     EXPECT_EQ(request->close()->reason(), "permessage-deflate");
 
     // The server must acknowledge Close but does not use the client-only code.
-    ASSERT_EQ(server.output_plan().bytes(), std::string_view("\x88\x00", 2));
+    ASSERT_EQ(server.output_plan().frame_text(), std::string_view("\x88\x00", 2));
     EXPECT_EQ(server.output_plan().disposition(), websocket_transport_disposition::end_transport);
     ASSERT_EQ(client_side.feed(drain(server)), websocket_feed_status::accepted);
     server.commit_transport_end();
     const auto reply = client_side.next_event();
     ASSERT_TRUE(reply && reply->close());
-    EXPECT_EQ(reply->close()->close_code(), 1005);
+    EXPECT_EQ(reply->close()->close_code(), std::nullopt);
     EXPECT_TRUE(reply->close()->reason().empty());
     EXPECT_EQ(client_side.liveness_mode(), websocket_liveness_mode::awaiting_peer_eof);
     client_side.notify_transport_eof();
@@ -1228,7 +1230,7 @@ TEST(Ruvia, ws_rfc7692_negotiated_windows_support_empty_and_fragmented_messages)
                 const auto event = receiver.protocol_.next_event();
                 if (final) {
                     ASSERT_TRUE(event && event->message());
-                    EXPECT_EQ(event->message()->payload(), payload);
+                    EXPECT_EQ(event->message()->text(), payload);
                 } else {
                     EXPECT_FALSE(event);
                 }
@@ -1287,7 +1289,7 @@ TEST(Ruvia, ws_rfc7692_server_negotiates_minimum_send_window_with_optional_clien
             ASSERT_EQ(server.protocol_.feed(wire), websocket_feed_status::accepted);
             const auto event = server.protocol_.next_event();
             ASSERT_TRUE(event && event->message());
-            EXPECT_EQ(event->message()->payload(), payload);
+            EXPECT_EQ(event->message()->text(), payload);
         }
     }
 }
@@ -1359,7 +1361,7 @@ TEST(Ruvia, ws_rfc7692_takeover_is_directional_and_survives_uncompressed_message
             receiver.input_.append(wire);
             const auto event = receiver.protocol_.next_event();
             ASSERT_TRUE(event && event->message());
-            EXPECT_EQ(event->message()->payload(), payload);
+            EXPECT_EQ(event->message()->text(), payload);
         };
         const auto transfer_plain = [&](auto& sender, auto& receiver) {
             const std::string_view payload(plain);
@@ -1380,7 +1382,7 @@ TEST(Ruvia, ws_rfc7692_takeover_is_directional_and_survives_uncompressed_message
             receiver.input_.append(last);
             const auto event = receiver.protocol_.next_event();
             ASSERT_TRUE(event && event->message());
-            EXPECT_EQ(event->message()->payload(), payload);
+            EXPECT_EQ(event->message()->text(), payload);
         };
         std::size_t server_first = 0, client_first = 0, server_repeat = 0, client_repeat = 0;
         transfer_compressed(server, client, server_pattern, server_first);
@@ -1405,7 +1407,7 @@ TEST(Ruvia, ws_rfc7692_decodes_standard_wire_examples) {
         client.input_.append(wire);
         const auto event = client.protocol_.next_event();
         ASSERT_TRUE(event && event->message());
-        EXPECT_EQ(event->message()->payload(), expected);
+        EXPECT_EQ(event->message()->text(), expected);
     };
     // §7.2.3.1 splits the "Hello" compressed block across two frames.
     client.input_.append(std::string_view("\x41\x03\xf2\x48\xcd", 5));
@@ -1430,22 +1432,22 @@ TEST(Ruvia, ws_public_compression_accepts_final_blocks_and_preserves_required_hi
         // RFC 7692 section 7.2.3.4: BFINAL=1, padding, then an empty block.
         input.append(std::string_view("\xc1\x08\xf3\x48\xcd\xc9\xc9\x07\x00\x00", 10));
         const auto first = receiver.next_event();
-        EXPECT_TRUE(first && first->message() && first->message()->payload() == "Hello");
+        EXPECT_TRUE(first && first->message() && first->message()->text() == "Hello");
         // Two terminated streams within one message share their LZ77 history
         // even when context takeover between messages is disabled.
         input.append(std::string_view("\xc1\x0c\xf3\x48\xcd\xc9\xc9\x07\x00\xf3\x00\x11\x00\x00", 14));
         const auto second = receiver.next_event();
-        EXPECT_TRUE(second && second->message() && second->message()->payload() == "HelloHello");
+        EXPECT_TRUE(second && second->message() && second->message()->text() == "HelloHello");
         input.append(std::string_view("\xc1\x01\x00", 3));
         const auto empty = receiver.next_event();
-        EXPECT_TRUE(empty && empty->message() && empty->message()->payload().empty());
+        EXPECT_TRUE(empty && empty->message() && empty->message()->text().empty());
         // This message refers back to the preceding message's dictionary.
         input.append(std::string_view("\xc1\x05\xf2\x00\x11\x00\x00", 7));
         const auto event = receiver.next_event();
         if (no_takeover) {
-            EXPECT_TRUE(event && event->protocol_error() && event->protocol_error()->close_code() == 1002);
+            EXPECT_TRUE(event && event->protocol_error() && event->protocol_error()->close_code() == websocket_close_code(1002));
         } else {
-            EXPECT_TRUE(event && event->message() && event->message()->payload() == "Hello");
+            EXPECT_TRUE(event && event->message() && event->message()->text() == "Hello");
         }
     }
 }
@@ -1457,7 +1459,7 @@ TEST(Ruvia, ws_public_compression_rejects_incomplete_empty_block_headers) {
         websocket_connection receiver(input, {.compression_ = (websocket_compression{.enabled_ = true}), .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
         input.append(wire);
         const auto event = receiver.next_event();
-        EXPECT_TRUE(event && event->protocol_error() && event->protocol_error()->close_code() == 1002);
+        EXPECT_TRUE(event && event->protocol_error() && event->protocol_error()->close_code() == websocket_close_code(1002));
         EXPECT_TRUE(receiver.submit_frame(websocket_opcode::text, "after-error") == websocket_frame_submit_status::not_open);
     }
 }
@@ -1468,7 +1470,7 @@ TEST(Ruvia, ws_public_server_protocol_controls_permessage_deflate_per_frame) {
     const std::string payload_value(200, 'x');
 
     EXPECT_TRUE(protocol.submit_frame(websocket_opcode::text, payload_value, {.compress_ = false}) == websocket_frame_submit_status::accepted);
-    auto output = protocol.output_plan().bytes();
+    auto output = protocol.output_plan().frame_text();
     EXPECT_TRUE(!output.empty());
     if (!output.empty()) {
         EXPECT_TRUE((static_cast<unsigned char>(output[0]) & 0x40U) == 0);
@@ -1476,7 +1478,7 @@ TEST(Ruvia, ws_public_server_protocol_controls_permessage_deflate_per_frame) {
     EXPECT_TRUE(protocol.consume_output(output.size()) == websocket_output_consume_status::drained);
 
     EXPECT_TRUE(protocol.submit_frame(websocket_opcode::text, payload_value) == websocket_frame_submit_status::accepted);
-    output = protocol.output_plan().bytes();
+    output = protocol.output_plan().frame_text();
     EXPECT_TRUE(!output.empty());
     if (!output.empty()) {
         EXPECT_TRUE((static_cast<unsigned char>(output[0]) & 0x40U) != 0);
@@ -1488,7 +1490,7 @@ TEST(Ruvia, ws_public_server_protocol_preserves_transport_end_semantics) {
     websocket_connection protocol(input);
     EXPECT_TRUE(protocol.submit_close(websocket_close_status::normal_closure, "done") == websocket_close_submit_status::accepted);
     EXPECT_TRUE(protocol.output_plan().disposition() == websocket_transport_disposition::keep_open);
-    const auto output = protocol.output_plan().bytes();
+    const auto output = protocol.output_plan().frame_text();
     EXPECT_TRUE(!output.empty());
     EXPECT_TRUE(protocol.consume_output(output.size()) == websocket_output_consume_status::drained);
     // After our Close frame is sent, the protocol still awaits the peer's
@@ -1502,16 +1504,16 @@ TEST(Ruvia, ws_public_server_eof_discards_pending_output_before_transport_end) {
     http_io_buffer input;
     websocket_connection protocol(input);
     EXPECT_TRUE(protocol.submit_frame(websocket_opcode::text, "unsent") == websocket_frame_submit_status::accepted);
-    const auto output = protocol.output_plan().bytes();
+    const auto output = protocol.output_plan().frame_text();
     EXPECT_TRUE(output.size() > 1);
     EXPECT_TRUE(protocol.consume_output(1) == websocket_output_consume_status::pending);
 
     protocol.notify_transport_eof();
     const auto end = protocol.output_plan();
-    EXPECT_TRUE(end.bytes().empty());
+    EXPECT_TRUE(end.frame_text().empty());
     EXPECT_TRUE(end.disposition() == websocket_transport_disposition::end_transport);
     // The driver can finish its direction without consuming bytes discarded by EOF.
-    EXPECT_TRUE(protocol.consume_output(end.bytes().size()) == websocket_output_consume_status::drained);
+    EXPECT_TRUE(protocol.consume_output(end.frame_text().size()) == websocket_output_consume_status::drained);
     protocol.commit_transport_end();
     EXPECT_TRUE(protocol.abort() == websocket_abort_disposition::no_transport_action);
 }
@@ -1520,7 +1522,7 @@ TEST(Ruvia, ws_public_server_keeps_pending_pong_before_peer_close) {
     http_io_buffer input;
     websocket_connection protocol(input);
     EXPECT_TRUE(protocol.submit_close(websocket_close_status::normal_closure, "done") == websocket_close_submit_status::accepted);
-    auto output = protocol.output_plan().bytes();
+    auto output = protocol.output_plan().frame_text();
     EXPECT_TRUE(!output.empty());
     EXPECT_TRUE(protocol.consume_output(output.size()) == websocket_output_consume_status::drained);
 
@@ -1530,14 +1532,14 @@ TEST(Ruvia, ws_public_server_keeps_pending_pong_before_peer_close) {
                          "\x88\x80\x05\x06\x07\x08",
             13));
     const auto ping = protocol.next_event();
-    EXPECT_TRUE(ping && ping->ping() && ping->ping()->payload() == "p");
+    EXPECT_TRUE(ping && ping->ping() && ping->ping()->text() == "p");
     const auto close = protocol.next_event();
     EXPECT_TRUE(close && close->close() != nullptr);
 
     const auto plan = protocol.output_plan();
-    EXPECT_EQ(plan.bytes(), std::string_view("\x8a\x01p", 3));
+    EXPECT_EQ(plan.frame_text(), std::string_view("\x8a\x01p", 3));
     EXPECT_TRUE(plan.disposition() == websocket_transport_disposition::end_transport);
-    EXPECT_TRUE(protocol.consume_output(plan.bytes().size()) == websocket_output_consume_status::drained);
+    EXPECT_TRUE(protocol.consume_output(plan.frame_text().size()) == websocket_output_consume_status::drained);
     protocol.commit_transport_end();
     EXPECT_TRUE(protocol.liveness_mode() == websocket_liveness_mode::inactive);
 }
@@ -1551,11 +1553,11 @@ TEST(Ruvia, ws_public_client_server_exchange_and_partial_output) {
     const std::string payload_value(65536, '\xff');
     for (unsigned round = 0; round < 3; ++round) {
         EXPECT_TRUE(sender.submit_frame(websocket_opcode::binary, payload_value) == websocket_frame_submit_status::accepted);
-        const std::string wire(sender.output_plan().bytes());
+        const std::string wire(sender.output_plan().frame_text());
         EXPECT_TRUE((static_cast<unsigned char>(wire[1]) & 0x80U) != 0);
         EXPECT_TRUE(sender.consume_output(wire.size() + 1) == websocket_output_consume_status::out_of_range);
         EXPECT_TRUE(sender.consume_output(1) == websocket_output_consume_status::pending);
-        EXPECT_EQ(sender.output_plan().bytes(), std::string_view(wire).substr(1));
+        EXPECT_EQ(sender.output_plan().frame_text(), std::string_view(wire).substr(1));
         EXPECT_TRUE(sender.consume_output(wire.size() - 1) == websocket_output_consume_status::drained);
         receiver_input.append(std::string_view(wire).substr(0, 5));
         EXPECT_TRUE(!receiver.next_event());
@@ -1565,8 +1567,8 @@ TEST(Ruvia, ws_public_client_server_exchange_and_partial_output) {
         if (!event || !event->message()) {
             return;
         }
-        EXPECT_EQ(event->message()->payload(), payload_value);
-        EXPECT_TRUE(receiver.submit_frame(websocket_opcode::binary, event->message()->payload()) == websocket_frame_submit_status::accepted);
+        EXPECT_EQ(event->message()->text(), payload_value);
+        EXPECT_TRUE(receiver.submit_frame(websocket_opcode::binary, event->message()->text()) == websocket_frame_submit_status::accepted);
         const auto reply = drain(receiver);
         EXPECT_TRUE((static_cast<unsigned char>(reply[1]) & 0x80U) == 0);
         sender_input.append(reply);
@@ -1575,7 +1577,7 @@ TEST(Ruvia, ws_public_client_server_exchange_and_partial_output) {
         if (!echo || !echo->message()) {
             return;
         }
-        EXPECT_EQ(echo->message()->payload(), payload_value);
+        EXPECT_EQ(echo->message()->text(), payload_value);
     }
     EXPECT_EQ(source.calls_, 3U);
 }
@@ -1601,14 +1603,14 @@ TEST(Ruvia, ws_public_client_fragmented_message_with_ping_and_close) {
     const auto pong = drain(connection);
     server_input.append(pong);
     const auto pong_event = server.next_event();
-    EXPECT_TRUE(pong_event && pong_event->pong() && pong_event->pong()->payload() == "p");
+    EXPECT_TRUE(pong_event && pong_event->pong() && pong_event->pong()->text() == "p");
     const auto message = connection.next_event();
-    EXPECT_TRUE(message && message->message() && message->message()->payload() == "abcd");
+    EXPECT_TRUE(message && message->message() && message->message()->text() == "abcd");
     EXPECT_TRUE(server.submit_close(websocket_close_status::normal_closure, "done") == websocket_close_submit_status::accepted);
     const auto close = drain(server);
     input.append(close);
     const auto closed = connection.next_event();
-    EXPECT_TRUE(closed && closed->close() && closed->close()->close_code() == 1000);
+    EXPECT_TRUE(closed && closed->close() && closed->close()->close_code() == websocket_close_status::normal_closure);
     // RFC 6455 section 7.1.1: the server closes the transport first, so the
     // client flushes its echo and keeps the transport open until server EOF.
     EXPECT_TRUE(connection.output_plan().disposition() == websocket_transport_disposition::keep_open);
@@ -1653,9 +1655,9 @@ TEST(Ruvia, ws_public_client_waits_for_server_eof_after_initiating_close) {
     input.append(reply);
     input.append(std::string_view("\x81\x01x", 3));
     const auto closed = connection.next_event();
-    EXPECT_TRUE(closed && closed->close() && closed->close()->close_code() == 1000);
+    EXPECT_TRUE(closed && closed->close() && closed->close()->close_code() == websocket_close_status::normal_closure);
     const auto waiting = connection.output_plan();
-    EXPECT_TRUE(waiting.bytes().empty());
+    EXPECT_TRUE(waiting.frame_text().empty());
     EXPECT_TRUE(waiting.disposition() == websocket_transport_disposition::keep_open);
     EXPECT_TRUE(connection.liveness_mode() == websocket_liveness_mode::awaiting_peer_eof);
     EXPECT_TRUE(!connection.next_event());
@@ -1687,7 +1689,7 @@ TEST(Ruvia, ws_public_normal_close_echoes_code_and_utf8_reason_in_both_roles) {
         ASSERT_EQ(responder.feed(request_wire), websocket_feed_status::accepted);
         const auto request = responder.next_event();
         ASSERT_TRUE(request && request->close());
-        EXPECT_EQ(request->close()->close_code(), code.value());
+        EXPECT_EQ(request->close()->close_code(), code);
         EXPECT_EQ(request->close()->reason(), reason);
         EXPECT_EQ(responder.termination(), websocket_termination::peer_close);
 
@@ -1697,7 +1699,7 @@ TEST(Ruvia, ws_public_normal_close_echoes_code_and_utf8_reason_in_both_roles) {
         ASSERT_EQ(initiator.feed(reply_wire), websocket_feed_status::accepted);
         const auto reply = initiator.next_event();
         ASSERT_TRUE(reply && reply->close());
-        EXPECT_EQ(reply->close()->close_code(), code.value());
+        EXPECT_EQ(reply->close()->close_code(), code);
         EXPECT_EQ(reply->close()->reason(), reason);
         EXPECT_EQ(initiator.termination(), websocket_termination::local_close);
         EXPECT_EQ(initiator.output_plan().size(), 0U);
@@ -1725,7 +1727,7 @@ TEST(Ruvia, ws_public_normal_close_answers_empty_payload_with_empty_payload) {
         ASSERT_EQ(connection.feed(incoming.substr(split)), websocket_feed_status::accepted);
         const auto event = connection.next_event();
         ASSERT_TRUE(event && event->close());
-        EXPECT_EQ(event->close()->close_code(), 1005);
+        EXPECT_EQ(event->close()->close_code(), std::nullopt);
         EXPECT_TRUE(event->close()->reason().empty());
         EXPECT_EQ(connection.termination(), websocket_termination::peer_close);
         EXPECT_EQ(drain(connection), is_client ? masked_close : unmasked_close);
@@ -1749,7 +1751,7 @@ TEST(Ruvia, ws_public_normal_close_preserves_partially_written_output_when_close
         const auto message_size = pending.output_plan().size();
         ASSERT_EQ(pending.submit_close(pending_code, "pending"), websocket_close_submit_status::accepted);
         ASSERT_EQ(flushed.submit_close(flushed_code, "flushed"), websocket_close_submit_status::accepted);
-        const std::string wire(pending.output_plan().bytes());
+        const std::string wire(pending.output_plan().frame_text());
         ASSERT_GT(wire.size(), message_size);
         EXPECT_EQ(static_cast<unsigned char>(wire.front()), 0xc1U);
         EXPECT_EQ(static_cast<unsigned char>(wire[message_size]), 0x88U);
@@ -1761,18 +1763,18 @@ TEST(Ruvia, ws_public_normal_close_preserves_partially_written_output_when_close
         ASSERT_EQ(pending.feed(drain(flushed)), websocket_feed_status::accepted);
         const auto first = pending.next_event();
         ASSERT_TRUE(first && first->close());
-        EXPECT_EQ(first->close()->close_code(), flushed_code.value());
+        EXPECT_EQ(first->close()->close_code(), flushed_code);
         EXPECT_EQ(first->close()->reason(), "flushed");
         EXPECT_EQ(pending.termination(), websocket_termination::local_close);
 
         // The original queued Close still follows the data, with no extra echo.
         const auto plan = pending.output_plan();
-        EXPECT_EQ(plan.bytes(), bytes.substr(1));
+        EXPECT_EQ(plan.frame_text(), bytes.substr(1));
         EXPECT_EQ(plan.disposition(), client_has_pending_output ? websocket_transport_disposition::keep_open : websocket_transport_disposition::end_transport);
         ASSERT_EQ(flushed.feed(drain(pending)), websocket_feed_status::accepted);
         const auto second = flushed.next_event();
         ASSERT_TRUE(second && second->close());
-        EXPECT_EQ(second->close()->close_code(), pending_code.value());
+        EXPECT_EQ(second->close()->close_code(), pending_code);
         EXPECT_EQ(second->close()->reason(), "pending");
         EXPECT_EQ(flushed.termination(), websocket_termination::local_close);
         EXPECT_EQ(flushed.output_plan().size(), 0U);
@@ -1814,7 +1816,7 @@ TEST(Ruvia, ws_local_close_suppresses_in_flight_fragmented_message_but_answers_p
         ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
         const auto ping = initiator.next_event();
         ASSERT_TRUE(ping && ping->ping());
-        EXPECT_EQ(ping->ping()->payload(), "still here");
+        EXPECT_EQ(ping->ping()->text(), "still here");
         EXPECT_FALSE(initiator.message_pending());
         const auto pong_wire = drain(initiator);
         ASSERT_FALSE(pong_wire.empty());
@@ -1826,7 +1828,7 @@ TEST(Ruvia, ws_local_close_suppresses_in_flight_fragmented_message_but_answers_p
         ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
         const auto reply = initiator.next_event();
         ASSERT_TRUE(reply && reply->close());
-        EXPECT_EQ(reply->close()->close_code(), 1000);
+        EXPECT_EQ(reply->close()->close_code(), websocket_close_status::normal_closure);
         EXPECT_EQ(reply->close()->reason(), "done");
         EXPECT_EQ(initiator.termination(), websocket_termination::local_close);
         EXPECT_EQ(initiator.output_plan().size(), 0U);
@@ -1860,11 +1862,11 @@ TEST(Ruvia, ws_public_close_status_and_ping_precede_buffered_eof) {
 
     const auto ping = connection.next_event();
     ASSERT_TRUE(ping && ping->ping());
-    EXPECT_EQ(ping->ping()->payload(), "p");
+    EXPECT_EQ(ping->ping()->text(), "p");
     EXPECT_EQ(connection.output_plan().size(), 0U);
     const auto close = connection.next_event();
     ASSERT_TRUE(close && close->close());
-    EXPECT_EQ(close->close()->close_code(), 4001);
+    EXPECT_EQ(close->close()->close_code(), websocket_close_code(4001));
     EXPECT_EQ(close->close()->reason(), "server done");
     EXPECT_EQ(connection.termination(), websocket_termination::local_close);
     const auto end = connection.next_event();
@@ -1885,10 +1887,10 @@ TEST(Ruvia, ws_public_fragmented_message_and_ping_precede_buffered_eof) {
 
     const auto ping = connection.next_event();
     ASSERT_TRUE(ping && ping->ping());
-    EXPECT_EQ(ping->ping()->payload(), "p");
+    EXPECT_EQ(ping->ping()->text(), "p");
     const auto message = connection.next_event();
     ASSERT_TRUE(message && message->message());
-    EXPECT_EQ(message->message()->payload(), "part two");
+    EXPECT_EQ(message->message()->text(), "part two");
     const auto end = connection.next_event();
     ASSERT_TRUE(end && end->transport_end());
     EXPECT_EQ(connection.termination(), websocket_termination::eof);
@@ -1915,10 +1917,10 @@ TEST(Ruvia, ws_public_submit_frame_sends_fragments_and_whole_messages) {
         "\xA9"
         "cd");
     EXPECT_EQ(sender.submit_frame(websocket_opcode::text, websocket_borrowed_payload(tail)), websocket_frame_submit_status::accepted);
-    EXPECT_EQ(sender.output_plan().borrowed_bytes(), tail);
+    EXPECT_EQ(sender.output_plan().borrowed_payload_text(), tail);
     // The next frame copies the borrowed payload ahead of itself.
     EXPECT_EQ(sender.submit_frame(websocket_opcode::binary, "z"), websocket_frame_submit_status::accepted);
-    EXPECT_TRUE(sender.output_plan().borrowed_bytes().empty());
+    EXPECT_TRUE(sender.output_plan().borrowed_payload_text().empty());
     const std::string_view expected(
         "\x01\x02"
         "ab"
@@ -1940,14 +1942,14 @@ TEST(Ruvia, ws_public_submit_frame_sends_fragments_and_whole_messages) {
     auto receiver = client(client_input, source);
     client_input.append(wire);
     const auto ping = receiver.next_event();
-    EXPECT_TRUE(ping && ping->ping() && ping->ping()->payload() == "p");
+    EXPECT_TRUE(ping && ping->ping() && ping->ping()->text() == "p");
     const auto text = receiver.next_event();
     EXPECT_TRUE(text && text->message() &&
-        text->message()->payload() ==
+        text->message()->text() ==
             "ab\xC3\xA9"
             "cd");
     const auto binary = receiver.next_event();
-    EXPECT_TRUE(binary && binary->message() && binary->message()->payload() == "z");
+    EXPECT_TRUE(binary && binary->message() && binary->message()->text() == "z");
 }
 
 TEST(Ruvia, ws_utf8_scalar_spans_fragments_and_empty_frames_in_both_directions) {
@@ -1975,7 +1977,7 @@ TEST(Ruvia, ws_utf8_scalar_spans_fragments_and_empty_frames_in_both_directions) 
             const auto empty = receiver.next_event();
             ASSERT_TRUE(empty && empty->message());
             EXPECT_EQ(empty->message()->opcode(), opcode);
-            EXPECT_TRUE(empty->message()->payload().empty());
+            EXPECT_TRUE(empty->message()->text().empty());
         }
 
         ASSERT_EQ(sender.submit_frame(websocket_opcode::text, std::string_view{}, {.final_ = false}), websocket_frame_submit_status::accepted);
@@ -1986,8 +1988,8 @@ TEST(Ruvia, ws_utf8_scalar_spans_fragments_and_empty_frames_in_both_directions) 
         ASSERT_NO_FATAL_FAILURE(transfer(0x80, 0));
         const auto empty = receiver.next_event();
         ASSERT_TRUE(empty && empty->message());
-        EXPECT_TRUE(empty->message()->text());
-        EXPECT_TRUE(empty->message()->payload().empty());
+        EXPECT_TRUE(empty->message()->is_text());
+        EXPECT_TRUE(empty->message()->text().empty());
         EXPECT_FALSE(receiver.message_pending());
 
         ASSERT_EQ(sender.submit_frame(websocket_opcode::text, "\xF0", {.final_ = false}), websocket_frame_submit_status::accepted);
@@ -1997,7 +1999,7 @@ TEST(Ruvia, ws_utf8_scalar_spans_fragments_and_empty_frames_in_both_directions) 
         ASSERT_NO_FATAL_FAILURE(transfer(0x89, 1));
         const auto ping = receiver.next_event();
         ASSERT_TRUE(ping && ping->ping());
-        EXPECT_EQ(ping->ping()->payload(), "p");
+        EXPECT_EQ(ping->ping()->text(), "p");
         EXPECT_TRUE(receiver.message_pending());
         const auto pong_wire = drain(receiver);
         ASSERT_GE(pong_wire.size(), 2U);
@@ -2005,7 +2007,7 @@ TEST(Ruvia, ws_utf8_scalar_spans_fragments_and_empty_frames_in_both_directions) 
         ASSERT_EQ(sender.feed(pong_wire), websocket_feed_status::accepted);
         const auto pong = sender.next_event();
         ASSERT_TRUE(pong && pong->pong());
-        EXPECT_EQ(pong->pong()->payload(), "p");
+        EXPECT_EQ(pong->pong()->text(), "p");
 
         for (const auto part : {std::string_view("\x9F"), std::string_view{}, std::string_view("\x99")}) {
             ASSERT_EQ(sender.submit_frame(websocket_opcode::text, part, {.final_ = false}), websocket_frame_submit_status::accepted);
@@ -2016,14 +2018,14 @@ TEST(Ruvia, ws_utf8_scalar_spans_fragments_and_empty_frames_in_both_directions) 
         ASSERT_NO_FATAL_FAILURE(transfer(0x8A, 1));
         const auto unsolicited = receiver.next_event();
         ASSERT_TRUE(unsolicited && unsolicited->pong());
-        EXPECT_EQ(unsolicited->pong()->payload(), "q");
+        EXPECT_EQ(unsolicited->pong()->text(), "q");
         EXPECT_EQ(receiver.output_plan().size(), 0U);
         ASSERT_EQ(sender.submit_frame(websocket_opcode::text, "\x82"), websocket_frame_submit_status::accepted);
         ASSERT_NO_FATAL_FAILURE(transfer(0x80, 1));
         const auto text = receiver.next_event();
         ASSERT_TRUE(text && text->message());
-        EXPECT_TRUE(text->message()->text());
-        EXPECT_EQ(text->message()->payload(), "\xF0\x9F\x99\x82");
+        EXPECT_TRUE(text->message()->is_text());
+        EXPECT_EQ(text->message()->text(), "\xF0\x9F\x99\x82");
         EXPECT_FALSE(receiver.message_pending());
         EXPECT_FALSE(receiver.next_event());
     }
@@ -2055,27 +2057,27 @@ TEST(Ruvia, ws_bidirectional_fragmented_utf8_survives_pings_and_clean_close) {
 
         const auto request_ping = responder.next_event();
         ASSERT_TRUE(request_ping && request_ping->ping());
-        EXPECT_EQ(request_ping->ping()->payload(), "request");
+        EXPECT_EQ(request_ping->ping()->text(), "request");
         const auto response_ping = initiator.next_event();
         ASSERT_TRUE(response_ping && response_ping->ping());
-        EXPECT_EQ(response_ping->ping()->payload(), "response");
+        EXPECT_EQ(response_ping->ping()->text(), "response");
         ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
         ASSERT_EQ(responder.feed(drain(initiator)), websocket_feed_status::accepted);
 
         const auto request_pong = initiator.next_event();
         ASSERT_TRUE(request_pong && request_pong->pong());
-        EXPECT_EQ(request_pong->pong()->payload(), "request");
+        EXPECT_EQ(request_pong->pong()->text(), "request");
         const auto response_pong = responder.next_event();
         ASSERT_TRUE(response_pong && response_pong->pong());
-        EXPECT_EQ(response_pong->pong()->payload(), "response");
+        EXPECT_EQ(response_pong->pong()->text(), "response");
         EXPECT_TRUE(initiator.message_pending());
         EXPECT_TRUE(responder.message_pending());
 
         ASSERT_EQ(responder.submit_frame(websocket_opcode::text, responder_text.substr(responder_split)), websocket_frame_submit_status::accepted);
         ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
         const auto response_message = initiator.next_event();
-        ASSERT_TRUE(response_message && response_message->message() && response_message->message()->text());
-        EXPECT_EQ(response_message->message()->payload(), responder_text);
+        ASSERT_TRUE(response_message && response_message->message() && response_message->message()->is_text());
+        EXPECT_EQ(response_message->message()->text(), responder_text);
         EXPECT_FALSE(initiator.message_pending());
         EXPECT_TRUE(responder.message_pending());
 
@@ -2085,18 +2087,18 @@ TEST(Ruvia, ws_bidirectional_fragmented_utf8_survives_pings_and_clean_close) {
         ASSERT_EQ(initiator.submit_close(code, reason), websocket_close_submit_status::accepted);
         ASSERT_EQ(responder.feed(drain(initiator)), websocket_feed_status::accepted);
         const auto request_message = responder.next_event();
-        ASSERT_TRUE(request_message && request_message->message() && request_message->message()->text());
-        EXPECT_EQ(request_message->message()->payload(), initiator_text);
+        ASSERT_TRUE(request_message && request_message->message() && request_message->message()->is_text());
+        EXPECT_EQ(request_message->message()->text(), initiator_text);
         const auto close_request = responder.next_event();
         ASSERT_TRUE(close_request && close_request->close());
-        EXPECT_EQ(close_request->close()->close_code(), code.value());
+        EXPECT_EQ(close_request->close()->close_code(), code);
         EXPECT_EQ(close_request->close()->reason(), reason);
         EXPECT_FALSE(responder.message_pending());
 
         ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
         const auto close_reply = initiator.next_event();
         ASSERT_TRUE(close_reply && close_reply->close());
-        EXPECT_EQ(close_reply->close()->close_code(), code.value());
+        EXPECT_EQ(close_reply->close()->close_code(), code);
         EXPECT_EQ(close_reply->close()->reason(), reason);
         EXPECT_EQ(initiator.termination(), websocket_termination::local_close);
         EXPECT_EQ(responder.termination(), websocket_termination::peer_close);
@@ -2124,7 +2126,7 @@ TEST(Ruvia, ws_public_client_rejects_masked_server_frame) {
     auto receiver = client(receiver_input, source);
     receiver_input.append(masked);
     const auto error = receiver.next_event();
-    EXPECT_TRUE(error && error->protocol_error() && error->protocol_error()->close_code() == 1002);
+    EXPECT_TRUE(error && error->protocol_error() && error->protocol_error()->close_code() == websocket_close_code(1002));
 }
 
 TEST(Ruvia, ws_public_client_requires_entropy_and_handles_transport_end) {
@@ -2143,7 +2145,7 @@ TEST(Ruvia, ws_public_client_requires_entropy_and_handles_transport_end) {
     EXPECT_TRUE(ruvia::test::throws_on([&] {
         (void)connection.submit_frame(websocket_opcode::binary, "x");
     }));
-    EXPECT_TRUE(connection.output_plan().bytes().empty());
+    EXPECT_TRUE(connection.output_plan().frame_text().empty());
     EXPECT_TRUE(connection.abort() == websocket_abort_disposition::abort_transport);
     EXPECT_TRUE(connection.abort() == websocket_abort_disposition::no_transport_action);
     http_io_buffer eof_input;
@@ -2177,8 +2179,8 @@ TEST(Ruvia, ws_public_ping_and_unsolicited_pong_preserve_queued_messages_and_wir
         ASSERT_EQ(responder.submit_frame(websocket_opcode::text, prior_text), websocket_frame_submit_status::accepted);
         ASSERT_EQ(initiator.feed(drain(responder)), websocket_feed_status::accepted);
         const auto prior = initiator.next_event();
-        ASSERT_TRUE(prior && prior->message() && prior->message()->text());
-        EXPECT_EQ(prior->message()->payload(), prior_text);
+        ASSERT_TRUE(prior && prior->message() && prior->message()->is_text());
+        EXPECT_EQ(prior->message()->text(), prior_text);
         EXPECT_EQ(responder.bytes_sent(), sent_base);
         EXPECT_EQ(initiator.bytes_received(), sent_base);
 
@@ -2194,18 +2196,18 @@ TEST(Ruvia, ws_public_ping_and_unsolicited_pong_preserve_queued_messages_and_wir
         ASSERT_EQ(responder.feed(std::string_view(input).substr(0, input.size() - 1)), websocket_feed_status::accepted);
 
         const auto first = responder.next_event();
-        ASSERT_TRUE(first && first->message() && first->message()->text());
-        EXPECT_EQ(first->message()->payload(), first_text);
+        ASSERT_TRUE(first && first->message() && first->message()->is_text());
+        EXPECT_EQ(first->message()->text(), first_text);
         EXPECT_EQ(responder.bytes_received(), initiator_header + first_text.size());
         const auto unsolicited = responder.next_event();
         ASSERT_TRUE(unsolicited && unsolicited->pong());
-        EXPECT_EQ(unsolicited->pong()->payload(), unsolicited_payload);
+        EXPECT_EQ(unsolicited->pong()->text(), unsolicited_payload);
         EXPECT_EQ(responder.bytes_received(), 2 * initiator_header + first_text.size() + unsolicited_payload.size());
         // RFC 6455 §5.5.3: an unsolicited Pong gets no response.
         EXPECT_EQ(responder.output_plan().size(), queued_size);
         const auto second = responder.next_event();
-        ASSERT_TRUE(second && second->message() && second->message()->text());
-        EXPECT_EQ(second->message()->payload(), second_text);
+        ASSERT_TRUE(second && second->message() && second->message()->is_text());
+        EXPECT_EQ(second->message()->text(), second_text);
         EXPECT_FALSE(responder.next_event());
         EXPECT_EQ(responder.bytes_received(), receive_base);
         EXPECT_EQ(responder.output_plan().size(), queued_size);
@@ -2213,7 +2215,7 @@ TEST(Ruvia, ws_public_ping_and_unsolicited_pong_preserve_queued_messages_and_wir
         ASSERT_EQ(responder.feed(std::string_view(input).substr(input.size() - 1)), websocket_feed_status::accepted);
         const auto ping = responder.next_event();
         ASSERT_TRUE(ping && ping->ping());
-        EXPECT_EQ(ping->ping()->payload(), ping_payload);
+        EXPECT_EQ(ping->ping()->text(), ping_payload);
         EXPECT_EQ(responder.bytes_received(), input.size());
         EXPECT_EQ(responder.bytes_sent(), sent_base);
 
@@ -2224,12 +2226,12 @@ TEST(Ruvia, ws_public_ping_and_unsolicited_pong_preserve_queued_messages_and_wir
         EXPECT_EQ(responder.bytes_sent(), sent_base + reply.size());
         ASSERT_EQ(initiator.feed(reply), websocket_feed_status::accepted);
         const auto queued = initiator.next_event();
-        ASSERT_TRUE(queued && queued->message() && queued->message()->text());
-        EXPECT_EQ(queued->message()->payload(), queued_text);
+        ASSERT_TRUE(queued && queued->message() && queued->message()->is_text());
+        EXPECT_EQ(queued->message()->text(), queued_text);
         EXPECT_EQ(initiator.bytes_received(), sent_base + queued_size);
         const auto pong = initiator.next_event();
         ASSERT_TRUE(pong && pong->pong());
-        EXPECT_EQ(pong->pong()->payload(), ping_payload);
+        EXPECT_EQ(pong->pong()->text(), ping_payload);
         EXPECT_EQ(initiator.bytes_received(), sent_base + reply.size());
         EXPECT_FALSE(initiator.next_event());
         EXPECT_EQ(initiator.output_plan().size(), 0U);
@@ -2257,7 +2259,7 @@ TEST(Ruvia, ws_public_wire_bytes_count_whole_frames_and_close_roles_fix_terminat
     EXPECT_EQ(server.bytes_received(), 0U);
     server_input.append(std::string_view(text).substr(4));
     const auto message = server.next_event();
-    EXPECT_TRUE(message && message->message() && message->message()->payload() == "hello");
+    EXPECT_TRUE(message && message->message() && message->message()->text() == "hello");
     EXPECT_EQ(server.bytes_received(), 11U);
 
     // Ping "abc" (5 bytes) and the client's automatic masked Pong (9 bytes).
@@ -2267,13 +2269,13 @@ TEST(Ruvia, ws_public_wire_bytes_count_whole_frames_and_close_roles_fix_terminat
     EXPECT_TRUE(ping && ping->ping());
     server_input.append(drain(client_side));
     const auto pong = server.next_event();
-    EXPECT_TRUE(pong && pong->pong() && pong->pong()->payload() == "abc");
+    EXPECT_TRUE(pong && pong->pong() && pong->pong()->text() == "abc");
 
     // Client-initiated Close 1000 (8 bytes), then the server echo (4 bytes).
     EXPECT_TRUE(client_side.submit_close(websocket_close_status::normal_closure, {}) == websocket_close_submit_status::accepted);
     server_input.append(drain(client_side));
     const auto close = server.next_event();
-    EXPECT_TRUE(close && close->close() && close->close()->close_code() == 1000);
+    EXPECT_TRUE(close && close->close() && close->close()->close_code() == websocket_close_status::normal_closure);
     EXPECT_TRUE(server.termination() == websocket_termination::peer_close);
     EXPECT_TRUE(client_side.termination() == websocket_termination::none);
     client_input.append(drain(server));
@@ -2312,7 +2314,7 @@ TEST(Ruvia, ws_public_termination_reports_the_first_failure_cause) {
     auto utf8 = client(utf8_input, source);
     utf8_input.append(std::string_view("\x81\x01\xff", 3));
     const auto utf8_error = utf8.next_event();
-    EXPECT_TRUE(utf8_error && utf8_error->protocol_error() && utf8_error->protocol_error()->close_code() == 1007);
+    EXPECT_TRUE(utf8_error && utf8_error->protocol_error() && utf8_error->protocol_error()->close_code() == websocket_close_code(1007));
     EXPECT_TRUE(utf8.termination() == websocket_termination::invalid_payload_data);
 
     http_io_buffer limited_input;
@@ -2322,7 +2324,7 @@ TEST(Ruvia, ws_public_termination_reports_the_first_failure_cause) {
                          "abc",
             5));
     const auto large = limited.next_event();
-    EXPECT_TRUE(large && large->protocol_error() && large->protocol_error()->close_code() == 1009);
+    EXPECT_TRUE(large && large->protocol_error() && large->protocol_error()->close_code() == websocket_close_code(1009));
     EXPECT_TRUE(limited.termination() == websocket_termination::message_too_large);
 
     http_io_buffer eof_input;
@@ -2355,7 +2357,7 @@ TEST(Ruvia, ws_deflated_payload_must_be_utf8_only_for_text) {
     const auto event = binary.next_event();
     ASSERT_TRUE(event && event->message());
     EXPECT_EQ(event->message()->opcode(), websocket_opcode::binary);
-    EXPECT_EQ(event->message()->payload(), payload);
+    EXPECT_EQ(event->message()->text(), payload);
 
     // Use the same deflate stream with a text frame's opcode.
     wire.front() = static_cast<char>(0xC1U);
@@ -2363,7 +2365,7 @@ TEST(Ruvia, ws_deflated_payload_must_be_utf8_only_for_text) {
     ASSERT_EQ(text.feed(wire), websocket_feed_status::accepted);
     const auto failure = text.next_event();
     ASSERT_TRUE(failure && failure->protocol_error());
-    EXPECT_EQ(failure->protocol_error()->close_code(), 1007U);
+    EXPECT_EQ(failure->protocol_error()->close_code(), websocket_close_code(1007));
     EXPECT_EQ(text.termination(), websocket_termination::invalid_payload_data);
 }
 
@@ -2381,7 +2383,7 @@ TEST(Ruvia, ws_public_wire_bytes_count_deflated_payloads) {
     EXPECT_EQ(server.bytes_sent(), wire.size());
     client_input.append(wire);
     const auto message = client_side.next_event();
-    EXPECT_TRUE(message && message->message() && message->message()->payload() == payload_value);
+    EXPECT_TRUE(message && message->message() && message->message()->text() == payload_value);
     EXPECT_EQ(client_side.bytes_received(), wire.size());
 }
 
@@ -2393,13 +2395,13 @@ TEST(Ruvia, ws_default_message_limit_rejects_oversized_declared_frame_before_pay
     EXPECT_TRUE(connection.feed(header_value) == websocket_feed_status::accepted);
     const auto event = connection.next_event();
     EXPECT_TRUE(event && event->protocol_error());
-    EXPECT_EQ(event->protocol_error()->close_code(), std::uint16_t{1009});
+    EXPECT_EQ(event->protocol_error()->close_code(), websocket_close_code(1009));
     http_io_buffer input;
     input.append(header_value);
     websocket_connection protocol(input);
     const auto borrowed_event = protocol.next_event();
     EXPECT_TRUE(borrowed_event && borrowed_event->protocol_error());
-    EXPECT_EQ(borrowed_event->protocol_error()->close_code(), std::uint16_t{1009});
+    EXPECT_EQ(borrowed_event->protocol_error()->close_code(), websocket_close_code(1009));
 }
 
 TEST(Ruvia, ws_owned_input_bound_excludes_parsed_prefix) {
@@ -2411,7 +2413,7 @@ TEST(Ruvia, ws_owned_input_bound_excludes_parsed_prefix) {
     EXPECT_TRUE(connection.feed(first_chunk) == websocket_feed_status::accepted);
     const auto ping_event = connection.next_event();
     EXPECT_TRUE(ping_event && ping_event->ping());
-    (void)connection.consume_output(connection.output_plan().bytes().size());
+    (void)connection.consume_output(connection.output_plan().frame_text().size());
     EXPECT_TRUE(!connection.next_event());
     // 16 pending + 10 buffered frame bytes fit the 32-byte bound once the
     // already-delivered Ping no longer occupies the buffer.
@@ -2419,7 +2421,7 @@ TEST(Ruvia, ws_owned_input_bound_excludes_parsed_prefix) {
     const auto message_event = connection.next_event();
     EXPECT_TRUE(message_event && message_event->message());
     if (message_event && message_event->message()) {
-        EXPECT_EQ(message_event->message()->payload(), std::string(20, 'b'));
+        EXPECT_EQ(message_event->message()->text(), std::string(20, 'b'));
     }
 }
 
@@ -2442,24 +2444,24 @@ TEST(Ruvia, ws_owned_input_accepts_message_payload_during_compaction) {
         if (!wrapper || !wrapper->message()) {
             return;
         }
-        EXPECT_EQ(wrapper->message()->payload(), nested_frame);
+        EXPECT_EQ(wrapper->message()->text(), nested_frame);
 
         // Feed bytes borrowed from the completed message while any following
         // frame is still buffered. The input bound requires reclaiming the
         // consumed wrapper before accepting the nested frame.
-        EXPECT_TRUE(connection.feed(wrapper->message()->payload()) == websocket_feed_status::accepted);
+        EXPECT_TRUE(connection.feed(wrapper->message()->text()) == websocket_feed_status::accepted);
         if (following_frame) {
             const auto following = connection.next_event();
             EXPECT_TRUE(following && following->message());
             if (!following || !following->message()) {
                 return;
             }
-            EXPECT_EQ(following->message()->payload(), "abcdefgh");
+            EXPECT_EQ(following->message()->text(), "abcdefgh");
         }
         const auto nested = connection.next_event();
         EXPECT_TRUE(nested && nested->message());
         if (nested && nested->message()) {
-            EXPECT_EQ(nested->message()->payload(), "x");
+            EXPECT_EQ(nested->message()->text(), "x");
         }
         EXPECT_TRUE(!connection.next_event());
         EXPECT_TRUE(connection.liveness_mode() == websocket_liveness_mode::open);
@@ -2486,24 +2488,24 @@ TEST(Ruvia, ws_input_accepts_borrowed_message_payload_during_compaction) {
         if (!wrapper || !wrapper->message()) {
             return;
         }
-        EXPECT_EQ(wrapper->message()->payload(), nested_frame);
+        EXPECT_EQ(wrapper->message()->text(), nested_frame);
 
         // Append bytes borrowed from the completed message while any following
         // frame is still buffered. Making room must copy them before the
         // consumed wrapper is reclaimed.
-        input.append(wrapper->message()->payload());
+        input.append(wrapper->message()->text());
         if (following_frame) {
             const auto following = connection.next_event();
             EXPECT_TRUE(following && following->message());
             if (!following || !following->message()) {
                 return;
             }
-            EXPECT_EQ(following->message()->payload(), "abcdefgh");
+            EXPECT_EQ(following->message()->text(), "abcdefgh");
         }
         const auto nested = connection.next_event();
         EXPECT_TRUE(nested && nested->message());
         if (nested && nested->message()) {
-            EXPECT_EQ(nested->message()->payload(), "x");
+            EXPECT_EQ(nested->message()->text(), "x");
         }
         EXPECT_TRUE(!connection.next_event());
         EXPECT_TRUE(connection.liveness_mode() == websocket_liveness_mode::open);
@@ -2549,12 +2551,12 @@ TEST(Ruvia, ws_public_masking_round_trips_over_odd_lengths_and_offsets) {
             const auto leading_event = receiver.next_event();
             EXPECT_TRUE(leading_event && leading_event->message());
             if (leading_event && leading_event->message()) {
-                EXPECT_EQ(leading_event->message()->payload(), leading);
+                EXPECT_EQ(leading_event->message()->text(), leading);
             }
             const auto event = receiver.next_event();
             EXPECT_TRUE(event && event->message());
             if (event && event->message()) {
-                EXPECT_TRUE(event->message()->payload() == payload_value);
+                EXPECT_TRUE(event->message()->text() == payload_value);
             }
         }
     }
@@ -2566,16 +2568,16 @@ TEST(Ruvia, ws_server_borrowed_frame_follows_pending_output_until_drained) {
     const std::string payload_value(300, 'b');
     EXPECT_TRUE(protocol.submit_frame(websocket_opcode::binary, websocket_borrowed_payload(payload_value)) == websocket_frame_submit_status::accepted);
     auto plan = protocol.output_plan();
-    EXPECT_EQ(plan.bytes().size(), std::size_t{4});
-    EXPECT_TRUE(plan.borrowed_bytes().data() == payload_value.data());
+    EXPECT_EQ(plan.frame_text().size(), std::size_t{4});
+    EXPECT_TRUE(plan.borrowed_payload_text().data() == payload_value.data());
     EXPECT_EQ(plan.size(), std::size_t{304});
 
     // A partial write may end inside the borrowed payload.
     EXPECT_TRUE(protocol.consume_output(104) == websocket_output_consume_status::pending);
     plan = protocol.output_plan();
-    EXPECT_TRUE(plan.bytes().empty());
-    EXPECT_TRUE(plan.borrowed_bytes().data() == payload_value.data() + 100);
-    EXPECT_EQ(plan.borrowed_bytes().size(), std::size_t{200});
+    EXPECT_TRUE(plan.frame_text().empty());
+    EXPECT_TRUE(plan.borrowed_payload_text().data() == payload_value.data() + 100);
+    EXPECT_EQ(plan.borrowed_payload_text().size(), std::size_t{200});
     EXPECT_TRUE(protocol.consume_output(201) == websocket_output_consume_status::out_of_range);
     EXPECT_TRUE(protocol.consume_output(200) == websocket_output_consume_status::drained);
     EXPECT_EQ(protocol.output_plan().size(), std::size_t{0});
@@ -2593,19 +2595,19 @@ TEST(Ruvia, ws_server_borrowed_frame_follows_pending_output_until_drained) {
     EXPECT_TRUE(ping && ping->ping());
     message_value[0] = 'X';
     plan = protocol.output_plan();
-    EXPECT_TRUE(plan.borrowed_bytes().empty());
-    const std::string wire(plan.bytes());
+    EXPECT_TRUE(plan.borrowed_payload_text().empty());
+    const std::string wire(plan.frame_text());
     EXPECT_TRUE(protocol.consume_output(wire.size()) == websocket_output_consume_status::drained);
     peer_input.append(wire);
     const auto message = peer.next_event();
     EXPECT_TRUE(message && message->message());
     if (message && message->message()) {
-        EXPECT_EQ(message->message()->payload(), "hello");
+        EXPECT_EQ(message->message()->text(), "hello");
     }
     const auto pong = peer.next_event();
     EXPECT_TRUE(pong && pong->pong());
     if (pong && pong->pong()) {
-        EXPECT_EQ(pong->pong()->payload(), "p");
+        EXPECT_EQ(pong->pong()->text(), "p");
     }
 }
 
@@ -2615,10 +2617,10 @@ TEST(Ruvia, ws_server_borrowed_frame_owns_compressed_output) {
     const std::string payload_value(4096, 'x');
     EXPECT_TRUE(protocol.submit_frame(websocket_opcode::binary, websocket_borrowed_payload(payload_value)) == websocket_frame_submit_status::accepted);
     const auto plan = protocol.output_plan();
-    EXPECT_TRUE(plan.borrowed_bytes().empty());
-    EXPECT_TRUE(!plan.bytes().empty() && (static_cast<unsigned char>(plan.bytes()[0]) & 0x40U) != 0);
+    EXPECT_TRUE(plan.borrowed_payload_text().empty());
+    EXPECT_TRUE(!plan.frame_text().empty() && (static_cast<unsigned char>(plan.frame_text()[0]) & 0x40U) != 0);
     EXPECT_TRUE(protocol.submit_frame(websocket_opcode::binary, websocket_borrowed_payload(payload_value), {.compress_ = false}) == websocket_frame_submit_status::accepted);
-    EXPECT_TRUE(protocol.output_plan().borrowed_bytes().data() == payload_value.data());
+    EXPECT_TRUE(protocol.output_plan().borrowed_payload_text().data() == payload_value.data());
 }
 
 TEST(Ruvia, ws_public_receive_windows_accept_legal_zlib_back_references) {
@@ -2658,7 +2660,7 @@ TEST(Ruvia, ws_public_receive_windows_accept_legal_zlib_back_references) {
             client.input_.append(compressed);
             const auto event = client.protocol_.next_event();
             ASSERT_TRUE(event && event->message());
-            EXPECT_EQ(event->message()->payload(), message);
+            EXPECT_EQ(event->message()->text(), message);
         }
     }
 }
@@ -2675,13 +2677,13 @@ TEST(Ruvia, ws_public_receiver_accepts_non_minimal_payload_length_forms) {
         websocket_connection server(input);
         input.append(wire);
         const auto event = server.next_event();
-        EXPECT_TRUE(event && event->message() && event->message()->payload() == "hello");
+        EXPECT_TRUE(event && event->message() && event->message()->text() == "hello");
     }
     http_io_buffer input;
     websocket_connection server(input);
     input.append(control_sixteen_bit);
     const auto event = server.next_event();
-    EXPECT_TRUE(event && event->ping() && event->ping()->payload() == "hi");
+    EXPECT_TRUE(event && event->ping() && event->ping()->text() == "hi");
 }
 
 TEST(Ruvia, ws_public_feed_reports_backpressure_when_initial_buffer_exceeds_limit) {
@@ -2707,7 +2709,7 @@ TEST(Ruvia, ws_receive_ceiling_is_early_directional_and_only_tightens) {
         EXPECT_EQ(receiver.feed(header), websocket_feed_status::accepted);
         const auto failure = receiver.next_event();
         ASSERT_TRUE(failure && failure->protocol_error());
-        EXPECT_EQ(failure->protocol_error()->close_code(), 1009);
+        EXPECT_EQ(failure->protocol_error()->close_code(), websocket_close_code(1009));
     }
     // 各分片单独合法，累计消息长度仍受同一个接收上限约束。
     websocket_connection receiver({.receive_message_limit_ = protocol_byte_limit::limited(4)});
@@ -2718,7 +2720,7 @@ TEST(Ruvia, ws_receive_ceiling_is_early_directional_and_only_tightens) {
     EXPECT_EQ(receiver.feed(last), websocket_feed_status::accepted);
     const auto failure = receiver.next_event();
     ASSERT_TRUE(failure && failure->protocol_error());
-    EXPECT_EQ(failure->protocol_error()->close_code(), 1009);
+    EXPECT_EQ(failure->protocol_error()->close_code(), websocket_close_code(1009));
 }
 
 TEST(Ruvia, ws_fragmented_deflate_enforces_uncompressed_message_limit) {
@@ -2778,7 +2780,7 @@ TEST(Ruvia, ws_peer_close_discards_unfinished_message_in_both_roles) {
         ASSERT_EQ(receiver.feed(drain(sender)), websocket_feed_status::accepted);
         const auto closed = receiver.next_event();
         ASSERT_TRUE(closed && closed->close());
-        EXPECT_EQ(closed->close()->close_code(), 1000);
+        EXPECT_EQ(closed->close()->close_code(), websocket_close_status::normal_closure);
         EXPECT_EQ(closed->close()->reason(), "done");
         EXPECT_FALSE(receiver.message_pending());
         EXPECT_EQ(budget.held_, 0U);
@@ -2822,7 +2824,7 @@ TEST(Ruvia, ws_receive_storage_budget_bounds_reassembly_and_reports_pending_inpu
     input.append(drain(sender));
     const auto message = receiver.next_event();
     ASSERT_TRUE(message && message->message());
-    EXPECT_EQ(message->message()->payload(), fragment + fragment);
+    EXPECT_EQ(message->message()->text(), fragment + fragment);
     EXPECT_FALSE(receiver.message_pending());
     EXPECT_FALSE(receiver.next_event());
     EXPECT_EQ(budget.held_, std::size_t{0});
@@ -2838,7 +2840,7 @@ TEST(Ruvia, ws_receive_storage_budget_bounds_reassembly_and_reports_pending_inpu
     input.append(drain(sender));
     const auto failure = receiver.next_event();
     ASSERT_TRUE(failure && failure->protocol_error());
-    EXPECT_EQ(failure->protocol_error()->close_code(), 1009);
+    EXPECT_EQ(failure->protocol_error()->close_code(), websocket_close_code(1009));
     EXPECT_EQ(receiver.termination(), websocket_termination::message_too_large);
     EXPECT_LE(budget.held_, budget.limit_);
 }
@@ -2860,7 +2862,7 @@ TEST(Ruvia, ws_receive_storage_budget_bounds_inflated_messages) {
         input.append(drain(sender));
         const auto message = receiver.next_event();
         ASSERT_TRUE(message && message->message());
-        EXPECT_EQ(message->message()->payload(), small);
+        EXPECT_EQ(message->message()->text(), small);
         EXPECT_GE(budget.held_, small.size());
 
         // A few hundred compressed bytes that inflate past the budget.
@@ -2869,7 +2871,7 @@ TEST(Ruvia, ws_receive_storage_budget_bounds_inflated_messages) {
         input.append(drain(sender));
         const auto failure = receiver.next_event();
         ASSERT_TRUE(failure && failure->protocol_error());
-        EXPECT_EQ(failure->protocol_error()->close_code(), 1009);
+        EXPECT_EQ(failure->protocol_error()->close_code(), websocket_close_code(1009));
         EXPECT_EQ(receiver.termination(), websocket_termination::message_too_large);
         EXPECT_LE(budget.held_, budget.limit_);
 
@@ -2877,7 +2879,7 @@ TEST(Ruvia, ws_receive_storage_budget_bounds_inflated_messages) {
             // The budget failure must not leave the shared inflater mid-message.
             constexpr std::string_view next = "next compressed message";
             std::string compressed;
-            ASSERT_TRUE(codecs.deflate_message(next, compressed, 6, 15));
+            ASSERT_TRUE(codecs.deflate_message(next, compressed, {.compression_level_ = 6, .window_bits_ = 15}));
             std::string decoded;
             EXPECT_EQ(codecs.inflate_message(compressed, decoded, protocol_byte_limit::limited(next.size())), websocket_inflate_status::ok);
             EXPECT_EQ(decoded, next);
@@ -2889,7 +2891,7 @@ TEST(Ruvia, ws_rfc7692_stored_message_appends_and_preserves_aliased_input) {
     websocket_deflate_codecs codecs;
     const std::string payload(20 * 1024, 'z');
     std::string wire = payload;
-    ASSERT_TRUE(codecs.deflate_message(std::string_view(wire), wire, 0, 15));
+    ASSERT_TRUE(codecs.deflate_message(std::string_view(wire), wire, {.compression_level_ = 0, .window_bits_ = 15}));
     EXPECT_EQ(std::string_view(wire).substr(0, payload.size()), payload);
 
     std::string decoded;
@@ -2921,12 +2923,12 @@ TEST(Ruvia, websocket_client_handshake_rejects_extra_upgrade_lines_and_tiny_fram
     const auto first_wire = drain(server);
     client_in.append(first_wire);
     const auto first_msg = client.next_event();
-    ASSERT_TRUE(first_msg && first_msg->message() && first_msg->message()->payload() == pattern);
+    ASSERT_TRUE(first_msg && first_msg->message() && first_msg->message()->text() == pattern);
 
     ASSERT_EQ(server.submit_frame(websocket_opcode::text, "ok"), websocket_frame_submit_status::accepted);
     client_in.append(drain(server));
     const auto tiny_msg = client.next_event();
-    ASSERT_TRUE(tiny_msg && tiny_msg->message() && tiny_msg->message()->payload() == "ok");
+    ASSERT_TRUE(tiny_msg && tiny_msg->message() && tiny_msg->message()->text() == "ok");
 
     ASSERT_EQ(server.submit_frame(websocket_opcode::text, pattern), websocket_frame_submit_status::accepted);
     const auto second_wire = drain(server);
@@ -2935,7 +2937,7 @@ TEST(Ruvia, websocket_client_handshake_rejects_extra_upgrade_lines_and_tiny_fram
     EXPECT_LT(second_wire.size() + 20, first_wire.size());
     client_in.append(second_wire);
     const auto second_msg = client.next_event();
-    ASSERT_TRUE(second_msg && second_msg->message() && second_msg->message()->payload() == pattern);
+    ASSERT_TRUE(second_msg && second_msg->message() && second_msg->message()->text() == pattern);
 }
 
 TEST(Ruvia, websocket_extended_connect_rejects_connection_specific_response_fields) {
@@ -2952,7 +2954,7 @@ TEST(Ruvia, websocket_extended_connect_rejects_connection_specific_response_fiel
          }}) {
         SCOPED_TRACE(name);
         const auto response = handshake.parse("HTTP/1.1 200 OK\r\n" + std::string(name) + ": " + std::string(value) + "\r\n\r\n");
-        const auto selected = ruvia::validate_extended_connect_websocket_client_response(negotiation, response.head(), true);
+        const auto selected = ruvia::validate_extended_connect_websocket_client_response(negotiation, response.head(), ruvia::http_stream_end::keep_open);
         ASSERT_FALSE(selected.has_value());
         EXPECT_EQ(selected.error(), ruvia::websocket_client_handshake_error::forbidden_field);
     }

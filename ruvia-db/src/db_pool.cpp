@@ -19,15 +19,26 @@
 #include <vector>
 
 #include "config_validation.h"
+#include "ruvia/client_tls.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/timeout_duration.h"
 
 namespace ruvia::detail {
 namespace {
+
+void observe_batch_ddl(auto& pool, const db_pipeline_batch& batch) noexcept {
+    if (std::ranges::any_of(batch.affected(), [](const auto& cmd) {
+        return is_ddl_sql(cmd.sql_);
+    })) {
+        pool.increment_ddl_epoch();
+    }
+}
 
 void append_list_separator(std::string& output) {
     if (!output.empty()) {
@@ -40,7 +51,8 @@ void append_db_resolved_address(db_resolved_addresses_type& addresses, const asi
     try {
         address = endpoint.to_string();
     } catch (const std::system_error& error) {
-        throw db_error(backend_error_code::connect_failed, driver, system_error_text(error), error.code().value());
+        throw db_error(backend_error_code::connect_failed, driver, system_error_text(error),
+            db_error_info{.kind_ = db_error_kind::connection_lost, .vendor_code_ = error.code().value()});
     }
     if (std::ranges::none_of(addresses, [&address](const std::string& existing) {
         return std::string_view(existing) == address;
@@ -62,7 +74,8 @@ void append_db_resolved_address(db_resolved_addresses_type& addresses, const asi
     } catch (const db_error&) {
         throw;
     } catch (const std::system_error& error) {
-        throw db_error(backend_error_code::io_error, driver, system_error_text(error), error.code().value());
+        throw db_error(backend_error_code::io_error, driver, system_error_text(error),
+            db_error_info{.kind_ = db_error_kind::connection_lost, .vendor_code_ = error.code().value()});
     }
 }
 
@@ -84,8 +97,7 @@ void append_db_resolved_address(db_resolved_addresses_type& addresses, const asi
     }
 }
 
-// Both views refer to static SQL literals. The default transaction path keeps
-// the same single control operation and allocations as an unconfigured BEGIN.
+// Both views refer to static SQL literals.
 struct db_transaction_start_plan final {
     std::string_view configure_{};
     std::string_view begin_{};
@@ -129,7 +141,8 @@ db_resolved_addresses_type collect_db_resolved_addresses(const dns_resolve_resul
         }
     }
     if (addresses.empty()) {
-        throw db_error(backend_error_code::connect_failed, driver, "database host resolved to no addresses");
+        throw db_error(backend_error_code::connect_failed, driver, "database host resolved to no addresses",
+            db_error_info{.kind_ = db_error_kind::connection_lost});
     }
     return addresses;
 }
@@ -181,7 +194,6 @@ postgresql_resolved_host_list make_postgresql_resolved_host_list(std::string_vie
 std::array<char, 6> format_db_port(std::uint16_t port) {
     std::array<char, max_decimal_size> digits;
     const auto text = format_decimal(digits, port);
-    // Zero initialization NUL-terminates the at most five port digits.
     std::array<char, 6> output{};
     text.copy(output.data(), text.size());
     return output;
@@ -191,9 +203,11 @@ template <typename driver_type>
 void db_pool<driver_type>::slot_policy::throw_acquire_failure(const db_pool& pool, wait_status status) {
     switch (status) {
         case wait_status::timed_out:
-            throw db_error(backend_error_code::timeout, pool.config_.driver_, "database connection pool acquire timed out");
+            throw db_error(backend_error_code::timeout, pool.config_.driver_, "database connection pool acquire timed out",
+                db_error_info{.kind_ = db_error_kind::statement_timeout});
         case wait_status::cancelled:
-            throw db_error(backend_error_code::cancelled, pool.config_.driver_, "database operation cancelled");
+            throw db_error(backend_error_code::cancelled, pool.config_.driver_, "database operation cancelled",
+                db_error_info{.kind_ = db_error_kind::other});
         case wait_status::closed:
         case wait_status::worker_stopping:
             throw pool.closing_error();
@@ -206,7 +220,8 @@ void db_pool<driver_type>::slot_policy::throw_acquire_failure(const db_pool& poo
 template <typename driver_type>
 void db_pool<driver_type>::slot_policy::throw_aborted(const db_pool& pool, pool_slot_abort_reason reason) {
     if (reason == pool_slot_abort_reason::cancelled) {
-        throw db_error(backend_error_code::cancelled, pool.config_.driver_, "database operation cancelled");
+        throw db_error(backend_error_code::cancelled, pool.config_.driver_, "database operation cancelled",
+            db_error_info{.kind_ = db_error_kind::other});
     }
     throw pool.closing_error();
 }
@@ -238,10 +253,13 @@ template <typename driver_type>
 db_pool<driver_type>::db_pool(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config) :
     io_context_(io_context),
     config_(std::move(config)),
+    tls_storage_(config_.tls_),
     worker_(require_db_worker(worker_value)),
+    tls_prepared_(config_.tls_.mode_ == client_tls_mode::disabled),
     slots_(),
     leases_(*this, config_.pool_size_per_worker_, worker_),
-    state_(*this, worker_) {
+    state_(*this, worker_),
+    maintenance_scope_(worker_) {
     if (config_.driver_ != driver_type::driver) {
         throw std::invalid_argument(std::string(driver_type::name).append(" pool requires its own driver"));
     }
@@ -258,12 +276,14 @@ db_pool<driver_type>::~db_pool() {
 
 template <typename driver_type>
 db_error db_pool<driver_type>::timed_out() const {
-    return db_error(backend_error_code::timeout, driver_type::driver, std::string(driver_type::name).append(" operation timed out"));
+    return db_error(backend_error_code::timeout, driver_type::driver, std::string(driver_type::name).append(" operation timed out"),
+        db_error_info{.kind_ = db_error_kind::statement_timeout});
 }
 
 template <typename driver_type>
 db_error db_pool<driver_type>::closing_error() const {
-    return db_error(backend_error_code::closing, driver_type::driver, "database client is closing");
+    return db_error(backend_error_code::closing, driver_type::driver, "database client is closing",
+        db_error_info{.kind_ = db_error_kind::connection_lost});
 }
 
 template <typename driver_type>
@@ -282,111 +302,99 @@ template <typename driver_type>
 void db_pool<driver_type>::close_now() noexcept {
     (void)leases_.close();
     state_.close();
+    (void)shutdown_stop_.request_stop();
+    maintenance_scope_.request_stop();
     for (std::size_t index = 0; index < slots_.size(); ++index) {
         close_slot(index);
+    }
+    wake_tls_waiters();
+}
+
+template <typename driver_type>
+task<void> db_pool<driver_type>::join() & {
+    close_now();
+    if (joined_) {
+        co_return;
+    }
+    joined_ = true;
+    co_await maintenance_scope_.join();
+}
+
+template <typename driver_type>
+void db_pool<driver_type>::wake_tls_waiters() noexcept {
+    for (auto& slot_ptr : slots_) {
+        auto& s = *slot_ptr;
+        if (std::exchange(s.tls_waiting_, false)) {
+            if (auto continuation = std::exchange(s.deadline_continuation_, {})) {
+                (void)worker_.defer_resume(continuation);
+            }
+        }
+    }
+}
+
+template <typename driver_type>
+task<void> db_pool<driver_type>::ensure_tls_prepared(std::size_t index, const operation_deadline& deadline) {
+    while (!tls_prepared_) {
+        require_connecting(index, deadline);
+        if (config_.tls_.mode_ == client_tls_mode::disabled) {
+            tls_prepared_ = true;
+            co_return;
+        }
+        if (tls_preparing_) {
+            slot(index).tls_waiting_ = true;
+            try {
+                (void)co_await sleep(index, deadline.deadline(), deadline);
+            } catch (...) {
+                slot(index).tls_waiting_ = false;
+                throw;
+            }
+            slot(index).tls_waiting_ = false;
+            require_connecting(index, deadline);
+            continue;
+        }
+
+        tls_preparing_ = true;
+        try {
+            operation_options tls_options;
+            tls_options.timeout_ = deadline.remaining();
+            tls_options.stop_token_ = slot(index).startup_stop_ ? slot(index).startup_stop_->token() : shutdown_stop_.token();
+            auto prepared = co_await prepare_client_tls_config(worker_, config_.tls_, tls_options);
+            tls_storage_ = std::move(prepared);
+            tls_prepared_ = true;
+            tls_preparing_ = false;
+            wake_tls_waiters();
+            require_connecting(index, deadline);
+            co_return;
+        } catch (const db_error&) {
+            tls_preparing_ = false;
+            wake_tls_waiters();
+            throw;
+        } catch (const std::exception& error) {
+            tls_preparing_ = false;
+            wake_tls_waiters();
+            require_connecting(index, deadline);
+            throw db_error(backend_error_code::connect_failed, driver_type::driver, error.what(),
+                db_error_info{.kind_ = db_error_kind::connection_lost});
+        } catch (...) {
+            tls_preparing_ = false;
+            wake_tls_waiters();
+            throw;
+        }
     }
 }
 
 template <typename driver_type>
 void db_pool<driver_type>::release_slot(std::size_t index) noexcept {
     auto& released = slot(index);
-    // Every path that ends a stream has freed or discarded its result by now.
     released.lease_timer_.cancel();
     released.lease_timeout_ = operation_deadline();
     released.lease_busy_ = false;
     released.stream_result_ = nullptr;
-    // A drained command can still leave a transaction open or autocommit off,
-    // including a rejected stream and COMMIT/ROLLBACK with chaining enabled.
-    // Apply the same isolation boundary before either scheduler reassigns it.
     if (released.connected_ && !driver_type::reusable_connection(*released.connection_)) {
         close_slot(index);
     }
     if (!state_.take_released_slot(index)) {
         leases_.release(index);
-    }
-}
-
-template <typename driver_type>
-void db_pool<driver_type>::start_lease(std::size_t index) {
-    auto& leased = slot(index);
-    leased.lease_busy_ = true;
-    leased.lease_timeout_ = operation_deadline(config_.transaction_timeout_);
-    if (const auto deadline = leased.lease_timeout_.deadline(); deadline.has_value()) {
-        // A stopping worker schedules nothing; its shutdown closes the pool,
-        // and every operation stays bounded by the lease deadline meanwhile.
-        (void)leased.lease_timer_.schedule(worker_, *deadline, [this, index](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired) {
-                expire_idle_lease(index);
-            }
-        });
-    }
-}
-
-template <typename driver_type>
-void db_pool<driver_type>::enter_lease_operation(std::size_t index) {
-    leases_.throw_if_aborted(index);
-    auto& leased = slot(index);
-    // The lease timer may not have run yet; the caller's failure path closes
-    // the connection either way.
-    if (leased.lease_timeout_.expired()) {
-        throw lease_timed_out();
-    }
-    leased.lease_busy_ = true;
-}
-
-template <typename driver_type>
-void db_pool<driver_type>::enter_transaction_operation(std::size_t index) {
-    enter_lease_operation(index);
-    // A different connection cannot recover the transaction's server state.
-    if (!slot(index).connected_) {
-        throw db_error(backend_error_code::io_error, driver_type::driver, "database transaction connection is closed");
-    }
-}
-
-template <typename driver_type>
-void db_pool<driver_type>::leave_lease_operation(std::size_t index) {
-    auto& leased = slot(index);
-    leased.lease_busy_ = false;
-    // The operation finished after its lease timer fired and left it alone:
-    // fail it now, as no timer will close the idle connection later.
-    if (leased.lease_timeout_.expired()) {
-        throw lease_timed_out();
-    }
-}
-
-template <typename driver_type>
-operation_deadline db_pool<driver_type>::lease_operation_timeout(std::size_t index, const operation_deadline& timeout) const noexcept {
-    const auto& lease = slots_[index]->lease_timeout_;
-    const auto lease_deadline = lease.deadline();
-    const auto own_deadline = timeout.deadline();
-    if (lease_deadline.has_value() && (!own_deadline.has_value() || *lease_deadline < *own_deadline)) {
-        return lease;
-    }
-    return timeout;
-}
-
-template <typename driver_type>
-void db_pool<driver_type>::expire_idle_lease(std::size_t index) noexcept {
-    auto& leased = slot(index);
-    if (leased.lease_busy_) {
-        return;
-    }
-    close_slot(index);
-}
-
-template <typename driver_type>
-db_error db_pool<driver_type>::lease_timed_out() const {
-    return db_error(backend_error_code::timeout, driver_type::driver, std::string(driver_type::name).append(" transaction or stream exceeded transaction_timeout"));
-}
-
-// Nothing has been sent on a fresh lease, so replacing the connection is
-// always safe; a pool that does not reconnect then reports the ended session
-// from connect_slot() before any statement.
-template <typename driver_type>
-void db_pool<driver_type>::retire_dead_idle_connection(std::size_t index) noexcept {
-    auto& leased = slot(index);
-    if (leased.connected_ && !driver_type::idle_connection_alive(*leased.connection_)) {
-        close_slot(index);
     }
 }
 
@@ -428,51 +436,121 @@ db_pool<driver_type>::exclusive_wait::~exclusive_wait() {
 }
 
 template <typename driver_type>
-void db_pool<driver_type>::close_slot(std::size_t index) noexcept {
-    auto& slot = *slots_[index];
-    slot.close_requested_ = true;
-    if (slot.startup_stop_) {
-        slot.startup_stop_->request_stop();
+void db_pool<driver_type>::start_lease(std::size_t index) {
+    auto& leased = slot(index);
+    leased.lease_busy_ = true;
+    leased.lease_timeout_ = operation_deadline(config_.transaction_timeout_);
+    if (const auto deadline = leased.lease_timeout_.deadline(); deadline.has_value()) {
+        (void)leased.lease_timer_.schedule(worker_, *deadline, [this, index](worker_timer_status outcome) noexcept {
+            if (outcome == worker_timer_status::expired) {
+                expire_idle_lease(index);
+            }
+        });
     }
-    slot.resolver_.cancel();
-    if (slot.wait_active_) {
+}
+
+template <typename driver_type>
+void db_pool<driver_type>::enter_lease_operation(std::size_t index) {
+    leases_.throw_if_aborted(index);
+    auto& leased = slot(index);
+    if (leased.lease_timeout_.expired()) {
+        throw lease_timed_out();
+    }
+    leased.lease_busy_ = true;
+}
+
+template <typename driver_type>
+void db_pool<driver_type>::enter_transaction_operation(std::size_t index) {
+    enter_lease_operation(index);
+    if (!slot(index).connected_) {
+        throw db_error(backend_error_code::io_error, driver_type::driver, "database transaction connection is closed",
+            db_error_info{.kind_ = db_error_kind::connection_lost});
+    }
+}
+
+template <typename driver_type>
+void db_pool<driver_type>::leave_lease_operation(std::size_t index) {
+    auto& leased = slot(index);
+    leased.lease_busy_ = false;
+    if (leased.lease_timeout_.expired()) {
+        throw lease_timed_out();
+    }
+}
+
+template <typename driver_type>
+operation_deadline db_pool<driver_type>::lease_operation_timeout(std::size_t index, const operation_deadline& timeout) const noexcept {
+    const auto& lease = slots_[index]->lease_timeout_;
+    const auto lease_deadline = lease.deadline();
+    const auto own_deadline = timeout.deadline();
+    if (lease_deadline.has_value() && (!own_deadline.has_value() || *lease_deadline < *own_deadline)) {
+        return lease;
+    }
+    return timeout;
+}
+
+template <typename driver_type>
+void db_pool<driver_type>::expire_idle_lease(std::size_t index) noexcept {
+    auto& leased = slot(index);
+    if (leased.lease_busy_) {
+        return;
+    }
+    close_slot(index);
+}
+
+template <typename driver_type>
+db_error db_pool<driver_type>::lease_timed_out() const {
+    return db_error(backend_error_code::timeout, driver_type::driver, std::string(driver_type::name).append(" transaction or stream exceeded transaction_timeout"),
+        db_error_info{.kind_ = db_error_kind::statement_timeout});
+}
+
+template <typename driver_type>
+void db_pool<driver_type>::retire_dead_idle_connection(std::size_t index) noexcept {
+    auto& leased = slot(index);
+    if (leased.connected_ && !driver_type::idle_connection_alive(*leased.connection_)) {
+        close_slot(index);
+    }
+}
+
+template <typename driver_type>
+void db_pool<driver_type>::close_slot(std::size_t index) noexcept {
+    auto& slot_ref = *slots_[index];
+    slot_ref.close_requested_ = true;
+    slot_ref.tls_waiting_ = false;
+    if (slot_ref.startup_stop_) {
+        slot_ref.startup_stop_->request_stop();
+    }
+    slot_ref.resolver_.cancel();
+    if (slot_ref.wait_active_) {
         const auto* kind = leases_.deadline_kind(index);
         if (kind != nullptr && *kind == db_deadline_kind::sleep) {
-            if (auto continuation = std::exchange(slot.deadline_continuation_, {})) {
+            if (auto continuation = std::exchange(slot_ref.deadline_continuation_, {})) {
                 (void)worker_.defer_resume(continuation);
             }
         } else {
-            // The wait handlers borrow the wrapper and the driver connection.
-            // Cancellation wakes the waiting coroutine, which completes the
-            // close once its operation unwinds.
-            slot.wait_socket_.cancel();
+            slot_ref.wait_socket_.cancel();
         }
         return;
     }
 
-    // An idle stream has no driver call borrowing its result. Retire it before
-    // closing the session, including on shutdown; an active stream unwinds
-    // through fail_stream instead.
-    if (!slot.lease_busy_ && slot.stream_result_ != nullptr) {
-        driver_type::discard_stream(std::exchange(slot.stream_result_, nullptr));
+    if (!slot_ref.lease_busy_ && slot_ref.stream_result_ != nullptr) {
+        driver_type::discard_stream(std::exchange(slot_ref.stream_result_, nullptr));
     }
     (void)leases_.clear_deadline(index);
-    slot.deadline_continuation_ = {};
-    // Closing the duplicate first leaves the driver's handle as the last
-    // reference, so the driver's close still ends the connection.
-    slot.wait_socket_.close();
-    if (slot.connection_ != nullptr) {
-        driver_type::close_connection(*slot.connection_);
-        slot.connection_ = nullptr;
+    slot_ref.deadline_continuation_ = {};
+    slot_ref.wait_socket_.close();
+    if (slot_ref.connection_ != nullptr) {
+        driver_type::close_connection(*slot_ref.connection_);
+        slot_ref.connection_ = nullptr;
     }
-    slot.connected_ = false;
-    slot.close_requested_ = false;
+    slot_ref.connected_ = false;
+    slot_ref.close_requested_ = false;
 }
 
 template <typename driver_type>
 task<void> db_pool<driver_type>::connect_slot(std::size_t index, const operation_deadline& timeout) {
     if (!config_.reconnect_ && !slot(index).connected_ && !leases_.closing()) {
-        throw db_error(backend_error_code::io_error, driver_type::driver, std::string(driver_type::name).append(" session ended, and this pool does not reconnect"));
+        throw db_error(backend_error_code::io_error, driver_type::driver, std::string(driver_type::name).append(" session ended, and this pool does not reconnect"),
+            db_error_info{.kind_ = db_error_kind::connection_lost});
     }
     return open_slot(index, timeout);
 }
@@ -482,47 +560,45 @@ task<void> db_pool<driver_type>::open_slot(std::size_t index, const operation_de
     if (leases_.closing()) {
         throw closing_error();
     }
-    auto& slot = *slots_[index];
-    if (slot.connected_) {
+    auto& slot_ref = *slots_[index];
+    if (slot_ref.connected_) {
         co_return;
     }
     leases_.throw_if_aborted(index);
     const operation_deadline deadline_value = timeout.constrained_by(config_.connect_timeout_);
-    slot.startup_stop_.emplace();
+    slot_ref.startup_stop_.emplace();
     try {
+        co_await ensure_tls_prepared(index, deadline_value);
+        require_connecting(index, deadline_value);
         co_await driver_type::connect(*this, index, deadline_value);
         leases_.throw_if_aborted(index);
         if (deadline_value.expired()) {
             throw timed_out();
         }
-        slot.connected_ = true;
+        slot_ref.connected_ = true;
     } catch (...) {
         close_slot(index);
         throw;
     }
 }
 
-// Resolving runs under the operation deadline with the slot's resolve deadline
-// armed around it. A system query already running cannot be interrupted, but
-// cancellation retires this slot's waiter immediately and discards its late
-// result. The deadline is checked once before arming and once after resuming,
-// because the timer may have fired while this coroutine was suspended.
 template <typename driver_type>
 task<db_resolved_addresses_type> db_pool<driver_type>::resolve_host(std::size_t index, const operation_deadline& deadline_value) {
     const auto resolve_timed_out = [] {
-        return db_error(backend_error_code::timeout, driver_type::driver, std::string(driver_type::name).append(" host resolve timed out"));
+        return db_error(backend_error_code::timeout, driver_type::driver, std::string(driver_type::name).append(" host resolve timed out"),
+            db_error_info{.kind_ = db_error_kind::statement_timeout});
     };
 
     leases_.throw_if_aborted(index);
     if (!leases_.arm_deadline(index, deadline_value.deadline(), db_deadline_kind::resolve)) {
         throw resolve_timed_out();
     }
-    auto& slot = *slots_[index];
+    auto& slot_ref = *slots_[index];
     try {
-        db_slot_active_wait_guard active_resolve(slot);
+        db_slot_active_wait_guard active_resolve(slot_ref);
         dns_resolve_result completion;
         {
-            auto pending = slot.resolver_.resolve(config_.host_, config_.port_, deadline_value);
+            auto pending = slot_ref.resolver_.resolve(config_.host_, port_number(config_.port_), deadline_value);
             if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
                 completion = std::move(*immediate);
             } else {
@@ -532,14 +608,15 @@ task<db_resolved_addresses_type> db_pool<driver_type>::resolve_host(std::size_t 
         const auto resolve_error = completion.error_;
         const bool deadline_expired = leases_.clear_deadline(index) || deadline_value.expired();
         leases_.throw_if_aborted(index);
-        if (slot.close_requested_) {
+        if (slot_ref.close_requested_) {
             throw closing_error();
         }
         if (deadline_expired) {
             throw resolve_timed_out();
         }
         if (resolve_error) {
-            throw db_error(backend_error_code::connect_failed, driver_type::driver, std::string("resolving ").append(driver_type::name).append(" host failed: ").append(error_code_text(resolve_error)), resolve_error.value());
+            throw db_error(backend_error_code::connect_failed, driver_type::driver, std::string("resolving ").append(driver_type::name).append(" host failed: ").append(error_code_text(resolve_error)),
+                db_error_info{.kind_ = db_error_kind::connection_lost, .vendor_code_ = resolve_error.value()});
         }
         co_return collect_db_resolved_addresses(completion, driver_type::driver);
     } catch (...) {
@@ -569,19 +646,20 @@ template <typename driver_type>
 bool db_pool<driver_type>::slot_wait::await_ready() {
     auto& leases = pool_.leases_;
     leases.throw_if_aborted(index_);
-    auto& slot = *pool_.slots_[index_];
+    auto& slot_ref = *pool_.slots_[index_];
     if (kind_ == db_deadline_kind::socket) {
-        if (const auto error = slot.wait_socket_.attach(native_); error) {
-            throw db_error(backend_error_code::io_error, driver_type::driver, std::string("registering ").append(driver_type::name).append(" connection socket: ").append(error_code_text(error)), error.value());
+        if (const auto error = slot_ref.wait_socket_.attach(native_); error) {
+            throw db_error(backend_error_code::io_error, driver_type::driver, std::string("registering ").append(driver_type::name).append(" connection socket: ").append(error_code_text(error)),
+                db_error_info{.kind_ = db_error_kind::connection_lost, .vendor_code_ = error.value()});
         }
     }
     if (!leases.arm_deadline(index_, wait_deadline_, kind_)) {
         return true;
     }
-    if (slot.wait_active_) {
+    if (slot_ref.wait_active_) {
         std::terminate();
     }
-    slot.wait_active_ = true;
+    slot_ref.wait_active_ = true;
     borrowed_ = true;
     return kind_ == db_deadline_kind::sleep && leases.poll_deadline(index_);
 }
@@ -598,7 +676,7 @@ bool db_pool<driver_type>::slot_wait::await_suspend(std::coroutine_handle<> cont
 template <typename driver_type>
 db_socket_wait_result db_pool<driver_type>::slot_wait::await_resume() {
     auto& leases = pool_.leases_;
-    auto& slot = *pool_.slots_[index_];
+    auto& slot_ref = *pool_.slots_[index_];
     db_socket_wait_result result_value;
     std::exception_ptr wait_failure;
     if (borrowed_) {
@@ -609,27 +687,21 @@ db_socket_wait_result db_pool<driver_type>::slot_wait::await_resume() {
                 wait_failure = std::current_exception();
             }
         }
-        slot.wait_active_ = false;
+        slot_ref.wait_active_ = false;
         borrowed_ = false;
     }
     if (kind_ == db_deadline_kind::sleep) {
-        slot.deadline_continuation_ = {};
+        slot_ref.deadline_continuation_ = {};
         result_value.expired_ = true;
     } else {
-        // While connecting, the driver may close this socket and open its next
-        // attempt's socket under the same handle value, which attach() could not
-        // tell apart, so the duplicate must not outlive the wait. Once connected,
-        // the driver keeps its socket until it drops it on a transport failure --
-        // after which it reports no socket at all -- and never reconnects, so the
-        // duplicate stays registered until the slot closes.
-        if (!slot.connected_) {
-            slot.wait_socket_.close();
+        if (!slot_ref.connected_) {
+            slot_ref.wait_socket_.close();
         }
         result_value.expired_ = leases.poll_deadline(index_) || (wait_deadline_.has_value() && *wait_deadline_ <= std::chrono::steady_clock::now());
     }
     (void)leases.clear_deadline(index_);
     leases.throw_if_aborted(index_);
-    if (slot.close_requested_) {
+    if (slot_ref.close_requested_) {
         throw pool_.closing_error();
     }
     if (operation_deadline_.expired()) {
@@ -641,32 +713,72 @@ db_socket_wait_result db_pool<driver_type>::slot_wait::await_resume() {
     return result_value;
 }
 
-// A failed transaction gives its slot back. When the connection is still
-// usable the open transaction is rolled back first so the next caller does
-// not inherit it; a rollback that fails closes the connection, which ends the
-// transaction as well. The original failure is what the caller sees.
-// Callers must also close and release the lease if creating this task fails.
+template <typename driver_type>
+task<db_rows> db_pool<driver_type>::query(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy, request_io_metrics* io_metrics, db_statement_commit* commit) {
+    return run_pipelined<typename driver_type::pipeline_io_type, db_rows>(*this, std::move(sql), std::move(params), std::move(options), resolve_statement_policy(policy), io_metrics, commit);
+}
+
+template <typename driver_type>
+task<db_exec_result> db_pool<driver_type>::execute(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy, request_io_metrics* io_metrics, db_statement_commit* commit) {
+    return run_pipelined<typename driver_type::pipeline_io_type, db_exec_result>(*this, std::move(sql), std::move(params), std::move(options), resolve_statement_policy(policy), io_metrics, commit);
+}
+
+template <typename driver_type>
+task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline(db_pipeline_batch& batch, operation_options options, request_io_metrics* io_metrics) {
+    if (batch.commands_.empty()) {
+        co_return std::vector<db_pipeline_result>{};
+    }
+    scoped_request_io_timer timer(io_metrics, "db");
+    const operation_deadline timeout(options.timeout_);
+    const auto index = co_await lease_acquire(*this, timeout, options.stop_token_);
+    typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
+    std::exception_ptr failure;
+    try {
+        leases_.throw_if_aborted(index);
+        if (!slot(index).connected_) {
+            co_await connect_slot(index, timeout);
+        }
+        const auto command_timeout = timeout.constrained_by(config_.command_timeout_);
+        auto results = co_await driver_type::execute_pipeline(*this, index, batch, command_timeout);
+        observe_batch_ddl(*this, batch);
+        if (!slot(index).connected_ || !driver_type::reusable_connection(*slot(index).connection_)) {
+            close_slot(index);
+        }
+        cancellation.finish();
+        release_slot(index);
+        co_return results;
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    observe_batch_ddl(*this, batch);
+    const bool reusable = db_slot_reusable_after(failure) && slot(index).connected_ && !leases_.closing() && !slot(index).close_requested_ &&
+        driver_type::reusable_connection(*slot(index).connection_);
+    if (!reusable) {
+        close_slot(index);
+    }
+    cancellation.finish();
+    release_slot(index);
+    std::rethrow_exception(failure);
+}
+
 template <typename driver_type>
 task<void> db_pool<driver_type>::retire_failed_transaction_slot(std::size_t index, const operation_deadline& timeout, const std::exception_ptr& failure) {
-    if (slot(index).connected_ && db_slot_reusable_after(failure)) {
+    if (slot(index).connected_ && db_slot_reusable_after(failure) && !leases_.closing() && !slot(index).close_requested_) {
         try {
             leases_.throw_if_aborted(index);
-            (void)co_await driver_type::execute(*this, index, "ROLLBACK", {}, timeout.constrained_by(config_.command_timeout_));
-            co_return;
+            (void)co_await driver_type::execute(*this, index, "ROLLBACK", {}, timeout.constrained_by(config_.command_timeout_), config_.statement_policy_);
+            if (slot(index).connected_ && driver_type::reusable_connection(*slot(index).connection_)) {
+                co_return;
+            }
         } catch (...) {
         }
     }
     close_slot(index);
 }
 
-// A statement inside an open transaction runs on the slot the transaction
-// already holds, so it neither acquires nor releases one -- unless it fails:
-// a transaction without an active savepoint retires and gives the slot back,
-// whereas a recoverable command failure keeps the lease only when the server
-// still has a transaction that ROLLBACK TO SAVEPOINT can recover.
 template <typename driver_type>
-template <typename result_type>
-task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, statement_hook_type<result_type> statement) {
+template <typename result_type, bool exec_statement>
+task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, db_statement_policy policy) {
     const auto index = transaction.slot_;
     require_slot_index(index);
     transaction.on_failure_ = db_transaction_failure_action::abort_lease;
@@ -674,14 +786,50 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
     typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
     std::exception_ptr failure;
     operation_deadline command_timeout;
+    auto commit = db_statement_commit::none;
+    bool started_outside_transaction = false;
     try {
         enter_transaction_operation(index);
         command_timeout = timeout.constrained_by(config_.command_timeout_);
-        auto result_value = co_await statement(*this, index, sql, std::span<const db_value>(params), command_timeout);
+        if (transaction.pending_) {
+            transaction.pending_->collect(sql);
+            if constexpr (driver_type::driver == db_driver::mariadb) {
+                started_outside_transaction = !driver_type::transaction_open(*slot(index).connection_);
+            }
+        }
+        auto result_value = co_await [&] {
+            if constexpr (driver_type::driver == db_driver::mariadb) {
+                auto* progress = transaction.pending_ && !transaction.pending_->empty() ? &commit : nullptr;
+                if constexpr (exec_statement) {
+                    return driver_type::execute(*this, index, sql, params, command_timeout, policy, progress);
+                } else {
+                    return driver_type::query(*this, index, sql, params, command_timeout, policy, progress);
+                }
+            } else if constexpr (exec_statement) {
+                return driver_type::execute(*this, index, sql, params, command_timeout, policy);
+            } else {
+                return driver_type::query(*this, index, sql, params, command_timeout, policy);
+            }
+        }();
+        if constexpr (driver_type::driver == db_driver::mariadb) {
+            if (commit == db_statement_commit::confirmed) {
+                transaction.record_boundary();
+            }
+        }
+        if (is_ddl_sql(sql)) {
+            increment_ddl_epoch();
+        }
         leave_lease_operation(index);
         co_return result_value;
     } catch (...) {
         failure = std::current_exception();
+    }
+    if constexpr (driver_type::driver == db_driver::mariadb) {
+        if (commit == db_statement_commit::confirmed) {
+            transaction.record_boundary();
+        } else if (commit == db_statement_commit::possible && (started_outside_transaction || possible_maria_commit_on_error(sql))) {
+            transaction.record_boundary(false);
+        }
     }
     std::string().swap(sql);
     std::vector<db_value>().swap(params);
@@ -689,16 +837,12 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
         std::optional<bool> transaction_open;
         try {
             if constexpr (driver_type::driver == db_driver::mariadb) {
-                // ERR packets do not report transaction status. InnoDB can
-                // roll back the entire transaction on a deadlock or timeout.
                 if (!command_timeout.expired()) {
                     leases_.throw_if_aborted(index);
-                    const auto rows = co_await driver_type::query(*this, index, "SELECT @@in_transaction", {}, command_timeout);
+                    const auto rows = co_await driver_type::query(*this, index, "SELECT @@in_transaction", {}, command_timeout, db_statement_policy::unnamed_one_shot);
                     transaction_open = db_result_access::single_field(rows).template as<bool>();
                 }
             } else {
-                // A result shape error can follow a successful control command
-                // that ended the transaction; local savepoints then no longer exist.
                 transaction_open = driver_type::transaction_open(*slot(index).connection_);
             }
             if (transaction_open.has_value()) {
@@ -731,35 +875,139 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
 }
 
 template <typename driver_type>
-task<db_rows> db_pool<driver_type>::query(std::string sql, std::vector<db_value> params, operation_options options, request_io_metrics* io_metrics) {
-    return run_pipelined<typename driver_type::pipeline_io_type, db_rows>(*this, std::move(sql), std::move(params), std::move(options), io_metrics);
+task<db_rows> db_pool<driver_type>::query_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, std::optional<db_statement_policy> policy) {
+    return run_on_transaction_slot<db_rows, false>(transaction, std::move(sql), std::move(params), options, resolve_statement_policy(policy));
 }
 
 template <typename driver_type>
-task<db_exec_result> db_pool<driver_type>::execute(std::string sql, std::vector<db_value> params, operation_options options, request_io_metrics* io_metrics) {
-    return run_pipelined<typename driver_type::pipeline_io_type, db_exec_result>(*this, std::move(sql), std::move(params), std::move(options), io_metrics);
+task<db_exec_result> db_pool<driver_type>::execute_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, std::optional<db_statement_policy> policy) {
+    return run_on_transaction_slot<db_exec_result, true>(transaction, std::move(sql), std::move(params), options, resolve_statement_policy(policy));
 }
 
 template <typename driver_type>
-task<db_rows> db_pool<driver_type>::query_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options) {
-    return run_on_transaction_slot<db_rows>(transaction, std::move(sql), std::move(params), options, &driver_type::query);
+task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline_on_transaction_slot(db_transaction_statement& transaction, db_pipeline_batch& batch, const operation_options& options) {
+    if (batch.commands_.empty()) {
+        co_return std::vector<db_pipeline_result>{};
+    }
+    const auto index = transaction.slot_;
+    require_slot_index(index);
+    transaction.on_failure_ = db_transaction_failure_action::abort_lease;
+    const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
+    typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
+    std::exception_ptr failure;
+    operation_deadline command_timeout;
+    bool started_outside_transaction = false;
+    batch.track_cache_writes_ = transaction.pending_ != nullptr;
+    auto record_writes = [&](bool failed) {
+        if (!transaction.pending_) {
+            return;
+        }
+        if (const auto& pg = batch.postgresql_) {
+            if (pg->first_boundary_ == db_postgresql_batch::boundary::committed) {
+                transaction.record_boundary();
+            } else if (pg->first_boundary_ == db_postgresql_batch::boundary::discarded) {
+                *transaction.pending_ = {};
+            }
+            for (const auto& range : pg->committed_) {
+                for (const auto& cmd : batch.commands_.subspan(range.begin_, range.end_ - range.begin_)) {
+                    transaction.committed_.collect(cmd.sql_);
+                }
+            }
+            const auto collect = [&](std::size_t begin, std::size_t end) {
+                for (const auto& cmd : batch.commands_.subspan(begin, end - begin)) {
+                    transaction.pending_->collect(cmd.sql_);
+                }
+            };
+            collect(pg->pending_begin_, pg->pending_commit_end_);
+            if (pg->pending_commit_ != db_statement_commit::none) {
+                transaction.record_boundary(pg->pending_commit_ == db_statement_commit::confirmed);
+            }
+            collect(pg->pending_commit_end_, (std::max)(pg->pending_commit_end_, batch.possibly_applied_));
+            return;
+        }
+        const auto affected = batch.affected();
+        for (const auto& cmd : affected.first(batch.committed_prefix_)) {
+            transaction.pending_->collect(cmd.sql_);
+        }
+        if (batch.committed_prefix_ != 0) {
+            transaction.record_boundary();
+        }
+        bool ambiguous = started_outside_transaction || batch.committed_prefix_ != 0;
+        const auto remaining = affected.subspan(batch.committed_prefix_);
+        for (const auto& cmd : remaining) {
+            transaction.pending_->collect(cmd.sql_);
+            if constexpr (driver_type::driver == db_driver::mariadb) {
+                ambiguous |= failed && possible_maria_commit_on_error(cmd.sql_);
+            }
+        }
+        if (failed && ambiguous && !remaining.empty()) {
+            transaction.record_boundary(false);
+        }
+    };
+    try {
+        enter_transaction_operation(index);
+        command_timeout = timeout.constrained_by(config_.command_timeout_);
+        if constexpr (driver_type::driver == db_driver::mariadb) {
+            started_outside_transaction = transaction.pending_ && !driver_type::transaction_open(*slot(index).connection_);
+        }
+        auto results = co_await driver_type::execute_pipeline(*this, index, batch, command_timeout);
+        observe_batch_ddl(*this, batch);
+        leave_lease_operation(index);
+        record_writes(false);
+        co_return results;
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    observe_batch_ddl(*this, batch);
+    record_writes(true);
+    if (transaction.recovery_ == db_transaction_recovery::recover_at_savepoint && slot(index).connected_ && db_slot_reusable_after(failure) && !leases_.closing() && !slot(index).close_requested_) {
+        std::optional<bool> transaction_open;
+        try {
+            if constexpr (driver_type::driver == db_driver::mariadb) {
+                if (!command_timeout.expired()) {
+                    leases_.throw_if_aborted(index);
+                    const auto rows = co_await driver_type::query(*this, index, "SELECT @@in_transaction", {}, command_timeout, db_statement_policy::unnamed_one_shot);
+                    transaction_open = db_result_access::single_field(rows).template as<bool>();
+                }
+            } else {
+                transaction_open = driver_type::transaction_open(*slot(index).connection_);
+            }
+            if (transaction_open.has_value()) {
+                leave_lease_operation(index);
+            }
+        } catch (...) {
+            if (transaction_open.has_value()) {
+                failure = std::current_exception();
+            }
+            transaction_open.reset();
+        }
+        if (transaction_open.value_or(false)) {
+            transaction.on_failure_ = db_transaction_failure_action::retain_lease;
+            std::rethrow_exception(failure);
+        }
+        if (!transaction_open.has_value()) {
+            close_slot(index);
+        }
+    } else {
+        try {
+            co_await retire_failed_transaction_slot(index, timeout, failure);
+        } catch (...) {
+            close_slot(index);
+        }
+    }
+    cancellation.finish();
+    release_slot(index);
+    transaction.on_failure_ = db_transaction_failure_action::lease_returned;
+    std::rethrow_exception(failure);
 }
 
 template <typename driver_type>
-task<db_exec_result> db_pool<driver_type>::execute_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options) {
-    return run_on_transaction_slot<db_exec_result>(transaction, std::move(sql), std::move(params), options, &driver_type::execute);
-}
-
-// Starting a transaction transfers the acquired lease to the transaction
-// object; any failure before that closes the connection and gives it back.
-// The lease deadline starts once the lease is held, so it bounds connecting
-// and BEGIN but not the wait for a free connection.
-template <typename driver_type>
-task<db_transaction> db_pool<driver_type>::begin_transaction(operation_options operation_options_value, db_transaction_options transaction_options) {
+task<db_transaction> db_pool<driver_type>::begin_transaction(operation_options operation_options_value, db_transaction_options transaction_options, db_query_cache_state* cache, db_statement_policy statement_policy) {
     const auto plan = make_db_transaction_start_plan(driver_type::driver, transaction_options);
     const operation_deadline timeout(operation_options_value.timeout_);
     const auto index = co_await lease_acquire(*this, timeout, operation_options_value.stop_token_);
     typename leases_type::cancellation_guard cancellation(leases_, index, operation_options_value.stop_token_);
+    std::exception_ptr failure;
     try {
         start_lease(index);
         const auto start_timeout = lease_operation_timeout(index, timeout);
@@ -769,39 +1017,35 @@ task<db_transaction> db_pool<driver_type>::begin_transaction(operation_options o
         }
         const auto command_timeout = start_timeout.constrained_by(config_.command_timeout_);
         if (!plan.configure_.empty()) {
-            (void)co_await driver_type::execute(*this, index, plan.configure_, {}, command_timeout);
+            (void)co_await driver_type::execute(*this, index, plan.configure_, {}, command_timeout, config_.statement_policy_);
         }
-        (void)co_await driver_type::execute(*this, index, plan.begin_, {}, command_timeout);
+        (void)co_await driver_type::execute(*this, index, plan.begin_, {}, command_timeout, config_.statement_policy_);
         leave_lease_operation(index);
-        co_return db_transaction(db_pool_ref_type{this}, index, std::move(operation_options_value));
+        co_return db_transaction(db_pool_ref_type{this}, index, std::move(operation_options_value), cache, statement_policy);
     } catch (...) {
-        close_slot(index);
-        cancellation.finish();
-        release_slot(index);
-        throw;
+        failure = std::current_exception();
     }
+    close_slot(index);
+    cancellation.finish();
+    release_slot(index);
+    std::rethrow_exception(failure);
 }
 
-// Ending a transaction runs the control statement on the slot the transaction
-// holds and releases that slot exactly once. A COMMIT the server rejected has
-// rolled the transaction back on a connection that is still usable; it is
-// retired like a failed statement so the slot is clean for the next caller.
-// After the lease deadline passed, nothing is sent: the connection is (or is
-// now) closed, which already ended the transaction on the server.
 template <typename driver_type>
 template <bool commit>
 task<void> db_pool<driver_type>::finish_transaction(std::size_t index, const operation_options& options) {
     require_slot_index(index);
     const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
-    typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
+    std::optional<typename leases_type::cancellation_guard> cancellation;
     std::exception_ptr failure;
     try {
+        cancellation.emplace(leases_, index, options.stop_token_);
         enter_transaction_operation(index);
         const auto command_timeout = timeout.constrained_by(config_.command_timeout_);
         if constexpr (commit && driver_type::driver == db_driver::postgresql) {
             (void)co_await driver_type::commit(*this, index, command_timeout);
         } else {
-            (void)co_await driver_type::execute(*this, index, commit ? "COMMIT" : "ROLLBACK", {}, command_timeout);
+            (void)co_await driver_type::execute(*this, index, commit ? "COMMIT" : "ROLLBACK", {}, command_timeout, config_.statement_policy_);
         }
     } catch (...) {
         failure = std::current_exception();
@@ -813,7 +1057,9 @@ task<void> db_pool<driver_type>::finish_transaction(std::size_t index, const ope
             close_slot(index);
         }
     }
-    cancellation.finish();
+    if (cancellation) {
+        cancellation->finish();
+    }
     release_slot(index);
     if (failure != nullptr) {
         std::rethrow_exception(failure);
@@ -821,20 +1067,61 @@ task<void> db_pool<driver_type>::finish_transaction(std::size_t index, const ope
 }
 
 template <typename driver_type>
-task<void> db_pool<driver_type>::commit_transaction(std::size_t slot, const operation_options& options) {
-    return finish_transaction<true>(slot, options);
+task<void> db_pool<driver_type>::commit_transaction(std::size_t slot_index, const operation_options& options) {
+    return finish_transaction<true>(slot_index, options);
 }
 
 template <typename driver_type>
-task<void> db_pool<driver_type>::rollback_transaction(std::size_t slot, const operation_options& options) {
-    return finish_transaction<false>(slot, options);
+task<void> db_pool<driver_type>::rollback_transaction(std::size_t slot_index, const operation_options& options) {
+    return finish_transaction<false>(slot_index, options);
 }
 
 template <typename driver_type>
-void db_pool<driver_type>::abort_transaction(std::size_t slot) noexcept {
-    require_slot_index(slot);
-    close_slot(slot);
-    release_slot(slot);
+task<void> db_pool<driver_type>::rollback_cleanup_task(std::size_t index) {
+    bool handed_off = false;
+    try {
+        if (leases_.closing() || shutdown_stop_.stop_requested() || maintenance_scope_.stop_requested() || !slot(index).connected_ || slot(index).close_requested_) {
+            close_slot(index);
+            release_slot(index);
+            co_return;
+        }
+        operation_options cleanup_options;
+        cleanup_options.stop_token_ = shutdown_stop_.token();
+        auto cleanup = finish_transaction<false>(index, cleanup_options);
+        handed_off = true;
+        co_await std::move(cleanup);
+    } catch (...) {
+        if (!handed_off) {
+            close_slot(index);
+            release_slot(index);
+        }
+    }
+}
+
+template <typename driver_type>
+void db_pool<driver_type>::schedule_transaction_rollback(std::size_t slot_index) noexcept {
+    require_slot_index(slot_index);
+    auto& slot_ref = slot(slot_index);
+    if (leases_.closing() || joined_ || shutdown_stop_.stop_requested() || maintenance_scope_.stop_requested() ||
+        !slot_ref.connected_ || slot_ref.close_requested_ || slot_ref.lease_busy_ || slot_ref.lease_timeout_.expired() ||
+        leases_.aborted(slot_index) || !driver_type::can_rollback_on_drop(*slot_ref.connection_)) {
+        abort_transaction(slot_index);
+        return;
+    }
+    slot_ref.lease_timer_.cancel();
+    slot_ref.lease_busy_ = true;
+    try {
+        maintenance_scope_.spawn(rollback_cleanup_task(slot_index));
+    } catch (...) {
+        abort_transaction(slot_index);
+    }
+}
+
+template <typename driver_type>
+void db_pool<driver_type>::abort_transaction(std::size_t slot_index) noexcept {
+    require_slot_index(slot_index);
+    close_slot(slot_index);
+    release_slot(slot_index);
 }
 
 template <typename driver_type>
@@ -855,15 +1142,12 @@ void db_pool<driver_type>::fail_stream(std::size_t index, typename leases_type::
     release_slot(index);
 }
 
-// An unbuffered statement holds its slot until the stream result ends. A
-// statement without a row set is refused after the driver has read its
-// status, so its slot is clean and goes back without closing. The lease
-// deadline starts once the lease is held.
 template <typename driver_type>
-task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector<db_value> params, operation_options options) {
+task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy) {
     const operation_deadline timeout(options.timeout_);
     const auto index = co_await lease_acquire(*this, timeout, options.stop_token_);
     typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
+    std::exception_ptr failure;
     bool released = false;
     try {
         leases_.throw_if_aborted(index);
@@ -872,7 +1156,7 @@ task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector
         if (!slot(index).connected_) {
             co_await connect_slot(index, start_timeout);
         }
-        auto start = co_await driver_type::start_stream(*this, index, sql, std::span<const db_value>(params), start_timeout.constrained_by(config_.command_timeout_));
+        auto start = co_await driver_type::start_stream(*this, index, sql, std::span<const db_value>(params), start_timeout.constrained_by(config_.command_timeout_), resolve_statement_policy(policy));
         if (!start.returns_rows_) {
             released = true;
             cancellation.finish();
@@ -883,47 +1167,57 @@ task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector
         leave_lease_operation(index);
         co_return db_stream_result(db_pool_ref_type{this}, index, std::move(start.column_names_), std::move(options));
     } catch (...) {
-        if (!released) {
-            fail_stream(index, cancellation);
+        if (released) {
+            throw;
         }
-        throw;
+        failure = std::current_exception();
     }
+    std::string().swap(sql);
+    std::vector<db_value>().swap(params);
+    if (!db_slot_reusable_after(failure)) {
+        driver_type::discard_stream(std::exchange(slot(index).stream_result_, nullptr));
+        close_slot(index);
+    }
+    fail_stream(index, cancellation, db_slot_reusable_after(failure) ? stream_retirement::drained_server_error : stream_retirement::close_connection);
+    std::rethrow_exception(failure);
 }
 
-// Each read runs under its own deadline, like any statement, bounded by the
-// stream's lease deadline. The slot goes back exactly once: when the rows run
-// out, or after a failure, which closes the connection with whatever it was
-// still reading.
 template <typename driver_type>
-task<std::optional<db_row>> db_pool<driver_type>::read_stream_row(std::size_t index, std::vector<db_field>& fields, std::vector<std::string>& column_names, const operation_options& options) {
+task<std::optional<db_row>> db_pool<driver_type>::read_stream_row(std::size_t index, db_rows_storage& row_storage, const operation_options& options) {
     require_slot_index(index);
     const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
     typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
     std::optional<db_stream_step> step;
+    std::exception_ptr failure;
+    stream_retirement retirement = stream_retirement::close_connection;
     try {
         enter_lease_operation(index);
-        step.emplace(co_await driver_type::read_stream_row(*this, index, slot(index).stream_result_, fields, column_names, timeout.constrained_by(config_.command_timeout_)));
-        if (std::holds_alternative<db_row>(*step)) {
+        step.emplace(co_await driver_type::read_stream_row(*this, index, slot(index).stream_result_, row_storage, timeout.constrained_by(config_.command_timeout_)));
+        if (*step == db_stream_step::row) {
             leave_lease_operation(index);
         }
     } catch (const db_error& error) {
-        // PostgreSQL reports command_failed here only after consuming Sync
-        // and exiting pipeline mode. An uncertain protocol state still closes.
-        const auto retirement = driver_type::driver == db_driver::postgresql && error.code() == backend_error_code::command_failed
+        retirement = driver_type::driver == db_driver::postgresql && error.code() == backend_error_code::command_failed
             ? stream_retirement::drained_server_error
             : stream_retirement::close_connection;
-        fail_stream(index, cancellation, retirement);
-        throw;
+        failure = std::current_exception();
     } catch (...) {
-        fail_stream(index, cancellation);
-        throw;
+        failure = std::current_exception();
     }
-    if (auto* row = std::get_if<db_row>(&*step)) {
-        co_return std::move(*row);
+    if (failure != nullptr) {
+        if (retirement == stream_retirement::close_connection) {
+            driver_type::discard_stream(std::exchange(slot(index).stream_result_, nullptr));
+            close_slot(index);
+        }
+        fail_stream(index, cancellation, retirement);
+        std::rethrow_exception(failure);
+    }
+    if (*step == db_stream_step::row) {
+        co_return db_result_access::stream_row(row_storage);
     }
     cancellation.finish();
     release_slot(index);
-    if (std::get<db_stream_end>(*step) == db_stream_end::no_row_set) {
+    if (*step == db_stream_step::no_row_set) {
         throw std::invalid_argument("query_stream() requires row-producing SQL");
     }
     co_return std::nullopt;
@@ -934,6 +1228,7 @@ task<void> db_pool<driver_type>::close_stream(std::size_t index, const operation
     require_slot_index(index);
     const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
     typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
+    std::exception_ptr failure;
     try {
         enter_lease_operation(index);
         if constexpr (driver_type::driver == db_driver::postgresql) {
@@ -942,8 +1237,13 @@ task<void> db_pool<driver_type>::close_stream(std::size_t index, const operation
             co_await driver_type::close_stream(*this, index, slot(index).stream_result_, timeout.constrained_by(config_.command_timeout_));
         }
     } catch (...) {
+        failure = std::current_exception();
+    }
+    if (failure != nullptr) {
+        driver_type::discard_stream(std::exchange(slot(index).stream_result_, nullptr));
+        close_slot(index);
         fail_stream(index, cancellation);
-        throw;
+        std::rethrow_exception(failure);
     }
     cancellation.finish();
     release_slot(index);

@@ -381,12 +381,12 @@ task<std::error_code> http1_response_output::flush() {
     co_return complete().error_;
 }
 
-http1_interim_response_sink::http1_interim_response_sink(server_byte_stream& stream, const http_request& request, http1_response_output& pending, connection_scanner::entry& scanner_entry) :
+http1_interim_response_sink::http1_interim_response_sink(server_byte_stream& stream, const http_request& request, http1_response_output& pending, connection_scanner::entry& scanner_entry, const worker_ref& worker) :
     stream_(stream),
     request_(request),
     pending_(pending),
     scanner_entry_(scanner_entry),
-    output_(this, write) {}
+    output_(this, write, worker) {}
 
 task<void> http1_interim_response_sink::write(void* raw, const http_interim_response_head& response) {
     auto& self = *static_cast<http1_interim_response_sink*>(raw);
@@ -431,7 +431,7 @@ task<void> http1_interim_response_sink::write(void* raw, const http_interim_resp
     }
 }
 
-response_stream_sink::response_stream_sink(server_byte_stream& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, lazy_buffered_body& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined) noexcept :
+response_stream_sink::response_stream_sink(server_byte_stream& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, stream_body_reader& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined) noexcept :
     stream_(stream),
     head_(head),
     trailers_(),
@@ -445,7 +445,7 @@ response_stream_sink::response_stream_sink(server_byte_stream& stream, worker_co
     compression_(codecs, response_coding, compression),
     request_stop_(request_stop),
     request_pipelined_(request_pipelined) {
-    request_body_.reader().observe_completion(this, &arm_peer_monitor_on_body_completion);
+    request_body_.observe_completion(this, &arm_peer_monitor_on_body_completion);
 }
 
 void response_stream_sink::arm_peer_monitor() {
@@ -463,7 +463,7 @@ void response_stream_sink::arm_peer_monitor() {
 
 void response_stream_sink::retire_peer_monitor() noexcept {
     peer_monitor_retired_ = true;
-    request_body_.reader().observe_completion(nullptr, nullptr);
+    request_body_.observe_completion(nullptr, nullptr);
     if (peer_monitor_) {
         peer_monitor_->cancel();
     }
@@ -736,8 +736,8 @@ task<void> response_stream_sink::end(std::vector<http_header> trailers) {
 
 task<http1_session_request_completion> dispatch_http_response_stream_route(http1_route_dispatch d, http_response_head_buffer& response_head, std::size_t head_bytes, const resolved_route& resolved, std::string_view request_bytes, protocol_byte_limit body_limit_value) {
     const auto body_and_pipeline = http_body_and_pipeline(head_bytes, request_bytes);
-    http_lazy_buffered_body_route_state body_state;
-    const auto body_setup_failure = try_prepare_http_lazy_buffered_body_route(body_state, d, body_limit_value, body_and_pipeline);
+    http1_request_body_route_state body_state;
+    const auto body_setup_failure = try_prepare_http1_request_body_route(body_state, d, body_limit_value, body_and_pipeline);
     if (body_setup_failure != nullptr) {
         co_return co_await complete_failed_http_route(d.scanner_entry_, body_setup_failure, d.parsed_, d.routes_, d.base_route_services_, d.response_);
     }
@@ -747,23 +747,15 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
     // without I/O.
     const auto unread_body_consumption = buffered_request_body_bytes(d.parsed_.body_plan(), body_and_pipeline, body_limit_value) ? http1_request_body_consumption::complete : http1_request_body_consumption::incomplete;
     const auto stream_plan = plan_http1_response_stream(d.parsed_, close_policy, unread_body_consumption);
-    const auto& route = resolved.route();
-    const auto& endpoint = *route.endpoint().response_stream();
-    body_reader stream_body_facade = make_body_reader_facade(body_state.body_->loader().reader());
-    if (endpoint.request_body_mode() == request_body_mode::stream) {
-        d.base_route_services_.bind_streaming_request_body(stream_body_facade);
-        d.base_route_services_.bind_request_trailers(body_state.body().trailers());
-    } else {
-        d.base_route_services_ = body_state.with_loader(d.base_route_services_);
-    }
+    d.base_route_services_ = body_state.with_body(d.base_route_services_);
     // The client closing the connection while the handler waits, or a failed
     // write, stops the request: context::stop_token() combines it with the
     // worker's stop, so every framework wait of the handler observes it.
     stop_source peer_stop;
-    const stop_group request_stop{d.base_route_services_.get_stop_token(), peer_stop.token()};
+    const stop_group request_stop{d.base_route_services_.stop_token(), peer_stop.token()};
     const auto request_stop_token = request_stop.token();
     d.base_route_services_.bind_stop_token(request_stop_token);
-    response_stream_sink response_sink(d.stream_, *d.options_.codecs_, response_head, d.scanner_entry_, d.base_route_services_.worker(), d.cors_, stream_plan, plan_http1_response_stream(d.parsed_, close_policy, http1_request_body_consumption::complete), body_state.body(), d.response_coding_, d.options_.compression_ ? &*d.options_.compression_ : nullptr, peer_stop, d.request_pipelined_);
+    response_stream_sink response_sink(d.stream_, *d.options_.codecs_, response_head, d.scanner_entry_, d.base_route_services_.worker(), d.cors_, stream_plan, plan_http1_response_stream(d.parsed_, close_policy, http1_request_body_consumption::complete), body_state.reader(), d.response_coding_, d.options_.compression_ ? &*d.options_.compression_ : nullptr, peer_stop, d.request_pipelined_);
 
     // The handler stays in the session's idle deadman phase; the sink times
     // its own writes.
@@ -839,7 +831,7 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
         d.scanner_entry_.touch();
         co_return close_with_framework_response(d.response_, stream_plan.request_connection_plan());
     }
-    auto& body_reader_value = body_state.body().reader();
+    auto& body_reader_value = body_state.reader();
     body_reader_value.consume_buffered_body();
     if (auto* route_response = result_value.route_response()) {
         d.response_ = std::move(*route_response).take_response();

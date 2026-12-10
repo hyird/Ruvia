@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -17,6 +19,7 @@
 #include "db_config_storage.h"
 #include "db_slot_socket.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
@@ -107,6 +110,12 @@ struct db_pipeline_outcome final {
     bool retry_{false};
 };
 
+enum class db_statement_commit : std::uint8_t {
+    none,
+    possible,
+    confirmed,
+};
+
 // One pipelined statement. It lives in its caller's coroutine frame; the
 // group refers to it only while it is a member, through records that forget
 // it when it leaves. Construction binds its stop token and makes it findable
@@ -118,7 +127,7 @@ class db_pipeline_member final {
 public:
     using state_type = db_pipeline_state<io_type>;
 
-    db_pipeline_member(state_type& state, db_rows* rows, const stop_token& stop_token_value);
+    db_pipeline_member(state_type& state, db_rows* rows, const stop_token& stop_token_value, db_statement_commit* commit);
     ~db_pipeline_member();
 
     db_pipeline_member(const db_pipeline_member&) = delete;
@@ -154,6 +163,8 @@ public:
     db_rows* rows_;
     // The caller's options outlive the statement's frame.
     const stop_token& stop_token_;
+    // Optional progress borrowed from the awaiting cache operation while this member is live.
+    db_statement_commit* commit_;
     std::uint64_t affected_rows_{0};
     std::optional<std::uint64_t> insert_id_{};
     std::exception_ptr failure_{};
@@ -265,9 +276,10 @@ public:
     // worker_cancellation_target hook.
     void cancel_operation_by_id(std::uint64_t cancellation_id) noexcept;
 
-    [[nodiscard]] const std::shared_ptr<cancellation_target_type>& cancellation_target() const noexcept {
+    [[nodiscard]] const std::shared_ptr<cancellation_target_type>& cancellation_target() const& noexcept RUVIA_LIFETIMEBOUND {
         return cancellation_target_;
     }
+    const std::shared_ptr<cancellation_target_type>& cancellation_target() const&& = delete;
 
     // The statement's way through a group, in order. admit() places it, or
     // parks it to be woken with the event admitted() checks. A statement that
@@ -356,7 +368,7 @@ private:
 // statements through it (run_pipelined).
 //
 // The io_type hooks, all static, each on a connected, leased slot of a group:
-//   statement_type prepare(std::string_view sql, std::span<const db_value>)
+//   statement_type prepare(std::string_view sql, std::span<const db_value>, db_statement_policy)
 //       Validates and prepares what queue() needs, before admission.
 //   void open(state_type&, std::size_t slot)
 //       Readies a connection for a new group; a failure closes it.
@@ -387,11 +399,84 @@ namespace ruvia::detail {
     return has_db_socket_readiness(wanted, db_socket_readiness::write) ? config.write_timeout_ : config.read_timeout_;
 }
 
+[[nodiscard]] inline bool ascii_iequals_token(std::string_view lhs, std::string_view rhs) noexcept {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        const auto a = static_cast<unsigned char>(lhs[i]);
+        const auto b = static_cast<unsigned char>(rhs[i]);
+        if (std::tolower(a) != std::tolower(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline std::string_view leading_sql_keyword(std::string_view sql) noexcept {
+    std::size_t pos = 0;
+    while (pos < sql.size()) {
+        while (pos < sql.size() && std::isspace(static_cast<unsigned char>(sql[pos])) != 0) {
+            ++pos;
+        }
+        if (pos == sql.size()) {
+            break;
+        }
+        if (pos + 1 < sql.size() && sql[pos] == '-' && sql[pos + 1] == '-') {
+            pos += 2;
+            while (pos < sql.size() && sql[pos] != '\n') {
+                ++pos;
+            }
+            continue;
+        }
+        if (sql[pos] == '#') {
+            ++pos;
+            while (pos < sql.size() && sql[pos] != '\n') {
+                ++pos;
+            }
+            continue;
+        }
+        if (pos + 1 < sql.size() && sql[pos] == '/' && sql[pos + 1] == '*') {
+            std::size_t depth = 1;
+            pos += 2;
+            while (pos + 1 < sql.size() && depth > 0) {
+                if (sql[pos] == '/' && sql[pos + 1] == '*') {
+                    ++depth;
+                    pos += 2;
+                } else if (sql[pos] == '*' && sql[pos + 1] == '/') {
+                    --depth;
+                    pos += 2;
+                } else {
+                    ++pos;
+                }
+            }
+            if (depth != 0) {
+                pos = sql.size();
+            }
+            continue;
+        }
+        break;
+    }
+    const std::size_t start = pos;
+    while (pos < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[pos])) != 0 || sql[pos] == '_')) {
+        ++pos;
+    }
+    return sql.substr(start, pos - start);
+}
+
+// Identifies statements likely to alter server catalog / prepared statement
+// result shapes so cached prepared statements re-verify metadata via Describe.
+[[nodiscard]] inline bool is_ddl_sql(std::string_view sql) noexcept {
+    const std::string_view keyword = leading_sql_keyword(sql);
+    return ascii_iequals_token(keyword, "CREATE") || ascii_iequals_token(keyword, "ALTER") || ascii_iequals_token(keyword, "DROP") || ascii_iequals_token(keyword, "TRUNCATE") || ascii_iequals_token(keyword, "RENAME") || ascii_iequals_token(keyword, "COMMENT") || ascii_iequals_token(keyword, "GRANT") || ascii_iequals_token(keyword, "REVOKE");
+}
+
 template <typename io_type>
-db_pipeline_member<io_type>::db_pipeline_member(state_type& state, db_rows* rows, const stop_token& stop_token_value) :
+db_pipeline_member<io_type>::db_pipeline_member(state_type& state, db_rows* rows, const stop_token& stop_token_value, db_statement_commit* commit) :
     state_(state),
     rows_(rows),
     stop_token_(stop_token_value),
+    commit_(commit),
     cancellation_(state.cancellation_target(), cancellation_id_) {
     cancellation_.arm(stop_token_);
     // Linked once binding cannot fail; a stop delivered while binding is seen
@@ -449,7 +534,7 @@ template <typename io_type>
 void db_pipeline_state<io_type>::settle(member_type& member, db_pipeline_event event) noexcept {
     member.event_ = event;
     if (auto continuation = std::exchange(member.continuation_, {})) {
-        worker_.defer_resume(continuation);
+        (void)worker_.defer_resume(continuation);
     }
 }
 
@@ -1071,7 +1156,7 @@ public:
         }
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) noexcept {
             if (!wait_.has_value()) {
-                reader_.pool_.state().worker().defer_resume(continuation);
+                (void)reader_.pool_.state().worker().defer_resume(continuation);
                 return true;
             }
             return wait_->await_suspend(continuation);
@@ -1178,15 +1263,15 @@ private:
 // statement costs no coroutine frame beyond this one unless it connects. The
 // member's destructor gives back whatever it holds on every exit path.
 template <typename io_type, typename result_type>
-task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& pool, std::string sql, std::vector<db_value> params, operation_options options, request_io_metrics* io_metrics) {
+task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& pool, std::string sql, std::vector<db_value> params, operation_options options, db_statement_policy policy, request_io_metrics* io_metrics, db_statement_commit* commit) {
     using member_type = db_pipeline_member<io_type>;
     constexpr bool returns_rows = std::is_same_v<result_type, db_rows>;
     scoped_request_io_timer timer(io_metrics, "db");
     const operation_deadline timeout(options.timeout_);
-    auto statement = io_type::prepare(sql, std::span<const db_value>(params));
+    auto statement = io_type::prepare(sql, std::span<const db_value>(params), policy);
     auto& pipeline = pool.state();
     auto output = db_result_access::make_result();
-    member_type member(pipeline, returns_rows ? &output : nullptr, options.stop_token_);
+    member_type member(pipeline, returns_rows ? &output : nullptr, options.stop_token_, commit);
 
     // Waiting for admission is bounded like acquiring a lease.
     if (pipeline.admit(member, timeout.constrained_by(pool.config().acquire_timeout_)) == db_pipeline_event::none) {
@@ -1227,6 +1312,9 @@ task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& 
     if constexpr (returns_rows) {
         co_return output;
     } else {
+        if (is_ddl_sql(sql)) {
+            pool.increment_ddl_epoch();
+        }
         co_return db_result_access::make_exec_result(member.affected_rows_, member.insert_id_);
     }
 }

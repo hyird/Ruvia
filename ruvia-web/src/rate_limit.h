@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -177,27 +176,7 @@ private:
     return limiter->allow_default(rate_limit_key_for(client_address, key_buffer), rate_limit_instant(arrival));
 }
 
-// Thrown by a route rate-limit middleware. Error dispatch answers it the way a
-// driver answers the app-wide rule: rate_limit_rejection_error() through the
-// application error handler, followed by the rejection headers.
-class rate_limit_rejected final : public std::exception {
-public:
-    explicit rate_limit_rejected(rate_limit_decision rejection) noexcept :
-        rejection_(rejection) {}
-
-    [[nodiscard]] const char* what() const noexcept override {
-        return "rate limit exceeded";
-    }
-
-    [[nodiscard]] const rate_limit_decision& rejection() const noexcept {
-        return rejection_;
-    }
-
-private:
-    rate_limit_decision rejection_;
-};
-
 inline constexpr static_text rate_limit_error_code{"too_many_requests"};
-[[nodiscard]] http_error_info rate_limit_rejection_error() noexcept;
+[[nodiscard]] http_error_view rate_limit_rejection_error() noexcept;
 
 }  // namespace ruvia::detail

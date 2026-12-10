@@ -258,7 +258,7 @@ public:
     // Active while a response head is awaited (informational heads keep it
     // active); finished once the final response, tunnel or upgrade head was
     // parsed; failed after a rejected head.
-    [[nodiscard]] decoder_state state() const noexcept {
+    [[nodiscard]] codec_state state() const noexcept {
         return state_;
     }
     // Starts the response side of another prepared request.
@@ -268,7 +268,7 @@ private:
     [[nodiscard]] static detail::http1_client_request_content_phase initial_request_content_phase(const http1_client_exchange_state& state_value) noexcept;
 
     http1_client_exchange_state exchange_state_;
-    decoder_state state_{decoder_state::active};
+    codec_state state_{codec_state::active};
     detail::http1_client_request_content_phase request_content_phase_;
     bool interim_faulty_framing_{false};
     std::size_t header_scan_offset_{0};

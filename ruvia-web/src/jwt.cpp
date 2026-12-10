@@ -25,6 +25,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_header.h"
 #include "ruvia/json_codec.h"
+#include "ruvia/json_value.h"
 #include "ruvia/utf8.h"
 
 namespace ruvia {
@@ -37,11 +38,9 @@ struct jwt_payload_access final {
 
     [[nodiscard]] static bool decode_jwt_payload_claim(jwt_payload& payload_value, std::string_view key, std::string_view& value, std::uint8_t& seen_reserved_mask);
     [[nodiscard]] static std::optional<jwt_payload> decode_payload_json(std::string_view json);
-    [[nodiscard]] static jwt_result result(jwt_payload&& payload) noexcept {
-        return jwt_result(std::move(payload));
-    }
-    [[nodiscard]] static jwt_result result(jwt_error_code code) noexcept {
-        return jwt_result(code);
+    static void set_header_metadata(jwt_payload& payload_value, std::string algorithm, std::string key_id) noexcept {
+        payload_value.algorithm_ = std::move(algorithm);
+        payload_value.key_id_ = std::move(key_id);
     }
 };
 
@@ -485,7 +484,8 @@ template <typename visitor_type>
     return true;
 }
 
-void jwt_append_json_member(inline_text_buffer<512>& out, bool& first, std::string_view name, std::string_view value) {
+template <std::size_t capacity>
+void jwt_append_json_member(inline_text_buffer<capacity>& out, bool& first, std::string_view name, std::string_view value) {
     if (!first) {
         out.push_back(',');
     }
@@ -505,17 +505,50 @@ void jwt_append_json_numeric_date(inline_text_buffer<512>& out, bool& first, std
     out.append(value);
 }
 
-[[nodiscard]] std::optional<jwt_error_code> jwt_validate_jose_header(std::string_view json, std::optional<std::string_view> expected_algorithm) {
-    std::optional<std::string_view> algorithm;
-    std::string decoded_algorithm;
+struct jwt_parsed_header final {
+    std::string algorithm_;
+    std::optional<std::string> key_id_;
+};
+
+[[nodiscard]] tl::expected<jwt_parsed_header, jwt_error> jwt_parse_jose_header(std::string_view json) {
+    if (json.size() > max_jwt_header_bytes) {
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_header, "JWT JOSE header exceeds maximum size"));
+    }
+    json_parse_budget header_budget({
+        .max_array_elements_ = 32,
+        .max_representation_bytes_ = max_jwt_header_bytes,
+        .max_scanned_tokens_ = 128,
+    });
+    std::size_t field_count = 0;
+    std::optional<std::string> algorithm;
+    std::optional<std::string> key_id;
+    std::string decoded_value;
     bool unsupported_extension = false;
+    bool invalid_kid = false;
     const bool valid = visit_unique_jwt_json_object_fields(json, [&](std::string_view name, std::string_view& value) {
+        if (++field_count > 32 || !header_budget.consume_scanned_token()) {
+            return false;
+        }
         if (name == "alg") {
-            const auto parsed = parse_json_string(value, &decoded_algorithm);
+            const auto parsed = parse_json_string(value, &decoded_value);
             if (!parsed.has_value()) {
                 return false;
             }
-            algorithm = json_string_text(*parsed, decoded_algorithm);
+            algorithm.emplace(json_string_text(*parsed, decoded_value));
+            return true;
+        }
+        if (name == "kid") {
+            const auto parsed = parse_json_string(value, &decoded_value);
+            if (!parsed.has_value()) {
+                invalid_kid = true;
+                return false;
+            }
+            const auto text = json_string_text(*parsed, decoded_value);
+            if (text.empty()) {
+                invalid_kid = true;
+                return false;
+            }
+            key_id.emplace(text);
             return true;
         }
         if (name == "crit" || name == "b64") {
@@ -527,19 +560,12 @@ void jwt_append_json_numeric_date(inline_text_buffer<512>& out, bool& first, std
             unsupported_extension = true;
             return false;
         }
-        return skip_json_value(value, 1);
+        return header_budget.skip_value(value, 1);
     });
-    if (!valid || !algorithm.has_value() || unsupported_extension) {
-        return jwt_error_code::invalid_header;
+    if (!valid || !algorithm.has_value() || algorithm->empty() || unsupported_extension || invalid_kid) {
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_header, "invalid JWT JOSE header"));
     }
-    if (expected_algorithm.has_value()) {
-        if (*algorithm != *expected_algorithm) {
-            return jwt_error_code::algorithm_mismatch;
-        }
-    } else if (algorithm->empty()) {
-        return jwt_error_code::invalid_header;
-    }
-    return std::nullopt;
+    return jwt_parsed_header{std::move(*algorithm), std::move(key_id)};
 }
 
 // Views into the caller's token.
@@ -577,7 +603,7 @@ struct jwt_decoded_section final {
             heap_.resize(bound);
             target = heap_.data();
         }
-        const auto decoded_size = base64_decode(input, std::span<std::byte>(reinterpret_cast<std::byte*>(target), bound), base64_charset::url_safe, base64_padding::forbidden);
+        const auto decoded_size = base64_decode(input, std::span<std::byte>(reinterpret_cast<std::byte*>(target), bound), base64_decode_charset::url_safe, base64_decode_padding::forbidden);
         if (!decoded_size) {
             return false;
         }
@@ -602,19 +628,43 @@ struct jwt_decoded_section final {
     }
 };
 
-[[nodiscard]] hmac_digest jwt_hmac_digest(jwt_algorithm algorithm) {
+[[nodiscard]] std::optional<hmac_digest> try_hmac_digest_from_jwt(jwt_hmac_algorithm algorithm) noexcept {
     switch (algorithm) {
-        case jwt_algorithm::hs256:
+        case jwt_hmac_algorithm::hs256:
             return hmac_digest::sha256;
-        case jwt_algorithm::hs384:
+        case jwt_hmac_algorithm::hs384:
             return hmac_digest::sha384;
-        case jwt_algorithm::hs512:
+        case jwt_hmac_algorithm::hs512:
             return hmac_digest::sha512;
     }
-    throw std::invalid_argument("unsupported JWT algorithm");
+    return std::nullopt;
 }
 
-[[nodiscard]] std::string_view jwt_algorithm_name(jwt_algorithm algorithm) {
+[[nodiscard]] std::optional<jwt_algorithm> try_jwt_algorithm_from_hmac(jwt_hmac_algorithm algorithm) noexcept {
+    switch (algorithm) {
+        case jwt_hmac_algorithm::hs256:
+            return jwt_algorithm::hs256;
+        case jwt_hmac_algorithm::hs384:
+            return jwt_algorithm::hs384;
+        case jwt_hmac_algorithm::hs512:
+            return jwt_algorithm::hs512;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<jwt_algorithm> try_jwt_algorithm_from_asymmetric(asymmetric_signature_algorithm algorithm) noexcept {
+    switch (algorithm) {
+        case asymmetric_signature_algorithm::rs256:
+            return jwt_algorithm::rs256;
+        case asymmetric_signature_algorithm::es256:
+            return jwt_algorithm::es256;
+        case asymmetric_signature_algorithm::eddsa:
+            return jwt_algorithm::eddsa;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::string_view jwt_algorithm_name(jwt_algorithm algorithm) noexcept {
     switch (algorithm) {
         case jwt_algorithm::hs256:
             return "HS256";
@@ -622,12 +672,18 @@ struct jwt_decoded_section final {
             return "HS384";
         case jwt_algorithm::hs512:
             return "HS512";
+        case jwt_algorithm::rs256:
+            return "RS256";
+        case jwt_algorithm::es256:
+            return "ES256";
+        case jwt_algorithm::eddsa:
+            return "EdDSA";
     }
     return {};
 }
 
-// The base64url JOSE header sign_jwt emits: {"alg":"<name>","typ":"JWT"}.
-[[nodiscard]] std::string_view jwt_encoded_header(jwt_algorithm algorithm) {
+// The pre-encoded base64url JOSE header when `kid` is absent: {"alg":"<name>","typ":"JWT"}.
+[[nodiscard]] std::string_view jwt_default_encoded_header(jwt_algorithm algorithm) noexcept {
     switch (algorithm) {
         case jwt_algorithm::hs256:
             return "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
@@ -635,50 +691,80 @@ struct jwt_decoded_section final {
             return "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9";
         case jwt_algorithm::hs512:
             return "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9";
+        case jwt_algorithm::rs256:
+            return "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9";
+        case jwt_algorithm::es256:
+            return "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9";
+        case jwt_algorithm::eddsa:
+            return "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9";
     }
-    throw std::invalid_argument("unsupported JWT algorithm");
+    return {};
 }
 
-void validate_jwt_hmac_secret(std::size_t digest_size, std::string_view secret) {
+[[nodiscard]] std::optional<jwt_algorithm> match_default_header_algorithm(std::string_view encoded_header) noexcept {
+    for (const auto candidate : {jwt_algorithm::hs256, jwt_algorithm::hs384, jwt_algorithm::hs512, jwt_algorithm::rs256, jwt_algorithm::es256, jwt_algorithm::eddsa}) {
+        if (encoded_header == jwt_default_encoded_header(candidate)) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] tl::expected<void, jwt_error> validate_jwt_hmac_secret(std::size_t digest_size, std::string_view secret) {
     if (secret.size() > hmac_max_input_size) {
-        throw std::length_error("JWT secret is too large");
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_key, "JWT HMAC secret exceeds maximum size"));
     }
     // RFC 7518 section 3.2: the key must be at least as large as the hash output.
     if (secret.size() < digest_size) {
-        throw std::invalid_argument("JWT secret is shorter than the selected algorithm's digest");
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_key, "JWT HMAC secret is shorter than the selected algorithm's digest"));
     }
+    return {};
 }
 
-void validate_jwt_custom_claims(std::span<const jwt_claim_view> claims) {
+[[nodiscard]] tl::expected<void, jwt_error> validate_jwt_custom_claims(std::span<const jwt_claim_view> claims) {
     for (std::size_t i = 0; i < claims.size(); ++i) {
         const auto name = claims[i].name_.view();
         if (name.empty() || detail::jwt_is_reserved_claim(name)) {
-            throw std::invalid_argument("JWT custom claim name is empty or reserved");
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT custom claim name is empty or reserved"));
         }
         // The payload writer replaces each ill-formed UTF-8 subpart with U+FFFD, so
         // two distinct ill-formed names could serialize as one; only well-formed
         // names keep the raw uniqueness check equal to the signed one.
         if (!::ruvia::is_valid_utf8(name)) {
-            throw std::invalid_argument("JWT custom claim name must be well-formed UTF-8");
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT custom claim name must be well-formed UTF-8"));
         }
         for (std::size_t j = 0; j < i; ++j) {
             if (claims[j].name_.view() == name) {
-                throw std::invalid_argument("JWT custom claim names must be unique");
+                return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT custom claim names must be unique"));
             }
         }
     }
+    return {};
 }
 
 // Encodes the base64url signature into `out`. The caller has validated the
 // secret with validate_jwt_hmac_secret and bounded signing_input by
 // hmac_max_input_size.
-[[nodiscard]] std::string_view jwt_hmac_encode(hmac_digest digest, std::string_view secret, std::string_view signing_input, std::span<char> out) {
+[[nodiscard]] tl::expected<std::string_view, jwt_error> jwt_hmac_encode(hmac_digest digest, std::string_view secret, std::string_view signing_input, std::span<char> out) {
     std::array<std::byte, hmac_max_digest_size> mac{};
     if (!compute_hmac(digest, secret, signing_input, mac)) {
-        throw std::runtime_error("JWT HMAC signing failed");
+        return tl::unexpected(jwt_error(jwt_error_code::crypto_failure, "JWT HMAC signing failed"));
     }
     const auto digest_size = hmac_digest_size(digest);
     return base64_encode(out, byte_view(mac.data(), digest_size), base64_charset::url_safe, base64_padding::forbidden);
+}
+
+[[nodiscard]] jwt_error map_asymmetric_crypto_error(asymmetric_crypto_error error, bool signing) {
+    switch (error) {
+        case asymmetric_crypto_error::invalid_key:
+            return jwt_error(jwt_error_code::invalid_key, "invalid PEM key for selected JWT algorithm");
+        case asymmetric_crypto_error::invalid_signature:
+        case asymmetric_crypto_error::verification_failed:
+            return jwt_error(signing ? jwt_error_code::crypto_failure : jwt_error_code::signature_mismatch, "JWT signature verification failed");
+        case asymmetric_crypto_error::crypto_failure:
+            return jwt_error(jwt_error_code::crypto_failure, "OpenSSL cryptographic operation failed");
+    }
+    return jwt_error(jwt_error_code::crypto_failure, "JWT cryptographic operation failed");
 }
 
 }  // namespace
@@ -749,18 +835,6 @@ std::optional<jwt_payload> jwt_payload_access::decode_payload_json(std::string_v
     return payload_value;
 }
 
-namespace {
-
-template <typename payload_type>
-[[nodiscard]] payload_type& require_jwt_payload(payload_type* payload) {
-    if (payload == nullptr) {
-        throw std::logic_error("JWT result holds an error, not a payload");
-    }
-    return *payload;
-}
-
-}  // namespace
-
 }  // namespace detail
 
 jwt_claim& jwt_claim::operator=(jwt_claim&& other) noexcept {
@@ -775,6 +849,8 @@ jwt_claim& jwt_claim::operator=(jwt_claim&& other) noexcept {
 
 jwt_payload& jwt_payload::operator=(jwt_payload&& other) noexcept {
     if (this != &other) {
+        algorithm_ = std::move(other.algorithm_);
+        key_id_ = std::move(other.key_id_);
         issuer_ = std::move(other.issuer_);
         subject_ = std::move(other.subject_);
         audiences_ = std::move(other.audiences_);
@@ -783,6 +859,8 @@ jwt_payload& jwt_payload::operator=(jwt_payload&& other) noexcept {
         not_before_ = std::exchange(other.not_before_, std::nullopt);
         issued_at_ = std::exchange(other.issued_at_, std::nullopt);
         claims_ = std::move(other.claims_);
+        other.algorithm_.clear();
+        other.key_id_.clear();
         other.issuer_.clear();
         other.subject_.clear();
         other.audiences_.clear();
@@ -792,6 +870,12 @@ jwt_payload& jwt_payload::operator=(jwt_payload&& other) noexcept {
     return *this;
 }
 
+std::string_view jwt_payload::algorithm() const& noexcept {
+    return algorithm_;
+}
+std::string_view jwt_payload::key_id() const& noexcept {
+    return key_id_;
+}
 std::string_view jwt_payload::issuer() const& noexcept {
     return issuer_;
 }
@@ -834,39 +918,92 @@ std::optional<std::string_view> jwt_payload::claim(std::string_view name) const&
     return std::nullopt;
 }
 
-std::string sign_jwt(const jwt_sign_options& options) {
+tl::expected<std::string, jwt_error> sign_jwt(const jwt_sign_options& options) {
     return detail::sign_jwt_with_custom_members({}, {}, options);
 }
 
 namespace detail {
 
-std::string sign_jwt_with_custom_members(std::string_view custom_members, std::span<const std::string_view> custom_member_names, const jwt_sign_options& options) {
-    validate_jwt_custom_claims(options.claims_);
+tl::expected<std::string, jwt_error> sign_jwt_with_custom_members(std::string_view custom_members, std::span<const std::string_view> custom_member_names, const jwt_sign_options& options) {
+    jwt_algorithm algorithm = jwt_algorithm::hs256;
+    std::optional<hmac_digest> hmac_digest_opt;
+    std::optional<asymmetric_signature_algorithm> asym_alg_opt;
+    std::string_view key_material;
+
+    if (const auto* hmac_key = std::get_if<jwt_hmac_key>(&options.key_.credential())) {
+        const auto alg = try_jwt_algorithm_from_hmac(hmac_key->algorithm_);
+        const auto digest = try_hmac_digest_from_jwt(hmac_key->algorithm_);
+        if (!alg || !digest) {
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "unsupported JWT HMAC signing algorithm"));
+        }
+        algorithm = *alg;
+        hmac_digest_opt = *digest;
+        key_material = hmac_key->secret_.view();
+    } else if (const auto* asym_key = std::get_if<jwt_asymmetric_private_key>(&options.key_.credential())) {
+        const auto alg = try_jwt_algorithm_from_asymmetric(asym_key->algorithm_);
+        if (!alg) {
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "unsupported JWT asymmetric signing algorithm"));
+        }
+        algorithm = *alg;
+        asym_alg_opt = asym_key->algorithm_;
+        key_material = asym_key->private_key_pem_.view();
+    }
+
+    if (const auto custom_valid = validate_jwt_custom_claims(options.claims_); !custom_valid) {
+        return tl::unexpected(custom_valid.error());
+    }
     for (std::size_t i = 0; i < custom_member_names.size(); ++i) {
         const auto name = custom_member_names[i];
         if (name.empty() || jwt_is_reserved_claim(name)) {
-            throw std::invalid_argument("JWT custom claim name is empty or reserved");
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT custom claim name is empty or reserved"));
         }
         if (!::ruvia::is_valid_utf8(name)) {
-            throw std::invalid_argument("JWT custom claim name must be well-formed UTF-8");
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT custom claim name must be well-formed UTF-8"));
         }
         for (const auto& existing : options.claims_) {
             if (existing.name_.view() == name) {
-                throw std::invalid_argument("JWT custom claim names must be unique");
+                return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT custom claim names must be unique"));
             }
         }
         for (std::size_t j = 0; j < i; ++j) {
             if (custom_member_names[j] == name) {
-                throw std::invalid_argument("JWT custom claim names must be unique");
+                return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT custom claim names must be unique"));
             }
         }
     }
     if ((options.expires_in_.has_value() && options.expires_in_->count() < 0) || (options.not_before_delay_.has_value() && options.not_before_delay_->count() < 0)) {
-        throw std::invalid_argument("JWT signing time offsets must not be negative");
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT signing time offsets must not be negative"));
     }
-    const auto digest = jwt_hmac_digest(options.algorithm_);
-    validate_jwt_hmac_secret(hmac_digest_size(digest), options.secret_);
-    const auto encoded_header = jwt_encoded_header(options.algorithm_);
+    if (!options.key_id_.empty() && !::ruvia::is_valid_utf8(options.key_id_.view())) {
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT key_id must be well-formed UTF-8"));
+    }
+
+    if (hmac_digest_opt.has_value()) {
+        if (const auto valid_key = validate_jwt_hmac_secret(hmac_digest_size(*hmac_digest_opt), key_material); !valid_key) {
+            return tl::unexpected(valid_key.error());
+        }
+    } else if (key_material.empty()) {
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_key, "asymmetric JWT signing requires private_key_pem_"));
+    }
+
+    std::string encoded_header_storage;
+    std::string_view encoded_header;
+    if (options.key_id_.empty()) {
+        encoded_header = jwt_default_encoded_header(algorithm);
+    } else {
+        inline_text_buffer<256> header_json(32U + options.key_id_.size());
+        header_json.push_back('{');
+        bool header_first = true;
+        jwt_append_json_member(header_json, header_first, "alg", jwt_algorithm_name(algorithm));
+        jwt_append_json_member(header_json, header_first, "typ", "JWT");
+        jwt_append_json_member(header_json, header_first, "kid", options.key_id_.view());
+        header_json.push_back('}');
+        const auto header_size = base64_encoded_size(header_json.size(), base64_padding::forbidden);
+        encoded_header_storage.resize(header_size);
+        jwt_base64_url_encode_into(encoded_header_storage, header_json.view());
+        encoded_header = encoded_header_storage;
+    }
+
     const auto now = std::chrono::system_clock::now();
 
     std::size_t payload_reserve = 64U + options.issuer_.size() + options.subject_.size() + options.audience_.size() + options.id_.size() + (options.expires_in_.has_value() ? 20U : 0U) + (options.not_before_delay_.has_value() ? 20U : 0U) + custom_members.size();
@@ -909,153 +1046,367 @@ std::string sign_jwt_with_custom_members(std::string_view custom_members, std::s
     payload.push_back('}');
 
     const auto encoded_payload_size = base64_encoded_size(payload.size(), base64_padding::forbidden);
-    const auto signature_size = base64_encoded_size(hmac_digest_size(digest), base64_padding::forbidden);
     const auto payload_offset = encoded_header.size() + 1;
-    if (encoded_payload_size > (std::numeric_limits<std::size_t>::max)() - 1 - payload_offset || signature_size > (std::numeric_limits<std::size_t>::max)() - (payload_offset + encoded_payload_size + 1)) {
-        throw std::length_error("JWT token is too large");
+    if (encoded_payload_size > (std::numeric_limits<std::size_t>::max)() - 1 - payload_offset) {
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT payload exceeds maximum representable size"));
     }
     const auto signing_input_size = payload_offset + encoded_payload_size;
+
+    if (hmac_digest_opt.has_value()) {
+        const auto signature_size = base64_encoded_size(hmac_digest_size(*hmac_digest_opt), base64_padding::forbidden);
+        if (signature_size > (std::numeric_limits<std::size_t>::max)() - signing_input_size - 1) {
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT token exceeds maximum representable size"));
+        }
+        std::string token;
+        token.resize(signing_input_size + 1 + signature_size);
+        encoded_header.copy(token.data(), encoded_header.size());
+        token[encoded_header.size()] = '.';
+        jwt_base64_url_encode_into(std::span<char>(token.data() + payload_offset, encoded_payload_size), payload.view());
+        token[signing_input_size] = '.';
+        const std::string_view signing_input(token.data(), signing_input_size);
+        if (signing_input.size() > hmac_max_input_size) {
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT signing input exceeds maximum HMAC input size"));
+        }
+        const auto encoded_sig = jwt_hmac_encode(*hmac_digest_opt, key_material, signing_input, std::span<char>(token.data() + signing_input_size + 1, signature_size));
+        if (!encoded_sig) {
+            return tl::unexpected(encoded_sig.error());
+        }
+        return token;
+    }
+
     std::string token;
-    token.resize(signing_input_size + 1 + signature_size);
+    token.resize(signing_input_size + 1);
     encoded_header.copy(token.data(), encoded_header.size());
     token[encoded_header.size()] = '.';
     jwt_base64_url_encode_into(std::span<char>(token.data() + payload_offset, encoded_payload_size), payload.view());
     token[signing_input_size] = '.';
     const std::string_view signing_input(token.data(), signing_input_size);
-    if (signing_input.size() > hmac_max_input_size) {
-        throw std::length_error("JWT signing input is too large");
+    auto raw_sig = sign_asymmetric(*asym_alg_opt, key_material, as_bytes(signing_input));
+    if (!raw_sig) {
+        return tl::unexpected(map_asymmetric_crypto_error(raw_sig.error(), true));
     }
-    (void)jwt_hmac_encode(digest, options.secret_, signing_input, std::span<char>(token.data() + signing_input_size + 1, signature_size));
+    const auto encoded_sig_size = base64_encoded_size(raw_sig->size(), base64_padding::forbidden);
+    token.resize(signing_input_size + 1 + encoded_sig_size);
+    jwt_base64_url_encode_into(std::span<char>(token.data() + signing_input_size + 1, encoded_sig_size), *raw_sig);
     return token;
 }
 
 namespace {
 
-[[nodiscard]] jwt_result verify_jwt_internal(const jwt_verify_options& options, std::string* raw_payload_out) {
-    using code_type = jwt_error_code;
-    using access = jwt_payload_access;
+constexpr std::size_t max_jwt_encoded_header_bytes = base64_encoded_size(max_jwt_header_bytes, base64_padding::forbidden);
+constexpr std::size_t min_rs256_signature_bytes = 256;
+constexpr std::size_t max_rs256_signature_bytes = 2048;
+constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
+
+[[nodiscard]] tl::expected<jwt_algorithm, jwt_error> validate_single_verification_credential(const jwt_verification_key::credential_type& credential) {
+    if (const auto* hmac_key = std::get_if<jwt_hmac_key>(&credential)) {
+        const auto alg = try_jwt_algorithm_from_hmac(hmac_key->algorithm_);
+        const auto digest = try_hmac_digest_from_jwt(hmac_key->algorithm_);
+        if (!alg || !digest) {
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "unsupported JWT HMAC verification algorithm"));
+        }
+        if (const auto valid = validate_jwt_hmac_secret(hmac_digest_size(*digest), hmac_key->secret_.view()); !valid) {
+            return tl::unexpected(valid.error());
+        }
+        return *alg;
+    }
+    const auto& asym_key = std::get<jwt_asymmetric_public_key>(credential);
+    const auto alg = try_jwt_algorithm_from_asymmetric(asym_key.algorithm_);
+    if (!alg) {
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "unsupported JWT asymmetric verification algorithm"));
+    }
+    if (asym_key.public_key_pem_.empty()) {
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_key, "asymmetric JWT verification requires public key PEM"));
+    }
+    return *alg;
+}
+
+[[nodiscard]] tl::expected<void, jwt_error> verify_jwt_signature_credential(const jwt_verification_key::credential_type& credential, std::string_view signing_input, std::string_view encoded_signature) {
+    if (const auto* hmac_key = std::get_if<jwt_hmac_key>(&credential)) {
+        const auto digest = *try_hmac_digest_from_jwt(hmac_key->algorithm_);
+        if (signing_input.size() > hmac_max_input_size) {
+            return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT signing input exceeds HMAC limit"));
+        }
+        if (encoded_signature.size() != base64_encoded_size(hmac_digest_size(digest), base64_padding::forbidden)) {
+            return tl::unexpected(jwt_error(jwt_error_code::signature_mismatch, "JWT signature mismatch"));
+        }
+        std::array<char, 88> expected_buf;
+        const auto expected = jwt_hmac_encode(digest, hmac_key->secret_.view(), signing_input, expected_buf);
+        if (!expected) {
+            return tl::unexpected(expected.error());
+        }
+        if (!constant_time_bytes_equal(*expected, encoded_signature)) {
+            return tl::unexpected(jwt_error(jwt_error_code::signature_mismatch, "JWT signature mismatch"));
+        }
+        return {};
+    }
+
+    const auto& asym_key = std::get<jwt_asymmetric_public_key>(credential);
+    if (asym_key.algorithm_ == asymmetric_signature_algorithm::es256 || asym_key.algorithm_ == asymmetric_signature_algorithm::eddsa) {
+        constexpr std::size_t expected_encoded_size = base64_encoded_size(fixed_p1363_or_ed25519_signature_bytes, base64_padding::forbidden);
+        if (encoded_signature.size() != expected_encoded_size) {
+            return tl::unexpected(jwt_error(jwt_error_code::signature_mismatch, "JWT signature size mismatch"));
+        }
+        std::array<std::byte, fixed_p1363_or_ed25519_signature_bytes> decoded_sig{};
+        const auto decoded_len = base64_decode(encoded_signature, decoded_sig, base64_decode_charset::url_safe, base64_decode_padding::forbidden);
+        if (!decoded_len || *decoded_len != fixed_p1363_or_ed25519_signature_bytes) {
+            return tl::unexpected(jwt_error(jwt_error_code::signature_mismatch, "JWT signature encoding invalid"));
+        }
+        const auto verified = verify_asymmetric(asym_key.algorithm_, asym_key.public_key_pem_.view(), as_bytes(signing_input), decoded_sig);
+        if (!verified) {
+            return tl::unexpected(map_asymmetric_crypto_error(verified.error(), false));
+        }
+        return {};
+    }
+
+    constexpr std::size_t min_encoded_size = base64_encoded_size(min_rs256_signature_bytes, base64_padding::forbidden);
+    constexpr std::size_t max_encoded_size = base64_encoded_size(max_rs256_signature_bytes, base64_padding::forbidden);
+    if (encoded_signature.size() < min_encoded_size || encoded_signature.size() > max_encoded_size) {
+        return tl::unexpected(jwt_error(jwt_error_code::signature_mismatch, "JWT RSA signature size out of bounds"));
+    }
+    std::array<std::byte, max_rs256_signature_bytes> decoded_sig{};
+    const auto decoded_len = base64_decode(encoded_signature, decoded_sig, base64_decode_charset::url_safe, base64_decode_padding::forbidden);
+    if (!decoded_len || *decoded_len < min_rs256_signature_bytes || *decoded_len > max_rs256_signature_bytes) {
+        return tl::unexpected(jwt_error(jwt_error_code::signature_mismatch, "JWT signature encoding invalid"));
+    }
+    const auto verified = verify_asymmetric(asym_key.algorithm_, asym_key.public_key_pem_.view(), as_bytes(signing_input), byte_view(decoded_sig.data(), *decoded_len));
+    if (!verified) {
+        return tl::unexpected(map_asymmetric_crypto_error(verified.error(), false));
+    }
+    return {};
+}
+
+[[nodiscard]] tl::expected<std::pair<jwt_payload, std::string>, jwt_error> verify_jwt_internal(const jwt_verify_options& options) {
+    if (options.max_token_bytes_ == 0) {
+        throw std::invalid_argument("JWT max_token_bytes must be greater than zero");
+    }
     if (options.leeway_.count() < 0) {
-        throw std::invalid_argument("JWT verification leeway must not be negative");
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT verification leeway must not be negative"));
     }
     if (options.expiration_claim_ != jwt_expiration_claim_policy::require && options.expiration_claim_ != jwt_expiration_claim_policy::allow_missing) {
-        throw std::invalid_argument("JWT expiration claim policy is invalid");
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT expiration claim policy is invalid"));
     }
-    const auto digest = jwt_hmac_digest(options.algorithm_);
-    validate_jwt_hmac_secret(hmac_digest_size(digest), options.secret_);
+
+    std::optional<jwt_verification_key::credential_type> single_credential;
+    jwt_algorithm single_algorithm = jwt_algorithm::hs256;
+    std::span<const jwt_verification_key> multi_keys{};
+    std::vector<jwt_algorithm> multi_algorithms;
+
+    if (const auto* keys_span = std::get_if<borrowed_span<jwt_verification_key>>(&options.key_.credential())) {
+        if (keys_span->empty()) {
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT verification key set must not be empty"));
+        }
+        multi_keys = keys_span->view();
+        multi_algorithms.reserve(multi_keys.size());
+        for (std::size_t i = 0; i < multi_keys.size(); ++i) {
+            const auto& entry = multi_keys[i];
+            if (!entry.key_id().empty() && !::ruvia::is_valid_utf8(entry.key_id())) {
+                return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT verification key_id must be well-formed UTF-8"));
+            }
+            const auto valid_alg = validate_single_verification_credential(entry.credential());
+            if (!valid_alg) {
+                return tl::unexpected(valid_alg.error());
+            }
+            multi_algorithms.push_back(*valid_alg);
+            for (std::size_t j = 0; j < i; ++j) {
+                if (multi_keys[j].key_id() == entry.key_id()) {
+                    return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT verification key_id values must be unique"));
+                }
+            }
+        }
+    } else if (const auto* hmac_key = std::get_if<jwt_hmac_key>(&options.key_.credential())) {
+        single_credential.emplace(*hmac_key);
+        const auto valid_alg = validate_single_verification_credential(*single_credential);
+        if (!valid_alg) {
+            return tl::unexpected(valid_alg.error());
+        }
+        single_algorithm = *valid_alg;
+    } else {
+        single_credential.emplace(std::get<jwt_asymmetric_public_key>(options.key_.credential()));
+        const auto valid_alg = validate_single_verification_credential(*single_credential);
+        if (!valid_alg) {
+            return tl::unexpected(valid_alg.error());
+        }
+        single_algorithm = *valid_alg;
+    }
+
+    if (options.token_.size() > options.max_token_bytes_) {
+        return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT exceeds max_token_bytes"));
+    }
+
     const auto parts = jwt_split_token(options.token_.view());
     if (!parts) {
-        return access::result(code_type::malformed_token);
+        return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT must consist of three dot-separated segments"));
     }
-    if (parts->signing_input_.size() > hmac_max_input_size) {
-        return access::result(code_type::malformed_token);
-    }
-    if (parts->signature_.size() != base64_encoded_size(hmac_digest_size(digest), base64_padding::forbidden)) {
-        return access::result(code_type::signature_mismatch);
-    }
-    std::array<char, 88> expected_buf;
-    const auto expected = jwt_hmac_encode(digest, options.secret_, parts->signing_input_, expected_buf);
-    if (!constant_time_bytes_equal(expected, parts->signature_)) {
-        return access::result(code_type::signature_mismatch);
-    }
-    if (parts->header_ != jwt_encoded_header(options.algorithm_)) {
-        jwt_decoded_section header_value;
-        if (!header_value.decode(parts->header_)) {
-            return access::result(code_type::malformed_token);
+
+    std::string parsed_alg;
+    std::string parsed_kid;
+    if (!single_credential.has_value()) {
+        if (parts->header_.size() > max_jwt_encoded_header_bytes) {
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_header, "JWT JOSE header exceeds maximum size"));
         }
-        if (const auto code = jwt_validate_jose_header(header_value.view(), jwt_algorithm_name(options.algorithm_))) {
-            return access::result(*code);
+        jwt_decoded_section header_section;
+        if (!header_section.decode(parts->header_)) {
+            return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT JOSE header is not valid base64url"));
+        }
+        auto parsed_header = jwt_parse_jose_header(header_section.view());
+        if (!parsed_header) {
+            return tl::unexpected(std::move(parsed_header).error());
+        }
+        parsed_alg = std::move(parsed_header->algorithm_);
+        std::optional<std::size_t> matched_index;
+        const std::string_view token_kid = parsed_header->key_id_.has_value() ? std::string_view(*parsed_header->key_id_) : std::string_view{};
+        for (std::size_t i = 0; i < multi_keys.size(); ++i) {
+            if (multi_keys[i].key_id() == token_kid) {
+                matched_index = i;
+                break;
+            }
+        }
+        if (!matched_index.has_value()) {
+            return tl::unexpected(jwt_error(jwt_error_code::unknown_key_id, "no JWT verification key matched token key id"));
+        }
+        const auto& matched = multi_keys[*matched_index];
+        if (parsed_alg != jwt_algorithm_name(multi_algorithms[*matched_index])) {
+            return tl::unexpected(jwt_error(jwt_error_code::algorithm_mismatch, "JWT header algorithm does not match verification key algorithm"));
+        }
+        if (parsed_header->key_id_.has_value()) {
+            parsed_kid = std::move(*parsed_header->key_id_);
+        }
+        const auto verified_sig = verify_jwt_signature_credential(matched.credential(), parts->signing_input_, parts->signature_);
+        if (!verified_sig) {
+            return tl::unexpected(verified_sig.error());
+        }
+    } else {
+        const auto verified_sig = verify_jwt_signature_credential(*single_credential, parts->signing_input_, parts->signature_);
+        if (!verified_sig) {
+            return tl::unexpected(verified_sig.error());
+        }
+        const auto expected_alg = jwt_algorithm_name(single_algorithm);
+        if (parts->header_ == jwt_default_encoded_header(single_algorithm)) {
+            parsed_alg.assign(expected_alg);
+        } else {
+            if (parts->header_.size() > max_jwt_encoded_header_bytes) {
+                return tl::unexpected(jwt_error(jwt_error_code::invalid_header, "JWT JOSE header exceeds maximum size"));
+            }
+            jwt_decoded_section header_section;
+            if (!header_section.decode(parts->header_)) {
+                return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT JOSE header is not valid base64url"));
+            }
+            auto parsed_header = jwt_parse_jose_header(header_section.view());
+            if (!parsed_header) {
+                return tl::unexpected(std::move(parsed_header).error());
+            }
+            if (parsed_header->algorithm_ != expected_alg) {
+                return tl::unexpected(jwt_error(jwt_error_code::algorithm_mismatch, "JWT header algorithm mismatch"));
+            }
+            parsed_alg = std::move(parsed_header->algorithm_);
+            if (parsed_header->key_id_.has_value()) {
+                parsed_kid = std::move(*parsed_header->key_id_);
+            }
         }
     }
+
     jwt_decoded_section payload_json;
     if (!payload_json.decode(parts->payload_)) {
-        return access::result(code_type::malformed_token);
+        return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT payload is not valid base64url"));
     }
-    auto payload_value = access::decode_payload_json(payload_json.view());
+    auto payload_value = jwt_payload_access::decode_payload_json(payload_json.view());
     if (!payload_value) {
-        return access::result(code_type::invalid_payload);
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_payload, "JWT payload JSON is invalid"));
     }
+    jwt_payload_access::set_header_metadata(*payload_value, std::move(parsed_alg), std::move(parsed_kid));
+
     const auto* expires_at = payload_value->expires_at();
     const auto* not_before = payload_value->not_before();
     if (options.expiration_claim_ == jwt_expiration_claim_policy::require && expires_at == nullptr) {
-        return access::result(code_type::missing_claim);
+        return tl::unexpected(jwt_error(jwt_error_code::missing_claim, "JWT missing required exp claim"));
     }
     if (expires_at != nullptr || not_before != nullptr) {
         const auto now = std::chrono::system_clock::now();
         if (expires_at != nullptr && jwt_compare_numeric_date(expires_at->text(), now, -options.leeway_) != std::strong_ordering::greater) {
-            return access::result(code_type::expired);
+            return tl::unexpected(jwt_error(jwt_error_code::expired, "JWT is expired"));
         }
         if (not_before != nullptr && jwt_compare_numeric_date(not_before->text(), now, options.leeway_) == std::strong_ordering::greater) {
-            return access::result(code_type::not_yet_valid);
+            return tl::unexpected(jwt_error(jwt_error_code::not_yet_valid, "JWT is not yet valid"));
         }
     }
     if (!options.issuer_.empty() && payload_value->issuer() != options.issuer_.view()) {
-        return access::result(code_type::claim_mismatch);
+        return tl::unexpected(jwt_error(jwt_error_code::claim_mismatch, "JWT issuer mismatch"));
     }
     if (!options.subject_.empty() && payload_value->subject() != options.subject_.view()) {
-        return access::result(code_type::claim_mismatch);
+        return tl::unexpected(jwt_error(jwt_error_code::claim_mismatch, "JWT subject mismatch"));
     }
     if (options.audience_.empty() ? !payload_value->audiences().empty() : !payload_value->has_audience(options.audience_.view())) {
-        return access::result(code_type::claim_mismatch);
+        return tl::unexpected(jwt_error(jwt_error_code::claim_mismatch, "JWT audience mismatch"));
     }
-    if (raw_payload_out != nullptr) {
-        std::move(payload_json).assign_to(*raw_payload_out);
-    }
-    return access::result(std::move(*payload_value));
+
+    std::string raw_payload;
+    std::move(payload_json).assign_to(raw_payload);
+    return std::pair<jwt_payload, std::string>{std::move(*payload_value), std::move(raw_payload)};
 }
 
 }  // namespace
 
-tl::expected<std::pair<jwt_payload, std::string>, jwt_error_code> verify_jwt_with_raw_payload(const jwt_verify_options& options) {
-    std::string raw_payload;
-    auto result = verify_jwt_internal(options, &raw_payload);
-    if (const auto error = result.error()) {
-        return tl::unexpected(*error);
-    }
-    return std::pair<jwt_payload, std::string>{std::move(result).take_value(), std::move(raw_payload)};
+tl::expected<std::pair<jwt_payload, std::string>, jwt_error> verify_jwt_with_raw_payload(const jwt_verify_options& options) {
+    return verify_jwt_internal(options);
 }
 
 }  // namespace detail
 
-jwt_result verify_jwt(const jwt_verify_options& options) {
-    return detail::verify_jwt_internal(options, nullptr);
+tl::expected<jwt_payload, jwt_error> verify_jwt(const jwt_verify_options& options) {
+    auto verified = detail::verify_jwt_internal(options);
+    if (!verified) {
+        return tl::unexpected(std::move(verified).error());
+    }
+    return std::move(verified->first);
 }
 
-jwt_result decode_jwt_unverified(const jwt_decode_unverified_options& options) {
-    using code_type = jwt_error_code;
-    using access = detail::jwt_payload_access;
-    const auto parts = detail::jwt_split_token(options.token_.view());
-    if (!parts) {
-        return access::result(code_type::malformed_token);
+tl::expected<jwt_payload, jwt_error> decode_jwt_unverified(borrowed_text token, std::size_t max_token_bytes) {
+    if (max_token_bytes == 0) {
+        throw std::invalid_argument("JWT max_token_bytes must be greater than zero");
     }
-    if (parts->header_ != detail::jwt_encoded_header(jwt_algorithm::hs256) && parts->header_ != detail::jwt_encoded_header(jwt_algorithm::hs384) && parts->header_ != detail::jwt_encoded_header(jwt_algorithm::hs512)) {
+    if (token.size() > max_token_bytes) {
+        return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT exceeds max_token_bytes"));
+    }
+    const auto parts = detail::jwt_split_token(token.view());
+    if (!parts) {
+        return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT must consist of three dot-separated segments"));
+    }
+    std::string parsed_alg;
+    std::string parsed_kid;
+    if (const auto fast_alg = detail::match_default_header_algorithm(parts->header_)) {
+        parsed_alg.assign(detail::jwt_algorithm_name(*fast_alg));
+    } else {
+        if (parts->header_.size() > detail::max_jwt_encoded_header_bytes) {
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_header, "JWT JOSE header exceeds maximum size"));
+        }
         detail::jwt_decoded_section header_value;
         if (!header_value.decode(parts->header_)) {
-            return access::result(code_type::malformed_token);
+            return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT JOSE header is not valid base64url"));
         }
-        if (const auto code = detail::jwt_validate_jose_header(header_value.view(), std::nullopt)) {
-            return access::result(*code);
+        auto parsed_header = detail::jwt_parse_jose_header(header_value.view());
+        if (!parsed_header) {
+            return tl::unexpected(std::move(parsed_header).error());
+        }
+        parsed_alg = std::move(parsed_header->algorithm_);
+        if (parsed_header->key_id_.has_value()) {
+            parsed_kid = std::move(*parsed_header->key_id_);
         }
     }
     detail::jwt_decoded_section payload_json;
     if (!payload_json.decode(parts->payload_)) {
-        return access::result(code_type::malformed_token);
+        return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT payload is not valid base64url"));
     }
-    auto payload_value = access::decode_payload_json(payload_json.view());
+    auto payload_value = detail::jwt_payload_access::decode_payload_json(payload_json.view());
     if (!payload_value) {
-        return access::result(code_type::invalid_payload);
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_payload, "JWT payload JSON is invalid"));
     }
-    return access::result(std::move(*payload_value));
+    detail::jwt_payload_access::set_header_metadata(*payload_value, std::move(parsed_alg), std::move(parsed_kid));
+    return std::move(*payload_value);
 }
 
-const jwt_payload& jwt_result::value() const& {
-    return detail::require_jwt_payload(std::get_if<jwt_payload>(&state_));
-}
-
-jwt_payload jwt_result::take_value() && {
-    return std::move(detail::require_jwt_payload(std::get_if<jwt_payload>(&state_)));
-}
-
-std::optional<std::string_view> extract_bearer_token(std::string_view authorization) noexcept {
+std::optional<std::string_view> extract_bearer_token(borrowed_text authorization_input) noexcept {
+    const std::string_view authorization = authorization_input.view();
     constexpr std::string_view scheme = "Bearer";
     if (authorization.size() <= scheme.size() || !http_ascii_equals_ignore_case(authorization.substr(0, scheme.size()), scheme)) {
         return std::nullopt;

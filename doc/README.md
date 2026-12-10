@@ -97,8 +97,14 @@ set_property(TARGET my_web_service PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
 
 该属性设置在可执行文件或实际链接 Core 的动态库上，不设置在中间静态库上。进程内实际链接 Core 的目标须选择一致的分配器；该属性无法移除其他库已引入的全局分配器。CMake 不会根据编译或链接选项自动选择后端，Sanitizer 的编译和链接选项仍由下游设置。默认使用 mimalloc；构建 Ruvia 源码（包括 `add_subdirectory`）时可用 `-DRUVIA_CORE_USE_SYSTEM_ALLOCATOR=ON` 更改源码构建及其安装包的默认值。单个最终链接目标上的属性优先。安装包仍要求能找到 mimalloc 依赖，但系统分配器目标不链接它。选择系统分配器不会给预编译的 Ruvia 代码补充 Sanitizer 插桩。
 
-- **源码契约**：以 `1.3.0` 的非 `detail` 公开 API 为基准，核心设计（进程全局 `application` 单例、零开销 CRTP 混入、声明式宏注册、四库扁平 `namespace ruvia` 与 `ruvia/` 公开头目录）保持稳定。适用条件为相同平台、工具链和功能开关。
-- **CMake 接入**：`0.x` 要求主版本和次版本均相同，`1.x` 要求主版本相同。升级后须重新编译下游程序，跨版本 ABI 不在兼容承诺范围内。
+- **重编译**：升级后重新编译并链接下游；不同版本的库、对象文件与头不能混用，不承诺跨版本 ABI。
+- **CMake 版本**：稳定版 `0.x` 要求主版本和次版本相同，稳定版 `1.x` 起要求主版本相同。`2.0.0-b1` 不满足数值版本查找；测试 Beta 时使用 `find_package(ruvia CONFIG REQUIRED COMPONENTS web)`（组件按需替换），并检查 `ruvia_VERSION STREQUAL "2.0.0-b1"`。
+
+#### 从 1.3.x 升级到 2.0 Beta
+
+- **Core**：按[迁移指南](ruvia-core.md#15-从旧版-core-迁移)调整停止钩子、外部 Asio 循环和 Windows 异步汇合。
+- **HTTP / Web**：Model、JSON、Form、Schema 与校验头的 `ruvia/` 包含路径不变，但改由 `ruvia::web` 提供。`http3_request_head.h` 与 `http3_request_head` 已移除；改从 `ruvia/http_multiplexed_stream.h` 使用 `http_stream_request_head_event`，移动事件后重新获取视图。
+- **DB**：自定义 `db_query_cache_store` 须更新[插件接口](ruvia-db.md#api-db-query-cache-store-h)，实现原子代际读取、校验写入与推进。相关部署还须提前核对 [SQL 迁移锁](ruvia-db.md#api-db-migration-h)及 [Redis ORM 键和索引迁移](ruvia-db.md#api-redis-orm-h)，不能仅替换二进制。
 
 #### 静态库中的控制器链接（`ruvia_link_controllers`）
 
@@ -130,13 +136,13 @@ ruvia_link_controllers(my_service user_controllers)
 | 示例文件 | CMake Target | 所需开关 | 核心演示内容 |
 | --- | --- | --- | --- |
 | [basic_http.cpp](../examples/basic_http.cpp) | `ruvia_example_basic_http` | 默认 | 控制器与嵌套路由组、中间件、路径参数 `:id` 与通配符 `*`、Query/Header/Cookie 读取、文本/JSON/重定向/错误响应、`url_for`、全局与前缀级 `on_error` / `on_not_found` |
-| [api_surface.cpp](../examples/api_surface.cpp) | `ruvia_example_api_surface` | 默认 | `context` / `context_request` / `http_response` 完整接口：`negotiate` 内容协商、多方法路由 `RUVIA_ALL` / `RUVIA_ON`、缓冲式 `multipart()`、签名 Cookie、流式 `PUT` / `PATCH` |
+| [api_surface.cpp](../examples/api_surface.cpp) | `ruvia_example_api_surface` | 默认 | `context` / `context_request` / `http_response` 完整接口：`negotiate` 内容协商、多方法路由 `RUVIA_ALL` / `RUVIA_ON`、缓冲式 `read_multipart()`、签名 Cookie、流式 `PUT` / `PATCH` |
 | [models_validation.cpp](../examples/models_validation.cpp) | `ruvia_example_models_validation` | 默认 | `RUVIA_MODEL` 原生标量与富类型声明、`RUVIA_MIN_BYTES` / `RUVIA_MAX_BYTES` / `RUVIA_MIN_CHARS` / `RUVIA_MAX_CHARS` 校验规则、递归模型 `boxed_array`、`ruvia::bytes`（Base64）、`json_body` / `form_body` / `query_model` / `path_model` / `header_model` / `cookie_model` 等自动请求绑定校验与 `json_if` / `form_if` |
-| [model_values.cpp](../examples/model_values.cpp) | `ruvia_example_model_values` | 默认 | 独立使用 `ruvia::http` 的 `parse_json` / `to_json` / `parse_form`、`ruvia::string` / `ruvia::bytes` / `ruvia::array` / `ruvia::boxed_array`、`model_parse_options` 与动态 JSON 视图（`json_value` / `json_object`） |
+| [model_values.cpp](../examples/model_values.cpp) | `ruvia_example_model_values` | 默认 | 使用 `ruvia::web` 的 `parse_json` / `to_json` / `append_json` / `parse_form`、`ruvia::string` / `ruvia::bytes` / `ruvia::array` / `ruvia::boxed_array`、`model_parse_options` 与动态 JSON 视图（`json_value` / `json_object` / `visit_pointer`） |
 | [middleware_next.cpp](../examples/middleware_next.cpp) | `ruvia_example_middleware_next` | 默认 | 中间件职责链、前置/后置响应头处理、`co_await next_value()` 与 `c.respond(...)` 短路拦截 |
-| [request_policies.cpp](../examples/request_policies.cpp) | `ruvia_example_request_policies` | 默认 | 路由级请求体大小限制 `body_limit<N>`、请求级状态 `bind_request_state` / `request_state`、子请求 `c.dispatch(...)` 与 `csrf_middleware` |
+| [request_policies.cpp](../examples/request_policies.cpp) | `ruvia_example_request_policies` | 默认 | 路由级请求体大小限制 `body_limit<N>`、请求级状态 `c.state()`、子请求 `c.dispatch(...)` 与 `csrf_middleware` |
 | [files_static.cpp](../examples/files_static.cpp) | `ruvia_example_files_static` | 默认 | 单文件响应 `c.file()`、不可变静态快照 `static_root` 与 `c.static_file()`、定时刷新 `document_root`、Range、ETag 与预压缩 |
-| [streaming.cpp](../examples/streaming.cpp) | `ruvia_example_streaming` | 默认 | 流式请求体 `request_body()`、流式 Multipart `request_multipart()`、分块文本流 `stream_text()` 与 SSE `stream_sse()` |
+| [streaming.cpp](../examples/streaming.cpp) | `ruvia_example_streaming` | 默认 | 流式请求体 `body_stream()`、流式 Multipart `multipart_stream()`、分块文本流 `stream_text()` 与 SSE `stream_sse()` |
 | [http_features.cpp](../examples/http_features.cpp) | `ruvia_example_http_features` | 默认 | `103 Early Hints`（`c.inform`）、RFC 9218 优先级（`response_options::priority_`）、HTTP/2 Server Push（`c.push`）、`ORIGIN` / `ALTSVC` 通告与请求/响应 Trailer |
 | [websocket.cpp](../examples/websocket.cpp) | `ruvia_example_websocket` | 默认 | WebSocket 服务端路由（`RUVIA_GET_WS`）、子协议协商、心跳与关闭握手、零拷贝帧回显 |
 | [http_client.cpp](../examples/http_client.cpp) | `ruvia_example_http_client` | 默认 | 控制器内 `c.http_client()` 出站请求与 `pipe_to` 流式响应透传 |
@@ -155,7 +161,7 @@ ruvia_link_controllers(my_service user_controllers)
 | [orm_relations.cpp](../examples/orm_relations.cpp) | `ruvia_example_orm_relations` | `RUVIA_ENABLE_POSTGRESQL` | PostgreSQL ORM 实体关系：一对多、多对一、一对一、多对多（含连接表）、`.relations_` 预加载与 `left_join_and_select` |
 | [event_loop_backends.cpp](../examples/event_loop_backends.cpp) | `ruvia_example_event_loop_backends` | `POSTGRESQL` + `REDIS` | 在自管 `event_loop_pool` 上独立运行 `db_client` 与 `redis_client` 并执行 ORM 操作 |
 | [sessions.cpp](../examples/sessions.cpp) | `ruvia_example_sessions` | `RUVIA_ENABLE_REDIS` | 基于 Redis 的服务端会话中间件 `redis_session_middleware`（`"ruvia/redis_session.h"`）、自动轮换会话 ID 与 `csrf_middleware` |
-| [redis.cpp](../examples/redis.cpp) | `ruvia_example_redis` | `RUVIA_ENABLE_REDIS` | Redis 默认与命名别名池、String/Hash/List/Set/ZSet、SCAN 游标、`pipeline()`、`transaction()`、Lua 脚本与 `blpop` / `brpop` |
+| [redis.cpp](../examples/redis.cpp) | `ruvia_example_redis` | `RUVIA_ENABLE_REDIS` | Redis 默认与命名别名池、String/Hash/List/Set/ZSet、SCAN 游标、`pipeline()`、`multi()` / `in_watched_transaction()`、Lua 脚本与 `blpop` / `brpop` |
 | [redis_orm.cpp](../examples/redis_orm.cpp) | `ruvia_example_redis_orm` | `RUVIA_ENABLE_REDIS` | `RUVIA_REDIS_ENTITY` 声明、RediSearch 索引创建、带 TTL 写入与条件/排序分页检索 |
 | [redis_streams.cpp](../examples/redis_streams.cpp) | `ruvia_example_redis_streams` | `RUVIA_ENABLE_REDIS` | Redis Streams 消费者组、`xread_group` 阻塞拉取与通用 `command(...)` 接口 |
 | [redis_pubsub.cpp](../examples/redis_pubsub.cpp) | `ruvia_example_redis_pubsub` | `RUVIA_ENABLE_REDIS` | Redis `publish` 与独占连接 `subscription()` 订阅频道/模式并实时推送到 SSE 流 |

@@ -56,10 +56,11 @@ namespace {
     if (timeout.value().count() <= 0) {
         throw std::invalid_argument("database migration lock timeout must be greater than zero");
     }
-    if (timeout.value().count() > (std::numeric_limits<std::int32_t>::max)()) {
+    const auto milliseconds = ceil_milliseconds(timeout.value()).count();
+    if (milliseconds > (std::numeric_limits<std::int32_t>::max)()) {
         throw std::invalid_argument("database migration lock timeout cannot be represented as PostgreSQL milliseconds");
     }
-    return static_cast<std::uint64_t>(timeout.value().count());
+    return static_cast<std::uint64_t>(milliseconds);
 }
 
 // A migration table name is a SQL identifier that cannot be parameterized, so
@@ -391,7 +392,7 @@ public:
         std::exception_ptr failure;
         try {
             co_await registry.connect();
-            ::ruvia::operation_scope operation_scope;
+            ::ruvia::operation_scope operation_scope(loop.worker());
             auto executor = registry.get(operation_scope, nullptr);
             co_await acquire_lock(executor, driver, lock_name, options.lock_timeout_);
             co_await apply_migrations(executor, driver, migrations, options, report);
@@ -409,6 +410,13 @@ public:
         }
 
         registry.close_now();
+        try {
+            co_await registry.join();
+        } catch (...) {
+            if (failure == nullptr) {
+                failure = std::current_exception();
+            }
+        }
         if (const auto cause = interrupt->cause()) {
             throw migration_interrupt_error(driver, *cause);
         }
@@ -500,7 +508,7 @@ private:
                 pending_digests.push_back(digest);
                 continue;
             }
-            const auto value = db_result_access::single_field(existing).value();
+            const auto value = existing.front()[0].raw_text();
             if (!value || *value != encode_lower_hex(checksum_text, digest)) {
                 throw migration_drift(migration.id());
             }
@@ -518,7 +526,7 @@ private:
         // Looking up only the supplied ids cannot detect rows that the plan
         // omits, even if added migrations keep the plan's total length intact.
         const auto history_count = co_await executor.query(build_count_migrations_sql(options.table_, driver));
-        if (db_result_access::single_field(history_count).as<std::uint64_t>() != report.skipped_.size()) {
+        if (history_count.front()[0].as<std::uint64_t>() != report.skipped_.size()) {
             throw std::runtime_error("database migration plan omits already-applied migrations; migrations are append-only");
         }
         if (pending_digests.empty()) {
@@ -536,10 +544,15 @@ private:
             // is no transaction to put them in and the two-statement window
             // stands.
             if (driver == db_driver::postgresql && migration.atomicity() == db_migration_atomicity::transactional) {
-                auto transaction = co_await executor.begin_transaction();
-                (void)co_await transaction.execute(migration.sql());
-                (void)co_await transaction.execute(insert_sql, std::span<const db_value>(insert_params));
-                co_await transaction.commit();
+                const auto migration_sql = migration.sql();
+                const auto run_tx = [](std::string_view sql_step, std::string_view insert_step, const std::array<db_value, 2>& params, db_transaction& transaction) -> task<void> {
+                    (void)co_await transaction.execute(sql_step);
+                    (void)co_await transaction.execute(insert_step, std::span<const db_value>(params));
+                    co_await transaction.commit();
+                };
+                co_await executor.in_transaction([migration_sql, &insert_sql, &insert_params, &run_tx](db_transaction& transaction) -> task<void> {
+                    return run_tx(migration_sql, insert_sql, insert_params, transaction);
+                });
             } else {
                 (void)co_await executor.execute(migration.sql());
                 (void)co_await executor.execute(insert_sql, std::span<const db_value>(insert_params));

@@ -200,7 +200,7 @@ public:
     [[nodiscard]] std::string_view subprotocol() const& noexcept RUVIA_LIFETIMEBOUND;
     std::string_view subprotocol() const&& = delete;
 
-    [[nodiscard]] std::optional<std::uint16_t> peer_close_code() const noexcept;
+    [[nodiscard]] std::optional<websocket_close_code> peer_close_code() const noexcept;
     [[nodiscard]] std::string_view peer_close_reason() const& noexcept RUVIA_LIFETIMEBOUND;
     std::string_view peer_close_reason() const&& = delete;
 

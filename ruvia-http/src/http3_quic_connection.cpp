@@ -27,6 +27,7 @@
 #include <sys/socket.h>
 #endif
 
+#include "http3_connection_impl.h"
 #include "http_c_library_memory.h"
 
 namespace ruvia {
@@ -37,6 +38,7 @@ static_assert(quic_max_cid_bytes == NGTCP2_MAX_CIDLEN);
 static_assert(quic_min_initial_dcid_bytes == NGTCP2_MIN_INITIAL_DCIDLEN);
 static_assert(quic_stateless_reset_token_bytes == NGTCP2_STATELESS_RESET_TOKENLEN);
 static_assert(quic_min_stateless_reset_random_bytes == NGTCP2_MIN_STATELESS_RESET_RANDLEN);
+static_assert(NGTCP2_ECN_NOT_ECT == 0);
 
 namespace {
 
@@ -53,11 +55,14 @@ namespace {
     return quic_cid::try_from_value(byte_view(reinterpret_cast<const std::byte*>(cid.data), cid.datalen)).value_or(quic_cid{});
 }
 
-[[nodiscard]] ngtcp2_duration to_native_duration(std::chrono::nanoseconds value) noexcept {
-    if (value.count() <= 0) {
-        return 0;
+[[nodiscard]] ngtcp2_duration to_native_timeout(std::optional<std::chrono::nanoseconds> value, ngtcp2_duration disabled_value) {
+    if (!value.has_value()) {
+        return disabled_value;
     }
-    return static_cast<ngtcp2_duration>(value.count());
+    if (value->count() <= 0) {
+        throw std::invalid_argument("QUIC timeout must be positive or std::nullopt");
+    }
+    return static_cast<ngtcp2_duration>(value->count());
 }
 
 [[nodiscard]] constexpr std::uint16_t convert_port_byte_order(std::uint16_t port) noexcept {
@@ -145,28 +150,73 @@ struct native_path_buffer final {
     return static_cast<std::int64_t>(stream_id);
 }
 
-[[nodiscard]] http3_connection_options resolve_http3_options(const http3_quic_connection_options& options, http3_received_data_credit_sink_type sink, void* context) {
-    constexpr auto max_stream_count = std::uint64_t{1} << 60;  // RFC 9000 §4.6
-    if (options.initial_max_streams_bidi_ > max_stream_count || options.initial_max_streams_uni_ > max_stream_count ||
-        options.initial_max_data_ > NGTCP2_MAX_VARINT || options.initial_max_stream_data_ > NGTCP2_MAX_VARINT ||
-        options.active_connection_id_limit_ < 2 || options.active_connection_id_limit_ > NGTCP2_MAX_VARINT ||
-        options.max_udp_payload_size_ < NGTCP2_MAX_UDP_PAYLOAD_SIZE || options.max_udp_payload_size_ > NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE) {
-        throw std::invalid_argument("invalid QUIC transport limits");
-    }
-    if (options.http3_.received_data_credit_sink_ != nullptr || options.http3_.received_data_credit_context_ != nullptr) {
-        throw std::invalid_argument("HTTP/3 QUIC connection owns the received DATA credit sink");
-    }
-    auto http_options = options.http3_;
-    http_options.own_data_events_ = true;
-    http_options.received_data_credit_sink_ = sink;
-    http_options.received_data_credit_context_ = context;
-    return http_options;
+}  // namespace
+
+struct http3_quic_connection::engine_options final {
+    http3_quic_configure_crypto_callbacks configure_crypto_callbacks_{nullptr};
+    http3_quic_owner_callbacks owner_callbacks_{};
+    quic_cid source_connection_id_{};
+    quic_cid destination_connection_id_{};
+    std::optional<quic_cid> original_destination_connection_id_{};
+    std::optional<quic_cid> retry_source_connection_id_{};
+    byte_view retry_token_{};
+    std::optional<http3_quic_stateless_reset_token> stateless_reset_token_{};
+    bool disable_active_migration_{false};
+    http3_quic_path initial_path_{};
+    std::uint32_t version_{quic_version_v1};
+    quic_timestamp initial_timestamp_{0};
+    std::optional<std::chrono::nanoseconds> handshake_timeout_{std::chrono::seconds{30}};
+    std::optional<std::chrono::nanoseconds> idle_timeout_{std::chrono::seconds{30}};
+    std::uint64_t initial_max_data_{16 * 1024 * 1024};
+    std::uint64_t initial_max_stream_data_{1024 * 1024};
+    std::uint64_t initial_max_streams_bidi_{100};
+    std::uint64_t initial_max_streams_uni_{16};
+    std::uint64_t active_connection_id_limit_{4};
+    std::size_t max_udp_payload_size_{1350};
+    std::size_t max_pending_datagram_bytes_{64 * 1024};
+    void* callback_context_{nullptr};
+    detail::http3_engine_options http3_{};
+    http_codec_memory* memory_{nullptr};
+    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+};
+
+namespace {
+
+[[nodiscard]] constexpr http3_quic_datagram_result to_datagram_result(const http3_quic_result& result) noexcept {
+    return {
+        .status_ = result.status_,
+        .written_bytes_ = 0,
+        .path_ = {},
+        .ecn_ = 0,
+        .transport_error_code_ = result.transport_error_code_,
+        .application_error_code_ = result.application_error_code_,
+    };
 }
 
 }  // namespace
 
 class http3_quic_connection::impl final {
 public:
+    [[nodiscard]] static detail::http3_engine_options resolve_http3_options(const engine_options& options, http3_received_data_credit_sink sink, void* context) {
+        constexpr auto max_stream_count = std::uint64_t{1} << 60;  // RFC 9000 §4.6
+        if (options.initial_max_streams_bidi_ > max_stream_count || options.initial_max_streams_uni_ > max_stream_count ||
+            options.initial_max_data_ > NGTCP2_MAX_VARINT || options.initial_max_stream_data_ > NGTCP2_MAX_VARINT ||
+            options.active_connection_id_limit_ < 2 || options.active_connection_id_limit_ > NGTCP2_MAX_VARINT ||
+            options.max_udp_payload_size_ < NGTCP2_MAX_UDP_PAYLOAD_SIZE || options.max_udp_payload_size_ > NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE) {
+            throw std::invalid_argument("invalid QUIC transport limits");
+        }
+        if (options.max_native_memory_bytes_ == 0) {
+            throw std::invalid_argument("invalid QUIC native memory budget");
+        }
+        auto http_options = options.http3_;
+        http_options.own_data_events_ = true;
+        http_options.memory_ = options.memory_;
+        http_options.max_native_memory_bytes_ = options.max_native_memory_bytes_;
+        http_options.received_data_credit_sink_ = sink;
+        http_options.received_data_credit_context_ = context;
+        return http_options;
+    }
+
     enum class close_state : std::uint8_t {
         open,
         close_pending,
@@ -178,21 +228,24 @@ public:
         std::vector<std::byte> bytes_;
     };
 
-    impl(http_connection_role role, const http3_quic_connection_options& options) :
+    impl(http_connection_role role, const engine_options& options) :
         role_(role),
         callback_context_(options.callback_context_),
         max_udp_payload_size_(options.max_udp_payload_size_),
         max_pending_datagram_bytes_(options.max_pending_datagram_bytes_),
+        memory_(options.max_native_memory_bytes_, false, options.memory_),
         memory_table_(detail::make_c_library_mem_table<ngtcp2_mem>(memory_)),
         http3_options_(resolve_http3_options(options, return_received_data_credit, this)),
-        http3_(role, http3_options_, options.initial_max_streams_bidi_) {
+        http3_(role, http3_options_, options.initial_max_streams_bidi_, &memory_) {
         ngtcp2_ccerr_default(&close_error_);
         const bool server = role == http_connection_role::server;
-        if (options.handshake_timeout_.count() < 0 || options.idle_timeout_.count() < 0 || options.max_pending_datagram_bytes_ == 0 || options.source_connection_id_.empty() || (!server && options.destination_connection_id_.size() < quic_min_initial_dcid_bytes)) {
+        const auto native_handshake_timeout = to_native_timeout(options.handshake_timeout_, (std::numeric_limits<ngtcp2_duration>::max)());
+        const auto native_idle_timeout = to_native_timeout(options.idle_timeout_, 0);
+        if (options.max_pending_datagram_bytes_ == 0 || options.source_connection_id_.empty() || (!server && options.destination_connection_id_.size() < quic_min_initial_dcid_bytes)) {
             throw std::invalid_argument("invalid HTTP/3 QUIC connection options");
         }
-        if (server != options.original_destination_connection_id_.has_value() || (!server && (options.retry_source_connection_id_.has_value() || !options.retry_token_.empty() || options.stateless_reset_token_.has_value() || options.disable_active_migration_))) {
-            throw std::invalid_argument("QUIC server-only transport parameters are mismatched to the role");
+        if (server && (!options.original_destination_connection_id_.has_value() || options.original_destination_connection_id_->empty())) {
+            throw std::invalid_argument("QUIC server original destination connection ID is required");
         }
         if (server && (options.retry_source_connection_id_.has_value() != !options.retry_token_.empty() || (options.retry_source_connection_id_.has_value() && options.retry_source_connection_id_->empty()))) {
             throw std::invalid_argument("invalid HTTP/3 QUIC connection options");
@@ -248,7 +301,7 @@ public:
         ngtcp2_settings settings;
         ngtcp2_settings_default(&settings);
         settings.initial_ts = options.initial_timestamp_;
-        settings.handshake_timeout = to_native_duration(options.handshake_timeout_);
+        settings.handshake_timeout = native_handshake_timeout;
         settings.max_tx_udp_payload_size = options.max_udp_payload_size_;
 
         ngtcp2_transport_params transport_params;
@@ -259,7 +312,7 @@ public:
         transport_params.initial_max_stream_data_uni = options.initial_max_stream_data_;
         transport_params.initial_max_streams_bidi = options.initial_max_streams_bidi_;
         transport_params.initial_max_streams_uni = options.initial_max_streams_uni_;
-        transport_params.max_idle_timeout = to_native_duration(options.idle_timeout_);
+        transport_params.max_idle_timeout = native_idle_timeout;
         transport_params.active_connection_id_limit = options.active_connection_id_limit_;
         transport_params.max_datagram_frame_size = options.http3_.enable_h3_datagram_ ? options.max_udp_payload_size_ : 0;
         if (server) {
@@ -437,7 +490,7 @@ public:
         if (!early_http3_) {
             return;
         }
-        auto replacement = http3_connection::client(http3_options_);
+        http3_connection replacement(http_connection_role::client, http3_options_, 0, &memory_);
         if (packet_input_) {
             replacement.begin_packet_input();
         }
@@ -482,7 +535,7 @@ public:
             if (value.role_ == http_connection_role::server && (stream_id & 3) == 0 && (flags & NGTCP2_STREAM_DATA_FLAG_0RTT) != 0) {
                 value.http3_.mark_early_data(public_stream_id);
             }
-            const auto result = value.http3_.read_stream(public_stream_id, {reinterpret_cast<const std::byte*>(data), size}, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0, ngtcp2_conn_get_timestamp(connection));
+            const auto result = value.http3_.read_stream(public_stream_id, {reinterpret_cast<const std::byte*>(data), size}, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0 ? http_stream_end::end_stream : http_stream_end::keep_open, ngtcp2_conn_get_timestamp(connection));
             if (result.status_ != http3_transport_status::accepted) {
                 value.fail_application(result.error_code_.value_or(http3_error_code::internal_error));
                 return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -578,7 +631,7 @@ public:
     http3_quic_owner_callbacks owner_callbacks_{};
     std::unique_ptr<ngtcp2_conn, conn_deleter> connection_;
     ngtcp2_ccerr close_error_{};
-    http3_connection_options http3_options_;
+    detail::http3_engine_options http3_options_;
     http3_connection http3_;
     std::optional<std::deque<queued_datagram>> datagrams_;
     std::size_t pending_datagram_bytes_{0};
@@ -595,15 +648,89 @@ public:
     std::exception_ptr callback_error_;
 };
 
-http3_quic_connection::http3_quic_connection(http_connection_role role, const http3_quic_connection_options& options) :
+http3_quic_connection::http3_quic_connection(http_connection_role role, const engine_options& options) :
     impl_(std::make_unique<impl>(role, options)) {}
 
-http3_quic_connection http3_quic_connection::client(const http3_quic_connection_options& options) {
-    return http3_quic_connection(http_connection_role::client, options);
+http3_quic_connection http3_quic_connection::client(const http3_quic_client_options& options) {
+    return http3_quic_connection(http_connection_role::client,
+        engine_options{
+            .configure_crypto_callbacks_ = options.configure_crypto_callbacks_,
+            .owner_callbacks_ = options.owner_callbacks_,
+            .source_connection_id_ = options.source_connection_id_,
+            .destination_connection_id_ = options.destination_connection_id_,
+            .initial_path_ = options.initial_path_,
+            .version_ = options.version_,
+            .initial_timestamp_ = options.initial_timestamp_,
+            .handshake_timeout_ = options.handshake_timeout_,
+            .idle_timeout_ = options.idle_timeout_,
+            .initial_max_data_ = options.initial_max_data_,
+            .initial_max_stream_data_ = options.initial_max_stream_data_,
+            .initial_max_streams_bidi_ = options.initial_max_streams_bidi_,
+            .initial_max_streams_uni_ = options.initial_max_streams_uni_,
+            .active_connection_id_limit_ = options.active_connection_id_limit_,
+            .max_udp_payload_size_ = options.max_udp_payload_size_,
+            .max_pending_datagram_bytes_ = options.max_pending_datagram_bytes_,
+            .callback_context_ = options.callback_context_,
+            .http3_ = {
+                .max_field_section_size_ = options.http3_.max_field_section_size_,
+                .max_concurrent_streams_ = options.http3_.max_concurrent_streams_,
+                .qpack_max_dtable_capacity_ = options.http3_.qpack_max_dtable_capacity_,
+                .qpack_blocked_streams_ = options.http3_.qpack_blocked_streams_,
+                .max_stream_output_bytes_ = options.http3_.max_stream_output_bytes_,
+                .enable_connect_protocol_ = false,
+                .enable_h3_datagram_ = options.http3_.enable_h3_datagram_,
+                .frame_observer_ = options.http3_.frame_observer_,
+                .field_observer_ = options.http3_.field_observer_,
+                .observer_context_ = options.http3_.observer_context_,
+                .request_target_policy_ = options.http3_.request_target_policy_,
+            },
+            .memory_ = options.memory_,
+            .max_native_memory_bytes_ = options.max_native_memory_bytes_,
+        });
 }
 
-http3_quic_connection http3_quic_connection::server(const http3_quic_connection_options& options) {
-    return http3_quic_connection(http_connection_role::server, options);
+http3_quic_connection http3_quic_connection::server(const http3_quic_server_options& options) {
+    return http3_quic_connection(http_connection_role::server,
+        engine_options{
+            .configure_crypto_callbacks_ = options.configure_crypto_callbacks_,
+            .owner_callbacks_ = options.owner_callbacks_,
+            .source_connection_id_ = options.source_connection_id_,
+            .destination_connection_id_ = options.destination_connection_id_,
+            .original_destination_connection_id_ = options.original_destination_connection_id_,
+            .retry_source_connection_id_ = options.retry_source_connection_id_,
+            .retry_token_ = options.retry_token_.view(),
+            .stateless_reset_token_ = options.stateless_reset_token_,
+            .disable_active_migration_ = options.disable_active_migration_,
+            .initial_path_ = options.initial_path_,
+            .version_ = options.version_,
+            .initial_timestamp_ = options.initial_timestamp_,
+            .handshake_timeout_ = options.handshake_timeout_,
+            .idle_timeout_ = options.idle_timeout_,
+            .initial_max_data_ = options.initial_max_data_,
+            .initial_max_stream_data_ = options.initial_max_stream_data_,
+            .initial_max_streams_bidi_ = options.initial_max_streams_bidi_,
+            .initial_max_streams_uni_ = options.initial_max_streams_uni_,
+            .active_connection_id_limit_ = options.active_connection_id_limit_,
+            .max_udp_payload_size_ = options.max_udp_payload_size_,
+            .max_pending_datagram_bytes_ = options.max_pending_datagram_bytes_,
+            .callback_context_ = options.callback_context_,
+            .http3_ = {
+                .max_field_section_size_ = options.http3_.max_field_section_size_,
+                .max_concurrent_streams_ = options.http3_.max_concurrent_streams_,
+                .qpack_max_dtable_capacity_ = options.http3_.qpack_max_dtable_capacity_,
+                .qpack_blocked_streams_ = options.http3_.qpack_blocked_streams_,
+                .max_stream_output_bytes_ = options.http3_.max_stream_output_bytes_,
+                .enable_connect_protocol_ = options.http3_.enable_connect_protocol_,
+                .enable_h3_datagram_ = options.http3_.enable_h3_datagram_,
+                .origins_ = options.http3_.origins_.view(),
+                .frame_observer_ = options.http3_.frame_observer_,
+                .field_observer_ = options.http3_.field_observer_,
+                .observer_context_ = options.http3_.observer_context_,
+                .request_target_policy_ = options.http3_.request_target_policy_,
+            },
+            .memory_ = options.memory_,
+            .max_native_memory_bytes_ = options.max_native_memory_bytes_,
+        });
 }
 
 http3_quic_connection::~http3_quic_connection() = default;
@@ -842,152 +969,135 @@ http3_quic_result http3_quic_connection::receive_datagram(const http3_quic_path&
     return impl_->fail_transport(result);
 }
 
-http3_quic_result http3_quic_connection::next_datagram(std::size_t capacity, quic_timestamp timestamp, http3_quic_datagram& output) {
-    capacity = (std::min)(capacity, impl_->max_udp_payload_size_);
+http3_quic_datagram_result http3_quic_connection::next_datagram(std::span<std::byte> buffer, quic_timestamp timestamp) {
+    const std::size_t capacity = (std::min)(buffer.size(), impl_->max_udp_payload_size_);
     if (capacity == 0) {
         return {.status_ = http3_quic_status::invalid_state};
     }
-    output.ecn_ = NGTCP2_ECN_NOT_ECT;
-    output.path_ = {};
 
     if (impl_->state_ == impl::close_state::closing || impl_->state_ == impl::close_state::draining) {
-        output.bytes_.clear();
-        return impl_->closed_result();
+        return to_datagram_result(impl_->closed_result());
     }
     ngtcp2_path_storage path_storage;
     ngtcp2_path_storage_zero(&path_storage);
-    std::array<std::uint8_t, 1500> inline_packet;
-    std::uint8_t* packet_buf = inline_packet.data();
-    if (capacity > inline_packet.size()) {
-        output.bytes_.resize(capacity);
-        packet_buf = reinterpret_cast<std::uint8_t*>(output.bytes_.data());
-    } else {
-        output.bytes_.clear();
+    auto* const packet_buf = reinterpret_cast<std::uint8_t*>(buffer.data());
+
+    if (impl_->state_ == impl::close_state::close_pending) {
+        ngtcp2_pkt_info packet_info{};
+        const auto written = ngtcp2_conn_write_connection_close(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &impl_->close_error_, timestamp);
+        impl_->state_ = impl::close_state::closing;
+        impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
+        if (written <= 0) {
+            return to_datagram_result(impl_->closed_result());
+        }
+        return {
+            .status_ = http3_quic_status::accepted,
+            .written_bytes_ = static_cast<std::size_t>(written),
+            .path_ = from_native_path(path_storage.path),
+            .ecn_ = packet_info.ecn,
+            .transport_error_code_ = impl_->transport_error_,
+            .application_error_code_ = impl_->application_error_,
+        };
     }
-    const auto commit_written_packet = [&](std::size_t written_size) {
-        if (packet_buf == inline_packet.data()) {
-            output.bytes_.assign(reinterpret_cast<const std::byte*>(inline_packet.data()), reinterpret_cast<const std::byte*>(inline_packet.data() + written_size));
-        } else {
-            output.bytes_.resize(written_size);
-        }
+
+    const auto fail_transport_pkt = [&](int error) noexcept {
+        return to_datagram_result(impl_->fail_transport(error));
     };
-    try {
-        if (impl_->state_ == impl::close_state::close_pending) {
-            ngtcp2_pkt_info packet_info{};
-            const auto written = ngtcp2_conn_write_connection_close(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &impl_->close_error_, timestamp);
-            impl_->state_ = impl::close_state::closing;
+    const auto fail_app_pkt = [&](std::optional<http3_error_code> error = std::nullopt) noexcept {
+        return to_datagram_result(impl_->fail_application(error.value_or(impl_->http3_.connection_error().value_or(http3_error_code::internal_error))));
+    };
+
+    for (;;) {
+        http3_stream_output stream_output;
+        const auto pending = impl_->http3_started_ ? impl_->http3_.peek_output(capacity, stream_output) : http3_transport_result{.status_ = http3_transport_status::would_block};
+        ngtcp2_pkt_info packet_info{};
+        ngtcp2_ssize written = 0;
+
+        if (impl_->http3_started_) {
+            while (impl_->datagrams_ && !impl_->datagrams_->empty() && !impl_->http3_.datagram_prefix(impl_->datagrams_->front().stream_id_)) {
+                impl_->pending_datagram_bytes_ -= impl_->datagrams_->front().bytes_.size();
+                impl_->datagrams_->pop_front();
+            }
+        }
+        if (impl_->http3_started_ && impl_->datagrams_ && !impl_->datagrams_->empty() && (impl_->datagram_turn_ || pending.status_ == http3_transport_status::would_block)) {
+            auto& datagram = impl_->datagrams_->front().bytes_;
+            const ngtcp2_vec vector{reinterpret_cast<std::uint8_t*>(datagram.data()), datagram.size()};
+            int accepted = 0;
+            written = ngtcp2_conn_writev_datagram(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, &vector, 1, timestamp);
+            if (accepted != 0) {
+                impl_->pending_datagram_bytes_ -= datagram.size();
+                impl_->datagrams_->pop_front();
+            }
+            impl_->datagram_turn_ = false;
             impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
-            if (written <= 0) {
-                output.bytes_.clear();
-                return impl_->closed_result();
+            if (written < 0) {
+                return fail_transport_pkt(static_cast<int>(written));
             }
-            output.ecn_ = packet_info.ecn;
-            output.path_ = from_native_path(path_storage.path);
-            commit_written_packet(static_cast<std::size_t>(written));
-            return {.transport_error_code_ = impl_->transport_error_, .application_error_code_ = impl_->application_error_};
+            if (written > 0) {
+                ngtcp2_conn_update_pkt_tx_time(impl_->connection_.get(), timestamp);
+                return {
+                    .status_ = http3_quic_status::accepted,
+                    .written_bytes_ = static_cast<std::size_t>(written),
+                    .path_ = from_native_path(path_storage.path),
+                    .ecn_ = packet_info.ecn,
+                };
+            }
         }
-
-        const auto fail_transport_pkt = [&](int error) noexcept {
-            output.bytes_.clear();
-            return impl_->fail_transport(error);
-        };
-        const auto fail_app_pkt = [&](std::optional<http3_error_code> error = std::nullopt) noexcept {
-            output.bytes_.clear();
-            return impl_->fail_application(error.value_or(impl_->http3_.connection_error().value_or(http3_error_code::internal_error)));
-        };
-
-        for (;;) {
-            http3_stream_output stream_output;
-            const auto pending = impl_->http3_started_ ? impl_->http3_.peek_output(capacity, stream_output) : http3_transport_result{.status_ = http3_transport_status::would_block};
-            ngtcp2_pkt_info packet_info{};
-            ngtcp2_ssize written = 0;
-
-            if (impl_->http3_started_) {
-                while (impl_->datagrams_ && !impl_->datagrams_->empty() && !impl_->http3_.datagram_prefix(impl_->datagrams_->front().stream_id_)) {
-                    impl_->pending_datagram_bytes_ -= impl_->datagrams_->front().bytes_.size();
-                    impl_->datagrams_->pop_front();
-                }
+        impl_->datagram_turn_ = true;
+        if (pending.status_ == http3_transport_status::accepted) {
+            std::array<ngtcp2_vec, 16> vectors{};
+            for (std::size_t index = 0; index < stream_output.buffer_count_; ++index) {
+                vectors[index] = {
+                    const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(stream_output.buffers_[index].data())),
+                    stream_output.buffers_[index].size(),
+                };
             }
-            if (impl_->http3_started_ && impl_->datagrams_ && !impl_->datagrams_->empty() && (impl_->datagram_turn_ || pending.status_ == http3_transport_status::would_block)) {
-                auto& datagram = impl_->datagrams_->front().bytes_;
-                const ngtcp2_vec vector{reinterpret_cast<std::uint8_t*>(datagram.data()), datagram.size()};
-                int accepted = 0;
-                written = ngtcp2_conn_writev_datagram(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, &vector, 1, timestamp);
-                if (accepted != 0) {
-                    impl_->pending_datagram_bytes_ -= datagram.size();
-                    impl_->datagrams_->pop_front();
-                }
-                impl_->datagram_turn_ = false;
-                impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
-                if (written < 0) {
-                    return fail_transport_pkt(static_cast<int>(written));
-                }
-                if (written > 0) {
-                    ngtcp2_conn_update_pkt_tx_time(impl_->connection_.get(), timestamp);
-                    output.ecn_ = packet_info.ecn;
-                    output.path_ = from_native_path(path_storage.path);
-                    commit_written_packet(static_cast<std::size_t>(written));
-                    return {};
-                }
+            const auto native_stream_id = try_quic_stream_id(stream_output.stream_id_);
+            if (!native_stream_id) {
+                return fail_app_pkt();
             }
-            impl_->datagram_turn_ = true;
-            if (pending.status_ == http3_transport_status::accepted) {
-                std::array<ngtcp2_vec, 16> vectors{};
-                for (std::size_t index = 0; index < stream_output.buffer_count_; ++index) {
-                    vectors[index] = {
-                        const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(stream_output.buffers_[index].data())),
-                        stream_output.buffers_[index].size(),
-                    };
-                }
-                const auto native_stream_id = try_quic_stream_id(stream_output.stream_id_);
-                if (!native_stream_id) {
+            ngtcp2_ssize accepted = -1;
+            const std::uint32_t flags = stream_output.fin_ ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE;
+            written = ngtcp2_conn_writev_stream(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &accepted, flags, *native_stream_id, vectors.data(), stream_output.buffer_count_, timestamp);
+            impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
+            if (written == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+                if (impl_->http3_.block_stream(stream_output.stream_id_) != http3_transport_status::accepted) {
                     return fail_app_pkt();
                 }
-                ngtcp2_ssize accepted = -1;
-                const std::uint32_t flags = stream_output.fin_ ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE;
-                written = ngtcp2_conn_writev_stream(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &accepted, flags, *native_stream_id, vectors.data(), stream_output.buffer_count_, timestamp);
-                impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
-                if (written == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
-                    if (impl_->http3_.block_stream(stream_output.stream_id_) != http3_transport_status::accepted) {
-                        return fail_app_pkt();
-                    }
-                    continue;
-                }
-                if (written == NGTCP2_ERR_STREAM_SHUT_WR || written == NGTCP2_ERR_STREAM_NOT_FOUND) {
-                    if (impl_->http3_.shutdown_stream_write(stream_output.stream_id_) != http3_transport_status::accepted) {
-                        return fail_app_pkt();
-                    }
-                    continue;
-                }
-                if (written < 0) {
-                    return fail_transport_pkt(static_cast<int>(written));
-                }
-                if (accepted >= 0 && impl_->http3_.commit_output(stream_output.stream_id_, static_cast<std::size_t>(accepted)) != http3_transport_status::accepted) {
+                continue;
+            }
+            if (written == NGTCP2_ERR_STREAM_SHUT_WR || written == NGTCP2_ERR_STREAM_NOT_FOUND) {
+                if (impl_->http3_.shutdown_stream_write(stream_output.stream_id_) != http3_transport_status::accepted) {
                     return fail_app_pkt();
                 }
-            } else if (pending.status_ == http3_transport_status::would_block) {
-                written = ngtcp2_conn_write_pkt(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, timestamp);
-                impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
-                if (written < 0) {
-                    return fail_transport_pkt(static_cast<int>(written));
-                }
-            } else {
-                return fail_app_pkt(pending.error_code_);
+                continue;
             }
-
-            if (written == 0) {
-                output.bytes_.clear();
-                return {.status_ = http3_quic_status::would_block};
+            if (written < 0) {
+                return fail_transport_pkt(static_cast<int>(written));
             }
-            ngtcp2_conn_update_pkt_tx_time(impl_->connection_.get(), timestamp);
-            output.ecn_ = packet_info.ecn;
-            output.path_ = from_native_path(path_storage.path);
-            commit_written_packet(static_cast<std::size_t>(written));
-            return {};
+            if (accepted >= 0 && impl_->http3_.commit_output(stream_output.stream_id_, static_cast<std::size_t>(accepted)) != http3_transport_status::accepted) {
+                return fail_app_pkt();
+            }
+        } else if (pending.status_ == http3_transport_status::would_block) {
+            written = ngtcp2_conn_write_pkt(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, timestamp);
+            impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
+            if (written < 0) {
+                return fail_transport_pkt(static_cast<int>(written));
+            }
+        } else {
+            return fail_app_pkt(pending.error_code_);
         }
-    } catch (...) {
-        output.bytes_.clear();
-        throw;
+
+        if (written == 0) {
+            return {.status_ = http3_quic_status::would_block};
+        }
+        ngtcp2_conn_update_pkt_tx_time(impl_->connection_.get(), timestamp);
+        return {
+            .status_ = http3_quic_status::accepted,
+            .written_bytes_ = static_cast<std::size_t>(written),
+            .path_ = from_native_path(path_storage.path),
+            .ecn_ = packet_info.ecn,
+        };
     }
 }
 
@@ -1134,6 +1244,10 @@ std::optional<std::uint64_t> http3_quic_connection::transport_error() const noex
     return impl_->transport_error_;
 }
 
+std::size_t http3_quic_connection::live_native_memory_bytes() const noexcept {
+    return impl_->memory_.live_bytes();
+}
+
 quic_packet_version_cid decode_quic_packet_version_cid(byte_view packet, std::size_t short_dcid_size) noexcept {
     if (packet.empty() || ((std::to_integer<unsigned int>(packet.front()) & 0x80U) == 0 && short_dcid_size > quic_max_cid_bytes)) {
         return {};
@@ -1169,16 +1283,17 @@ std::optional<quic_initial_packet_header> decode_quic_initial_packet(byte_view p
     };
 }
 
-std::size_t write_quic_version_negotiation_packet(mutable_byte_view output, std::uint8_t unused_random, byte_view dcid, byte_view scid, std::span<const std::uint32_t> supported_versions) noexcept {
+std::size_t write_quic_version_negotiation_packet(mutable_byte_view output, std::uint8_t unused_random, byte_view dcid, byte_view scid, argument_list<std::uint32_t> supported_versions) noexcept {
     constexpr auto max_cid_length = (std::numeric_limits<std::uint8_t>::max)();
-    if (dcid.size() > max_cid_length || scid.size() > max_cid_length || supported_versions.empty()) {
+    const auto versions = supported_versions.span();
+    if (dcid.size() > max_cid_length || scid.size() > max_cid_length || versions.empty()) {
         return 0;
     }
     const auto header_bytes = 7 + dcid.size() + scid.size();
-    if (output.size() < header_bytes || supported_versions.size() > (output.size() - header_bytes) / sizeof(std::uint32_t)) {
+    if (output.size() < header_bytes || versions.size() > (output.size() - header_bytes) / sizeof(std::uint32_t)) {
         return 0;
     }
-    const auto written = ngtcp2_pkt_write_version_negotiation(reinterpret_cast<std::uint8_t*>(output.data()), output.size(), unused_random, reinterpret_cast<const std::uint8_t*>(dcid.data()), dcid.size(), reinterpret_cast<const std::uint8_t*>(scid.data()), scid.size(), supported_versions.data(), supported_versions.size());
+    const auto written = ngtcp2_pkt_write_version_negotiation(reinterpret_cast<std::uint8_t*>(output.data()), output.size(), unused_random, reinterpret_cast<const std::uint8_t*>(dcid.data()), dcid.size(), reinterpret_cast<const std::uint8_t*>(scid.data()), scid.size(), versions.data(), versions.size());
     return written > 0 ? static_cast<std::size_t>(written) : 0;
 }
 

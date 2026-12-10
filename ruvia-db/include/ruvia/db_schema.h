@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_DATABASE
+
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -94,6 +96,23 @@ struct db_entity_table_options final {
     std::vector<db_schema_constraint> constraints_{};
     bool if_not_exists_{false};
     bool temporary_{false};
+};
+
+struct db_create_options final {
+    bool if_not_exists_{false};
+};
+
+struct db_drop_options final {
+    bool if_exists_{false};
+};
+
+struct db_replace_options final {
+    bool replace_{false};
+};
+
+struct db_column_rename final {
+    borrowed_text from_{};
+    borrowed_text to_{};
 };
 
 namespace detail {
@@ -262,19 +281,19 @@ void populate_entity_table(table_type& table_value, const options_type& options,
 template <typename derived_type>
 class db_schema_clauses {
 public:
-    void create_schema(std::string_view name, bool if_not_exists = false);
+    void create_schema(std::string_view name, const db_create_options& options = {});
     void create_table(const db_table_definition& table);
     template <typename entity_type>
     void create_relation_tables();
-    void rename_table(std::string_view table, std::string_view name);
-    void add_column(std::string_view table, const db_schema_column& column, bool if_not_exists = false);
-    void rename_column(std::string_view table, std::string_view column, std::string_view name);
+    void rename_table(std::string_view table, std::string_view new_name);
+    void add_column(std::string_view table, const db_schema_column& column, const db_create_options& options = {});
+    void rename_column(std::string_view table, const db_column_rename& rename);
     void set_column_default(std::string_view table, std::string_view column, const db_expr& expression);
     void drop_column_default(std::string_view table, std::string_view column);
     void add_constraint(std::string_view table, const db_schema_constraint& constraint);
     void create_index(const db_index_definition& index);
     template <typename query_type>
-    void create_view(std::string_view name, const db_query_clauses<query_type>& query, bool replace = false);
+    void create_view(std::string_view name, const db_query_clauses<query_type>& query, const db_replace_options& options = {});
     template <typename query_type>
     void execute(const db_query_clauses<query_type>& query);
     [[nodiscard]] std::vector<db_migration> compile(std::string_view id) const;
@@ -313,11 +332,12 @@ public:
     using base_type::create_table;
     template <typename entity_type>
     void create_table(const db_entity_table_options& options = {});
-    void drop_schema(std::string_view name, bool if_exists = false);
-    void drop_table(std::string_view table, bool if_exists = false);
-    void drop_column(std::string_view table, std::string_view column, bool if_exists = false);
-    void drop_constraint(std::string_view table, std::string_view name, bool if_exists = false);
-    void drop_view(std::string_view name, bool if_exists = false);
+    void drop_schema(std::string_view name, const db_drop_options& options = {});
+    void drop_table(std::string_view table, const db_drop_options& options = {});
+    void drop_column(std::string_view table, std::string_view column, const db_drop_options& options = {});
+    void drop_constraint(std::string_view table, std::string_view name, const db_drop_options& options = {});
+    void drop_index(std::string_view table, std::string_view name, const db_drop_options& options = {});
+    void drop_view(std::string_view name, const db_drop_options& options = {});
 
     [[nodiscard]] db_driver driver() const noexcept {
         return driver_;
@@ -364,24 +384,24 @@ private:
 };
 
 template <typename derived_type>
-void db_schema_clauses<derived_type>::create_schema(std::string_view name, bool if_not_exists) {
-    target_schema().do_create_schema(name, if_not_exists);
+void db_schema_clauses<derived_type>::create_schema(std::string_view name, const db_create_options& options) {
+    target_schema().do_create_schema(name, options.if_not_exists_);
 }
 template <typename derived_type>
 void db_schema_clauses<derived_type>::create_table(const db_table_definition& table) {
     target_schema().do_create_table(table);
 }
 template <typename derived_type>
-void db_schema_clauses<derived_type>::rename_table(std::string_view table, std::string_view name) {
-    target_schema().do_rename_table(table, name);
+void db_schema_clauses<derived_type>::rename_table(std::string_view table, std::string_view new_name) {
+    target_schema().do_rename_table(table, new_name);
 }
 template <typename derived_type>
-void db_schema_clauses<derived_type>::add_column(std::string_view table, const db_schema_column& column, bool if_not_exists) {
-    target_schema().do_add_column(table, column, if_not_exists);
+void db_schema_clauses<derived_type>::add_column(std::string_view table, const db_schema_column& column, const db_create_options& options) {
+    target_schema().do_add_column(table, column, options.if_not_exists_);
 }
 template <typename derived_type>
-void db_schema_clauses<derived_type>::rename_column(std::string_view table, std::string_view column, std::string_view name) {
-    target_schema().do_rename_column(table, column, name);
+void db_schema_clauses<derived_type>::rename_column(std::string_view table, const db_column_rename& rename) {
+    target_schema().do_rename_column(table, rename.from_, rename.to_);
 }
 template <typename derived_type>
 void db_schema_clauses<derived_type>::set_column_default(std::string_view table, std::string_view column, const db_expr& expression) {
@@ -401,8 +421,8 @@ void db_schema_clauses<derived_type>::create_index(const db_index_definition& in
 }
 template <typename derived_type>
 template <typename query_type>
-void db_schema_clauses<derived_type>::create_view(std::string_view name, const db_query_clauses<query_type>& query, bool replace) {
-    target_schema().do_create_view(name, query.target_query(), replace);
+void db_schema_clauses<derived_type>::create_view(std::string_view name, const db_query_clauses<query_type>& query, const db_replace_options& options) {
+    target_schema().do_create_view(name, query.target_query(), options.replace_);
 }
 template <typename derived_type>
 template <typename query_type>
@@ -464,3 +484,5 @@ void db_schema_clauses<derived_type>::create_relation_tables() {
 }
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_DATABASE

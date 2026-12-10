@@ -586,7 +586,7 @@ bool select_handshake_certificate(SSL* ssl, http_server_session_config& session,
                     return false;
                 }
                 const auto& endpoints = binding->fields_.endpoints_;
-                const tls_certificate_selection input{.connection_id_ = endpoints.connection_id(), .remote_address_ = endpoints.remote().address(), .remote_port_ = endpoints.remote().port().value(), .server_name_ = server_name, .local_address_ = local ? std::optional(to_ip_address(*local)) : std::nullopt, .local_port_ = endpoints.local().port().value(), .quic_ = binding->fields_.quic_, .legacy_version_ = static_cast<std::uint16_t>(SSL_client_hello_get0_legacy_version(ssl)), .cipher_suites_ = *cipher_suites, .signature_algorithms_ = *signature_algorithms, .supported_versions_ = *supported_versions, .supported_groups_ = *supported_groups, .alpn_ = *alpn};
+                const tls_certificate_selection input{.connection_id_ = endpoints.connection_id(), .remote_address_ = endpoints.remote().address(), .remote_port_ = endpoints.remote().port(), .server_name_ = server_name, .local_address_ = local ? std::optional(to_ip_address(*local)) : std::nullopt, .local_port_ = endpoints.local().port(), .carrier_ = binding->fields_.carrier_, .legacy_version_ = static_cast<std::uint16_t>(SSL_client_hello_get0_legacy_version(ssl)), .cipher_suites_ = *cipher_suites, .signature_algorithms_ = *signature_algorithms, .supported_versions_ = *supported_versions, .supported_groups_ = *supported_groups, .alpn_ = *alpn};
                 selected = (*identities.select_certificate_)(input);
             }
             if (selected) {
@@ -619,7 +619,7 @@ void configure_family(http_server_session_config& session, tls_context_family fa
     auto* native = context_value.native_handle();
     if (quic) {
 #if defined(RUVIA_ENABLE_HTTP3)
-        configure_http3_server_tls_context(*native, session.http3_->early_data_);
+        configure_http3_server_tls_context(*native, session.http3_->early_data_ ? http3_quic_early_data::enabled : http3_quic_early_data::disabled);
 #endif
     } else {
         context_value.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 | asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::single_dh_use);

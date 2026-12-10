@@ -9,6 +9,14 @@
 
 namespace ruvia {
 
+// Transport-independent sender policy for RFC 9110's only standardized
+// request expectation. Every writer owns generation of the Expect field so
+// callers cannot create a wire/state-machine mismatch.
+enum class http_client_request_expectation : std::uint8_t {
+    none,
+    continue_,
+};
+
 // Whether the framing/lifecycle owner has established that request content will
 // follow the initial head. Keep this typed: HTTP/1 derives it from its body plan,
 // while HTTP/2 combines its receive-half and remaining-content states so an open
@@ -19,8 +27,14 @@ enum class http_request_content_indication : std::uint8_t { no_content,
 // RFC 9110 Section 10.1.1 forbids a client from generating 100-continue when
 // the request has no content. Keep this sender check next to the recipient-side
 // expectation state so HTTP/1 and HTTP/2 cannot derive different answers.
-[[nodiscard]] constexpr bool is_valid_http_client_expectation(bool has_continue, http_request_content_indication content) noexcept {
-    return !has_continue || content == http_request_content_indication::will_follow;
+[[nodiscard]] constexpr bool is_valid_http_client_expectation(http_client_request_expectation expectation, http_request_content_indication content) noexcept {
+    switch (expectation) {
+        case http_client_request_expectation::none:
+            return true;
+        case http_client_request_expectation::continue_:
+            return content == http_request_content_indication::will_follow;
+    }
+    return false;
 }
 
 // Whether the product accepts unknown expectation extensions. Expect remains

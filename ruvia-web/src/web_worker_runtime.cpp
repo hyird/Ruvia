@@ -36,9 +36,8 @@ web_worker_context::web_worker_context(const worker_ref& worker_value, const wor
     stop_token_(stop_token_value),
     worker_states_(worker_states),
     client_registries_(client_registries),
-    env_(env) {
-    operation_scope_.bind_worker(worker_value);
-}
+    env_(env),
+    operation_scope_(worker_) {}
 const worker_ref& web_worker_context::worker() const& noexcept {
     return worker_;
 }
@@ -70,7 +69,7 @@ bool web_worker_ref::is_current() const noexcept {
     return dispatch_ && dispatch_->is_current();
 }
 
-worker_id_type web_worker_ref::id() const noexcept {
+worker_id web_worker_ref::id() const noexcept {
     return dispatch_ ? dispatch_->id() : 0;
 }
 
@@ -176,7 +175,7 @@ bool web_worker_dispatch::is_current() const noexcept {
     return worker_.is_current();
 }
 
-worker_id_type web_worker_dispatch::id() const noexcept {
+worker_id web_worker_dispatch::id() const noexcept {
     return worker_.id();
 }
 
@@ -299,7 +298,11 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
     background_tasks_(runtime_.worker()),
     options_(std::move(validated_options)),
     static_roots_(options_, runtime_.worker(), worker_state_),
-    capabilities_(io_context_, runtime_.worker(), capabilities,
+    loop_stop_(runtime_.loop().on_stop([this]() -> task<void> {
+        stop_service_on_context();
+        co_return;
+    })),
+    capabilities_(runtime_.loop(), capabilities,
         worker_capability_options{
             .default_rate_limit_ = options_.default_rate_limit_per_worker_,
             .route_rate_limits_ = routes_.has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent,
@@ -348,15 +351,16 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
         serve_on_context();
     },
         .stop_admission_ =
-            [this] {
+            [this]() noexcept {
         stop_admission_on_context();
     },
         .finalize_ =
-            [this] {
+            [this]() noexcept {
         finalize_on_context();
     },
         .failure_ =
             [this](std::exception_ptr failure) noexcept {
+        stop_source_.request_stop();
         worker_failures_.fetch_add(1, std::memory_order_relaxed);
         options_.failure_.notify(failure);
     },
@@ -369,7 +373,6 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
 
 web_worker_runtime::~web_worker_runtime() {
     runtime_.request_stop();
-    runtime_.finalize();
     runtime_.join();
 }
 
@@ -390,10 +393,17 @@ void web_worker_runtime::serve_on_context() {
     connections_.open_admission();
 }
 
-void web_worker_runtime::stop_admission_on_context() noexcept {
+void web_worker_runtime::stop_service_on_context() noexcept {
+    if (std::exchange(service_stopped_, true)) {
+        return;
+    }
     worker_state_ = http_server_worker_state::stopped;
     stop_source_.request_stop();
     connections_.stop();
+}
+
+void web_worker_runtime::stop_admission_on_context() noexcept {
+    stop_service_on_context();
     runtime_.finalize();
 }
 

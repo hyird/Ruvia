@@ -89,6 +89,11 @@ private:
     http1_framing_kind kind_;
 };
 
+struct http1_connection_tokens final {
+    bool close_{false};
+    bool keep_alive_{false};
+};
+
 // Immutable request-side HTTP/1 persistence contract. Parsing establishes the
 // version and initial close policy; later body-consumption policy may only close.
 class http1_request_connection_plan final {
@@ -119,7 +124,7 @@ public:
     }
 
 private:
-    friend constexpr http1_request_connection_plan plan_http1_request_connection(http_protocol_version, bool, bool) noexcept;
+    friend constexpr http1_request_connection_plan plan_http1_request_connection(http_protocol_version, http1_connection_tokens) noexcept;
 
     constexpr http1_request_connection_plan(http_protocol_version version, http1_close_policy close_policy, bool tunnel_request) noexcept :
         version_(version),
@@ -132,10 +137,10 @@ private:
 };
 
 // The persistence a request's version and Connection options ask for (RFC 9112
-// section 9.3): HTTP/1.1 persists unless `close` is present; HTTP/1.0 persists
-// only with `keep_alive` and no `close`. `version` is http10 or http11.
-[[nodiscard]] inline constexpr http1_request_connection_plan plan_http1_request_connection(http_protocol_version version, bool close, bool keep_alive) noexcept {
-    const bool reuse = !close && (version == http_protocol_version::http11 || keep_alive);
+// section 9.3): HTTP/1.1 persists unless `close_` is present; HTTP/1.0 persists
+// only with `keep_alive_` and no `close_`. `version` is http10 or http11.
+[[nodiscard]] inline constexpr http1_request_connection_plan plan_http1_request_connection(http_protocol_version version, http1_connection_tokens tokens = {}) noexcept {
+    const bool reuse = !tokens.close_ && (version == http_protocol_version::http11 || tokens.keep_alive_);
     return {version, reuse ? http1_close_policy::allow_reuse : http1_close_policy::close_after_response, false};
 }
 

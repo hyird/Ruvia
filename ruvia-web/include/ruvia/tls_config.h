@@ -11,6 +11,7 @@
 #include <variant>
 #include <vector>
 
+#include "ruvia/connection_transport.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/move_only_function.h"
 
@@ -68,11 +69,11 @@ using tls_certificate_id = std::uint64_t;
 struct tls_certificate_selection final {
     std::uint64_t connection_id_{};
     ip_address remote_address_{};
-    std::uint16_t remote_port_{};
+    port_number remote_port_{};
     std::string_view server_name_{};
     std::optional<ip_address> local_address_{};
-    std::uint16_t local_port_{};
-    bool quic_{};
+    port_number local_port_{};
+    connection_carrier carrier_{connection_carrier::tcp};
     std::uint16_t legacy_version_{};
     std::span<const std::uint16_t> cipher_suites_{};
     std::span<const std::uint16_t> signature_algorithms_{};
@@ -80,13 +81,16 @@ struct tls_certificate_selection final {
     std::span<const std::uint16_t> supported_groups_{};
     std::span<const std::string_view> alpn_{};
 
+    [[nodiscard]] constexpr bool quic() const noexcept {
+        return carrier_ == connection_carrier::quic;
+    }
     [[nodiscard]] bool offers_signature_algorithm(std::uint16_t algorithm) const noexcept;
 };
 
 // nullopt rejects the handshake. Exceptions and IDs absent from the snapshot
 // also fail closed, including on resumed handshakes. Calls may run concurrently
 // on different workers; the callable must synchronize its own mutable state.
-using tls_certificate_selector = move_only_function<std::optional<tls_certificate_id>(const tls_certificate_selection&)>;
+using tls_certificate_selector = move_only_function<std::optional<tls_certificate_id>(const tls_certificate_selection&) const>;
 
 // The live certificate library referenced by tls_stored_identity and
 // tls_selected_identities; the class is defined in "tls_certificate_store.h".

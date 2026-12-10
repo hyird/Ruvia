@@ -28,6 +28,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/validation_issue.h"
 namespace ruvia {
 
 // The HTTP versions a request may use: at least one, each built into this
@@ -67,11 +68,11 @@ struct http_client_phase_timeouts final {
 // 按线序 await；字段借用只持续到回调完成。回调应响应 stop，不得等待本次
 // exchange 或依赖其释放池容量的操作；异常使该 exchange 失败。HTTP/2/3 只背压
 // 本响应，不阻塞其他流；总截止期不因回调挂起而暂停。重定向的每一跳共用同一回调。
-using http_client_informational_callback = move_only_function<task<void>(http_status_code, std::span<const http_header>, stop_token)>;
+using http_client_informational_callback = move_only_function<task<void>(http_status_code, const http_field_block&, stop_token)>;
 
 // Validates each numeric candidate address (ip_address, port) before it is dialed.
 // Every worker serving the alias calls the same shared target, possibly concurrently.
-using http_client_address_validator = move_only_function<bool(const ip_address&, std::uint16_t)>;
+using http_client_address_validator = move_only_function<bool(const ip_address&, port_number) const>;
 // Move-only: it owns the request's informational callback.
 struct http_client_request_options final {
     // nullopt 继承 origin 默认；false 为保留编码字段的原样流。
@@ -236,7 +237,7 @@ struct http_client_push_config final {
     bool enabled_{false};
     std::size_t max_queued_pushes_{16};
     std::size_t max_concurrent_pushes_{16};
-    std::optional<timeout_duration> timeout_{30000};
+    std::optional<timeout_duration> timeout_{std::chrono::seconds(30)};
 };
 
 struct http_client_upload_config final {
@@ -245,11 +246,11 @@ struct http_client_upload_config final {
     std::optional<http_content_length> content_length_{};
     http_client_request_expectation expectation_{http_client_request_expectation::none};
     std::size_t max_chunk_bytes_{64 * 1024};
-    timeout_duration continue_timeout_{1000};
+    timeout_duration continue_timeout_{std::chrono::seconds(1)};
 };
 
-// connect(...).connect(), udp(...).connect() and an HTTP/1.1 Upgrade request's
-// connect() select the protocol; this policy bounds
+// connect(...).open(), connect_udp(...).open() and an HTTP/1.1 Upgrade
+// request's upgrade() select the protocol; this policy bounds
 // the size of one transport write, independently of Capsule payload limits.
 struct http_client_tunnel_config final {
     std::size_t max_chunk_bytes_{64 * 1024};
@@ -258,9 +259,9 @@ struct http_client_tunnel_config final {
     // leaves it unbounded except by request_timeout_.
     std::optional<timeout_duration> idle_timeout_{};
 };
-// Bounds bytes retained by response collect_body(): per standalone client or,
-// in an application, across all registered aliases of one business worker. This is
-// independent of per-response limits and worker-owned memory.
+// The collected body's byte count remains charged while a bytes() or
+// json() result lives. JSON is charged by its input, not by model heap usage.
+// All aliases of a standalone client or application worker share the limit.
 struct http_client_result_budget_config final {
     std::size_t max_retained_bytes_{std::size_t{64} * 1024 * 1024};
     // Worker-local live response allocations, including compressed input,
@@ -296,8 +297,8 @@ struct http_client_connection_limits final {
     // Physical connections of every route and protocol, including dialing and
     // idle ones (like Go's MaxConnsPerHost). At the limit, the least recently
     // used idle connection is closed for a new dial; without one, requests wait
-    // within acquire_timeout_. nullopt leaves the count unbounded.
-    std::optional<std::size_t> max_open_{};
+    // within acquire_timeout_. Defaults to 256; nullopt leaves the count unbounded.
+    std::optional<std::size_t> max_open_{256};
     // Idle connections retained across all routes; beyond these, the least
     // recently used idle connection of that kind closes at once.
     std::size_t max_idle_http1_{64};
@@ -328,10 +329,10 @@ struct http_client_config final {
     std::size_t max_buffered_requests_{1024};
     std::size_t max_cookies_{256};
     std::size_t max_cookie_bytes_{std::size_t{32} * 1024};
-    timeout_duration connect_timeout_{5000};
+    timeout_duration connect_timeout_{std::chrono::seconds(5)};
     // Bound of each transport write. An ordinary HTTP/1 request head and
     // immediate content share one write; streamed upload chunks remain separate.
-    std::optional<timeout_duration> write_timeout_{30000};
+    std::optional<timeout_duration> write_timeout_{std::chrono::seconds(30)};
     // Inactivity bound of a response read, restarted by every read that
     // receives bytes: the response head, body, or an HTTP/2/3 stream's DATA.
     // Until the final response head, sending request content restarts it too:
@@ -340,7 +341,7 @@ struct http_client_config final {
     // (HTTP/2/3: to return flow-control credit) is not inactive. Accepted
     // tunnels use http_client_tunnel_config::idle_timeout_ instead. Expiry
     // fails the response with timeout within request_timeout_.
-    std::optional<timeout_duration> read_timeout_{30000};
+    std::optional<timeout_duration> read_timeout_{std::chrono::seconds(30)};
     // Total deadline of one exchange, from admission through connect,
     // request transfer, response head and the complete body, including the
     // time the body producer waits for a slow consumer (read(), pipe_to()) to
@@ -349,22 +350,27 @@ struct http_client_config final {
     // only tighten it; nullopt leaves no configured total upper bound.
     // Accepted WebSockets have no implicit total lifetime limit; their active
     // operations retain read/write, heartbeat, close and explicit operation bounds.
-    std::optional<timeout_duration> request_timeout_{30000};
+    std::optional<timeout_duration> request_timeout_{std::chrono::seconds(30)};
     // Bound of the wait for connection admission, within request_timeout_:
     // a max_open_ slot, a connection of the request's route still negotiating
     // its protocol, a draining HTTP/2 session retiring before its reconnect, and
     // HTTP/2 stream capacity below the peer's SETTINGS_MAX_CONCURRENT_STREAMS.
     // Applies even when request_timeout_ is nullopt.
-    std::optional<timeout_duration> acquire_timeout_{5000};
+    std::optional<timeout_duration> acquire_timeout_{std::chrono::seconds(5)};
     // A pooled HTTP/1 connection between exchanges, or an HTTP/2 connection
     // without streams, closes once idle this long. Independently, an idle
     // HTTP/1 connection closes as soon as its peer ends it or sends bytes.
-    std::optional<timeout_duration> idle_timeout_{90000};
+    std::optional<timeout_duration> idle_timeout_{std::chrono::seconds(90)};
     // HTTP/2 connection liveness: after this long without any received frame
     // the client sends a PING, and fails the connection with timeout if
     // another interval passes without input; nullopt sends no PING.
     std::optional<timeout_duration> http2_ping_interval_{};
     std::size_t max_response_bytes_{default_max_buffered_body_bytes};
+    // Incremental decompression bomb guards for streamed Content-Encoding
+    // responses (gzip, deflate, br, zstd). The expansion ratio applies once
+    // decoded output exceeds 1 MiB.
+    std::size_t max_decompression_ratio_{100};
+    std::size_t max_decompressed_response_bytes_{std::size_t{64} * 1024 * 1024};
     // Default versions of the alias's requests.
     http_client_versions versions_{};
     http_client_advertisement_config advertisements_{};
@@ -407,6 +413,7 @@ enum class http_client_errc : std::uint8_t {
     handshake_rejected,
     message_too_large,
     websocket_eof_before_close,
+    invalid_json,
 };
 
 [[nodiscard]] const std::error_category& http_client_category() noexcept;
@@ -466,6 +473,75 @@ private:
     std::shared_ptr<const http_client_connection_info> connection_;
     std::size_t redirect_hops_{0};
     bool request_written_;
+};
+
+// Non-throwing value error returned by tl::expected<T, http_client_failure>
+// client operations (send, response head, body read/aggregation, pipe, upload).
+class http_client_failure final {
+public:
+    http_client_failure(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt, const http_client_connection_info* connection = nullptr, bool request_written = true, std::size_t redirect_hops = 0, std::vector<validation_issue> issues = {}) :
+        code_(code),
+        message_(message),
+        status_(status),
+        redirect_hops_(redirect_hops),
+        request_written_(request_written),
+        issues_(std::move(issues)) {
+        capture_connection(connection);
+    }
+
+    [[nodiscard]] static http_client_failure from_error(const http_client_error& error) {
+        return http_client_failure(error.code(), error.what(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
+    }
+
+    http_client_failure(const http_client_failure&) = default;
+    http_client_failure(http_client_failure&&) noexcept = default;
+    http_client_failure& operator=(const http_client_failure&) = default;
+    http_client_failure& operator=(http_client_failure&&) noexcept = default;
+
+    [[nodiscard]] std::error_code code() const noexcept {
+        return code_;
+    }
+    [[nodiscard]] std::string_view message() const& noexcept RUVIA_LIFETIMEBOUND {
+        return message_;
+    }
+    std::string_view message() const&& = delete;
+    [[nodiscard]] std::optional<http_status_code> status() const noexcept {
+        return status_;
+    }
+    [[nodiscard]] const http_client_connection_info* connection_info() const& noexcept RUVIA_LIFETIMEBOUND {
+        return connection_ ? &*connection_ : nullptr;
+    }
+    const http_client_connection_info* connection_info() const&& = delete;
+    [[nodiscard]] bool request_written() const noexcept {
+        return request_written_;
+    }
+    [[nodiscard]] std::size_t redirect_hops() const noexcept {
+        return redirect_hops_;
+    }
+    [[nodiscard]] bool followed_redirect() const noexcept {
+        return redirect_hops_ != 0;
+    }
+    [[nodiscard]] const std::vector<validation_issue>& issues() const& noexcept RUVIA_LIFETIMEBOUND {
+        return issues_;
+    }
+    const std::vector<validation_issue>& issues() const&& = delete;
+
+private:
+    void capture_connection(const http_client_connection_info* connection) noexcept {
+        if (connection == nullptr) {
+            connection_.reset();
+            return;
+        }
+        connection_.emplace(*connection);
+    }
+
+    std::error_code code_{};
+    std::string message_{};
+    std::optional<http_status_code> status_{};
+    std::optional<http_client_connection_info> connection_{};
+    std::size_t redirect_hops_{0};
+    bool request_written_{true};
+    std::vector<validation_issue> issues_{};
 };
 
 struct http_client_stats final {

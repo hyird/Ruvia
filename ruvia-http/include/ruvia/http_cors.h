@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_response.h"
 #include "ruvia/ip_address.h"
@@ -21,6 +22,8 @@ namespace ruvia {
 class http_request;
 
 struct http_cors_policy_options final {
+    // At least one allowed origin/suffix or allow_any_origin_ = true (or "*")
+    // is required; empty origin configuration throws std::invalid_argument.
     bool allow_any_origin_{false};
     // Exact WHATWG serialized origins ("https://example.com", "null"), "*", or
     // suffix domain patterns starting with "." or "*." (e.g. ".example.com").
@@ -32,6 +35,8 @@ struct http_cors_policy_options final {
     // selects any valid method token instead of a fixed response list.
     std::vector<std::string> allowed_methods_{};
     // Allowed request header names, or "*" to reflect Access-Control-Request-Headers.
+    // An empty list without reflect_request_headers_ = true permits no
+    // non-safelisted requested headers.
     std::vector<std::string> allowed_headers_{};
     bool reflect_request_headers_{false};
     std::vector<std::string> expose_headers_{};
@@ -106,9 +111,9 @@ public:
     // Counts every comma-separated list element across all
     // Access-Control-Request-Headers field lines, including repeats and empty
     // list elements. A wildcard request name is rejected, never reflected.
-    [[nodiscard]] http_cors_preflight_result evaluate_preflight(http_cors_preflight_input input, std::size_t max_requested_headers = (std::numeric_limits<std::size_t>::max)()) const;
-    [[nodiscard]] http_cors_preflight_result evaluate_preflight(borrowed_text method, const http_header_range_view& headers, std::size_t max_requested_headers = (std::numeric_limits<std::size_t>::max)()) const;
-    [[nodiscard]] http_cors_preflight_result evaluate_preflight(const http_request& request, std::size_t max_requested_headers = (std::numeric_limits<std::size_t>::max)()) const;
+    [[nodiscard]] http_cors_preflight_result evaluate_preflight(http_cors_preflight_input input, std::size_t max_requested_headers = max_http_header_fields) const;
+    [[nodiscard]] http_cors_preflight_result evaluate_preflight(borrowed_text method, const http_header_range_view& headers, std::size_t max_requested_headers = max_http_header_fields) const;
+    [[nodiscard]] http_cors_preflight_result evaluate_preflight(const http_request& request, std::size_t max_requested_headers = max_http_header_fields) const;
 
     // Removes controlled Access-Control-* headers from the existing response,
     // writes computed CORS headers when the origin is permitted, and merges
@@ -154,6 +159,6 @@ private:
 
 // Adds the Vary tokens the block does not list yet, leaving one combined Vary
 // line; "*" replaces every Vary line.
-void merge_http_vary_tokens(editable_http_headers headers, std::span<const std::string_view> tokens);
+void merge_http_vary_tokens(editable_http_headers headers, argument_list<std::string_view> tokens);
 void merge_http_vary_token(editable_http_headers headers, std::string_view token);
 }  // namespace ruvia

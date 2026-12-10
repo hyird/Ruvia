@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <exception>
 #include <memory>
@@ -198,6 +199,54 @@ public:
     }
 };
 
+[[nodiscard]] std::uint64_t fnv1a_mix(std::uint64_t hash, std::string_view text) noexcept {
+    constexpr std::uint64_t prime = 1099511628211ULL;
+    for (const char ch : text) {
+        hash ^= static_cast<std::uint8_t>(ch);
+        hash *= prime;
+    }
+    hash ^= 0xFFU;
+    hash *= prime;
+    return hash;
+}
+
+template <typename value_type>
+[[nodiscard]] std::uint64_t fnv1a_mix_scalar(std::uint64_t hash, value_type value) noexcept {
+    const auto bytes = std::bit_cast<std::array<std::uint8_t, sizeof(value_type)>>(value);
+    return fnv1a_mix(hash, std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+}
+
+[[nodiscard]] std::uint64_t compute_client_tls_profile_id(const client_tls_config& config, const std::optional<tls_file_name>& ca_file, const std::optional<tls_identity_files>& identity_files) noexcept {
+    if (config.mode_ == client_tls_mode::disabled) {
+        return 0;
+    }
+    std::uint64_t hash = 14695981039346656037ULL;
+    hash = fnv1a_mix_scalar(hash, config.mode_);
+    hash = fnv1a_mix_scalar(hash, config.minimum_version_);
+    hash = fnv1a_mix_scalar(hash, config.max_outgoing_records_);
+    hash = fnv1a_mix_scalar(hash, ca_file.has_value());
+    if (ca_file.has_value()) {
+        hash = fnv1a_mix(hash, std::string_view(tls_file_name_c_str(*ca_file), ca_file->size()));
+    }
+    hash = fnv1a_mix(hash, config.ca_pem_);
+    hash = fnv1a_mix_scalar(hash, config.identity_.has_value());
+    if (config.identity_.has_value()) {
+        const auto& identity = *config.identity_;
+        if (identity_files.has_value()) {
+            hash = fnv1a_mix(hash, std::string_view(tls_file_name_c_str(identity_files->certificate_chain_file_), identity_files->certificate_chain_file_.size()));
+            hash = fnv1a_mix(hash, std::string_view(tls_file_name_c_str(identity_files->private_key_file_), identity_files->private_key_file_.size()));
+        }
+        hash = fnv1a_mix(hash, identity.certificate_chain_pem_);
+        hash = fnv1a_mix(hash, identity.private_key_pem_);
+        hash = fnv1a_mix(hash, identity.private_key_password_);
+    }
+    hash = fnv1a_mix_scalar(hash, config.server_name_.has_value());
+    if (config.server_name_.has_value()) {
+        hash = fnv1a_mix(hash, *config.server_name_);
+    }
+    return hash == 0 ? 1ULL : hash;
+}
+
 }  // namespace
 [[nodiscard]] std::span<const unsigned char> client_alpn_bytes(client_alpn mode) noexcept {
     switch (mode) {
@@ -228,6 +277,7 @@ client_tls_config_storage::client_tls_config_storage(const client_tls_config& so
     if (source_value.server_name_.has_value()) {
         server_name_.emplace(*source_value.server_name_);
     }
+    profile_id_ = compute_client_tls_profile_id(source_value, ca_file_, identity_);
     if (mode_ != client_tls_mode::disabled) {
         material_ = std::make_shared<client_tls_material>();
         if (!source_value.ca_pem_.empty()) {
@@ -278,7 +328,7 @@ task<client_tls_config_storage> prepare_client_tls_config(worker_ref worker, cli
                 woken = co_await sleep_until(worker, deadline.deadline().value_or((std::chrono::steady_clock::time_point::max)()), wake.token());
             }
             check();
-            if (woken == sleep_status::stop_requested && !running.stop_requested()) {
+            if (woken == sleep_status::worker_stopping && !running.stop_requested()) {
                 // The worker's timers stopped with the read still in flight:
                 // the status the leader's own offload reports for that.
                 blocking_result<void>::from_status(blocking_status::worker_stopping).take_value();

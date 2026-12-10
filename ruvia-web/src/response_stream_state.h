@@ -13,6 +13,7 @@
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_io_buffer.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_body.h"
@@ -233,7 +234,7 @@ public:
         const auto decision = prepare_response_compression(selection_, request_method, response, http_response_compression_source::stream, compression_ != nullptr ? http_response_coding_availability::identity_and_compression : http_response_coding_availability::identity_only);
         if (decision != http_response_compression_decision::encode || !stream_length_allows_encoding(response)) {
             if (http_response_coding_fallback_forbidden(selection_, request_method, response, &request)) {
-                throw http_error(http_not_acceptable_coding_error());
+                throw http_protocol_error(http_status::not_acceptable, static_text{"not_acceptable"}, "no acceptable response content coding");
             }
             state_.emplace<inactive_type>();
             return;

@@ -46,9 +46,14 @@ target_compile_definitions(ruvia-core-allocator-system PRIVATE RUVIA_CORE_SYSTEM
 set(_ruvia_system_allocator "$<TARGET_PROPERTY:RUVIA_CORE_USE_SYSTEM_ALLOCATOR>")
 set(_ruvia_use_system_allocator
     "$<IF:$<STREQUAL:${_ruvia_system_allocator},>,$<BOOL:${RUVIA_CORE_USE_SYSTEM_ALLOCATOR}>,$<BOOL:${_ruvia_system_allocator}>>")
+if(WIN32)
+    set(_ruvia_mimalloc_backend "$<LINK_LIBRARY:WHOLE_ARCHIVE,ruvia::detail_core_allocator_mimalloc>")
+else()
+    set(_ruvia_mimalloc_backend "ruvia::detail_core_allocator_mimalloc")
+endif()
 target_link_libraries(ruvia-core PRIVATE
     "$<${_ruvia_use_system_allocator}:ruvia::detail_core_allocator_system>"
-    "$<$<NOT:${_ruvia_use_system_allocator}>:ruvia::detail_core_allocator_mimalloc>"
+    "$<$<NOT:${_ruvia_use_system_allocator}>:${_ruvia_mimalloc_backend}>"
 )
 if(WIN32)
     target_link_libraries(ruvia-core-allocator-mimalloc PRIVATE "$<IF:$<TARGET_EXISTS:mimalloc-static>,mimalloc-static,mimalloc>")

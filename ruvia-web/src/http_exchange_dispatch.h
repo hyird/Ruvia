@@ -27,7 +27,7 @@ namespace ruvia::detail {
 [[nodiscard]] inline task<http_response> respond_websocket_handshake_failure(const route_table& routes, const http_request& request, websocket_handshake_error failure, const context_services& services, http_response_tail& tail) {
     tail.disable_response_coding();
     const auto protocol_error = make_http_protocol_error(failure);
-    auto response = co_await routes.respond_error(request, http_error_info({.status_ = protocol_error.status(), .code_ = protocol_error.code(), .message_ = std::string_view(protocol_error.what())}), services);
+    auto response = co_await routes.respond_error(request, http_error_view{.status_ = protocol_error.status(), .code_ = protocol_error.code(), .message_ = std::string_view(protocol_error.what())}, services);
     apply_websocket_handshake_error_headers(failure, response);
     co_return response;
 }

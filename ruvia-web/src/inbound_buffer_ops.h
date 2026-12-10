@@ -19,23 +19,43 @@ namespace ruvia::detail {
     return value.capacity() > sso_capacity ? value.capacity() : 0;
 }
 
-template <typename write_type>
-inline void grow_inbound_string(std::string& target, inbound_buffer_reservation& reservation, std::size_t capacity, write_type write) {
-    // Reserve the final charge against the existing reservation. Keep the
-    // old value alive until the replacement's actual capacity fits.
+template <typename write_type, typename retire_type>
+    requires std::is_nothrow_invocable_v<retire_type&, bool>
+inline void grow_inbound_string_retiring(std::string& target, inbound_buffer_reservation& reservation, std::size_t capacity, write_type write, inbound_buffer_reservation* source_reservation, retire_type retire_source) {
+    // Reserve the final charge against the existing reservation, factoring in
+    // any capacity a same-account source will release once the copy succeeds.
+    // Keep the old value and source alive until the replacement fits.
     const auto previous = reservation.bytes();
-    reservation.resize_to(capacity);
+    const auto growth = capacity > previous ? capacity - previous : 0;
+    const auto pre_reclaimed = source_reservation != nullptr && reservation.account() == source_reservation->account() ? (std::min)(growth, source_reservation->bytes()) : 0;
+    if (capacity - pre_reclaimed > previous) {
+        reservation.resize_to(capacity - pre_reclaimed);
+    }
     try {
         std::string replacement;
         replacement.reserve(capacity);
         replacement.append(target);
         write(replacement);
-        reservation.resize_to(inbound_string_heap_bytes(replacement));
+        const auto final_capacity = inbound_string_heap_bytes(replacement);
+        const auto final_growth = final_capacity > previous ? final_capacity - previous : 0;
+        const auto reclaimed = source_reservation != nullptr && reservation.account() == source_reservation->account() ? (std::min)(final_growth, source_reservation->bytes()) : 0;
+        if (final_capacity - reclaimed > reservation.bytes()) {
+            reservation.resize_to(final_capacity - reclaimed);
+        }
         target.swap(replacement);
+        std::string{}.swap(replacement);
+        retire_source(reclaimed != 0);
+        // The source just released at least the balance that wasn't prepaid.
+        reservation.resize_to(final_capacity);
     } catch (...) {
         reservation.shrink_to(previous);
         throw;
     }
+}
+
+template <typename write_type>
+inline void grow_inbound_string(std::string& target, inbound_buffer_reservation& reservation, std::size_t capacity, write_type write) {
+    grow_inbound_string_retiring(target, reservation, capacity, write, nullptr, [](bool) noexcept {});
 }
 
 inline void inbound_reserve(std::string& target, inbound_buffer_reservation& reservation, std::size_t capacity) {
@@ -51,6 +71,29 @@ inline void inbound_resize(std::string& target, inbound_buffer_reservation& rese
         });
     } else {
         target.resize(new_size);
+    }
+}
+
+template <typename retire_type>
+    requires std::is_nothrow_invocable_v<retire_type&, bool>
+inline void inbound_append_retiring(std::string& target, inbound_buffer_reservation& reservation, std::string_view bytes, inbound_buffer_reservation& source_reservation, retire_type retire_source) {
+    if (bytes.empty()) {
+        retire_source(false);
+        return;
+    }
+    if (bytes.size() > target.max_size() - target.size()) {
+        throw std::length_error("inbound buffer length overflow");
+    }
+    const auto needed = target.size() + bytes.size();
+    if (needed > target.capacity()) {
+        const auto heap = inbound_string_heap_bytes(target);
+        const auto doubled = heap > target.max_size() / 2 ? target.max_size() : heap * 2;
+        grow_inbound_string_retiring(target, reservation, (std::max)(needed, doubled), [bytes](std::string& replacement) {
+            replacement.append(bytes);
+        }, &source_reservation, retire_source);
+    } else {
+        target.append(bytes);
+        retire_source(false);
     }
 }
 

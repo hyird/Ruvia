@@ -61,6 +61,7 @@ struct db_query_step final {
     // Present only when a configured cache applies to this statement.
     std::optional<std::string> cache_key_;
     std::optional<std::chrono::milliseconds> cache_duration_;
+    std::vector<std::string> cache_tags_;
 };
 
 // Preparation owns every statement and cache key before returning a cold task.
@@ -72,12 +73,12 @@ struct db_query_plan final {
 };
 
 template <bool with_count>
-[[nodiscard]] task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction = nullptr);
+[[nodiscard]] task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction = nullptr, std::optional<db_statement_policy> policy = std::nullopt);
 
 // Runs one statement without a cache. The awaiting frame owns the options
 // and any transaction statement state; a pooled statement takes the options
 // over, whereas a transaction statement borrows both.
-[[nodiscard]] task<db_rows> query_db_backend(const db_query_backend& backend, std::string sql, std::vector<db_value> params, operation_options& options, db_transaction_statement* transaction = nullptr);
+[[nodiscard]] task<db_rows> query_db_backend(const db_query_backend& backend, std::string sql, std::vector<db_value> params, operation_options& options, db_transaction_statement* transaction = nullptr, std::optional<db_statement_policy> policy = std::nullopt);
 
 [[nodiscard]] inline operation_options db_remaining_options(const operation_options& base, const operation_deadline& timeout) {
     auto result_value = base;

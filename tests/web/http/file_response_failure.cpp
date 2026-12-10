@@ -142,7 +142,7 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     std::filesystem::create_directories(failure_dir() / "static");
     write_file(failure_dir() / "body.bin", std::string(4096, 'b'));
     write_file(failure_dir() / "static" / "asset.txt", std::string(4096, 's'));
-    static_files = std::make_unique<ruvia::static_root>(failure_dir() / "static");
+    static_files = std::make_unique<ruvia::static_root>(failure_dir() / "static", ruvia::static_root_options{.resident_max_bytes_ = std::nullopt});
 
     asio::io_context io;
     ruvia::test::tcp_port_reservation reservation(io);
@@ -150,7 +150,7 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
 
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}).blocking_pool({.thread_count_ = 1, .queue_capacity_ = 4}).listen({.address_ = "127.0.0.1", .http_ = endpoint.port()}).callbacks({.connection_failure_ = &record_failure}).on_start([] {
+    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}).blocking_pool({.thread_count_ = 1, .queue_capacity_ = 4}).set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}}).callbacks({.connection_failure_ = &record_failure}).on_start([] {
         started.release();
     });
     ruvia::test::app_run runner(app);

@@ -158,7 +158,7 @@ inline void http3_test_configure_server_crypto_callbacks(ngtcp2_callbacks& callb
 }
 
 // The ngtcp2_crypto_ossl QUIC-TLS adapter callbacks for `role`.
-[[nodiscard]] inline http3_quic_configure_crypto_callbacks_type http3_test_configure_crypto_callbacks(http_connection_role role) noexcept {
+[[nodiscard]] inline http3_quic_configure_crypto_callbacks http3_test_configure_crypto_callbacks(http_connection_role role) noexcept {
     return role == http_connection_role::client ? http3_test_configure_client_crypto_callbacks : http3_test_configure_server_crypto_callbacks;
 }
 
@@ -332,7 +332,7 @@ public:
             .initial_path_ = path(),
             .initial_timestamp_ = timestamp(),
             .callback_context_ = this,
-            .http3_ = {.max_stream_output_bytes_ = max_stream_output_bytes, .enable_connect_protocol_ = true, .enable_h3_datagram_ = datagrams},
+            .http3_ = {.max_stream_output_bytes_ = max_stream_output_bytes, .enable_h3_datagram_ = datagrams},
         }));
         tls_.bind(*connection_);
 
@@ -961,21 +961,22 @@ private:
 
     void flush() {
         for (;;) {
-            const auto result = connection_->next_datagram(max_udp_payload_bytes, timestamp(), output_);
+            std::array<std::byte, max_udp_payload_bytes> output_buffer{};
+            const auto result = connection_->next_datagram(output_buffer, timestamp());
             drain_events();
-            if (result.status_ != http3_quic_status::accepted || output_.bytes_.empty()) {
+            if (result.status_ != http3_quic_status::accepted || result.written_bytes_ == 0) {
                 return;
             }
             auto* output_socket = &socket_;
             if (migration_socket_) {
                 const auto candidate = path(migration_local_);
-                if (output_.path_.local_ == candidate.local_ && output_.path_.remote_ == candidate.remote_) {
+                if (result.path_.local_ == candidate.local_ && result.path_.remote_ == candidate.remote_) {
                     output_socket = &*migration_socket_;
                 }
             }
             for (;;) {
                 std::error_code error;
-                output_socket->send(asio::buffer(output_.bytes_.data(), output_.bytes_.size()), 0, error);
+                output_socket->send(asio::buffer(output_buffer.data(), result.written_bytes_), 0, error);
                 if (!error) {
                     break;
                 }
@@ -996,7 +997,7 @@ private:
     void apply(http3_event& event) {
         if (const auto* datagram = event.datagram()) {
             if (const auto found = streams_.find(datagram->stream_id()); found != streams_.end()) {
-                found->second.datagrams_.emplace_back(datagram->payload());
+                found->second.datagrams_.emplace_back(datagram->text());
             }
         } else if (const auto* goaway = event.goaway()) {
             goaway_ids_.push_back(goaway->id());
@@ -1008,10 +1009,10 @@ private:
             }
             auto& stream = found->second;
             if (stream.consume_on_arrival_) {
-                stream.response_.body_.append(body_event->bytes());
+                stream.response_.body_.append(body_event->text());
                 return;
             }
-            stream.unread_body_.append(body_event->bytes());
+            stream.unread_body_.append(body_event->text());
             if (auto credit = std::move(*body_event).take_credit(); credit.valid()) {
                 if (stream.unread_credit_) {
                     stream.unread_credit_->merge(std::move(credit));
@@ -1034,6 +1035,10 @@ private:
                 found->second.response_.trailers_ = copy_fields(end->trailers());
                 found->second.ended_ = true;
             }
+        } else if (const auto* tunnel_end = event.tunnel_end()) {
+            if (const auto found = streams_.find(tunnel_end->stream_id()); found != streams_.end()) {
+                found->second.ended_ = true;
+            }
         } else if (const auto* action = event.transport_action()) {
             // Local actions are codec instructions the connection already
             // executed, and a peer RESET_STREAM is not completion either:
@@ -1053,7 +1058,7 @@ private:
             if (const auto found = streams_.find(closed->stream_id()); found != streams_.end()) {
                 found->second.closed_ = true;
                 auto& reset_error = found->second.response_.reset_error_;
-                const auto error = closed->error_as<http3_error_code>();
+                const auto error = closed->try_http3_error().value_or(http3_error_code::no_error);
                 if (!reset_error && error != http3_error_code::no_error) {
                     reset_error = error;
                 }
@@ -1061,7 +1066,7 @@ private:
         }
     }
 
-    [[nodiscard]] static http3_test_fields copy_fields(std::span<const http_header> source) {
+    [[nodiscard]] static http3_test_fields copy_fields(const http_field_block& source) {
         http3_test_fields fields{};
         fields.reserve(source.size());
         for (const auto& field : source) {
@@ -1085,7 +1090,6 @@ private:
     http3_test_client_tls tls_;
     // Destroyed before the TLS session it uses.
     std::optional<http3_quic_connection> connection_;
-    http3_quic_datagram output_;
     std::vector<std::byte> input_{};
     std::map<http_stream_id, stream_state> streams_{};
     std::vector<std::optional<http_stream_id>> goaway_ids_{};

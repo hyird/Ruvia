@@ -117,13 +117,19 @@ TEST(Ruvia, worker_queue_charges_factory_admission_and_reuses_it_for_retained_pa
     ASSERT_NE(retained, nullptr);
     EXPECT_EQ(wraps, 0u);
     EXPECT_FALSE(first_ran);
-    context.poll();
+    {
+        const ruvia::event_loop_runner_guard runner(attachment);
+        context.poll();
+    }
     EXPECT_TRUE(first_ran);
     EXPECT_EQ(destructions, 0u);
 
     context.restart();
     ASSERT_EQ(worker.post_payload(std::move(retained), wrap), ruvia::post_status::accepted);
-    context.poll();
+    {
+        const ruvia::event_loop_runner_guard runner(attachment);
+        context.poll();
+    }
     EXPECT_EQ(wraps, 1u);
     EXPECT_EQ(received, 17);
     EXPECT_EQ(destructions, 1u);
@@ -176,12 +182,155 @@ TEST(Ruvia, worker_completion_lane_interleaves_reentrant_batches_and_drains_on_s
         ruvia::post_status::accepted);
 
     // Poll to quiescence without waiting if the stop callback was lost.
-    context.poll();
+    {
+        const ruvia::event_loop_runner_guard runner(attachment);
+        context.poll();
+    }
     EXPECT_FALSE(worker.valid());
     const std::vector<std::string_view> expected{
         "first", "sibling", "completion while full", "reentrant", "reentrant sibling", "stop", "drained after stop", "completion after stop"
     };
     EXPECT_EQ(calls, expected);
+}
+
+namespace {
+
+// An independently owned, initially suspended coroutine. A thrown resume
+// tests the worker boundary rather than task<T>'s exception-catching promise.
+struct queued_resume final {
+    struct promise_type {
+        queued_resume get_return_object() noexcept {
+            return queued_resume(std::coroutine_handle<promise_type>::from_promise(*this));
+        }
+        std::suspend_always initial_suspend() noexcept {
+            return {};
+        }
+        std::suspend_always final_suspend() noexcept {
+            return {};
+        }
+        void return_void() noexcept {}
+        void unhandled_exception() {
+            throw;
+        }
+    };
+    explicit queued_resume(std::coroutine_handle<promise_type> handle) noexcept :
+        handle_(handle) {}
+    queued_resume(const queued_resume&) = delete;
+    queued_resume& operator=(const queued_resume&) = delete;
+    std::coroutine_handle<promise_type> handle_;
+    ~queued_resume() {
+        handle_.destroy();
+    }
+};
+
+queued_resume record_resume(bool& ran, const ruvia::worker_ref& worker, bool fail = false) {
+    ran = worker.is_current();
+    if (fail) {
+        throw std::range_error("resume failed");
+    }
+    co_return;
+}
+
+}  // namespace
+
+TEST(Ruvia, queued_resume_progresses_while_completions_reenqueue) {
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    bool resumed = false;
+    const auto resume = record_resume(resumed, worker);
+    struct repeating_completion final : ruvia::worker_completion_node {
+        const ruvia::worker_ref& worker_;
+        const bool& resumed_;
+        unsigned calls_{};
+    } completion{{}, worker, resumed};
+    completion.run_ = [](ruvia::worker_completion_node* node) noexcept {
+        auto& work = *static_cast<repeating_completion*>(node);
+        if (++work.calls_ < 1024 && !work.resumed_) {
+            EXPECT_TRUE(work.worker_.enqueue_completion(work));
+        }
+    };
+    asio::post(io, [&] {
+        EXPECT_TRUE(worker.enqueue_completion(completion));
+        worker.defer_resume(resume.handle_);
+        attachment.request_stop();
+    });
+    attachment.run();
+    EXPECT_TRUE(resumed);
+    EXPECT_LT(completion.calls_, 1024U);
+}
+
+TEST(Ruvia, worker_retirement_runs_every_accepted_completion_and_resume) {
+    struct completion final : ruvia::worker_completion_node {
+        const ruvia::worker_ref* worker_{};
+        unsigned calls_{};
+    };
+    for (const bool enqueue_after_seal : {false, true}) {
+        SCOPED_TRACE(enqueue_after_seal);
+        asio::io_context io;
+        ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
+        const auto loop = attachment.loop();
+        const auto worker = loop.worker();
+        std::array<completion, 1024> nodes{};
+        bool resumed = false;
+        const auto resume = record_resume(resumed, worker);
+        attachment.request_stop();
+        if (enqueue_after_seal) {
+            // The finalizer has been requested after an idle observation,
+            // but the worker is still accepting completion-lane work.
+            const ruvia::event_loop_runner_guard guard(attachment);
+            ASSERT_EQ(io.poll_one(), 1U);
+        }
+        for (auto& node : nodes) {
+            node.worker_ = &worker;
+            node.run_ = [](ruvia::worker_completion_node* raw) noexcept {
+                auto& item = *static_cast<completion*>(raw);
+                EXPECT_TRUE(item.worker_->is_current());
+                ++item.calls_;
+            };
+            ASSERT_TRUE(worker.enqueue_completion(node));
+        }
+        worker.defer_resume(resume.handle_);
+        attachment.run();
+        EXPECT_FALSE(worker.valid());
+        EXPECT_TRUE(resumed);
+        EXPECT_TRUE(std::all_of(nodes.begin(), nodes.end(), [](const completion& node) {
+            return node.calls_ == 1;
+        }));
+        EXPECT_FALSE(worker.enqueue_completion(nodes.front()));
+    }
+}
+
+TEST(Ruvia, worker_failing_resume_preserves_other_accepted_wakes) {
+    for (const bool local : {false, true}) {
+        SCOPED_TRACE(local);
+        asio::io_context io;
+        std::exception_ptr failure;
+        ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr, .failure_ = [&](std::exception_ptr error) noexcept {
+            failure = std::move(error);
+        }});
+        const auto loop = attachment.loop();
+        const auto worker = loop.worker();
+        bool first = false;
+        bool second = false;
+        const auto failing = record_resume(first, worker, true);
+        const auto following = record_resume(second, worker);
+        const auto publish = [&] {
+            worker.defer_resume(failing.handle_);
+            worker.defer_resume(following.handle_);
+        };
+        if (local) {
+            asio::post(io, publish);
+        } else {
+            publish();
+        }
+        attachment.run();
+        EXPECT_TRUE(first);
+        EXPECT_TRUE(second);
+        ASSERT_NE(failure, nullptr);
+        EXPECT_THROW(std::rethrow_exception(failure), std::range_error);
+    }
 }
 
 TEST(Ruvia, worker_completion_failure_retires_accepted_work_before_next_batch) {
@@ -193,7 +342,7 @@ TEST(Ruvia, worker_completion_failure_retires_accepted_work_before_next_batch) {
         ruvia::event_loop_attachment_options options{
             .queue_capacity_ = 1,
             .blocking_pool_ = nullptr,
-            .failure_ = [&](std::exception_ptr failure) {
+            .failure_ = [&](std::exception_ptr failure) noexcept {
             reported = std::move(failure);
             ++reports;
         },
@@ -227,6 +376,7 @@ TEST(Ruvia, worker_completion_failure_retires_accepted_work_before_next_batch) {
             });
             attachment.run();
         } else {
+            const ruvia::event_loop_runner_guard runner(attachment);
             context.poll();
         }
         EXPECT_EQ((std::vector<std::string_view>{"completion", "unrelated Asio work"}), calls);
@@ -249,7 +399,7 @@ TEST(Ruvia, worker_queue_failure_reaches_attached_loop_and_retires_remaining_wor
         ruvia::event_loop_attachment_options options{
             .queue_capacity_ = 3,
             .blocking_pool_ = nullptr,
-            .failure_ = [&](std::exception_ptr failure) {
+            .failure_ = [&](std::exception_ptr failure) noexcept {
             ++reports;
             reported = std::move(failure);
         },
@@ -285,6 +435,7 @@ TEST(Ruvia, worker_queue_failure_reaches_attached_loop_and_retires_remaining_wor
         if (run_with_attachment) {
             attachment.run();
         } else {
+            const ruvia::event_loop_runner_guard runner(attachment);
             context.run();
         }
 
@@ -344,7 +495,10 @@ TEST(Ruvia, worker_cancellation_registration_retires_before_slot_reuse) {
     }).accepted());
     // Drain the ready handlers, including the queued foreign cancellation,
     // while the loop stays attached for the second turn.
-    context.poll();
+    {
+        const ruvia::event_loop_runner_guard runner(attachment);
+        context.poll();
+    }
     EXPECT_TRUE(identity_cleared);
     EXPECT_TRUE(state.identity_ != 0 && state.identity_ != old_id);
     EXPECT_EQ(state.accepted_, 0u);
@@ -731,21 +885,109 @@ TEST(Ruvia, null_assignment_preserves_reentrant_replacement_lifetime) {
     }
 }
 
-TEST(Ruvia, noexcept_function_preserves_mutable_target_through_const_owner) {
+TEST(Ruvia, move_only_function_qualifier_matrix_and_noexcept_forwarding) {
     using fn_type = ruvia::move_only_function<int() noexcept>;
+    using const_fn_type = ruvia::move_only_function<int() const noexcept>;
+    using rvalue_fn_type = ruvia::move_only_function<int() && noexcept>;
+    using const_rvalue_fn_type = ruvia::move_only_function<int() const && noexcept>;
+
     const auto throwing = [] {
         return 0;
     };
-    static_assert(!std::is_constructible_v<fn_type, decltype(throwing)>);
-    static_assert(std::is_nothrow_invocable_r_v<int, const fn_type&>);
-
-    fn_type source([count = std::make_unique<int>(4)]() mutable noexcept {
+    auto mutable_only = [count = std::make_unique<int>(4)]() mutable noexcept {
         return ++*count;
-    });
-    const fn_type destination(std::move(source));
+    };
+    struct qualifier_probe final {
+        int operator()() & noexcept {
+            return 1;
+        }
+        int operator()() const& noexcept {
+            return 2;
+        }
+        int operator()() && noexcept {
+            return 3;
+        }
+        int operator()() const&& noexcept {
+            return 4;
+        }
+    };
+
+    static_assert(!std::is_constructible_v<fn_type, decltype(throwing)>);
+    static_assert(std::is_nothrow_invocable_r_v<int, fn_type&>);
+    static_assert(!std::is_invocable_v<const fn_type&>);
+    static_assert(std::is_nothrow_invocable_r_v<int, const const_fn_type&>);
+    static_assert(!std::is_constructible_v<const_fn_type, decltype(mutable_only)>);
+    static_assert(!std::is_invocable_v<rvalue_fn_type&>);
+    static_assert(std::is_nothrow_invocable_r_v<int, rvalue_fn_type&&>);
+    static_assert(!std::is_invocable_v<const const_rvalue_fn_type&>);
+    static_assert(std::is_nothrow_invocable_r_v<int, const const_rvalue_fn_type&&>);
+
+    fn_type source(std::move(mutable_only));
+    fn_type destination(std::move(source));
     EXPECT_FALSE(source);
     EXPECT_EQ(destination(), 5);
     EXPECT_EQ(destination(), 6);
+
+    const const_fn_type const_owner{qualifier_probe{}};
+    EXPECT_EQ(const_owner(), 2);
+
+    rvalue_fn_type rvalue_owner{qualifier_probe{}};
+    EXPECT_EQ(std::move(rvalue_owner)(), 3);
+    EXPECT_FALSE(static_cast<bool>(rvalue_owner));
+
+    const const_rvalue_fn_type const_rvalue_owner{qualifier_probe{}};
+    EXPECT_EQ(std::move(const_rvalue_owner)(), 4);
+    EXPECT_TRUE(static_cast<bool>(const_rvalue_owner));
+}
+
+namespace core_public_surface_test {
+
+struct awaitable_move_result final {
+    explicit awaitable_move_result(int& remaining) noexcept :
+        remaining_(remaining) {}
+
+    awaitable_move_result(awaitable_move_result&& other) :
+        remaining_(other.remaining_) {
+        if (remaining_-- == 0) {
+            throw std::range_error("result move");
+        }
+    }
+
+    int& remaining_;
+};
+
+}  // namespace core_public_surface_test
+
+TEST(Ruvia, as_awaitable_reports_result_move_failures_inside_coroutine) {
+    using core_public_surface_test::awaitable_move_result;
+    const auto produce = [](int& remaining) -> ruvia::task<awaitable_move_result> {
+        co_return remaining;
+    };
+    const auto consume = [](ruvia::task<awaitable_move_result> task, int& remaining, bool& entered) -> asio::awaitable<void> {
+        try {
+            const auto result = co_await ruvia::as_awaitable(std::move(task));
+            EXPECT_EQ(&result.remaining_, &remaining);
+            EXPECT_GE(remaining, 0);
+        } catch (const std::range_error& failure) {
+            EXPECT_STREQ(failure.what(), "result move");
+            EXPECT_EQ(remaining, -1);
+        }
+        entered = true;
+    };
+    for (int move_to_fail : {0, 1, 2, 3, 4, 5, 6, 7, 100}) {
+        SCOPED_TRACE(move_to_fail);
+        int remaining = move_to_fail;
+        bool entered = false;
+        bool completed = false;
+        asio::io_context context;
+        asio::co_spawn(context, consume(produce(remaining), remaining, entered), [&](std::exception_ptr failure) {
+            EXPECT_EQ(failure, nullptr);
+            completed = true;
+        });
+        EXPECT_NO_THROW(context.run());
+        EXPECT_TRUE(entered);
+        EXPECT_TRUE(completed);
+    }
 }
 
 namespace core_public_surface_test {
@@ -778,6 +1020,37 @@ struct throwing_move_result final {
 
 [[nodiscard]] int double_value(int value) noexcept {
     return value * 2;
+}
+
+[[nodiscard]] int& identity_ref(int& value) noexcept {
+    return value;
+}
+
+struct member_probe final {
+    int field_{0};
+    [[nodiscard]] int read() const noexcept {
+        return field_;
+    }
+};
+
+template <typename ref_type, auto fn>
+concept supports_from_function = requires { ref_type::template from_function<fn>(); };
+
+struct defer_resume_awaiter final {
+    ruvia::worker_ref worker_;
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        return false;
+    }
+    void await_suspend(std::coroutine_handle<> continuation) const noexcept {
+        worker_.defer_resume(continuation);
+    }
+    void await_resume() const noexcept {}
+};
+
+[[nodiscard]] ruvia::task<void> defer_resume_once(ruvia::worker_ref worker, int& resumed_count) {
+    co_await defer_resume_awaiter{std::move(worker)};
+    ++resumed_count;
 }
 
 struct slot_driver final {
@@ -862,7 +1135,7 @@ ruvia::task<bool> verify_core_public_primitives(ruvia::event_loop loop) {
 
     // Public operation_interrupt + operation_lane_lease.
     bool active = false;
-    auto lane = ruvia::claim_operation_lane(active, "busy");
+    auto lane = ruvia::acquire_operation_lane(active, "busy");
     bool interrupted_flag = false;
     ruvia::operation_interrupt_source source;
     ruvia::stop_source op_stop;
@@ -893,23 +1166,110 @@ TEST(Ruvia, function_ref_forwards_by_value_once_and_rejects_rvalue_callables) {
     };
     const ruvia::function_ref<int(move_counted) noexcept> view(consume);
     ASSERT_TRUE(static_cast<bool>(view));
-    // 1 move into operator() parameter, 0 extra moves through the thunk.
+    // The prvalue initializes the view parameter directly; only the target parameter moves it.
     EXPECT_EQ(view(move_counted(4)), 41);
 
     constexpr auto fn_view = ruvia::function_ref<int(int) noexcept>::from_function<&double_value>();
     EXPECT_EQ(fn_view(9), 18);
 
-    const ruvia::move_only_function<int()> empty_owner{};
-    const ruvia::function_ref<int()> empty_ref(empty_owner);
+    const ruvia::function_ref<int(int) noexcept> fn_lref(double_value);
+    EXPECT_EQ(fn_lref(6), 12);
+
+    int (*fn_ptr)(int) noexcept = &double_value;
+    const ruvia::function_ref<int(int) noexcept> fn_ptr_view(fn_ptr);
+    fn_ptr = nullptr;
+    ASSERT_TRUE(static_cast<bool>(fn_ptr_view));
+    EXPECT_EQ(fn_ptr_view(5), 10);
+
+    int (*null_fn_ptr)(int) noexcept = nullptr;
+    const ruvia::function_ref<int(int) noexcept> null_ptr_view(null_fn_ptr);
+    EXPECT_FALSE(static_cast<bool>(null_ptr_view));
+    EXPECT_EQ(null_ptr_view, nullptr);
+
+    ruvia::move_only_function<int(int)> wrapped_owner([bias = std::make_unique<int>(3)](int input) mutable {
+        return input + *bias;
+    });
+    const ruvia::function_ref<int(int)> borrowed_ref(wrapped_owner);
+    ASSERT_TRUE(static_cast<bool>(borrowed_ref));
+    EXPECT_EQ(borrowed_ref(7), 10);
+
+    ruvia::move_only_function<int()> mutable_empty_owner{};
+    const ruvia::function_ref<int()> mutable_empty_ref(mutable_empty_owner);
+    EXPECT_FALSE(static_cast<bool>(mutable_empty_ref));
+    EXPECT_EQ(mutable_empty_ref, nullptr);
+    mutable_empty_owner = [] {
+        return 1;
+    };
+    EXPECT_EQ(mutable_empty_ref, nullptr);
+
+    const ruvia::move_only_function<int() const> empty_owner{};
+    const ruvia::function_ref<int() const> empty_ref(empty_owner);
     EXPECT_FALSE(static_cast<bool>(empty_ref));
     EXPECT_EQ(empty_ref, nullptr);
+}
+
+TEST(Ruvia, function_ref_borrowed_owner_invokes_replacement_without_extra_moves) {
+    using core_public_surface_test::move_counted;
+
+    struct heap_target final {
+        std::array<int, 16> bias_;
+
+        int operator()(move_counted item) & noexcept {
+            return (item.value_ + bias_[0]++) * 10 + item.moves_;
+        }
+        int operator()(move_counted item) const& noexcept {
+            return (item.value_ - bias_[0]) * 10 + item.moves_;
+        }
+    };
+    const auto replacement = [bias = std::array<int, 16>{8}](move_counted item) noexcept {
+        return (item.value_ + bias[0]) * 10 + item.moves_;
+    };
+    static_assert(!ruvia::move_only_function_fits_inline<heap_target>);
+    static_assert(!ruvia::move_only_function_fits_inline<decltype(replacement)>);
+
+    ruvia::move_only_function<int(move_counted) & noexcept> mutable_owner(heap_target{{3}});
+    const ruvia::function_ref<int(move_counted) noexcept> mutable_view(mutable_owner);
+    static_assert(noexcept(mutable_view(move_counted(4))));
+    EXPECT_EQ(mutable_view(move_counted(4)), 71);
+    EXPECT_EQ(mutable_view(move_counted(4)), 81);
+    mutable_owner = replacement;
+    EXPECT_EQ(mutable_view(move_counted(4)), 121);
+
+    ruvia::move_only_function<int(move_counted) const & noexcept> const_owner(heap_target{{3}});
+    const ruvia::function_ref<int(move_counted) const noexcept> const_view(std::as_const(const_owner));
+    const ruvia::function_ref<int(move_counted)> relaxed_view(const_view);
+    EXPECT_EQ(const_view(move_counted(4)), 11);
+    EXPECT_EQ(relaxed_view(move_counted(4)), 11);
+    const_owner = replacement;
+    EXPECT_EQ(const_view(move_counted(4)), 121);
+    EXPECT_EQ(relaxed_view(move_counted(4)), 121);
+
+    const_owner = nullptr;
+    EXPECT_TRUE(static_cast<bool>(relaxed_view));
+    const_owner = heap_target{{2}};
+    EXPECT_EQ(relaxed_view(move_counted(4)), 21);
+}
+
+TEST(RuviaDeathTest, function_ref_borrowed_owner_terminates_when_reset) {
+    EXPECT_EXIT(
+        {
+            std::set_terminate([] {
+                std::_Exit(EXIT_SUCCESS);
+            });
+            ruvia::move_only_function<void()> owner([] {});
+            const ruvia::function_ref<void()> view(owner);
+            owner = nullptr;
+            view();
+            std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
 TEST(RuviaDeathTest, asio_completion_terminates_when_destroyed_in_flight) {
     const auto destroy_pending_operation = [] {
         asio::io_context io;
         auto operation = ruvia::async_asio([&io](auto handler) {
-            asio::post(io, [handler] {
+            asio::post(io, [handler = std::move(handler)]() mutable {
                 handler(std::error_code{});
             });
         });
@@ -947,7 +1307,7 @@ TEST(Ruvia, asio_completion_propagates_deferred_result_construction_failure_to_w
     };
     decltype(auto) io = ruvia::test::new_test_io_context();
     auto operation = ruvia::async_asio<result>([&](auto handler) {
-        asio::post(io, [handler] {
+        asio::post(io, [handler = std::move(handler)]() mutable {
             handler(std::error_code{}, result{});
         });
     });
@@ -1004,7 +1364,7 @@ TEST(Ruvia, raw_io_context_run_binds_current_worker_and_expired_or_stopping_inte
         attachment.request_stop();
         // Runs after attachment.request_stop()'s posted control callback has retired the timer queue.
         asio::post(io, [&] {
-            stopping_cancelled = stopping_fired && stopping->cause() == ruvia::operation_interrupt_cause::cancelled;
+            stopping_cancelled = stopping_fired && stopping->cause() == ruvia::operation_interrupt_cause::worker_stopping;
             stopping.reset();
             const ruvia::operation_options after_deadline{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() + std::chrono::hours(1))};
             try {
@@ -1016,7 +1376,10 @@ TEST(Ruvia, raw_io_context_run_binds_current_worker_and_expired_or_stopping_inte
             }
         });
     });
-    io.run();
+    {
+        const ruvia::event_loop_runner_guard runner(attachment);
+        io.run();
+    }
     stopping.reset();
     EXPECT_TRUE(matched_inside_raw_run);
     EXPECT_TRUE(expired_timed_out);
@@ -1152,6 +1515,7 @@ TEST(Ruvia, slot_pool_try_acquire_and_o1_slot_cancellation) {
     const auto loop = attachment.loop();
     const auto worker = loop.worker();
 
+    bool zero_size_rejected = false;
     bool invalid_size_rejected = false;
     bool all_slots_acquired = false;
     bool targeted_cancel_ok = false;
@@ -1160,6 +1524,12 @@ TEST(Ruvia, slot_pool_try_acquire_and_o1_slot_cancellation) {
 
     asio::post(io, [&] {
         slot_driver owner;
+        try {
+            ruvia::slot_pool<slot_driver::policy> zero_sized(owner, 0, worker);
+            static_cast<void>(zero_sized);
+        } catch (const std::invalid_argument&) {
+            zero_size_rejected = true;
+        }
         try {
             ruvia::slot_pool<slot_driver::policy> oversized(owner, ruvia::slot_pool<slot_driver::policy>::max_slot_count + 1, worker);
             static_cast<void>(oversized);
@@ -1207,6 +1577,7 @@ TEST(Ruvia, slot_pool_try_acquire_and_o1_slot_cancellation) {
     });
     attachment.run();
 
+    EXPECT_TRUE(zero_size_rejected);
     EXPECT_TRUE(invalid_size_rejected);
     EXPECT_TRUE(all_slots_acquired);
     EXPECT_TRUE(targeted_cancel_ok);
@@ -1235,14 +1606,17 @@ TEST(Ruvia, slot_pool_wrong_worker_cannot_claim_cancellation) {
         previous_stop.request_stop();
         EXPECT_TRUE(pool.aborted(slot));
     });
-    owner_context.poll();
+    {
+        const ruvia::event_loop_runner_guard runner(owner_attachment);
+        owner_context.poll();
+    }
 
     asio::post(other_context, [&] {
         EXPECT_TRUE(other_loop.worker().is_current());
         EXPECT_THROW((void)pool_type::cancellation_guard(pool, slot, stop.token()), std::logic_error);
         other_attachment.request_stop();
     });
-    other_context.run();
+    other_attachment.run();
 
     asio::post(owner_context, [&] {
         EXPECT_TRUE(pool.aborted(slot));
@@ -1256,7 +1630,7 @@ TEST(Ruvia, slot_pool_wrong_worker_cannot_claim_cancellation) {
         pool.release(slot);
         owner_attachment.request_stop();
     });
-    owner_context.run();
+    owner_attachment.run();
 }
 
 TEST(Ruvia, worker_dispatcher_bounded_drain_yields_and_asio_context_interop) {
@@ -1368,4 +1742,576 @@ TEST(Ruvia, worker_cancellation_wrong_worker_and_preconditions_throw_logic_error
     target->detach(target_object);
     EXPECT_TRUE(armed_twice_rejected);
     EXPECT_TRUE(zero_id_rejected_on_worker);
+}
+
+TEST(RuviaDeathTest, slot_pool_terminates_when_destroyed_with_leased_slots) {
+    using pool_type = ruvia::slot_pool<core_public_surface_test::slot_driver::policy>;
+    ASSERT_EXIT(
+        {
+            std::set_terminate([] {
+                std::_Exit(EXIT_SUCCESS);
+            });
+            asio::io_context io;
+            ruvia::event_loop_attachment attachment(io);
+            const auto loop = attachment.loop();
+            const auto worker = loop.worker();
+            core_public_surface_test::slot_driver driver;
+            asio::post(io, [&] {
+                {
+                    pool_type pool(driver, 1, worker);
+                    static_cast<void>(pool.try_acquire());
+                }
+                attachment.request_stop();
+            });
+            attachment.run();
+            std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+TEST(Ruvia, async_asio_worker_bound_resumes_on_target_worker_and_consumes_result) {
+    using namespace core_public_surface_test;
+    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 16});
+    loops.start();
+    const auto loop = loops.loop(0);
+    const auto worker = loop.worker();
+
+    std::jthread completion_thread;
+    bool resumed_on_worker = false;
+    auto run_async_asio = [](const ruvia::worker_ref& w, std::jthread& t, bool& resumed) -> ruvia::task<throwing_move_result> {
+        auto completion = co_await ruvia::async_asio<throwing_move_result>(w, [&](auto handler) {
+            t = std::jthread([h = std::move(handler)]() mutable {
+                std::move(h)(std::error_code{}, throwing_move_result(91));
+            });
+        });
+        resumed = ruvia::worker_ref::current().valid() && ruvia::worker_ref::current().id() == w.id();
+        co_return std::move(completion).take_value();
+    };
+    auto root = loop.submit(run_async_asio(worker, completion_thread, resumed_on_worker)).take_value();
+
+    const auto result = std::move(root).take_value();
+    completion_thread.join();
+    loops.join();
+    EXPECT_TRUE(resumed_on_worker);
+    EXPECT_EQ(result.value_, 91);
+}
+
+TEST(Ruvia, delivery_result_resets_source_state_on_move_and_take) {
+    using result_type = ruvia::delivery_result<int, ruvia::post_status, ruvia::post_status::accepted, int>;
+    auto accepted = ruvia::detail::delivery_access::accept<result_type>(21);
+    EXPECT_TRUE(accepted.accepted());
+    EXPECT_TRUE(accepted.has_value());
+    EXPECT_EQ(accepted.rejected(), nullptr);
+    EXPECT_EQ(accepted.value(), 21);
+
+    result_type moved_accepted(std::move(accepted));
+    EXPECT_FALSE(accepted.has_value());
+    EXPECT_THROW(static_cast<void>(accepted.value()), std::logic_error);
+    EXPECT_THROW(static_cast<void>(std::move(accepted).take_value()), std::logic_error);
+    EXPECT_TRUE(moved_accepted.has_value());
+    EXPECT_EQ(std::move(moved_accepted).take_value(), 21);
+    EXPECT_FALSE(moved_accepted.has_value());
+    EXPECT_THROW(static_cast<void>(std::move(moved_accepted).take_value()), std::logic_error);
+
+    auto rejected = ruvia::detail::delivery_access::reject<result_type>(ruvia::post_status::queue_full, 44);
+    EXPECT_FALSE(rejected.has_value());
+    ASSERT_NE(rejected.rejected(), nullptr);
+    EXPECT_EQ(*rejected.rejected(), 44);
+
+    result_type moved_rejected(std::move(rejected));
+    EXPECT_EQ(rejected.rejected(), nullptr);
+    EXPECT_THROW(static_cast<void>(std::move(rejected).take_rejected()), std::logic_error);
+    ASSERT_NE(moved_rejected.rejected(), nullptr);
+    EXPECT_EQ(std::move(moved_rejected).take_rejected(), 44);
+    EXPECT_EQ(moved_rejected.rejected(), nullptr);
+    EXPECT_THROW(static_cast<void>(std::move(moved_rejected).take_rejected()), std::logic_error);
+}
+
+TEST(Ruvia, function_ref_cross_signature_conversion_and_constraints) {
+    using namespace core_public_surface_test;
+
+    using plain_ref = ruvia::function_ref<void()>;
+    using noexcept_ref = ruvia::function_ref<void() noexcept>;
+    using const_ref = ruvia::function_ref<void() const>;
+    using const_noexcept_ref = ruvia::function_ref<void() const noexcept>;
+
+    static_assert(std::is_trivially_copyable_v<plain_ref>);
+    static_assert(std::is_trivially_copyable_v<noexcept_ref>);
+    static_assert(std::is_trivially_copyable_v<const_ref>);
+    static_assert(std::is_trivially_copyable_v<const_noexcept_ref>);
+
+    // Relaxing const and/or noexcept is permitted for lvalues, const lvalues, and rvalues.
+    static_assert(std::is_constructible_v<plain_ref, noexcept_ref&>);
+    static_assert(std::is_constructible_v<plain_ref, const noexcept_ref&>);
+    static_assert(std::is_constructible_v<plain_ref, noexcept_ref&&>);
+    static_assert(std::is_convertible_v<noexcept_ref, plain_ref>);
+    static_assert(std::is_constructible_v<plain_ref, const_ref&>);
+    static_assert(std::is_constructible_v<plain_ref, const_ref&&>);
+    static_assert(std::is_constructible_v<plain_ref, const_noexcept_ref&>);
+    static_assert(std::is_constructible_v<plain_ref, const_noexcept_ref&&>);
+    static_assert(std::is_constructible_v<const_ref, const_noexcept_ref&>);
+    static_assert(std::is_constructible_v<const_ref, const_noexcept_ref&&>);
+    static_assert(std::is_constructible_v<noexcept_ref, const_noexcept_ref&>);
+    static_assert(std::is_constructible_v<noexcept_ref, const_noexcept_ref&&>);
+
+    // Tightening const or noexcept, or changing the plain signature, is rejected.
+    static_assert(!std::is_constructible_v<noexcept_ref, plain_ref&>);
+    static_assert(!std::is_constructible_v<noexcept_ref, plain_ref&&>);
+    static_assert(!std::is_constructible_v<const_ref, plain_ref&>);
+    static_assert(!std::is_constructible_v<const_ref, plain_ref&&>);
+    static_assert(!std::is_constructible_v<const_noexcept_ref, plain_ref&>);
+    static_assert(!std::is_constructible_v<const_ref, noexcept_ref&>);
+    static_assert(!std::is_constructible_v<const_noexcept_ref, noexcept_ref&>);
+    static_assert(!std::is_constructible_v<noexcept_ref, const_ref&>);
+    static_assert(!std::is_constructible_v<const_noexcept_ref, const_ref&>);
+    static_assert(!std::is_constructible_v<plain_ref, ruvia::function_ref<int()>&>);
+    static_assert(!std::is_constructible_v<plain_ref, ruvia::function_ref<void(int)>&>);
+
+    // Unsupported signatures fail the public concept checks without instantiating their traits.
+    static_assert(!ruvia::convertible_function_ref_signature<int, void()>);
+    static_assert(!ruvia::convertible_function_ref_signature<void() noexcept, int>);
+    static_assert(!ruvia::mutable_function_ref_owner_signature<int, void()>);
+    static_assert(!ruvia::mutable_function_ref_owner_signature<void() &, int>);
+    static_assert(!ruvia::const_function_ref_owner_signature<int, void() const>);
+    static_assert(!ruvia::const_function_ref_owner_signature<void() const&, int>);
+    static_assert(!ruvia::function_ref_function_target<int, decltype(double_value)>);
+    static_assert(!ruvia::function_ref_callable_target<int, decltype([](int value) {
+        return value;
+    })>);
+    static_assert(!ruvia::function_ref_nontype_target<int(int) volatile, &double_value>);
+    static_assert(!ruvia::function_ref_nontype_target<int(int) &, &double_value>);
+
+    // Member pointers are rejected at constraint evaluation time.
+    static_assert(!std::is_constructible_v<ruvia::function_ref<int(const member_probe&)>, decltype(&member_probe::read)&>);
+    static_assert(!std::is_constructible_v<ruvia::function_ref<int(const member_probe&)>, decltype(&member_probe::read)>);
+    static_assert(!std::is_constructible_v<ruvia::function_ref<int(const member_probe&)>, decltype(&member_probe::field_)&>);
+    static_assert(!std::is_constructible_v<ruvia::function_ref<int(const member_probe&)>, decltype(&member_probe::field_)>);
+    static_assert(!supports_from_function<ruvia::function_ref<int(const member_probe&)>, &member_probe::read>);
+
+    // from_function rejects binding a by-value function to a reference-returning signature.
+    static_assert(!supports_from_function<ruvia::function_ref<const int&(int)>, &double_value>);
+    static_assert(!supports_from_function<ruvia::function_ref<const int&(int) noexcept>, &double_value>);
+    static_assert(supports_from_function<ruvia::function_ref<const int&(int&) noexcept>, &identity_ref>);
+    static_assert(supports_from_function<ruvia::function_ref<int&(int&) noexcept>, &identity_ref>);
+
+    // Converting an empty function_ref across signatures preserves empty state.
+    const noexcept_ref empty_noexcept{};
+    const plain_ref empty_from_lvalue(empty_noexcept);
+    const plain_ref empty_from_rvalue(noexcept_ref{});
+    const const_noexcept_ref empty_const_noexcept{};
+    const const_ref empty_const(empty_const_noexcept);
+    const noexcept_ref empty_relaxed_const(empty_const_noexcept);
+    const plain_ref empty_relaxed_both(empty_const_noexcept);
+    EXPECT_FALSE(static_cast<bool>(empty_from_lvalue));
+    EXPECT_EQ(empty_from_lvalue, nullptr);
+    EXPECT_FALSE(static_cast<bool>(empty_from_rvalue));
+    EXPECT_FALSE(static_cast<bool>(empty_const));
+    EXPECT_FALSE(static_cast<bool>(empty_relaxed_const));
+    EXPECT_FALSE(static_cast<bool>(empty_relaxed_both));
+
+    // Cross-signature assignment copies target/thunk directly; destroying the local view does not dangle.
+    int calls = 0;
+    auto target = [&calls]() noexcept {
+        ++calls;
+    };
+    plain_ref outer;
+    {
+        const noexcept_ref inner(target);
+        outer = inner;
+        EXPECT_EQ(outer.raw_target(), inner.raw_target());
+    }
+    ASSERT_TRUE(static_cast<bool>(outer));
+    outer();
+    EXPECT_EQ(calls, 1);
+
+    const plain_ref from_rvalue = const_noexcept_ref(target);
+    ASSERT_TRUE(static_cast<bool>(from_rvalue));
+    from_rvalue();
+    EXPECT_EQ(calls, 2);
+
+    constexpr auto strict_fn = ruvia::function_ref<int(int) noexcept>::from_function<&double_value>();
+    constexpr ruvia::function_ref<int(int)> relaxed_fn = strict_fn;
+    static_assert(static_cast<bool>(relaxed_fn));
+    EXPECT_EQ(relaxed_fn(11), 22);
+
+    int value = 42;
+    constexpr auto ref_fn = ruvia::function_ref<const int&(int&) noexcept>::from_function<&identity_ref>();
+    EXPECT_EQ(&ref_fn(value), &value);
+}
+
+TEST(Ruvia, move_only_function_cross_signature_preserves_empty_state) {
+    using namespace core_public_surface_test;
+
+    // Empty move_only_function conversions across compatible signatures stay empty.
+    ruvia::move_only_function<void() noexcept> empty_noexcept{};
+    const ruvia::move_only_function<void()> from_noexcept(std::move(empty_noexcept));
+    EXPECT_FALSE(static_cast<bool>(from_noexcept));
+    EXPECT_EQ(from_noexcept, nullptr);
+
+    ruvia::move_only_function<void() const noexcept> empty_const_noexcept_a{};
+    const ruvia::move_only_function<void() const> from_const_noexcept_to_const(std::move(empty_const_noexcept_a));
+    EXPECT_FALSE(static_cast<bool>(from_const_noexcept_to_const));
+
+    ruvia::move_only_function<void() const noexcept> empty_const_noexcept_b{};
+    const ruvia::move_only_function<void() noexcept> from_const_noexcept_to_noexcept(std::move(empty_const_noexcept_b));
+    EXPECT_FALSE(static_cast<bool>(from_const_noexcept_to_noexcept));
+
+    ruvia::move_only_function<void() const noexcept> empty_const_noexcept_c{};
+    const ruvia::move_only_function<void()> from_const_noexcept_to_plain(std::move(empty_const_noexcept_c));
+    EXPECT_FALSE(static_cast<bool>(from_const_noexcept_to_plain));
+
+    ruvia::move_only_function<void() & noexcept> empty_lref{};
+    const ruvia::move_only_function<void() &> from_lref(std::move(empty_lref));
+    EXPECT_FALSE(static_cast<bool>(from_lref));
+
+    ruvia::move_only_function<void() && noexcept> empty_rref{};
+    const ruvia::move_only_function<void() &&> from_rref(std::move(empty_rref));
+    EXPECT_FALSE(static_cast<bool>(from_rref));
+
+    ruvia::move_only_function<void() const & noexcept> empty_const_lref{};
+    const ruvia::move_only_function<void() const&> from_const_lref(std::move(empty_const_lref));
+    EXPECT_FALSE(static_cast<bool>(from_const_lref));
+
+    ruvia::move_only_function<void() const && noexcept> empty_const_rref{};
+    const ruvia::move_only_function<void() const&&> from_const_rref(std::move(empty_const_rref));
+    EXPECT_FALSE(static_cast<bool>(from_const_rref));
+
+    // Empty function_ref conversions into move_only_function stay empty.
+    const ruvia::function_ref<void()> empty_ref{};
+    const ruvia::move_only_function<void()> from_empty_ref(empty_ref);
+    EXPECT_FALSE(static_cast<bool>(from_empty_ref));
+    EXPECT_EQ(from_empty_ref, nullptr);
+
+    const ruvia::function_ref<void() noexcept> empty_noexcept_ref{};
+    const ruvia::move_only_function<void()> from_empty_noexcept_ref(empty_noexcept_ref);
+    const ruvia::move_only_function<void() noexcept> from_empty_noexcept_ref_strict(empty_noexcept_ref);
+    EXPECT_FALSE(static_cast<bool>(from_empty_noexcept_ref));
+    EXPECT_FALSE(static_cast<bool>(from_empty_noexcept_ref_strict));
+
+    const ruvia::function_ref<void() const noexcept> empty_const_noexcept_ref{};
+    const ruvia::move_only_function<void() const> from_empty_const_ref(empty_const_noexcept_ref);
+    EXPECT_FALSE(static_cast<bool>(from_empty_const_ref));
+
+    // Non-empty cross-signature conversions still invoke the underlying target.
+    ruvia::move_only_function<int() noexcept> live_noexcept([]() noexcept {
+        return 17;
+    });
+    ruvia::move_only_function<int()> widened_owner(std::move(live_noexcept));
+    EXPECT_FALSE(static_cast<bool>(live_noexcept));
+    ASSERT_TRUE(static_cast<bool>(widened_owner));
+    EXPECT_EQ(widened_owner(), 17);
+
+    const ruvia::function_ref<int(int) noexcept> live_ref(double_value);
+    ruvia::move_only_function<int(int)> from_live_ref(live_ref);
+    ASSERT_TRUE(static_cast<bool>(from_live_ref));
+    EXPECT_EQ(from_live_ref(6), 12);
+}
+
+TEST(Ruvia, worker_dispatcher_drains_local_completions_and_resumes_without_runner_guard) {
+    using namespace core_public_surface_test;
+
+    struct local_completion_node final : ruvia::worker_completion_node {
+        bool ran_{false};
+
+        local_completion_node() noexcept :
+            worker_completion_node{nullptr, &run} {}
+
+        static void run(ruvia::worker_completion_node* raw) noexcept {
+            static_cast<local_completion_node*>(raw)->ran_ = true;
+        }
+    };
+
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.queue_capacity_ = 16});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+
+    int resumed_count = 0;
+    local_completion_node first_node;
+    auto first_resume = loop.submit(defer_resume_once(worker, resumed_count)).take_value();
+    asio::post(io, [&] {
+        ASSERT_TRUE(worker.enqueue_completion(first_node));
+    });
+
+    // Enqueue both a local resume and a local completion under event_loop_runner_guard
+    // without executing the posted drain_completions() handler yet.
+    {
+        const ruvia::event_loop_runner_guard runner(attachment);
+        ASSERT_EQ(io.run_one(), 1U);
+        ASSERT_EQ(io.run_one(), 1U);
+    }
+    EXPECT_FALSE(first_node.ran_);
+    EXPECT_EQ(resumed_count, 0);
+    EXPECT_FALSE(first_resume.ready());
+
+    // Drive io_context::run() without event_loop_runner_guard. Local completions
+    // and resumes queued above must still drain and complete cleanly.
+    asio::post(io, [&io] {
+        asio::post(io, [&io] {
+            io.stop();
+        });
+    });
+    io.run();
+    io.restart();
+
+    EXPECT_TRUE(first_node.ran_);
+    EXPECT_EQ(resumed_count, 1);
+    ASSERT_TRUE(first_resume.ready());
+    std::move(first_resume).take_value();
+
+    // Re-entering event_loop_runner_guard must find the local completion lane healthy.
+    local_completion_node second_node;
+    auto second_resume = loop.submit(defer_resume_once(worker, resumed_count)).take_value();
+    {
+        const ruvia::event_loop_runner_guard runner(attachment);
+        asio::post(io, [&] {
+            ASSERT_TRUE(worker.enqueue_completion(second_node));
+        });
+        while (io.poll() != 0U) {
+        }
+    }
+    EXPECT_TRUE(second_node.ran_);
+    EXPECT_EQ(resumed_count, 2);
+    ASSERT_TRUE(second_resume.ready());
+    std::move(second_resume).take_value();
+
+    attachment.request_stop();
+    attachment.run();
+}
+
+namespace worker_queue_contract_tests {
+
+template <template <typename> class wrapper_template>
+struct accepts_single_type_template final {
+    static constexpr bool value = std::is_object_v<wrapper_template<void()>>;
+};
+
+static_assert(accepts_single_type_template<ruvia::function_ref>::value);
+static_assert(accepts_single_type_template<ruvia::move_only_function>::value);
+
+template <typename signature_type>
+concept owning_callable_signature = requires { sizeof(ruvia::move_only_function<signature_type>); };
+
+struct member_reference final {
+    int& operator()() && noexcept {
+        return value_;
+    }
+    int value_{};
+};
+
+static_assert(!owning_callable_signature<int&() &&>);
+using nothrow_consuming_reference = int&() && noexcept;
+static_assert(!owning_callable_signature<nothrow_consuming_reference>);
+static_assert(!ruvia::move_only_function_target<nothrow_consuming_reference, member_reference>);
+static_assert(!ruvia::convertible_move_only_function_signature<int&() const, int&() &&>);
+static_assert(owning_callable_signature<int&() &>);
+
+}  // namespace worker_queue_contract_tests
+
+TEST(Ruvia, function_ref_from_raw_null_normalization_and_move_only_function_void_and_adoption) {
+    // from_raw(non_null_ptr, nullptr) normalizes target to nullptr and equals default empty ref.
+    int dummy = 42;
+    const auto normalized = ruvia::function_ref<void()>::from_raw(&dummy, nullptr);
+    const ruvia::function_ref<void()> default_empty{};
+    EXPECT_FALSE(static_cast<bool>(normalized));
+    EXPECT_EQ(normalized.raw_target(), nullptr);
+    EXPECT_EQ(normalized.raw_invoke(), nullptr);
+    EXPECT_EQ(normalized, nullptr);
+    EXPECT_EQ(normalized, default_empty);
+
+    const auto normalized_const_noexcept = ruvia::function_ref<int() const noexcept>::from_raw(&dummy, nullptr);
+    EXPECT_EQ(normalized_const_noexcept.raw_target(), nullptr);
+    EXPECT_EQ(normalized_const_noexcept, ruvia::function_ref<int() const noexcept>{});
+    static_assert(!std::is_constructible_v<ruvia::move_only_function<void()>, const ruvia::move_only_function<void() const>&>);
+
+    // move_only_function<void(...)> accepts non-void return values and discards them immediately.
+    int destroyed_count = 0;
+    struct tracked_return final {
+        int* destroyed_{};
+        ~tracked_return() {
+            if (destroyed_ != nullptr) {
+                ++*destroyed_;
+            }
+        }
+    };
+    ruvia::move_only_function<void()> void_discarding([&destroyed_count]() -> tracked_return {
+        return tracked_return{&destroyed_count};
+    });
+    ASSERT_TRUE(static_cast<bool>(void_discarding));
+    void_discarding();
+    EXPECT_EQ(destroyed_count, 1);
+
+    ruvia::move_only_function<void(int) noexcept> void_noexcept_discarding([](int x) noexcept -> int {
+        return x + 1;
+    });
+    void_noexcept_discarding(5);
+
+    // Cross-signature move adoption is noexcept and steals heap targets without secondary allocation.
+    static_assert(std::is_nothrow_constructible_v<ruvia::move_only_function<int()>, ruvia::move_only_function<int() noexcept>&&>);
+    static_assert(std::is_nothrow_constructible_v<ruvia::move_only_function<void()>, ruvia::move_only_function<void() noexcept>&&>);
+
+    struct large_heap_callable final {
+        std::array<std::uint64_t, 16> padding_{};
+        const large_heap_callable* self_address_{nullptr};
+
+        [[nodiscard]] const large_heap_callable* operator()() noexcept {
+            self_address_ = this;
+            return this;
+        }
+    };
+    static_assert(!ruvia::move_only_function_fits_inline<large_heap_callable>);
+
+    ruvia::move_only_function<const large_heap_callable*() noexcept> strict_heap(large_heap_callable{});
+    const auto* before_move_address = strict_heap();
+    ASSERT_NE(before_move_address, nullptr);
+
+    ruvia::move_only_function<const large_heap_callable*()> widened_heap(std::move(strict_heap));
+    EXPECT_FALSE(static_cast<bool>(strict_heap));
+    ASSERT_TRUE(static_cast<bool>(widened_heap));
+    const auto* after_move_address = widened_heap();
+    EXPECT_EQ(after_move_address, before_move_address);
+}
+
+TEST(Ruvia, worker_selection_hash_matches_fnv1a_64_vectors) {
+    using namespace std::string_view_literals;
+
+    EXPECT_EQ(ruvia::worker_selection_hash(""sv), 0xcbf29ce484222325ULL);
+    EXPECT_EQ(ruvia::worker_selection_hash("a"sv), 0xaf63dc4c8601ec8cULL);
+    EXPECT_EQ(ruvia::worker_selection_hash("foobar"sv), 0x85944171f73967e8ULL);
+    EXPECT_NE(ruvia::worker_selection_hash("a\0b"sv), ruvia::worker_selection_hash("a\0c"sv));
+}
+
+TEST(Ruvia, asio_completion_delivers_abandoned_error_for_unbound_and_worker_bound_operations) {
+    // Unbound async_asio reports asio_abandoned_completion when the foreign io_context drops the handler.
+    {
+        auto operation = ruvia::async_asio<int>([](auto handler) {
+            asio::io_context dropped_io;
+            asio::post(dropped_io, [h = std::move(handler)]() mutable {
+                h(std::error_code{}, 99);
+            });
+        });
+        bool resumed = false;
+        struct resume_flag_frame final {
+            static ruvia::task<void> make(bool& flag) {
+                flag = true;
+                co_return;
+            }
+        };
+        // Handler was dropped inside initiate before await_suspend returns -> completes inline!
+        EXPECT_FALSE(operation.await_suspend(std::noop_coroutine()));
+        EXPECT_THROW((void)operation.await_resume(), ruvia::asio_abandoned_completion);
+        static_cast<void>(resumed);
+        static_cast<void>(sizeof(resume_flag_frame));
+    }
+
+    // Also test deferred abandonment after suspension for both unbound and worker-bound async_asio.
+    {
+        auto foreign_io = std::make_unique<asio::io_context>();
+        auto operation = ruvia::async_asio<int>([&foreign_io](auto handler) {
+            asio::post(*foreign_io, [h = std::move(handler)]() mutable {
+                h(std::error_code{}, 7);
+            });
+        });
+        ASSERT_TRUE(operation.await_suspend(std::noop_coroutine()));
+        foreign_io.reset();
+        EXPECT_THROW((void)operation.await_resume(), ruvia::asio_abandoned_completion);
+    }
+
+    {
+        asio::io_context worker_io;
+        ruvia::event_loop_attachment attachment(worker_io, {.queue_capacity_ = 8});
+        const auto loop = attachment.loop();
+        const auto worker = loop.worker();
+        bool caught_abandoned = false;
+        const auto exercise = [&]() -> ruvia::task<void> {
+            auto foreign_io = std::make_unique<asio::io_context>();
+            try {
+                (void)co_await ruvia::async_asio<int>(worker, [&foreign_io](auto handler) {
+                    asio::post(*foreign_io, [h = std::move(handler)]() mutable {
+                        h(std::error_code{}, 7);
+                    });
+                    // Drop the foreign io_context after posting on another turn via timer/defer_cleanup.
+                    foreign_io.reset();
+                });
+            } catch (const ruvia::asio_abandoned_completion&) {
+                caught_abandoned = true;
+            }
+            attachment.request_stop();
+        };
+        auto root = loop.submit(exercise()).take_value();
+        attachment.run();
+        std::move(root).take_value();
+        EXPECT_TRUE(caught_abandoned);
+    }
+}
+
+TEST(RuviaDeathTest, asio_completion_terminates_when_initiate_throws_after_handing_off_handler) {
+    const auto initiate_handoff_then_throw = [] {
+        asio::io_context live_io;
+        std::set_terminate([] {
+            std::_Exit(EXIT_SUCCESS);
+        });
+        try {
+            auto operation = ruvia::async_asio([&live_io](auto handler) {
+                asio::post(live_io, [h = std::move(handler)]() mutable {
+                    h(std::error_code{});
+                });
+                throw std::runtime_error("thrown after handing off completion handler");
+            });
+            (void)operation.await_suspend(std::noop_coroutine());
+        } catch (const std::runtime_error&) {
+        }
+    };
+    ASSERT_EXIT(
+        {
+            initiate_handoff_then_throw();
+            std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+TEST(Ruvia, slot_pool_accepts_value_worker_operation_timeout_and_typed_on_leave) {
+    using pool_type = ruvia::slot_pool<core_public_surface_test::slot_driver::policy>;
+    static_assert(!std::is_default_constructible_v<pool_type::acquire_awaiter>);
+    static_assert(!std::is_constructible_v<pool_type::acquire_awaiter, pool_type&, ruvia::pool_lease_acquire_operation>);
+    static_assert(!std::is_move_constructible_v<pool_type::lease_guard>);
+    static_assert(!std::is_move_assignable_v<pool_type::lease_guard>);
+    static_assert(!std::is_move_constructible_v<pool_type::cancellation_guard>);
+    static_assert(!std::is_move_assignable_v<pool_type::cancellation_guard>);
+
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    core_public_surface_test::slot_driver driver;
+    pool_type pool(driver, 1, loop.worker());
+    EXPECT_EQ(pool.worker().id(), loop.worker().id());
+
+    int leave_count = 0;
+    bool timed_out_caught = false;
+    struct leave_probe final {
+        int* count_{};
+        void on_leave() noexcept {
+            ++*count_;
+        }
+    };
+
+    const auto exercise = [&]() -> ruvia::task<void> {
+        const auto first = pool.try_acquire();
+        EXPECT_TRUE(first.has_value());
+        leave_probe probe{&leave_count};
+        auto waiter = pool.acquire(ruvia::operation_deadline{}, ruvia::operation_timeout(std::chrono::milliseconds(3)), {});
+        waiter.set_on_leave<&leave_probe::on_leave>(probe);
+        try {
+            (void)co_await std::move(waiter);
+        } catch (const std::runtime_error&) {
+            timed_out_caught = true;
+        }
+        pool.release(*first);
+        attachment.request_stop();
+    };
+    auto root = loop.submit(exercise()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+    EXPECT_TRUE(timed_out_caught);
+    EXPECT_EQ(leave_count, 1);
 }

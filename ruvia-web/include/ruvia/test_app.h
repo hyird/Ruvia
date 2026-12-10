@@ -12,17 +12,20 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_error.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_server.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/rate_limiting.h"
+#include "ruvia/validation_issue.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
 
@@ -93,16 +96,55 @@ public:
         return test_request("OPTIONS", target);
     }
 
-    test_request& header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND {
+    test_request& set_header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND {
+        bool replaced = false;
+        std::size_t write_index = 0;
+        for (std::size_t index = 0; index < headers_.size(); ++index) {
+            if (http_ascii_equals_ignore_case(headers_[index].first, name)) {
+                if (!replaced) {
+                    headers_[write_index].first.assign(name);
+                    headers_[write_index].second.assign(value);
+                    ++write_index;
+                    replaced = true;
+                }
+                continue;
+            }
+            if (write_index != index) {
+                headers_[write_index] = std::move(headers_[index]);
+            }
+            ++write_index;
+        }
+        headers_.erase(headers_.begin() + static_cast<std::ptrdiff_t>(write_index), headers_.end());
+        if (!replaced) {
+            headers_.emplace_back(name, value);
+        }
+        return *this;
+    }
+    test_request&& set_header(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
+        return std::move(set_header(name, value));
+    }
+
+    test_request& append_header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND {
         headers_.emplace_back(name, value);
         return *this;
     }
-    test_request&& header(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
-        return std::move(header(name, value));
+    test_request&& append_header(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
+        return std::move(append_header(name, value));
+    }
+
+    test_request& append_headers(argument_list<http_header_view> headers) & RUVIA_LIFETIMEBOUND {
+        headers_.reserve(headers_.size() + headers.size());
+        for (const auto& entry : headers) {
+            headers_.emplace_back(entry.name(), entry.value());
+        }
+        return *this;
+    }
+    test_request&& append_headers(argument_list<http_header_view> headers) && RUVIA_LIFETIMEBOUND {
+        return std::move(append_headers(headers.span()));
     }
 
     test_request& body(outbound_bytes bytes_value) & RUVIA_LIFETIMEBOUND {
-        body_ = std::move(bytes_value).take_string();
+        body_ = std::move(bytes_value).take_text();
         return *this;
     }
     test_request&& body(outbound_bytes bytes_value) && RUVIA_LIFETIMEBOUND {
@@ -110,8 +152,8 @@ public:
     }
 
     test_request& body(outbound_bytes bytes_value, std::string_view content_type_value) & RUVIA_LIFETIMEBOUND {
-        body_ = std::move(bytes_value).take_string();
-        return header("Content-Type", content_type_value);
+        body_ = std::move(bytes_value).take_text();
+        return set_header("Content-Type", content_type_value);
     }
     test_request&& body(outbound_bytes bytes_value, std::string_view content_type_value) && RUVIA_LIFETIMEBOUND {
         return std::move(body(std::move(bytes_value), content_type_value));
@@ -125,27 +167,19 @@ public:
     }
 
     template <typename t_type>
-        requires(!std::convertible_to<const t_type&, outbound_bytes>) && (requires(const t_type& v) {
-            { detail::json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
-        } || requires(const t_type& v) {
-            { to_json(v) } -> std::same_as<std::string>;
-        })
+        requires(!std::convertible_to<const t_type&, outbound_bytes> && json_serializable<t_type>)
     test_request& json(const t_type& value) & RUVIA_LIFETIMEBOUND {
         if constexpr (requires(const t_type& v) {
-                          { detail::json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
+                          { json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
                       }) {
-            body_ = detail::json_model_codec<t_type>::serialize(value);
+            body_ = json_model_codec<t_type>::serialize(value);
         } else {
             body_ = to_json(value);
         }
-        return header("Content-Type", "application/json");
+        return set_header("Content-Type", "application/json");
     }
     template <typename t_type>
-        requires(!std::convertible_to<const t_type&, outbound_bytes>) && (requires(const t_type& v) {
-            { detail::json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
-        } || requires(const t_type& v) {
-            { to_json(v) } -> std::same_as<std::string>;
-        })
+        requires(!std::convertible_to<const t_type&, outbound_bytes> && json_serializable<t_type>)
     test_request&& json(const t_type& value) && RUVIA_LIFETIMEBOUND {
         return std::move(json(value));
     }
@@ -172,20 +206,13 @@ public:
         return std::move(cookie(name, value));
     }
 
-    test_request& remote(std::string_view address, std::uint16_t port = 0) & RUVIA_LIFETIMEBOUND {
+    test_request& remote(std::string_view address, std::optional<port_number> port = std::nullopt) & RUVIA_LIFETIMEBOUND {
         remote_address_.assign(address);
         remote_port_ = port;
         return *this;
     }
-    test_request&& remote(std::string_view address, std::uint16_t port = 0) && RUVIA_LIFETIMEBOUND {
+    test_request&& remote(std::string_view address, std::optional<port_number> port = std::nullopt) && RUVIA_LIFETIMEBOUND {
         return std::move(remote(address, port));
-    }
-
-    test_request& remote(std::string_view address, port_number port) & RUVIA_LIFETIMEBOUND {
-        return remote(address, port.value());
-    }
-    test_request&& remote(std::string_view address, port_number port) && RUVIA_LIFETIMEBOUND {
-        return std::move(remote(address, port.value()));
     }
 
     // Pins the steady-clock instant the request arrives at for the app-wide
@@ -213,7 +240,7 @@ private:
     std::string cookies_;
     std::string body_;
     std::string remote_address_{"127.0.0.1"};
-    std::uint16_t remote_port_{0};
+    std::optional<port_number> remote_port_{};
     std::optional<std::chrono::steady_clock::time_point> arrival_{};
 };
 
@@ -286,14 +313,20 @@ public:
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 
-    test_app& bind_http_client(std::string_view alias, const ruvia::http_client& client) & RUVIA_LIFETIMEBOUND;
+    test_app& bind_http_client(std::string_view alias, const ruvia::http_client& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND;
     test_app& bind_http_client(std::string_view, const ruvia::http_client&) && = delete;
     test_app& bind_http_client(std::string_view, const ruvia::http_client&&) = delete;
-    test_app& bind_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & RUVIA_LIFETIMEBOUND;
-    test_app& bind_client_extension(const void*, const worker_ref&, std::string_view, const void*) && = delete;
+    template <typename client_type>
+    test_app& bind_client_extension(const worker_ref& client_worker, borrowed_text alias, const client_type& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
+        return bind_erased_client_extension(type_key<client_type>(), client_worker, alias.view(), std::addressof(client));
+    }
+    template <typename client_type>
+    test_app& bind_client_extension(const worker_ref&, borrowed_text, const client_type&) && = delete;
+    template <typename client_type>
+    test_app& bind_client_extension(const worker_ref&, borrowed_text, const client_type&&) = delete;
 
     template <typename state_type>
-    test_app& bind_worker_state(state_type& state) & RUVIA_LIFETIMEBOUND {
+    test_app& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
         return add_worker_state(detail::worker_state_definition::borrow(state));
     }
     template <typename state_type>
@@ -308,6 +341,8 @@ public:
 
 private:
     friend class dispatch_configuration<test_app>;
+
+    test_app& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
 
     test_app& add_controllers(std::span<const detail::controller_registrar> registrars) &;
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);

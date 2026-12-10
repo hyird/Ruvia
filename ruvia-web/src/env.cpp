@@ -14,21 +14,30 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #ifdef _WIN32
+#include <cwchar>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #else
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#endif
 #endif
 
 #include "ruvia/function_ref.h"
 #include "ruvia/http_header.h"
 #include "ruvia/utf8.h"
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+extern "C" char** environ;
+#endif
 
 namespace ruvia::detail {
 
@@ -37,7 +46,17 @@ struct env_variable final {
     std::string value_;
 };
 
-using env_snapshot = std::shared_ptr<const std::vector<env_variable>>;
+struct env_string_hash final {
+    using is_transparent = void;
+
+    [[nodiscard]] std::size_t operator()(std::string_view text) const noexcept {
+        return std::hash<std::string_view>{}(text);
+    }
+};
+
+// Immutable once published through shared_ptr<const env_map_type>.
+using env_map_type = std::unordered_map<std::string, std::string, env_string_hash, std::equal_to<>>;
+using env_snapshot = std::shared_ptr<const env_map_type>;
 
 struct env_state final {
     // A null snapshot represents no entries, even after a successful empty load.
@@ -48,8 +67,6 @@ struct env_state final {
 namespace {
 struct dotenv_entries final {
     std::vector<env_variable> values_;
-    // Indices sorted by name; vector growth cannot invalidate an index.
-    std::vector<std::size_t> by_name_;
 };
 
 [[nodiscard]] dotenv_entries read_dotenv_entries(std::istream& input, const std::filesystem::path& path);
@@ -57,6 +74,84 @@ struct dotenv_entries final {
 // prefix followed by path in UTF-8. path::string() narrows a Windows wide path
 // through the ANSI code page, which throws or yields non-UTF-8 error text.
 [[nodiscard]] std::string dotenv_path_message(std::string_view prefix, const std::filesystem::path& path);
+
+#ifdef _WIN32
+struct free_environment_strings_deleter final {
+    void operator()(wchar_t* block) const noexcept {
+        if (block != nullptr) {
+            ::FreeEnvironmentStringsW(block);
+        }
+    }
+};
+
+[[nodiscard]] std::optional<std::string> wide_to_utf8(std::wstring_view input) {
+    if (input.empty()) {
+        return std::string{};
+    }
+    const int required = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), nullptr, 0, nullptr, nullptr);
+    if (required <= 0) {
+        return std::nullopt;
+    }
+    std::string output(static_cast<std::size_t>(required), '\0');
+    const int written = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), output.data(), required, nullptr, nullptr);
+    if (written != required) {
+        return std::nullopt;
+    }
+    return output;
+}
+#endif
+
+[[nodiscard]] std::vector<env_variable> capture_process_variables() {
+    std::vector<env_variable> captured;
+#ifdef _WIN32
+    const std::unique_ptr<wchar_t, free_environment_strings_deleter> block(::GetEnvironmentStringsW());
+    if (!block) {
+        throw std::runtime_error("failed to capture Windows process environment block");
+    }
+    for (const wchar_t* cursor = block.get(); *cursor != L'\0';) {
+        const std::size_t length = std::wcslen(cursor);
+        const std::wstring_view entry(cursor, length);
+        cursor += length + 1;
+        const auto separator = entry.find(L'=');
+        if (separator == std::wstring_view::npos || separator == 0) {
+            continue;
+        }
+        auto name = wide_to_utf8(entry.substr(0, separator));
+        auto value = wide_to_utf8(entry.substr(separator + 1));
+        if (!name || !value || !::ruvia::is_valid_utf8(*name) || !::ruvia::is_valid_utf8(*value)) {
+            continue;
+        }
+        captured.push_back(env_variable{std::move(*name), std::move(*value)});
+    }
+#else
+#if defined(__APPLE__)
+    char* const* const envp = *_NSGetEnviron();
+#else
+    char* const* const envp = ::environ;
+#endif
+    for (char* const* cursor = envp; cursor != nullptr && *cursor != nullptr; ++cursor) {
+        const std::string_view entry(*cursor);
+        const auto separator = entry.find('=');
+        if (separator == std::string_view::npos || separator == 0) {
+            continue;
+        }
+        const auto name = entry.substr(0, separator);
+        const auto value = entry.substr(separator + 1);
+        if (!::ruvia::is_valid_utf8(name) || !::ruvia::is_valid_utf8(value)) {
+            continue;
+        }
+        captured.push_back(env_variable{std::string(name), std::string(value)});
+    }
+#endif
+    return captured;
+}
+
+void validate_existing_policy(dotenv_existing_variable_policy policy) {
+    if (policy != dotenv_existing_variable_policy::preserve && policy != dotenv_existing_variable_policy::override) {
+        throw std::invalid_argument("dotenv existing variable policy is invalid");
+    }
+}
+
 }  // namespace
 
 struct env_access final {
@@ -65,9 +160,7 @@ struct env_access final {
     }
 
     [[nodiscard]] static std::optional<dotenv_entries> parse_dotenv(const std::filesystem::path& path, dotenv_options options) {
-        if (options.existing_variables_ != dotenv_existing_variable_policy::preserve && options.existing_variables_ != dotenv_existing_variable_policy::override) {
-            throw std::invalid_argument("dotenv existing variable policy is invalid");
-        }
+        validate_existing_policy(options.existing_variables_);
         if (options.missing_file_ != dotenv_missing_file_policy::ignore && options.missing_file_ != dotenv_missing_file_policy::require) {
             throw std::invalid_argument("dotenv missing file policy is invalid");
         }
@@ -85,35 +178,26 @@ struct env_access final {
         return read_dotenv_entries(input, path);
     }
 
-    [[nodiscard]] static env_snapshot build_dotenv_snapshot(const env_snapshot& current, const dotenv_entries& entries, dotenv_options options) {
-        if (entries.by_name_.empty()) {
+    [[nodiscard]] static env_snapshot build_merged_snapshot(const env_snapshot& current, std::span<const env_variable> incoming, dotenv_existing_variable_policy policy) {
+        validate_existing_policy(policy);
+        if (incoming.empty()) {
             return current;
         }
-        const auto base = current ? std::span<const env_variable>(*current) : std::span<const env_variable>{};
-        auto replacement = std::make_shared<std::vector<env_variable>>();
-        replacement->reserve(base.size() + entries.values_.size());
-        const bool override_existing = options.existing_variables_ == dotenv_existing_variable_policy::override;
-        auto existing = base.begin();
-        auto staged = entries.by_name_.begin();
-        while (existing != base.end() && staged != entries.by_name_.end()) {
-            const auto& incoming = entries.values_[*staged];
-            const auto order = existing->name_ <=> incoming.name_;
-            if (order < 0) {
-                replacement->push_back(*existing++);
-            } else if (order > 0) {
-                replacement->push_back(incoming);
-                ++staged;
+        auto replacement = current ? std::make_shared<env_map_type>(*current) : std::make_shared<env_map_type>();
+        replacement->reserve(replacement->size() + incoming.size());
+        const bool override_existing = policy == dotenv_existing_variable_policy::override;
+        for (const auto& entry : incoming) {
+            if (override_existing) {
+                replacement->insert_or_assign(entry.name_, entry.value_);
             } else {
-                replacement->push_back(override_existing ? incoming : *existing);
-                ++existing;
-                ++staged;
+                replacement->try_emplace(entry.name_, entry.value_);
             }
         }
-        replacement->insert(replacement->end(), existing, base.end());
-        for (; staged != entries.by_name_.end(); ++staged) {
-            replacement->push_back(entries.values_[*staged]);
-        }
         return replacement;
+    }
+
+    [[nodiscard]] static env_snapshot build_dotenv_snapshot(const env_snapshot& current, const dotenv_entries& entries, dotenv_options options) {
+        return build_merged_snapshot(current, entries.values_, options.existing_variables_);
     }
 
     [[nodiscard]] static env_snapshot snapshot(const env& target) noexcept {
@@ -137,21 +221,64 @@ namespace ruvia {
 env::env() :
     state_(std::make_unique<detail::env_state>()) {}
 
+env::env(env&&) noexcept = default;
+env& env::operator=(env&&) noexcept = default;
 env::~env() = default;
 
+env env::from_process() {
+    env result;
+    result.load_process(dotenv_existing_variable_policy::override);
+    return result;
+}
+
+env env::load(dotenv_options options) {
+    auto result = from_process();
+    result.load_dotenv(options);
+    return result;
+}
+
+env env::load(const std::filesystem::path& path, dotenv_options options) {
+    auto result = from_process();
+    result.load_dotenv(path, options);
+    return result;
+}
+
+env& env::load_process(dotenv_existing_variable_policy policy) & {
+    detail::validate_existing_policy(policy);
+    auto captured = detail::capture_process_variables();
+    state_->variables_ = detail::env_access::build_merged_snapshot(state_->variables_, captured, policy);
+    state_->loaded_ = true;
+    return *this;
+}
+
+env& env::set(std::string_view name, std::string_view value, dotenv_existing_variable_policy policy) & {
+    detail::validate_existing_policy(policy);
+    if (name.empty() || name.find('=') != std::string_view::npos || name.find('\0') != std::string_view::npos || !::ruvia::is_valid_utf8(name)) {
+        throw std::invalid_argument("env variable name is invalid");
+    }
+    if (value.find('\0') != std::string_view::npos || !::ruvia::is_valid_utf8(value)) {
+        throw std::invalid_argument("env variable value is invalid");
+    }
+    const detail::env_variable single{std::string(name), std::string(value)};
+    state_->variables_ = detail::env_access::build_merged_snapshot(state_->variables_, std::span(&single, 1), policy);
+    state_->loaded_ = true;
+    return *this;
+}
+
 std::optional<std::string_view> env::get(std::string_view name) const& noexcept {
+    if (!state_) {
+        return std::nullopt;
+    }
     const auto* variables = state_->variables_.get();
     if (variables == nullptr) {
         return std::nullopt;
     }
-    const auto it = std::ranges::lower_bound(*variables, name, std::ranges::less{}, [](const detail::env_variable& variable) noexcept {
-        return std::string_view(variable.name_);
-    });
-    if (it == variables->end() || std::string_view(it->name_) != name) {
+    const auto it = variables->find(name);
+    if (it == variables->end()) {
         return std::nullopt;
     }
 
-    return std::string_view(it->value_);
+    return std::string_view(it->second);
 }
 
 std::optional<bool> env::parse_bool_value(std::string_view value) noexcept {
@@ -176,11 +303,11 @@ std::optional<bool> env::parse_bool_value(std::string_view value) noexcept {
 }
 
 bool env::loaded() const noexcept {
-    return state_->loaded_;
+    return state_ && state_->loaded_;
 }
 
 std::size_t env::size() const noexcept {
-    return state_->variables_ ? state_->variables_->size() : 0;
+    return (state_ && state_->variables_) ? state_->variables_->size() : 0;
 }
 
 namespace detail {
@@ -488,9 +615,7 @@ void strip_utf8_bom(std::string_view& line) noexcept {
 
 dotenv_entries read_dotenv_entries(std::istream& input, const std::filesystem::path& path) {
     dotenv_entries entries;
-    const auto entry_name = [&entries](std::size_t index) noexcept {
-        return std::string_view(entries.values_[index].name_);
-    };
+    env_map_type seen_names;
     std::string line;
     std::size_t line_number = 0;
 
@@ -510,11 +635,9 @@ dotenv_entries read_dotenv_entries(std::istream& input, const std::filesystem::p
         auto entry = parse_entry(view, path, line_number);
         // One file assigning a name twice is ambiguous configuration; the
         // existing-variable policy only arbitrates against other sources.
-        const auto slot = std::ranges::lower_bound(entries.by_name_, std::string_view(entry.name_), std::ranges::less{}, entry_name);
-        if (slot != entries.by_name_.end() && entry_name(*slot) == std::string_view(entry.name_)) {
+        if (!seen_names.emplace(entry.name_, std::string{}).second) {
             throw std::invalid_argument(location_message(path, line_number, "duplicate variable name").c_str());
         }
-        entries.by_name_.insert(slot, entries.values_.size());
         entries.values_.push_back(std::move(entry));
     }
 

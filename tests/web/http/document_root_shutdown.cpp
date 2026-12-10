@@ -34,7 +34,7 @@ public:
     ruvia::task<void> invoke(ruvia::context& context_value, ruvia::next& next_value) {
         if (context_value.request().header("X-Hold-Root").has_value()) {
             held_request_started.store(true, std::memory_order_release);
-            if (co_await ruvia::sleep_for(context_value.worker(), 1h, context_value.stop_token()) == ruvia::sleep_status::stop_requested) {
+            if (co_await ruvia::sleep_for(context_value.worker(), 1h, context_value.stop_token()) == ruvia::sleep_status::cancelled) {
                 held_request_cancelled.store(true, std::memory_order_release);
                 context_value.respond(context_value.text("cancelled"));
                 co_return;
@@ -73,7 +73,7 @@ TEST(Ruvia, document_root_shutdown_cancels_old_snapshot_lease_and_restarts_refre
     ruvia::document_root_config config;
     config.root_ = directory.path();
     config.refresh_interval_ = 20ms;
-    app.workers({.worker_count_ = 3}).server({.connection_scan_interval_ = 5ms}).listen({.address_ = "127.0.0.1", .http_ = endpoint.port()}).use<hold_root_request>().document_root(std::move(config)).on_start([] {
+    app.workers({.worker_count_ = 3}).server({.connection_scan_interval_ = 5ms}).set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}}).use<hold_root_request>().document_root(std::move(config)).on_start([] {
         started.release();
     });
     constexpr std::string_view get_version = "GET /version.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";

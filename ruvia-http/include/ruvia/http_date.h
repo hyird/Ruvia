@@ -123,8 +123,13 @@ namespace detail {
     return true;
 }
 
+}  // namespace detail
+
+// Fixed wire width of an ISO 8601 / RFC 3339 calendar date ("YYYY-MM-DD").
 inline constexpr std::size_t civil_date_wire_size = 10;
 
+// Parses a calendar date in exact "YYYY-MM-DD" wire form (years 0000..9999,
+// valid month and day for that calendar year). Returns std::nullopt otherwise.
 [[nodiscard]] constexpr std::optional<std::chrono::year_month_day> try_parse_civil_date(std::string_view text) noexcept {
     if (text.size() != civil_date_wire_size || text[4] != '-' || text[7] != '-') {
         return std::nullopt;
@@ -132,7 +137,7 @@ inline constexpr std::size_t civil_date_wire_size = 10;
     int year = 0;
     int month = 0;
     int day = 0;
-    if (!parse_fixed_digits(text, 0, 4, year) || !parse_fixed_digits(text, 5, 2, month) || !parse_fixed_digits(text, 8, 2, day)) {
+    if (!detail::parse_fixed_digits(text, 0, 4, year) || !detail::parse_fixed_digits(text, 5, 2, month) || !detail::parse_fixed_digits(text, 8, 2, day)) {
         return std::nullopt;
     }
     const std::chrono::year_month_day date{std::chrono::year{year}, std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
@@ -142,5 +147,4 @@ inline constexpr std::size_t civil_date_wire_size = 10;
     return date;
 }
 
-}  // namespace detail
 }  // namespace ruvia

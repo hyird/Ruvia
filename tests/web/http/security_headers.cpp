@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -56,7 +57,7 @@ constexpr std::string_view default_sts = "max-age=31536000; includeSubDomains";
 
 // test_app has no TLS transport; model an HTTPS request from a configured TLS-terminating proxy.
 [[nodiscard]] ruvia::test_request proxied_https_request(std::string_view path) {
-    return ruvia::test_request::get(path).remote("192.0.2.1").header("X-Forwarded-For", "203.0.113.1").header("X-Forwarded-Proto", "https");
+    return ruvia::test_request::get(path).remote("192.0.2.1").set_header("X-Forwarded-For", "203.0.113.1").set_header("X-Forwarded-Proto", "https");
 }
 
 void expect_single_sts(const ruvia::dispatch_response& response, std::string_view value) {
@@ -294,12 +295,78 @@ TEST(Ruvia, security_headers_reject_invalid_conflict_policy) {
     EXPECT_TRUE(rejected);
 }
 
+namespace {
+
+class forward_security_headers final {
+public:
+    static constexpr bool ruvia_runs_on_unmatched_requests = true;
+
+    explicit forward_security_headers(const ruvia::security_headers_middleware* middleware_value) noexcept :
+        middleware_(middleware_value) {}
+
+    ruvia::task<void> invoke(ruvia::context& ctx, ruvia::next& next_step) const {
+        return middleware_->invoke(ctx, next_step);
+    }
+
+private:
+    const ruvia::security_headers_middleware* middleware_;
+};
+
+}  // namespace
+
+TEST(Ruvia, security_headers_middleware_copy_preserves_original_and_replica_headers) {
+    static_assert(std::is_copy_constructible_v<ruvia::security_headers_middleware>);
+    static_assert(!std::is_copy_assignable_v<ruvia::security_headers_middleware>);
+    static_assert(!std::is_move_assignable_v<ruvia::security_headers_middleware>);
+
+    const ruvia::security_headers_middleware original(security_headers_config{
+        .content_security_policy_ = "default-src 'self'; img-src https://cdn.example.test",
+        .referrer_policy_ = "same-origin",
+        .permissions_policy_ = "camera=(), geolocation=(), usb=()",
+        .custom_headers_ = {
+            {"X-Custom-Alpha", "alpha-value-long-enough-to-exceed-sso-buffer-1234567890"},
+            {"X-Custom-Beta", "beta-value-long-enough-to-exceed-sso-buffer-1234567890"},
+        },
+    });
+    const ruvia::security_headers_middleware replica(original);
+
+    const auto verify_instance = [](const ruvia::security_headers_middleware& instance) {
+        auto ok_handler = [](ruvia::context& ctx) -> ruvia::task<void> {
+            ctx.respond(ctx.text("ok"));
+            co_return;
+        };
+        ruvia::test_app app;
+        app.trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
+        app.use<forward_security_headers>(&instance);
+        app.use<ruvia::test::context_callback<decltype(ok_handler)>>(&ok_handler);
+
+        const auto response = app.dispatch(security_header_test::proxied_https_request("/"));
+        EXPECT_EQ(response.status(), ruvia::http_status::ok);
+        EXPECT_EQ(response.header("X-Content-Type-Options"), std::string_view("nosniff"));
+        EXPECT_EQ(response.header("X-Frame-Options"), std::string_view("DENY"));
+        EXPECT_EQ(response.header("X-XSS-Protection"), std::string_view("0"));
+        security_header_test::expect_single_sts(response, security_header_test::default_sts);
+        EXPECT_EQ(response.header("Content-Security-Policy"), std::string_view("default-src 'self'; img-src https://cdn.example.test"));
+        EXPECT_EQ(response.header("Referrer-Policy"), std::string_view("same-origin"));
+        EXPECT_EQ(response.header("Permissions-Policy"), std::string_view("camera=(), geolocation=(), usb=()"));
+        EXPECT_EQ(response.header("X-Custom-Alpha"), std::string_view("alpha-value-long-enough-to-exceed-sso-buffer-1234567890"));
+        EXPECT_EQ(response.header("X-Custom-Beta"), std::string_view("beta-value-long-enough-to-exceed-sso-buffer-1234567890"));
+    };
+
+    verify_instance(original);
+    verify_instance(replica);
+}
+
 namespace csrf_test {
 
 using ruvia::http_known_method;
 
 bool is_lower_hex(char c) noexcept {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+[[nodiscard]] bool is_base64url_char(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
 }
 
 template <typename fn_type>
@@ -321,6 +388,20 @@ struct csrf_outcome final {
 
 [[nodiscard]] bool set_cookie_has_secure(std::string_view set_cookie) noexcept {
     return set_cookie.find("; Secure") != std::string_view::npos;
+}
+
+[[nodiscard]] bool set_cookie_has_http_only(std::string_view set_cookie) noexcept {
+    return set_cookie.find("; HttpOnly") != std::string_view::npos;
+}
+
+[[nodiscard]] std::string_view cookie_value_from_set_cookie(std::string_view set_cookie) noexcept {
+    const auto eq = set_cookie.find('=');
+    if (eq == std::string_view::npos) {
+        return {};
+    }
+    const auto start = eq + 1;
+    const auto end = set_cookie.find(';', start);
+    return set_cookie.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
 }
 
 class csrf_test_middleware final {
@@ -354,7 +435,7 @@ csrf_outcome run_csrf(ruvia::csrf_middleware& csrf, std::string_view cookie_name
         request.cookie(cookie_name, cookie_token);
     }
     if (with_header) {
-        request.header(header_name, header_token);
+        request.set_header(header_name, header_token);
     }
     ruvia::test_app app;
     app.use<csrf_test_middleware>(&csrf);
@@ -374,27 +455,56 @@ csrf_outcome run_csrf(http_known_method method, bool with_cookie, std::string_vi
     return run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", method, with_cookie, cookie_token, with_header, header_token);
 }
 
+[[nodiscard]] std::string issued_token(ruvia::csrf_middleware& csrf) {
+    const auto outcome = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, false, {}, false, {});
+    return std::string(cookie_value_from_set_cookie(outcome.set_cookie_));
+}
+
 [[nodiscard]] std::string issued_token() {
-    const auto outcome = run_csrf(http_known_method::get, false, {}, false, {});
-    const auto start = outcome.set_cookie_.find('=') + 1;
-    const auto end = outcome.set_cookie_.find(';', start);
-    return std::string(std::string_view(outcome.set_cookie_).substr(start, end - start));
+    ruvia::csrf_middleware csrf;
+    return issued_token(csrf);
 }
 
 }  // namespace csrf_test
 
+using csrf_test::cookie_value_from_set_cookie;
+using csrf_test::is_base64url_char;
 using csrf_test::is_lower_hex;
 using csrf_test::issued_token;
 using csrf_test::run_csrf;
+using csrf_test::set_cookie_has_http_only;
 using csrf_test::set_cookie_has_secure;
 using csrf_test::throws_invalid;
 using ruvia::http_known_method;
 
-TEST(Ruvia, csrf_token_is_48_lowercase_hex_chars) {
+TEST(Ruvia, csrf_token_has_signed_format) {
     const auto token = issued_token();
-    EXPECT_EQ(token.size(), std::size_t{48});
-    for (const char c : token) {
+    const std::string_view sv(token);
+    const auto dot1 = sv.find('.');
+    ASSERT_NE(dot1, std::string_view::npos);
+    const auto dot2 = sv.find('.', dot1 + 1);
+    ASSERT_NE(dot2, std::string_view::npos);
+    const auto dot3 = sv.find('.', dot2 + 1);
+    ASSERT_NE(dot3, std::string_view::npos);
+    EXPECT_EQ(sv.find('.', dot3 + 1), std::string_view::npos);
+
+    const auto version = sv.substr(0, dot1);
+    const auto ts = sv.substr(dot1 + 1, dot2 - dot1 - 1);
+    const auto nonce = sv.substr(dot2 + 1, dot3 - dot2 - 1);
+    const auto mac = sv.substr(dot3 + 1);
+
+    EXPECT_EQ(version, std::string_view("1a"));
+    EXPECT_FALSE(ts.empty());
+    for (const char c : ts) {
+        EXPECT_TRUE(c >= '0' && c <= '9');
+    }
+    EXPECT_EQ(nonce.size(), std::size_t{32});
+    for (const char c : nonce) {
         EXPECT_TRUE(is_lower_hex(c));
+    }
+    EXPECT_EQ(mac.size(), std::size_t{43});
+    for (const char c : mac) {
+        EXPECT_TRUE(is_base64url_char(c));
     }
 }
 
@@ -424,8 +534,7 @@ TEST(Ruvia, csrf_custom_token_fields_preserve_issue_and_validation_round_trip) {
         const auto issued = run_csrf(csrf, "APP-XSRF", name, http_known_method::get, false, {}, false, {});
         EXPECT_TRUE(issued.accepted_);
         EXPECT_TRUE(issued.reseeded_);
-        const auto start = issued.set_cookie_.find('=') + 1;
-        const auto token = std::string_view(issued.set_cookie_).substr(start, issued.set_cookie_.find(';', start) - start);
+        const auto token = cookie_value_from_set_cookie(issued.set_cookie_);
         const auto accepted = run_csrf(csrf, "APP-XSRF", name, http_known_method::post, true, token, true, token);
         EXPECT_TRUE(accepted.accepted_);
         const auto missing = run_csrf(csrf, "APP-XSRF", name, http_known_method::post, true, token, false, {});
@@ -450,8 +559,10 @@ TEST(Ruvia, csrf_middleware_owns_custom_names_after_source_destruction) {
     const auto safe = run_csrf(*csrf, cookie_name, header_name, http_known_method::get, false, {}, false, {});
     EXPECT_TRUE(safe.accepted_);
     EXPECT_TRUE(safe.reseeded_);
+    const auto token = cookie_value_from_set_cookie(safe.set_cookie_);
+    ASSERT_FALSE(token.empty());
 
-    const auto unsafe = run_csrf(*csrf, cookie_name, header_name, http_known_method::post, true, "abcdef123456", true, "abcdef123456");
+    const auto unsafe = run_csrf(*csrf, cookie_name, header_name, http_known_method::post, true, token, true, token);
     EXPECT_TRUE(unsafe.accepted_);
     EXPECT_EQ(unsafe.status_, std::uint16_t{200});
 }
@@ -459,26 +570,29 @@ TEST(Ruvia, csrf_middleware_owns_custom_names_after_source_destruction) {
 TEST(Ruvia, csrf_token_is_unpredictable) {
     const auto first = issued_token();
     const auto second = issued_token();
-    EXPECT_EQ(first.size(), std::size_t{48});
-    EXPECT_EQ(second.size(), std::size_t{48});
-    // 192 bits of CSPRNG entropy: a repeat is astronomically unlikely.
+    EXPECT_FALSE(first.empty());
+    EXPECT_GE(first.size(), std::size_t{80});
+    EXPECT_EQ(first.size(), second.size());
+    // 128 bits of CSPRNG nonce entropy: a repeat is astronomically unlikely.
     EXPECT_TRUE(first != second);
 }
 
 TEST(Ruvia, csrf_unsafe_method_requires_matching_double_submit) {
-    const auto ok = run_csrf(http_known_method::post, true, "abcdef123456", true, "abcdef123456");
+    ruvia::csrf_middleware csrf;
+    const auto token = issued_token(csrf);
+    const auto ok = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, token, true, token);
     EXPECT_TRUE(ok.accepted_);
     EXPECT_EQ(ok.status_, std::uint16_t{200});
 
-    const auto mismatch = run_csrf(http_known_method::post, true, "abcdef123456", true, "DIFFERENTtoken");
+    const auto mismatch = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, token, true, "DIFFERENTtoken");
     EXPECT_TRUE(!mismatch.accepted_);
     EXPECT_EQ(mismatch.status_, std::uint16_t{403});
 
-    const auto no_header = run_csrf(http_known_method::post, true, "abcdef123456", false, {});
+    const auto no_header = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, token, false, {});
     EXPECT_TRUE(!no_header.accepted_);
     EXPECT_EQ(no_header.status_, std::uint16_t{403});
 
-    const auto no_cookie = run_csrf(http_known_method::post, false, {}, true, "abcdef123456");
+    const auto no_cookie = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, false, {}, true, token);
     EXPECT_TRUE(!no_cookie.accepted_);
     EXPECT_EQ(no_cookie.status_, std::uint16_t{403});
 }
@@ -493,17 +607,56 @@ TEST(Ruvia, csrf_safe_method_skips_validation) {
 }
 
 TEST(Ruvia, csrf_safe_method_reseeds_absent_or_empty_cookie) {
-    const auto absent = run_csrf(http_known_method::get, false, {}, false, {});
+    ruvia::csrf_middleware csrf;
+    const auto absent = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, false, {}, false, {});
     EXPECT_TRUE(absent.accepted_);
     EXPECT_TRUE(absent.reseeded_);
 
-    const auto empty = run_csrf(http_known_method::get, true, "", false, {});
+    const auto empty = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, true, "", false, {});
     EXPECT_TRUE(empty.accepted_);
     EXPECT_TRUE(empty.reseeded_);
 
-    const auto present = run_csrf(http_known_method::get, true, "abcdef123456", false, {});
+    const auto invalid = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, true, "abcdef123456", false, {});
+    EXPECT_TRUE(invalid.accepted_);
+    EXPECT_TRUE(invalid.reseeded_);
+
+    const auto token = issued_token(csrf);
+    const auto present = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, true, token, false, {});
     EXPECT_TRUE(present.accepted_);
     EXPECT_TRUE(!present.reseeded_);
+}
+
+TEST(Ruvia, csrf_default_instances_use_independent_random_secrets_and_copies_interoperate) {
+    static_assert(std::is_copy_constructible_v<ruvia::csrf_middleware>);
+    static_assert(!std::is_copy_assignable_v<ruvia::csrf_middleware>);
+    static_assert(!std::is_move_assignable_v<ruvia::csrf_middleware>);
+
+    ruvia::csrf_middleware first;
+    ruvia::csrf_middleware second;
+
+    const auto token_first = issued_token(first);
+    const auto token_second = issued_token(second);
+    ASSERT_FALSE(token_first.empty());
+    ASSERT_FALSE(token_second.empty());
+
+    // Two default-constructed instances generate independent CSPRNG keys: tokens do not cross-authenticate.
+    EXPECT_EQ(run_csrf(first, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, token_first, true, token_first).status_, std::uint16_t{200});
+    EXPECT_EQ(run_csrf(second, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, token_first, true, token_first).status_, std::uint16_t{403});
+    EXPECT_TRUE(run_csrf(second, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, true, token_first, false, {}).reseeded_);
+
+    EXPECT_EQ(run_csrf(second, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, token_second, true, token_second).status_, std::uint16_t{200});
+    EXPECT_EQ(run_csrf(first, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, token_second, true, token_second).status_, std::uint16_t{403});
+
+    // A copy-constructed replica shares the secret, and the original instance remains intact.
+    ruvia::csrf_middleware copy(first);
+    EXPECT_EQ(run_csrf(copy, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, token_first, true, token_first).status_, std::uint16_t{200});
+    EXPECT_FALSE(run_csrf(copy, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, true, token_first, false, {}).reseeded_);
+
+    const auto token_from_copy = issued_token(copy);
+    ASSERT_FALSE(token_from_copy.empty());
+    EXPECT_EQ(run_csrf(first, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, token_from_copy, true, token_from_copy).status_, std::uint16_t{200});
+    EXPECT_FALSE(run_csrf(first, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, true, token_from_copy, false, {}).reseeded_);
+    EXPECT_EQ(run_csrf(second, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, token_from_copy, true, token_from_copy).status_, std::uint16_t{403});
 }
 
 TEST(Ruvia, csrf_reseed_cookie_omits_secure_on_plaintext) {
@@ -511,13 +664,19 @@ TEST(Ruvia, csrf_reseed_cookie_omits_secure_on_plaintext) {
     const auto issued = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, false, {}, false, {});
     EXPECT_TRUE(issued.reseeded_);
     EXPECT_TRUE(!set_cookie_has_secure(issued.set_cookie_));
+    EXPECT_TRUE(!set_cookie_has_http_only(issued.set_cookie_));
+
+    ruvia::csrf_middleware http_only_csrf({.http_only_ = true});
+    const auto http_only_issued = run_csrf(http_only_csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, false, {}, false, {});
+    EXPECT_TRUE(http_only_issued.reseeded_);
+    EXPECT_TRUE(set_cookie_has_http_only(http_only_issued.set_cookie_));
 }
 
 TEST(Ruvia, csrf_rejection_reaches_the_error_handler) {
     ruvia::csrf_middleware csrf;
     ruvia::test_app app;
     std::string seen_code{};
-    app.on_error([seen = &seen_code](ruvia::context& c, ruvia::http_error_info error) -> ruvia::task<ruvia::http_response> {
+    app.on_error([seen = &seen_code](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
         *seen = std::string(error.code());
         co_return c.text("handled", {.status_ = error.status()});
     });
@@ -525,7 +684,7 @@ TEST(Ruvia, csrf_rejection_reaches_the_error_handler) {
     app.use<csrf_test::accepted_response>();
     auto request = ruvia::test_request::method("POST", "/");
     request.cookie("XSRF-TOKEN", "abcdef123456");
-    request.header("X-XSRF-TOKEN", "DIFFERENTtoken");
+    request.set_header("X-XSRF-TOKEN", "DIFFERENTtoken");
     const auto response = app.dispatch(request);
     EXPECT_EQ(response.status(), ruvia::http_status::forbidden);
     EXPECT_EQ(response.body(), std::string_view("handled"));
@@ -796,11 +955,7 @@ void populate_dotfile_root(const fs::path& dir) {
 [[nodiscard]] bool served(const ruvia::static_root& root, std::string_view path) {
     bool found = false;
     static_cast<void>(ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& ctx) -> ruvia::task<void> {
-        try {
-            found = (co_await ctx.static_file(root, {.relative_path_ = path})).status() == ruvia::http_status::ok;
-        } catch (const ruvia::http_error&) {
-            found = false;
-        }
+        found = (co_await ctx.static_file(root, {.relative_path_ = path})).status() == ruvia::http_status::ok;
         ctx.respond(ctx.text("ok"));
         co_return;
     }));
@@ -818,14 +973,10 @@ struct served_body final {
 [[nodiscard]] served_body serve_body(const ruvia::static_root& root, std::string_view path) {
     served_body result;
     static_cast<void>(ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& ctx) -> ruvia::task<void> {
-        try {
-            const auto response = co_await ctx.static_file(root, {.relative_path_ = path});
-            result.status_ = response.status();
-            result.file_backed_ = response.file_body().has_value();
-            result.bytes_.assign(response.body());
-        } catch (const ruvia::http_error& error) {
-            result.status_ = error.info().status();
-        }
+        const auto response = co_await ctx.static_file(root, {.relative_path_ = path});
+        result.status_ = response.status();
+        result.file_backed_ = response.file_body().has_value();
+        result.bytes_.assign(response.body());
         ctx.respond(ctx.text("ok"));
         co_return;
     }));
@@ -881,7 +1032,7 @@ TEST(Ruvia, static_root_without_resident_opt_in_stays_file_backed_and_fails_clos
     const ruvia::test::scoped_temp_directory directory("ruvia_static_resident");
     const auto& dir = directory.path();
     populate_resident_root(dir);
-    ruvia::static_root root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}});
+    ruvia::static_root root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = std::nullopt});
 
     const auto before = serve_body(root, "nested/page.txt");
     EXPECT_EQ(before.status_, ruvia::http_status::ok);
@@ -892,11 +1043,7 @@ TEST(Ruvia, static_root_without_resident_opt_in_stays_file_backed_and_fails_clos
     // runs while framing.
     bool head_failed = false;
     static_cast<void>(ruvia::test::with_context(ruvia::test_request::head("/"), [&](ruvia::context& ctx) -> ruvia::task<void> {
-        try {
-            static_cast<void>(co_await ctx.static_file(root, {.relative_path_ = "nested/page.txt"}));
-        } catch (const ruvia::http_error& error) {
-            head_failed = error.info().status() == ruvia::http_status::internal_server_error;
-        }
+        head_failed = (co_await ctx.static_file(root, {.relative_path_ = "nested/page.txt"})).status() == ruvia::http_status::internal_server_error;
         ctx.respond(ctx.text("ok"));
         co_return;
     }));
@@ -935,7 +1082,7 @@ TEST(Ruvia, static_root_resident_budget_bounds_the_kept_bytes) {
     populate_resident_root(dir);
     // Index order is large.txt, nested/page.txt, small.txt; only the first
     // eligible files that fit the budget stay resident.
-    ruvia::static_root root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = 32, .resident_budget_bytes_ = 9});
+    ruvia::static_root root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = 9, .resident_budget_bytes_ = 9});
     EXPECT_TRUE(!serve_body(root, "nested/page.txt").file_backed_);
     EXPECT_TRUE(serve_body(root, "small.txt").file_backed_);
 }

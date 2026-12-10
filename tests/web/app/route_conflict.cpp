@@ -6,6 +6,7 @@
 
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/http_tunnel.h"
 #include "ruvia/test_app.h"
 
 // Each invalid or conflicting controller fails startup only for the test_app
@@ -53,7 +54,7 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<void> tunnel(ruvia::context&) {
+    ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel&) {
         co_return;
     }
 };

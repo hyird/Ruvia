@@ -1,7 +1,7 @@
 // Typed models and validation: rules live on model fields; routes select the
 // source with json_body/form_body/Query/Path/Header/Cookie.
 // Handlers return HTTP responses using c.json(model).
-// json_if/form_if parse optional bodies and run field rules when media type matches.
+// read_json_if/read_form_if parse optional bodies and run field rules when media type matches.
 // Run ruvia_example_models_validation on port 8081.
 // curl "http://127.0.0.1:8081/models/search?q=hello&page=2"
 // POST JSON to /models/register and form data to /models/contact.
@@ -93,20 +93,24 @@ private:
         co_return c.json(response, {.status_ = ruvia::http_status::created});
     }
 
-    // json_if/form_if parse and validate when the media type matches. A malformed
-    // selected body is 400; only a different Content-Type yields nullopt.
+    // read_json_if/read_form_if parse and validate when the media type matches. A malformed
+    // selected body returns a request_bind_error; only a different Content-Type yields nullopt.
     ruvia::task<ruvia::http_response> feedback(ruvia::context& c) {
-        if (const auto json = co_await c.request().json_if<contact_form>()) {
+        if (const auto json = co_await c.read_json_if<contact_form>(); !json.has_value()) {
+            co_return c.error(json.error());
+        } else if (*json) {
             std::string body;
             body.append("json feedback from ");
-            body.append(json->get<"name">().has_value() ? json->get<"name">()->view() : "anonymous");
+            body.append((*json)->get<"name">().has_value() ? (*json)->get<"name">()->view() : "anonymous");
             body.push_back('\n');
             co_return c.text(std::move(body));
         }
-        if (const auto form = co_await c.request().form_if<contact_form>()) {
+        if (const auto form = co_await c.read_form_if<contact_form>(); !form.has_value()) {
+            co_return c.error(form.error());
+        } else if (*form) {
             std::string body;
             body.append("form feedback from ");
-            body.append(form->get<"name">().has_value() ? form->get<"name">()->view() : "anonymous");
+            body.append((*form)->get<"name">().has_value() ? (*form)->get<"name">()->view() : "anonymous");
             body.push_back('\n');
             co_return c.text(std::move(body));
         }

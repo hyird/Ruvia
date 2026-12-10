@@ -339,7 +339,7 @@ TEST(Ruvia, readded_http3_listener_serves_new_and_retired_connections_on_every_w
     const auto udp = udp_reservation.endpoint();
     ruvia::listen_config config{.address_ = "127.0.0.1", .https_ = https.port(), .http3_ = udp.port(), .tls_ = tls_of(first)};
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).listen(config).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).set_listeners({config}).on_start(nullptr).on_start([] {
         started().release();
     });
     ruvia::test::app_run runner(app);
@@ -422,7 +422,7 @@ TEST(Ruvia, readded_http3_listener_without_connections_releases_its_udp_sockets)
     const auto https = https_reservation.endpoint();
     const ruvia::listen_config config{.address_ = "127.0.0.1", .https_ = https.port(), .http3_ = udp.port(), .tls_ = tls_of(identity)};
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).listen({.address_ = "127.0.0.1", .http_ = base_reservation.endpoint().port()}).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .http_ = base_reservation.endpoint().port()}}).on_start(nullptr).on_start([] {
         started().release();
     });
     ruvia::test::app_run runner(app);
@@ -520,7 +520,7 @@ TEST(Ruvia, listen_adopts_inherited_tcp_sockets_and_closes_rejected_ones) {
 
     const int exclusive = listening_socket(0, false);
     const auto exclusive_endpoint = loopback(local_port(exclusive));
-    app.workers({.worker_count_ = 1}).listen({.address_ = "127.0.0.1", .http_ = exclusive_endpoint.port(), .inherited_sockets_ = ruvia::listener_sockets{.http_ = {exclusive}}});
+    app.workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .http_ = exclusive_endpoint.port(), .inherited_sockets_ = ruvia::listener_sockets{.http_ = {exclusive}}}});
     EXPECT_TRUE(close_on_exec(exclusive));
     {
         ruvia::test::app_run runner(app);
@@ -537,7 +537,7 @@ TEST(Ruvia, listen_adopts_inherited_tcp_sockets_and_closes_rejected_ones) {
     app.workers({.worker_count_ = 2});
     const auto listen_with = [&](ruvia::listener_sockets sockets) {
         return failure_of([&] {
-            app.listen({.address_ = "127.0.0.1", .http_ = port, .inherited_sockets_ = std::move(sockets)});
+            app.set_listeners({{.address_ = "127.0.0.1", .http_ = port, .inherited_sockets_ = std::move(sockets)}});
         });
     };
     {
@@ -591,6 +591,29 @@ TEST(Ruvia, listen_adopts_inherited_tcp_sockets_and_closes_rejected_ones) {
     }
 }
 
+TEST(Ruvia, application_rejected_handoff_preserves_all_staged_inherited_sockets) {
+    auto& app = ruvia::app();
+    const auto caller = control_loop().worker();
+    const int first = listening_socket(0, false);
+    const int second = listening_socket(0, false);
+    const int new_socket = listening_socket(0, false);
+    const ruvia::listen_config one{.address_ = "127.0.0.1", .http_ = local_port(first), .inherited_sockets_ = ruvia::listener_sockets{.http_ = {first}}};
+    const ruvia::listen_config two{.address_ = "127.0.0.1", .http_ = local_port(second), .inherited_sockets_ = ruvia::listener_sockets{.http_ = {second}}};
+    const ruvia::listen_config invalid{.address_ = "", .http_ = local_port(new_socket), .inherited_sockets_ = ruvia::listener_sockets{.http_ = {new_socket}}};
+    app.set_listeners({one}).listen(two);
+
+    EXPECT_THROW(app.listen(one), std::invalid_argument);
+    EXPECT_THROW((void)app.prepare_listeners(caller, {two}), std::invalid_argument);
+    EXPECT_THROW(app.set_listeners({invalid, one, two}), std::invalid_argument);
+    EXPECT_TRUE(listening(first));
+    EXPECT_TRUE(listening(second));
+    EXPECT_TRUE(closed(new_socket));
+
+    app.listen(nullptr);
+    EXPECT_TRUE(closed(first));
+    EXPECT_TRUE(closed(second));
+}
+
 #if defined(RUVIA_ENABLE_HTTP3)
 // An HTTPS listener adopts its TCP sockets and its HTTP/3 service its
 // SO_REUSEPORT group of UDP sockets, one per worker in worker order.
@@ -608,7 +631,7 @@ TEST(Ruvia, listen_adopts_inherited_https_and_http3_sockets) {
     }
     const auto adopted = sockets;
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).listen({.address_ = "127.0.0.1", .https_ = https.port(), .http3_ = http3, .tls_ = tls_of(identity), .inherited_sockets_ = std::move(sockets)}).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .https_ = https.port(), .http3_ = http3, .tls_ = tls_of(identity), .inherited_sockets_ = std::move(sockets)}}).on_start(nullptr).on_start([] {
         started().release();
     });
     for (const auto fd : adopted.http3_) {
@@ -655,7 +678,7 @@ TEST(Ruvia, duplicated_listener_sockets_serve_a_successor) {
     constexpr std::size_t http3_sockets = 0;
 #endif
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).listen(config).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).set_listeners({config}).on_start(nullptr).on_start([] {
         started().release();
     });
     const ruvia::listener_endpoint https_endpoint{.address_ = "127.0.0.1", .port_ = https.port()};
@@ -708,7 +731,7 @@ TEST(Ruvia, duplicated_listener_sockets_serve_a_successor) {
         .https_ = https_sockets.https_,
         .http3_ = https_sockets.http3_,
     };
-    app.listen(config);
+    app.set_listeners({config});
     ruvia::test::app_run runner(app);
     ASSERT_TRUE(started().try_acquire_for(10s));
     auto client = tls_client();
@@ -734,7 +757,7 @@ TEST(Ruvia, added_listeners_adopt_inherited_sockets) {
     const auto adopted = adopted_reservation.endpoint();
     const auto rejected = rejected_reservation.endpoint();
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).listen({.address_ = "127.0.0.1", .http_ = base.port()}).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .http_ = base.port()}}).on_start(nullptr).on_start([] {
         started().release();
     });
     ruvia::test::app_run runner(app);
@@ -815,7 +838,7 @@ TEST(Ruvia, listeners_are_added_while_running_and_kept_for_later_runs) {
 #endif
 
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).listen({.address_ = "127.0.0.1", .http_ = base.port()}).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .http_ = base.port()}}).on_start(nullptr).on_start([] {
         started().release();
     });
     EXPECT_EQ(failure_of([&] {
@@ -931,7 +954,7 @@ TEST(Ruvia, removed_listeners_refuse_new_connections_and_serve_established_ones)
 #endif
     auto& app = ruvia::app();
     app.workers({.worker_count_ = 2})
-        .listen({
+        .set_listeners({
             {.address_ = "127.0.0.1", .http_ = kept.port()},
             {.address_ = "127.0.0.1", .http_ = removed.port()},
             secure_config,
@@ -1020,7 +1043,7 @@ TEST(Ruvia, mixed_listener_shares_one_socket_group_and_preserves_transport_throu
     config.http3_ = udp.endpoint().port();
 #endif
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).listen({.address_ = "127.0.0.1", .http_ = base.endpoint().port()}).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .http_ = base.endpoint().port()}}).on_start(nullptr).on_start([] {
         started().release();
     });
     auto client = tls_client();
@@ -1074,7 +1097,7 @@ TEST(Ruvia, mixed_listener_shares_one_socket_group_and_preserves_transport_throu
 #if !defined(_WIN32)
     config.inherited_sockets_ = std::move(inherited);
 #endif
-    app.listen(config);
+    app.set_listeners({config});
     ruvia::test::app_run successor(app);
     ASSERT_TRUE(started().try_acquire_for(10s));
     wait_until_running(app);
@@ -1094,7 +1117,7 @@ TEST(Ruvia, mixed_listener_redirects_only_plaintext_and_accepts_fragmented_clien
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).listen({.address_ = "127.0.0.1", .http_ = endpoint.port(), .https_ = endpoint.port(), .tls_ = tls_of(identity), .auto_https_redirect_ = true}).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port(), .https_ = endpoint.port(), .tls_ = tls_of(identity), .auto_https_redirect_ = true}}).on_start(nullptr).on_start([] {
         started().release();
     });
     ruvia::test::app_run runner(app);
@@ -1119,7 +1142,7 @@ TEST(Ruvia, mixed_listener_detection_and_partial_handshakes_share_deadlines_and_
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).server({.connection_scan_interval_ = 5ms, .request_header_timeout_ = 1s, .header_completion_timeout_ = 300ms}).listen({.address_ = "127.0.0.1", .http_ = endpoint.port(), .https_ = endpoint.port(), .tls_ = tls_of(identity)}).on_start(nullptr).on_start([] {
+    app.workers({.worker_count_ = 2}).server({.connection_scan_interval_ = 5ms, .request_header_timeout_ = 1s, .header_completion_timeout_ = 300ms}).set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port(), .https_ = endpoint.port(), .tls_ = tls_of(identity)}}).on_start(nullptr).on_start([] {
         started().release();
     });
     ruvia::test::app_run runner(app);
@@ -1156,6 +1179,7 @@ TEST(Ruvia, mixed_listener_rejects_conflicting_inheritance_vectors_and_closes_ev
     const auto port = local_port(http);
     const int https = listening_socket(port);
     auto& app = ruvia::app();
+    app.listen(nullptr);
     EXPECT_THROW(app.listen({.address_ = "127.0.0.1", .http_ = port, .https_ = port, .tls_ = tls_of(identity), .inherited_sockets_ = ruvia::listener_sockets{.http_ = {http}, .https_ = {https}}}), std::invalid_argument);
     EXPECT_TRUE(closed(http));
     EXPECT_TRUE(closed(https));

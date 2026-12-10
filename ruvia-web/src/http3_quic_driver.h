@@ -72,7 +72,7 @@ struct worker_turn final {
 }
 
 [[nodiscard]] inline std::chrono::nanoseconds http3_quic_duration(timeout_duration value) noexcept {
-    return saturating_duration_cast<std::chrono::nanoseconds>((std::max)(value.value(), std::chrono::milliseconds::zero()));
+    return saturating_duration_cast<std::chrono::nanoseconds>((std::max)(value.value(), std::chrono::steady_clock::duration::zero()));
 }
 
 [[nodiscard]] inline std::chrono::steady_clock::time_point http3_quic_steady_time(quic_timestamp timestamp) noexcept {

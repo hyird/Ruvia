@@ -20,6 +20,7 @@
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/middleware.h"
 #include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_scope.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -31,13 +32,6 @@ namespace ruvia {
 class context;
 class http_client_request_body_writer;
 
-// Route-level policy declaration that switches the matched route's request body
-// from buffered to streamed (read via c.request_body() or
-// c.request_multipart()). May be combined with either a buffered-response
-// handler (task<http_response>) or a streaming-response handler (task<void>).
-struct stream_body final {
-    static constexpr bool ruvia_stream_request_body = true;
-};
 namespace detail {
 struct streaming_access;
 }  // namespace detail
@@ -50,8 +44,10 @@ private:
 
     using read_type = function_ref<task<std::optional<std::span<const std::byte>>>(operation_options)>;
 
-    body_reader(void* target, read_type::invoke_type read) noexcept :
-        read_(read_type::from_raw(target, read)) {}
+    body_reader(const worker_ref& worker_value, void* target, read_type::invoke_type read) noexcept :
+        read_(read_type::from_raw(target, read)),
+        worker_(&worker_value),
+        operation_scope_(worker_value) {}
 
 public:
     body_reader(const body_reader&) = delete;
@@ -84,11 +80,6 @@ public:
     task<void> pipe_to(http_client_request_body_writer&, operation_options = {}) && = delete;
 
 private:
-    void bind_worker(const worker_ref& worker_value) {
-        worker_ = &worker_value;
-        operation_scope_.bind_worker(worker_value);
-    }
-
     read_type read_;
     bool read_active_{false};
     const worker_ref* worker_{nullptr};
@@ -127,8 +118,8 @@ public:
     task<void> writeln(outbound_bytes, operation_options = {}) && = delete;
 
     /// 仅在正文阶段挂起生产者；正常超时返回 elapsed，context::stop_token()
-    /// 或 `stop` 取消（含客户端断开）返回 stop_requested，与 sleep_for 相同：
-    /// duration 是睡眠目标而非操作时限，故不接受 operation_options。
+    /// 或 `stop` 取消（含客户端断开）返回 cancelled（宿主停机返回 worker_stopping），
+    /// 与 sleep_for 相同：duration 是睡眠目标而非操作时限，故不接受 operation_options。
     /// 提交前或响应完成后调用抛 logic_error；HTTP/2 对端终止仍作为传输错误报告。
     [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &;
     task<sleep_status> sleep(timeout_duration, stop_token = {}) && = delete;
@@ -165,7 +156,7 @@ private:
     using aborted_type = bool (*)(void*) noexcept;
 
     // `interrupts` is the sink's; it routes stop requests to output operations.
-    response_stream_writer(void* target, operation_interrupt_source& interrupts, commit_type commit, write_type write, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, committed_type committed, aborted_type aborted) noexcept :
+    response_stream_writer(const worker_ref& worker_value, void* target, operation_interrupt_source& interrupts, commit_type commit, write_type write, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, committed_type committed, aborted_type aborted) noexcept :
         target_(target),
         interrupts_(&interrupts),
         commit_(commit),
@@ -175,12 +166,9 @@ private:
         bind_context_(bind_context),
         release_context_(release_context),
         committed_(committed),
-        aborted_(aborted) {}
-
-    void bind_worker(const worker_ref& worker_value) {
-        worker_ = &worker_value;
-        operation_scope_.bind_worker(worker_value);
-    }
+        aborted_(aborted),
+        worker_(&worker_value),
+        operation_scope_(worker_value) {}
 
     // The context's stop token travels with the binding so sleep() observes
     // worker shutdown, the client leaving, and explicit subrequest cancellation.
@@ -268,13 +256,11 @@ class multipart_reader final {
 public:
     multipart_reader(body_reader& body_reader_value, multipart_parse_options options) :
         body_reader_(nullptr),
-        state_(std::in_place_type<expired_state_type>) {
+        state_(std::in_place_type<expired_state_type>),
+        operation_scope_(*body_reader_value.worker_) {
         if (body_reader_value.operation_scope_.active()) {
             state_.emplace<receiving_state_type>(options);
             body_reader_ = &body_reader_value;
-            if (body_reader_value.worker_ != nullptr) {
-                operation_scope_.bind_worker(*body_reader_value.worker_);
-            }
             registration_.bind(body_reader_value.operation_scope_, *this);
         }
     }

@@ -83,13 +83,21 @@ public:
     // its lifetime. Throws std::bad_alloc when hiredis cannot allocate it.
     [[nodiscard]] redisReader* create_reader();
 
-    // Starts reading one reply: restores the per-reply budget.
+    // Starts reading one reply into owned redis_value nodes: restores the
+    // per-reply budget and disables direct streaming.
     void begin() noexcept;
+    // Fix the decoding mode for this frame. A null sink drains an already
+    // abandoned command; only a live direct sink can subsequently be detached.
+    void begin_direct(redis_direct_sink* sink) noexcept;
+    void detach_direct_sink() noexcept;
 
     // After the reader failed, reports a rejection raised by this builder:
     // the budget's redis_error or the exception a node construction threw.
     // Returns when the failure was the reader's own protocol error.
     void throw_if_rejected();
+    // Rethrows any exception thrown by a direct sink once the entire reply
+    // frame has been consumed off the reader buffer cleanly.
+    void throw_if_direct_failure();
     void clear() noexcept;
     // Takes ownership of a complete reply returned by redisReaderGetReply.
     [[nodiscard]] static redis_value take(void* reply) noexcept;
@@ -110,6 +118,8 @@ private:
 
     template <typename factory_type>
     void* place(const redisReadTask* task_value, factory_type&& factory) noexcept;
+    template <typename fn_type>
+    void* dispatch_direct(const redisReadTask* task_value, fn_type&& fn) noexcept;
 
     static void* create_string(const redisReadTask* task_value, char* data, std::size_t size) noexcept;
     static void* create_array(const redisReadTask* task_value, std::size_t elements) noexcept;
@@ -132,6 +142,9 @@ private:
     // One root may be under construction until hiredis completes or rejects it.
     std::optional<root_slot> root_;
     redisReader* reader_{nullptr};
+    redis_direct_sink* direct_sink_{nullptr};
+    bool direct_discarding_{false};
+    std::exception_ptr direct_failure_;
     std::optional<std::size_t> max_reply_bytes_;
     std::size_t maximum_elements_;
     std::size_t remaining_elements_;
@@ -295,33 +308,61 @@ struct redis_types_access final {
         return redis_pubsub_event(redis_pubsub_message(channel, pattern, payload));
     }
 
-    [[nodiscard]] static redis_value null_value() {
+    [[nodiscard]] static redis_value null_value() noexcept {
         return redis_value::null_value();
     }
 
+    [[nodiscard]] static redis_value boolean_value(bool value) noexcept {
+        return redis_value::boolean_value(value);
+    }
+
+    [[nodiscard]] static redis_value integer_value(std::int64_t value) noexcept {
+        return redis_value::integer_value(value);
+    }
+
+    [[nodiscard]] static redis_value double_value(double value) noexcept {
+        return redis_value::double_value_of(value);
+    }
+
+    [[nodiscard]] static redis_value big_number_value(std::string_view value) {
+        return redis_value::big_number_value(value);
+    }
+
+    [[nodiscard]] static redis_value simple_string_value(std::string_view value) {
+        return redis_value::simple_string_value(value);
+    }
+
     [[nodiscard]] static redis_value string_value(std::string_view value) {
-        return redis_value::string_value(value);
+        return redis_value::bulk_string_value(value);
+    }
+
+    [[nodiscard]] static redis_value verbatim_string_value(std::array<char, 3> format, std::string_view value) {
+        return redis_value::verbatim_string_value(format, value);
     }
 
     [[nodiscard]] static redis_value error_value(std::string_view value) {
         return redis_value::error_value(value);
     }
 
-    [[nodiscard]] static redis_value integer_value(std::int64_t value) {
-        return redis_value::integer_value(value);
-    }
-
     [[nodiscard]] static redis_value array_value(std::size_t capacity) {
         return redis_value::array_value(capacity);
     }
 
-    [[nodiscard]] static std::vector<redis_value>& elements(redis_value& value) noexcept {
-        return value.array_;
+    [[nodiscard]] static redis_value set_value(std::size_t capacity) {
+        return redis_value::set_value(capacity);
     }
 
-    [[nodiscard]] static std::string& text(redis_value& value) noexcept {
-        return value.string_;
+    [[nodiscard]] static redis_value pushed_value(std::size_t capacity) {
+        return redis_value::pushed_value(capacity);
     }
+
+    [[nodiscard]] static redis_value map_value(std::size_t capacity) {
+        return redis_value::map_value(capacity);
+    }
+
+    [[nodiscard]] static std::vector<redis_value>& elements(redis_value& value) noexcept;
+    [[nodiscard]] static std::vector<redis_map_entry>& map_entries(redis_value& value) noexcept;
+    [[nodiscard]] static std::string& text(redis_value& value) noexcept;
 };
 
 // Moves the reply's string storage out after checking it is a string reply.

@@ -198,7 +198,7 @@ struct http_tunnel_route_config final {
     std::optional<timeout_duration> idle_timeout_{std::chrono::minutes(5)};
     // Once the handler returns, bound flushing the local FIN and draining peer
     // input. A handler may half-close and continue reading without this deadline.
-    timeout_duration peer_transport_fin_timeout_{5000};
+    timeout_duration peer_transport_fin_timeout_{std::chrono::seconds(5)};
     // Declares HTTP Datagram semantics for an upgrade-protocol
     // tunnel: a 2xx response carries Capsule-Protocol: ?1 (RFC 9297 section
     // 3.4) and the handler may use http_tunnel::datagrams(), udp() and
@@ -209,7 +209,7 @@ struct http_tunnel_route_config final {
 };
 
 // An established CONNECT byte stream, one type for both roles. A server
-// session owns the tunnel of its route (context::tunnel(),
+// session owns the tunnel of its route ((upgraded_context&, http_tunnel&),
 // request_stream::accept_tunnel()); a client reaches the tunnel its
 // http_client_tunnel owns through http_client_tunnel::stream(). Worker-affine.
 // A server tunnel's received chunk counts against the connection's and the

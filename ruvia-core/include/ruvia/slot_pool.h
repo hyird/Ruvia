@@ -4,9 +4,12 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -69,18 +72,17 @@ public:
     static constexpr std::uint64_t slot_index_mask = (std::uint64_t{1} << slot_index_bits) - 1;
     static constexpr std::uint64_t max_cancellation_generation = (std::uint64_t{1} << (64 - slot_index_bits)) - 1;
 
-    slot_pool(owner_type& owner_value RUVIA_LIFETIMEBOUND, std::size_t slot_count, const worker_ref& worker_value RUVIA_LIFETIMEBOUND) :
+    slot_pool(owner_type& owner_value RUVIA_LIFETIMEBOUND, std::size_t slot_count, worker_ref worker_value) :
         owner_(owner_value),
-        worker_(worker_value),
         slots_(checked_slot_count(slot_count)),
-        scheduler_(slot_count, worker_),
-        cancellation_target_(make_worker_cancellation_target(*this, worker_)) {}
-
-    slot_pool(owner_type&, std::size_t, worker_ref&&) = delete;
-    slot_pool(owner_type&, std::size_t, const worker_ref&&) = delete;
+        scheduler_(slot_count, std::move(worker_value)),
+        cancellation_target_(make_worker_cancellation_target(*this, scheduler_.worker())) {}
 
     ~slot_pool() {
         cancellation_target_->detach(*this);
+        if (leased_count_ != 0) {
+            std::terminate();
+        }
     }
 
     slot_pool(const slot_pool&) = delete;
@@ -89,15 +91,12 @@ public:
     slot_pool& operator=(slot_pool&&) = delete;
 
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
-        return worker_;
+        return scheduler_.worker();
     }
     const worker_ref& worker() const&& = delete;
 
     class acquire_awaiter final {
     public:
-        acquire_awaiter(owner_type& owner RUVIA_LIFETIMEBOUND, pool_lease_acquire_operation acquire) noexcept :
-            owner_(owner),
-            acquire_(std::move(acquire)) {}
         acquire_awaiter(const acquire_awaiter&) = delete;
         acquire_awaiter& operator=(const acquire_awaiter&) = delete;
         acquire_awaiter(acquire_awaiter&&) noexcept = default;
@@ -113,40 +112,63 @@ public:
         [[nodiscard]] std::size_t await_resume() {
             const auto result_value = acquire_.await_resume();
             if (result_value.has_value()) {
+                ++pool_.leased_count_;
                 return result_value.value();
             }
             const auto raise = [&] {
-                policy_type::throw_acquire_failure(owner_, result_value.status());
+                policy_type::throw_acquire_failure(pool_.owner_, result_value.status());
             };
             detail::raise_slot_error(raise, "slot pool policy returned from throw_acquire_failure");
         }
         void set_on_leave(void (*callback)(void*) noexcept, void* context) noexcept {
             acquire_.set_on_leave(callback, context);
         }
+        template <auto fn, typename target_type>
+            requires(std::is_object_v<target_type> && std::is_nothrow_invocable_v<decltype(fn), target_type&>)
+        void set_on_leave(target_type& target RUVIA_LIFETIME_CAPTURE_BY_THIS) noexcept {
+            acquire_.set_on_leave<fn>(target);
+        }
+        template <auto fn, typename target_type>
+            requires(!std::is_lvalue_reference_v<target_type>)
+        void set_on_leave(target_type&&) = delete;
 
     private:
-        owner_type& owner_;
+        friend class slot_pool;
+
+        acquire_awaiter(slot_pool& pool RUVIA_LIFETIMEBOUND, pool_lease_acquire_operation acquire) noexcept :
+            pool_(pool),
+            acquire_(std::move(acquire)) {}
+
+        slot_pool& pool_;
         pool_lease_acquire_operation acquire_;
     };
 
     // The common free-slot path completes directly in the caller's frame.
     // Saturated pools use the same scheduler, timeout and cancellation path.
-    [[nodiscard]] acquire_awaiter acquire(const operation_deadline& timeout, std::optional<timeout_duration> acquire_timeout, stop_token stop_token_value) & RUVIA_LIFETIMEBOUND {
-        return acquire_awaiter(owner_, scheduler_.acquire({.timeout_ = timeout.constrained_by(acquire_timeout).timeout(), .stop_token_ = std::move(stop_token_value)}));
+    [[nodiscard]] acquire_awaiter acquire(const operation_deadline& timeout, std::optional<operation_timeout> acquire_timeout, stop_token stop_token_value) & RUVIA_LIFETIMEBOUND {
+        return acquire_awaiter(*this, scheduler_.acquire({.timeout_ = timeout.constrained_by(acquire_timeout).timeout(), .stop_token_ = std::move(stop_token_value)}));
     }
-    acquire_awaiter acquire(const operation_deadline&, std::optional<timeout_duration>, stop_token) && = delete;
+    acquire_awaiter acquire(const operation_deadline&, std::optional<operation_timeout>, stop_token) && = delete;
 
     // Leases a free slot without waiting; nullopt while every slot is leased
     // or the pool is closing. A free slot is exactly what acquire() leases
     // without suspending.
     [[nodiscard]] std::optional<std::size_t> try_acquire() noexcept {
-        return scheduler_.try_acquire();
+        const auto slot = scheduler_.try_acquire();
+        if (slot.has_value()) {
+            ++leased_count_;
+        }
+        return slot;
     }
 
     // A release that names no live lease is a caller bug and cannot be
     // reported through a noexcept path.
     void release(std::size_t slot) noexcept {
         scheduler_.release(slot);
+        if (leased_count_ == 0) {
+            std::terminate();
+        }
+        --leased_count_;
     }
 
     // Refuses new leases and marks every slot without an abort reason as
@@ -184,6 +206,8 @@ public:
             slot_(slot) {}
         lease_guard(const lease_guard&) = delete;
         lease_guard& operator=(const lease_guard&) = delete;
+        lease_guard(lease_guard&&) = delete;
+        lease_guard& operator=(lease_guard&&) = delete;
         ~lease_guard() {
             pool_.release(slot_);
         }
@@ -203,6 +227,8 @@ public:
             cancellation_guard(pool, slot, stop_token_value, pool.next_cancellation_id(slot)) {}
         cancellation_guard(const cancellation_guard&) = delete;
         cancellation_guard& operator=(const cancellation_guard&) = delete;
+        cancellation_guard(cancellation_guard&&) = delete;
+        cancellation_guard& operator=(cancellation_guard&&) = delete;
         ~cancellation_guard() {
             finish();
         }
@@ -274,7 +300,7 @@ public:
         state.deadline_.arm(deadline_value, kind);
         bool scheduled = false;
         try {
-            scheduled = state.deadline_timer_.schedule(worker_, deadline_value, [this, slot](worker_timer_status outcome) noexcept {
+            scheduled = state.deadline_timer_.schedule(scheduler_.worker(), deadline_value, [this, slot](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
                     const auto expired = slots_[slot].deadline_.expire(std::chrono::steady_clock::now());
                     if (expired.has_value()) {
@@ -340,8 +366,8 @@ private:
     };
 
     [[nodiscard]] static std::size_t checked_slot_count(std::size_t slot_count) {
-        if (slot_count > max_slot_count) {
-            throw std::invalid_argument("slot pool size exceeds maximum addressable slot count");
+        if (slot_count == 0 || slot_count > max_slot_count) {
+            throw std::invalid_argument("slot pool size must be between 1 and maximum addressable slot count");
         }
         return slot_count;
     }
@@ -349,7 +375,7 @@ private:
     // Packs a non-zero 48-bit monotonic generation with the 16-bit slot index
     // so cancel_operation_by_id() locates the target slot in O(1).
     [[nodiscard]] std::uint64_t next_cancellation_id(std::size_t slot) {
-        if (!worker_.is_current()) {
+        if (!scheduler_.worker().is_current()) {
             throw std::logic_error("slot pool cancellation must be armed on its worker");
         }
         if (++next_cancellation_generation_ > max_cancellation_generation) {
@@ -359,11 +385,11 @@ private:
     }
 
     owner_type& owner_;
-    const worker_ref& worker_;
     // Default-constructed in place and never resized: slot_state is pinned.
     std::vector<slot_state> slots_;
     pool_lease_scheduler scheduler_;
     std::shared_ptr<cancellation_target_type> cancellation_target_;
+    std::size_t leased_count_{0};
     std::uint64_t next_cancellation_generation_{0};
 };
 

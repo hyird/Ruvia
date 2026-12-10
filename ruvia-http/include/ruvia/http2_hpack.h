@@ -11,6 +11,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/checked_integer.h"
 #include "ruvia/http_header.h"
@@ -18,20 +19,30 @@
 
 namespace ruvia {
 
-namespace detail {
-class hpack_decoder;
-class hpack_encoder;
+enum class hpack_header_block_end : std::uint8_t {
+    more_fragments,
+    end_headers,
+};
+
+enum class hpack_indexing_policy : std::uint8_t {
+    allow_indexing,
+    never_indexed,
+};
 
 template <typename callback>
 concept hpack_field_callback = std::predicate<callback&, std::string_view, std::string_view> ||
-    std::predicate<callback&, std::string_view, std::string_view, bool>;
+    std::predicate<callback&, std::string_view, std::string_view, hpack_indexing_policy>;
+
+namespace detail {
+class hpack_decoder;
+class hpack_encoder;
 
 struct hpack_table_size_policy final {
     static constexpr std::uint32_t default_value = 0;
     static constexpr bool implicit_conversion = true;
     static constexpr const char* invalid_value_message = "HPACK dynamic table size must be in 0..4294967295";
 
-    template <detail::standard_integer integer_type>
+    template <standard_integer integer_type>
     [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
         return std::in_range<std::uint32_t>(value);
     }
@@ -59,10 +70,10 @@ enum class hpack_decode_status : std::uint8_t {
 
 // Stateful RFC 7541 decoder backed by nghttp2's HPACK inflater.
 // Supports both complete blocks (`decode(block, cb)`) and CONTINUATION
-// fragments (`decode(fragment, end_headers, cb)`), plus `reset()` for reuse.
-// Callbacks may take a third bool argument, true for a never-indexed literal
-// (RFC 7541 section 6.2.3). A callback accepting both forms is called with
-// two arguments.
+// fragments (`decode(fragment, block_end, cb)`), plus `reset()` for reuse.
+// Callbacks may take a third hpack_indexing_policy argument, never_indexed for
+// a never-indexed literal (RFC 7541 section 6.2.3). A callback accepting both
+// forms is called with two arguments.
 // Callback rejection stops further callbacks for the current header block while
 // still decoding the remaining bytes so the dynamic table stays synchronized.
 // A compression error or allocation failure poisons the decoder until `reset()`.
@@ -84,10 +95,10 @@ public:
     void set_max_dynamic_table_size(hpack_table_size bytes);
 
     template <typename callback>
-        requires detail::hpack_field_callback<callback>
-    [[nodiscard]] hpack_decode_status decode(byte_view fragment, bool end_headers, callback&& callback_value) {
+        requires hpack_field_callback<callback>
+    [[nodiscard]] hpack_decode_status decode(byte_view fragment, hpack_header_block_end block_end, callback&& callback_value) {
         std::exception_ptr callback_failure;
-        auto invocation = [&callback_value, &callback_failure](std::string_view name, std::string_view value, [[maybe_unused]] bool never_index) {
+        auto invocation = [&callback_value, &callback_failure](std::string_view name, std::string_view value, [[maybe_unused]] hpack_indexing_policy indexing) {
             if (callback_failure) {
                 return true;
             }
@@ -95,7 +106,7 @@ public:
                 if constexpr (std::predicate<callback&, std::string_view, std::string_view>) {
                     return static_cast<bool>(std::invoke(callback_value, std::move(name), std::move(value)));
                 } else {
-                    return static_cast<bool>(std::invoke(callback_value, std::move(name), std::move(value), std::move(never_index)));
+                    return static_cast<bool>(std::invoke(callback_value, std::move(name), std::move(value), std::move(indexing)));
                 }
             } catch (...) {
                 callback_failure = std::current_exception();
@@ -104,8 +115,8 @@ public:
         };
         using invocation_type = decltype(invocation);
         try {
-            auto result_value = decode_with_callback(fragment, end_headers, std::addressof(invocation), [](void* target, std::string_view name, std::string_view value, bool never_index) {
-                return std::invoke(*static_cast<invocation_type*>(target), name, value, never_index);
+            auto result_value = decode_with_callback(fragment, block_end, std::addressof(invocation), [](void* target, std::string_view name, std::string_view value, hpack_indexing_policy indexing) {
+                return std::invoke(*static_cast<invocation_type*>(target), name, value, indexing);
             });
             if (callback_failure) {
                 poison();
@@ -122,26 +133,26 @@ public:
     }
 
     template <typename callback>
-        requires detail::hpack_field_callback<callback>
-    [[nodiscard]] hpack_decode_status decode(std::string_view fragment, bool end_headers, callback&& callback_value) {
-        return decode(as_bytes(fragment), end_headers, std::forward<callback>(callback_value));
+        requires hpack_field_callback<callback>
+    [[nodiscard]] hpack_decode_status decode(std::string_view fragment, hpack_header_block_end block_end, callback&& callback_value) {
+        return decode(as_bytes(fragment), block_end, std::forward<callback>(callback_value));
     }
 
     template <typename bytes_type, typename callback>
-        requires(!std::convertible_to<bytes_type&&, std::string_view> && std::convertible_to<bytes_type&&, byte_view> && detail::hpack_field_callback<callback>)
+        requires(!std::convertible_to<bytes_type&&, std::string_view> && std::convertible_to<bytes_type&&, byte_view> && hpack_field_callback<callback>)
     [[nodiscard]] hpack_decode_status decode(bytes_type&& block, callback&& callback_value) {
-        return decode(byte_view(std::forward<bytes_type>(block)), true, std::forward<callback>(callback_value));
+        return decode(byte_view(std::forward<bytes_type>(block)), hpack_header_block_end::end_headers, std::forward<callback>(callback_value));
     }
 
     template <typename callback>
-        requires detail::hpack_field_callback<callback>
+        requires hpack_field_callback<callback>
     [[nodiscard]] hpack_decode_status decode(std::string_view block, callback&& callback_value) {
-        return decode(as_bytes(block), true, std::forward<callback>(callback_value));
+        return decode(as_bytes(block), hpack_header_block_end::end_headers, std::forward<callback>(callback_value));
     }
 
 private:
-    using header_callback_type = bool (*)(void*, std::string_view, std::string_view, bool);
-    [[nodiscard]] hpack_decode_status decode_with_callback(byte_view fragment, bool end_headers, void* target, header_callback_type callback);
+    using header_callback_type = bool (*)(void*, std::string_view, std::string_view, hpack_indexing_policy);
+    [[nodiscard]] hpack_decode_status decode_with_callback(byte_view fragment, hpack_header_block_end block_end, void* target, header_callback_type callback);
     void poison() noexcept;
 
     std::unique_ptr<detail::hpack_decoder> impl_;
@@ -164,8 +175,8 @@ public:
     void reset(hpack_table_size max_dynamic_table_bytes = hpack_table_size{0});
     void set_max_dynamic_table_size(hpack_table_size bytes);
 
-    void encode_field(std::string& output, std::string_view name, std::string_view value, bool never_index = false);
-    void encode_headers(std::string& output, std::span<const http_header_view> headers);
+    void encode_field(std::string& output, std::string_view name, std::string_view value, hpack_indexing_policy indexing = hpack_indexing_policy::allow_indexing);
+    void encode_headers(std::string& output, argument_list<http_header_view> headers);
     void encode_status_field(std::string& output, http_status_code status);
 
     // Stateless zero-dynamic-table helpers: every encoded field is self-contained.

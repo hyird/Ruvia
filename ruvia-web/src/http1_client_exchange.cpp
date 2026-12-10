@@ -156,20 +156,6 @@ template <typename prepare_type>
     return request.is_tunnel() && (head.plan().connect_tunnel() || ((request.is_upgrade() || request.udp_tunnel() || request.websocket() != nullptr) && head.plan().protocol_upgrade()));
 }
 
-// Publishes one decoder step's body bytes or trailers to the consumer, or
-// throws its failure.
-void publish_body_progress(http_client_response_state& state_value, const http1_body_decode_result& decoded, std::size_t max_response_bytes) {
-    if (const auto* body = decoded.get_if<decode_output>()) {
-        if (!state_value.append_received_body(body->bytes(), max_response_bytes)) {
-            throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
-        }
-    } else if (const auto* trailers = decoded.get_if<http1_body_trailers>()) {
-        state_value.append_trailers(trailers->fields());
-    } else if (const auto* failure = decoded.get_if<http1_body_decode_failure>()) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), http1_body_decode_error_message(failure->error()));
-    }
-}
-
 }  // namespace
 
 task<void> http1_client_exchange::write(std::span<const asio::const_buffer> parts, const operation_deadline& timeout) {
@@ -475,13 +461,13 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
         // Buffered protocol input may still complete the response without I/O.
         // Drain it within the queue limit before waiting for the consumer, so
         // a complete retained response does not depend on a later body read.
-        if (!state_value.collecting_body() && state_value.pending_.size() >= max_response_bytes) {
+        if (!state_value.collecting_wire_body() && state_value.pending_.size() >= max_response_bytes) {
             notify_head_once();
             co_await wait_for_body_space(state_value, timeout);
         }
         connection_.throw_if_aborted();
         const auto decode_step_bytes = (!needs_transfer_scratch && (head_notified || state_value.collecting_body())) ? max_response_read_chunk_bytes : http_body_buffer_bytes;
-        const auto capacity = state_value.collecting_body() ? decode_step_bytes : (std::min)(decode_step_bytes, max_response_bytes - state_value.pending_.size());
+        const auto capacity = state_value.collecting_wire_body() ? decode_step_bytes : (std::min)(decode_step_bytes, max_response_bytes - state_value.pending_.size());
         const auto decoded = [&] {
             try {
                 return eof ? body_decoder.finish_input(read_buffer.view(), transfer_output, capacity) : body_decoder.decode(read_buffer.view(), transfer_output, capacity);
@@ -492,7 +478,15 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
         }();
         const auto consumed = decoded.consumed_bytes();
         body_wire_consumed = saturating_add(body_wire_consumed, consumed);
-        publish_body_progress(state_value, decoded, max_response_bytes);
+        if (const auto* body = decoded.get_if<decode_output>()) {
+            if (!state_value.append_received_body(body->text(), max_response_bytes)) {
+                throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
+            }
+        } else if (decoded.holds<http1_body_trailers>()) {
+            state_value.set_trailers(body_decoder.extract_trailers());
+        } else if (const auto* failure = decoded.get_if<http1_body_decode_failure>()) {
+            throw http_client_error(make_error_code(http_client_errc::protocol_error), http1_body_decode_error_message(failure->error()));
+        }
         // Output/trailers have been owned before their source is compacted.
         read_buffer.consume(consumed);
         if (decoded.holds<decode_complete>()) {
@@ -507,7 +501,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
         // Only a new network read spends inactivity budget. Outstanding delivery
         // (including the last borrowed chunk) postpones that read, not decoder
         // completion on bytes already received.
-        if (!state_value.collecting_body() && (!state_value.pending_.empty() || !state_value.buffered_.empty())) {
+        if (state_value.awaiting_body_space()) {
             notify_head_once();
             co_await wait_for_body_space(state_value, timeout);
         }
@@ -543,7 +537,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
 }
 
 task<void> http1_client_exchange::wait_for_body_space(http_client_response_state& state_value, const operation_deadline& timeout) {
-    while (!state_value.collecting_body() && (!state_value.pending_.empty() || !state_value.buffered_.empty())) {
+    while (state_value.awaiting_body_space()) {
         connection_.throw_if_aborted();
         const auto deadline = timeout.deadline();
         if (deadline && *deadline <= std::chrono::steady_clock::now()) {
@@ -598,7 +592,7 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
                     }
                 });
             }
-            const auto ending = output.end_requested_ && !output.chunk_ready_ ? http_stream_end::end : http_stream_end::keep_open;
+            const auto ending = output.end_requested_ && !output.chunk_ready_ ? http_stream_end::end_stream : http_stream_end::keep_open;
             std::size_t completed_bytes = 0;
             std::error_code error;
             {
@@ -613,7 +607,7 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
             if (error) {
                 throw http_client_error(secure && is_tls_error(error) ? make_error_code(http_client_errc::tls_failed) : make_error_code(http_client_errc::io_error), error_code_text(error));
             }
-            if (ending == http_stream_end::end) {
+            if (ending == http_stream_end::end_stream) {
                 output.finish();
             } else {
                 output.acknowledge_chunk();

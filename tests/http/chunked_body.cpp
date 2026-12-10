@@ -2,7 +2,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,9 +16,9 @@
 
 namespace {
 
+using ruvia::codec_state;
 using ruvia::decode_need_input;
 using ruvia::decode_output;
-using ruvia::decoder_state;
 using ruvia::http1_chunk_decode_complete;
 using ruvia::http1_chunk_decode_failure;
 using ruvia::http1_chunked_body_decoder;
@@ -34,7 +33,7 @@ static_assert(chunk_decode_available<http1_chunked_body_decoder&>);
 static_assert(!chunk_decode_available<http1_chunked_body_decoder>);
 
 // Published trailer fields as "name=value;" in received order.
-std::string rendered(std::span<const ruvia::http_header> fields) {
+std::string rendered(const ruvia::http_field_block& fields) {
     std::string text;
     for (const auto& field : fields) {
         text.append(field.name()).append("=").append(field.value()).append(";");
@@ -88,7 +87,7 @@ TEST(Ruvia, protocol_byte_limit_rejects_negative_sources_without_weakening_body_
     const auto admitted = exact.decode(wire);
     EXPECT_TRUE(admitted.holds<decode_output>());
     if (const auto* chunk = admitted.get_if<decode_output>()) {
-        EXPECT_EQ(chunk->bytes(), "ok");
+        EXPECT_EQ(chunk->text(), "ok");
         const auto terminal = exact.decode(wire.substr(admitted.consumed_bytes()));
         EXPECT_TRUE(terminal.holds<http1_chunk_decode_complete>());
     }
@@ -134,7 +133,7 @@ TEST(Ruvia, chunked_body_decoder_separates_body_and_framing_limits) {
     const auto body = tiny_body.decode(tiny_wire);
     EXPECT_TRUE(body.holds<decode_output>());
     if (const auto* chunk = body.get_if<decode_output>()) {
-        EXPECT_EQ(chunk->bytes(), std::string_view("x"));
+        EXPECT_EQ(chunk->text(), std::string_view("x"));
         const auto terminal = tiny_body.decode(tiny_wire.substr(body.consumed_bytes()));
         EXPECT_TRUE(terminal.holds<http1_chunk_decode_complete>());
     }
@@ -159,7 +158,7 @@ TEST(Ruvia, chunked_body_decoder_separates_body_and_framing_limits) {
         const auto result_value = decoder.decode(remaining);
         remaining.remove_prefix(result_value.consumed_bytes());
         if (const auto* chunk = result_value.get_if<decode_output>()) {
-            decoded.append(chunk->bytes());
+            decoded.append(chunk->text());
             continue;
         }
         EXPECT_TRUE(result_value.holds<http1_chunk_decode_complete>());
@@ -188,7 +187,7 @@ TEST(Ruvia, chunked_body_decoder_accepts_unbounded_chunk_count) {
         const auto result_value = decoder.decode(remaining);
         remaining.remove_prefix(result_value.consumed_bytes());
         if (const auto* chunk = result_value.get_if<decode_output>()) {
-            for (const char byte : chunk->bytes()) {
+            for (const char byte : chunk->text()) {
                 ordered = ordered && byte == static_cast<char>('a' + decoded_bytes % 26);
                 ++decoded_bytes;
             }
@@ -222,7 +221,7 @@ TEST(Ruvia, chunked_body_decoder_handles_chunk_extensions_at_every_split) {
                 if (const auto* output = step.get_if<decode_output>()) {
                     ASSERT_GT(output->bytes().size(), 0U);
                     EXPECT_LE(output->bytes().size(), 3U);
-                    body.append(output->bytes());
+                    body.append(output->text());
                     continue;
                 }
                 if (const auto* complete = step.get_if<http1_chunk_decode_complete>()) {
@@ -236,11 +235,11 @@ TEST(Ruvia, chunked_body_decoder_handles_chunk_extensions_at_every_split) {
                 ASSERT_LT(end, message_size);
                 break;
             }
-            if (decoder.state() == decoder_state::finished) {
+            if (decoder.state() == codec_state::finished) {
                 break;
             }
         }
-        EXPECT_EQ(decoder.state(), decoder_state::finished);
+        EXPECT_EQ(decoder.state(), codec_state::finished);
     }
 }
 
@@ -262,7 +261,7 @@ TEST(Ruvia, chunked_response_drains_bounded_output_before_split_trailer_terminat
                 ASSERT_FALSE(output->bytes().empty());
                 ASSERT_LE(output->bytes().size(), 2U);
                 ASSERT_GE(step.consumed_bytes(), output->bytes().size());
-                body.append(output->bytes());
+                body.append(output->text());
                 pending.erase(0, step.consumed_bytes());
                 continue;
             }
@@ -351,7 +350,7 @@ TEST(Ruvia, chunked_body_decoder_handles_deterministic_arbitrary_fragmented_byte
 
                 if (const auto* body = result_value.get_if<decode_output>()) {
                     EXPECT_TRUE(!body->bytes().empty());
-                    EXPECT_TRUE(pending.find(body->bytes()) != std::string::npos);
+                    EXPECT_TRUE(pending.find(body->text()) != std::string::npos);
                 }
                 if (result_value.consumed_bytes() != 0) {
                     pending.erase(0, result_value.consumed_bytes());
@@ -387,27 +386,27 @@ TEST(Ruvia, chunked_body_decoder_rejects_bad_delimiter_and_trailer) {
 
 TEST(Ruvia, chunked_body_decoder_reports_state_and_is_reusable_after_reset) {
     http1_chunked_body_decoder decoder;
-    EXPECT_EQ(decoder.state(), decoder_state::active);
+    EXPECT_EQ(decoder.state(), codec_state::active);
     const auto finished = decoder.decode("0\r\n\r\n");
     EXPECT_TRUE(finished.holds<http1_chunk_decode_complete>());
-    EXPECT_EQ(decoder.state(), decoder_state::finished);
+    EXPECT_EQ(decoder.state(), codec_state::finished);
 
     decoder.reset();
-    EXPECT_EQ(decoder.state(), decoder_state::active);
+    EXPECT_EQ(decoder.state(), codec_state::active);
     const auto failed = decoder.decode("xyz\r\n");
     EXPECT_TRUE(failed.holds<http1_chunk_decode_failure>());
-    EXPECT_EQ(decoder.state(), decoder_state::failed);
+    EXPECT_EQ(decoder.state(), codec_state::failed);
 
     decoder.reset();
-    EXPECT_EQ(decoder.state(), decoder_state::active);
+    EXPECT_EQ(decoder.state(), codec_state::active);
     constexpr std::string_view wire = "2\r\nok\r\n0\r\n\r\n";
     const auto body = decoder.decode(wire);
     ASSERT_TRUE(body.holds<decode_output>());
-    EXPECT_EQ(body.get_if<decode_output>()->bytes(), "ok");
-    EXPECT_EQ(decoder.state(), decoder_state::active);
+    EXPECT_EQ(body.get_if<decode_output>()->text(), "ok");
+    EXPECT_EQ(decoder.state(), codec_state::active);
     const auto terminal = decoder.decode(wire.substr(body.consumed_bytes()));
     EXPECT_TRUE(terminal.holds<http1_chunk_decode_complete>());
-    EXPECT_EQ(decoder.state(), decoder_state::finished);
+    EXPECT_EQ(decoder.state(), codec_state::finished);
 }
 
 // RFC 9110 section 6.5.1 forbids generating these trailers, but RFC 9112
@@ -509,12 +508,12 @@ TEST(Ruvia, chunked_body_decoder_validates_config_quota_and_neutral_errors) {
     const auto decoded = decoder.decode(wire, 2);
     EXPECT_TRUE(decoded.holds<decode_output>());
     if (const auto* chunk = decoded.get_if<decode_output>()) {
-        EXPECT_EQ(chunk->bytes(), std::string_view("ab"));
+        EXPECT_EQ(chunk->text(), std::string_view("ab"));
         EXPECT_EQ(decoded.consumed_bytes(), std::size_t{5});
         const auto remainder = decoder.decode(wire.substr(decoded.consumed_bytes()), 1);
         EXPECT_TRUE(remainder.holds<decode_output>());
         if (const auto* final_chunk = remainder.get_if<decode_output>()) {
-            EXPECT_EQ(final_chunk->bytes(), std::string_view("c"));
+            EXPECT_EQ(final_chunk->text(), std::string_view("c"));
             EXPECT_EQ(remainder.consumed_bytes(), std::size_t{3});
         }
     }
@@ -528,7 +527,7 @@ TEST(Ruvia, chunked_body_decoder_replays_completion_without_retained_trailers) {
         const auto body = decoder.decode(wire);
         EXPECT_TRUE(body.holds<decode_output>());
         if (const auto* chunk = body.get_if<decode_output>()) {
-            EXPECT_EQ(chunk->bytes(), std::string_view("x"));
+            EXPECT_EQ(chunk->text(), std::string_view("x"));
             const auto terminal = decoder.decode(wire.substr(body.consumed_bytes()));
             EXPECT_TRUE(terminal.holds<http1_chunk_decode_complete>());
             if (const auto* complete = terminal.get_if<http1_chunk_decode_complete>()) {
@@ -563,7 +562,7 @@ TEST(Ruvia, chunked_body_decoder_caps_each_size_line_at_exact_boundary) {
             if (!body.holds<decode_output>()) {
                 continue;
             }
-            EXPECT_EQ(body.get_if<decode_output>()->bytes(), "x");
+            EXPECT_EQ(body.get_if<decode_output>()->text(), "x");
             auto suffix = std::string_view(wire).substr(body.consumed_bytes());
             const auto terminal = decoder.decode(suffix, 1);
             EXPECT_TRUE(terminal.holds<http1_chunk_decode_complete>());
@@ -619,7 +618,7 @@ TEST(Ruvia, chunked_body_decoder_bounds_cumulative_size_line_overhead_per_messag
             consumed += result.consumed_bytes();
             rest.remove_prefix(result.consumed_bytes());
             if (const auto* chunk = result.get_if<decode_output>()) {
-                body.append(chunk->bytes());
+                body.append(chunk->text());
                 continue;
             }
             if (excess == 0) {
@@ -646,7 +645,7 @@ TEST(Ruvia, chunked_body_decoder_preserves_incomplete_delimiter_consumption) {
     EXPECT_TRUE(body.holds<decode_output>());
     EXPECT_EQ(body.consumed_bytes(), std::size_t{4});
     if (const auto* chunk = body.get_if<decode_output>()) {
-        EXPECT_EQ(chunk->bytes().data(), wire.data() + 3);
+        EXPECT_EQ(chunk->text().data(), wire.data() + 3);
     }
     const auto incomplete = decoder.decode(wire.substr(body.consumed_bytes()));
     EXPECT_TRUE(incomplete.holds<decode_need_input>());
@@ -697,7 +696,7 @@ TEST(Ruvia, chunked_body_decoder_rejects_a_bare_lf_after_chunk_data_immediately)
     ASSERT_NE(fragmented_error, nullptr);
     EXPECT_EQ(fragmented_error->error(), http1_chunk_decode_error::invalid_framing);
     EXPECT_EQ(failure_after_body.consumed_bytes(), 0U);
-    EXPECT_EQ(fragmented.state(), decoder_state::failed);
+    EXPECT_EQ(fragmented.state(), codec_state::failed);
 }
 
 TEST(Ruvia, chunked_body_decoder_bounds_trailers_independently_of_input_segmentation) {

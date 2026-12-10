@@ -61,20 +61,20 @@ http_client_registry::http_client_registry(asio::io_context& io_context, const w
     io_context_(io_context),
     worker_(worker_value),
     services_(services),
-    retirements_(worker_) {
+    retirements_(worker_),
+    preparations_(worker_) {
     validate_http_client_configs(definitions);
     initialize(definitions);
-    preparations_.bind_worker(worker_);
 }
 
 http_client_registry::http_client_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const http_client_config> configs, const http_client_worker_services& services) :
     io_context_(io_context),
     worker_(worker_value),
     services_(services),
-    retirements_(worker_) {
+    retirements_(worker_),
+    preparations_(worker_) {
     validate_http_client_configs(configs);
     initialize(configs);
-    preparations_.bind_worker(worker_);
 }
 
 template <typename config_type>
@@ -86,6 +86,7 @@ void http_client_registry::initialize(std::span<const config_type> configs) {
         const auto pos = std::ranges::lower_bound(aliases_, alias_view, std::less<>{}, &alias_binding::alias_);
         aliases_.insert(pos, alias_binding{std::string(alias_view), std::move(pool), next_origin_order_++});
     }
+    commit_origin_index(build_origin_index());
 }
 
 http_client_registry::~http_client_registry() = default;
@@ -151,15 +152,21 @@ task<void> http_client_registry::prepare_origin(preparation_owner_type input, op
 void http_client_registry::publish(std::string alias, pool_owner_type replacement) {
     const auto position = std::ranges::lower_bound(aliases_, std::string_view(alias), std::less<>{}, &alias_binding::alias_);
     if (position != aliases_.end() && position->alias_ == alias) {
+        auto next_index = build_origin_index(&*position, &replacement, nullptr);
         auto joining = position->pool_->join();
-        retirements_.spawn(retire_origin(position, std::move(replacement), std::move(joining)));
+        retirements_.spawn(retire_origin(position, std::move(replacement), std::move(next_index), std::move(joining)));
         return;
     }
     if (next_origin_order_ == (std::numeric_limits<std::size_t>::max)()) {
         throw std::length_error("HTTP client origin registration order is exhausted");
     }
-    aliases_.insert(position, alias_binding{std::move(alias), std::move(replacement), next_origin_order_});
+    alias_binding binding{std::move(alias), std::move(replacement), next_origin_order_};
+    auto next_index = build_origin_index(nullptr, nullptr, &binding);
+    const auto insert_offset = static_cast<std::ptrdiff_t>(position - aliases_.begin());
+    aliases_.reserve(aliases_.size() + 1);
+    aliases_.insert(aliases_.begin() + insert_offset, std::move(binding));
     ++next_origin_order_;
+    commit_origin_index(std::move(next_index));
 }
 
 bool http_client_registry::remove(std::string_view alias) {
@@ -169,20 +176,59 @@ bool http_client_registry::remove(std::string_view alias) {
     if (position == aliases_.end() || position->alias_ != alias) {
         return false;
     }
+    const pool_owner_type empty_pool;
+    auto next_index = build_origin_index(&*position, &empty_pool, nullptr);
     auto joining = position->pool_->join();
-    retirements_.spawn(retire_origin(position, {}, std::move(joining)));
+    retirements_.spawn(retire_origin(position, {}, std::move(next_index), std::move(joining)));
     return true;
 }
 
-task<void> http_client_registry::retire_origin(alias_map_type::iterator position, pool_owner_type replacement, task<void> joining) {
-    // task_scope allocates its child before starting this coroutine. Everything
-    // through publication is then noexcept: a failed admission changes nothing.
+task<void> http_client_registry::retire_origin(alias_map_type::iterator position, pool_owner_type replacement, origin_index next_index, task<void> joining) {
+    // task_scope allocates its child before starting this coroutine, and
+    // next_index is built ahead of time. Everything through publication is
+    // then noexcept: a failed admission changes nothing.
     auto retired = std::exchange(position->pool_, std::move(replacement));
     if (!position->pool_) {
         aliases_.erase(position);
     }
+    commit_origin_index(std::move(next_index));
     retired->close_now();
     co_await std::move(joining);
+}
+
+http_client_registry::origin_index http_client_registry::build_origin_index(const alias_binding* replaced, const pool_owner_type* replacement, const alias_binding* added) const {
+    origin_index index;
+    const auto record = [](origin_pool_map_type& target, http_origin_pool_key key, std::size_t order, const pool_owner_type& pool) {
+        auto [it, inserted] = target.try_emplace(std::move(key), origin_pool_entry{order, pool});
+        if (!inserted && order < it->second.order_) {
+            it->second.order_ = order;
+            it->second.pool_ = pool;
+        }
+    };
+    const auto record_pool = [&record, &index](std::size_t order, const pool_owner_type& pool) {
+        if (!pool || !pool->config().fixed_origin_) {
+            return;
+        }
+        const auto& cfg = pool->config();
+        const auto host_view = origin_pool_key_host(cfg.uri_host_, cfg.dial_host_);
+        record(index.pools_, make_http_origin_pool_key(cfg.scheme_, host_view, cfg.port_, cfg.tls_profile_id()), order, pool);
+        record(index.fallback_pools_, http_origin_pool_key{.scheme_ = cfg.scheme_, .host_ = canonicalize_origin_host(host_view), .port_ = cfg.port_, .tls_profile_id_ = 0}, order, pool);
+    };
+    for (const auto& binding : aliases_) {
+        const auto& pool = (&binding == replaced) ? *replacement : binding.pool_;
+        record_pool(binding.order_, pool);
+    }
+    if (added != nullptr) {
+        record_pool(added->order_, added->pool_);
+    }
+    return index;
+}
+
+void http_client_registry::commit_origin_index(origin_index&& next) noexcept {
+    origin_pools_.swap(next.pools_);
+    origin_fallback_pools_.swap(next.fallback_pools_);
+    next.pools_.clear();
+    next.fallback_pools_.clear();
 }
 
 void http_client_registry::close_now() noexcept {
@@ -255,20 +301,58 @@ http_client_ref http_client_registry::get(std::string_view alias, operation_scop
     return result;
 }
 
-std::shared_ptr<http_client_pool> http_client_registry::find_origin(http_scheme scheme, std::string_view authority) const {
+std::shared_ptr<http_client_pool> http_client_registry::find_origin(http_scheme scheme, std::string_view authority, std::uint64_t preferred_tls_profile_id) const {
     if (closing_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client registry is closing", std::nullopt, nullptr, false);
     }
-    const alias_binding* found = nullptr;
-    // Aliases sharing one origin retain registration precedence, independent
-    // of lexical lookup order or a replacement pool's storage position.
-    for (const auto& binding : aliases_) {
-        const auto& pool = binding.pool_;
-        if ((found == nullptr || binding.order_ < found->order_) && pool->scheme() == scheme && http_authorities_equal(pool->config().authority_, authority, scheme == http_scheme::https ? 443 : 80)) {
-            found = &binding;
+    const auto parsed = parse_http_authority(authority);
+    if (!parsed || parsed->host().empty() || parsed->port_kind() == http_authority_port_kind::empty) {
+        return {};
+    }
+    const std::uint16_t default_port = scheme == http_scheme::https ? 443 : 80;
+    const std::uint16_t port = parsed->effective_port(port_number(default_port)).value();
+    if (port == 0) {
+        return {};
+    }
+    if (scheme != http_scheme::https || preferred_tls_profile_id != 0) {
+        const auto exact_key = make_http_origin_pool_key_view(scheme, parsed->host(), port, preferred_tls_profile_id);
+        if (const auto exact_it = origin_pools_.find(exact_key); exact_it != origin_pools_.end()) {
+            return exact_it->second.pool_;
         }
     }
-    return found == nullptr ? pool_owner_type{} : found->pool_;
+    if (scheme == http_scheme::https) {
+        const auto fallback_key = http_origin_pool_key_view{.scheme_ = scheme, .host_ = strip_ipv6_brackets(parsed->host()), .port_ = port, .tls_profile_id_ = 0};
+        if (const auto fallback_it = origin_fallback_pools_.find(fallback_key); fallback_it != origin_fallback_pools_.end()) {
+            return fallback_it->second.pool_;
+        }
+    }
+    if (!parsed->host().empty() && (parsed->host().front() == '[' || parsed->host().find('%') != std::string_view::npos)) {
+        std::optional<origin_pool_entry> exact_match;
+        std::optional<origin_pool_entry> fallback_match;
+        for (const auto& binding : aliases_) {
+            if (!binding.pool_ || !binding.pool_->config().fixed_origin_) {
+                continue;
+            }
+            const auto& cfg = binding.pool_->config();
+            if (cfg.scheme_ != scheme || !http_authorities_equal(borrowed_text(std::string_view(cfg.authority_)), borrowed_text(authority), port_number(default_port))) {
+                continue;
+            }
+            if (scheme != http_scheme::https || (preferred_tls_profile_id != 0 && cfg.tls_profile_id() == preferred_tls_profile_id)) {
+                if (!exact_match || binding.order_ < exact_match->order_) {
+                    exact_match.emplace(origin_pool_entry{binding.order_, binding.pool_});
+                }
+            } else if (!fallback_match || binding.order_ < fallback_match->order_) {
+                fallback_match.emplace(origin_pool_entry{binding.order_, binding.pool_});
+            }
+        }
+        if (exact_match) {
+            return exact_match->pool_;
+        }
+        if (fallback_match) {
+            return fallback_match->pool_;
+        }
+    }
+    return {};
 }
 
 class http_client_state final : public std::enable_shared_from_this<http_client_state> {
@@ -278,24 +362,26 @@ public:
     http_client_state(const http_client_state&) = delete;
     http_client_state& operator=(const http_client_state&) = delete;
 
-    void bind_stop() {
-        lifecycle_.bind_stop();
+    void init_lifecycle() {
+        lifecycle_.emplace(*this, loop_, client_phase::connected);
     }
-    void request_close() noexcept {
-        lifecycle_.request_close();
+    void request_stop() noexcept {
+        if (lifecycle_) {
+            lifecycle_->request_stop();
+        }
     }
     [[nodiscard]] task<void> shutdown() {
-        return lifecycle_.shutdown();
+        return lifecycle_->shutdown();
     }
 
     [[nodiscard]] http_client_ref ref();
     [[nodiscard]] http_client_ref ref(std::string_view alias);
     [[nodiscard]] task<void> upsert(const http_client_config& config, operation_options options) {
-        lifecycle_.require_ready();
+        lifecycle_->require_ready();
         return registry_.upsert(config, std::move(options));
     }
     [[nodiscard]] bool remove(std::string_view alias) {
-        lifecycle_.require_ready();
+        lifecycle_->require_ready();
         return registry_.remove(alias);
     }
 
@@ -315,43 +401,42 @@ private:
     worker_ref worker_;
     http_client_registry registry_;
     // Retires scopes before backend storage and its allocator are destroyed.
-    client_lifecycle<http_client_state> lifecycle_;
+    std::optional<client_lifecycle<http_client_state>> lifecycle_;
 };
 
 http_client_state::http_client_state(event_loop loop, std::span<const http_client_config> configs, const http_client_worker_config& worker_config) :
     loop_(client_lifecycle<http_client_state>::require_loop(std::move(loop))),
     worker_(loop_.worker()),
     // Responses may outlive this client: the process resource backs them.
-    registry_(asio_context(loop_), worker_, configs, make_http_client_worker_services(worker_config)),
-    lifecycle_(*this, loop_, worker_, client_phase::connected) {}
+    registry_(asio_context(loop_), worker_, configs, make_http_client_worker_services(worker_config)) {}
 
 void http_client_state::throw_not_ready() {
     throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client is closing", std::nullopt, nullptr, false);
 }
 
 http_client_ref http_client_state::ref() {
-    lifecycle_.require_ready();
-    return registry_.get_single_or_default(lifecycle_.operation_scope(), lifecycle_.token());
+    lifecycle_->require_ready();
+    return registry_.get_single_or_default(lifecycle_->operation_scope(), lifecycle_->token());
 }
 
 http_client_ref http_client_state::ref(std::string_view alias) {
-    lifecycle_.require_ready();
-    return registry_.get(alias, lifecycle_.operation_scope(), lifecycle_.token());
+    lifecycle_->require_ready();
+    return registry_.get(alias, lifecycle_->operation_scope(), lifecycle_->token());
 }
 }  // namespace ruvia::detail
 
 namespace ruvia {
 
 http_client::http_client(event_loop loop, const http_client_config& config, const http_client_worker_config& worker) :
-    http_client(std::move(loop), std::span<const http_client_config>(&config, 1), worker) {}
+    http_client(std::move(loop), argument_list<http_client_config>(std::span<const http_client_config>(&config, 1)), worker) {}
 
-http_client::http_client(event_loop loop, std::span<const http_client_config> configs, const http_client_worker_config& worker) :
-    state_(std::make_shared<detail::http_client_state>(std::move(loop), configs, worker)) {
-    state_->bind_stop();
+http_client::http_client(event_loop loop, argument_list<http_client_config> configs, const http_client_worker_config& worker) :
+    state_(std::make_shared<detail::http_client_state>(std::move(loop), configs.span(), worker)) {
+    state_->init_lifecycle();
 }
 
 http_client::~http_client() {
-    state_->request_close();
+    state_->request_stop();
 }
 
 http_client_ref http_client::ref() const& {
@@ -371,7 +456,7 @@ bool http_client::remove(std::string_view alias) & {
 }
 
 void http_client::request_stop() & noexcept {
-    state_->request_close();
+    state_->request_stop();
 }
 
 task<void> http_client::shutdown() & {

@@ -120,7 +120,7 @@ class response_compression_routes final {
     RUVIA_ROUTES_END
 
     // Never reached: the cases refuse the handshake.
-    ruvia::task<void> refused_websocket(ruvia::context&) {
+    ruvia::task<void> refused_websocket(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
 
@@ -131,7 +131,7 @@ class response_compression_routes final {
     ruvia::task<ruvia::http_response> no_transform(ruvia::context& context_value) {
         auto response = context_value.text(std::string_view(small_body));
         response.header("Cache-Control", "public, max-age=60");
-        response.header("Cache-Control", "no-transform", {.mode_ = ruvia::http_response_header_mode::append});
+        response.header("Cache-Control", "no-transform", ruvia::http_response_header_mode::append);
         co_return response;
     }
 
@@ -192,26 +192,26 @@ class response_compression_routes final {
     ruvia::task<ruvia::http_response> echo_decoded(ruvia::context& context_value) {
         const ruvia::operation_options expired{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now())};
         try {
-            (void)co_await context_value.request().body_text(expired);
+            (void)co_await context_value.read_body_text(expired);
             ADD_FAILURE() << "expired initial read returned the request body";
         } catch (const std::system_error& error) {
             EXPECT_EQ(error.code(), std::errc::timed_out);
         }
-        const auto bytes = co_await context_value.request().body_bytes();
-        const auto body = co_await context_value.request().body_text();
+        const auto bytes = co_await context_value.read_body_bytes();
+        const auto body = co_await context_value.read_body_text();
         try {
-            (void)co_await context_value.request().collect_body(expired);
+            (void)co_await context_value.read_body(expired);
             ADD_FAILURE() << "expired collection returned cached bytes";
         } catch (const std::system_error& error) {
             EXPECT_EQ(error.code(), std::errc::timed_out);
         }
         try {
-            co_await context_value.request().discard_body(expired);
+            co_await context_value.discard_body(expired);
             ADD_FAILURE() << "expired discard succeeded";
         } catch (const std::system_error& error) {
             EXPECT_EQ(error.code(), std::errc::timed_out);
         }
-        const auto owned = co_await context_value.request().collect_body();
+        const auto owned = co_await context_value.read_body();
         EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), body);
         EXPECT_EQ(owned, body);
         if (!body.empty()) {
@@ -240,7 +240,7 @@ class response_compression_routes final {
         ruvia::stop_source stop;
         const auto first_read = [&]() -> ruvia::task<void> {
             try {
-                (void)co_await ctx.request().body_bytes({.stop_token_ = stop.token()});
+                (void)co_await ctx.read_body_bytes({.stop_token_ = stop.token()});
                 ADD_FAILURE() << "cancelled read returned the body";
             } catch (const std::system_error& error) {
                 EXPECT_EQ(error.code(), std::errc::operation_canceled);
@@ -251,7 +251,7 @@ class response_compression_routes final {
         bool rejected = false;
         std::exception_ptr failure;
         try {
-            (void)co_await ctx.request().collect_body({.timeout_ = std::chrono::milliseconds(100)});
+            (void)co_await ctx.read_body({.timeout_ = std::chrono::milliseconds(100)});
         } catch (const std::logic_error&) {
             rejected = true;
         } catch (...) {
@@ -264,8 +264,8 @@ class response_compression_routes final {
         if (failure) {
             std::rethrow_exception(failure);
         }
-        const auto text = co_await ctx.request().body_text();
-        const auto bytes = co_await ctx.request().body_bytes();
+        const auto text = co_await ctx.read_body_text();
+        const auto bytes = co_await ctx.read_body_bytes();
         EXPECT_EQ(bytes.data(), reinterpret_cast<const std::byte*>(text.data()));
         co_return ctx.text(text);
     }
@@ -512,9 +512,9 @@ TEST(Ruvia, http2_buffered_request_body_rejects_overlapping_decode_and_allows_re
         ruvia::http_client client(attachment.loop(), {.base_url_ = url, .versions_ = ruvia::http_client_versions{.http1_ = false}});
         std::exception_ptr failure;
         try {
-            auto response = co_await client.ref().post("/compression-overlap").header("Content-Encoding", "gzip").body(std::move(*encoded)).send();
+            auto response = (co_await client.ref().post("/compression-overlap").set_header("Content-Encoding", "gzip").body(std::move(*encoded)).send()).value();
             EXPECT_EQ(response.status(), ruvia::http_status::ok);
-            const auto received = co_await response.collect_body();
+            const auto received = (co_await response.bytes()).value();
             EXPECT_EQ(received.text(), plain);
         } catch (...) {
             failure = std::current_exception();

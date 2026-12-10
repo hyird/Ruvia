@@ -77,7 +77,8 @@ std::optional<websocket_compression> parse_response_extension(std::string_view t
     }).empty();
 }
 
-tl::expected<websocket_client_negotiation_result_view, error_type> validate(std::span<const http_header> fields_value, std::string_view offered_subprotocols, const websocket_client_deflate_offer& offer, bool extended) {
+template <typename fields_range>
+tl::expected<websocket_client_negotiation_result_view, error_type> validate(const fields_range& fields_value, std::string_view offered_subprotocols, const websocket_client_deflate_offer& offer, bool extended) {
     websocket_client_negotiation_result_view result;
     std::size_t selected = 0;
     bool extensions_present = false;
@@ -260,11 +261,18 @@ tl::expected<websocket_client_negotiation_result_view, error_type> websocket_cli
     return detail::validate_websocket_client_selection(*this, fields_value, false);
 }
 
-tl::expected<websocket_client_negotiation_result_view, error_type> validate_extended_connect_websocket_client_response(const websocket_client_negotiation& negotiation, const http_client_response_head& head, bool stream_open) {
+tl::expected<websocket_client_negotiation_result_view, error_type> websocket_client_negotiation::validate_fields(const http_field_block& fields_value) const {
+    return detail::validate_websocket_client_selection(*this, fields_value, false);
+}
+
+tl::expected<websocket_client_negotiation_result_view, error_type> validate_extended_connect_websocket_client_response(const websocket_client_negotiation& negotiation, const http_client_response_head& head, http_stream_end end_stream) {
+    if (end_stream != http_stream_end::keep_open && end_stream != http_stream_end::end_stream) {
+        throw std::invalid_argument("invalid HTTP stream end");
+    }
     if (!head.status().is_successful()) {
         return tl::unexpected(error_type::response_status);
     }
-    if (!stream_open) {
+    if (http_stream_ends(end_stream)) {
         return tl::unexpected(error_type::stream_closed);
     }
     return detail::validate_websocket_client_selection(negotiation, head.headers(), true);
@@ -272,6 +280,10 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate_exte
 
 namespace detail {
 tl::expected<websocket_client_negotiation_result_view, error_type> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, std::span<const http_header> fields, bool extended) {
+    return validate(fields, negotiation.offered_subprotocols_, negotiation.deflate_, extended);
+}
+
+tl::expected<websocket_client_negotiation_result_view, error_type> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, const http_field_block& fields, bool extended) {
     return validate(fields, negotiation.offered_subprotocols_, negotiation.deflate_, extended);
 }
 }  // namespace detail
@@ -296,10 +308,10 @@ bool is_reserved_handshake_header(std::string_view name, detail::http_field_kind
 }
 }  // namespace
 
-void validate_websocket_client_handshake_headers(std::span<const http_header_view> headers) {
+void validate_websocket_client_handshake_headers(argument_list<http_header_view> headers) {
     detail::http1_client_request_field_facts facts;
     http1_client_request_prepare_error error{};
-    for (const auto& header : headers) {
+    for (const auto& header : headers.span()) {
         const auto kind = detail::classify_http_field(header.name());
         if (is_reserved_handshake_header(header.name(), kind)) {
             throw std::invalid_argument("invalid or reserved WebSocket handshake header");

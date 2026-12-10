@@ -4,6 +4,7 @@
 #include <coroutine>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -32,11 +33,18 @@
 
 namespace ruvia {
 
-template <typename t_type, typename state_type>
-    requires std::is_trivially_move_constructible_v<t_type>
+// A status or inert token can be transferred and retired under a borrowed
+// domain lock. Store owning payloads separately and transfer only their slot
+// or pointer here, so moving or destroying the payload never runs under it.
+template <typename t_type>
+concept worker_wait_token = std::same_as<t_type, void> ||
+    (suspend_race_value<t_type> && std::is_trivially_move_constructible_v<t_type> &&
+        std::is_trivially_destructible_v<t_type> &&
+        (!std::is_copy_constructible_v<t_type> || std::is_trivially_copy_constructible_v<t_type>));
+
+template <worker_wait_token t_type, typename state_type>
 class worker_single_wait_awaiter;
-template <typename t_type, typename state_type>
-    requires std::is_trivially_move_constructible_v<t_type>
+template <worker_wait_token t_type, typename state_type>
 class worker_wait_slot;
 
 // A shared owner that links itself into its worker's shutdown registry
@@ -50,7 +58,7 @@ concept worker_shutdown_registered = worker_shutdown_observer<state_type> && std
 // stopping notification to the slot. Every slot member is called with that
 // lock held.
 template <typename state_type, typename t_type>
-concept worker_wait_state = std::is_trivially_move_constructible_v<t_type> && worker_shutdown_registered<state_type> && requires(state_type& state, const state_type& const_state) {
+concept worker_wait_state = worker_wait_token<t_type> && worker_shutdown_registered<state_type> && requires(state_type& state, const state_type& const_state) {
     { const_state.worker() } -> std::same_as<const worker_ref&>;
     state.lock_state();
     { state.wait_slot() } -> std::same_as<worker_wait_slot<t_type, state_type>&>;
@@ -61,60 +69,104 @@ concept worker_wait_state = std::is_trivially_move_constructible_v<t_type> && wo
 // member is called with that lock held. Every terminal source completes the
 // waiter through this one transition, so detachment, result publication, and
 // wake ordering cannot drift between owners.
-template <typename t_type, typename state_type>
-    requires std::is_trivially_move_constructible_v<t_type>
+template <worker_wait_token t_type, typename state_type>
 class worker_wait_slot final {
 public:
     using awaiter_type = worker_single_wait_awaiter<t_type, state_type>;
 
+    class [[nodiscard]] deferred_wake final {
+    public:
+        deferred_wake() noexcept = default;
+        deferred_wake(const deferred_wake&) = delete;
+        deferred_wake& operator=(const deferred_wake&) = delete;
+        deferred_wake(deferred_wake&& other) noexcept :
+            waiter_(std::exchange(other.waiter_, nullptr)) {}
+        deferred_wake& operator=(deferred_wake&& other) noexcept {
+            if (this != &other) {
+                waiter_ = std::exchange(other.waiter_, nullptr);
+            }
+            return *this;
+        }
+
+        [[nodiscard]] explicit operator bool() const noexcept {
+            return waiter_ != nullptr;
+        }
+
+        // Must be called after releasing the domain state lock.
+        void wake() noexcept {
+            if (auto* waiter = std::exchange(waiter_, nullptr)) {
+                waiter->wake();
+            }
+        }
+
+    private:
+        friend class worker_wait_slot;
+
+        explicit deferred_wake(awaiter_type* waiter) noexcept :
+            waiter_(waiter) {}
+
+        awaiter_type* waiter_{nullptr};
+    };
+
     worker_wait_slot() noexcept = default;
     worker_wait_slot(const worker_wait_slot&) = delete;
     worker_wait_slot& operator=(const worker_wait_slot&) = delete;
+    worker_wait_slot(worker_wait_slot&&) = delete;
+    worker_wait_slot& operator=(worker_wait_slot&&) = delete;
 
     [[nodiscard]] bool occupied() const noexcept {
         return waiter_ != nullptr;
     }
 
-    // Transfers result_value to the attached waiter, which must exist. A
-    // throwing payload move leaves the waiter attached and pending. The wake
-    // runs before the caller releases its lock: afterwards an already
-    // in-flight timer expiry can resume the receiver and destroy the awaiter,
-    // so reading its timer registration later would be a use-after-free.
-    void complete(wait_result<t_type>&& result_value) {
+    // Transfers result_value to the attached waiter, which must exist. The
+    // caller must release its domain lock before invoking the returned wake().
+    [[nodiscard]] deferred_wake complete(wait_result<t_type>&& result_value) {
         auto* waiter = waiter_;
         if (waiter == nullptr) {
             throw std::logic_error("worker wait slot has no pending waiter");
         }
-        const bool wake = waiter->complete_result(std::move(result_value));
+        const bool should_wake = waiter->complete_result(std::move(result_value));
         waiter_ = nullptr;
-        if (wake) {
-            waiter->wake();
-        }
+        return deferred_wake(should_wake ? waiter : nullptr);
     }
 
-    // Completes the attached waiter, if any, with a terminal status.
-    void complete(wait_status status) noexcept {
+    // Completes the attached waiter, if any, with a terminal status. Passing
+    // wait_status::value throws std::invalid_argument. The caller must release
+    // its domain lock before invoking wake() on the returned token.
+    [[nodiscard]] deferred_wake complete(wait_status status) {
+        auto outcome = wait_result<t_type>::from_status(status);
         auto* waiter = std::exchange(waiter_, nullptr);
-        if (waiter != nullptr && waiter->complete_status(status)) {
-            waiter->wake();
+        if (waiter != nullptr && waiter->complete_result(std::move(outcome))) {
+            return deferred_wake(waiter);
         }
+        return {};
     }
 
     // Before delivering a new value, recognize bounds that have already
     // ended even if their timer or stop callback has not reached the slot.
-    void complete_ended_wait() noexcept {
+    // The caller must release its domain lock before invoking wake().
+    [[nodiscard]] deferred_wake complete_ended_wait() noexcept {
         if (waiter_ != nullptr) {
             if (const auto ended = waiter_->bounds_.ended()) {
-                complete(*ended);
+                return complete_terminal(*ended);
             }
         }
+        return {};
     }
 
 private:
     friend awaiter_type;
 
+    [[nodiscard]] deferred_wake complete_terminal(wait_status status) noexcept {
+        auto* waiter = std::exchange(waiter_, nullptr);
+        if (waiter != nullptr && waiter->complete_terminal_status(status)) {
+            return deferred_wake(waiter);
+        }
+        return {};
+    }
+
     void publish(awaiter_type& waiter) noexcept {
-        waiter_ = &waiter;
+        waiter_ = std::addressof(waiter);
     }
 
     [[nodiscard]] bool holds(const awaiter_type* waiter) const noexcept {
@@ -145,11 +197,11 @@ private:
 //
 // The awaiter is cold until start(): nothing publishes its address before
 // then, so a cold awaiter may move; a started one must stay address-stable.
-template <typename t_type, typename state_type>
-    requires std::is_trivially_move_constructible_v<t_type>
-class worker_single_wait_awaiter final {
+template <worker_wait_token t_type, typename state_type>
+class worker_single_wait_awaiter final : private worker_completion_node {
 public:
     worker_single_wait_awaiter(std::shared_ptr<state_type> state_value, operation_options options) noexcept :
+        worker_completion_node{nullptr, &run_completion},
         state_(std::move(state_value)),
         bounds_(std::move(options)) {
         static_assert(worker_wait_state<state_type, t_type>);
@@ -158,12 +210,14 @@ public:
     worker_single_wait_awaiter(const worker_single_wait_awaiter&) = delete;
     worker_single_wait_awaiter& operator=(const worker_single_wait_awaiter&) = delete;
     worker_single_wait_awaiter(worker_single_wait_awaiter&& other) noexcept :
+        worker_completion_node{nullptr, &run_completion},
         state_(std::move(other.state_)),
         bounds_(std::move(other.bounds_)) {}
     worker_single_wait_awaiter& operator=(worker_single_wait_awaiter&&) = delete;
+    void operator&() const = delete;
 
     ~worker_single_wait_awaiter() {
-        (void)detach_ready_before_suspend();
+        detach_before_suspend();
     }
 
     // The first step of every domain await_ready: a wait starts once, on the
@@ -204,7 +258,7 @@ public:
             return true;
         }
         if (state().wait_slot().occupied()) {
-            throw std::logic_error(occupied_message);
+            throw std::logic_error(occupied_message != nullptr ? occupied_message : "worker wait slot is already occupied");
         }
         state().wait_slot().publish(*this);
         return false;
@@ -214,30 +268,41 @@ public:
     [[nodiscard]] bool suspend(std::coroutine_handle<> continuation) & {
         auto& owner_value = state();
         auto* waiter = this;
+        // Arm the deadline outside the domain lock: the timer only fires on
+        // this worker after suspension. A concurrent complete() between
+        // await_ready and locking below may already detach this waiter.
+        bool armed = false;
+        try {
+            armed = bounds_.arm_deadline<worker_single_wait_awaiter, &worker_single_wait_awaiter::on_end>(*this);
+        } catch (...) {
+            auto lock = owner_value.lock_state();
+            if (owner_value.wait_slot().detach(waiter)) {
+                throw;
+            }
+            // A completion already detached this wait and owns the outcome.
+            return false;
+        }
+        bool cancel_timer = false;
         bool suspended = false;
         {
             auto lock = owner_value.lock_state();
             auto& slot = owner_value.wait_slot();
-            // Arm the deadline before publishing the continuation: the timer only
-            // fires on this worker after suspension, and a stopped timer queue can
-            // still complete the wait synchronously. A published waiter that is no
-            // longer attached has already completed and needs no deadline.
-            if (slot.holds(waiter)) {
-                bool armed = false;
-                try {
-                    armed = bounds_.arm_deadline<worker_single_wait_awaiter, &worker_single_wait_awaiter::on_end>(*this);
-                } catch (...) {
-                    (void)slot.detach(waiter);
-                    throw;
+            if (!armed) {
+                if (slot.detach(waiter)) {
+                    (void)complete_terminal_status(wait_status::worker_stopping);
                 }
-                if (!armed) {
-                    (void)slot.detach(waiter);
-                    (void)complete_status(wait_status::worker_stopping);
-                }
+            } else if (!slot.holds(waiter)) {
+                cancel_timer = true;
             }
             // Completion may arrive from another thread. Publish the
             // continuation under the same lock as the result transition.
             suspended = completion_.suspend(continuation);
+            if (!suspended) {
+                cancel_timer = true;
+            }
+        }
+        if (cancel_timer) {
+            bounds_.cancel_deadline();
         }
         // Registered only once the wait really suspends. A stop requested since
         // await_ready runs the callback inline, which completes the wait as
@@ -248,7 +313,7 @@ public:
         if (suspended && bounds_.token().stoppable()) {
             // Unregistration keeps the waiter and its state alive through the
             // callback. As with close(), do not request stop under the state lock.
-            bounds_.token().register_callback(stop_registration_, [this] {
+            bounds_.token().register_callback(stop_registration_, [this]() noexcept {
                 on_end(wait_status::cancelled);
             });
         }
@@ -264,15 +329,7 @@ public:
     // Detaches cancellation/wait slot before suspend and surfaces any unconsumed
     // pre-suspend outcome so owning awaiters can reclaim its payload or slot.
     [[nodiscard]] std::optional<wait_result<t_type>> detach_ready_before_suspend() & noexcept {
-        stop_registration_.reset();
-        if (!state_) {
-            return std::nullopt;
-        }
-        auto lock = state_->lock_state();
-        if (completion_.unconsumed_after_suspend()) {
-            std::terminate();
-        }
-        (void)state_->wait_slot().detach(this);
+        detach_before_suspend();
         return completion_.take_ready_before_suspend();
     }
     std::optional<wait_result<t_type>> detach_ready_before_suspend() && = delete;
@@ -280,30 +337,63 @@ public:
 private:
     friend class worker_wait_slot<t_type, state_type>;
 
+    // Once the callback and slot are detached, no other thread can access the
+    // pre-suspend result; reclaim it without the state lock.
+    void detach_before_suspend() noexcept {
+        stop_registration_.reset();
+        if (!state_) {
+            return;
+        }
+        auto lock = state_->lock_state();
+        if (completion_.unconsumed_after_suspend()) {
+            std::terminate();
+        }
+        (void)state_->wait_slot().detach(this);
+    }
+
+    static void run_completion(worker_completion_node* node) noexcept {
+        const auto continuation = static_cast<worker_single_wait_awaiter*>(node)->completion_.continuation();
+        continuation.resume();
+    }
+
     [[nodiscard]] bool complete_result(wait_result<t_type>&& result_value) noexcept {
         return completion_.complete(std::move(result_value));
     }
 
-    [[nodiscard]] bool complete_status(wait_status status) noexcept {
+    [[nodiscard]] bool complete_status(wait_status status) {
         return completion_.complete(wait_result<t_type>::from_status(status));
     }
 
-    // Completion has already detached the intrusive waiter before wake() runs.
-    // A failed continuation dispatch is therefore unrecoverable and shares the
-    // same explicit terminate boundary as worker_signal and timer cancellation.
-    // A wake on the worker's own thread posts the resume directly.
+    [[nodiscard]] bool complete_terminal_status(wait_status status) noexcept {
+        try {
+            return complete_status(status);
+        } catch (...) {
+            std::terminate();
+        }
+    }
+
+    // Completion has already detached the intrusive waiter and released the
+    // domain lock before wake() runs. A failed completion dispatch is therefore
+    // unrecoverable and shares the same explicit terminate boundary as
+    // worker_signal and timer cancellation.
     void wake() noexcept {
         bounds_.cancel_deadline();
-        state().worker().defer_resume(completion_.continuation());
+        const auto worker = state().worker();
+        this->next_ = nullptr;
+        worker.enqueue_completion_or_terminate(*this);
     }
 
     void on_end(wait_status status) noexcept {
         auto& owner = state();
-        auto lock = owner.lock_state();
-        auto& slot = owner.wait_slot();
-        if (slot.holds(this)) {
-            slot.complete(status);
+        typename worker_wait_slot<t_type, state_type>::deferred_wake wake_waiter;
+        {
+            auto lock = owner.lock_state();
+            auto& slot = owner.wait_slot();
+            if (slot.holds(this)) {
+                wake_waiter = slot.complete_terminal(status);
+            }
         }
+        wake_waiter.wake();
     }
 
     std::shared_ptr<state_type> state_;
@@ -338,6 +428,12 @@ template <typename state_type, typename... arg_types>
 template <typename waiter_type>
 class intrusive_waiter_fifo final {
 public:
+    intrusive_waiter_fifo() noexcept = default;
+    intrusive_waiter_fifo(const intrusive_waiter_fifo&) = delete;
+    intrusive_waiter_fifo& operator=(const intrusive_waiter_fifo&) = delete;
+    intrusive_waiter_fifo(intrusive_waiter_fifo&&) = delete;
+    intrusive_waiter_fifo& operator=(intrusive_waiter_fifo&&) = delete;
+
     [[nodiscard]] waiter_type* front() const noexcept {
         return head_;
     }

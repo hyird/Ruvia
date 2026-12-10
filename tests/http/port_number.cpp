@@ -317,14 +317,22 @@ concept can_try_from_content_length = requires(value_type value) { ruvia::http_c
 
 static_assert(can_try_from_port_number<std::uint16_t>);
 static_assert(can_try_from_port_number<int>);
+static_assert(noexcept(ruvia::port_number::try_from_value(443)));
+static_assert(!std::is_convertible_v<ruvia::port_number, std::uint16_t>);
+static_assert(!std::is_convertible_v<ruvia::port_number, int>);
 static_assert(!can_construct_port_number<bool>);
 static_assert(!can_try_from_port_number<bool>);
 static_assert(!can_construct_port_number<char>);
 static_assert(!can_try_from_port_number<char>);
+static_assert(!can_construct_port_number<wchar_t>);
 static_assert(!can_try_from_port_number<wchar_t>);
 static_assert(!can_try_from_port_number<char8_t>);
 static_assert(!can_try_from_port_number<char16_t>);
 static_assert(!can_try_from_port_number<char32_t>);
+static_assert(!can_construct_port_number<float>);
+static_assert(!can_try_from_port_number<float>);
+static_assert(!can_construct_port_number<double>);
+static_assert(!can_try_from_port_number<double>);
 
 static_assert(can_try_from_content_length<std::uint64_t>);
 static_assert(can_try_from_content_length<int>);

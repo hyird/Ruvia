@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_REDIS
+
 #include <memory>
 #include <string>
 
@@ -22,25 +24,25 @@ struct redis_session_config final {
 [[nodiscard]] std::shared_ptr<session_store> make_redis_session_store(const redis_executor& redis, std::string key_prefix = "sess:");
 
 // Server-side session middleware backed by the worker's Redis capability
-// (`config.redis_alias_`). Suitable for RUVIA_CONTROLLER_GROUP, route
-// modifiers, application::use<redis_session_middleware>(...), and
-// router::use<redis_session_middleware>(...).
+// (`config.redis_alias_`). Copy-constructible with immutable configuration so
+// it works across RUVIA_CONTROLLER_GROUP, route modifiers, application::use,
+// and router::use without ever leaving a moved-from empty shell.
 class redis_session_middleware final {
 public:
-    redis_session_middleware();
     explicit redis_session_middleware(const redis_session_config& config);
 
-    redis_session_middleware(const redis_session_middleware&) = delete;
+    redis_session_middleware(const redis_session_middleware&) = default;
     redis_session_middleware& operator=(const redis_session_middleware&) = delete;
-    redis_session_middleware(redis_session_middleware&&) = delete;
     redis_session_middleware& operator=(redis_session_middleware&&) = delete;
 
-    task<void> invoke(context& c, next& next);
+    [[nodiscard]] task<void> invoke(context& c, next& next) const;
 
 private:
-    std::string redis_alias_;
-    std::string key_prefix_;
-    session_cookie_policy cookie_policy_;
+    const std::string redis_alias_;
+    const std::string key_prefix_;
+    const session_cookie_policy cookie_policy_;
 };
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_REDIS

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <asio/io_context.hpp>
 
@@ -18,6 +19,7 @@
 namespace ruvia::detail {
 
 class external_context_attachment_service;
+class event_loop_stop_listener;
 struct event_loop_state;
 
 // Retirement gate of one loop: root tasks, stop callbacks, and cleanup each
@@ -189,7 +191,7 @@ private:
 // A caller-owned io_context bound to one loop: its claim, the worker endpoint,
 // and the same worker stop chain that a pool loop's worker_runtime owns.
 struct attached_context final {
-    attached_context(asio::io_context& io_context, std::size_t queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr)> failure);
+    attached_context(asio::io_context& io_context, std::size_t queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr) noexcept> failure);
     ~attached_context();
 
     attached_context(const attached_context&) = delete;
@@ -199,7 +201,7 @@ struct attached_context final {
     std::shared_ptr<worker_dispatcher> dispatcher_;
     worker_ref worker_;
     worker_stop_chain stop_;
-    move_only_function<void(std::exception_ptr)> failure_;
+    move_only_function<void(std::exception_ptr) noexcept> failure_;
 };
 
 // A standalone worker_runtime that exposes its loop through
@@ -219,9 +221,9 @@ using event_loop_blocking_pool = std::variant<blocking_pool*, std::shared_ptr<bl
 struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
     using context_ownership_type = std::variant<worker_runtime, attached_context, borrowed_runtime>;
 
-    event_loop_state(std::size_t queue_capacity, event_loop_blocking_pool pool);
+    event_loop_state(std::size_t queue_capacity, worker_io_policy io_policy, event_loop_blocking_pool pool);
     explicit event_loop_state(worker_runtime& runtime);
-    event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr)> failure);
+    event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr) noexcept> failure);
 
     [[nodiscard]] worker_runtime& owned_runtime() noexcept {
         return *std::get_if<worker_runtime>(&context_ownership_);
@@ -251,6 +253,7 @@ struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
     // Asio service shutdown of an attached context: retires the worker before
     // the context destroys its scheduler.
     void shutdown_external_context() noexcept;
+    void track_stop_listener(const std::shared_ptr<event_loop_stop_listener>& listener);
 
     // First member: unlinks from the worker registry after every other member is gone.
     worker_shutdown_registration shutdown_registration_;
@@ -271,6 +274,10 @@ struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
 private:
     void schedule_finalize_when_idle() noexcept;
     void defer_finalize_stop(std::shared_ptr<event_loop_state> self) noexcept;
+    void cancel_unstarted_stop_listeners() noexcept;
+
+    std::mutex stop_listeners_mutex_;
+    std::vector<std::weak_ptr<event_loop_stop_listener>> stop_listeners_;
 };
 
 }  // namespace ruvia::detail

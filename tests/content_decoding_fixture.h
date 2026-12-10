@@ -125,7 +125,7 @@ inline transfer_decode_observation append_transfer_decoded(http_transfer_coding_
         const auto result_value = decoder.decode(input, window);
         input.remove_prefix((std::min)(input.size(), result_value.consumed_bytes()));
         if (const auto* decoded = result_value.get_if<ruvia::decode_output>()) {
-            output.append(decoded->bytes());
+            output.append(decoded->text());
             continue;
         }
         if (const auto* failure = result_value.get_if<ruvia::http_transfer_coding_decode_failure>()) {
@@ -246,10 +246,10 @@ struct http1_request_message final {
     std::optional<http1_chunk_decode_error> chunk_error_{};
 
     [[nodiscard]] bool head_ready() const noexcept {
-        return state_.state() == ruvia::decoder_state::finished;
+        return state_.state() == ruvia::codec_state::finished;
     }
     [[nodiscard]] bool need_head() const noexcept {
-        return state_.state() == ruvia::decoder_state::active;
+        return state_.state() == ruvia::codec_state::active;
     }
     [[nodiscard]] bool complete() const noexcept {
         return message_bytes_.has_value();
@@ -290,7 +290,7 @@ struct http1_request_message final {
     for (;;) {
         const auto result_value = decoder.decode(buffer.substr(consumed));
         if (const auto* chunk = result_value.get_if<ruvia::decode_output>()) {
-            message.body_.append(chunk->bytes());
+            message.body_.append(chunk->text());
             consumed += result_value.consumed_bytes();
             continue;
         }

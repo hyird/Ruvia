@@ -109,21 +109,17 @@ void detail::router::set_global_middlewares(std::span<const controller_middlewar
     global_middleware_descriptors_.assign(descriptors.begin(), descriptors.end());
 }
 
-std::size_t detail::router::append_route_middlewares(route_endpoint& endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
+std::size_t detail::router::append_route_middlewares(route_endpoint&, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
     const auto offset = route_middleware_descriptors_.size();
     std::size_t body_limit = 0;
     for (const auto middlewares : {controller_middlewares, route_middlewares}) {
         for (const auto& descriptor : middlewares) {
             // Body policies take effect before any request middleware runs.
             const auto declared_limit = descriptor.request_body_limit();
-            const bool stream_body = descriptor.stream_request_body();
             if (declared_limit != 0 && (body_limit == 0 || declared_limit < body_limit)) {
                 body_limit = declared_limit;
             }
-            if (stream_body) {
-                endpoint.select_streamed_request_body();
-            }
-            if (declared_limit != 0 || stream_body) {
+            if (declared_limit != 0) {
                 continue;
             }
             const auto* const key = descriptor.validated_model_type_key();

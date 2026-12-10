@@ -49,6 +49,7 @@ struct sleeping_stream_observation final {
     std::atomic<bool> head_trailer_sleep_stopped_{};
     std::atomic<bool> head_trailer_aborted_{};
     std::atomic<bool> head_trailer_done_{};
+    std::atomic<int> late_upload_result_{};
 };
 
 const auto sleeping_stream_observed = std::make_shared<sleeping_stream_observation>();
@@ -62,14 +63,15 @@ const auto sleeping_stream_observed = std::make_shared<sleeping_stream_observati
 class sleeping_stream_routes final {
     RUVIA_ROUTES_BEGIN(sleeping_stream_routes)
     RUVIA_GET("/http2-sleeping-stream", sleeping);
-    RUVIA_POST("/http2-count-upload", count_upload, ruvia::stream_body);
+    RUVIA_POST("/http2-count-upload", count_upload);
+    RUVIA_POST("/http2-late-upload", late_upload);
     RUVIA_GET("/http2-quiet-sse", quiet_sse);
     RUVIA_POST("/http2-post-sse", post_sse);
     RUVIA_GET("/http2-paced-sse", paced_sse);
     RUVIA_GET("/http2-head-loop-sse", head_loop_sse);
     RUVIA_POST("/http2-bounded-buffered", bounded_buffered, ruvia::body_limit<16>);
-    RUVIA_POST("/http2-bounded-stream", count_upload, ruvia::stream_body, ruvia::body_limit<16>);
-    RUVIA_POST("/http2-bounded-delayed-stream", bounded_delayed_stream, ruvia::stream_body, ruvia::body_limit<16>);
+    RUVIA_POST("/http2-bounded-stream", count_upload, ruvia::body_limit<16>);
+    RUVIA_POST("/http2-bounded-delayed-stream", bounded_delayed_stream, ruvia::body_limit<16>);
     RUVIA_GET("/http2-head-trailer-write", head_trailer_write);
     RUVIA_GET("/http2-head-trailer-only", head_trailer_only);
     RUVIA_ROUTES_END
@@ -133,21 +135,32 @@ class sleeping_stream_routes final {
     }
 
     ruvia::task<ruvia::http_response> bounded_buffered(ruvia::context& context_value) {
-        co_return context_value.text(co_await context_value.request().body_text());
+        co_return context_value.text(co_await context_value.read_body_text());
     }
 
     ruvia::task<ruvia::http_response> bounded_delayed_stream(ruvia::context& context_value) {
         (void)co_await ruvia::sleep_for(context_value.worker(), std::chrono::milliseconds(40));
         if (context_value.request().query("read").has_value()) {
-            static_cast<void>(co_await context_value.request_body().read());
+            static_cast<void>(co_await context_value.body_stream().read());
         }
         co_return context_value.text("accepted");
+    }
+
+    ruvia::task<void> late_upload(ruvia::context& context_value) {
+        auto& reader = context_value.body_stream();
+        auto& writer = context_value.stream_text();
+        co_await writer.finish();
+        std::string body;
+        while (auto chunk = co_await reader.read()) {
+            body.append(ruvia::as_chars(*chunk));
+        }
+        context_value.worker_state<std::shared_ptr<sleeping_stream_observation>>()->late_upload_result_ = body == "late upload" ? 1 : -1;
     }
 
     // Streams the request body and answers with the byte count.
     // A buffered POST body is readable before the SSE response starts.
     ruvia::task<void> post_sse(ruvia::context& context_value) {
-        const auto received = co_await context_value.request().body_text();
+        const auto received = co_await context_value.read_body_text();
         auto writer = context_value.stream_sse();
         if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
             co_return;
@@ -168,7 +181,7 @@ class sleeping_stream_routes final {
 
     ruvia::task<ruvia::http_response> count_upload(ruvia::context& context_value) {
         std::size_t bytes_value = 0;
-        auto& reader_value = context_value.request_body();
+        auto& reader_value = context_value.body_stream();
         while (auto chunk = co_await reader_value.read()) {
             bytes_value += chunk->size();
         }
@@ -196,7 +209,7 @@ class sleeping_stream_routes final {
             co_return;
         }
         try {
-            observed.sse_wait_cancelled_ = co_await ruvia::sleep_for(context_value.worker(), std::chrono::seconds(30), stop) == ruvia::sleep_status::stop_requested;
+            observed.sse_wait_cancelled_ = co_await ruvia::sleep_for(context_value.worker(), std::chrono::seconds(30), stop) == ruvia::sleep_status::cancelled;
         } catch (...) {
             observed.sse_wait_failed_ = true;
             throw;
@@ -487,6 +500,46 @@ TEST(Ruvia, http2_streaming_upload_received_in_one_read_is_dispatched) {
     server.finish();
 }
 
+TEST(Ruvia, http2_streaming_handler_reads_upload_after_response_end_stream) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::test::http_server_fixture server;
+    sleeping_stream_observed->late_upload_result_ = 0;
+    asio::ip::tcp::socket client(io);
+    client.connect(server.endpoint());
+    std::string wire(ruvia::http2_client_preface);
+    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
+    std::string block;
+    ruvia::hpack_encoder::encode_header(block, ":method", "POST");
+    ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
+    ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
+    ruvia::hpack_encoder::encode_header(block, ":path", "/http2-late-upload");
+    append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
+    asio::write(client, asio::buffer(wire));
+
+    client.non_blocking(true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (;;) {
+        const auto frame = http2_streaming_test::read_frame(client, deadline);
+        ASSERT_NE(frame.header_.type_, static_cast<std::uint8_t>(ruvia::http2_frame_type::goaway));
+        if (frame.header_.stream_id_ == 1) {
+            ASSERT_NE(frame.header_.type_, static_cast<std::uint8_t>(ruvia::http2_frame_type::rst_stream));
+            if ((frame.header_.flags_ & 0x1) != 0) {
+                break;
+            }
+        }
+    }
+    wire.clear();
+    append_frame(wire, ruvia::http2_frame_type::data, 0, 1, "late ");
+    append_frame(wire, ruvia::http2_frame_type::data, 0x1, 1, "upload");
+    asio::write(client, asio::buffer(wire));
+    while (sleeping_stream_observed->late_upload_result_ == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(sleeping_stream_observed->late_upload_result_.load(), 1);
+    client.close();
+    server.finish();
+}
+
 // RFC 9110 §10.1.1 on HTTP/2 follows the HTTP/1 policy: 100 Continue is sent
 // when the server starts consuming the content (a streaming handler's first
 // body read), and a request whose final status is known from the head alone
@@ -707,7 +760,7 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
             }
         }
         EXPECT_EQ(response_heads, 1U);
-        const auto error = ruvia::json_object::parse(body).take_value();
+        const auto error = ruvia::json_object::parse(body).value();
         const auto status = error.get<std::uint32_t>("status").take_value();
         const auto code = error.get<ruvia::string>("code").take_value();
         EXPECT_TRUE(status && *status == 413);
@@ -730,7 +783,7 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
     }
 
     // 2. Unannounced (no Content-Length) DATA exceeding route body_limit<16> on both
-    //    buffered and stream_body routes must answer 413 rather than RST_STREAM(CANCEL).
+    //    buffered-read and streaming-read routes must answer 413 rather than RST_STREAM(CANCEL).
     for (const std::string_view path : {"/http2-bounded-buffered", "/http2-bounded-stream"}) {
         ruvia::hpack_decoder decoder;
         asio::ip::tcp::socket client(io);
@@ -749,7 +802,7 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
         client.close();
     }
 
-    // 3. Post-dispatch oversized DATA while stream_body handler is awaiting another
+    // 3. Post-dispatch oversized DATA while a streaming-read handler is awaiting another
     //    async operation:
     //    - when the handler returns 200 without reading the body, the server still
     //      answers 413 instead of committing 200;
@@ -836,7 +889,7 @@ TEST(Ruvia, http2_head_stream_with_trailers_strips_trailer_header_and_stops_eof_
 
 namespace http2_push_tests {
 ruvia::task<std::string> collect_text(ruvia::http_client_response& response) {
-    const auto bytes_value = co_await response.collect_body();
+    const auto bytes_value = (co_await response.bytes()).value();
     const auto view = bytes_value.bytes();
     co_return std::string(reinterpret_cast<const char*>(view.data()), view.size());
 }
@@ -928,7 +981,7 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_cold_reads
             std::exception_ptr failure;
             try {
                 for (unsigned repeat = 0; repeat != 128; ++repeat) {
-                    auto parent_value = co_await client_origin.get("/parent").send();
+                    auto parent_value = (co_await client_origin.get("/parent").send()).value();
                     EXPECT_TRUE((co_await collect_text(parent_value)) == "parent");
                     auto push = client_origin.next_push();
                     EXPECT_TRUE(push.has_value());
@@ -949,7 +1002,7 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_cold_reads
                     }
                     EXPECT_TRUE(busy);
                     auto moved = std::move(*push);
-                    auto response = co_await std::move(pending);
+                    auto response = (co_await std::move(pending)).value();
                     EXPECT_TRUE(response.status() == ruvia::http_status::ok);
                     EXPECT_TRUE(response.header("x-asset") == "metadata");
                     EXPECT_TRUE((co_await collect_text(response)) == "pushed-body");
@@ -961,32 +1014,36 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_cold_reads
                     EXPECT_TRUE(retained->request().target_ == "/asset");
                     EXPECT_TRUE(retained_response->header("x-asset") == "metadata");
                 }
-                auto parent_value = co_await client_origin.get("/large").send();
+                auto parent_value = (co_await client_origin.get("/large").send()).value();
                 EXPECT_TRUE((co_await collect_text(parent_value)) == "parent");
                 auto pushed = client_origin.next_push();
                 EXPECT_TRUE(pushed.has_value());
                 if (!pushed) {
                     throw std::runtime_error("missing large push");
                 }
-                auto response = co_await pushed->response();
+                auto response = (co_await pushed->response()).value();
                 std::size_t bytes_value = 0;
-                while (auto chunk = co_await response.body().read_text()) {
+                while (true) {
+                    auto chunk = (co_await response.body().read_text()).value();
+                    if (!chunk.has_value()) {
+                        break;
+                    }
                     EXPECT_TRUE(chunk->find_first_not_of('p') == std::string_view::npos);
                     bytes_value += chunk->size();
                 }
                 EXPECT_EQ(bytes_value, std::size_t{80 * 16384});
                 EXPECT_EQ(observed->streamed_.load(), 1U);
-                auto cancelled_parent = co_await client_origin.get("/large").send();
+                auto cancelled_parent = (co_await client_origin.get("/large").send()).value();
                 EXPECT_TRUE((co_await collect_text(cancelled_parent)) == "parent");
                 auto cancelled_push = client_origin.next_push();
                 EXPECT_TRUE(cancelled_push.has_value());
                 cancelled_push.reset();
-                auto after_cancel = co_await client_origin.get("/parent").send();
+                auto after_cancel = (co_await client_origin.get("/parent").send()).value();
                 EXPECT_TRUE((co_await collect_text(after_cancel)) == "parent");
                 auto after_push = client_origin.next_push();
                 EXPECT_TRUE(after_push.has_value());
                 if (after_push) {
-                    auto after_response = co_await after_push->response();
+                    auto after_response = (co_await after_push->response()).value();
                     EXPECT_TRUE((co_await collect_text(after_response)) == "pushed-body");
                 }
                 EXPECT_EQ(client_origin.stats().received_pushes_, std::size_t{131});
@@ -1023,12 +1080,12 @@ TEST(Ruvia, http2_push_queue_overflow_and_disabled_permission_keep_parent_respon
             auto client_origin = client.ref();
             std::exception_ptr failure;
             try {
-                auto parent_value = co_await client_origin.get("/two").send();
+                auto parent_value = (co_await client_origin.get("/two").send()).value();
                 EXPECT_TRUE((co_await collect_text(parent_value)) == "parent");
                 auto push = client_origin.next_push();
                 EXPECT_TRUE(push.has_value() == enabled);
                 if (push) {
-                    auto response = co_await push->response();
+                    auto response = (co_await push->response()).value();
                     EXPECT_TRUE((co_await collect_text(response)) == "pushed-body");
                 }
                 EXPECT_EQ(client_origin.stats().received_pushes_, enabled ? std::size_t{1} : std::size_t{0});
@@ -1063,17 +1120,16 @@ TEST(Ruvia, http2_push_response_wait_honours_its_operation) {
         auto client_origin = client.ref();
         std::exception_ptr failure;
         try {
-            auto parent_value = co_await client_origin.get("/delayed-parent").send();
+            auto parent_value = (co_await client_origin.get("/delayed-parent").send()).value();
             EXPECT_TRUE((co_await collect_text(parent_value)) == "parent");
             auto push = client_origin.next_push();
             EXPECT_TRUE(push.has_value());
             if (push) {
                 EXPECT_THROW((void)push->response({.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
-                const auto failure_of = [](ruvia::task<ruvia::http_client_response> wait) -> ruvia::task<std::optional<std::error_code>> {
-                    try {
-                        (void)co_await std::move(wait);
-                    } catch (const ruvia::http_client_error& error) {
-                        co_return error.code();
+                const auto failure_of = [](ruvia::task<tl::expected<ruvia::http_client_response, ruvia::http_client_failure>> wait) -> ruvia::task<std::optional<std::error_code>> {
+                    auto result = co_await std::move(wait);
+                    if (!result.has_value()) {
+                        co_return result.error().code();
                     }
                     co_return std::nullopt;
                 };
@@ -1081,7 +1137,7 @@ TEST(Ruvia, http2_push_response_wait_honours_its_operation) {
                 ruvia::stop_source stop;
                 stop.request_stop();
                 EXPECT_TRUE((co_await failure_of(push->response({.stop_token_ = stop.token()}))) == std::make_error_code(std::errc::operation_canceled));
-                auto response = co_await push->response();
+                auto response = (co_await push->response()).value();
                 EXPECT_TRUE((co_await collect_text(response)) == "late-asset");
             }
             EXPECT_EQ(observed->promised_.load(), 1U);

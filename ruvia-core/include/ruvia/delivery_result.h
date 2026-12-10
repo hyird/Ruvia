@@ -19,20 +19,30 @@ namespace ruvia {
 
 // The outcome of a bounded delivery: post, send, complete, or start.
 // The category is fixed at construction. A rejection owns the unconsumed
-// payload; when accepted_type is not void, acceptance owns that value (the
-// started operation). take_rejected() and take_value() both consume their
-// payload. Only the delivering primitive produces results, so an accepted
-// result always reflects a real admission.
+// payload when t_type is not void; when accepted_type is not void, acceptance
+// owns that value (the started operation). take_rejected(), take_value(), and
+// move construction all consume the source payload and reset storage to the
+// empty state, leaving rejected() == nullptr, has_value() == false, and making
+// subsequent takes throw std::logic_error. Only the delivering primitive
+// produces results, so an accepted result always reflects a real admission.
 template <typename t_type, typename status_type, status_type accepted_status, typename accepted_type = void>
 class delivery_result final {
+    using rejected_storage_type = std::conditional_t<std::is_void_v<t_type>, std::monostate, t_type>;
     using accepted_storage_type = std::conditional_t<std::is_void_v<accepted_type>, std::monostate, accepted_type>;
-    // Index 0: empty / consumed; index 1: rejected payload; index 2: accepted value (non-void only).
-    using storage_type = std::conditional_t<std::is_void_v<accepted_type>, std::variant<std::monostate, t_type>, std::variant<std::monostate, t_type, accepted_type>>;
+    // Index 0: empty / consumed; index 1: rejected payload (non-void t_type); index 2: accepted value (non-void accepted_type).
+    using storage_type = std::conditional_t<
+        std::is_void_v<accepted_type>,
+        std::conditional_t<std::is_void_v<t_type>, std::variant<std::monostate>, std::variant<std::monostate, t_type>>,
+        std::variant<std::monostate, rejected_storage_type, accepted_type>>;
 
 public:
     delivery_result(const delivery_result&) = delete;
     delivery_result& operator=(const delivery_result&) = delete;
-    delivery_result(delivery_result&&) noexcept(std::is_nothrow_move_constructible_v<storage_type>) = default;
+    delivery_result(delivery_result&& other) noexcept(std::is_nothrow_move_constructible_v<storage_type>) :
+        status_(other.status_),
+        storage_(std::move(other.storage_)) {
+        other.storage_.template emplace<0>();
+    }
     delivery_result& operator=(delivery_result&&) = delete;
 
     [[nodiscard]] status_type status() const noexcept {
@@ -45,6 +55,12 @@ public:
 
     [[nodiscard]] bool ok() const noexcept {
         return accepted();
+    }
+
+    template <typename self_type = accepted_type>
+        requires(std::same_as<self_type, accepted_type> && !std::is_void_v<self_type>)
+    [[nodiscard]] bool has_value() const noexcept {
+        return status_ == accepted_status && storage_.index() == 2;
     }
 
     template <typename self_type = accepted_type>
@@ -64,27 +80,33 @@ public:
         return std::move(accepted_value);
     }
 
-    [[nodiscard]] const t_type* rejected() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<1>(&storage_);
+    [[nodiscard]] const rejected_storage_type* rejected() const& noexcept RUVIA_LIFETIMEBOUND
+        requires(!std::is_void_v<t_type>)
+    {
+        return status_ == accepted_status ? nullptr : std::get_if<1>(&storage_);
     }
 
-    const t_type* rejected() const&& = delete;
+    const rejected_storage_type* rejected() const&&
+        requires(!std::is_void_v<t_type>)
+    = delete;
 
     // A failed extraction retains the payload, in the state its move left it.
     // Only successful return-value construction consumes the rejected value.
-    [[nodiscard]] t_type take_rejected() && {
+    [[nodiscard]] rejected_storage_type take_rejected() &&
+        requires(!std::is_void_v<t_type>)
+    {
         auto* const rejected_value = std::get_if<1>(&storage_);
         if (status_ == accepted_status || rejected_value == nullptr) {
             throw std::logic_error("delivery result has no rejected value");
         }
-        const consume_on_return<t_type> consumed{storage_};
+        const consume_on_return<rejected_storage_type> consumed{storage_};
         return std::move(*rejected_value);
     }
 
-    friend bool operator==(const delivery_result& outcome, status_type status) noexcept {
+    [[nodiscard]] friend bool operator==(const delivery_result& outcome, status_type status) noexcept {
         return outcome.status_ == status;
     }
-    friend bool operator==(status_type status, const delivery_result& outcome) noexcept {
+    [[nodiscard]] friend bool operator==(status_type status, const delivery_result& outcome) noexcept {
         return outcome == status;
     }
 
@@ -102,8 +124,8 @@ private:
         storage_(std::in_place_index<2>, std::move(accepted_value)) {}
 
     template <typename rejected_value_type>
-        requires std::constructible_from<t_type, rejected_value_type&&>
-    delivery_result(status_type status, rejected_value_type&& rejected) noexcept(std::is_nothrow_constructible_v<t_type, rejected_value_type&&>) :
+        requires(!std::is_void_v<t_type> && std::constructible_from<rejected_storage_type, rejected_value_type&&>)
+    delivery_result(status_type status, rejected_value_type&& rejected) noexcept(std::is_nothrow_constructible_v<rejected_storage_type, rejected_value_type&&>) :
         status_(status),
         storage_(std::in_place_index<1>, std::forward<rejected_value_type>(rejected)) {}
 
@@ -161,6 +183,23 @@ namespace detail {
 // The producer side of delivery_result, reserved to the delivering
 // primitives so callers cannot fabricate an accepted outcome.
 struct delivery_access final {
+private:
+    template <typename result_type>
+    struct accepted_status_traits;
+
+    template <typename t_type, typename status_type, status_type accepted_status, typename accepted_type>
+    struct accepted_status_traits<delivery_result<t_type, status_type, accepted_status, accepted_type>> final {
+        static constexpr status_type value = accepted_status;
+        using payload_value_type = t_type;
+        using accepted_value_type = accepted_type;
+    };
+
+    template <typename result_type>
+    [[nodiscard]] static constexpr auto accepted_status_of() noexcept {
+        return accepted_status_traits<result_type>::value;
+    }
+
+public:
     template <typename result_type>
     [[nodiscard]] static result_type accept() noexcept {
         return result_type(accepted_status_of<result_type>());
@@ -171,27 +210,21 @@ struct delivery_access final {
         return result_type(accepted_status_of<result_type>(), std::in_place, std::forward<accepted_value_type>(accepted_value));
     }
 
+    template <typename result_type, typename status_type>
+        requires std::is_void_v<typename accepted_status_traits<result_type>::payload_value_type>
+    [[nodiscard]] static result_type reject(status_type status) {
+        if (status == accepted_status_of<result_type>()) {
+            throw std::invalid_argument("rejected delivery result requires a rejection status");
+        }
+        return result_type(status);
+    }
+
     template <typename result_type, typename status_type, typename rejected_type>
     [[nodiscard]] static result_type reject(status_type status, rejected_type&& value) {
         if (status == accepted_status_of<result_type>()) {
             throw std::invalid_argument("rejected delivery result requires a rejection status");
         }
         return result_type(status, std::forward<rejected_type>(value));
-    }
-
-private:
-    template <typename result_type>
-    struct accepted_status_traits;
-
-    template <typename t_type, typename status_type, status_type accepted_status, typename accepted_type>
-    struct accepted_status_traits<delivery_result<t_type, status_type, accepted_status, accepted_type>> final {
-        static constexpr status_type value = accepted_status;
-        using accepted_value_type = accepted_type;
-    };
-
-    template <typename result_type>
-    [[nodiscard]] static constexpr auto accepted_status_of() noexcept {
-        return accepted_status_traits<result_type>::value;
     }
 };
 

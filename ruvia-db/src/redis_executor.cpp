@@ -67,7 +67,7 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     const operation_deadline deadline(options.timeout_);
     {
         auto reply = co_await pool.execute_wire(borrowed_text(call.evalsha_wire_), deadline, options.stop_token_);
-        if (reply.kind() != redis_value::kind_type::error || (reply.error() != "NOSCRIPT" && !reply.error().starts_with("NOSCRIPT "))) {
+        if (!reply.is_error() || (reply.error() != "NOSCRIPT" && !reply.error().starts_with("NOSCRIPT "))) {
             co_return reply;
         }
         // The error is consumed by this decision; release its storage before
@@ -92,10 +92,10 @@ task<std::vector<redis_value>> execute_redis_transaction(request_io_metrics* io_
         throw_if_redis_transaction_reply_error(replies[i], i);
     }
     auto& exec_reply = replies.back();
-    if (exec_reply.kind() != redis_value::kind_type::array) {
+    if (!exec_reply.is_array()) {
         throw redis_error(backend_error_code::command_failed, "unexpected redis transaction reply");
     }
-    co_return std::move(redis_types_access::elements(exec_reply));
+    co_return std::move(exec_reply).take_array();
 }
 
 [[nodiscard]] bool is_redis_token(std::string_view value, std::string_view token) {
@@ -244,13 +244,66 @@ enum class redis_command_admission : std::uint8_t { ordinary,
     return blocking ? blocking_pool : ordinary;
 }
 
+}  // namespace
+
 void require_bounded_redis_wait(const operation_options& options, const char* message) {
     if (!options.stop_token_.stoppable() && !options.timeout_.has_value()) {
         throw std::invalid_argument(message);
     }
 }
 
-}  // namespace
+redis_pooled_admission_kind classify_redis_pooled_command(std::span<const std::string_view> args) {
+    return admit_redis_pooled_command(args, redis_command_context::standalone) == redis_command_admission::blocking_pool
+        ? redis_pooled_admission_kind::blocking_pool
+        : redis_pooled_admission_kind::ordinary;
+}
+
+void validate_redis_watched_command(std::span<const std::string_view> args) {
+    (void)admit_redis_pooled_command(args, redis_command_context::transaction);
+}
+
+redis_owned_command make_redis_watch_command(std::span<const std::string_view> keys) {
+    if (keys.empty()) {
+        throw std::invalid_argument("redis watched transaction requires at least one key");
+    }
+    return make_owned_redis_command("WATCH", keys);
+}
+
+redis_owned_command make_redis_watch_command(std::span<const std::string> keys) {
+    if (keys.empty()) {
+        throw std::invalid_argument("redis watched transaction requires at least one key");
+    }
+    return encode_redis_command([&](const auto& emit) {
+        emit("WATCH");
+        for (const auto& key : keys) {
+            emit(std::string_view(key));
+        }
+    });
+}
+
+task<void> run_redis_direct_pool_command(
+    redis_pool& pool,
+    redis_owned_command command,
+    redis_direct_sink& sink,
+    operation_options options,
+    stop_token request_stop,
+    request_io_metrics* io_metrics) {
+    return start_linked_operation(options, request_stop, [pool = &pool, command = std::move(command), sink = &sink, io_metrics](const operation_options& linked) mutable {
+        return pool->execute_direct(std::move(command), *sink, linked, io_metrics);
+    });
+}
+
+task<bool> execute_pool_watched_transaction(
+    redis_pool& pool,
+    redis_owned_command watch_command,
+    function_ref<task<void>(redis_watched_transaction&)> callback,
+    operation_options options,
+    stop_token request_stop,
+    request_io_metrics* io_metrics) {
+    return start_linked_operation(options, request_stop, [pool = &pool, watch_command = std::move(watch_command), callback, io_metrics](const operation_options& linked) mutable {
+        return pool->execute_watched_transaction(std::move(watch_command), callback, linked, io_metrics);
+    });
+}
 
 }  // namespace ruvia::detail
 
@@ -277,19 +330,24 @@ std::shared_ptr<const redis_script::storage_type> redis_script::own(std::string 
     return std::make_shared<const storage_type>(std::move(body));
 }
 
-std::string_view redis_script::body() const& noexcept {
+std::string_view redis_script::body() const& {
+    if (!storage_) {
+        throw std::logic_error("redis script has been moved from");
+    }
     return storage_->body_;
 }
 
-std::string_view redis_script::sha1() const& noexcept {
+std::string_view redis_script::sha1() const& {
+    if (!storage_) {
+        throw std::logic_error("redis script has been moved from");
+    }
     return {storage_->sha1_.data(), storage_->sha1_.size()};
 }
 
 namespace {
 
-template <typename duration_type>
-void require_positive_redis_ttl(duration_type ttl, const char* message) {
-    if (ttl.count() <= 0) {
+void require_positive_redis_ttl(timeout_duration ttl, const char* message) {
+    if (ttl.value().count() <= 0) {
         throw std::invalid_argument(message);
     }
 }
@@ -398,7 +456,7 @@ void redis_executor::expire_capability() noexcept {
     request_stop_ = {};
 }
 
-task<redis_value> redis_executor::command(std::span<const std::string_view> args) const {
+task<redis_value> redis_executor::command_raw(std::span<const std::string_view> args) const {
     registration_.require_active();
     const auto admission = detail::admit_redis_pooled_command(args, detail::redis_command_context::standalone);
     if (admission == detail::redis_command_admission::blocking_pool) {
@@ -427,6 +485,9 @@ task<redis_value> redis_executor::execute_script(redis_script script, detail::re
 
 task<redis_value> redis_executor::eval_script(const redis_script& script, std::span<const std::string_view> keys, std::span<const std::string_view> args) const {
     registration_.require_active();
+    if (script.empty()) {
+        throw std::logic_error("redis script has been moved from");
+    }
     return registration_.attach(execute_script(script, detail::make_redis_encoded_script_call(script.sha1(), keys, args)));
 }
 
@@ -484,7 +545,7 @@ redis_pipeline redis_executor::pipeline() const {
     return redis_pipeline(pool(), operation_options_, request_stop_, registration_.scope(), io_metrics_);
 }
 
-redis_transaction redis_executor::transaction() const {
+redis_transaction redis_executor::multi() const {
     registration_.require_active();
     return redis_transaction(pool(), operation_options_, request_stop_, registration_.scope(), io_metrics_);
 }
@@ -597,6 +658,13 @@ template <typename surface_type>
 auto redis_command_set<surface_type>::raw(command_surface& self, detail::redis_owned_command&& command) -> reply<redis_value> {
     if constexpr (std::same_as<surface_type, redis_executor>) {
         return self.registration_.attach(self.command_owned(std::move(command)));
+    } else if constexpr (std::same_as<surface_type, redis_watched_transaction>) {
+        auto& session = self.require_session();
+        return detail::watched_session_scope(session).attach(detail::run_redis_watched_session_raw(session, std::move(command)));
+    } else if constexpr (std::same_as<surface_type, redis_transaction_queue>) {
+        return self.template issue<redis_value>(std::move(command), +[](redis_value&& value) {
+            return std::move(value);
+        });
     } else {
         self.require_ready();
         return self.append_owned(std::move(command), {.result_type_key_ = type_key<redis_value>()});
@@ -734,15 +802,15 @@ auto redis_command_set<surface_type>::rename_nx_command(command_surface& self, s
 }
 
 template <typename surface_type>
-auto redis_command_set<surface_type>::expire_command(command_surface& self, std::string_view key, std::chrono::seconds ttl) -> reply<bool> {
+auto redis_command_set<surface_type>::expire_command(command_surface& self, std::string_view key, timeout_duration ttl) -> reply<bool> {
     require_positive_redis_ttl(ttl, "redis expire TTL must be greater than zero");
-    return typed<bool>(self, detail::make_redis_integer_command("EXPIRE", key, ttl.count()), detail::decode_redis_integer_bool);
+    return typed<bool>(self, detail::make_redis_integer_command("EXPIRE", key, saturating_duration_cast<std::chrono::seconds>(ttl.value()).count()), detail::decode_redis_integer_bool);
 }
 
 template <typename surface_type>
-auto redis_command_set<surface_type>::pexpire_command(command_surface& self, std::string_view key, std::chrono::milliseconds ttl) -> reply<bool> {
+auto redis_command_set<surface_type>::pexpire_command(command_surface& self, std::string_view key, timeout_duration ttl) -> reply<bool> {
     require_positive_redis_ttl(ttl, "redis pexpire TTL must be greater than zero");
-    return typed<bool>(self, detail::make_redis_integer_command("PEXPIRE", key, ttl.count()), detail::decode_redis_integer_bool);
+    return typed<bool>(self, detail::make_redis_integer_command("PEXPIRE", key, ceil_milliseconds(ttl.value()).count()), detail::decode_redis_integer_bool);
 }
 
 template <typename surface_type>
@@ -1027,6 +1095,28 @@ auto redis_command_set<surface_type>::publish_command(command_surface& self, std
 template class redis_command_set<redis_executor>;
 template class redis_command_set<redis_pipeline>;
 template class redis_command_set<redis_transaction>;
+template class redis_command_set<redis_watched_transaction>;
+template class redis_command_set<redis_transaction_queue>;
+
+void redis_transaction_queue::require_ready() const {
+    if (!active_) {
+        throw std::logic_error("redis watched transaction is no longer active");
+    }
+}
+
+redis_transaction_queue& redis_transaction_queue::command(std::span<const std::string_view> args) & {
+    require_ready();
+    (void)detail::admit_redis_pooled_command(args, detail::redis_command_context::transaction);
+    commands_.push_back(detail::make_owned_redis_command(args));
+    return *this;
+}
+
+detail::redis_watched_session& redis_watched_transaction::require_session() const {
+    if (session_ == nullptr) {
+        throw std::logic_error("redis watched transaction is no longer active");
+    }
+    return *session_;
+}
 
 }  // namespace ruvia
 
@@ -1065,6 +1155,14 @@ redis_owned_command make_owned_redis_command(std::span<const std::string_view> a
     return encode_redis_command([&](auto&& emit) {
         for (const auto arg : args) {
             emit(arg);
+        }
+    });
+}
+
+redis_owned_command make_owned_redis_command(std::span<const std::string> args) {
+    return encode_redis_command([&](auto&& emit) {
+        for (const auto& arg : args) {
+            emit(std::string_view(arg));
         }
     });
 }
@@ -1142,15 +1240,15 @@ redis_owned_command redis_set_args(std::string_view key, std::string_view value,
         }
     }
     const bool returns_previous = redis_set_returns_previous(options.previous_value_);
-    const auto* duration = options.expiration_ ? options.expiration_->duration() : nullptr;
+    const auto duration = options.expiration_ ? options.expiration_->duration() : std::nullopt;
     const bool keeps_existing = options.expiration_ && options.expiration_->keeps_existing();
     std::array<char, max_decimal_size> duration_scratch{};
-    const std::string_view duration_text = duration != nullptr ? format_decimal(duration_scratch, static_cast<std::int64_t>(duration->count())) : std::string_view();
+    const std::string_view duration_text = duration.has_value() ? format_decimal(duration_scratch, static_cast<std::int64_t>(duration->count())) : std::string_view();
     return encode_redis_command([&](const auto& emit) {
         emit("SET");
         emit(key);
         emit(value);
-        if (duration != nullptr) {
+        if (duration.has_value()) {
             emit("PX");
             emit(duration_text);
         }

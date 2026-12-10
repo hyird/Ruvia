@@ -174,12 +174,12 @@ TEST(Ruvia, http1_request_trailer_declaration_metadata_preserves_body_and_pipeli
 }
 
 TEST(Ruvia, http1_public_request_connection_plan_only_tightens_reuse) {
-    const auto http10 = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http10, false, true);
+    const auto http10 = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http10, {.close_ = false, .keep_alive_ = true});
     EXPECT_EQ(http10.protocol_version(), http_protocol_version::http10);
     EXPECT_EQ(http10.close_policy(), http1_close_policy::allow_reuse);
     EXPECT_EQ(http10.require_close().close_policy(), http1_close_policy::close_after_response);
 
-    const auto http11 = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto http11 = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = false, .keep_alive_ = false});
     EXPECT_EQ(http11.protocol_version(), http_protocol_version::http11);
     EXPECT_EQ(http11.close_policy(), http1_close_policy::allow_reuse);
     EXPECT_EQ(ruvia::apply_request_body_consumption(http11, ruvia::http1_request_body_consumption::incomplete).close_policy(), http1_close_policy::close_after_response);
@@ -773,12 +773,12 @@ TEST(Ruvia, http1_parse_transfer_codings_reset_across_requests) {
     EXPECT_TRUE(state.parse("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n").holds<ruvia::decode_complete>());
     const auto& chunked = require_chunked(state.body_plan());
     EXPECT_EQ(chunked.transfer_codings().size(), std::size_t{1});
-    (void)std::move(state).take_request();
+    (void)std::move(state).take_parsed_request();
 
     state.reset();
     EXPECT_TRUE(state.parse("GET / HTTP/1.1\r\nHost: x\r\n\r\n").holds<ruvia::decode_complete>());
     EXPECT_TRUE(state.body_plan().framing().kind() != http1_framing_kind::chunked);
-    (void)std::move(state).take_request();
+    (void)std::move(state).take_parsed_request();
 }
 
 TEST(Ruvia, http1_parse_unsupported_version_rejected) {
@@ -1395,8 +1395,8 @@ TEST(Ruvia, http1_parse_head_resumes_leading_empty_lines_and_request_line_across
                 break;
             }
         }
-        EXPECT_TRUE(state.state() == ruvia::decoder_state::finished);
-        if (state.state() == ruvia::decoder_state::finished) {
+        EXPECT_TRUE(state.state() == ruvia::codec_state::finished);
+        if (state.state() == ruvia::codec_state::finished) {
             EXPECT_EQ(header_bytes, request.size());
         }
         EXPECT_EQ(state.request().path(), std::string_view("/seg"));

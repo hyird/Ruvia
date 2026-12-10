@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -11,6 +12,7 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/model_value.h"
 #include "ruvia/utf8.h"
 
 namespace ruvia::detail {
@@ -223,7 +225,7 @@ inline void append_db_literal(std::string& output, const db_value& value, const 
             output += "NULL";
             return;
         case db_value_type::string:
-            append_db_string_literal(output, policy.supports_pg_extensions_ ? value.text() : db_value_access::mariadb_text(value), policy);
+            append_db_string_literal(output, value.text(), policy);
             return;
         case db_value_type::signed_value:
             append_db_number(output, value.signed_value());
@@ -251,6 +253,54 @@ inline void append_db_literal(std::string& output, const db_value& value, const 
                 output += "E'\\\\x";
                 append_lower_hex(output, raw);
                 output += "'::bytea";
+            }
+            return;
+        }
+        case db_value_type::civil_date:
+            output += "DATE '";
+            append_civil_date(output, value.civil_date_value());
+            output.push_back('\'');
+            return;
+        case db_value_type::utc_microseconds: {
+            std::array<char, rfc3339_utc_max_size> buf{};
+            const auto ts = format_model_timestamp(value.utc_microseconds_value(), buf);
+            if (policy.supports_pg_extensions_) {
+                output += "TIMESTAMPTZ '";
+                output.append(ts);
+                output.push_back('\'');
+            } else {
+                // `ts` is RFC 3339 UTC ending in 'Z' ("YYYY-MM-DDTHH:MM:SS...Z").
+                output += "TIMESTAMP '";
+                output.append(ts.substr(0, 10));
+                output.push_back(' ');
+                output.append(ts.substr(11, ts.size() - 12));
+                output.push_back('\'');
+            }
+            return;
+        }
+        case db_value_type::uuid: {
+            std::array<char, uuid::text_size> buf{};
+            const auto sv = value.uuid_value().format_to(buf);
+            output.push_back('\'');
+            output.append(sv);
+            output += policy.supports_pg_extensions_ ? "'::uuid" : "'";
+            return;
+        }
+        case db_value_type::decimal: {
+            std::array<char, decimal::max_text_size> buf{};
+            const auto sv = value.decimal_value().format_to(buf);
+            if (policy.supports_pg_extensions_) {
+                output += "CAST('";
+                output.append(sv);
+                output += "' AS NUMERIC)";
+            } else {
+                const auto dot = sv.find('.');
+                const std::uint64_t scale = (dot == std::string_view::npos) ? 0ULL : static_cast<std::uint64_t>(sv.size() - dot - 1U);
+                output += "CAST('";
+                output.append(sv);
+                output += "' AS DECIMAL(28, ";
+                append_db_number(output, scale);
+                output += "))";
             }
             return;
         }

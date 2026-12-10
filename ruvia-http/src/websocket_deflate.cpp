@@ -142,7 +142,7 @@ websocket_deflate::~websocket_deflate() = default;
 bool websocket_deflate::compress(std::string_view input, websocket_fragment_position position, std::string& out) {
     const bool whole = position == websocket_fragment_position::whole;
     if (whole && !options_.send_.context_takeover_ && options_.shared_ != nullptr) {
-        return options_.shared_->deflate_message(input, out, options_.deflater_.compression_level_, options_.send_.window_bits_);
+        return options_.shared_->deflate_message(input, out, {.compression_level_ = options_.deflater_.compression_level_, .window_bits_ = options_.send_.window_bits_});
     }
     if (deflater_ && !options_.send_.context_takeover_ && (whole || position == websocket_fragment_position::first) && !deflater_->reset()) {
         return false;
@@ -177,7 +177,9 @@ namespace ruvia {
 websocket_deflate_codecs::websocket_deflate_codecs() noexcept = default;
 websocket_deflate_codecs::~websocket_deflate_codecs() = default;
 
-bool websocket_deflate_codecs::deflate_message(std::string_view payload, std::string& out, int compression_level, int window_bits) {
+bool websocket_deflate_codecs::deflate_message(std::string_view payload, std::string& out, websocket_deflate_message_options options) {
+    const auto compression_level = options.compression_level_;
+    const auto window_bits = options.window_bits_;
     if (window_bits < min_window_bits || window_bits > max_window_bits) {
         throw std::invalid_argument("invalid WebSocket DEFLATE window");
     }

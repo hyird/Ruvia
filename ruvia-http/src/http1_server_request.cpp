@@ -174,17 +174,13 @@ http1_server_request_parser::http1_server_request_parser(http1_server_request_pa
     }
 }
 
-http_request http1_server_request_parser::take_request() && noexcept {
+http1_parsed_request http1_server_request_parser::take_parsed_request() && noexcept {
     request_clean_ = true;
-    return std::exchange(request_, http_request_access::make());
-}
-
-http1_request_body_plan http1_server_request_parser::take_body_plan() && noexcept {
-    return std::exchange(body_plan_, http1_request_body_plan(http1_message_framing::no_content(), http_request_expectations{}));
-}
-
-http1_request_connection_plan http1_server_request_parser::take_connection_plan() && noexcept {
-    return std::exchange(connection_plan_, http1_request_connection_plan::http11_close());
+    return {
+        .request_ = std::exchange(request_, http_request_access::make()),
+        .body_plan_ = std::exchange(body_plan_, http1_request_body_plan(http1_message_framing::no_content(), http_request_expectations{})),
+        .connection_plan_ = std::exchange(connection_plan_, http1_request_connection_plan::http11_close()),
+    };
 }
 
 void http1_server_request_parser::reset() noexcept {
@@ -197,7 +193,7 @@ void http1_server_request_parser::reset() noexcept {
     leading_bytes_ = 0;
     request_line_end_ = 0;
     scanned_bytes_ = 0;
-    state_ = decoder_state::active;
+    state_ = codec_state::active;
 }
 
 http1_server_request_parse_result http1_server_request_parser::fail(http_parse_error error) noexcept {
@@ -210,13 +206,13 @@ http1_server_request_parse_result http1_server_request_parser::fail(http_parse_e
     request_.reset();
     request_clean_ = true;
     connection_plan_ = connection_plan;
-    state_ = decoder_state::failed;
+    state_ = codec_state::failed;
     return http1_server_request_parse_result(0, http1_server_request_parse_failure(error));
 }
 
 http1_server_request_parse_result http1_server_request_parser::parse(borrowed_text buffer_text) & {
     const auto buffer = buffer_text.view();
-    if (state_ != decoder_state::active) {
+    if (state_ != codec_state::active) {
         throw std::logic_error("HTTP/1 request parser is not active");
     }
     // Bytes before header_search_offset were classified by an earlier call; a
@@ -277,7 +273,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     // can fail after the version line itself has been accepted. The final
     // disposition is already derived from the parsed Connection fields and is
     // tightened to close by body/response policy later.
-    connection_plan_ = plan_http1_request_connection(protocol_version, block.connection_options_.close(), block.connection_options_.keep_alive());
+    connection_plan_ = plan_http1_request_connection(protocol_version, {.close_ = block.connection_options_.close(), .keep_alive_ = block.connection_options_.keep_alive()});
     if (known_method == http_known_method::connect) {
         connection_plan_ = connection_plan_.with_tunnel_request();
     }
@@ -357,7 +353,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     } else {
         body_plan_ = http1_request_body_plan(http1_message_framing::no_content(), expectations);
     }
-    state_ = decoder_state::finished;
+    state_ = codec_state::finished;
     return http1_server_request_parse_result(header_bytes, decode_complete{});
 }
 

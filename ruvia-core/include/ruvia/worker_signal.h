@@ -23,12 +23,13 @@ class worker_signal final {
     };
 
 public:
-    class wait_operation final {
+    class wait_operation final : private worker_completion_node {
     public:
         wait_operation(const wait_operation&) = delete;
         wait_operation& operator=(const wait_operation&) = delete;
         // Only a cold operation may move; a linked waiter must stay address-stable.
         wait_operation(wait_operation&& other) noexcept :
+            worker_completion_node{nullptr, &wait_operation::run_completion},
             signal_(std::exchange(other.signal_, nullptr)) {
             if (other.started_) {
                 std::terminate();
@@ -60,9 +61,14 @@ public:
         }
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> value) noexcept {
             continuation_ = value;
-            next_ = signal_->waiters_;
+            wait_next_ = nullptr;
             state_ = await_state_type::linked;
-            signal_->waiters_ = this;
+            if (signal_->waiters_tail_ != nullptr) {
+                signal_->waiters_tail_->wait_next_ = this;
+            } else {
+                signal_->waiters_head_ = this;
+            }
+            signal_->waiters_tail_ = this;
             return true;
         }
         void await_resume() noexcept {
@@ -71,8 +77,15 @@ public:
 
     private:
         explicit wait_operation(worker_signal& signal) noexcept :
+            worker_completion_node{nullptr, &wait_operation::run_completion},
             signal_(&signal) {
             ++signal.reserved_waits_;
+        }
+        static void run_completion(worker_completion_node* raw) noexcept {
+            auto* const waiter = static_cast<wait_operation*>(raw);
+            auto* const signal = waiter->signal_;
+            const auto continuation = waiter->continuation_;
+            signal->resume_scheduled(waiter, continuation);
         }
         void release_reservation() noexcept {
             if (signal_ != nullptr) {
@@ -81,7 +94,7 @@ public:
             }
         }
         worker_signal* signal_;
-        wait_operation* next_{nullptr};
+        wait_operation* wait_next_{nullptr};
         std::coroutine_handle<> continuation_{};
         await_state_type state_{await_state_type::idle};
         bool started_{false};
@@ -95,7 +108,7 @@ public:
     worker_signal(const worker_ref&&) = delete;
 
     ~worker_signal() {
-        if (waiters_ != nullptr || scheduled_waiters_ != 0 || reserved_waits_ != 0) {
+        if (waiters_head_ != nullptr || scheduled_waiters_ != 0 || reserved_waits_ != 0) {
             std::terminate();
         }
     }
@@ -144,7 +157,8 @@ private:
     // The owning session/connection keeps its stable worker_ref alive until
     // every signal waiter and scheduled resumption has joined.
     const worker_ref& worker_;
-    wait_operation* waiters_{nullptr};
+    wait_operation* waiters_head_{nullptr};
+    wait_operation* waiters_tail_{nullptr};
     std::size_t scheduled_waiters_{0};
     std::size_t reserved_waits_{0};
     bool pending_{false};
@@ -153,24 +167,21 @@ private:
 inline void worker_signal::notify() & {
     require_current_worker();
 
-    auto* waiter = std::exchange(waiters_, nullptr);
+    auto* waiter = std::exchange(waiters_head_, nullptr);
+    waiters_tail_ = nullptr;
     if (waiter == nullptr) {
         pending_ = true;
         return;
     }
 
     while (waiter != nullptr) {
-        auto* next_value = waiter->next_;
-        const auto continuation = waiter->continuation_;
-        waiter->next_ = nullptr;
+        auto* next_value = waiter->wait_next_;
+        waiter->wait_next_ = nullptr;
         waiter->state_ = await_state_type::scheduled;
         ++scheduled_waiters_;
-        // A detached intrusive node has no recoverable owner. Dispatch failure
-        // is terminal instead of silently stranding the continuation. On the
-        // worker's own thread this small fixed callable is posted directly.
-        detail::worker_ref_access::defer_or_terminate(worker_, [this, waiter, continuation] {
-            resume_scheduled(waiter, continuation);
-        });
+        // A detached intrusive node has no recoverable owner. Enqueue failure
+        // (detached context) is terminal instead of silently stranding the continuation.
+        worker_.enqueue_completion_or_terminate(*waiter);
         waiter = next_value;
     }
 }

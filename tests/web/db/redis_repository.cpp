@@ -71,6 +71,10 @@ RUVIA_REDIS_ENTITY(test_redis_signed_pk_user, "spk_users", RUVIA_REDIS_COLUMN(id
 
 RUVIA_REDIS_ENTITY(redis_search_page_row, "search-page", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(role, std::string, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(Role, std::string), RUVIA_REDIS_COLUMN(score, double));
 
+template <ruvia::fixed_string prefix>
+struct namespaced_hash final : ruvia::redis_entity_base<namespaced_hash<prefix>, prefix,
+                                   RUVIA_REDIS_COLUMN(id, std::string, ruvia::redis_column_options{.primary_key_ = true})> {};
+
 class redis_test_worker final {
 public:
     explicit redis_test_worker(asio::io_context& io_context) :
@@ -411,7 +415,7 @@ TEST(Ruvia, redis_repository_insert_owns_input_through_async_handoff) {
 
         std::uint64_t affected_entities = 0;
         exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
-            const auto repository = connected.redis().repository<test_redis_user>(test_redis_user_mapping());
+            const auto repository = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
             std::optional<test_redis_user> input;
             input.emplace();
             input->set<"id">(input_id);
@@ -462,7 +466,7 @@ TEST(Ruvia, redis_cached_script_owns_source_keys_and_arguments_before_starting) 
                 const std::string owned_argument(argument);
                 const std::array<std::string_view, 1> keys{owned_key};
                 const std::array<std::string_view, 6> args{owned_argument, "", "c\r\nd", "3", "4", "5"};
-                return connected.redis().eval_script(script, keys, args);
+                return connected.executor().eval_script(script, keys, args);
             }();
             const auto result = co_await std::move(operation);
             EXPECT_EQ(result.integer(), 7);
@@ -483,8 +487,8 @@ TEST(Ruvia, redis_cached_script_only_reloads_the_noscript_error_token) {
     ruvia::redis_client client(worker.loop(), make_redis_config(server));
     exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
         const ruvia::redis_script script("return 1");
-        const auto reply = co_await connected.redis().eval_script(script);
-        EXPECT_EQ(reply.kind(), ruvia::redis_value::kind_type::error);
+        const auto reply = co_await connected.executor().eval_script(script);
+        EXPECT_EQ(reply.kind(), ruvia::redis_value::kind_type::error_reply);
         EXPECT_EQ(reply.error(), "NOSCRIPTING application error");
     });
     EXPECT_EQ(server.commands().size(), 1U);
@@ -504,7 +508,7 @@ TEST(Ruvia, redis_repository_scripts_run_by_digest_and_reload_on_noscript) {
         {
             ruvia::redis_client client(worker.loop(), make_redis_config(server));
             exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
-                const auto repository = connected.redis().repository<test_redis_user>(test_redis_user_mapping());
+                const auto repository = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
                 const auto user = make_user();
                 inserted = (co_await repository.insert(user)).affected_entities();
                 removed = (co_await repository.remove(user)).affected_entities();
@@ -534,6 +538,62 @@ TEST(Ruvia, redis_repository_scripts_run_by_digest_and_reload_on_noscript) {
     }
 }
 
+TEST(Ruvia, redis_repository_search_prefixes_distinguish_delimiters_and_literal_escapes) {
+    const auto storage_prefix = []<ruvia::fixed_string prefix>() {
+        const auto mapping = ruvia::redis_search_mapping::create<namespaced_hash<prefix>>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}}});
+        const auto command = mapping.compile_create_index();
+        return std::string(command.arguments()[6]);
+    };
+    const std::array prefixes{storage_prefix.operator()<"ns">(), storage_prefix.operator()<"ns:">(), storage_prefix.operator()<"ns:child">(), storage_prefix.operator()<"ns%3Achild">()};
+    for (std::size_t i = 0; i < prefixes.size(); ++i) {
+        for (std::size_t j = 0; j < prefixes.size(); ++j) {
+            if (i != j) {
+                EXPECT_FALSE(prefixes[i].starts_with(prefixes[j])) << prefixes[i] << " matches " << prefixes[j];
+            }
+        }
+    }
+}
+
+TEST(Ruvia, redis_repository_live_colliding_legacy_ids_have_isolated_reads_writes_and_search) {
+    using namespace ruvia;
+    using parent = namespaced_hash<"ruvia-isolation">;
+    using child = namespaced_hash<"ruvia-isolation:child">;
+    const redis_repository_config config{.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}}};
+    const auto parent_mapping = redis_search_mapping::create<parent>(config);
+    const auto child_mapping = redis_search_mapping::create<child>(config);
+    with_live_redis_repository([&](redis_client& connected) -> task<void> {
+        const auto parents = connected.executor().repository<parent>(parent_mapping);
+        const auto children = connected.executor().repository<child>(child_mapping);
+        co_await parents.create_index();
+        co_await children.create_index();
+        parent p;
+        p.set<"id">("child:42");
+        child c;
+        c.set<"id">("42");
+        EXPECT_EQ((co_await parents.insert(p)).affected_entities(), 1U);
+        EXPECT_EQ((co_await children.insert(c)).affected_entities(), 1U);
+        // The queued search owns its decoding namespace even when the
+        // short-lived repository and its mapping no longer exist.
+        auto search = [&] {
+            auto local = redis_search_mapping::create<parent>(config);
+            return connected.executor().repository<parent>(local).find_and_count();
+        }();
+        const auto [rows, count] = co_await std::move(search);
+        EXPECT_EQ(count, 1U);
+        EXPECT_EQ(rows.size(), 1U);
+        if (!rows.empty()) {
+            EXPECT_EQ(rows.front().get<"id">(), "child:42");
+        }
+        EXPECT_EQ(co_await children.count(), 1U);
+        EXPECT_EQ((co_await children.delete_by_id("42")).affected_entities(), 1U);
+        EXPECT_FALSE((co_await children.find_by_id("42")).has_value());
+        EXPECT_TRUE((co_await parents.find_by_id("child:42")).has_value());
+        EXPECT_EQ((co_await parents.delete_by_id("child:42")).affected_entities(), 1U);
+        co_await children.drop_index();
+        co_await parents.drop_index();
+    });
+}
+
 TEST(Ruvia, redis_repository_live_duplicate_insert_preserves_projected_entity) {
     using namespace std::chrono_literals;
 
@@ -549,7 +609,7 @@ TEST(Ruvia, redis_repository_live_duplicate_insert_preserves_projected_entity) {
         constexpr std::string_view name = "Étagère 東京";
         constexpr std::string_view next_name = "Récolte 台北";
         constexpr double score = -0.12345678912345678;
-        const auto repository = connected.redis().repository<test_redis_user>(mapping);
+        const auto repository = connected.executor().repository<test_redis_user>(mapping);
         co_await repository.create_index();
 
         auto user = make_user(id);
@@ -603,7 +663,7 @@ TEST(Ruvia, redis_repository_live_sorted_pages_reflect_native_hash_update) {
         constexpr auto role = redis_search_page_row::column<"role">();
         constexpr auto team_role = redis_search_page_row::column<"Role">();
         constexpr auto score = redis_search_page_row::column<"score">();
-        const auto executor = connected.redis();
+        const auto executor = connected.executor();
         const auto repository = executor.repository<redis_search_page_row>(mapping);
         co_await repository.create_index();
 
@@ -684,7 +744,7 @@ TEST(Ruvia, redis_repository_live_sorted_pages_reflect_native_hash_update) {
 
         // Native HSET updates the indexed NUMERIC value and an unindexed
         // projection in the existing entity hash, without the ORM write script.
-        EXPECT_EQ(co_await executor.hset("ruvia:orm:7365617263682d70616765:a", "score", "6.5", "name", new_name), 0);
+        EXPECT_EQ(co_await executor.hset("search-page:a", "score", "6.5", "name", new_name), 0);
         EXPECT_EQ(co_await repository.count({.where_ = score == 2.0}), 0U);
         EXPECT_EQ(co_await repository.count({.where_ = score == 6.5}), 1U);
         const auto first = co_await repository.find_first({.order_ = score.desc()});
@@ -723,7 +783,7 @@ TEST(Ruvia, redis_repository_script_reload_shares_the_operation_timeout) {
         {
             redis_client client(worker.loop(), config);
             auto exercise = [&](redis_client& connected) -> task<void> {
-                const auto repository = connected.redis().with_options({.timeout_ = 1s}).repository<test_redis_user>(test_redis_user_mapping());
+                const auto repository = connected.executor().with_options({.timeout_ = 1s}).repository<test_redis_user>(test_redis_user_mapping());
                 const auto user = make_user();
                 try {
                     if (remove) {
@@ -766,7 +826,7 @@ TEST(Ruvia, redis_repository_find_without_limit_returns_one_default_page) {
         {
             ruvia::redis_client client(worker.loop(), make_redis_config(server));
             exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
-                const auto repository = connected.redis().repository<test_redis_user>(test_redis_user_mapping());
+                const auto repository = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
                 ruvia::redis_find_options options;
                 if (paged) {
                     options.limit_ = ruvia::redis_find_default_limit;
@@ -792,7 +852,7 @@ TEST(Ruvia, redis_repository_search_consumes_expired_documents_without_truncatio
     {
         ruvia::redis_client client(worker.loop(), make_redis_config(server));
         exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
-            const auto repository = connected.redis().repository<test_redis_user>(test_redis_user_mapping());
+            const auto repository = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
             // A returned null document occupies the complete search page even
             // though the expired entity is omitted from the decoded rows.
             const auto rows = co_await repository.find();
@@ -811,7 +871,7 @@ TEST(Ruvia, redis_repository_pre_cancelled_operations_report_cancellation) {
     decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     ruvia::test::with_connected_redis_client(worker.attachment(), {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
-        const auto executor = client.redis();
+        const auto executor = client.executor();
         ruvia::stop_source cancellation;
         cancellation.request_stop();
         const auto repository = executor.with_options({.stop_token_ = cancellation.token()}).repository<test_redis_user>(test_redis_user_mapping());
@@ -838,7 +898,7 @@ TEST(Ruvia, redis_repository_input_may_die_before_a_cancelled_await) {
     decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     ruvia::test::with_connected_redis_client(worker.attachment(), {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
-        const auto executor = client.redis();
+        const auto executor = client.executor();
         ruvia::stop_source cancellation;
         cancellation.request_stop();
         const auto repository = executor.with_options({.stop_token_ = cancellation.token()}).repository<test_redis_user>(test_redis_user_mapping());
@@ -876,7 +936,7 @@ TEST(Ruvia, redis_repository_inflight_operation_observes_cancellation) {
 
         std::optional<std::error_code> observed_error;
         auto exercise = [&](ruvia::redis_client& connected) -> ruvia::task<void> {
-            const auto repository = connected.redis().with_options({.stop_token_ = cancellation.token()}).repository<test_redis_user>(test_redis_user_mapping());
+            const auto repository = connected.executor().with_options({.stop_token_ = cancellation.token()}).repository<test_redis_user>(test_redis_user_mapping());
             try {
                 (void)co_await repository.delete_by_id("u-1");
             } catch (const ruvia::redis_error& error) {
@@ -911,7 +971,7 @@ TEST(Ruvia, redis_repository_rejects_invalid_input_before_io) {
     decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     ruvia::test::with_connected_redis_client(worker.attachment(), {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
-        const auto repository = client.redis().repository<test_redis_user>(test_redis_user_mapping());
+        const auto repository = client.executor().repository<test_redis_user>(test_redis_user_mapping());
 
         test_redis_user missing_id;
         missing_id.set<"name">("Alice");
@@ -954,7 +1014,7 @@ TEST(Ruvia, redis_repository_rejects_invalid_input_before_io) {
                 {.column_ = "age", .kind_ = redis_index_kind::numeric},
             },
         });
-        const auto indexed_users = client.redis().repository<test_redis_user>(indexed_user_mapping);
+        const auto indexed_users = client.executor().repository<test_redis_user>(indexed_user_mapping);
         EXPECT_TRUE(throws_invalid_argument([&] {
             (void)indexed_users.find({.where_ = test_redis_user::column<"age">() == true});
         }));
@@ -971,9 +1031,9 @@ TEST(Ruvia, redis_repository_rejects_invalid_input_before_io) {
         const auto unsigned_mapping = ruvia::redis_search_mapping::create<test_redis_unsigned_pk_user>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
         // A mapping only serves the entity it was created for.
         EXPECT_TRUE(throws_invalid_argument([&] {
-            (void)client.redis().repository<test_redis_signed_pk_user>(unsigned_mapping);
+            (void)client.executor().repository<test_redis_signed_pk_user>(unsigned_mapping);
         }));
-        const auto unsigned_repo = client.redis().repository<test_redis_unsigned_pk_user>(unsigned_mapping);
+        const auto unsigned_repo = client.executor().repository<test_redis_unsigned_pk_user>(unsigned_mapping);
         test_redis_unsigned_pk_user unsigned_changes;
         unsigned_changes.set<"name">("Alice");
         EXPECT_TRUE(throws_invalid_argument([&] {
@@ -987,7 +1047,7 @@ TEST(Ruvia, redis_repository_rejects_invalid_input_before_io) {
         }));
 
         const auto signed_mapping = ruvia::redis_search_mapping::create<test_redis_signed_pk_user>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
-        const auto signed_repo = client.redis().repository<test_redis_signed_pk_user>(signed_mapping);
+        const auto signed_repo = client.executor().repository<test_redis_signed_pk_user>(signed_mapping);
         test_redis_signed_pk_user signed_changes;
         signed_changes.set<"name">("Bob");
         EXPECT_TRUE(throws_invalid_argument([&] {
@@ -1038,7 +1098,7 @@ TEST(Ruvia, redis_predicate_negation_and_entity_column_name) {
     const auto pred = !(redis_query_user::column<"email">() == "alice@example.com");
     const auto compiled = mapping.compile_find({.where_ = pred});
     ASSERT_GE(compiled.arguments().size(), std::size_t{3});
-    EXPECT_EQ(compiled.arguments()[2], "-(@email:{x616c696365406578616d706c652e636f6d})");
+    EXPECT_EQ(compiled.arguments()[2], "-(@__ruvia_tag_email:{x616c696365406578616d706c652e636f6d})");
     const ruvia::redis_predicate empty;
     EXPECT_TRUE(ruvia::test::throws_on([&] {
         (void)!empty;
@@ -1086,7 +1146,7 @@ TEST(Ruvia, redis_search_compilation_owns_configuration_and_binary_predicates) {
     ASSERT_EQ(args.size(), std::size_t{11});
     // The index name comes only from the RUVIA_REDIS_ENTITY prefix.
     EXPECT_EQ(args[1], "query-user:idx");
-    EXPECT_EQ(args[2], "((@email:{x617c7b207d00} @age:[18 65]) (@age:[21 21]|@age:[42 42]))");
+    EXPECT_EQ(args[2], "((@__ruvia_tag_email:{x617c7b207d00} @age:[18 65]) (@age:[21 21]|@age:[42 42]))");
     EXPECT_EQ(args[4], "2");
     EXPECT_EQ(args[5], "3");
     EXPECT_EQ(args[7], "__ruvia_sort_email");
@@ -1113,8 +1173,8 @@ TEST(Ruvia, redis_search_compilation_preserves_empty_tag_and_zero_first_page) {
     const auto mapping = ruvia::redis_search_mapping::create<redis_query_user>(search_config);
     const auto empty = mapping.compile_find({.where_ = redis_query_user::column<"email">() == ""});
     const auto missing = mapping.compile_find({.where_ = redis_query_user::column<"email">().is_null()});
-    EXPECT_EQ(empty.arguments()[2], "@email:{x}");
-    EXPECT_EQ(missing.arguments()[2], "-@__ruvia_present_email:{1}");
+    EXPECT_EQ(empty.arguments()[2], "@__ruvia_tag_email:{x}");
+    EXPECT_EQ(missing.arguments()[2], "ismissing(@__ruvia_tag_email)");
     // Redis Search rejects a nonzero offset when the requested page is empty.
     // An empty page must still report the unpaged number of matches.
     for (const auto mode : {ruvia::redis_search_mode::rows, ruvia::redis_search_mode::first, ruvia::redis_search_mode::count}) {
@@ -1155,7 +1215,7 @@ TEST(Ruvia, redis_search_index_compilation_keeps_tag_shadows_and_documents) {
         .indexes_ = {{.column_ = "email", .kind_ = ruvia::redis_index_kind::tag, .sortable_ = true}},
     });
     const auto create = mapping.compile_create_index();
-    // Hashes live at ruvia:orm:<lower-hex(prefix)>:<id>, indexed as <prefix>:idx.
+    // Hashes live at <prefix>:<id>, indexed as <prefix>:idx.
     const std::string_view expected[]{
         "FT.CREATE",
         "query-user:idx",
@@ -1163,18 +1223,12 @@ TEST(Ruvia, redis_search_index_compilation_keeps_tag_shadows_and_documents) {
         "HASH",
         "PREFIX",
         "1",
-        "ruvia:orm:71756572792d75736572:",
+        "query-user:",
         "SCHEMA",
         "__ruvia_tag_email",
-        "AS",
-        "email",
         "TAG",
         "CASESENSITIVE",
-        "__ruvia_present_email",
-        "AS",
-        "__ruvia_present_email",
-        "TAG",
-        "CASESENSITIVE",
+        "INDEXMISSING",
         "email",
         "AS",
         "__ruvia_sort_email",
@@ -1198,12 +1252,71 @@ RUVIA_REDIS_ENTITY(nullable_redis_text, "text_value", RUVIA_REDIS_COLUMN(id, std
 
 RUVIA_REDIS_ENTITY(numeric_redis_entity, "numeric_input", RUVIA_REDIS_COLUMN(id, std::int32_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(score, float, ruvia::redis_column_options{.nullable_ = true}));
 
+TEST(Ruvia, redis_repository_live_tag_predicates_match_whole_binary_values) {
+    with_live_redis_repository([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        using row_type = nullable_redis_text;
+        const auto mapping = ruvia::redis_search_mapping::create<row_type>({
+            .indexes_ = {{.column_ = "text", .kind_ = redis_index_kind::tag, .sortable_ = true}},
+        });
+        const auto search = connected.executor().repository<row_type>(mapping);
+        const auto writer = connected.executor().repository<row_type>();
+        co_await search.create_index();
+        constexpr auto column = row_type::column<"text">();
+        const std::string prefix(4000, 'a');
+        std::string bytes;
+        for (unsigned byte = 0; byte < 256; ++byte) {
+            bytes.push_back(static_cast<char>(byte));
+        }
+        // Include prefixes, split/case variants, empty vs missing and values
+        // sharing more bytes than a single Redis Search TAG can index.
+        const std::vector<std::string> values{"red,Blue", "red", "red,blue", "  red  ", "", bytes, prefix, prefix + 'b', prefix + 'c'};
+        for (std::size_t i = 0; i <= values.size(); ++i) {
+            row_type row;
+            row.set<"id">(static_cast<std::int64_t>(i));
+            if (i < values.size()) {
+                row.set<"text">(values[i]);
+            }
+            EXPECT_EQ((co_await writer.insert(row)).affected_entities(), 1U);
+        }
+
+        constexpr std::array<ruvia::borrowed_text, 2> projection{"id", "text"};
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            const auto [rows, count] = co_await search.find_and_count({.where_ = column == values[i], .select_ = projection});
+            EXPECT_EQ(count, 1U) << i;
+            EXPECT_EQ(rows.size(), 1U) << i;
+            if (!rows.empty()) {
+                EXPECT_EQ(rows.front().get<"id">(), static_cast<std::int64_t>(i));
+                EXPECT_EQ(rows.front().get<"text">().view(), values[i]);
+            }
+        }
+        EXPECT_FALSE(co_await search.exists({.where_ = column == "Blue"}));
+        EXPECT_EQ(co_await search.count({.where_ = column != "red"}), values.size() - 1);
+        const std::array<std::string_view, 2> included{values[0], values.back()};
+        EXPECT_EQ(co_await search.count({.where_ = column.in(std::span<const std::string_view>(included))}), 2U);
+        EXPECT_EQ(co_await search.count({.where_ = column.not_in(std::span<const std::string_view>(included))}), values.size() - 2);
+        EXPECT_EQ(co_await search.count({.where_ = column.is_null()}), 1U);
+
+        row_type changes;
+        changes.set_null<"text">();
+        EXPECT_EQ((co_await writer.update_by_id(0, changes)).affected_entities(), 1U);
+        EXPECT_FALSE(co_await search.exists({.where_ = column == values[0]}));
+        EXPECT_EQ(co_await search.count({.where_ = column.is_null()}), 2U);
+        changes.set<"text">(bytes);
+        EXPECT_EQ((co_await writer.update_by_id(0, changes)).affected_entities(), 1U);
+        EXPECT_EQ(co_await search.count({.where_ = column == bytes}), 2U);
+        for (std::size_t i = 0; i <= values.size(); ++i) {
+            EXPECT_EQ((co_await writer.delete_by_id(static_cast<std::int64_t>(i))).affected_entities(), 1U);
+        }
+        co_await search.drop_index();
+    });
+}
+
 TEST(Ruvia, redis_repository_live_float_score_matches_its_exact_widened_value) {
     with_live_redis_repository([](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto mapping = ruvia::redis_search_mapping::create<numeric_redis_entity>({
             .indexes_ = {{.column_ = "score", .kind_ = redis_index_kind::numeric, .sortable_ = true}},
         });
-        const auto repository = connected.redis().repository<numeric_redis_entity>(mapping);
+        const auto repository = connected.executor().repository<numeric_redis_entity>(mapping);
         co_await repository.create_index();
 
         constexpr float score = 0.1F;
@@ -1240,7 +1353,7 @@ TEST(Ruvia, redis_entity_rejects_numeric_overflow_without_changing_identity_or_f
     EXPECT_TRUE(id_rejected);
     EXPECT_EQ(value.get<"id">(), 7);
     // 绑定层接受的有限 double，仍可能无法表示为实体的 float 字段。
-    const auto oversized = ruvia::parse_json<double>("1.7976931348623157e308").take_value();
+    const auto oversized = ruvia::parse_json<double>("1.7976931348623157e308").value();
     EXPECT_EQ(oversized, (std::numeric_limits<double>::max)());
     for (int state = 0; state != 3; ++state) {
         if (state == 1) {
@@ -1336,7 +1449,7 @@ TEST(Ruvia, redis_error_supports_standard_system_error_conditions) {
     }
 }
 
-RUVIA_REDIS_ENTITY(client_user, "client_users", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::string))
+RUVIA_REDIS_ENTITY(client_user, "client_users", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::string));
 
 // Deterministic RESP peer, not an external Redis dependency. All sockets and
 // cancellation run on its own thread, including cleanup after a failed test.
@@ -1593,7 +1706,7 @@ private:
                 expiration_.set_value(args);
                 reply = ":1\r\n";
             } else if (args.front() == "HGETALL") {
-                reply = "*6\r\n$14\r\n__ruvia_entity\r\n$1\r\n1\r\n$2\r\nid\r\n$1\r\n1\r\n$4\r\nname\r\n$128\r\n" + std::string(128, 'n') + "\r\n";
+                reply = "*4\r\n$2\r\nid\r\n$1\r\n1\r\n$4\r\nname\r\n$128\r\n" + std::string(128, 'n') + "\r\n";
             } else if (args.front() == "SELECT") {
                 if (slow_select) {
                     asio::steady_timer delay(io_, slow_select_delay);
@@ -1642,7 +1755,7 @@ ruvia::task<void> check_commands(ruvia::redis_client& client) {
         duplicate_rejected = true;
     }
     EXPECT_TRUE(duplicate_rejected);
-    auto redis = client.redis();
+    auto redis = client.executor();
     // A rejected second connect must not tear down the successful first one.
     co_await redis.ping();
     auto retained = co_await redis.get("retained");
@@ -1686,7 +1799,7 @@ ruvia::task<void> check_commands(ruvia::redis_client& client) {
 
 ruvia::task<void> check_blocking_wait_starts_at_write(ruvia::redis_client& client) {
     co_await client.connect();
-    auto redis = client.redis();
+    auto redis = client.executor();
     const std::array<std::string_view, 1> keys{"filled"};
     const auto wait = ruvia::redis_block_wait::for_duration(std::chrono::milliseconds(100));
     // The lazy blocking connection spends longer in SELECT than the wait plus
@@ -1703,7 +1816,7 @@ ruvia::task<void> check_blocking_wait_starts_at_write(ruvia::redis_client& clien
 
 ruvia::task<void> check_coalesced_replies(ruvia::redis_client& client, bool arrays = false) {
     co_await client.connect();
-    auto pipeline = client.redis().pipeline();
+    auto pipeline = client.executor().pipeline();
     pipeline.command("PING").command("PING");
     bool accepted = false;
     try {
@@ -1726,7 +1839,7 @@ ruvia::task<void> check_owned_pipeline(ruvia::redis_client& client) {
     std::string binary_value(64 * 1024, 'v');
     binary_value[5] = '\0';
     auto cold = [&] {
-        auto pipeline = client.redis().pipeline();
+        auto pipeline = client.executor().pipeline();
         auto key = decltype(binary_key)(binary_key);
         auto value = decltype(binary_value)(binary_value);
         pipeline.get(key).set(key, value).incr_by(key, std::numeric_limits<std::int64_t>::min()).zadd(key, 1.5, "member");
@@ -1740,7 +1853,7 @@ ruvia::task<void> check_owned_pipeline(ruvia::redis_client& client) {
     EXPECT_TRUE(retained[1].string() == std::string_view(binary_value));
     EXPECT_TRUE(retained[2].string() == "-9223372036854775808");
     EXPECT_TRUE(retained[3].string() == "member");
-    auto next_value = client.redis().pipeline();
+    auto next_value = client.executor().pipeline();
     next_value.get(std::string(256, 'n'));
     const auto replies = co_await std::move(next_value).exec();
     EXPECT_EQ(replies.size(), std::size_t{1});
@@ -1755,7 +1868,7 @@ ruvia::task<void> check_owned_transaction(ruvia::redis_client& client, redis_pee
     std::string binary_value(64 * 1024, 'v');
     binary_value[5] = '\0';
     auto cold = [&] {
-        auto transaction = client.redis().transaction();
+        auto transaction = client.executor().multi();
         auto key = decltype(binary_key)(binary_key);
         auto value = decltype(binary_value)(binary_value);
         transaction.set(key, value).get(key);
@@ -1770,7 +1883,7 @@ ruvia::task<void> check_owned_transaction(ruvia::redis_client& client, redis_pee
         EXPECT_EQ(retained.size(), std::size_t{2});
         EXPECT_TRUE(retained[0].string() == std::string_view(binary_value));
         EXPECT_TRUE(retained[1].string() == std::string_view(binary_key));
-        co_await client.redis().ping();
+        co_await client.executor().ping();
         co_await client.shutdown();
         EXPECT_TRUE(retained[0].string() == std::string_view(binary_value));
         accepted = true;
@@ -1793,7 +1906,7 @@ ruvia::task<void> check_oversized_reply(ruvia::redis_client& client) {
     co_await client.connect();
     bool rejected = false;
     try {
-        (void)co_await client.redis().get("large");
+        (void)co_await client.executor().get("large");
     } catch (const ruvia::redis_error& error) {
         rejected = error.code() == ruvia::backend_error_code::protocol_error;
     }
@@ -1805,7 +1918,7 @@ ruvia::task<void> check_huge_declared_array(ruvia::redis_client& client) {
     co_await client.connect();
     bool rejected = false;
     try {
-        co_await client.redis().ping();
+        co_await client.executor().ping();
     } catch (const ruvia::redis_error& error) {
         rejected = error.code() == ruvia::backend_error_code::protocol_error;
     }
@@ -1816,7 +1929,7 @@ ruvia::task<void> check_huge_declared_array(ruvia::redis_client& client) {
 ruvia::task<void> check_nested_array_at_depth_limit(ruvia::redis_client& client) {
     co_await client.connect();
     const std::string_view command[]{"PING"};
-    const auto reply = co_await client.redis().command(std::span<const std::string_view>(command));
+    const auto reply = co_await client.executor().command(std::span<const std::string_view>(command));
     const ruvia::redis_value* value = &reply;
     bool valid = true;
     for (int index = 0; index < 4; ++index) {
@@ -1826,13 +1939,13 @@ ruvia::task<void> check_nested_array_at_depth_limit(ruvia::redis_client& client)
         }
         value = &value->array()[0];
     }
-    EXPECT_TRUE(valid && value->kind() == ruvia::redis_value::kind_type::string && value->string() == "PONG");
+    EXPECT_TRUE(valid && value->is_string() && value->string() == "PONG");
     co_await client.shutdown();
 }
 
 ruvia::task<void> check_reconnect_after_budget_rejection(ruvia::redis_client& client) {
     co_await client.connect();
-    auto redis = client.redis();
+    auto redis = client.executor();
     bool rejected = false;
     try {
         co_await redis.ping();
@@ -1846,7 +1959,7 @@ ruvia::task<void> check_reconnect_after_budget_rejection(ruvia::redis_client& cl
 
 ruvia::task<void> blocked_command(ruvia::redis_client& client, ruvia::stop_token stop = {}) {
     co_await client.connect();
-    auto executor = client.redis().with_options({.stop_token_ = std::move(stop)});
+    auto executor = client.executor().with_options({.stop_token_ = std::move(stop)});
     auto copied = executor;
     (void)co_await copied.with_options({}).command("STALL");
 }
@@ -1861,7 +1974,7 @@ ruvia::task<void> connect_until_stopped(ruvia::redis_client& client, bool& cance
 
 ruvia::task<void> check_expiration(ruvia::redis_client& client, std::chrono::system_clock::time_point expires_at) {
     co_await client.connect();
-    const bool applied = co_await client.redis().expire_at("session", expires_at);
+    const bool applied = co_await client.executor().expire_at("session", expires_at);
     EXPECT_TRUE(applied);
     co_await client.shutdown();
 }
@@ -1871,7 +1984,7 @@ ruvia::task<void> check_runtime_executor_timeout(ruvia::event_loop loop, ruvia::
     auto worker_value = loop.worker();
     ruvia::redis_client client(loop, config);
     co_await client.connect();
-    auto executor = client.redis().with_options({.timeout_ = std::chrono::seconds(5)});
+    auto executor = client.executor().with_options({.timeout_ = std::chrono::seconds(5)});
     auto copied = executor;
     auto inherited = copied.with_options({});
     auto shortened = inherited.with_options({.timeout_ = std::chrono::milliseconds(100)});
@@ -1918,7 +2031,7 @@ TEST(Ruvia, redis_client_accepts_many_user_sources_and_replaces_old_handle_cance
         old.request_stop();
         auto run = [&]() -> ruvia::task<void> {
             co_await client.connect();
-            auto original = client.redis().with_options({.stop_token_ = old.token()});
+            auto original = client.executor().with_options({.stop_token_ = old.token()});
             auto copied = original;
             auto configured = copied.with_options({.stop_token_ = group.token()}).with_options({});
             auto cold = configured.command("STALL");
@@ -1950,7 +2063,7 @@ TEST(Ruvia, redis_client_cold_operation_retains_explicit_group_after_handle_dest
         ruvia::stop_source second;
         ruvia::stop_group cancellation{first.token(), second.token()};
         auto cold = [&] {
-            auto configured = client.redis().with_options({.stop_token_ = cancellation.token()});
+            auto configured = client.executor().with_options({.stop_token_ = cancellation.token()});
             auto copied = configured;
             return copied.with_options({}).command("PING");
         }();
@@ -1962,7 +2075,7 @@ TEST(Ruvia, redis_client_cold_operation_retains_explicit_group_after_handle_dest
             cancelled = error.code() == ruvia::backend_error_code::cancelled;
         }
         EXPECT_TRUE(cancelled);
-        co_await client.redis().ping();
+        co_await client.executor().ping();
         co_await client.shutdown();
     };
     pool.start();
@@ -2013,7 +2126,7 @@ TEST(Ruvia, redis_client_needs_a_loop_with_a_blocking_pool_to_look_up_a_dns_host
 
 ruvia::task<void> check_self_nested_copy(ruvia::redis_client& client) {
     co_await client.connect();
-    auto redis = client.redis();
+    auto redis = client.executor();
     const auto reply = co_await redis.command("NESTED");
     {
         ruvia::redis_value value(reply);
@@ -2040,7 +2153,7 @@ TEST(Ruvia, redis_value_copy_assignment_from_its_own_subtree) {
 
 ruvia::task<void> check_reconnect_after_peer_close(ruvia::redis_client& client, redis_peer& peer) {
     co_await client.connect();
-    auto redis = client.redis();
+    auto redis = client.executor();
     EXPECT_TRUE(co_await redis.ping("first") == "first");
     peer.wait_for_closed_connection();
     // The idle connection the peer closed must be replaced, not written to.
@@ -2085,7 +2198,7 @@ TEST(Ruvia, redis_live_pipeline_preserves_nested_replies_and_shared_mget_order) 
         const auto empty_key = ruvia::test::isolated_name("ruvia:qa:pipeline:empty");
         const auto missing_key = ruvia::test::isolated_name("ruvia:qa:pipeline:missing");
         constexpr std::string_view binary_value("a\0b", 3);
-        auto redis = connected.redis();
+        auto redis = connected.executor();
         auto batch = redis.pipeline();
         batch.del(missing_key)
             .set(first_key, binary_value)
@@ -2151,14 +2264,14 @@ TEST(Ruvia, redis_pipeline_barriers_follow_writes_on_the_same_connection_and_dra
         ruvia::redis_client client(pool.loop(0), peer.config());
         auto exercise = [&]() -> ruvia::task<void> {
             co_await client.connect();
-            auto pipeline = client.redis().with_options({.timeout_ = std::chrono::seconds(1)}).pipeline();
+            auto pipeline = client.executor().with_options({.timeout_ = std::chrono::seconds(1)}).pipeline();
             pipeline.set("barrier-key", "value").command("WAIT", "1", "100").command("WAITAOF", "1", "1", "100");
             const auto replies = co_await std::move(pipeline).exec();
             EXPECT_EQ(replies.size(), std::size_t{3});
             if (replies.size() == 3) {
                 EXPECT_EQ(replies[0].string(), std::string_view("OK"));
                 if (mode == redis_peer::mode_type::barrier_error) {
-                    EXPECT_TRUE(replies[1].kind() == ruvia::redis_value::kind_type::error);
+                    EXPECT_TRUE(replies[1].kind() == ruvia::redis_value::kind_type::error_reply);
                 } else {
                     EXPECT_EQ(replies[1].integer(), std::int64_t{1});
                 }
@@ -2169,7 +2282,7 @@ TEST(Ruvia, redis_pipeline_barriers_follow_writes_on_the_same_connection_and_dra
                     EXPECT_EQ(fsynced[1].integer(), std::int64_t{1});
                 }
             }
-            co_await client.redis().ping();
+            co_await client.executor().ping();
             co_await client.shutdown();
         };
         pool.start();
@@ -2218,7 +2331,7 @@ TEST(Ruvia, redis_pipeline_preserves_large_and_following_coalesced_replies) {
     ruvia::redis_client client(pool.loop(0), peer.config());
     auto exercise = [&]() -> ruvia::task<void> {
         co_await client.connect();
-        auto pipeline = client.redis().pipeline();
+        auto pipeline = client.executor().pipeline();
         pipeline.command("PING").command("PING");
         const auto replies = co_await std::move(pipeline).exec();
         EXPECT_EQ(replies.size(), std::size_t{2});
@@ -2326,7 +2439,7 @@ ruvia::task<void> check_pipeline_abort_and_reconnect(ruvia::redis_client& client
     co_await client.connect();
     std::exception_ptr failure;
     try {
-        auto pipeline = client.redis().with_options(std::move(options)).pipeline();
+        auto pipeline = client.executor().with_options(std::move(options)).pipeline();
         if (barrier.empty()) {
             pipeline.command("STALL");
         } else {
@@ -2346,8 +2459,8 @@ ruvia::task<void> check_pipeline_abort_and_reconnect(ruvia::redis_client& client
         EXPECT_TRUE(rejected);
         // The failed pipeline must return its only slot and retire the partial
         // exchange before a fresh command establishes a new connection.
-        co_await client.redis().ping();
-        auto next = client.redis().pipeline();
+        co_await client.executor().ping();
+        auto next = client.executor().pipeline();
         next.command("PING");
         const auto replies = co_await std::move(next).exec();
         EXPECT_EQ(replies.size(), std::size_t{1});
@@ -2563,7 +2676,7 @@ TEST(Ruvia, redis_client_cold_connect_can_be_discarded_without_starting_the_pool
         ruvia::redis_client client(pool.loop(0), {.host_ = "127.0.0.1"});
         auto discarded = client.connect();
         (void)discarded;
-        EXPECT_THROW((void)client.redis(), std::logic_error);
+        EXPECT_THROW((void)client.executor(), std::logic_error);
     }
     pool.join();
 }
@@ -2841,9 +2954,9 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
         decltype(auto) io_context = ruvia::test::new_test_io_context();
         redis_test_worker worker(io_context);
         ruvia::test::with_connected_redis_client(worker.attachment(), {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
-            const auto text_repo = client.redis().repository<test_redis_user>(test_redis_user_mapping());
-            const auto unsigned_repo = client.redis().repository<test_redis_unsigned_pk_user>(unsigned_mapping);
-            const auto signed_repo = client.redis().repository<test_redis_signed_pk_user>(signed_mapping);
+            const auto text_repo = client.executor().repository<test_redis_user>(test_redis_user_mapping());
+            const auto unsigned_repo = client.executor().repository<test_redis_unsigned_pk_user>(unsigned_mapping);
+            const auto signed_repo = client.executor().repository<test_redis_signed_pk_user>(signed_mapping);
 
             test_redis_user text_changes;
             text_changes.set<"name">("Alice");
@@ -2925,7 +3038,7 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
             std::optional<ruvia::redis_ttl> ttl;
             std::uint64_t deleted_count = 0;
             exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
-                const auto text_repo = connected.redis().repository<test_redis_user>(test_redis_user_mapping());
+                const auto text_repo = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
                 test_redis_user changes;
                 changes.set<"name">("Alice");
                 updated_count = (co_await text_repo.update_by_id("u-1", changes)).affected_entities();
@@ -2944,12 +3057,12 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
         ASSERT_EQ(commands.size(), std::size_t{4});
         ASSERT_GE(commands[0].size(), std::size_t{4});
         EXPECT_EQ(commands[0][0], "EVALSHA");
-        EXPECT_EQ(commands[0][3], "ruvia:orm:7573657273:u-1");
-        EXPECT_EQ(commands[1], (std::vector<std::string>{"EXPIRE", "ruvia:orm:7573657273:u-1", "30"}));
-        EXPECT_EQ(commands[2], (std::vector<std::string>{"PTTL", "ruvia:orm:7573657273:u-1"}));
+        EXPECT_EQ(commands[0][3], "users:u-1");
+        EXPECT_EQ(commands[1], (std::vector<std::string>{"EXPIRE", "users:u-1", "30"}));
+        EXPECT_EQ(commands[2], (std::vector<std::string>{"PTTL", "users:u-1"}));
         ASSERT_GE(commands[3].size(), std::size_t{4});
         EXPECT_EQ(commands[3][0], "EVALSHA");
-        EXPECT_EQ(commands[3][3], "ruvia:orm:7573657273:u-1");
+        EXPECT_EQ(commands[3][3], "users:u-1");
     }
 
     {
@@ -2961,7 +3074,7 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
             bool expired = false;
             std::uint64_t deleted_count = 0;
             exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
-                const auto unsigned_repo = connected.redis().repository<test_redis_unsigned_pk_user>(unsigned_mapping);
+                const auto unsigned_repo = connected.executor().repository<test_redis_unsigned_pk_user>(unsigned_mapping);
                 expired = co_await unsigned_repo.expire_by_id(42U, 60s);
                 deleted_count = (co_await unsigned_repo.delete_by_id(42U)).affected_entities();
             });
@@ -2970,11 +3083,108 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
         }
         const auto& commands = server.commands();
         ASSERT_EQ(commands.size(), std::size_t{2});
-        EXPECT_EQ(commands[0], (std::vector<std::string>{"EXPIRE", "ruvia:orm:75706b5f7573657273:42", "60"}));
+        EXPECT_EQ(commands[0], (std::vector<std::string>{"EXPIRE", "upk_users:42", "60"}));
         ASSERT_GE(commands[1].size(), std::size_t{4});
         EXPECT_EQ(commands[1][0], "EVALSHA");
-        EXPECT_EQ(commands[1][3], "ruvia:orm:75706b5f7573657273:42");
+        EXPECT_EQ(commands[1][3], "upk_users:42");
     }
+}
+
+TEST(Ruvia, redis_repository_text_wildcards_scope_multiword_and_escape_question_mark) {
+    const auto text_mapping = ruvia::redis_search_mapping::create<test_redis_user>({
+        .indexes_ = {{.column_ = "name", .kind_ = redis_index_kind::text}},
+    });
+    redis_command_server server(std::vector<std::string>{
+        "*1\r\n:0\r\n",
+        "*1\r\n:0\r\n",
+        "*1\r\n:0\r\n",
+    });
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
+    redis_test_worker worker(io_context);
+    {
+        ruvia::redis_client client(worker.loop(), make_redis_config(server));
+        exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
+            const auto repo = connected.executor().repository<test_redis_user>(text_mapping);
+            EXPECT_TRUE((co_await repo.find({.where_ = test_redis_user::column<"name">().starts_with("foo bar")})).empty());
+            EXPECT_TRUE((co_await repo.find({.where_ = test_redis_user::column<"name">().starts_with(" foo ")})).empty());
+            EXPECT_TRUE((co_await repo.find({.where_ = test_redis_user::column<"name">().contains("a?b c")})).empty());
+            EXPECT_TRUE(throws_invalid_argument([&] {
+                (void)repo.find({.where_ = test_redis_user::column<"name">().starts_with("   ")});
+            }));
+        });
+    }
+    const auto& commands = server.commands();
+    ASSERT_EQ(commands.size(), std::size_t{3});
+    ASSERT_GE(commands[0].size(), std::size_t{3});
+    EXPECT_EQ(commands[0][2], "@name:(foo* bar*)");
+    ASSERT_GE(commands[1].size(), std::size_t{3});
+    EXPECT_EQ(commands[1][2], "@name:foo*");
+    ASSERT_GE(commands[2].size(), std::size_t{3});
+    EXPECT_EQ(commands[2][2], "@name:(*a\\?b* *c*)");
+}
+
+TEST(Ruvia, redis_repository_rejects_untrusted_non_string_and_empty_pk_replies_with_protocol_error) {
+    // 1. HGETALL with non-string field value (integer instead of bulk string)
+    // 2. HMGET projection with non-string value
+    // 3. HMGET projection selecting primary key when stored primary key is empty ""
+    redis_command_server server(std::vector<std::string>{
+        "*4\r\n$2\r\nid\r\n$3\r\nu-1\r\n$4\r\nname\r\n:42\r\n",
+        "*2\r\n$3\r\nu-1\r\n:42\r\n",
+        "*2\r\n$0\r\n\r\n$5\r\nAlice\r\n",
+    });
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
+    redis_test_worker worker(io_context);
+    ruvia::redis_client client(worker.loop(), make_redis_config(server));
+    exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto repo = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
+        auto expect_protocol_error = [](auto task_op) -> ruvia::task<void> {
+            bool got_protocol_error = false;
+            try {
+                (void)co_await std::move(task_op);
+            } catch (const ruvia::redis_error& err) {
+                got_protocol_error = err.code() == ruvia::backend_error_code::protocol_error;
+            }
+            EXPECT_TRUE(got_protocol_error);
+        };
+        co_await expect_protocol_error(repo.find_by_id("u-1"));
+        co_await expect_protocol_error(repo.find_by_id("u-1", {"id", "name"}));
+        co_await expect_protocol_error(repo.find_by_id("u-1", {"id", "name"}));
+    });
+}
+
+TEST(Ruvia, redis_repository_update_short_circuits_pk_only_and_validates_expiration) {
+    redis_command_server server(std::vector<std::string>{});
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
+    redis_test_worker worker(io_context);
+    {
+        ruvia::redis_client client(worker.loop(), make_redis_config(server));
+        std::uint64_t pk_only_affected = 99;
+        std::uint64_t unset_dirty_affected = 99;
+        bool expired_rejected = false;
+        exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
+            const auto repo = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
+            test_redis_user pk_only;
+            pk_only.set<"id">("u-1");
+            pk_only_affected = (co_await repo.update(pk_only)).affected_entities();
+
+            test_redis_user unset_dirty;
+            unset_dirty.set<"id">("u-1");
+            unset_dirty.clear_dirty();
+            unset_dirty.mark_dirty<"name">();
+            unset_dirty_affected = (co_await repo.update(unset_dirty)).affected_entities();
+
+            co_await connected.shutdown();
+            try {
+                (void)repo.update(pk_only);
+            } catch (const std::logic_error&) {
+                expired_rejected = true;
+            }
+        });
+        EXPECT_EQ(pk_only_affected, std::uint64_t{0});
+        EXPECT_EQ(unset_dirty_affected, std::uint64_t{0});
+        EXPECT_TRUE(expired_rejected);
+    }
+    EXPECT_TRUE(server.commands().empty());
 }
 
 }  // namespace redis_repository_core_tests
@@ -3000,7 +3210,7 @@ RUVIA_REDIS_ENTITY(
     RUVIA_REDIS_COLUMN(handle, std::string),
     RUVIA_REDIS_COLUMN(tier, account_tier),
     RUVIA_REDIS_COLUMN(credits, std::int64_t),
-    RUVIA_REDIS_COLUMN(note, std::string, {.nullable_ = true}))
+    RUVIA_REDIS_COLUMN(note, std::string, {.nullable_ = true}));
 
 RUVIA_MODEL(
     surface_redis_patch_dto,
@@ -3025,7 +3235,7 @@ TEST(Ruvia, redis_entity_interop) {
     acct.set<"id">(uid).set<"handle">("alice").set<"tier">(account_tier::pro).set<"credits">(100).set<"note">("vip");
 
     auto cloned = acct.clone();
-    auto patch = ruvia::parse_json<surface_redis_patch_dto>(R"({"credits":250,"note":null})").take_value();
+    auto patch = ruvia::parse_json<surface_redis_patch_dto>(R"({"credits":250,"note":null})").value();
     ruvia::apply_model_patch(cloned, patch);
     EXPECT_EQ(cloned.get<"credits">(), 250);
     EXPECT_TRUE(cloned.is_null<"note">());
@@ -3039,4 +3249,19 @@ TEST(Ruvia, redis_entity_interop) {
     EXPECT_EQ(dto.get<"tier">(), account_tier::pro);
     EXPECT_EQ(dto.get<"credits">(), 250);
     EXPECT_TRUE(dto.is_null<"note">());
+
+    // Vector arguments deduce cleanly through argument_list<T> on redis_field_reference::in / not_in.
+    const auto mapping = ruvia::redis_search_mapping::create<surface_redis_account>({
+        .indexes_ = {
+            {.column_ = "handle", .kind_ = ruvia::redis_index_kind::tag},
+            {.column_ = "credits", .kind_ = ruvia::redis_index_kind::numeric},
+        },
+    });
+    const std::vector<std::string> handles{"alice", "bob"};
+    const std::vector<std::int64_t> credit_tiers{100, 250};
+    const auto compiled = mapping.compile_find({
+        .where_ = surface_redis_account::column<"handle">().in(handles) &&
+            surface_redis_account::column<"credits">().not_in(credit_tiers),
+    });
+    EXPECT_FALSE(compiled.arguments().empty());
 }

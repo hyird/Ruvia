@@ -22,7 +22,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
-#include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/static_root.h"
@@ -35,10 +34,6 @@ namespace ruvia::detail {
     }
     const auto c = path.front();
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
-[[noreturn]] inline void throw_invalid_static_file_path() {
-    throw http_error({.status_ = ruvia::http_status::forbidden, .code_ = "forbidden", .message_ = "invalid static file path"});
 }
 
 // Web static-file path policy: validate a decoded file path relative to the
@@ -183,7 +178,7 @@ struct static_root_memory_variant final {
 
 struct static_root_entry final {
     std::string relative_path_;
-    http_native_path_string_type file_path_;
+    http_native_path_string file_path_;
     std::string content_type_;
     std::uint64_t size_{0};
     http_response_file_identity identity_{http_response_file_identity::unchecked()};
@@ -199,7 +194,7 @@ struct static_root_entry final {
 };
 
 struct static_root_state final {
-    http_native_path_string_type root_;
+    http_native_path_string root_;
     static_root_config_storage config_;
     std::vector<static_root_entry> entries_;
     std::vector<std::string> directories_;
@@ -277,7 +272,7 @@ private:
 
 class static_root_entry_view final {
 public:
-    [[nodiscard]] const http_native_path_char_type* file_path() const noexcept {
+    [[nodiscard]] const http_native_path_char* file_path() const noexcept {
         return file_path_;
     }
 
@@ -349,7 +344,7 @@ public:
 private:
     friend class static_root_access;
 
-    static_root_entry_view(const http_native_path_char_type* file_path, std::string_view content_type_value, std::string_view cache_control_value, std::string_view etag, std::string_view last_modified, std::uint64_t size, http_response_file_identity identity, std::uint64_t modified_token, std::time_t modified_seconds, static_range_request_policy range_requests, static_response_validator_policy response_validators, bool directly_servable, const std::vector<static_root_memory_variant>* memory_variants, const std::shared_ptr<const std::string>* resident_bytes) noexcept :
+    static_root_entry_view(const http_native_path_char* file_path, std::string_view content_type_value, std::string_view cache_control_value, std::string_view etag, std::string_view last_modified, std::uint64_t size, http_response_file_identity identity, std::uint64_t modified_token, std::time_t modified_seconds, static_range_request_policy range_requests, static_response_validator_policy response_validators, bool directly_servable, const std::vector<static_root_memory_variant>* memory_variants, const std::shared_ptr<const std::string>* resident_bytes) noexcept :
         file_path_(file_path),
         content_type_(content_type_value),
         cache_control_(cache_control_value),
@@ -365,7 +360,7 @@ private:
         memory_variants_(memory_variants),
         resident_bytes_(resident_bytes) {}
 
-    const http_native_path_char_type* file_path_;
+    const http_native_path_char* file_path_;
     std::string_view content_type_;
     std::string_view cache_control_;
     std::string_view etag_;
@@ -396,14 +391,14 @@ private:
     friend class static_root_access;
 
 #if defined(__unix__)
-    static_root_entry_open(std::shared_ptr<const native_file_descriptor> root_directory, http_native_path_string_type open_path, http_response_file_identity identity, std::uint64_t size, bool checked) noexcept :
+    static_root_entry_open(std::shared_ptr<const native_file_descriptor> root_directory, http_native_path_string open_path, http_response_file_identity identity, std::uint64_t size, bool checked) noexcept :
         root_directory_(std::move(root_directory)),
         open_path_(std::move(open_path)),
         identity_(identity),
         size_(size),
         checked_(checked) {}
 #else
-    static_root_entry_open(http_native_path_string_type open_path, http_response_file_identity identity, std::uint64_t size, bool checked) noexcept :
+    static_root_entry_open(http_native_path_string open_path, http_response_file_identity identity, std::uint64_t size, bool checked) noexcept :
         open_path_(std::move(open_path)),
         identity_(identity),
         size_(size),
@@ -415,7 +410,7 @@ private:
 #endif
     // Beneath the root on POSIX, the canonical path on Windows; in the
     // synchronized process resource, since the pool thread may free it.
-    http_native_path_string_type open_path_;
+    http_native_path_string open_path_;
     http_response_file_identity identity_;
     std::uint64_t size_;
     bool checked_;
@@ -448,10 +443,14 @@ public:
     // Prepare both representations before publication. Reuse previous bytes
     // only for matching metadata; failed identity checks leave the file backed.
     static void prepare_bodies(static_root& root, const static_root* previous, const static_root_resident_options& resident, const static_root_precompression_options& precompression);
+    [[nodiscard]] static std::shared_ptr<const static_root_state> state_owner(const static_root& root) noexcept {
+        return root.state_;
+    }
     // The open of the entry's file for one response, run by the caller on the
     // blocking pool. `checked` also verifies the opened handle against the
     // indexed identity and size, for a response that sends none of its bytes
     // and so is never checked by the transport.
+    [[nodiscard]] static static_root_entry_open entry_open(const static_root_state& state_value, const static_root_entry_view& entry, bool checked);
     [[nodiscard]] static static_root_entry_open entry_open(const static_root& root, const static_root_entry_view& entry, bool checked);
 
 private:
@@ -779,6 +778,25 @@ inline void validate_static_root_options(const static_root_options& options) {
     if ((index_file.find('/') != std::string_view::npos) || (index_file.find('\\') != std::string_view::npos) || index_file == "." || index_file == "..") {
         throw std::invalid_argument("invalid static file index name");
     }
+    if (options.resident_max_bytes_.has_value() && *options.resident_max_bytes_ == 0) {
+        throw std::invalid_argument("static file resident max bytes must be greater than zero; use std::nullopt to disable residency");
+    }
+    if (options.resident_budget_bytes_.has_value() && *options.resident_budget_bytes_ == 0) {
+        throw std::invalid_argument("static file resident budget bytes must be greater than zero; use std::nullopt to disable residency");
+    }
+    if (options.resident_max_bytes_.has_value() && options.resident_budget_bytes_.has_value() && *options.resident_max_bytes_ > *options.resident_budget_bytes_) {
+        throw std::invalid_argument("static file resident max bytes must not exceed total resident budget");
+    }
+}
+
+[[nodiscard]] constexpr static_root_resident_options make_static_root_resident_options(const static_root_options& options) noexcept {
+    if (!options.resident_max_bytes_.has_value() || !options.resident_budget_bytes_.has_value()) {
+        return {};
+    }
+    return {
+        .max_file_bytes_ = *options.resident_max_bytes_,
+        .budget_bytes_ = *options.resident_budget_bytes_,
+    };
 }
 
 enum class static_file_selection_mode : std::uint8_t {

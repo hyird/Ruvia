@@ -65,7 +65,7 @@ public:
         if (context_value.request().header("X-Hold-Root").has_value()) {
             held_request_started.store(true, std::memory_order_release);
             while (!release_held_request.load(std::memory_order_acquire)) {
-                if (co_await ruvia::sleep_for(context_value.worker(), std::chrono::milliseconds(1), context_value.stop_token()) == ruvia::sleep_status::stop_requested) {
+                if (co_await ruvia::sleep_for(context_value.worker(), std::chrono::milliseconds(1), context_value.stop_token()) == ruvia::sleep_status::cancelled) {
                     co_return;
                 }
             }
@@ -334,20 +334,28 @@ TEST(Ruvia, document_root_publisher_zero_interval_disables_polling_and_refreshes
         output << "v1";
     }
 
-    EXPECT_THROW((void)ruvia::document_root_publisher(fs::path{}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::document_root_publisher(ruvia::document_root_config{.root_ = fs::path{}}), std::invalid_argument);
     {
-        ruvia::document_root_publisher_options invalid;
+        ruvia::document_root_config invalid;
+        invalid.root_ = root;
         invalid.refresh_interval_ = std::chrono::milliseconds{-1};
-        EXPECT_THROW((void)ruvia::document_root_publisher(root, std::move(invalid)), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::document_root_publisher(std::move(invalid)), std::invalid_argument);
+    }
+    {
+        ruvia::document_root_config zero_interval;
+        zero_interval.root_ = root;
+        zero_interval.refresh_interval_ = std::chrono::milliseconds{0};
+        EXPECT_THROW((void)ruvia::document_root_publisher(std::move(zero_interval)), std::invalid_argument);
     }
 
-    ruvia::document_root_publisher_options options;
-    options.refresh_interval_ = std::chrono::milliseconds{0};
+    ruvia::document_root_config options;
+    options.root_ = root;
+    options.refresh_interval_ = std::nullopt;
     options.static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}};
-    ruvia::document_root_publisher publisher(root, std::move(options));
+    ruvia::document_root_publisher publisher(std::move(options));
 
     EXPECT_TRUE(publisher.valid());
-    EXPECT_EQ(publisher.refresh_interval(), ruvia::timeout_duration{std::chrono::milliseconds{0}});
+    EXPECT_EQ(publisher.refresh_interval(), std::nullopt);
     EXPECT_EQ(publisher.generation(), 1U);
     EXPECT_EQ(publisher.refresh_failures(), 0U);
     {
@@ -442,7 +450,7 @@ TEST(Ruvia, document_root_publisher_refresh_keeps_the_initial_base_of_a_relative
         fs::path saved_{fs::current_path()};
     } restore;
     fs::current_path(directory.path());
-    ruvia::document_root_publisher publisher(root.filename());
+    ruvia::document_root_publisher publisher(ruvia::document_root_config{.root_ = root.filename()});
     const auto initial = publisher.snapshot();
     const auto original = initial->find("original.txt");
     ASSERT_TRUE(original.has_value());
@@ -475,9 +483,10 @@ TEST(Ruvia, document_root_publisher_does_not_restore_a_superseded_refresh) {
     fs::create_directory(root);
     std::ofstream(file, std::ios::binary) << "old";
     const auto mtime = fs::last_write_time(file);
-    ruvia::document_root_publisher_options options;
-    options.static_options_.resident_max_bytes_ = 0;
-    ruvia::document_root_publisher publisher(root, options);
+    ruvia::document_root_config options;
+    options.root_ = root;
+    options.static_options_.resident_max_bytes_ = std::nullopt;
+    ruvia::document_root_publisher publisher(std::move(options));
     const auto initial = publisher.snapshot();
     std::ofstream(staged, std::ios::binary) << "intermediate";
     fs::rename(staged, file);
@@ -598,11 +607,12 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
     fs::last_write_time(asset, initial_time);
     fs::last_write_time(sidecar, initial_time + std::chrono::hours(1));
 
-    ruvia::document_root_publisher_options options;
-    options.refresh_interval_ = std::chrono::milliseconds{0};
+    ruvia::document_root_config options;
+    options.root_ = root;
+    options.refresh_interval_ = std::nullopt;
     options.static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}};
     options.precompress_gzip_ = true;
-    ruvia::document_root_publisher publisher(root, std::move(options));
+    ruvia::document_root_publisher publisher(std::move(options));
 
     ruvia::event_loop_pool pool({.loop_count_ = 1});
     pool.start();

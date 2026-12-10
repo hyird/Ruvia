@@ -18,14 +18,19 @@ struct ngtcp2_callbacks;
 // backed by ngtcp2_crypto_ossl. A driver configures one SSL_CTX per role at
 // startup, creates one http3_quic_tls_session per connection from it, passes
 // the role's install_http3_quic_*_crypto_callbacks as
-// http3_quic_connection_options::configure_crypto_callbacks_, and binds the
+// configure_crypto_callbacks_, and binds the
 // session to the connection before the connection handles its first datagram.
 namespace ruvia {
+
+enum class http3_quic_early_data : std::uint8_t {
+    disabled,
+    enabled,
+};
 
 struct client_tls_config_storage;
 
 // The QUIC-TLS crypto callbacks of a client or server connection, in the
-// shape of http3_quic_configure_crypto_callbacks_type. Packet protection,
+// shape of http3_quic_configure_crypto_callbacks. Packet protection,
 // key updates, Retry integrity and CSPRNG output come from the adapter.
 void install_http3_quic_client_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept;
 void install_http3_quic_server_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept;
@@ -47,7 +52,7 @@ void configure_http3_client_tls_context(ssl_ctx_st& context, const client_tls_co
 // admission). Certificates, client verification, server-name handling and
 // ticket keys stay the caller's. Throws std::runtime_error when the QUIC TLS
 // backend cannot initialize or OpenSSL rejects a setting.
-void configure_http3_server_tls_context(ssl_ctx_st& context, bool early_data);
+void configure_http3_server_tls_context(ssl_ctx_st& context, http3_quic_early_data early_data = http3_quic_early_data::disabled);
 
 // The TLS side of one QUIC connection: its SSL, the ngtcp2_crypto_ossl
 // context and the connection reference the adapter resolves from the SSL.
@@ -94,7 +99,8 @@ public:
     // (RFC 9001 §4.6.1, RFC 9114 §7.2.8), and enables or disables 0-RTT on
     // this session. Throws std::logic_error on a client or unbound session
     // and std::runtime_error when encoding or OpenSSL fails.
-    void bind_server_resumption(std::uint32_t version, const http3_connection_options& options, bool early_data);
+    void bind_server_resumption(std::uint32_t version, const http3_server_options& options, http3_quic_early_data early_data = http3_quic_early_data::disabled);
+    void bind_server_resumption(std::uint32_t version, const http3_quic_server_http_options& options, http3_quic_early_data early_data = http3_quic_early_data::disabled);
 
     // The connection bound to the session owning `tls`, or null while none
     // is bound; for OpenSSL callbacks (such as a new-session callback) that

@@ -25,7 +25,9 @@
 #include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
+#endif
 // RFC 9110 §7.4 / §15.5.20: an origin server rejects with 421 a request for
 // an "https" resource unless the connection is secured by a certificate valid
 // for the target's origin, and unless the peer is a trusted gateway. The
@@ -170,12 +172,12 @@ TEST(Ruvia, requests_the_connection_cannot_carry_are_answered_421) {
 
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms}).listen({
-                                                                                            .address_ = "127.0.0.1",
-                                                                                            .http_ = http_endpoint.port(),
-                                                                                            .https_ = https_endpoint.port(),
-                                                                                            .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
-                                                                                        })
+    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms}).set_listeners({{
+                                                                                                   .address_ = "127.0.0.1",
+                                                                                                   .http_ = http_endpoint.port(),
+                                                                                                   .https_ = https_endpoint.port(),
+                                                                                                   .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
+                                                                                               }})
         .on_start([] {
         started.release();
     });

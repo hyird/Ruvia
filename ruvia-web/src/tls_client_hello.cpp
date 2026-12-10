@@ -250,11 +250,11 @@ std::string tls_client_hello::ja3() const {
     return std::string(digest.data(), digest.size());
 }
 
-std::string tls_client_hello::ja4(bool quic) const {
+std::string tls_client_hello::ja4(connection_carrier carrier) const {
     std::string out;
     out.reserve(36);
 
-    out.push_back(quic ? 'q' : 't');
+    out.push_back(carrier == connection_carrier::quic ? 'q' : 't');
     out.append(ja4_version_code(version()));
 
     const bool has_domain_sni = !server_name_.empty() && !ip_address::try_parse(server_name_).has_value();
@@ -352,12 +352,12 @@ std::string tls_client_hello::peetprint_hash() const {
     return std::string(digest.data(), digest.size());
 }
 
-tls_client_hello_fingerprints tls_client_hello::fingerprints(bool quic) const {
+tls_client_hello_fingerprints tls_client_hello::fingerprints(connection_carrier carrier) const {
     tls_client_hello_fingerprints result;
     result.ja3_raw_ = ja3_raw();
     const auto ja3_md5 = md5_hex_lower(result.ja3_raw_);
     result.ja3_.assign(ja3_md5.data(), ja3_md5.size());
-    result.ja4_ = ja4(quic);
+    result.ja4_ = ja4(carrier);
     result.peetprint_ = peetprint();
     const auto peet_md5 = md5_hex_lower(result.peetprint_);
     result.peetprint_hash_.assign(peet_md5.data(), peet_md5.size());
@@ -588,20 +588,20 @@ std::optional<tls_client_hello> parse_tls_client_hello(std::string_view message)
     return parse_tls_client_hello(std::span<const std::byte>(reinterpret_cast<const std::byte*>(message.data()), message.size()));
 }
 
-std::optional<tls_client_hello_fingerprints> compute_tls_client_hello_fingerprints(std::span<const std::byte> message, bool quic) {
+std::optional<tls_client_hello_fingerprints> compute_tls_client_hello_fingerprints(std::span<const std::byte> message, connection_carrier carrier) {
     const auto parsed = parse_tls_client_hello(message);
     if (!parsed.has_value()) {
         return std::nullopt;
     }
-    return parsed->fingerprints(quic);
+    return parsed->fingerprints(carrier);
 }
 
-std::optional<tls_client_hello_fingerprints> compute_tls_client_hello_fingerprints(std::string_view message, bool quic) {
+std::optional<tls_client_hello_fingerprints> compute_tls_client_hello_fingerprints(std::string_view message, connection_carrier carrier) {
     const auto parsed = parse_tls_client_hello(message);
     if (!parsed.has_value()) {
         return std::nullopt;
     }
-    return parsed->fingerprints(quic);
+    return parsed->fingerprints(carrier);
 }
 
 }  // namespace ruvia

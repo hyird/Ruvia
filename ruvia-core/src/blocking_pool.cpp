@@ -21,6 +21,7 @@
 #include "runtime_thread.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia {
 
@@ -102,7 +103,6 @@ struct blocking_pool::impl_type final {
         // Reserved/queued posts occupy at most queue_capacity_ nodes;
         // each thread may also hold one node while moving its callable out.
         nodes_.resize(queue_capacity_ + thread_count_);
-        busy_.resize(thread_count_);
         for (auto& node : nodes_) {
             node.next_ = free_head_;
             free_head_ = &node;
@@ -113,8 +113,8 @@ struct blocking_pool::impl_type final {
         threads_.reserve(thread_count_);
         try {
             for (std::size_t i = 0; i < thread_count_; ++i) {
-                threads_.emplace_back([owner = self, i]() noexcept {
-                    owner->run(i);
+                threads_.emplace_back([owner = self]() noexcept {
+                    owner->run();
                 });
             }
         } catch (...) {
@@ -127,7 +127,7 @@ struct blocking_pool::impl_type final {
         }
     }
 
-    void run(std::size_t index) noexcept {
+    void run() noexcept {
         struct current_pool_guard final {
             explicit current_pool_guard(const impl_type* pool) noexcept :
                 previous_(std::exchange(g_current_blocking_pool, pool)) {}
@@ -152,7 +152,6 @@ struct blocking_pool::impl_type final {
             auto& node = queue_.pop_front();
             --queued_;
             ++running_;
-            busy_[index] = 1;
             lock.unlock();
 
             try {
@@ -171,7 +170,6 @@ struct blocking_pool::impl_type final {
             node.next_ = free_head_;
             free_head_ = &node;
             --running_;
-            busy_[index] = 0;
             ++completed_;
         }
     }
@@ -230,9 +228,9 @@ struct blocking_pool::impl_type final {
         return nullptr;
     }
 
-    void join() {
-        if (const auto* rejection = join_rejection()) {
-            throw std::logic_error(rejection);
+    void join() noexcept {
+        if (join_rejection() != nullptr) {
+            std::terminate();
         }
         request_stop();
         std::vector<detail::runtime_thread> joining_threads;
@@ -247,13 +245,8 @@ struct blocking_pool::impl_type final {
             try {
                 join_threads(joining_threads);
             } catch (...) {
-                // Return the thread handles so another caller can join those
-                // still joinable after partial progress.
-                lock.lock();
-                threads_.swap(joining_threads);
-                join_phase_ = join_phase::pending;
-                condition_.notify_all();
-                throw;
+                report_unhandled_failure("blocking pool join", std::current_exception());
+                std::terminate();
             }
             lock.lock();
             join_phase_ = join_phase::joined;
@@ -262,42 +255,6 @@ struct blocking_pool::impl_type final {
         condition_.wait(lock, [this] {
             return (stop_drain_thread_ == std::thread::id{} || stop_drain_thread_ == std::this_thread::get_id()) && reserved_ == 0;
         });
-    }
-
-    // After the stop is published an idle thread can only leave its loop, so it
-    // is joined and its thread-local state is gone when the pool is. A thread
-    // inside a callable cannot be interrupted and must not delay destruction:
-    // it is detached and keeps this state alive through its own reference.
-    void retire_threads() noexcept {
-        std::vector<detail::runtime_thread> retiring_threads;
-        {
-            std::unique_lock lock(mutex_);
-            condition_.wait(lock, [this] {
-                return stop_drain_thread_ == std::thread::id{} || stop_drain_thread_ == std::this_thread::get_id();
-            });
-            retiring_threads.swap(threads_);
-        }
-        for (std::size_t index = 0; index < retiring_threads.size(); ++index) {
-            auto& thread = retiring_threads[index];
-            if (!thread.joinable()) {
-                continue;
-            }
-            // Once admission stops, a busy slot can only become idle.
-            const bool busy = [this, index] {
-                const std::lock_guard lock(mutex_);
-                return busy_[index] != 0;
-            }();
-            try {
-                if (busy) {
-                    thread.detach();
-                } else {
-                    thread.join();
-                }
-            } catch (...) {
-                report_unhandled_failure("blocking pool thread retirement", std::current_exception());
-                std::terminate();
-            }
-        }
     }
 
     template <typename prepare_type, typename settle_type>
@@ -329,8 +286,6 @@ struct blocking_pool::impl_type final {
     detail::intrusive_fifo<node_type> queue_;
     std::vector<node_type> nodes_;
     std::vector<detail::runtime_thread> threads_;
-    // Indexed like threads_; set while that thread holds a claimed callable.
-    std::vector<unsigned char> busy_;
     node_type* free_head_{nullptr};
     std::size_t queued_{0};
     std::size_t reserved_{0};
@@ -350,8 +305,12 @@ blocking_pool::blocking_pool(blocking_pool_options options) :
 }
 
 blocking_pool::~blocking_pool() {
-    request_stop();
-    impl_->retire_threads();
+    if (detail::blocking_pool_access::join_rejection(*this) != nullptr) {
+        std::terminate();
+    }
+    const auto owner = impl_;
+    owner->request_stop();
+    owner->join();
 }
 
 std::size_t blocking_pool::thread_count() const noexcept {
@@ -428,18 +387,18 @@ auto blocking_pool::impl_type::post(prepare_type prepare, settle_type settle) {
     return settle(post_status::accepted, nullptr);
 }
 
-post_result<> blocking_pool::post(move_only_function<void()> task_value) {
-    if (!task_value) {
+post_result<> blocking_pool::post(move_only_function<void()> work) {
+    if (!work) {
         throw std::invalid_argument("blocking pool requires a callable task");
     }
     const auto owner = impl_;
-    return owner->post([&task_value](move_only_function<void()>& slot) noexcept {
-        slot = std::move(task_value);
-    }, [&task_value](post_status status, move_only_function<void()>* rejected) {
+    return owner->post([&work](move_only_function<void()>& slot) noexcept {
+        slot = std::move(work);
+    }, [&work](post_status status, move_only_function<void()>* rejected) {
         if (status == post_status::accepted) {
             return detail::delivery_access::accept<post_result<>>();
         }
-        return detail::delivery_access::reject<post_result<>>(status, std::move(rejected == nullptr ? task_value : *rejected));
+        return detail::delivery_access::reject<post_result<>>(status, std::move(rejected == nullptr ? work : *rejected));
     });
 }
 
@@ -456,7 +415,13 @@ post_status detail::blocking_pool_access::post_factory(blocking_pool& pool, move
 }
 
 const char* detail::blocking_pool_access::join_rejection(const blocking_pool& pool) noexcept {
-    return pool.impl_->join_rejection();
+    if (const auto* rejection = pool.impl_->join_rejection()) {
+        return rejection;
+    }
+    if (worker_ref::current().blocking_pool() == &pool) {
+        return "cannot join a blocking pool from a worker bound to it";
+    }
+    return nullptr;
 }
 
 void blocking_pool::request_stop() noexcept {
@@ -465,6 +430,9 @@ void blocking_pool::request_stop() noexcept {
 }
 
 void blocking_pool::join() {
+    if (const auto* rejection = detail::blocking_pool_access::join_rejection(*this)) {
+        throw std::logic_error(rejection);
+    }
     const auto owner = impl_;
     owner->join();
 }

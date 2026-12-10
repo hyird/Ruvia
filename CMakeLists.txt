@@ -81,15 +81,17 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON CACHE BOOL "" FORCE)
 endif()
 
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg.json")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg.json" _ruvia_manifest)
-string(JSON _ruvia_version GET "${_ruvia_manifest}" version-string)
+string(JSON _ruvia_version GET "${_ruvia_manifest}" version-semver)
+string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" _ruvia_project_version "${_ruvia_version}")
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(CMAKE_MSVC_RUNTIME_LIBRARY
         "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-project(ruvia VERSION ${_ruvia_version} LANGUAGES C CXX)
+project(ruvia VERSION ${_ruvia_project_version} LANGUAGES C CXX)
 
 if(WIN32 AND NOT MSVC)
     message(FATAL_ERROR "Ruvia Windows builds require MSVC")
@@ -224,15 +226,29 @@ if(PROJECT_VERSION_MAJOR EQUAL 0)
 else()
     set(_ruvia_version_compatibility SameMajorVersion)
 endif()
+set(_ruvia_package_version_file "${CMAKE_CURRENT_BINARY_DIR}/ruviaConfigVersion.cmake")
 write_basic_package_version_file(
-    ${CMAKE_CURRENT_BINARY_DIR}/ruviaConfigVersion.cmake
+    "${_ruvia_package_version_file}"
     VERSION ${PROJECT_VERSION}
     COMPATIBILITY ${_ruvia_version_compatibility}
 )
+if(NOT _ruvia_version STREQUAL PROJECT_VERSION)
+    # CMake find_package() only accepts numeric version requests. Require
+    # explicit, unversioned opt-in rather than satisfying a stable request.
+    file(READ "${_ruvia_package_version_file}" _ruvia_version_checks)
+    file(WRITE "${_ruvia_package_version_file}"
+        "if(PACKAGE_FIND_VERSION)\n"
+        "    set(PACKAGE_VERSION \"${_ruvia_version}\")\n"
+        "    set(PACKAGE_VERSION_COMPATIBLE FALSE)\n"
+        "    set(PACKAGE_VERSION_EXACT FALSE)\n"
+        "    return()\n"
+        "endif()\n"
+        "${_ruvia_version_checks}")
+endif()
 install(
     FILES
         ${CMAKE_CURRENT_BINARY_DIR}/ruviaConfig.cmake
-        ${CMAKE_CURRENT_BINARY_DIR}/ruviaConfigVersion.cmake
+        "${_ruvia_package_version_file}"
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ruvia
     COMPONENT Development
 )

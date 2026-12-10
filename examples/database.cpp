@@ -87,7 +87,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> create_user(ruvia::context& c) {
-        const auto name = co_await c.request().body_text();
+        const auto name = co_await c.read_body_text();
         std::uint64_t id = 0;
         co_await insert_user(c, name, id);
         std::string body;
@@ -116,7 +116,7 @@ private:
                 if (name.status_ != ruvia::unique_lookup_status::found) {
                     throw std::runtime_error("users query did not return exactly one name column");
                 }
-                body.append(name.value_->value().value_or(""));
+                body.append(name.value_.as<std::string_view>().value_or(""));
                 body.push_back('\n');
             }
         }
@@ -133,7 +133,7 @@ private:
             if (returned_id.status_ != ruvia::unique_lookup_status::found) {
                 throw std::runtime_error("PostgreSQL INSERT did not return exactly one id column");
             }
-            id = returned_id.value_->as<std::uint64_t>().value();
+            id = returned_id.value_.as<std::uint64_t>().value();
         } else {
             const auto result_value = co_await ruvia::db(c).execute<"INSERT INTO users(name) VALUES (?)">(name);
             id = result_value.last_insert_id().value_or(0);
@@ -142,12 +142,12 @@ private:
     }
 
     static ruvia::task<void> transfer_funds(ruvia::context& c) {
-        auto tx = co_await ruvia::db(c).begin_transaction();
-        const auto operations = tx.with_options({.timeout_ = std::chrono::seconds(5)});
-        (void)co_await operations.execute(driver_ == ruvia::db_driver::postgresql ? "UPDATE accounts SET balance = balance - $1 WHERE id = $2" : "UPDATE accounts SET balance = balance - ? WHERE id = ?", 100, 1);
-        (void)co_await operations.execute(driver_ == ruvia::db_driver::postgresql ? "UPDATE accounts SET balance = balance + $1 WHERE id = $2" : "UPDATE accounts SET balance = balance + ? WHERE id = ?", 100, 2);
-        co_await tx.commit({.timeout_ = std::chrono::seconds(5)});
-        co_return;
+        co_await ruvia::db(c).in_transaction([](ruvia::db_transaction& tx) -> ruvia::task<void> {
+            const auto operations = tx.with_options({.timeout_ = std::chrono::seconds(5)});
+            (void)co_await operations.execute(driver_ == ruvia::db_driver::postgresql ? "UPDATE accounts SET balance = balance - $1 WHERE id = $2" : "UPDATE accounts SET balance = balance - ? WHERE id = ?", 100, 1);
+            (void)co_await operations.execute(driver_ == ruvia::db_driver::postgresql ? "UPDATE accounts SET balance = balance + $1 WHERE id = $2" : "UPDATE accounts SET balance = balance + ? WHERE id = ?", 100, 2);
+            co_await tx.commit({.timeout_ = std::chrono::seconds(5)});
+        });
     }
 
     static inline ruvia::db_driver driver_{ruvia::db_driver::mariadb};
@@ -200,7 +200,7 @@ int main() {
             }
         }
         database_controller::set_driver(config.driver_);
-        ruvia::use_db(app, config);
+        app.install(ruvia::use_db(config));
 
         app.listen({.address_ = "0.0.0.0", .http_ = 8086}).workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
     } catch (...) {

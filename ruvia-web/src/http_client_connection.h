@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "http2_client_session.h"
+#include "http_client_config_storage.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
 #include "ruvia/client_tcp_transport.h"
@@ -115,6 +116,9 @@ public:
         return alias_route_;
     }
     [[nodiscard]] bool serves(std::string_view dial_host, std::uint16_t dial_port, std::string_view server_name, client_alpn alpn) const noexcept;
+    [[nodiscard]] const http_origin_pool_key& origin_key() const noexcept {
+        return origin_key_;
+    }
     // Kept between uses: an HTTP/1 connection between exchanges, or an HTTP/2
     // session admitting streams without any.
     [[nodiscard]] bool idle() const noexcept;
@@ -209,6 +213,7 @@ private:
     // The route's transport names; transport_ borrows them, so they precede it.
     std::string dial_host_;
     std::string server_name_;
+    http_origin_pool_key origin_key_;
 
 public:
     client_tcp_transport transport_;
@@ -270,7 +275,7 @@ private:
     void publish_http2_head(http2_stream& stream, http_stream_response_head_event& event);
     void consume_http2_data(http_stream_id stream_id, std::string_view bytes, http_received_data_credit credit);
     void finish_http2_message(http_stream_id stream_id, http_stream_message_end_event& end);
-    [[nodiscard]] task<bool> send_http2_request_data(http2_stream& stream, std::string_view bytes, http2_end_stream end_stream, const http_client_output_queue* upload = nullptr);
+    [[nodiscard]] task<bool> send_http2_request_data(http2_stream& stream, std::string_view bytes, http_stream_end end_stream, const http_client_output_queue* upload = nullptr);
     [[nodiscard]] task<bool> finish_http2_upload(const http_client_request_storage& request, http2_stream& stream, const http_client_output_queue& upload);
     [[nodiscard]] task<void> stream_http2_upload(const http_client_request_storage& request, http2_stream& stream, http_client_output_queue& upload);
     // The one wait for a previous HTTP/2 generation to retire: its session and

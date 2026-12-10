@@ -49,7 +49,7 @@ struct response_stream_output final {
 
 template <typename operation_type>
 auto run_response_stream_output(response_stream_output output, ruvia::operation_options operation, const char* operation_name, operation_type start) -> decltype(start(output.target_)) {
-    auto lease = ruvia::claim_operation_lane(output.active_, response_stream_lane_in_progress);
+    auto lease = ruvia::acquire_operation_lane(output.active_, response_stream_lane_in_progress);
     ruvia::operation_interrupt interrupt(output.interrupts_, output.worker_, operation, output.context_, &ruvia::detail::context_access::reset_interrupted_request, operation_name);
     try {
         if constexpr (std::is_void_v<typename decltype(start(output.target_))::value_type>) {
@@ -91,22 +91,6 @@ void sse_writer::expire_capability() noexcept {
     writer_ = nullptr;
 }
 
-http_tunnel& context::tunnel() & {
-    const auto* output = response_output().tunnel();
-    if (output == nullptr) {
-        throw std::logic_error("HTTP tunnel is available only in an established CONNECT route");
-    }
-    return output->tunnel();
-}
-
-websocket& context::websocket() & {
-    const auto* output = response_output().get_websocket();
-    if (output == nullptr) {
-        throw std::logic_error("websocket is not available");
-    }
-    return output->get_websocket();
-}
-
 task<std::optional<std::string_view>> detail::read_text_chunk(task<std::optional<std::span<const std::byte>>> read) {
     const auto chunk = co_await std::move(read);
     if (!chunk) {
@@ -119,7 +103,7 @@ namespace {
 
 template <typename view_type>
 task<std::optional<view_type>> read_body(function_ref<task<std::optional<std::span<const std::byte>>>(operation_options)> read, bool& read_active, operation_options operation) {
-    auto lease = ruvia::claim_operation_lane(read_active, "request body read is already in progress");
+    auto lease = ruvia::acquire_operation_lane(read_active, "request body read is already in progress");
     const auto chunk = co_await read(std::move(operation));
     if (!chunk) {
         co_return std::nullopt;
@@ -169,7 +153,7 @@ task<stream_commit_result> sse_writer::commit(operation_options operation) & {
 
 task<void> response_stream_writer::write(outbound_bytes chunk, operation_options operation) & {
     require_output();
-    return operation_scope_.attach(run_response_stream_output({target_, output_active_, *interrupts_, *worker_, context_}, std::move(operation), "response stream write", [write = write_, chunk = std::move(chunk).take_string()](void* target) {
+    return operation_scope_.attach(run_response_stream_output({target_, output_active_, *interrupts_, *worker_, context_}, std::move(operation), "response stream write", [write = write_, chunk = std::move(chunk).take_text()](void* target) {
         return write(target, chunk);
     }));
 }
@@ -181,9 +165,15 @@ task<void> detail::streaming_access::write_borrowed(response_stream_writer& writ
     }));
 }
 
+void detail::streaming_access::abort_committed(response_stream_writer& writer) noexcept {
+    if (writer.context_ != nullptr && writer.committed() && !writer.aborted()) {
+        context_access::reset_interrupted_request(writer.context_);
+    }
+}
+
 task<void> response_stream_writer::writeln(outbound_bytes chunk, operation_options operation) & {
     require_active();
-    auto owned = std::move(chunk).take_string();
+    auto owned = std::move(chunk).take_text();
     owned.push_back('\n');
     return write(std::move(owned), std::move(operation));
 }
@@ -246,7 +236,7 @@ void multipart_reader::expire_capability() noexcept {
 }
 
 task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation_options operation) {
-    auto lease = ruvia::claim_operation_lane(read_active_, "multipart body read is already in progress");
+    auto lease = ruvia::acquire_operation_lane(read_active_, "multipart body read is already in progress");
     if (std::holds_alternative<finished_state_type>(state_)) {
         co_return std::nullopt;
     }

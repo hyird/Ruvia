@@ -74,16 +74,17 @@ namespace ruvia {
 
 happy_eyeballs_dialer::happy_eyeballs_dialer(const worker_ref& worker, const asio::ip::tcp::socket::executor_type& executor, const asio::ip::tcp::resolver::results_type& addresses) :
     worker_(worker),
+    executor_(executor),
     changed_(worker),
-    attempts_() {
-    operations_.bind_worker(worker_);
+    attempts_(),
+    operations_(worker) {
     if (addresses.empty()) {
         return;
     }
     attempts_.reserve(addresses.size());
     detail::happy_eyeballs_endpoint_sequence sequence(addresses);
     while (auto endpoint = sequence.take_next()) {
-        attempts_.emplace_back(executor, *endpoint);
+        attempts_.emplace_back(*endpoint);
     }
 }
 
@@ -96,8 +97,8 @@ happy_eyeballs_dialer::~happy_eyeballs_dialer() {
 
 void happy_eyeballs_dialer::close_active() noexcept {
     for (auto& current : attempts_) {
-        if (current.active_) {
-            close_socket(current.socket_);
+        if (current.active_ && current.socket_) {
+            close_socket(*current.socket_);
         }
     }
 }
@@ -107,8 +108,8 @@ void happy_eyeballs_dialer::cancel() noexcept {
         return;
     }
     cancelled_ = true;
-    if (winner_) {
-        close_socket(attempts_[*winner_].socket_);
+    if (winner_ && attempts_[*winner_].socket_) {
+        close_socket(*attempts_[*winner_].socket_);
     }
     winner_.reset();
     delay_.cancel();
@@ -134,7 +135,10 @@ void happy_eyeballs_dialer::on_connect(std::size_t index, const std::error_code&
     } else {
         changed_.notify();
     }
-    close_socket(current.socket_);
+    if (current.socket_) {
+        close_socket(*current.socket_);
+        current.socket_.reset();
+    }
 }
 
 task<happy_eyeballs_result> happy_eyeballs_dialer::connect() & {
@@ -161,16 +165,22 @@ task<happy_eyeballs_result> happy_eyeballs_dialer::run_race() {
             }
             const auto index = dialer_.next_++;
             auto& current = dialer_.attempts_[index];
-            current.active_ = true;
-            ++dialer_.active_;
             try {
-                current.socket_.async_connect(current.endpoint_, [&dialer = dialer_, index](const std::error_code& error) noexcept {
+                current.socket_.emplace(dialer_.executor_);
+                current.active_ = true;
+                ++dialer_.active_;
+                current.socket_->async_connect(current.endpoint_, [&dialer = dialer_, index](const std::error_code& error) noexcept {
                     dialer.on_connect(index, error);
                 });
             } catch (...) {
-                current.active_ = false;
-                --dialer_.active_;
-                close_socket(current.socket_);
+                if (current.active_) {
+                    current.active_ = false;
+                    --dialer_.active_;
+                }
+                if (current.socket_) {
+                    close_socket(*current.socket_);
+                    current.socket_.reset();
+                }
                 dialer_.failure_ = std::current_exception();
                 dialer_.cancel();
                 return detail::happy_eyeballs_launch_status::stopped;
@@ -184,8 +194,8 @@ task<happy_eyeballs_result> happy_eyeballs_dialer::run_race() {
             return dialer_.active_ != 0;
         }
         void close_losers(std::optional<std::size_t> keep_winner) noexcept {
-            if (!keep_winner && dialer_.winner_) {
-                close_socket(dialer_.attempts_[*dialer_.winner_].socket_);
+            if (!keep_winner && dialer_.winner_ && dialer_.attempts_[*dialer_.winner_].socket_) {
+                close_socket(*dialer_.attempts_[*dialer_.winner_].socket_);
             }
             dialer_.close_active();
         }
@@ -207,7 +217,8 @@ task<happy_eyeballs_result> happy_eyeballs_dialer::run_race() {
         co_return happy_eyeballs_result{{}, asio::error::operation_aborted};
     }
     if (winner_) {
-        auto socket = std::move(attempts_[*winner_].socket_);
+        auto socket = std::move(*attempts_[*winner_].socket_);
+        attempts_[*winner_].socket_.reset();
         co_return happy_eyeballs_result{std::move(socket), {}};
     }
     co_return happy_eyeballs_result{{}, last_error_ ? last_error_ : std::error_code(asio::error::host_unreachable)};

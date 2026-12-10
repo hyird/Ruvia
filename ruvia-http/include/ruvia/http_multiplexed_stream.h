@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -9,12 +10,19 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/http2_frame.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_priority.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_request_content_plan.h"
+#include "ruvia/http_request_expectation.h"
 #include "ruvia/http_request_head_view.h"
 
 // The stream-level contract shared by http2_connection and http3_connection:
@@ -35,6 +43,35 @@
 namespace ruvia {
 
 using http_stream_id = std::uint64_t;
+
+// HTTP/3 error codes (RFC 9114 §8.1), the QPACK codes (RFC 9204 §6) and
+// H3_DATAGRAM_ERROR (RFC 9297 §5.2), carried by RESET_STREAM, STOP_SENDING
+// and CONNECTION_CLOSE. A received code outside this list, including the
+// reserved 0x1f * N + 0x21 values, keeps its exact value; RFC 9114 §9 makes
+// an unknown code equivalent to H3_NO_ERROR.
+enum class http3_error_code : std::uint64_t {
+    no_error = 0x0100,
+    general_protocol_error = 0x0101,
+    internal_error = 0x0102,
+    stream_creation_error = 0x0103,
+    closed_critical_stream = 0x0104,
+    frame_unexpected = 0x0105,
+    frame_error = 0x0106,
+    excessive_load = 0x0107,
+    id_error = 0x0108,
+    settings_error = 0x0109,
+    missing_settings = 0x010a,
+    request_rejected = 0x010b,
+    request_cancelled = 0x010c,
+    request_incomplete = 0x010d,
+    message_error = 0x010e,
+    connect_error = 0x010f,
+    version_fallback = 0x0110,
+    qpack_decompression_failed = 0x0200,
+    qpack_encoder_stream_error = 0x0201,
+    qpack_decoder_stream_error = 0x0202,
+    datagram_error = 0x33,
+};
 
 enum class http_connection_role : std::uint8_t {
     client,
@@ -184,7 +221,180 @@ struct http_stream_event_access final {
     }
 };
 
+struct http_stream_request_head_access;
+class binary_request_head_decoder;
+
 }  // namespace detail
+
+enum class http2_request_pseudo_header : std::uint8_t {
+    method,
+    scheme,
+    authority,
+    path,
+    protocol,
+};
+
+struct http_stream_request_view final {
+    std::string_view method_{};
+    std::string_view scheme_{};
+    std::string_view path_{};
+    std::string_view authority_{};
+    std::string_view protocol_{};
+    // HTTP/2 (RFC 9113 §8.3): pseudo-header fields decoded on wire in order.
+    // Empty for HTTP/3 and locally synthesized push requests.
+    std::span<const http2_request_pseudo_header> pseudo_header_order_{};
+};
+
+struct http_stream_request_snapshot final {
+    http_request_content_indication content_{http_request_content_indication::no_content};
+    std::optional<std::uint64_t> declared_content_length_{};
+    std::optional<http_priority_fields> priority_update_{};
+    bool body_open_{false};
+    bool connect_pending_{false};
+    // Captured from initial HEADERS (including CONNECT); stays fixed as DATA arrives.
+    bool initial_end_stream_{false};
+};
+
+// A validated HTTP/2 or HTTP/3 request head (RFC 9113 §8.3, RFC 9114 §4.3.1),
+// published as a standalone value object with one contiguous text arena (`storage_`)
+// and zero resident header state kept on the stream engine.
+// References, views and the result of build_request() borrow this event.
+// Moving or destroying the event ends those borrows; reacquire them from the
+// moved-to event. Moving or destroying the connection does not affect them.
+class http_stream_request_head_event final {
+public:
+    ~http_stream_request_head_event() = default;
+    http_stream_request_head_event(const http_stream_request_head_event&) = delete;
+    http_stream_request_head_event& operator=(const http_stream_request_head_event&) = delete;
+    http_stream_request_head_event(http_stream_request_head_event&& other) noexcept;
+    http_stream_request_head_event& operator=(http_stream_request_head_event&&) = delete;
+
+    [[nodiscard]] http_stream_id stream_id() const noexcept {
+        return stream_id_;
+    }
+    [[nodiscard]] http_protocol_version protocol_version() const noexcept {
+        return protocol_version_;
+    }
+    [[nodiscard]] std::string_view method() const& noexcept RUVIA_LIFETIMEBOUND {
+        return slice(method_);
+    }
+    std::string_view method() const&& = delete;
+    [[nodiscard]] std::string_view scheme() const& noexcept RUVIA_LIFETIMEBOUND {
+        return slice(scheme_);
+    }
+    std::string_view scheme() const&& = delete;
+    [[nodiscard]] std::string_view authority() const& noexcept RUVIA_LIFETIMEBOUND {
+        return has_authority_ ? slice(authority_) : (has_host_ ? slice(host_) : std::string_view{});
+    }
+    std::string_view authority() const&& = delete;
+    [[nodiscard]] std::string_view path() const& noexcept RUVIA_LIFETIMEBOUND {
+        return slice(path_);
+    }
+    std::string_view path() const&& = delete;
+    [[nodiscard]] std::string_view protocol() const& noexcept RUVIA_LIFETIMEBOUND {
+        return slice(protocol_);
+    }
+    std::string_view protocol() const&& = delete;
+    // Extended CONNECT canonical :protocol token (empty when not extended CONNECT).
+    [[nodiscard]] std::string_view connect_protocol() const& noexcept RUVIA_LIFETIMEBOUND {
+        return http_canonical_extended_connect_protocol(slice(protocol_));
+    }
+    std::string_view connect_protocol() const&& = delete;
+    // CONNECT, with or without :protocol (RFC 9113 §8.5, RFC 9114 §4.4, RFC 9220).
+    [[nodiscard]] bool connect() const noexcept {
+        return standard_connect_ || protocol_.size_ != 0;
+    }
+    [[nodiscard]] bool stream_ended() const noexcept {
+        return snapshot_.initial_end_stream_;
+    }
+    [[nodiscard]] bool early_data() const noexcept {
+        return early_data_;
+    }
+    [[nodiscard]] http_request_content_indication content() const noexcept {
+        return content_;
+    }
+    [[nodiscard]] std::optional<std::uint64_t> declared_content_length() const noexcept {
+        return snapshot_.declared_content_length_;
+    }
+    [[nodiscard]] std::optional<http_priority_fields> priority_update() const noexcept {
+        return snapshot_.priority_update_;
+    }
+    [[nodiscard]] std::span<const http2_request_pseudo_header> pseudo_header_order() const& noexcept RUVIA_LIFETIMEBOUND {
+        return {pseudo_header_order_.data(), pseudo_header_count_};
+    }
+    std::span<const http2_request_pseudo_header> pseudo_header_order() const&& = delete;
+    [[nodiscard]] const http_stream_request_snapshot& snapshot() const& noexcept RUVIA_LIFETIMEBOUND {
+        return snapshot_;
+    }
+    const http_stream_request_snapshot& snapshot() const&& = delete;
+    [[nodiscard]] http_stream_request_view request_view() const& noexcept RUVIA_LIFETIMEBOUND;
+    http_stream_request_view request_view() const&& = delete;
+
+    // Views in the request borrow this head; it must outlive the request.
+    [[nodiscard]] http_request build_request(borrowed_text body RUVIA_LIFETIMEBOUND = {}) const& RUVIA_LIFETIMEBOUND;
+    http_request build_request(borrowed_text body = {}) const&& = delete;
+
+    template <typename bytes_type>
+        requires(!std::convertible_to<bytes_type&&, borrowed_text> && std::convertible_to<bytes_type&&, borrowed_bytes>)
+    [[nodiscard]] http_request build_request(bytes_type&& body RUVIA_LIFETIMEBOUND) const& RUVIA_LIFETIMEBOUND {
+        return build_request(borrowed_text(as_chars(borrowed_bytes(std::forward<bytes_type>(body)).view())));
+    }
+    template <typename bytes_type>
+        requires(!std::convertible_to<bytes_type&&, borrowed_text> && std::convertible_to<bytes_type&&, borrowed_bytes>)
+    http_request build_request(bytes_type&&) const&& = delete;
+
+    [[nodiscard]] http_server_expectation_plan expectation_plan(http_unsupported_expectation_policy policy) const noexcept {
+        return expectations_.server_plan(content_, policy);
+    }
+
+private:
+    friend struct detail::http_stream_request_head_access;
+    friend class detail::binary_request_head_decoder;
+
+    struct text_slice final {
+        std::uint32_t offset_{0};
+        std::uint32_t size_{0};
+    };
+
+    struct header_slice final {
+        std::uint32_t name_offset_{0};
+        std::uint32_t name_size_{0};
+        std::uint32_t value_offset_{0};
+        std::uint32_t value_size_{0};
+        detail::http_field_kind kind_{};
+    };
+
+    http_stream_request_head_event() noexcept = default;
+    [[nodiscard]] std::string_view slice(text_slice value) const noexcept {
+        return std::string_view(storage_).substr(value.offset_, value.size_);
+    }
+
+    std::string storage_;
+    std::vector<header_slice> headers_;
+    std::array<http2_request_pseudo_header, 5> pseudo_header_order_{};
+    std::uint8_t pseudo_header_count_{0};
+    http_stream_id stream_id_{0};
+    http_protocol_version protocol_version_{http_protocol_version::http2};
+    text_slice method_{};
+    text_slice scheme_{};
+    text_slice authority_{};
+    text_slice host_{};
+    text_slice path_{};
+    text_slice protocol_{};
+    text_slice cookie_{};
+    http_stream_request_snapshot snapshot_{};
+    http_request_expectations expectations_{};
+    http_request_content_indication content_{http_request_content_indication::no_content};
+    bool has_method_{false};
+    bool has_scheme_{false};
+    bool has_authority_{false};
+    bool has_host_{false};
+    bool has_path_{false};
+    bool has_protocol_{false};
+    bool has_cookie_{false};
+    bool standard_connect_{false};
+    bool early_data_{false};
+};
 
 // The concrete stream events both http2_connection and http3_connection
 // publish, uniformly carrying http_stream_id (std::uint64_t).
@@ -274,8 +484,8 @@ enum class http_stream_data_kind : std::uint8_t {
 // DATA payload of one stream (message content or CONNECT tunnel bytes,
 // distinguished by kind()). The bytes borrow the engine input that produced
 // the event unless the engine was asked to copy them into the event
-// (http3_connection_options::own_data_events_). The credit stays with the
-// event until take_credit() hands it to the consumer.
+// (own_data_events_). The credit stays with the event until take_credit()
+// hands it to the consumer.
 // Move assignment returns the target's untaken credit.
 class http_stream_data_event final {
 public:
@@ -284,21 +494,13 @@ public:
     http_stream_data_event(http_stream_data_event&& other) noexcept :
         stream_id_(other.stream_id_),
         kind_(other.kind_),
-        bytes_(other.bytes_),
-        owned_bytes_(std::move(other.owned_bytes_)),
-        owns_bytes_(other.owns_bytes_),
-        credit_(std::move(other.credit_)) {
-        if (owns_bytes_) {
-            bytes_ = owned_bytes_;
-        }
-    }
+        payload_(std::exchange(other.payload_, byte_view{})),
+        credit_(std::move(other.credit_)) {}
     http_stream_data_event& operator=(http_stream_data_event&& other) noexcept {
         if (this == &other) {
             return *this;
         }
-        owned_bytes_ = std::move(other.owned_bytes_);
-        owns_bytes_ = other.owns_bytes_;
-        bytes_ = owns_bytes_ ? std::string_view(owned_bytes_) : other.bytes_;
+        payload_ = std::exchange(other.payload_, byte_view{});
         stream_id_ = other.stream_id_;
         kind_ = other.kind_;
         http_received_data_credit incoming(std::move(other.credit_));
@@ -313,36 +515,33 @@ public:
         return kind_;
     }
     [[nodiscard]] bool owns_bytes() const noexcept {
-        return owns_bytes_;
+        return std::holds_alternative<std::vector<std::byte>>(payload_);
     }
-    [[nodiscard]] std::string_view bytes() const& noexcept RUVIA_LIFETIMEBOUND {
-        return bytes_;
-    }
-    std::string_view bytes() const&& = delete;
-    [[nodiscard]] byte_view data_bytes() const& noexcept RUVIA_LIFETIMEBOUND {
-        return as_bytes(bytes_);
-    }
-    byte_view data_bytes() const&& = delete;
-    [[nodiscard]] std::string take_bytes() && {
-        if (owns_bytes_) {
-            owns_bytes_ = false;
-            bytes_ = {};
-            return std::exchange(owned_bytes_, {});
+    [[nodiscard]] byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND {
+        if (const auto* borrowed = std::get_if<byte_view>(&payload_)) {
+            return *borrowed;
         }
-        std::string copied(bytes_);
-        bytes_ = {};
-        return copied;
+        return byte_view(std::get<std::vector<std::byte>>(payload_));
     }
-    [[nodiscard]] std::vector<std::byte> take_data_bytes() && {
-        std::vector<std::byte> copied(bytes_.size());
-        if (!bytes_.empty()) {
-            std::memcpy(copied.data(), bytes_.data(), bytes_.size());
+    byte_view bytes() const&& = delete;
+    [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND {
+        return as_chars(bytes());
+    }
+    std::string_view text() const&& = delete;
+    [[nodiscard]] std::vector<std::byte> take_bytes() && {
+        if (auto* owned = std::get_if<std::vector<std::byte>>(&payload_)) {
+            auto result = std::move(*owned);
+            payload_ = byte_view{};
+            return result;
         }
-        if (owns_bytes_) {
-            owns_bytes_ = false;
-            owned_bytes_.clear();
-        }
-        bytes_ = {};
+        const auto borrowed = std::get<byte_view>(payload_);
+        payload_ = byte_view{};
+        return std::vector<std::byte>(borrowed.begin(), borrowed.end());
+    }
+    [[nodiscard]] std::string take_text() && {
+        const auto view = text();
+        std::string copied(view);
+        payload_ = byte_view{};
         return copied;
     }
     http_received_data_credit take_credit() & = delete;
@@ -352,22 +551,15 @@ public:
 
 private:
     friend struct detail::http_stream_event_access;
-    http_stream_data_event(http_stream_id stream_id, http_stream_data_kind kind, std::string_view bytes, bool own_bytes, http_received_data_credit credit) :
+    using payload_type = std::variant<byte_view, std::vector<std::byte>>;
+    http_stream_data_event(http_stream_id stream_id, http_stream_data_kind kind, byte_view payload, bool own_bytes, http_received_data_credit credit) :
         stream_id_(stream_id),
         kind_(kind),
-        bytes_(bytes),
-        owns_bytes_(own_bytes),
-        credit_(std::move(credit)) {
-        if (owns_bytes_) {
-            owned_bytes_.assign(bytes);
-            bytes_ = owned_bytes_;
-        }
-    }
+        payload_(own_bytes ? payload_type(std::vector<std::byte>(payload.begin(), payload.end())) : payload_type(payload)),
+        credit_(std::move(credit)) {}
     http_stream_id stream_id_;
     http_stream_data_kind kind_;
-    std::string_view bytes_;
-    std::string owned_bytes_;
-    bool owns_bytes_{false};
+    payload_type payload_;
     http_received_data_credit credit_;
 };
 
@@ -380,14 +572,13 @@ enum class http_message_content_semantics : std::uint8_t {
 };
 
 // The peer ended its send half normally: the request or response content is
-// complete (HTTP/3: or a tunnel's receive direction ended). trailers() is the
-// trailer section that preceded the end, empty when there was none, with
-// lowercase field names (RFC 9113 §8.2.2, RFC 9114 §4.2). A client receives
-// validated fields with those RFC 9110 §6.5.1 forbids in response trailers
-// already discarded; a server passes them to
-// http_request_trailers::append_received(). The span borrows the event: it
-// is invalidated when the event is moved or destroyed, or once
-// take_trailers() moved the fields out.
+// complete. trailers() is the trailer section that preceded the end, empty
+// when there was none, with lowercase field names (RFC 9113 §8.2.2, RFC 9114
+// §4.2). A client receives validated fields with those RFC 9110 §6.5.1 forbids
+// in response trailers already discarded; a server passes them to
+// http_request_trailers::append_received(). The block borrows the event: it is
+// invalidated when the event is moved or destroyed, or once take_trailers()
+// moved the fields out.
 class http_stream_message_end_event final {
 public:
     http_stream_message_end_event(http_stream_message_end_event&&) noexcept = default;
@@ -395,11 +586,11 @@ public:
     [[nodiscard]] http_stream_id stream_id() const noexcept {
         return stream_id_;
     }
-    [[nodiscard]] std::span<const http_header> trailers() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const http_field_block& trailers() const& noexcept RUVIA_LIFETIMEBOUND {
         return trailers_;
     }
-    std::span<const http_header> trailers() const&& = delete;
-    [[nodiscard]] std::vector<http_header> take_trailers() && noexcept {
+    const http_field_block& trailers() const&& = delete;
+    [[nodiscard]] http_field_block take_trailers() && noexcept {
         return std::move(trailers_);
     }
     [[nodiscard]] http_message_content_semantics content_semantics() const noexcept {
@@ -408,13 +599,32 @@ public:
 
 private:
     friend struct detail::http_stream_event_access;
-    http_stream_message_end_event(http_stream_id stream_id, std::vector<http_header> trailers, http_message_content_semantics content_semantics) noexcept :
+    http_stream_message_end_event(http_stream_id stream_id, http_field_block trailers, http_message_content_semantics content_semantics) noexcept :
         stream_id_(stream_id),
         trailers_(std::move(trailers)),
         content_semantics_(content_semantics) {}
     http_stream_id stream_id_;
-    std::vector<http_header> trailers_;
+    http_field_block trailers_;
     http_message_content_semantics content_semantics_;
+};
+
+// Peer ended the receive direction of a CONNECT tunnel cleanly (FIN/END_STREAM).
+class http_stream_tunnel_end_event final {
+public:
+    http_stream_tunnel_end_event(const http_stream_tunnel_end_event&) noexcept = default;
+    http_stream_tunnel_end_event& operator=(const http_stream_tunnel_end_event&) = delete;
+    http_stream_tunnel_end_event(http_stream_tunnel_end_event&&) noexcept = default;
+    http_stream_tunnel_end_event& operator=(http_stream_tunnel_end_event&&) = delete;
+
+    [[nodiscard]] constexpr http_stream_id stream_id() const noexcept {
+        return stream_id_;
+    }
+
+private:
+    friend struct detail::http_stream_event_access;
+    explicit constexpr http_stream_tunnel_end_event(http_stream_id stream_id) noexcept :
+        stream_id_(stream_id) {}
+    http_stream_id stream_id_;
 };
 
 // Which endpoint abandoned a stream.
@@ -446,10 +656,39 @@ public:
     [[nodiscard]] constexpr std::uint64_t error_code() const noexcept {
         return error_code_;
     }
-    template <typename error_type>
-        requires std::is_enum_v<error_type>
-    [[nodiscard]] constexpr error_type error_as() const noexcept {
-        return static_cast<error_type>(error_code_);
+    [[nodiscard]] constexpr std::optional<http2_error_code> try_http2_error() const noexcept {
+        if (error_code_ > static_cast<std::uint64_t>(http2_error_code::http11_required)) {
+            return std::nullopt;
+        }
+        return static_cast<http2_error_code>(error_code_);
+    }
+    [[nodiscard]] constexpr std::optional<http3_error_code> try_http3_error() const noexcept {
+        switch (error_code_) {
+            case static_cast<std::uint64_t>(http3_error_code::datagram_error):
+            case static_cast<std::uint64_t>(http3_error_code::no_error):
+            case static_cast<std::uint64_t>(http3_error_code::general_protocol_error):
+            case static_cast<std::uint64_t>(http3_error_code::internal_error):
+            case static_cast<std::uint64_t>(http3_error_code::stream_creation_error):
+            case static_cast<std::uint64_t>(http3_error_code::closed_critical_stream):
+            case static_cast<std::uint64_t>(http3_error_code::frame_unexpected):
+            case static_cast<std::uint64_t>(http3_error_code::frame_error):
+            case static_cast<std::uint64_t>(http3_error_code::excessive_load):
+            case static_cast<std::uint64_t>(http3_error_code::id_error):
+            case static_cast<std::uint64_t>(http3_error_code::settings_error):
+            case static_cast<std::uint64_t>(http3_error_code::missing_settings):
+            case static_cast<std::uint64_t>(http3_error_code::request_rejected):
+            case static_cast<std::uint64_t>(http3_error_code::request_cancelled):
+            case static_cast<std::uint64_t>(http3_error_code::request_incomplete):
+            case static_cast<std::uint64_t>(http3_error_code::message_error):
+            case static_cast<std::uint64_t>(http3_error_code::connect_error):
+            case static_cast<std::uint64_t>(http3_error_code::version_fallback):
+            case static_cast<std::uint64_t>(http3_error_code::qpack_decompression_failed):
+            case static_cast<std::uint64_t>(http3_error_code::qpack_encoder_stream_error):
+            case static_cast<std::uint64_t>(http3_error_code::qpack_decoder_stream_error):
+                return static_cast<http3_error_code>(error_code_);
+            default:
+                return std::nullopt;
+        }
     }
     [[nodiscard]] constexpr http_stream_close_source source() const noexcept {
         return source_;

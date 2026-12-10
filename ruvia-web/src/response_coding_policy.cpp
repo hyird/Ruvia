@@ -9,6 +9,8 @@
 #include <string_view>
 #include <utility>
 
+#include <tl/expected.hpp>
+
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_cache.h"
@@ -42,7 +44,7 @@ namespace {
 // stages every affected header before publishing the owned body, so a
 // request-resource failure leaves the identity response usable for the typed
 // 500 path instead of exposing a mixed body/metadata state.
-[[nodiscard]] http_response_compression_status commit_compressed_body(http_response& response, http_content_coding coding, std::optional<std::string>&& encoding) {
+[[nodiscard]] http_response_compression_status commit_compressed_body(http_response& response, http_content_coding coding, tl::expected<std::string, http_content_encode_error>&& encoding) {
     if (!encoding.has_value()) {
         return http_response_compression_status::not_applicable;
     }

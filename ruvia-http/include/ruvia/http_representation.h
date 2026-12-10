@@ -60,9 +60,22 @@ struct http_conditional_headers final {
 // http_header_range_view wrapper); only lvalue owners and borrowed ranges may
 // be passed.
 [[nodiscard]] http_conditional_headers get_http_conditional_headers(const http_header_range_view& headers) noexcept;
+template <http_borrowed_header_source source_type>
+    requires(!std::same_as<std::remove_cvref_t<source_type>, http_header_range_view> && std::is_lvalue_reference_v<source_type&&>)
+[[nodiscard]] inline http_conditional_headers get_http_conditional_headers(source_type&& headers RUVIA_LIFETIMEBOUND) noexcept {
+    const http_header_range_view view(headers);
+    return get_http_conditional_headers(view);
+}
+template <http_borrowed_header_source source_type>
+    requires(!std::same_as<std::remove_cvref_t<source_type>, http_header_range_view> && !std::is_lvalue_reference_v<source_type&&>)
+[[nodiscard]] inline http_conditional_headers get_http_conditional_headers(source_type&& headers) noexcept {
+    const http_header_range_view view(headers);
+    return get_http_conditional_headers(view);
+}
 template <typename source_type>
-    requires(http_header_field_source<source_type> && !detail::http_borrowed_header_source<source_type>)
+    requires(http_header_field_source<source_type> && !http_borrowed_header_source<source_type>)
 http_conditional_headers get_http_conditional_headers(source_type&&) = delete;
+http_conditional_headers get_http_conditional_headers(std::initializer_list<http_header_view>) = delete;
 
 // One entity-tag precondition field's outcome, accumulated across every field
 // line of that name. `valid` is false for a malformed field, which the caller

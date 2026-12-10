@@ -235,11 +235,11 @@ struct targeted_cache_control_selection final {
 // RFC 9213 §2.2 target-list selection: evaluates `target_headers` in priority
 // order and returns the first present, valid non-empty targeted policy; falls
 // back to standard Cache-Control when no targeted header matches.
-[[nodiscard]] targeted_cache_control_selection resolve_targeted_cache_control(const http_header_range_view& headers, std::span<const borrowed_text> target_headers);
+[[nodiscard]] targeted_cache_control_selection resolve_targeted_cache_control(const http_header_range_view& headers, std::span<const borrowed_text> target_headers RUVIA_LIFETIMEBOUND);
 
 // RFC 9111 field-qualified stripping. Rejection (no-store, unqualified
 // private, or a nominated protected name) leaves the entire block unchanged.
-[[nodiscard]] bool strip_http_cache_private_headers(editable_http_headers headers, const cache_control& control, std::span<const std::string_view> protected_fields = {}) noexcept;
+[[nodiscard]] bool strip_http_cache_private_headers(editable_http_headers headers, const cache_control& control, argument_list<std::string_view> protected_fields = {}) noexcept;
 // The no-cache="field1, field2" counterpart: false if `no-store` or
 // unqualified `no-cache` forbids reuse without validation.
 [[nodiscard]] bool strip_http_cache_no_cache_headers(editable_http_headers headers, const cache_control& control) noexcept;

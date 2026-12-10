@@ -107,6 +107,14 @@ void reject_pg_syntax_function(std::string_view name) {
             return a.bool_value() == b.bool_value();
         case db_value_type::bytes:
             return std::ranges::equal(a.bytes(), b.bytes());
+        case db_value_type::civil_date:
+            return a.civil_date_value() == b.civil_date_value();
+        case db_value_type::utc_microseconds:
+            return a.utc_microseconds_value() == b.utc_microseconds_value();
+        case db_value_type::uuid:
+            return a.uuid_value() == b.uuid_value();
+        case db_value_type::decimal:
+            return a.decimal_value() == b.decimal_value();
     }
     return false;
 }
@@ -117,19 +125,19 @@ struct date_part_sql_spec final {
 };
 
 constexpr std::array<date_part_sql_spec, 11> date_part_sql_specs{{
-    {"EPOCH", "EXTRACT EPOCH"},
     {"YEAR"},
     {"MONTH"},
     {"DAY"},
     {"HOUR"},
     {"MINUTE"},
     {"SECOND"},
-    {"DOW", "EXTRACT DOW"},
-    {"DOY", "EXTRACT DOY"},
     {"WEEK"},
     {"QUARTER"},
+    {"EPOCH", "EXTRACT EPOCH"},
+    {"DOW", "EXTRACT DOW"},
+    {"DOY", "EXTRACT DOY"},
 }};
-static_assert(static_cast<std::size_t>(db_date_part::quarter) + 1 == date_part_sql_specs.size());
+static_assert(static_cast<std::size_t>(db_extract_part::doy) + 1 == date_part_sql_specs.size());
 
 struct binary_operator_sql_spec final {
     std::string_view pg_token_;
@@ -156,8 +164,6 @@ constexpr std::array<binary_operator_sql_spec, 47> binary_operator_sql_specs{{
     {"||"},
     {"LIKE"},
     {"NOT LIKE"},
-    {"ILIKE", {}, "ILIKE"},
-    {"NOT ILIKE", {}, "NOT ILIKE"},
     {"IN"},
     {"NOT IN"},
     {"IS DISTINCT FROM", "<=>"},
@@ -165,6 +171,8 @@ constexpr std::array<binary_operator_sql_spec, 47> binary_operator_sql_specs{{
     {"&"},
     {"|"},
     {"#", "^"},
+    {"ILIKE", {}, "ILIKE"},
+    {"NOT ILIKE", {}, "NOT ILIKE"},
     {"->", {}, pg_extended_operator_feature},
     {"->>", {}, pg_extended_operator_feature},
     {"#>", {}, pg_extended_operator_feature},
@@ -188,7 +196,7 @@ constexpr std::array<binary_operator_sql_spec, 47> binary_operator_sql_specs{{
     {"<<=", {}, pg_extended_operator_feature},
     {"&&", {}, pg_extended_operator_feature},
 }};
-static_assert(static_cast<std::size_t>(db_binary_operator::inet_overlap) + 1 == binary_operator_sql_specs.size());
+static_assert(static_cast<std::size_t>(db_binary_op::inet_overlap) + 1 == binary_operator_sql_specs.size());
 
 // How a bound PostgreSQL parameter is typed in compiled SQL. By default it is
 // sent untyped and PostgreSQL infers its type from the surrounding SQL: the
@@ -387,33 +395,33 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
 // Two unknown arithmetic operands select no overload. Bitwise integer
 // operands need an integral SQL type rather than the wider numeric category.
 // Concatenation resolves unknown || unknown to text || text.
-[[nodiscard]] pg_parameter_cast pg_binary_operand_cast(db_binary_operator value) noexcept {
+[[nodiscard]] pg_parameter_cast pg_binary_operand_cast(db_binary_op value) noexcept {
     switch (value) {
-        case db_binary_operator::add:
-        case db_binary_operator::subtract:
-        case db_binary_operator::multiply:
-        case db_binary_operator::divide:
-        case db_binary_operator::modulo:
+        case db_binary_op::add:
+        case db_binary_op::subtract:
+        case db_binary_op::multiply:
+        case db_binary_op::divide:
+        case db_binary_op::modulo:
             return pg_parameter_cast::value_category;
-        case db_binary_operator::bit_and:
-        case db_binary_operator::bit_or:
-        case db_binary_operator::bit_xor:
+        case db_binary_op::bit_and:
+        case db_binary_op::bit_or:
+        case db_binary_op::bit_xor:
             return pg_parameter_cast::bitwise_integer;
         default:
             return pg_parameter_cast::context;
     }
 }
 
-[[nodiscard]] bool is_comparison_operator(db_binary_operator op) noexcept {
+[[nodiscard]] bool is_comparison_operator(db_binary_op op) noexcept {
     switch (op) {
-        case db_binary_operator::equal:
-        case db_binary_operator::not_equal:
-        case db_binary_operator::less:
-        case db_binary_operator::less_equal:
-        case db_binary_operator::greater:
-        case db_binary_operator::greater_equal:
-        case db_binary_operator::is_distinct_from:
-        case db_binary_operator::is_not_distinct_from:
+        case db_binary_op::equal:
+        case db_binary_op::not_equal:
+        case db_binary_op::less:
+        case db_binary_op::less_equal:
+        case db_binary_op::greater:
+        case db_binary_op::greater_equal:
+        case db_binary_op::is_distinct_from:
+        case db_binary_op::is_not_distinct_from:
             return true;
         default:
             return false;
@@ -514,17 +522,17 @@ public:
 
     void row_lock_clause(const db_stored_lock& lock) {
         switch (lock.mode_) {
-            case db_row_lock::update:
+            case db_row_lock_mode::update:
                 sql_ += " FOR UPDATE";
                 break;
-            case db_row_lock::no_key_update:
+            case db_row_lock_mode::no_key_update:
                 require_pg("FOR NO KEY UPDATE");
                 sql_ += " FOR NO KEY UPDATE";
                 break;
-            case db_row_lock::share:
+            case db_row_lock_mode::share:
                 sql_ += policy_->share_lock_clause_;
                 break;
-            case db_row_lock::key_share:
+            case db_row_lock_mode::key_share:
                 require_pg("FOR KEY SHARE");
                 sql_ += " FOR KEY SHARE";
                 break;
@@ -543,14 +551,14 @@ public:
             sql_ += " NOWAIT";
         }
         if (lock.skip_locked_) {
-            if (!pg() && lock.mode_ != db_row_lock::update) {
+            if (!pg() && lock.mode_ != db_row_lock_mode::update) {
                 unsupported("SKIP LOCKED for a shared lock");
             }
             sql_ += " SKIP LOCKED";
         }
     }
 
-    [[nodiscard]] std::string_view binary_operator_token(db_binary_operator op) const {
+    [[nodiscard]] std::string_view binary_operator_token(db_binary_op op) const {
         const auto op_index = static_cast<std::size_t>(op);
         if (op_index >= binary_operator_sql_specs.size()) {
             std::terminate();
@@ -618,7 +626,8 @@ private:
         if (postgres && params_.size() == max_postgresql_parameters) {
             throw std::length_error("PostgreSQL statement exceeds 65535 bound parameters");
         }
-        params_.push_back(db_value(value));
+        // 即使输入来自另一条已编译语句，也只采用当前语句的类型上下文。
+        db_value_access::set_pg_contextual(params_.emplace_back(value), false);
         if (position != nullptr) {
             *position = static_cast<std::uint32_t>(params_.size());
         }
@@ -667,13 +676,15 @@ private:
             sql_ += "::numeric";
             return;
         }
-        if (cast == pg_parameter_cast::int4) {
-            if (integer) {
-                sql_ += "::int4";
-            }
+        if (cast == pg_parameter_cast::int4 && integer) {
+            sql_ += "::int4";
             return;
         }
-        if (cast == pg_parameter_cast::context) {
+        if (cast == pg_parameter_cast::context || cast == pg_parameter_cast::int4) {
+            // 同一 $n 只有一个协议 OID。任一引用依赖上下文时，保留服务端推导。
+            if (integer || type == db_value_type::bool_) {
+                db_value_access::set_pg_contextual(params_[position - 1], true);
+            }
             return;
         }
         switch (type) {
@@ -696,6 +707,18 @@ private:
                 break;
             case db_value_type::bytes:
                 sql_ += "::bytea";
+                break;
+            case db_value_type::civil_date:
+                sql_ += "::date";
+                break;
+            case db_value_type::utc_microseconds:
+                sql_ += "::timestamptz";
+                break;
+            case db_value_type::uuid:
+                sql_ += "::uuid";
+                break;
+            case db_value_type::decimal:
+                sql_ += "::numeric";
                 break;
             case db_value_type::null:
                 break;
@@ -767,13 +790,13 @@ public:
                 }
                 output_.sql_ += " AS ";
                 switch (cte.materialization_) {
-                    case db_materialization::default_:
+                    case db_cte_materialization::default_:
                         break;
-                    case db_materialization::materialized:
+                    case db_cte_materialization::materialized:
                         output_.require_pg("materialized CTE");
                         output_.sql_ += "MATERIALIZED ";
                         break;
-                    case db_materialization::not_materialized:
+                    case db_cte_materialization::not_materialized:
                         output_.require_pg("not-materialized CTE");
                         output_.sql_ += "NOT MATERIALIZED ";
                         break;
@@ -798,23 +821,23 @@ public:
         for (const auto& operation : s.set_operations_) {
             output_.sql_ += ')';
             switch (operation.operation_) {
-                case db_set_operation::union_:
+                case db_set_op::union_:
                     output_.sql_ += " UNION ";
                     break;
-                case db_set_operation::union_all:
+                case db_set_op::union_all:
                     output_.sql_ += " UNION ALL ";
                     break;
-                case db_set_operation::intersect:
+                case db_set_op::intersect:
                     output_.sql_ += " INTERSECT ";
                     break;
-                case db_set_operation::intersect_all:
+                case db_set_op::intersect_all:
                     output_.require_pg("INTERSECT ALL");
                     output_.sql_ += " INTERSECT ALL ";
                     break;
-                case db_set_operation::except:
+                case db_set_op::except:
                     output_.sql_ += " EXCEPT ";
                     break;
-                case db_set_operation::except_all:
+                case db_set_op::except_all:
                     output_.require_pg("EXCEPT ALL");
                     output_.sql_ += " EXCEPT ALL ";
                     break;
@@ -1497,13 +1520,13 @@ private:
                         throw std::invalid_argument("invalid window frame boundaries");
                     }
                     switch (frame.kind_) {
-                        case db_window_frame::rows:
+                        case db_window_frame_kind::rows:
                             output_.sql_ += "ROWS";
                             break;
-                        case db_window_frame::range:
+                        case db_window_frame_kind::range:
                             output_.sql_ += "RANGE";
                             break;
-                        case db_window_frame::groups:
+                        case db_window_frame_kind::groups:
                             output_.require_pg("GROUPS window frame");
                             output_.sql_ += "GROUPS";
                             break;
@@ -1577,7 +1600,7 @@ private:
         while (continues_logical_chain(s.nodes_, *spine.back(), spine.back()->left_) && grouped_node(s, spine.back()->left_) == spine.back()->left_) {
             spine.push_back(&s.nodes_[spine.back()->left_]);
         }
-        const std::string_view token = n.binary_ == db_binary_operator::and_ ? " AND " : " OR ";
+        const std::string_view token = n.binary_ == db_binary_op::and_ ? " AND " : " OR ";
         output_.sql_ += '(';
         expr(s, spine.back()->left_, depth);
         for (auto link = spine.rbegin(); link != spine.rend(); ++link) {
@@ -1593,12 +1616,12 @@ private:
         }
         const auto& left = s.nodes_.at(n.left_);
         const auto& right = s.nodes_.at(n.right_);
-        const bool membership = n.binary_ == db_binary_operator::in || n.binary_ == db_binary_operator::not_in;
+        const bool membership = n.binary_ == db_binary_op::in || n.binary_ == db_binary_op::not_in;
         if (membership && right.kind_ == db_node_kind::list && right.args_.empty()) {
-            output_.sql_ += n.binary_ == db_binary_operator::in ? "FALSE" : "TRUE";
+            output_.sql_ += n.binary_ == db_binary_op::in ? "FALSE" : "TRUE";
             return;
         }
-        if (n.binary_ == db_binary_operator::concat && !output_.pg()) {
+        if (n.binary_ == db_binary_op::concat && !output_.pg()) {
             output_.sql_ += "CONCAT(";
             expr(s, n.left_, depth);
             output_.sql_ += ", ";
@@ -1606,7 +1629,7 @@ private:
             output_.sql_ += ')';
             return;
         }
-        const bool maria_distinct = !output_.pg() && n.binary_ == db_binary_operator::is_distinct_from;
+        const bool maria_distinct = !output_.pg() && n.binary_ == db_binary_op::is_distinct_from;
         output_.sql_ += '(';
         if (maria_distinct) {
             output_.sql_ += "NOT (";
@@ -1632,7 +1655,7 @@ private:
             }
             // jsonb -> n, ->> n and - n index arrays with int4 only; untyped,
             // an integer would be read as a text key.
-            if (n.binary_ == db_binary_operator::json_get || n.binary_ == db_binary_operator::json_get_text || n.binary_ == db_binary_operator::json_delete) {
+            if (n.binary_ == db_binary_op::json_get || n.binary_ == db_binary_op::json_get_text || n.binary_ == db_binary_op::json_delete) {
                 right_cast = pg_parameter_cast::int4;
             }
         }
@@ -1708,24 +1731,24 @@ private:
         source(s, *s.source_, depth);
         for (const auto& join : s.joins_) {
             switch (join.type_) {
-                case db_join_type::inner:
+                case db_join_kind::inner:
                     output_.sql_ += " INNER JOIN ";
                     break;
-                case db_join_type::left:
+                case db_join_kind::left:
                     output_.sql_ += " LEFT JOIN ";
                     break;
-                case db_join_type::right:
+                case db_join_kind::right:
                     output_.sql_ += " RIGHT JOIN ";
                     break;
-                case db_join_type::full:
+                case db_join_kind::full:
                     output_.require_pg("FULL JOIN");
                     output_.sql_ += " FULL JOIN ";
                     break;
-                case db_join_type::cross:
+                case db_join_kind::cross:
                     output_.sql_ += " CROSS JOIN ";
                     break;
             }
-            if (join.type_ == db_join_type::cross) {
+            if (join.type_ == db_join_kind::cross) {
                 if (join.on_ != no_db_node || !join.using_columns_.empty()) {
                     throw std::invalid_argument("CROSS JOIN has no ON or USING");
                 }

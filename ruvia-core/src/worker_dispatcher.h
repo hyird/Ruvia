@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -55,7 +57,7 @@ struct timer_slot final {
     std::size_t heap_index_{no_timer_slot};
     bool occupied_{false};
     bool cancel_requested_{false};
-    move_only_function<void(worker_timer_status)> completion_;
+    move_only_function<void(worker_timer_status) noexcept> completion_;
 };
 
 // The worker whose run_context() is executing on this thread, or nullptr. A
@@ -76,6 +78,99 @@ struct dispatcher_waiter_node final {
 struct dispatcher_node final {
     move_only_function<void()> task_;
     std::size_t next_{no_dispatcher_node};
+};
+
+struct single_slot_storage final {
+    alignas(64) std::array<std::byte, 256> buffer_{};
+    std::atomic_bool in_use_{false};
+};
+
+template <typename item_type>
+class single_slot_allocator {
+public:
+    using value_type = item_type;
+    template <typename other_type>
+    struct rebind {
+        using other = single_slot_allocator<other_type>;
+    };
+
+    explicit single_slot_allocator(single_slot_storage* storage) noexcept :
+        storage_(storage) {}
+    template <typename other_type>
+    single_slot_allocator(const single_slot_allocator<other_type>& other) noexcept :
+        storage_(other.storage_) {}
+
+    [[nodiscard]] value_type* allocate(std::size_t count) {
+        const std::size_t bytes = count * sizeof(value_type);
+        if (storage_ != nullptr && bytes <= storage_->buffer_.size() && alignof(value_type) <= 64 && !storage_->in_use_.exchange(true, std::memory_order_acq_rel)) {
+            return reinterpret_cast<value_type*>(storage_->buffer_.data());
+        }
+        if constexpr (alignof(value_type) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+            return static_cast<value_type*>(::operator new(bytes, std::align_val_t{alignof(value_type)}));
+        } else {
+            return static_cast<value_type*>(::operator new(bytes));
+        }
+    }
+
+    void deallocate(value_type* pointer, std::size_t count) noexcept {
+        if (storage_ != nullptr && static_cast<const void*>(pointer) == static_cast<const void*>(storage_->buffer_.data())) {
+            storage_->in_use_.store(false, std::memory_order_release);
+            return;
+        }
+        const std::size_t bytes = count * sizeof(value_type);
+        if constexpr (alignof(value_type) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+            ::operator delete(pointer, bytes, std::align_val_t{alignof(value_type)});
+        } else {
+            ::operator delete(pointer, bytes);
+        }
+    }
+
+    template <typename other_type>
+    [[nodiscard]] friend bool operator==(const single_slot_allocator& left, const single_slot_allocator<other_type>& right) noexcept {
+        return left.storage_ == right.storage_;
+    }
+
+private:
+    template <typename>
+    friend class single_slot_allocator;
+
+    single_slot_storage* storage_;
+};
+
+class resume_ring final {
+public:
+    explicit resume_ring(std::size_t initial_capacity) :
+        ring_(initial_capacity) {}
+
+    [[nodiscard]] bool empty() const noexcept {
+        return count_ == 0;
+    }
+
+    void push_back(std::coroutine_handle<> continuation) {
+        if (count_ == ring_.size()) {
+            const std::size_t next_cap = ring_.size() * 2;
+            std::vector<std::coroutine_handle<>> next(next_cap);
+            for (std::size_t i = 0; i < count_; ++i) {
+                next[i] = ring_[(head_ + i) % ring_.size()];
+            }
+            ring_ = std::move(next);
+            head_ = 0;
+        }
+        ring_[(head_ + count_) % ring_.size()] = continuation;
+        ++count_;
+    }
+
+    [[nodiscard]] std::coroutine_handle<> pop_front() noexcept {
+        const auto continuation = ring_[head_];
+        head_ = (head_ + 1) % ring_.size();
+        --count_;
+        return continuation;
+    }
+
+private:
+    std::vector<std::coroutine_handle<>> ring_;
+    std::size_t head_{0};
+    std::size_t count_{0};
 };
 
 #ifdef _MSC_VER
@@ -109,6 +204,11 @@ public:
     // takes defer_if_attached(). Dispatch failure is terminal.
     template <typename fn_type>
     void defer_or_terminate(fn_type&& fn) noexcept;
+    [[nodiscard]] bool enqueue_completion(worker_completion_node& node) noexcept;
+    void enqueue_completion_or_terminate(worker_completion_node& node) noexcept;
+    [[nodiscard]] bool enqueue_resume(std::coroutine_handle<> continuation) noexcept;
+    void retain_task_worker() noexcept;
+    void release_task_worker() noexcept;
     // Links `registration`, a member of the object `owner` aliases, for both
     // stop phases; false once the worker stops accepting.
     [[nodiscard]] bool register_shutdown(worker_shutdown_registration& registration, std::weak_ptr<void> owner, const worker_shutdown_operations_type& operations);
@@ -119,7 +219,7 @@ public:
     // Runs `callback` once the worker is idle, inline if it already is; false,
     // without running it, once the execution context is detached.
     [[nodiscard]] bool when_idle(move_only_function<void()> callback);
-    [[nodiscard]] bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status)> completion);
+    [[nodiscard]] bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion);
     enum class timer_cancel_delivery : std::uint8_t {
         notify_cancelled,
         discard,
@@ -134,23 +234,19 @@ public:
     // worker-affine hot paths do not lock merely to prove their current worker.
     // External owners that run an attached context directly retain the safe
     // executor-based fallback in is_current().
-    // Invokes failure_handler exactly once for the first escaping handler
-    // exception while worker identity is still active, then re-enters run() to
-    // drain shutdown continuations. A successfully returning handler consumes
-    // the failure; a throwing handler, or the first failure when no handler is
-    // given, is rethrown only after the drain ends.
-    // Runs startup after worker identity is established and shutdown after the
-    // context has drained but before that identity is cleared. Startup failures
-    // enter the same first-failure path as handler failures. Shutdown is a
-    // terminal cleanup hook and must not throw.
-    void run_context(move_only_function<void()> startup_handler, move_only_function<void(std::exception_ptr)> failure_handler, move_only_function<void()> shutdown_handler);
+    // Delivers the first escaping exception on the owner and drains any
+    // shutdown continuations. Without failure_handler, rethrows it after
+    // the drain. Startup failures use the same path.
+    // An owned runtime supplies shutdown_handler: close and drain completion
+    // admission before running this terminal hook under owner identity.
+    // An attached context retires independently and supplies no shutdown hook.
+    void run_context(move_only_function<void()> startup_handler, move_only_function<void(std::exception_ptr) noexcept> failure_handler, move_only_function<void() noexcept> shutdown_handler);
     void close() noexcept;
-    // Called after worker activity is serialized with teardown (by a joined
-    // pool thread, an attached context's terminal handler, or its context
-    // service). Worker refs remain safe terminal endpoints. It never runs inside
-    // run_context(): the owned runtime detaches after run_context() returns,
-    // and attached contexts are driven without worker identity. The lock-free
-    // on-worker paths rely on this.
+    // Normal retirement closes the completion lane atomically with observing
+    // its last drain. When delayed, the dispatcher keeps the context running
+    // and invokes retired on the runner after detaching.
+    bool retire_context(move_only_function<void()> retired) noexcept;
+    // Forced detachment at destruction (no more context turns available).
     void detach_context() noexcept;
     void wait_for_reservations() noexcept;
     [[nodiscard]] bool attached() const noexcept;
@@ -158,23 +254,18 @@ public:
     [[nodiscard]] asio::io_context::executor_type executor() const;
     [[nodiscard]] bool timers_stopping() const noexcept;
     [[nodiscard]] bool is_current() const noexcept;
-    // Publish the fully attached worker and its failure route before native
-    // Asio handlers can discover it through worker_ref::current().
+    // Publish the attached worker's external failure route before native Asio
+    // handlers run on its context.
     void enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> failure_handler);
+    [[nodiscard]] const worker_dispatcher* enter_worker() const;
+    static void leave_worker(const worker_dispatcher* previous) noexcept;
     [[nodiscard]] bool accepting() const noexcept;
-    [[nodiscard]] worker_id_type id() const noexcept;
+    [[nodiscard]] worker_id id() const noexcept;
     [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept;
 
 private:
     friend class ::ruvia::worker_shutdown_registration;
-    friend class external_runner_registry;
-
-    struct external_runner_link final {
-        std::weak_ptr<worker_dispatcher> owner_;
-        external_runner_link* previous_{nullptr};
-        external_runner_link* next_{nullptr};
-        std::uint64_t sequence_{0};
-    };
+    friend class ::ruvia::worker_timer_registration;
 
     static constexpr std::size_t no_node = no_dispatcher_node;
     using waiter_node_type = dispatcher_waiter_node;
@@ -200,6 +291,7 @@ private:
     [[nodiscard]] bool register_waiter_or_run(waiter_list_type& waiters, move_only_function<void()>& callback, const probe_type& probe_locked);
 
     [[nodiscard]] waiter_node_type* take_idle_callbacks_locked() noexcept;
+    [[nodiscard]] bool idle_locked() const noexcept;
     static void notify_waiters(waiter_node_type* head, bool invoke = true) noexcept;
     // Returns whether this call opened the (single) stopping batch.
     [[nodiscard]] bool begin_stopping(bool abandon_drain) noexcept;
@@ -222,8 +314,15 @@ private:
     void release_abandoned_node(std::size_t index) noexcept;
     void release_abandoned_chain(std::size_t index) noexcept;
     void finish_defer() noexcept;
+    void finish_callable_completion(bool on_context) noexcept;
+    bool try_finish_retirement() noexcept;
+    void finish_detaching_context() noexcept;
     void disable_external_runner() noexcept;
     void drain();
+    [[nodiscard]] bool schedule_completion_wakeup_locked(bool& track_defer) noexcept;
+    void post_completion_wakeup_unlocked(bool track_defer) noexcept;
+    void drain_completions();
+    bool handle_completion_exception(const std::exception_ptr& failure) noexcept;
     void arm_timer();
     void fire_timers();
     void fail_timers(std::string_view context_value, std::exception_ptr failure) noexcept;
@@ -239,10 +338,10 @@ private:
     void release_drained_timer_heap() noexcept;
     // Unlinks and deactivates the slot before moving its callback, then recycles
     // the slot and hands the completion back to the caller.
-    [[nodiscard]] move_only_function<void(worker_timer_status)> release_timer_slot(std::size_t slot) noexcept;
+    [[nodiscard]] move_only_function<void(worker_timer_status) noexcept> release_timer_slot(std::size_t slot) noexcept;
     // Removes a live timer from the queue and hands back its completion; empty
     // when the timer already expired or was cancelled.
-    [[nodiscard]] move_only_function<void(worker_timer_status)> take_timer(std::size_t slot, std::uint64_t generation) noexcept;
+    [[nodiscard]] move_only_function<void(worker_timer_status) noexcept> take_timer(std::size_t slot, std::uint64_t generation) noexcept;
     void complete_timer_cancellation(std::size_t slot, std::uint64_t generation, timer_cancel_delivery delivery);
 
     asio::io_context& io_context_;
@@ -262,16 +361,36 @@ private:
     // the context without the mutex; detach_context() waits for zero.
     std::size_t defer_count_{0};
     waiter_list_type idle_waiters_{};
-    worker_id_type worker_id_{0};
+    worker_id worker_id_{0};
     std::atomic_bool accepting_{true};
     std::atomic_bool context_attached_{true};
     std::atomic_bool external_runner_{false};
-    external_runner_link external_runner_link_;
     move_only_function<void(std::exception_ptr) noexcept> attached_failure_handler_;
     bool drain_scheduled_{false};
     bool abandon_drain_{false};
     std::thread::id shutdown_notification_thread_{};
     waiter_list_type shutdown_notification_waiters_{};
+    single_slot_storage completion_wakeup_slot_{};
+    single_slot_storage drain_wakeup_slot_{};
+    // Runner-only tracking of early yields to work posted directly to Asio.
+    bool draining_completions_{false};
+    bool defer_posted_during_drain_{false};
+    // Both FIFOs serialize publication under mutex_, regardless of runner identity.
+    worker_completion_node* completion_head_{nullptr};
+    worker_completion_node* completion_tail_{nullptr};
+    resume_ring resumes_;
+    bool prefer_resume_{false};
+    bool completion_wakeup_scheduled_{false};
+    std::size_t callable_completions_{0};
+    bool retirement_requested_{false};
+    // Runner-only; until the last drain, even a producer still publishing a
+    // wakeup into an otherwise empty io_context is guaranteed a runner.
+    std::optional<asio::executor_work_guard<asio::io_context::executor_type>> retirement_work_;
+    move_only_function<void()> retired_;
+    // Owner-only, distinct from queued completions: a suspended task may need
+    // stop_admission_ to run before it can finish.
+    std::size_t started_tasks_{0};
+    std::optional<asio::executor_work_guard<asio::io_context::executor_type>> task_work_;
     // Registered shutdown hooks in registration order. A separate mutex keeps
     // registration and unlinking off the admission lock.
     std::mutex hooks_mutex_;
@@ -281,6 +400,8 @@ private:
     alignas(64) std::vector<timer_entry> timers_;
     std::deque<timer_slot> timer_slots_;
     std::size_t free_timer_slot_{no_timer_slot};
+    // Includes reservations and callbacks being moved out, until slot reuse is safe.
+    std::size_t timer_slots_in_use_{0};
     std::uint64_t next_timer_sequence_{0};
     std::uint64_t timer_generation_{0};
     // The deadline the asio timer waits for while `timer_armed_`; every live
@@ -309,6 +430,9 @@ inline void worker_dispatcher::defer_or_terminate(fn_type&& fn) noexcept {
     try {
         if (running_on_worker()) {
             asio::post(io_context_, std::forward<fn_type>(fn));
+            if (draining_completions_) {
+                defer_posted_during_drain_ = true;
+            }
         } else if (!defer_if_attached(move_only_function<void()>(std::forward<fn_type>(fn)))) {
             std::terminate();
         }
@@ -368,10 +492,10 @@ inline bool worker_dispatcher::timer_entry_earlier(const timer_entry& left, cons
 class worker_stop_chain final {
 public:
     struct hooks_type final {
-        move_only_function<void()> stop_admission_{};
+        move_only_function<void() noexcept> stop_admission_{};
         // The chain's last access to itself happens before this hook, which
         // may destroy the chain; the work guard is released after it returns.
-        move_only_function<void()> finalize_{};
+        move_only_function<void() noexcept> finalize_{};
     };
 
     explicit worker_stop_chain(worker_dispatcher& dispatcher);

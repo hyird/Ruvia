@@ -70,6 +70,9 @@ http_cookie_jar::http_cookie_jar(http_scheme scheme, std::string_view host, http
 }
 
 void http_cookie_jar::normalize_host() {
+    if (max_cookies_ == 0 || max_cookie_bytes_ == 0) {
+        throw std::invalid_argument("HTTP cookie jar budgets must be positive");
+    }
     if (scheme_ != http_scheme::http && scheme_ != http_scheme::https) {
         throw std::invalid_argument("invalid HTTP cookie jar scheme");
     }
@@ -183,30 +186,94 @@ void http_cookie_jar::set_cookie_impl(std::string_view name, std::string_view va
         throw std::invalid_argument("configured cookie requires valid name and value");
     }
     const auto replacement_bytes = entry_storage_bytes(name, value, "/", {});
-    const auto match = std::ranges::find_if(cookies_, [name](const stored_cookie& stored) noexcept {
-        return stored.configured_ && stored.name_ == name;
-    });
-    if (match != cookies_.end()) {
-        const auto replaced_bytes = entry_storage_bytes(match->name_, match->value_, match->path_, match->domain_);
-        if (owned_value != nullptr) {
-            match->value_ = std::move(*owned_value);
-        } else {
-            match->value_.assign(value);
+    std::size_t configured_count = 0;
+    std::size_t configured_bytes = 0;
+    std::optional<std::size_t> match_index;
+    std::size_t replaced_bytes = 0;
+    for (std::size_t i = 0; i < cookies_.size(); ++i) {
+        const auto& stored = cookies_[i];
+        if (!stored.configured_) {
+            continue;
         }
-        cookie_bytes_ = saturating_add(cookie_bytes_ - replaced_bytes, replacement_bytes);
+        ++configured_count;
+        const auto bytes = entry_storage_bytes(stored.name_, stored.value_, stored.path_, stored.domain_);
+        configured_bytes += bytes;
+        if (!match_index.has_value() && stored.name_ == name) {
+            match_index = i;
+            replaced_bytes = bytes;
+        }
+    }
+    const bool adding = !match_index.has_value();
+    const auto retained_configured_bytes = configured_bytes - replaced_bytes;
+    if ((adding && configured_count >= max_cookies_) || replacement_bytes > max_cookie_bytes_ - retained_configured_bytes) {
+        throw std::invalid_argument("configured cookie exceeds HTTP cookie jar budget");
+    }
+
+    std::optional<std::string> staged_name;
+    std::optional<std::string> staged_value;
+    if (adding) {
+        if (owned_name == nullptr) {
+            staged_name.emplace(name);
+        }
+        if (owned_value == nullptr || owned_value == owned_name) {
+            staged_value.emplace(value);
+        }
+        if (cookies_.size() < max_cookies_) {
+            reserve_cookie_slot();
+        }
+    } else if (owned_value == nullptr) {
+        const auto current_capacity = cookies_[*match_index].value_.capacity();
+        if (value.size() > current_capacity || (value.size() <= current_capacity / 2 && current_capacity > std::string{}.capacity())) {
+            staged_value.emplace(value);
+        }
+    }
+
+    bool evicted_received = false;
+    while (!has_capacity(replaced_bytes, replacement_bytes, adding)) {
+        std::optional<std::size_t> victim;
+        for (std::size_t i = 0; i < cookies_.size(); ++i) {
+            if (cookies_[i].configured_) {
+                continue;
+            }
+            if (!victim.has_value() || cookies_[i].creation_time_ < cookies_[*victim].creation_time_) {
+                victim = i;
+            }
+        }
+        const auto victim_bytes = entry_storage_bytes(cookies_[*victim].name_, cookies_[*victim].value_, cookies_[*victim].path_, cookies_[*victim].domain_);
+        cookie_bytes_ -= victim_bytes;
+        cookies_.erase(cookies_.begin() + static_cast<std::ptrdiff_t>(*victim));
+        evicted_received = true;
+        if (match_index.has_value() && *victim < *match_index) {
+            --(*match_index);
+        }
+    }
+    if (evicted_received) {
+        std::optional<std::chrono::system_clock::time_point> earliest_expiry;
+        for (const auto& cookie : cookies_) {
+            if (cookie.expires_.has_value() && (!earliest_expiry.has_value() || *cookie.expires_ < *earliest_expiry)) {
+                earliest_expiry = *cookie.expires_;
+            }
+        }
+        next_expiry_check_ = earliest_expiry;
+    }
+
+    if (!adding) {
+        auto& target = cookies_[*match_index];
+        if (owned_value != nullptr) {
+            target.value_ = std::move(*owned_value);
+        } else if (staged_value.has_value()) {
+            target.value_.swap(*staged_value);
+        } else if (target.value_ != value) {
+            target.value_.assign(value);
+        }
+        cookie_bytes_ = cookie_bytes_ - replaced_bytes + replacement_bytes;
         return;
     }
-    if (owned_name != nullptr) {
-        // A borrowed value or a second reference to the same string may
-        // depend on the name's contents. Capture it before moving the name.
-        std::string stored_value = owned_value == nullptr || owned_value == owned_name ? std::string(value) : std::move(*owned_value);
-        cookies_.emplace_back(std::move(*owned_name), std::move(stored_value));
-    } else {
-        std::string stored_name(name);
-        std::string stored_value = owned_value != nullptr ? std::move(*owned_value) : std::string(value);
-        cookies_.emplace_back(std::move(stored_name), std::move(stored_value));
-    }
-    cookie_bytes_ = saturating_add(cookie_bytes_, replacement_bytes);
+
+    std::string final_name = owned_name != nullptr ? std::move(*owned_name) : std::move(*staged_name);
+    std::string final_value = staged_value.has_value() ? std::move(*staged_value) : std::move(*owned_value);
+    cookies_.emplace_back(std::move(final_name), std::move(final_value));
+    cookie_bytes_ += replacement_bytes;
 }
 
 std::optional<http_cookie_jar::received_cookie> http_cookie_jar::accept_set_cookie_view(std::string_view set_cookie_value, std::chrono::system_clock::time_point now) const {

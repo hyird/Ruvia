@@ -10,6 +10,9 @@
 #include <string>
 #include <string_view>
 
+#include <tl/expected.hpp>
+
+#include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/lifetimebound.h"
 
@@ -135,9 +138,28 @@ void write_cookie_signature(std::span<char, cookie_signature_size> output, std::
 [[nodiscard]] std::string sign_cookie_value(std::string_view secret, std::string_view name, std::string_view value);
 
 // Verifies `"<value>.<signature>"` in constant time and returns `<value>`
-// borrowing `signed_value`, or `std::nullopt` on mismatch/malformed input.
-[[nodiscard]] std::optional<std::string_view> verify_signed_cookie_value(std::string_view secret, std::string_view name, std::string_view signed_value RUVIA_LIFETIMEBOUND);
-template <detail::temporary_owning_contiguous_range<char> range_type>
-std::optional<std::string_view> verify_signed_cookie_value(std::string_view, std::string_view, range_type&&) = delete;
+// borrowing `signed_value`, or `std::nullopt` on mismatch/malformed/oversized input.
+[[nodiscard]] std::optional<std::string_view> verify_signed_cookie_value(std::string_view secret, std::string_view name, borrowed_text signed_value RUVIA_LIFETIMEBOUND);
+
+enum class asymmetric_signature_algorithm : std::uint8_t {
+    rs256,
+    es256,
+    eddsa,
+};
+
+enum class asymmetric_crypto_error : std::uint8_t {
+    invalid_key,
+    invalid_signature,
+    verification_failed,
+    crypto_failure,
+};
+
+// Signs `message` with a PEM-encoded private key.
+// Produces PKCS#1 v1.5 SHA-256 (rs256), IEEE P1363 64-byte (r||s) (es256),
+// or raw 64-byte Ed25519 (eddsa) signatures.
+[[nodiscard]] tl::expected<std::string, asymmetric_crypto_error> sign_asymmetric(asymmetric_signature_algorithm algorithm, std::string_view private_key_pem, byte_view message);
+
+// Verifies `signature` against `message` using a PEM-encoded public key.
+[[nodiscard]] tl::expected<void, asymmetric_crypto_error> verify_asymmetric(asymmetric_signature_algorithm algorithm, std::string_view public_key_pem, byte_view message, byte_view signature);
 
 }  // namespace ruvia

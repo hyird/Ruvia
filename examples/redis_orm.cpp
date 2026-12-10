@@ -95,6 +95,15 @@ private:
     }
 };
 
+ruvia::task<void> create_index_task(ruvia::web_worker_context& worker_value, std::promise<void> completion) {
+    try {
+        co_await ruvia::redis(worker_value).repository<cached_user>(cached_user_mapping()).create_index();
+        completion.set_value();
+    } catch (...) {
+        completion.set_exception(std::current_exception());
+    }
+}
+
 }  // namespace ruvia::examples::redis_orm_example
 
 int main(int argc, char** argv) {
@@ -106,7 +115,7 @@ int main(int argc, char** argv) {
         app.load_dotenv();
         const example::environment env_value(&app.env());
         auto config = example::redis_config(env_value);
-        ruvia::use_redis(app, config)
+        app.install(ruvia::use_redis(config))
             .listen({.address_ = "127.0.0.1", .http_ = 8091})
             .workers({.worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .on_start([create_index, &failed] {
@@ -117,12 +126,7 @@ int main(int argc, char** argv) {
             std::promise<void> completion;
             auto result_value = completion.get_future();
             const auto posted = workers.front().post([completion = std::move(completion)](ruvia::web_worker_context& worker_value) mutable -> ruvia::task<void> {
-                try {
-                    co_await ruvia::redis(worker_value).repository<cached_user>(cached_user_mapping()).create_index();
-                    completion.set_value();
-                } catch (...) {
-                    completion.set_exception(std::current_exception());
-                }
+                return create_index_task(worker_value, std::move(completion));
             });
             if (posted != ruvia::post_status::accepted) {
                 failed = true;

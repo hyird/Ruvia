@@ -3,8 +3,11 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <type_traits>
+#include <vector>
 
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
@@ -27,13 +30,18 @@ class intrusive_waiter_fifo;
 // outlive them.
 class pool_lease_scheduler final {
 public:
-    pool_lease_scheduler(std::size_t pool_size, const worker_ref& worker_value);
+    pool_lease_scheduler(std::size_t pool_size, worker_ref worker_value);
 
     pool_lease_scheduler(const pool_lease_scheduler&) = delete;
     pool_lease_scheduler& operator=(const pool_lease_scheduler&) = delete;
     pool_lease_scheduler(pool_lease_scheduler&&) = delete;
     pool_lease_scheduler& operator=(pool_lease_scheduler&&) = delete;
     ~pool_lease_scheduler();
+
+    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
+        return worker_;
+    }
+    const worker_ref& worker() const&& = delete;
 
     [[nodiscard]] pool_lease_acquire_operation acquire(operation_options options = {}) & noexcept RUVIA_LIFETIMEBOUND;
     pool_lease_acquire_operation acquire(operation_options = {}) && = delete;
@@ -48,13 +56,25 @@ public:
 private:
     friend class pool_lease_acquire_operation;
 
-    class impl_type;
-    std::unique_ptr<impl_type> impl_;
+    struct waiter_state_type;
+    static constexpr std::size_t no_free_slot = static_cast<std::size_t>(-1);
+    static constexpr std::size_t slot_leased = static_cast<std::size_t>(-2);
+
+    [[nodiscard]] std::optional<std::size_t> take_free_slot() noexcept;
+    [[nodiscard]] std::optional<wait_result<std::size_t>> try_acquire_wait(const wait_bounds& bounds);
+
+    worker_ref worker_;
+    std::vector<std::size_t> next_free_;
+    std::size_t free_head_{no_free_slot};
+    std::shared_ptr<waiter_state_type> waiter_state_;
+    std::size_t reserved_acquires_{0};
+    std::size_t leased_count_{0};
+    bool closing_{false};
 };
 
 // One acquire: single-use, movable only before it is awaited. The scheduler
 // must outlive it; destroying a scheduler with live acquires terminates.
-class pool_lease_acquire_operation final {
+class pool_lease_acquire_operation final : private worker_completion_node {
 public:
     pool_lease_acquire_operation(pool_lease_acquire_operation&& other) noexcept;
     pool_lease_acquire_operation(const pool_lease_acquire_operation&) = delete;
@@ -71,17 +91,33 @@ public:
         on_leave_context_ = context;
     }
 
+    template <auto fn, typename target_type>
+        requires(std::is_object_v<target_type> && std::is_nothrow_invocable_v<decltype(fn), target_type&>)
+    void set_on_leave(target_type& target RUVIA_LIFETIME_CAPTURE_BY_THIS) noexcept {
+        set_on_leave(
+            [](void* context) noexcept {
+            std::invoke(fn, *static_cast<target_type*>(context));
+        },
+            // Erase the address only: the thunk restores the target's original cv-qualification.
+            const_cast<void*>(static_cast<const volatile void*>(std::addressof(target))));
+    }
+    template <auto fn, typename target_type>
+        requires(!std::is_lvalue_reference_v<target_type>)
+    void set_on_leave(target_type&&) = delete;
+
 private:
     friend class pool_lease_scheduler;
     friend class intrusive_waiter_fifo<pool_lease_acquire_operation>;
 
-    pool_lease_acquire_operation(pool_lease_scheduler::impl_type& owner_value, operation_options options) noexcept;
+    static void run_completion(worker_completion_node* node) noexcept;
+
+    pool_lease_acquire_operation(pool_lease_scheduler& owner_value, operation_options options) noexcept;
     void cancel_registrations() noexcept;
     void notify_leave() noexcept;
     void resolve(wait_result<std::size_t> result_value) noexcept;
     void on_end(wait_status status) noexcept;
 
-    pool_lease_scheduler::impl_type* owner_;
+    pool_lease_scheduler* owner_;
     pool_lease_acquire_operation* previous_{nullptr};
     pool_lease_acquire_operation* next_{nullptr};
     void (*on_leave_)(void*) noexcept {nullptr};

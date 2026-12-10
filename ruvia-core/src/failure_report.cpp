@@ -278,6 +278,18 @@ void write_line(std::string_view context_value, std::string_view what, std::size
     write_text("\n");
 }
 
+void report_unhandled_failure_message(std::string_view context_value, std::string_view detail, std::size_t occurrences) noexcept {
+    if (const auto sink = g_unhandled_failure_sink.load(std::memory_order_acquire); sink != nullptr) {
+        invoke_sink(sink, context_value, detail, occurrences);
+        return;
+    }
+    const auto decision = admit(occurrences);
+    if (!decision.emit_) {
+        return;
+    }
+    write_line(context_value, detail, occurrences, decision.suppressed_);
+}
+
 }  // namespace
 
 std::string error_code_text(const std::error_code& error) {
@@ -305,22 +317,21 @@ unhandled_failure_sink get_unhandled_failure_sink() noexcept {
     return g_unhandled_failure_sink.load(std::memory_order_acquire);
 }
 
+namespace detail {
+void report_unhandled_failure_detail(std::string_view context_value, std::string_view detail, std::size_t occurrences) noexcept {
+    if (occurrences == 0) {
+        return;
+    }
+    report_unhandled_failure_message(context_value, detail, occurrences);
+}
+}  // namespace detail
+
 void report_unhandled_failure(std::string_view context_value, std::exception_ptr exception, std::size_t occurrences) noexcept {
     if (exception == nullptr || occurrences == 0) {
         return;
     }
-    if (const auto sink = g_unhandled_failure_sink.load(std::memory_order_acquire); sink != nullptr) {
-        describe_failure(exception, [&](std::string_view detail) noexcept {
-            invoke_sink(sink, context_value, detail, occurrences);
-        });
-        return;
-    }
-    const auto decision = admit(occurrences);
-    if (!decision.emit_) {
-        return;
-    }
-    describe_failure(exception, [&](std::string_view what) noexcept {
-        write_line(context_value, what, occurrences, decision.suppressed_);
+    describe_failure(exception, [&](std::string_view detail) noexcept {
+        report_unhandled_failure_message(context_value, detail, occurrences);
     });
 }
 

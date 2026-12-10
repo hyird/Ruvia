@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <asio/cancellation_signal.hpp>
+#include <tl/expected.hpp>
 
 #include "connection_scanner.h"
 #include "http_client_pool.h"
@@ -59,7 +60,7 @@ http_client_websocket_handshake::http_client_websocket_handshake(websocket_clien
     (void)base64_encode(key_, nonce);
 }
 
-void accept_extended_connect_websocket_response(http_client_websocket_handshake& websocket, http_status_code status, std::span<const http_header> headers, bool stream_ended, std::string_view error_message) {
+void accept_extended_connect_websocket_response(http_client_websocket_handshake& websocket, http_status_code status, const http_field_block& headers, bool stream_ended, std::string_view error_message) {
     if (!status.is_successful() || stream_ended) {
         throw http_client_error(make_error_code(http_client_errc::handshake_rejected), error_message, status);
     }
@@ -140,7 +141,7 @@ public:
                     }
                 };
                 require_open();
-                auto lane = claim_operation_lane(output.operation_active_, "HTTP client output operation is already active");
+                auto lane = acquire_operation_lane(output.operation_active_, "HTTP client output operation is already active");
                 struct borrowed_reset final {
                     http_client_output_queue& output_;
                     ~borrowed_reset() {
@@ -168,7 +169,7 @@ public:
                     bytes.remove_prefix(chunk.size());
                 }
             }
-            if (end == http_stream_end::end) {
+            if (end == http_stream_end::end_stream) {
                 co_await tunnel_.stream().finish();
             }
             co_return std::error_code{};
@@ -267,12 +268,30 @@ void http_client_websocket_request::require_worker() const {
         throw std::logic_error("WebSocket builder used outside its worker");
     }
 }
-http_client_websocket_request& http_client_websocket_request::header(std::string_view name, std::string_view value) & {
+http_client_websocket_request& http_client_websocket_request::set_header(std::string_view name, std::string_view value) & {
+    require_worker();
+    http_header replacement(name, value);
+    const auto found = std::ranges::find_if(headers_, [name](const http_header& field) {
+        return http_ascii_equals_ignore_case(field.name(), name);
+    });
+    if (found == headers_.end()) {
+        headers_.push_back(std::move(replacement));
+        return *this;
+    }
+    *found = std::move(replacement);
+    headers_.erase(
+        std::remove_if(found + 1, headers_.end(), [name](const http_header& field) {
+        return http_ascii_equals_ignore_case(field.name(), name);
+    }),
+        headers_.end());
+    return *this;
+}
+http_client_websocket_request& http_client_websocket_request::append_header(std::string_view name, std::string_view value) & {
     require_worker();
     headers_.emplace_back(name, value);
     return *this;
 }
-http_client_websocket_request& http_client_websocket_request::headers(argument_list<http_header_view> fields) & {
+http_client_websocket_request& http_client_websocket_request::append_headers(argument_list<http_header_view> fields) & {
     require_worker();
     const auto field_span = fields.span();
     const auto old_size = headers_.size();
@@ -318,11 +337,11 @@ http_client_websocket_request& http_client_websocket_request::configure(http_cli
     request_options_ = std::move(options);
     return *this;
 }
-task<websocket> http_client_websocket_request::connect() && {
+task<tl::expected<websocket, http_client_failure>> http_client_websocket_request::connect() && {
     require_worker();
     return client_.registration_.attach(connect_owned(std::move(*this)));
 }
-task<websocket> http_client_websocket_request::connect_owned(http_client_websocket_request request) {
+task<tl::expected<websocket, http_client_failure>> http_client_websocket_request::connect_owned(http_client_websocket_request request) {
     request.client_.registration_.require_active();
     const auto timeouts = request.request_options_.timeouts_;
     auto& pool = *request.client_.pool_;
@@ -346,53 +365,65 @@ task<websocket> http_client_websocket_request::connect_owned(http_client_websock
         stored->set_websocket(handshake);
     }
     std::vector<std::string>(request.subprotocols_.get_allocator()).swap(request.subprotocols_);
-    // The opening deadline covers admission, transport establishment and every
-    // handshake byte, but must not become the established tunnel's lifetime.
-    // After opening, user cancellation belongs to each operation's snapshot.
-    stop_source opening_stop;
-    auto user_stop = request.client_.options_.stop_token_.register_callback([&opening_stop]() noexcept {
-        opening_stop.request_stop();
-    });
-    bool opening_expired = false;
-    worker_timer_registration opening_timer;
-    const auto connect_timeout = detail::constrain_http_client_timeout(pool.config().connect_timeout_, timeouts.connect_);
-    if (connect_timeout) {
-        (void)opening_timer.schedule(pool.worker(), deadline_after(connect_timeout->value()), [&opening_stop, &opening_expired](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired) {
-                opening_expired = true;
-                opening_stop.request_stop();
-            }
-        });
-    }
-    auto opening_options = request.client_.options_;
-    opening_options.stop_token_ = opening_stop.token();
-    std::optional<http_client_tunnel_result> opened;
     try {
-        opened.emplace(co_await pool.open_tunnel(std::move(*stored), {}, std::move(opening_options)));
-    } catch (...) {
+        // The opening deadline covers admission, transport establishment and every
+        // handshake byte, but must not become the established tunnel's lifetime.
+        // After opening, user cancellation belongs to each operation's snapshot.
+        stop_source opening_stop;
+        auto user_stop = request.client_.options_.stop_token_.register_callback([&opening_stop]() noexcept {
+            opening_stop.request_stop();
+        });
+        bool opening_expired = false;
+        worker_timer_registration opening_timer;
+        const auto connect_timeout = detail::constrain_http_client_timeout(pool.config().connect_timeout_, timeouts.connect_);
+        if (connect_timeout) {
+            (void)opening_timer.schedule(pool.worker(), deadline_after(connect_timeout->value()), [&opening_stop, &opening_expired](worker_timer_status outcome) noexcept {
+                if (outcome == worker_timer_status::expired) {
+                    opening_expired = true;
+                    opening_stop.request_stop();
+                }
+            });
+        }
+        auto opening_options = request.client_.options_;
+        opening_options.stop_token_ = opening_stop.token();
+        std::optional<http_client_tunnel_result> opened;
+        try {
+            auto open_result = co_await pool.open_tunnel(std::move(*stored), {}, std::move(opening_options));
+            if (open_result) {
+                opened.emplace(std::move(*open_result));
+            } else if (!opening_expired) {
+                opening_timer.cancel();
+                user_stop.reset();
+                co_return tl::unexpected(std::move(open_result.error()));
+            }
+        } catch (...) {
+            opening_timer.cancel();
+            user_stop.reset();
+            if (opening_expired) {
+                throw http_client_error(std::make_error_code(std::errc::timed_out), "WebSocket opening handshake timed out");
+            }
+            throw;
+        }
         opening_timer.cancel();
+        user_stop.reset();
         if (opening_expired) {
             throw http_client_error(std::make_error_code(std::errc::timed_out), "WebSocket opening handshake timed out");
         }
-        throw;
+        auto* tunnel = opened->tunnel();
+        if (!tunnel) {
+            throw http_client_error(make_error_code(http_client_errc::handshake_rejected), "WebSocket handshake rejected", opened->response()->status());
+        }
+        auto owner = std::make_shared<detail::client_websocket_session>(pool, std::move(*tunnel), std::move(*handshake), request.deflate_, request.lifecycle_, request.max_message_bytes_);
+        auto result = owner->connection_.session().open();
+        pool.tasks().spawn(detail::client_websocket_session::run(owner, pool.pool_stop_token()));
+        result.state_->owner_ = owner;
+        result.state_->retire_ = &detail::client_websocket_session::retire;
+        result.state_->defaults_ = request.client_.options_;
+        result.state_->read_timeout_ = detail::constrain_http_client_timeout(pool.config().read_timeout_, timeouts.read_);
+        co_return result;
+    } catch (const http_client_error& error) {
+        co_return tl::unexpected(http_client_failure::from_error(error));
     }
-    opening_timer.cancel();
-    user_stop.reset();
-    if (opening_expired) {
-        throw http_client_error(std::make_error_code(std::errc::timed_out), "WebSocket opening handshake timed out");
-    }
-    auto* tunnel = opened->tunnel();
-    if (!tunnel) {
-        throw http_client_error(make_error_code(http_client_errc::handshake_rejected), "WebSocket handshake rejected", opened->response()->status());
-    }
-    auto owner = std::make_shared<detail::client_websocket_session>(pool, std::move(*tunnel), std::move(*handshake), request.deflate_, request.lifecycle_, request.max_message_bytes_);
-    auto result = owner->connection_.session().open();
-    pool.tasks().spawn(detail::client_websocket_session::run(owner, pool.pool_stop_token()));
-    result.state_->owner_ = owner;
-    result.state_->retire_ = &detail::client_websocket_session::retire;
-    result.state_->defaults_ = request.client_.options_;
-    result.state_->read_timeout_ = detail::constrain_http_client_timeout(pool.config().read_timeout_, timeouts.read_);
-    co_return result;
 }
 http_client_websocket_request http_client_ref::websocket(std::string_view path) const {
     registration_.require_active();

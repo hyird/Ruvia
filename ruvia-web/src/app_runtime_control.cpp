@@ -232,6 +232,18 @@ public:
 private:
     friend class detail::server_listener_backend<app_listener_backend>;
 
+    [[nodiscard]] detail::owned_listen_configs own_listener_configs(detail::listen_config_source source) {
+        detail::owned_listen_configs input;
+        {
+            std::lock_guard lock(state_->mutex_);
+            const auto owns_socket = [this](native_socket socket) noexcept {
+                return detail::owns_stopped_app_listener_socket(*state_, socket);
+            };
+            input.acquire(source, owns_socket);
+        }
+        return input;
+    }
+
     [[nodiscard]] std::shared_ptr<app_listener_backend> pin_backend() const noexcept {
         return std::const_pointer_cast<app_listener_backend>(shared_from_this());
     }

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <future>
+#include <initializer_list>
 #include <memory>
 #include <semaphore>
 #include <string>
@@ -369,10 +370,30 @@ TEST(Ruvia, independent_group_accepts_member_worker_controls_and_coordinates_loo
     EXPECT_EQ(retiring.stats().active_connections_, std::size_t{0});
     EXPECT_EQ(resumed_result.wait_for(0s), std::future_status::timeout);
     unrelated_stop.request_stop();
-    EXPECT_EQ(std::move(unrelated_root).take_value(), ruvia::sleep_status::stop_requested);
+    EXPECT_EQ(std::move(unrelated_root).take_value(), ruvia::sleep_status::cancelled);
 }
 
 #if !defined(_WIN32)
+TEST(Ruvia, independent_group_rejected_handoff_does_not_release_staged_listener) {
+    external_loops runtime(false);
+    asio::io_context ports;
+    asio::ip::tcp::acceptor acceptor(ports, {asio::ip::address_v4::loopback(), 0});
+    auto inherited = plain(acceptor.local_endpoint().port());
+    const auto socket = acceptor.release();
+    inherited.inherited_sockets_ = ruvia::listener_sockets{.http_ = {socket}};
+    ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
+    group.listen(inherited);
+
+    EXPECT_THROW(group.listen(inherited), std::invalid_argument);
+    EXPECT_THROW(group.set_listeners({inherited}), std::invalid_argument);
+    EXPECT_THROW((void)group.add_listener(runtime.loops_[0].worker(), inherited), std::invalid_argument);
+    EXPECT_GE(::fcntl(socket, F_GETFD), 0);
+
+    group.listen(nullptr);
+    EXPECT_EQ(::fcntl(socket, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+}
+
 TEST(Ruvia, independent_group_duplicates_in_worker_order_and_rolls_back_invalid_inheritance) {
     external_loops runtime;
     asio::io_context ports;
@@ -1133,6 +1154,56 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_on_member_loops)
         runtime.loops_[0].submit(group.adopt(caller, index, {.address_ = "127.0.0.1", .port_ = port}, accepted.release())).take_value().take_value();
         EXPECT_TRUE(request_on(peer, "/who").ends_with("\r\n\r\n" + std::to_string(group.worker(index).id())));
     }
+    runtime.loops_[0].submit(group.shutdown(caller)).take_value().take_value();
+}
+
+TEST(Ruvia, independent_group_listener_append_atomic_replace_clear_and_trusted_proxies_clear) {
+    external_loops runtime;
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation first(io), second(io), third(io), cleared(io);
+
+    ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
+    // .listen(cfg) appends; duplicate endpoint immediately throws std::invalid_argument.
+    group.listen(plain(first.endpoint().port())).listen(plain(second.endpoint().port()));
+    EXPECT_THROW(group.listen(plain(first.endpoint().port())), std::invalid_argument);
+    EXPECT_THROW(group.listen(plain(second.endpoint().port())), std::invalid_argument);
+
+    // .set_listeners({}) throws std::invalid_argument and keeps staged listeners intact.
+    EXPECT_THROW(group.set_listeners(std::initializer_list<ruvia::listen_config>{}), std::invalid_argument);
+    EXPECT_THROW(group.listen(plain(first.endpoint().port())), std::invalid_argument);
+
+    // .set_listeners({cfg3}) atomically replaces staged {cfg1, cfg2}.
+    group.set_listeners({plain(third.endpoint().port())});
+    EXPECT_THROW(group.listen(plain(third.endpoint().port())), std::invalid_argument);
+
+    // .trusted_proxies(nullptr) clears previously configured trusted proxies across all workers.
+    ruvia::trusted_proxy_config trusted;
+    trusted.cidrs_.emplace_back("127.0.0.0/8");
+    trusted.trust_x_forwarded_proto_ = true;
+    group.trusted_proxies(std::move(trusted)).trusted_proxies(nullptr);
+
+    // .listen(nullptr) clears unstarted staged listeners.
+    ruvia::http_server_group empty_group(runtime.loops_, &answer_callbacks);
+    empty_group.listen(plain(cleared.endpoint().port())).listen(nullptr);
+
+    const auto caller = runtime.loops_[0].worker();
+    runtime.loops_[0].submit(group.start(caller)).take_value().take_value();
+    runtime.loops_[0].submit(empty_group.start(caller)).take_value().take_value();
+
+    for (const auto& unused : {first.endpoint(), second.endpoint(), cleared.endpoint()}) {
+        asio::ip::tcp::socket probe(io);
+        asio::error_code ec;
+        probe.connect(unused, ec);
+        EXPECT_EQ(ec, asio::error::connection_refused);
+    }
+
+    const std::string forwarded = "X-Forwarded-For: 198.51.100.4\r\nX-Forwarded-Proto: https\r\n";
+    EXPECT_NE(request(third.endpoint().port(), "/proxy", forwarded).find("127.0.0.1:direct:http"), std::string::npos);
+
+    runtime.loops_[0].submit(empty_group.add_listener(caller, plain(cleared.endpoint().port()))).take_value().take_value();
+    EXPECT_NE(request(cleared.endpoint().port()).find(" 200 "), std::string::npos);
+
+    runtime.loops_[0].submit(empty_group.shutdown(caller)).take_value().take_value();
     runtime.loops_[0].submit(group.shutdown(caller)).take_value().take_value();
 }
 

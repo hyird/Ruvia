@@ -306,21 +306,21 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader::read(operati
     }
 }
 
-task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_buffer_reservation& body_reservation, operation_options operation) {
+task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_buffer_reservation& body_reservation, std::size_t max_bytes, operation_options operation) {
     require_not_failed();
     operation_interrupt interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "request body read");
     const read_interrupt_scope running(read_interrupt_, interrupt);
     try {
         if (known_length()) {
             const auto content_length = declared_length();
+            if (exceeds_limit(content_length) || content_length > max_bytes || body.size() > max_bytes) {
+                throw_request_body_too_large();
+            }
             if (state_ == state_type::finished) {
                 if (body.empty() && delivered_bytes_ == 0 && initial_body_and_pipeline_.size() >= content_length) {
                     co_return initial_body_and_pipeline_.substr(0, content_length);
                 }
                 co_return std::string_view(body);
-            }
-            if (exceeds_limit(content_length)) {
-                throw_request_body_too_large();
             }
             // A complete preread body borrows the connection buffer and needs
             // no I/O coroutine; preserve that borrow until the session retires it.
@@ -380,7 +380,12 @@ task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_b
                 auto read_completion = co_await stream_.read_some(std::span<char>(body.data() + filled, writable), read_cancellation_.slot());
                 const auto ec = read_completion.code();
                 const auto bytes_read = read_completion.value();
-                if (ec == asio::error::operation_aborted) {
+                if (bytes_read != 0) {
+                    filled += bytes_read;
+                    delivered_bytes_ += bytes_read;
+                    scanner_entry_.touch();
+                }
+                if (!ec || ec == asio::error::operation_aborted) {
                     throw_if_read_interrupted_keeping(body, filled);
                 }
                 if (ec || bytes_read == 0) {
@@ -388,22 +393,28 @@ task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_b
                     body.resize(filled);
                     throw_incomplete_request_body();
                 }
-                filled += bytes_read;
-                delivered_bytes_ += bytes_read;
-                scanner_entry_.touch();
             }
             mark_finished();
             co_return std::string_view(body);
         }
         if (!chunked()) {
+            if (exceeds_limit(body.size()) || body.size() > max_bytes) {
+                throw_request_body_too_large();
+            }
             co_return std::string_view(body);
         }
 
+        if (exceeds_limit(body.size()) || body.size() > max_bytes) {
+            throw_request_body_too_large();
+        }
         if (continue_pending_) {
             co_await send_continue();
         }
         // The decoder bounds both chunk payloads and transfer-decoded output.
         while (auto chunk = co_await read_chunked()) {
+            if (body_limit_.addition_exceeds(body.size(), chunk->size()) || chunk->size() > max_bytes - body.size()) {
+                throw_request_body_too_large();
+            }
             inbound_append(body, body_reservation, ::ruvia::as_chars(*chunk));
         }
         mark_finished();
@@ -510,14 +521,16 @@ task<void> stream_body_reader::read_more() {
     auto read_completion = co_await stream_.read_some(read_space, read_cancellation_.slot());
     const auto ec = read_completion.code();
     const auto bytes_read = read_completion.value();
-    if (ec == asio::error::operation_aborted) {
+    if (bytes_read != 0) {
+        buffer_.commit(bytes_read);
+        scanner_entry_.touch();
+    }
+    if (!ec || ec == asio::error::operation_aborted) {
         throw_if_read_interrupted();
     }
     if (ec || bytes_read == 0) {
         throw_incomplete_request_body();
     }
-    buffer_.commit(bytes_read);
-    scanner_entry_.touch();
 }
 
 task<std::optional<std::span<const std::byte>>> stream_body_reader::read_chunked() {
@@ -535,10 +548,10 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader::read_chunked
         // never compacts decoder input across application reads.
         read_cursor_ += result_value.consumed_bytes();
         if (const auto* output = result_value.get_if<decode_output>()) {
-            co_return ::ruvia::as_bytes(output->bytes());
+            co_return output->bytes();
         }
-        if (const auto* trailers = result_value.get_if<http1_body_trailers>()) {
-            if (trailers_.append_received(trailers->fields()) != http_request_trailer_status::accepted) {
+        if (result_value.holds<http1_body_trailers>()) {
+            if (trailers_.append_received(body_decoder_.extract_trailers()) != http_request_trailer_status::accepted) {
                 throw std::logic_error("HTTP/1 decoder published invalid request trailers");
             }
             continue;
@@ -582,20 +595,6 @@ void stream_body_reader::mark_finished() {
     scanner_entry_.set_phase(connection_scanner::phase::idle);
     if (const auto observer = std::exchange(completion_observer_, nullptr)) {
         observer(completion_target_);
-    }
-}
-
-lazy_buffered_body::lazy_buffered_body(server_byte_stream& stream, inbound_buffer_account* inbound_buffers, std::string_view initial_body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker) :
-    reader_(stream, inbound_buffers, initial_body_and_pipeline, body_plan, body_limit_value, scanner_entry, interim_output, worker),
-    body_reservation_(inbound_buffers) {}
-
-task<std::string_view> lazy_buffered_body::read_all(operation_options operation) {
-    return reader_.read_all(body_, body_reservation_, std::move(operation));
-}
-
-task<void> lazy_buffered_body::discard(operation_options operation) {
-    const operation_steps steps(std::move(operation));
-    while (co_await reader_.read(detail::next_step_or_timeout(steps, "request body read"))) {
     }
 }
 

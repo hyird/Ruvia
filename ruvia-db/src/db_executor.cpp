@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
+#include <exception>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -16,11 +18,14 @@
 #include <variant>
 #include <vector>
 
+#include "db_pipeline.h"
 #include "db_pool.h"
 #include "db_query_cache.h"
 #include "db_query_plan.h"
 #include "db_query_storage.h"
+#include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
@@ -36,16 +41,54 @@ task<void> discard_rows_task(task<db_rows> rows_task) {
 // One statement on the pool with the handle's options and the request's
 // cancellation linked. Owns its inputs: the link may start it later.
 template <bool exec_statement>
-[[nodiscard]] auto start_db_statement(const operation_options& options, const stop_token& request_stop, detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, request_io_metrics* io_metrics) {
-    return start_linked_operation(options, request_stop, [client, sql = std::move(sql), params = std::move(params), io_metrics](const operation_options& linked) mutable {
+[[nodiscard]] auto start_db_statement(const operation_options& options, const stop_token& request_stop, detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, std::optional<db_statement_policy> policy, request_io_metrics* io_metrics, detail::db_statement_commit* commit = nullptr) {
+    return start_linked_operation(options, request_stop, [client, sql = std::move(sql), params = std::move(params), policy, io_metrics, commit](const operation_options& linked) mutable {
         return detail::visit_db_pool(client, [&](auto& pool) {
             if constexpr (exec_statement) {
-                return pool.execute(std::move(sql), std::move(params), linked, io_metrics);
+                return pool.execute(std::move(sql), std::move(params), linked, policy, io_metrics, commit);
             } else {
-                return pool.query(std::move(sql), std::move(params), linked, io_metrics);
+                return pool.query(std::move(sql), std::move(params), linked, policy, io_metrics, commit);
             }
         });
     });
+}
+
+template <bool exec_statement>
+task<std::conditional_t<exec_statement, db_exec_result, db_rows>> complete_write(operation_options options, stop_token request_stop, detail::db_query_backend backend, std::string sql, std::vector<db_value> params, std::optional<db_statement_policy> policy, detail::db_write_set writes) {
+    auto commit = detail::db_statement_commit::none;
+    std::optional<std::conditional_t<exec_statement, db_exec_result, db_rows>> result;
+    std::exception_ptr failure;
+    try {
+        result.emplace(co_await start_db_statement<exec_statement>(options, request_stop, backend.pool_, std::move(sql), std::move(params), policy, backend.io_metrics_, &commit));
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (commit != detail::db_statement_commit::none) {
+        try {
+            co_await detail::invalidate_db_writes(*backend.cache_, writes, backend.io_metrics_);
+        } catch (...) {
+            if (!failure) {
+                throw;
+            }
+            report_unhandled_failure("invalidating cache after failed database statement", std::current_exception());
+        }
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    co_return std::move(*result);
+}
+
+template <bool exec_statement>
+auto start_observed_statement(const operation_options& options, const stop_token& request_stop, detail::db_query_backend backend, std::string sql, std::vector<db_value> params, std::optional<db_statement_policy> policy) {
+    detail::db_write_set writes;
+    if (backend.cache_) {
+        writes.collect(sql);
+    }
+    if (writes.empty()) {
+        return start_db_statement<exec_statement>(options, request_stop, backend.pool_, std::move(sql), std::move(params), policy, backend.io_metrics_);
+    }
+    return complete_write<exec_statement>(options, request_stop, backend, std::move(sql), std::move(params), policy, std::move(writes));
 }
 
 // Calls `fn` with the runner's target; a borrowed transaction is dereferenced.
@@ -65,27 +108,14 @@ decltype(auto) visit_runner_target(const variant_type& target, fn_type&& fn) {
 }  // namespace
 
 bool is_retryable_db_error(const db_error& error) noexcept {
-    if (error.code() != backend_error_code::command_failed) {
-        return false;
-    }
-    const auto state = error.sql_state();
-    switch (error.driver().value_or(db_driver::unspecified)) {
-        case db_driver::mariadb: {
-            const auto code = error.native_code();
-            return code == 1213 || code == 1205 || state == "40001";
-        }
-        case db_driver::postgresql:
-            return state == "40P01" || state == "40001";
-        case db_driver::unspecified:
-            return false;
-    }
-    return false;
+    return error.kind() == db_error_kind::serialization_failure || error.kind() == db_error_kind::deadlock_detected;
 }
 
-db_executor::db_executor(detail::db_pool_ref_type client, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache) noexcept :
+db_executor::db_executor(detail::db_pool_ref_type client, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, db_statement_policy statement_policy) noexcept :
     cache_(cache),
     client_(client),
     io_metrics_(io_metrics),
+    statement_policy_(statement_policy),
     registration_(operation_scope, *this) {}
 
 db_executor::db_executor(const db_executor& other) noexcept :
@@ -94,6 +124,7 @@ db_executor::db_executor(const db_executor& other) noexcept :
     client_(other.client_),
     io_metrics_(other.io_metrics_),
     options_(other.options_),
+    statement_policy_(other.statement_policy_),
     request_stop_(other.request_stop_),
     registration_(other.registration_, *this) {}
 
@@ -110,6 +141,26 @@ db_executor db_executor::with_options(operation_options options) const {
     db_executor copy(*this);
     copy.options_ = override_operation_options(options_, std::move(options));
     return copy;
+}
+
+db_executor db_executor::with_statement_policy(db_statement_policy policy) const {
+    registration_.require_active();
+    db_executor copy(*this);
+    copy.statement_policy_ = policy;
+    return copy;
+}
+
+db_pipeline db_executor::pipeline(operation_options options) const {
+    registration_.require_active();
+    return db_pipeline(
+        client_,
+        registration_.scope(),
+        io_metrics_,
+        cache_,
+        override_operation_options(options_, std::move(options)),
+        request_stop_,
+        query_driver(),
+        statement_policy_);
 }
 
 const worker_ref& db_executor::worker() const& {
@@ -136,51 +187,63 @@ detail::db_query_backend db_executor::query_backend() const {
     return detail::db_query_backend{client_, io_metrics_, cache_};
 }
 
-task<db_rows> db_executor::query_task(const db_query& query) const {
+task<db_rows> db_executor::query_task(const db_query& query, std::optional<db_statement_policy> policy) const {
     registration_.require_active();
+    const auto effective_policy = policy.value_or(statement_policy_);
     const auto backend = query_backend();
     auto plan = detail::db_query_plan::prepare(query, nullptr, backend);
     if (backend.cache_ != nullptr && plan.first_.cache_key_.has_value()) {
-        return start_linked_operation(options_, request_stop_, [step = std::move(plan.first_), backend](const operation_options& options) mutable {
+        return start_linked_operation(options_, request_stop_, [step = std::move(plan.first_), backend, effective_policy](const operation_options& options) mutable {
             const operation_deadline deadline_value(options.timeout_);
             auto step_options = detail::db_remaining_options(options, deadline_value);
-            return backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), detail::db_cache_query(backend, std::move(step.sql_), std::move(step.params_)), std::move(step_options), deadline_value);
+            return backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), std::move(step.cache_tags_), detail::db_cache_query(backend, std::move(step.sql_), std::move(step.params_), effective_policy), std::move(step_options), deadline_value);
         });
     }
-    return start_db_statement<false>(options_, request_stop_, client_, std::move(plan.first_.sql_), std::move(plan.first_.params_), io_metrics_);
+    return start_observed_statement<false>(options_, request_stop_, backend, std::move(plan.first_.sql_), std::move(plan.first_.params_), effective_policy);
 }
 
 task<std::pair<db_rows, std::uint64_t>> db_executor::query_and_count_task(const db_query& query, const db_query& count) const {
     registration_.require_active();
     const auto backend = query_backend();
     auto plan = detail::db_query_plan::prepare(query, &count, backend);
-    return start_linked_operation(options_, request_stop_, [plan = std::move(plan), backend](const operation_options& options) mutable {
-        return detail::execute_db_query_plan<true>(std::move(plan), backend, options);
+    return start_linked_operation(options_, request_stop_, [plan = std::move(plan), backend, policy = statement_policy_](const operation_options& options) mutable {
+        return detail::execute_db_query_plan<true>(std::move(plan), backend, options, nullptr, policy);
     });
 }
 
-task<db_rows> db_executor::start_query(std::string sql, std::vector<db_value> params) const {
-    return registration_.attach(start_db_statement<false>(options_, request_stop_, client_, std::move(sql), std::move(params), io_metrics_));
+task<db_rows> db_executor::start_query(std::string sql, std::vector<db_value> params, db_statement_policy policy) const {
+    return registration_.attach(start_observed_statement<false>(options_, request_stop_, query_backend(), std::move(sql), std::move(params), policy));
 }
 
-task<db_exec_result> db_executor::start_execute(std::string sql, std::vector<db_value> params) const {
-    return registration_.attach(start_db_statement<true>(options_, request_stop_, client_, std::move(sql), std::move(params), io_metrics_));
+task<db_exec_result> db_executor::start_execute(std::string sql, std::vector<db_value> params, db_statement_policy policy) const {
+    return registration_.attach(start_observed_statement<true>(options_, request_stop_, query_backend(), std::move(sql), std::move(params), policy));
 }
 
 task<db_stream_result> db_executor::query_stream(std::string_view sql, std::span<const db_value> params) const {
+    return query_stream(sql, statement_policy_, params);
+}
+
+task<db_stream_result> db_executor::query_stream(std::string_view sql, db_statement_policy policy, std::span<const db_value> params) const {
     registration_.require_active();
     auto statement = detail::prepare_db_statement(sql, params);
     auto& scope = registration_.scope();
-    return registration_.attach(query_stream_prepared(client_, std::move(statement.sql_), std::move(statement.params_), scope, io_metrics_, options_, request_stop_));
+    return registration_.attach(query_stream_prepared(client_, std::move(statement.sql_), std::move(statement.params_), policy, scope, io_metrics_, options_, request_stop_));
 }
 
-task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
+task<db_stream_result> db_executor::query_stream_owned(std::string_view sql, db_statement_policy policy, std::span<db_value> params) const {
+    registration_.require_active();
+    auto statement = detail::prepare_db_statement(sql, params);
+    auto& scope = registration_.scope();
+    return registration_.attach(query_stream_prepared(client_, std::move(statement.sql_), std::move(statement.params_), policy, scope, io_metrics_, options_, request_stop_));
+}
+
+task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
     // The stream outlives this call, so it owns the link its reads use.
     auto request_link = make_operation_link(options, request_stop);
     auto stream_options = request_link ? request_link->options() : bound_operation_options(options, request_stop);
     auto result_value = co_await detail::visit_db_pool(client, [&](auto& pool) {
-        return pool.stream(std::move(sql), std::move(params), std::move(stream_options));
+        return pool.stream(std::move(sql), std::move(params), std::move(stream_options), policy);
     });
     result_value.bind_operation_scope(operation_scope, io_metrics, std::move(request_link), std::move(request_stop));
     co_return result_value;
@@ -189,75 +252,262 @@ task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_ty
 task<db_transaction> db_executor::begin_transaction(db_transaction_options options) const {
     registration_.require_active();
     auto& scope = registration_.scope();
-    return registration_.attach(begin_transaction_prepared(query_backend(), scope, options_, request_stop_, std::move(options)));
+    return begin_transaction_prepared(query_backend(), scope, options_, request_stop_, std::move(options), statement_policy_);
 }
 
-task<db_transaction> db_executor::begin_transaction_prepared(detail::db_query_backend backend, ::ruvia::operation_scope& operation_scope, operation_options operation_options_value, stop_token request_stop, db_transaction_options transaction_options) {
+task<db_transaction> db_executor::begin_transaction_prepared(detail::db_query_backend backend, ::ruvia::operation_scope& operation_scope, operation_options operation_options_value, stop_token request_stop, db_transaction_options transaction_options, db_statement_policy statement_policy) {
     scoped_request_io_timer timer(backend.io_metrics_, "db");
     // The transaction outlives this call, so it owns the link its statements use.
     auto request_link = make_operation_link(operation_options_value, request_stop);
     auto transaction_operation_options = request_link ? request_link->options() : bound_operation_options(operation_options_value, request_stop);
     auto transaction = co_await detail::visit_db_pool(backend.pool_, [&](auto& pool) {
-        return pool.begin_transaction(std::move(transaction_operation_options), std::move(transaction_options));
+        return pool.begin_transaction(std::move(transaction_operation_options), std::move(transaction_options), backend.cache_, statement_policy);
     });
     transaction.bind_operation_scope(operation_scope, backend.io_metrics_, std::move(request_link), std::move(request_stop));
     co_return transaction;
 }
 
-task<void> db_executor::notify(std::string_view channel, std::string_view payload) const {
-    if (query_driver() != db_driver::postgresql) {
+pg_executor::pg_executor(db_executor executor) :
+    executor_(std::move(executor)) {
+    if (executor_.query_driver() != db_driver::postgresql) {
+        throw std::invalid_argument("pg_executor requires PostgreSQL");
+    }
+}
+
+task<void> pg_executor::notify(std::string_view channel, std::string_view payload, operation_options options) const {
+    executor_.registration_.require_active();
+    if (executor_.query_driver() != db_driver::postgresql) {
         throw std::invalid_argument("database notify requires PostgreSQL");
     }
     auto statement = detail::prepare_db_notify(channel, payload);
-    return registration_.attach(discard_rows_task(start_db_statement<false>(options_, request_stop_, client_, std::move(statement.sql_), std::move(statement.params_), io_metrics_)));
+    auto effective = override_operation_options(executor_.options_, std::move(options));
+    return executor_.registration_.attach(discard_rows_task(start_db_statement<false>(effective, executor_.request_stop_, executor_.client_, std::move(statement.sql_), std::move(statement.params_), executor_.statement_policy_, executor_.io_metrics_)));
 }
 
 db_executor db_executor::bind_caller_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) && {
     registration_.require_active();
-    db_executor bound(client_, scope, io_metrics, cache_);
+    db_executor bound(client_, scope, io_metrics, cache_, statement_policy_);
     bound.request_stop_ = stop_token_value;
     bound.options_ = std::move(options_);
     return bound;
 }
 
-// The command surface shared by db_executor and db_transaction. Statements are
-// validated and their parameters cloned here, synchronously; the surface then
-// starts the owned statement on its pool or on its leased connection.
+// Explicit batch pipeline handle.
+
+db_pipeline::db_pipeline(detail::db_pool_ref_type client, ::ruvia::operation_scope& scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, operation_options options, stop_token request_stop, db_driver driver, db_statement_policy statement_policy) noexcept :
+    target_(client),
+    cache_(cache),
+    io_metrics_(io_metrics),
+    options_(std::move(options)),
+    request_stop_(std::move(request_stop)),
+    driver_(driver),
+    statement_policy_(statement_policy),
+    registration_(scope, *this) {}
+
+db_pipeline::db_pipeline(db_transaction& transaction, operation_options options, db_statement_policy statement_policy) noexcept :
+    target_(std::weak_ptr(transaction.state_)),
+    options_(std::move(options)),
+    driver_(transaction.query_driver()),
+    statement_policy_(statement_policy),
+    registration_(transaction.registration_.scope(), *this) {}
+
+db_pipeline::db_pipeline(db_pipeline&& other) noexcept :
+    commands_(std::move(other.commands_)),
+    target_(std::move(other.target_)),
+    cache_(other.cache_),
+    io_metrics_(other.io_metrics_),
+    options_(std::move(other.options_)),
+    request_stop_(std::move(other.request_stop_)),
+    driver_(other.driver_),
+    statement_policy_(other.statement_policy_),
+    registration_(std::move(other.registration_), *this) {
+    other.cache_ = nullptr;
+    other.io_metrics_ = nullptr;
+}
+
+db_pipeline::~db_pipeline() = default;
+
+void db_pipeline::expire_capability() noexcept {
+    target_ = detail::db_pool_ref_type{};
+    cache_ = nullptr;
+    io_metrics_ = nullptr;
+    options_ = {};
+    request_stop_ = {};
+}
+
+db_pipeline& db_pipeline::add_command(std::string_view sql, std::span<const db_value> params, bool returns_rows, db_statement_policy policy) {
+    registration_.require_active();
+    auto prepared = detail::prepare_db_statement(sql, params);
+    commands_.push_back(detail::db_pipeline_command{std::move(prepared.sql_), std::move(prepared.params_), returns_rows, policy});
+    return *this;
+}
+
+db_pipeline& db_pipeline::add_command_owned(std::string_view sql, std::span<db_value> params, bool returns_rows, db_statement_policy policy) {
+    registration_.require_active();
+    auto prepared = detail::prepare_db_statement(sql, params);
+    commands_.push_back(detail::db_pipeline_command{std::move(prepared.sql_), std::move(prepared.params_), returns_rows, policy});
+    return *this;
+}
+
+db_pipeline& db_pipeline::query(const db_query& q, std::optional<db_statement_policy> policy) & RUVIA_LIFETIMEBOUND {
+    registration_.require_active();
+    if (std::holds_alternative<std::weak_ptr<db_transaction::state_type>>(target_) && q.cache_enabled().value_or(false)) {
+        throw std::logic_error("database query cache cannot be used inside a transaction");
+    }
+    auto statement = q.compile(driver_);
+    if (!statement.returns_rows()) {
+        throw std::invalid_argument("pipeline query requires a statement that returns rows");
+    }
+    commands_.push_back(detail::db_pipeline_command{std::move(statement).take_sql(), std::move(statement).take_params(), true, policy.value_or(statement_policy_)});
+    return *this;
+}
+
+db_pipeline& db_pipeline::execute(const db_query& q, std::optional<db_statement_policy> policy) & RUVIA_LIFETIMEBOUND {
+    registration_.require_active();
+    auto statement = q.compile(driver_);
+    if (statement.returns_rows()) {
+        throw std::invalid_argument("pipeline execute requires a statement without returned rows");
+    }
+    commands_.push_back(detail::db_pipeline_command{std::move(statement).take_sql(), std::move(statement).take_params(), false, policy.value_or(statement_policy_)});
+    return *this;
+}
+
+task<std::vector<db_pipeline_result>> db_pipeline::flush(operation_options options) & {
+    registration_.require_active();
+    auto cmds = std::move(commands_);
+    commands_.clear();
+    auto effective = override_operation_options(options_, std::move(options));
+    if (const auto* transaction = std::get_if<std::weak_ptr<db_transaction::state_type>>(&target_)) {
+        return registration_.attach(db_transaction::pipeline_task(*transaction, std::move(cmds), std::move(effective)));
+    }
+    return registration_.attach(flush_pooled_task(std::get<detail::db_pool_ref_type>(target_), cache_, io_metrics_, std::move(effective), request_stop_, std::move(cmds)));
+}
+
+task<std::vector<db_pipeline_result>> db_pipeline::flush(operation_options options) && {
+    return flush(std::move(options));
+}
+
+void detail::db_write_set::collect(std::string_view sql) {
+    if (ascii_iequals_token(leading_sql_keyword(sql), "SELECT") && sql.find(';') == sql.npos && sql.find("/*!") == sql.npos && sql.find("/*M!") == sql.npos) {
+        return;
+    }
+    bool wildcard = false;
+    extract_sql_write_tags(sql, tables_, wildcard);
+    wildcard_ |= wildcard;
+}
+
+void detail::db_write_set::merge_from(db_write_set&& other) {
+    wildcard_ |= other.wildcard_;
+    for (auto& tag : other.tables_) {
+        if (std::ranges::find(tables_, tag) == tables_.end()) {
+            tables_.push_back(std::move(tag));
+        }
+    }
+    other.tables_.clear();
+    other.wildcard_ = false;
+}
+
+void detail::db_pipeline_batch::collect_write_tags(db_write_set& writes) const {
+    if (postgresql_) {
+        const auto collect = [&](std::size_t begin, std::size_t end) {
+            for (const auto& cmd : commands_.subspan(begin, end - begin)) {
+                writes.collect(cmd.sql_);
+            }
+        };
+        for (const auto& range : postgresql_->committed_) {
+            collect(range.begin_, range.end_);
+        }
+        if (postgresql_->pending_commit_ != db_statement_commit::none) {
+            collect(postgresql_->pending_begin_, postgresql_->pending_commit_end_);
+        }
+        return;
+    }
+    for (const auto& cmd : affected()) {
+        writes.collect(cmd.sql_);
+    }
+}
+
+task<void> detail::invalidate_db_writes(db_query_cache_state& cache, const db_write_set& writes, request_io_metrics* io_metrics) {
+    // The SQL may already be durable, and caller cancellation and the SQL
+    // deadline cannot undo it. The cache still honors its own shutdown signal.
+    return cache.invalidate_tables(writes.tables_, writes.wildcard_, io_metrics, {.timeout_ = std::chrono::seconds(5)}, {});
+}
+
+task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_pool_ref_type client, detail::db_query_cache_state* cache, request_io_metrics* io_metrics, operation_options options, stop_token request_stop, std::vector<detail::db_pipeline_command> commands) {
+    scoped_request_io_timer timer(io_metrics, "db");
+    if (commands.empty()) {
+        co_return std::vector<db_pipeline_result>{};
+    }
+    detail::db_pipeline_batch batch{.commands_ = commands, .track_cache_writes_ = cache != nullptr};
+    std::vector<db_pipeline_result> results;
+    std::exception_ptr failure;
+    try {
+        results = co_await start_linked_operation(options, request_stop, [client, &batch, io_metrics](const operation_options& linked) {
+            return detail::visit_db_pool(client, [&](auto& pool) {
+                return pool.execute_pipeline(batch, linked, io_metrics);
+            });
+        });
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (cache != nullptr) {
+        try {
+            detail::db_write_set writes;
+            batch.collect_write_tags(writes);
+            commands.clear();  // Release SQL and bound values before waiting on the cache.
+            if (!writes.empty()) {
+                co_await detail::invalidate_db_writes(*cache, writes, io_metrics);
+            }
+        } catch (...) {
+            if (!failure) {
+                throw;
+            }
+            report_unhandled_failure("invalidating cache after failed database pipeline", std::current_exception());
+        }
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    co_return results;
+}
+
+// The command surface shared by db_executor and db_transaction.
+
 template <typename surface_type>
-task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params) {
+task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params, db_statement_policy policy) {
     receiver.registration_.require_active();
     auto statement = detail::prepare_db_statement(sql, params);
-    return receiver.start_query(std::move(statement.sql_), std::move(statement.params_));
+    return receiver.start_query(std::move(statement.sql_), std::move(statement.params_), policy);
 }
 
 template <typename surface_type>
-task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params) {
+task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params, db_statement_policy policy) {
     receiver.registration_.require_active();
     auto statement = detail::prepare_db_statement(sql, params);
-    return receiver.start_query(std::move(statement.sql_), std::move(statement.params_));
+    return receiver.start_query(std::move(statement.sql_), std::move(statement.params_), policy);
 }
 
 template <typename surface_type>
-task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params) {
+task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params, db_statement_policy policy) {
     receiver.registration_.require_active();
     auto statement = detail::prepare_db_statement(sql, params);
-    return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_));
+    return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_), policy);
 }
 
 template <typename surface_type>
-task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params) {
+task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params, db_statement_policy policy) {
     receiver.registration_.require_active();
     auto statement = detail::prepare_db_statement(sql, params);
-    return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_));
+    return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_), policy);
 }
 
 template <typename surface_type>
-task<db_exec_result> db_command_set<surface_type>::execute_query(surface_reference receiver, const db_query& query) {
+task<db_exec_result> db_command_set<surface_type>::execute_query(surface_reference receiver, const db_query& query, std::optional<db_statement_policy> policy) {
     auto statement = query.compile(receiver.query_driver());
     if (statement.returns_rows()) {
         throw std::invalid_argument("execute requires a statement without returned rows");
     }
-    return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_));
+    return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_), policy.value_or(receiver.statement_policy_));
 }
 
 template class db_command_set<db_executor>;
@@ -279,6 +529,10 @@ db_driver db_statement_runner::query_driver() const {
     });
 }
 
+void db_statement_runner::require_active() const {
+    (void)query_driver();
+}
+
 task<db_rows> db_statement_runner::query(const db_query& query) const {
     return visit_runner_target(target_, [&](auto& target) {
         return target.query(query);
@@ -294,7 +548,7 @@ task<db_exec_result> db_statement_runner::execute(const db_query& query) const {
 task<db_exec_result> db_statement_runner::execute_prepared(std::string sql) const {
     return visit_runner_target(target_, [&](auto& target) {
         target.registration_.require_active();
-        return target.start_execute(std::move(sql), {});
+        return target.start_execute(std::move(sql), {}, target.statement_policy_);
     });
 }
 
@@ -316,7 +570,7 @@ task<db_stream_result> db_statement_runner::query_stream_prepared(std::string sq
     require_streamable();
     const auto& executor = std::get<db_executor>(target_);
     auto& scope = executor.registration_.scope();
-    return executor.registration_.attach(db_executor::query_stream_prepared(executor.client_, std::move(sql), std::move(params), scope, executor.io_metrics_, executor.options_, executor.request_stop_));
+    return executor.registration_.attach(db_executor::query_stream_prepared(executor.client_, std::move(sql), std::move(params), executor.statement_policy_, scope, executor.io_metrics_, executor.options_, executor.request_stop_));
 }
 
 task<db_rows> db_statement_runner::start_query_task(const db_query& query) const {
@@ -390,7 +644,8 @@ db_query_plan db_query_plan::prepare(const db_query& query, const db_query* coun
         if (backend.cache_ != nullptr) {
             key = backend.cache_->key(input, statement, driver);
         }
-        return db_query_step{std::move(statement.sql_), std::move(statement.params_), std::move(key), input.cache_duration()};
+        auto tags = key ? input.cache_tags() : std::vector<std::string>{};
+        return db_query_step{std::move(statement.sql_), std::move(statement.params_), std::move(key), input.cache_duration(), std::move(tags)};
     };
     db_query_plan plan{prepare_step(query), std::nullopt};
     if (count != nullptr) {
@@ -399,19 +654,17 @@ db_query_plan db_query_plan::prepare(const db_query& query, const db_query* coun
     return plan;
 }
 
-task<db_rows> query_db_backend(const db_query_backend& backend, std::string sql, std::vector<db_value> params, operation_options& options, db_transaction_statement* transaction) {
+task<db_rows> query_db_backend(const db_query_backend& backend, std::string sql, std::vector<db_value> params, operation_options& options, db_transaction_statement* transaction, std::optional<db_statement_policy> policy) {
     return visit_db_pool(backend.pool_, [&](auto& pool) {
         if (transaction != nullptr) {
-            return pool.query_on_transaction_slot(*transaction, std::move(sql), std::move(params), options);
+            return pool.query_on_transaction_slot(*transaction, std::move(sql), std::move(params), options, policy);
         }
-        return pool.query(std::move(sql), std::move(params), std::move(options), backend.io_metrics_);
+        return pool.query(std::move(sql), std::move(params), std::move(options), policy, backend.io_metrics_);
     });
 }
 
-// One deadline and one execution chain for direct, cached, and mixed sequences.
-// A statement without a cache key goes straight to the pool.
 template <bool with_count>
-task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction) {
+task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction, std::optional<db_statement_policy> policy) {
     const auto driver = db_pool_driver(backend.pool_);
     const operation_deadline deadline_value(options.timeout_);
     std::array<std::optional<db_rows>, with_count ? 2 : 1> results;
@@ -422,12 +675,12 @@ task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_q
         }
         auto step_options = db_remaining_options(options, deadline_value);
         if (backend.cache_ != nullptr && step.cache_key_.has_value()) {
-            // The cache runs only on pooled backends; a transaction never
-            // carries one.
-            results[index].emplace(co_await backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), db_cache_query(backend, std::move(step.sql_), std::move(step.params_)), std::move(step_options), deadline_value));
+            results[index].emplace(co_await backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), std::move(step.cache_tags_), db_cache_query(backend, std::move(step.sql_), std::move(step.params_), policy), std::move(step_options), deadline_value));
+        } else if (backend.cache_ != nullptr && transaction == nullptr) {
+            results[index].emplace(co_await start_observed_statement<false>(step_options, {}, backend, std::move(step.sql_), std::move(step.params_), policy));
         } else {
             scoped_request_io_timer timer(transaction != nullptr ? backend.io_metrics_ : nullptr, "db");
-            results[index].emplace(co_await query_db_backend(backend, std::move(step.sql_), std::move(step.params_), step_options, transaction));
+            results[index].emplace(co_await query_db_backend(backend, std::move(step.sql_), std::move(step.params_), step_options, transaction, policy));
         }
         if (deadline_value.expired()) {
             throw_db_plan_timeout(driver);
@@ -441,8 +694,8 @@ task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_q
     }
 }
 
-template task<db_query_result<false>> execute_db_query_plan<false>(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction);
-template task<db_query_result<true>> execute_db_query_plan<true>(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction);
+template task<db_query_result<false>> execute_db_query_plan<false>(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction, std::optional<db_statement_policy> policy);
+template task<db_query_result<true>> execute_db_query_plan<true>(db_query_plan plan, db_query_backend backend, operation_options options, db_transaction_statement* transaction, std::optional<db_statement_policy> policy);
 
 }  // namespace detail
 

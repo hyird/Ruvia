@@ -240,7 +240,7 @@ std::optional<ip_cidr> ip_cidr::try_parse(std::string_view text) noexcept {
             return std::nullopt;
         }
     }
-    result.prefix_bits_ = bits;
+    result.prefix_length_ = bits;
     result.family_ = family;
     return result;
 }
@@ -253,13 +253,13 @@ ip_cidr::ip_cidr(std::string_view text) {
     *this = *parsed;
 }
 
-ip_address ip_cidr::network() const noexcept {
+ip_address ip_cidr::network_address() const noexcept {
     return family_ == ip_address_family::ipv4 ? ip_address::ipv4({network_[12], network_[13], network_[14], network_[15]}) : ip_address::ipv6(network_);
 }
 
 ip_address ip_cidr::last_address() const noexcept {
     auto bytes = network_;
-    const unsigned bits = family_ == ip_address_family::ipv4 ? prefix_bits_ + 96U : prefix_bits_;
+    const unsigned bits = family_ == ip_address_family::ipv4 ? prefix_length_ + 96U : prefix_length_;
     for (unsigned index = bits / 8U; index < bytes.size(); ++index) {
         bytes[index] |= static_cast<std::uint8_t>(index == bits / 8U && bits % 8U != 0 ? 0xffU >> (bits % 8U) : 0xffU);
     }
@@ -278,7 +278,7 @@ bool ip_cidr::contains(const ip_address& address) const noexcept {
         }
         return index >= 12 ? peer[index - 12] : static_cast<std::uint8_t>(index >= 10 ? 0xff : 0);
     };
-    const unsigned bits = family_ == ip_address_family::ipv4 ? prefix_bits_ + 96U : prefix_bits_;
+    const unsigned bits = family_ == ip_address_family::ipv4 ? prefix_length_ + 96U : prefix_length_;
     const std::size_t full_bytes = bits / 8U;
     const std::uint8_t rem_bits = bits % 8U;
     for (std::size_t index = 0; index < full_bytes; ++index) {
@@ -296,6 +296,20 @@ bool ip_cidr::contains(const ip_address& address) const noexcept {
 bool ip_cidr::contains(std::string_view address_text) const noexcept {
     const auto parsed = ip_address::try_parse(address_text);
     return parsed.has_value() && contains(*parsed);
+}
+
+std::string_view ip_cidr::format_to(std::span<char, max_text_size> output) const noexcept {
+    const auto addr = network_address().format_to(std::span<char, ip_address::max_text_size>(output.data(), ip_address::max_text_size));
+    char* cursor = output.data() + addr.size();
+    char* const end = output.data() + output.size();
+    *cursor++ = '/';
+    cursor = std::to_chars(cursor, end, static_cast<unsigned>(prefix_length_), 10).ptr;
+    return {output.data(), static_cast<std::size_t>(cursor - output.data())};
+}
+
+std::string ip_cidr::to_string() const {
+    std::array<char, max_text_size> buffer;
+    return std::string(format_to(buffer));
 }
 
 namespace {
@@ -330,19 +344,20 @@ ip_prefix::ip_prefix(std::string_view text) {
     *this = *parsed;
 }
 
-std::optional<ip_prefix> ip_prefix::try_from_value(const ip_address& address, std::uint8_t prefix_length) noexcept {
-    if (address.scope_id() != 0 || prefix_length > max_prefix_bits(address.family())) {
-        return std::nullopt;
+ip_address ip_prefix::last_address() const noexcept {
+    const auto bytes = address_.bytes();
+    if (address_.family() == ip_address_family::ipv4) {
+        std::array<std::uint8_t, 4> last_bytes{};
+        for (std::size_t index = 0; index < last_bytes.size(); ++index) {
+            last_bytes[index] = static_cast<std::uint8_t>(bytes[index] | host_bit_mask(index, prefix_length_));
+        }
+        return ip_address::ipv4(last_bytes);
     }
-    return ip_prefix(address, prefix_length, checked_tag{});
-}
-
-ip_prefix::ip_prefix(const ip_address& address, std::uint8_t prefix_length) {
-    const auto built = try_from_value(address, prefix_length);
-    if (!built.has_value()) {
-        throw std::invalid_argument("invalid IP prefix");
+    std::array<std::uint8_t, 16> last_bytes{};
+    for (std::size_t index = 0; index < last_bytes.size(); ++index) {
+        last_bytes[index] = static_cast<std::uint8_t>(bytes[index] | host_bit_mask(index, prefix_length_));
     }
-    *this = *built;
+    return ip_address::ipv6(last_bytes);
 }
 
 bool ip_prefix::has_host_bits() const noexcept {

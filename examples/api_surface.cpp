@@ -47,8 +47,8 @@ public:
             const bool had_downstream_error_response = downstream_response != nullptr;
             const bool downstream_was_internal_error = downstream_response != nullptr && downstream_response->status() == ruvia::http_status::internal_server_error;
             // The framework already mapped the failure to its status (400 for
-            // malformed JSON, 415 for an unsupported content coding, a handler's
-            // http_error); keep it. Without a mapped response it is a server fault.
+            // malformed JSON, 415 for an unsupported content coding); keep it.
+            // Without a mapped response it is a server fault.
             // 替换只带本次 options；仅显式 policy 字段跨替换传播。
             const std::array headers{
                 ruvia::http_header_view{"X-Surface-Error", "true"},
@@ -59,7 +59,7 @@ public:
             co_return;
         }
         c.edit_response().header("X-Surface-Finalized", c.response() != nullptr ? "true" : "false");
-        c.edit_response().header("X-Surface-Middleware", "after-next", {.mode_ = ruvia::http_response_header_mode::append});
+        c.edit_response().header("X-Surface-Middleware", "after-next", ruvia::http_response_header_mode::append);
     }
 };
 
@@ -74,7 +74,7 @@ public:
 class surface_pre_direct_response_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
-        c.policy().header("X-Surface-Pre-Direct", "true");
+        c.response_policy().header("X-Surface-Pre-Direct", "true");
         co_await next_value();
     }
 };
@@ -124,8 +124,8 @@ public:
     RUVIA_ALL("/any", any_method);
     RUVIA_ON((::ruvia::http_known_method::put, ::ruvia::http_known_method::delete_), ("/on-item/:id", "/on-legacy/:id"), on_item);
     RUVIA_GET("/manual/body", manual_body);
-    RUVIA_PUT("/upload/:id", count_streaming_body, ruvia::stream_body);
-    RUVIA_PATCH("/upload/:id", count_streaming_body, ruvia::stream_body);
+    RUVIA_PUT("/upload/:id", count_streaming_body);
+    RUVIA_PATCH("/upload/:id", count_streaming_body);
     RUVIA_ROUTES_END
 
 private:
@@ -192,12 +192,12 @@ private:
     }
 
     ruvia::task<ruvia::http_response> response_slot(ruvia::context& c) {
-        c.policy().header("X-Response-Prepared", "true");
+        c.response_policy().header("X-Response-Prepared", "true");
         ruvia::http_response response;
         response.status(ruvia::http_status::non_authoritative_information);
         response.header("X-Response-Remove", "drop");
         response.body("response slot\n");
-        response.header("X-Response-Slot", "true", {.mode_ = ruvia::http_response_header_mode::append});
+        response.header("X-Response-Slot", "true", ruvia::http_response_header_mode::append);
         response.remove_header("X-Response-Remove");
         co_return response;
     }
@@ -232,7 +232,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> app_error(ruvia::context& c) {
-        c.policy().header("X-Error-Prepared", "true");
+        c.response_policy().header("X-Error-Prepared", "true");
         co_return c.error({.status_ = ruvia::http_status::bad_request, .code_ = "example_error", .message_ = "the example request was rejected"});
     }
 
@@ -245,7 +245,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> missing(ruvia::context& c) {
-        c.policy().header("X-Not-Found-Prepared", "true");
+        c.response_policy().header("X-Not-Found-Prepared", "true");
         return c.invoke_not_found();
     }
 
@@ -263,7 +263,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> assigned_prepared_response(ruvia::context& c) {
-        c.policy().header("X-Surface-Prepared-Assigned", "true");
+        c.response_policy().header("X-Surface-Prepared-Assigned", "true");
         ruvia::http_response response;
         response.header("Content-Type", "text/plain; charset=UTF-8");
         response.body("assigned prepared response\n");
@@ -271,7 +271,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> buffered_multipart(ruvia::context& c) {
-        auto parts = co_await c.request().multipart();
+        auto parts = co_await c.read_multipart();
         std::string body;
         body.append("parts=");
         ruvia::append_decimal(body, parts.size());
@@ -290,7 +290,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> bytes_body(ruvia::context& c) {
-        const auto bytes_value = co_await c.request().body_bytes();
+        const auto bytes_value = co_await c.read_body_bytes();
         std::string body;
         body.append("bytes bytes=");
         ruvia::append_decimal(body, bytes_value.size());
@@ -301,7 +301,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> json_message(ruvia::context& c, const surface_json_message& json) {
-        const auto raw = co_await c.request().body_text();
+        const auto raw = co_await c.read_body_text();
         std::string body;
         body.append("json-value bytes=");
         ruvia::append_decimal(body, raw.size());
@@ -314,12 +314,12 @@ private:
     }
 
     ruvia::task<ruvia::http_response> discard(ruvia::context& c) {
-        co_await c.request().discard_body();
+        co_await c.discard_body();
         co_return c.text("", {.status_ = ruvia::http_status::no_content});
     }
 
     ruvia::task<ruvia::http_response> replace_item(ruvia::context& c) {
-        const auto body = co_await c.request().body_text();
+        const auto body = co_await c.read_body_text();
         std::string output;
         output.append("replace id=");
         output.append(c.request().param("id").value_or(""));
@@ -330,7 +330,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> patch_item(ruvia::context& c) {
-        const auto body = co_await c.request().body_text();
+        const auto body = co_await c.read_body_text();
         std::string output;
         output.append("patch id=");
         output.append(c.request().param("id").value_or(""));
@@ -427,7 +427,7 @@ private:
 
     ruvia::task<ruvia::http_response> count_streaming_body(ruvia::context& c) {
         std::uint64_t bytes_value = 0;
-        auto& reader_value = c.request_body();
+        auto& reader_value = c.body_stream();
         while (auto chunk = co_await reader_value.read()) {
             bytes_value += chunk->size();
         }

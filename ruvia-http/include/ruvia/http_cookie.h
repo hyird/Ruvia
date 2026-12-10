@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <ctime>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 
@@ -54,11 +55,12 @@ inline constexpr std::int64_t max_cookie_age_seconds = 34560000;
     return name.size() + 1U + value.size();
 }
 
-// Writes cookie_request_pair_size(name, value) bytes at out and returns the
-// end of the pair. Inputs may overlap the output. A snapshot is needed only
-// when both writes would overwrite the other's unread input. If allocation
-// for that snapshot fails, the output is untouched.
-char* write_cookie_request_pair(char* out, std::string_view name, std::string_view value);
+// Writes cookie_request_pair_size(name, value) bytes at the start of out and
+// returns that written slice. Throws std::invalid_argument if out is smaller
+// than cookie_request_pair_size(name, value). Inputs may overlap the output. A
+// snapshot is needed only when both writes would overwrite the other's unread
+// input. If allocation for that snapshot fails, the output is untouched.
+[[nodiscard]] std::string_view write_cookie_request_pair(std::span<char> out RUVIA_LIFETIMEBOUND, std::string_view name, std::string_view value);
 
 // Cookie request pairs always include '=', including for an empty name.
 // Inputs may borrow header_value, including its terminating NUL.
@@ -92,7 +94,7 @@ void append_cookie_request_pair(string& header_value, std::string_view name, std
     // The pair is written before the separator, which would otherwise
     // overwrite a borrowed terminator first.
     try {
-        (void)write_cookie_request_pair(bytes + start + separator_bytes, name, value);
+        (void)write_cookie_request_pair(std::span<char>(bytes + start + separator_bytes, header_value.size() - start - separator_bytes), name, value);
     } catch (...) {
         header_value.resize(start);
         throw;
@@ -167,19 +169,12 @@ class http_response_headers;
 
 // Validates and fixes the exact Set-Cookie field-value shape before a runtime
 // allocates its output buffer. The plan borrows name, value, path and domain
-// unchanged until write() completes, so owning-string and cookie_options
-// temporaries are rejected at construction. Construction throws std::length_error if the wire
-// length cannot be represented by std::size_t.
+// unchanged until write() completes, so owning-string temporaries are rejected
+// at construction. Construction throws std::length_error if the wire length
+// cannot be represented by std::size_t.
 class set_cookie_plan final {
 public:
-    set_cookie_plan(std::string_view name, std::string_view value, const cookie_options& options);
-
-    template <typename name_type, typename value_type>
-        requires(detail::http_temporary_owning_char_string<name_type> || detail::http_temporary_owning_char_string<value_type>)
-    set_cookie_plan(name_type&&, value_type&&, const cookie_options&) = delete;
-
-    set_cookie_plan(std::string_view, std::string_view, cookie_options&&) = delete;
-    set_cookie_plan(std::string_view, std::string_view, const cookie_options&&) = delete;
+    set_cookie_plan(borrowed_text name RUVIA_LIFETIMEBOUND, borrowed_text value RUVIA_LIFETIMEBOUND, const cookie_options& options = {});
 
     [[nodiscard]] std::size_t size() const noexcept {
         return size_;
@@ -202,7 +197,7 @@ public:
     }
 
     // output must cover size() bytes and not overlap the borrowed inputs.
-    void write(char* output) const noexcept;
+    [[nodiscard]] std::string_view write(std::span<char> output RUVIA_LIFETIMEBOUND) const;
 
 private:
     friend class http_response_headers;

@@ -24,7 +24,7 @@ struct port_number_policy final {
     static constexpr bool implicit_conversion = true;
     static constexpr const char* invalid_value_message = "port number must be in 0..65535";
 
-    template <detail::standard_integer integer_type>
+    template <standard_integer integer_type>
     [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
         return std::in_range<std::uint16_t>(value);
     }
@@ -192,25 +192,30 @@ public:
 
     explicit ip_cidr(std::string_view text);
 
-    [[nodiscard]] ip_address network() const noexcept;
-    [[nodiscard]] constexpr std::uint8_t prefix_bits() const noexcept {
-        return prefix_bits_;
+    [[nodiscard]] ip_address network_address() const noexcept;
+    [[nodiscard]] constexpr std::uint8_t prefix_length() const noexcept {
+        return prefix_length_;
     }
     // Inclusive endpoints, not "usable host" addresses: IPv4 /31 and /32
     // and IPv6 /127 and /128 have no special subtraction.
     [[nodiscard]] ip_address first_address() const noexcept {
-        return network();
+        return network_address();
     }
     [[nodiscard]] ip_address last_address() const noexcept;
 
     [[nodiscard]] bool contains(const ip_address& address) const noexcept;
     [[nodiscard]] bool contains(std::string_view address_text) const noexcept;
 
+    static constexpr std::size_t max_text_size = ip_address::max_text_size + 4;
+
+    [[nodiscard]] std::string_view format_to(std::span<char, max_text_size> output RUVIA_LIFETIMEBOUND) const noexcept;
+    [[nodiscard]] std::string to_string() const;
+
     friend constexpr bool operator==(const ip_cidr&, const ip_cidr&) noexcept = default;
 
 private:
     std::array<std::uint8_t, 16> network_{};
-    std::uint8_t prefix_bits_{128};
+    std::uint8_t prefix_length_{128};
     ip_address_family family_{ip_address_family::ipv6};
 };
 
@@ -231,27 +236,25 @@ public:
     [[nodiscard]] static std::optional<ip_prefix> try_parse(std::string_view text) noexcept;
     explicit ip_prefix(std::string_view text);
 
-    [[nodiscard]] static std::optional<ip_prefix> try_from_value(const ip_address& address, std::uint8_t prefix_length) noexcept;
-    template <detail::standard_integer integer_type>
-        requires(!std::same_as<integer_type, std::uint8_t>)
-    [[nodiscard]] static std::optional<ip_prefix> try_from_value(const ip_address& address, integer_type prefix_length) noexcept {
+    template <standard_integer integer_type>
+    [[nodiscard]] static constexpr std::optional<ip_prefix> try_from_value(const ip_address& address, integer_type prefix_length) noexcept {
         if (!std::in_range<std::uint8_t>(prefix_length)) {
             return std::nullopt;
         }
-        return try_from_value(address, static_cast<std::uint8_t>(prefix_length));
+        return try_build(address, static_cast<std::uint8_t>(prefix_length));
     }
 
-    ip_prefix(const ip_address& address, std::uint8_t prefix_length);
-    template <detail::standard_integer integer_type>
-        requires(!std::same_as<integer_type, std::uint8_t>)
-    ip_prefix(const ip_address& address, integer_type prefix_length) {
+    template <standard_integer integer_type>
+    constexpr ip_prefix(const ip_address& address, integer_type prefix_length) {
         if (!std::in_range<std::uint8_t>(prefix_length)) {
             throw std::invalid_argument("invalid IP prefix");
         }
-        *this = ip_prefix(address, static_cast<std::uint8_t>(prefix_length));
+        const auto built = try_build(address, static_cast<std::uint8_t>(prefix_length));
+        if (!built.has_value()) {
+            throw std::invalid_argument("invalid IP prefix");
+        }
+        *this = *built;
     }
-    ip_prefix(const ip_address&, bool) = delete;
-    static std::optional<ip_prefix> try_from_value(const ip_address&, bool) = delete;
 
     [[nodiscard]] constexpr ip_address address() const noexcept {
         return address_;
@@ -259,6 +262,13 @@ public:
     [[nodiscard]] constexpr std::uint8_t prefix_length() const noexcept {
         return prefix_length_;
     }
+    [[nodiscard]] ip_address network_address() const noexcept {
+        return masked().address();
+    }
+    [[nodiscard]] ip_address first_address() const noexcept {
+        return network_address();
+    }
+    [[nodiscard]] ip_address last_address() const noexcept;
 
     [[nodiscard]] bool has_host_bits() const noexcept;
     [[nodiscard]] ip_prefix masked() const noexcept;
@@ -275,6 +285,14 @@ public:
 
 private:
     struct checked_tag final {};
+
+    [[nodiscard]] static constexpr std::optional<ip_prefix> try_build(const ip_address& address, std::uint8_t prefix_length) noexcept {
+        const std::uint8_t max_bits = address.family() == ip_address_family::ipv4 ? 32U : 128U;
+        if (address.scope_id() != 0 || prefix_length > max_bits) {
+            return std::nullopt;
+        }
+        return ip_prefix(address, prefix_length, checked_tag{});
+    }
 
     constexpr ip_prefix(ip_address address, std::uint8_t prefix_length, checked_tag) noexcept :
         address_(address),

@@ -25,6 +25,7 @@ struct redisReader;
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_orm.h"
@@ -46,13 +47,17 @@ inline void validate_redis_config(const redis_config& config) {
     validate_client_tls_config(config.tls_);
     validate_client_origin_host(config.host_, "redis host must not be empty", "redis host is invalid");
     detail::ensure_non_zero_port(config.port_.value(), "redis port must not be zero");
-    detail::ensure_positive_size(config.pool_size_per_worker_, "redis pool size must be greater than zero");
-    detail::ensure_positive_size(config.blocking_pool_size_per_worker_, "redis blocking pool size must be greater than zero");
+    detail::ensure_positive_size(config.pool_size_per_worker_.value(), "redis pool size must be greater than zero");
+    detail::ensure_positive_size(config.blocking_pool_size_per_worker_.value(), "redis blocking pool size must be greater than zero");
     detail::ensure_positive_optional_durations("configured redis timeouts must be greater than zero", config.connect_timeout_, config.command_timeout_, config.acquire_timeout_);
-    detail::ensure_positive_size(config.max_array_depth_, "redis max array depth must be greater than zero");
-    detail::ensure_positive_optional_size(config.max_reply_bytes_, "configured redis reply byte limit must be greater than zero");
+    detail::ensure_positive_size(config.max_array_depth_.value(), "redis max array depth must be greater than zero");
+    const std::optional<std::size_t> max_reply_bytes = config.max_reply_bytes_ ? std::optional<std::size_t>(config.max_reply_bytes_->value()) : std::nullopt;
+    detail::ensure_positive_optional_size(max_reply_bytes, "configured redis reply byte limit must be greater than zero");
     validate_client_tcp_config(config.tcp_);
     detail::ensure_positive_optional_duration(config.subscription_ping_interval_, "redis subscription ping interval must be greater than zero");
+    if (config.protocol_version_.has_value() && *config.protocol_version_ != redis_protocol_version::resp2 && *config.protocol_version_ != redis_protocol_version::resp3) {
+        throw std::invalid_argument("redis protocol version is invalid");
+    }
 }
 
 // Owning runtime form of the ordinary public redis_config value.
@@ -75,6 +80,7 @@ struct redis_config_storage final {
     std::size_t max_array_depth_;
     client_tcp_config tcp_;
     std::optional<timeout_duration> subscription_ping_interval_;
+    std::optional<redis_protocol_version> protocol_version_;
 
 private:
     struct validated_config_tag_type final {};
@@ -91,15 +97,16 @@ private:
         password_(source_value.password_),
         tls_(source_value.tls_),
         database_(source_value.database_),
-        pool_size_per_worker_(source_value.pool_size_per_worker_),
-        blocking_pool_size_per_worker_(source_value.blocking_pool_size_per_worker_),
+        pool_size_per_worker_(source_value.pool_size_per_worker_.value()),
+        blocking_pool_size_per_worker_(source_value.blocking_pool_size_per_worker_.value()),
         connect_timeout_(source_value.connect_timeout_),
         command_timeout_(source_value.command_timeout_),
         acquire_timeout_(source_value.acquire_timeout_),
-        max_reply_bytes_(source_value.max_reply_bytes_),
-        max_array_depth_(source_value.max_array_depth_),
+        max_reply_bytes_(source_value.max_reply_bytes_ ? std::optional<std::size_t>(source_value.max_reply_bytes_->value()) : std::nullopt),
+        max_array_depth_(source_value.max_array_depth_.value()),
         tcp_(source_value.tcp_),
-        subscription_ping_interval_(source_value.subscription_ping_interval_) {}
+        subscription_ping_interval_(source_value.subscription_ping_interval_),
+        protocol_version_(source_value.protocol_version_) {}
 };
 
 using redis_definition_type = named_capability_definition<redis_config_storage>;
@@ -158,12 +165,20 @@ public:
     [[nodiscard]] bool connected() const noexcept {
         return connected_;
     }
+    [[nodiscard]] bool reply_in_progress() const noexcept {
+        return reply_in_progress_;
+    }
+    void detach_direct_sink() noexcept {
+        if (reply_builder_.has_value()) {
+            reply_builder_->detach_direct_sink();
+        }
+    }
     [[nodiscard]] bool reusable_idle() noexcept;
 
     // Connects when closed. A connected connection whose peer closed it or
     // sent unsolicited bytes would desynchronize the next reply, so it is
     // replaced. The optional operation deadline bounds establishment together
-    // with connect_timeout; AUTH and SELECT replies also honor command_timeout.
+    // with connect_timeout; AUTH, HELLO and SELECT replies also honor command_timeout.
     task<void> connect(const operation_deadline* operation_timeout_value, std::optional<timeout_duration> command_timeout);
     // Serialized request storage: append RESP commands, then write_request().
     [[nodiscard]] std::string& write_buffer() noexcept {
@@ -178,12 +193,17 @@ public:
     // Consumes one already-buffered complete reply without suspending, or
     // returns std::nullopt when more socket bytes are needed.
     [[nodiscard]] std::optional<redis_value> try_read_buffered_reply();
+    // Reads one complete reply directly into `sink` without allocating a
+    // redis_value tree. Returns true when a full reply was consumed; captures
+    // per-reply sink/command errors into `sink_failure` while leaving the wire synced.
+    [[nodiscard]] bool try_read_buffered_reply_direct(redis_direct_sink* sink, std::exception_ptr& sink_failure);
     // Reads one complete reply into owned nodes. Throws
     // redis_error(io_error) when the connection is or becomes closed. A
     // non-null `input_time` receives the time of every socket read that
     // delivered bytes, so a subscription's idle clock restarts on partial
     // replies too.
     task<redis_value> read_reply(const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time = nullptr);
+    task<void> read_reply_direct(redis_direct_sink* sink, const operation_deadline& timeout, std::exception_ptr& sink_failure);
 
     void close() noexcept;
     // Cancellation/shutdown: records the reason so a resolve completing after
@@ -194,8 +214,12 @@ public:
 
 private:
     void ensure_reader();
+    [[nodiscard]] bool step_buffered_reply(bool direct_mode, redis_direct_sink* sink, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
+    task<void> read_reply_until_complete(bool direct_mode, redis_direct_sink* sink, const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
     // Runs a connection-setup command (AUTH, SELECT), requiring its OK reply.
     task<void> exchange_control_command(std::span<const std::string_view> args, operation_deadline deadline, redis_request_content content);
+    // Runs HELLO <2|3>, accepting a RESP3 map or RESP2 array reply.
+    task<void> exchange_hello_command(redis_protocol_version version, operation_deadline deadline);
 
     const redis_config_storage& config_;
     client_tcp_transport transport_;
@@ -240,6 +264,8 @@ public:
     // A borrowed command must stay alive and unchanged until this task
     // completes. Only pool-owned buffers are passed to transport writes.
     task<redis_value> execute_wire(redis_request_wire wire, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt);
+    task<void> execute_direct(redis_owned_command command, redis_direct_sink& sink, operation_options options, request_io_metrics* io_metrics);
+    task<bool> execute_watched_transaction(redis_owned_command watch_command, function_ref<task<void>(redis_watched_transaction&)> callback, operation_options options, request_io_metrics* io_metrics);
     task<std::vector<redis_value>> execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode);
     static void prepare_write_buffer(std::string& write_buffer, redis_owned_command& source);
 
@@ -280,8 +306,12 @@ private:
     [[nodiscard]] static redis_request_wire wire_for_send(redis_owned_command& source) noexcept;
     [[nodiscard]] static redis_request_wire wire_for_send(std::vector<std::string>& source);
 
+    friend class redis_watched_session;
+
     task<redis_value> execute_exclusive_wire(redis_request_wire wire, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
+    task<void> execute_exclusive_direct(redis_request_wire wire, redis_direct_sink& sink, operation_deadline operation_timeout_value, stop_token stop_token_value);
     task<redis_value> execute_shared_wire(redis_request_wire wire, operation_deadline operation_timeout_value, stop_token stop_token_value);
+    task<void> execute_shared_direct(redis_request_wire wire, redis_direct_sink& sink, operation_deadline operation_timeout_value, stop_token stop_token_value);
 
     [[nodiscard]] std::uint64_t next_arrival() noexcept {
         return ++arrivals_;
@@ -383,6 +413,9 @@ public:
     void abort(client_abort_reason reason) noexcept;
 
     [[nodiscard]] const worker_ref& worker() const noexcept;
+    [[nodiscard]] operation_scope& scope() noexcept {
+        return scope_;
+    }
     [[nodiscard]] bool has_active_operations() const noexcept {
         return read_active_ || write_active_;
     }
@@ -448,6 +481,9 @@ private:
     worker_timer_registration idle_probe_timer_;
     // Routes the stop request of the waiting read().
     operation_interrupt_source read_stops_;
+    // Owned scope for cold tasks of this subscription so destroying the
+    // subscription discards unstarted cold frames before connection teardown.
+    operation_scope scope_;
     // Declared last: it is armed with the stop token once the connection is
     // linked and is released before any other member is destroyed.
     worker_cancellation_registration<worker_cancellation_target<redis_subscription_set>> cancellation_;
@@ -475,6 +511,7 @@ public:
     // subscription observes shutdown instead of connecting.
     [[nodiscard]] connection_owner_type open(operation_options options);
     void close_now() noexcept;
+    [[nodiscard]] task<void> join();
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
@@ -487,12 +524,14 @@ private:
 
     void link(redis_subscription_connection& connection) noexcept;
     void unlink(redis_subscription_connection& connection) noexcept;
+    [[nodiscard]] bool has_in_flight_operations() const noexcept;
 
     asio::io_context& io_context_;
     asio::ssl::context& tls_context_;
     const redis_config_storage& config_;
     worker_ref worker_;
     client_wire_counters wire_counters_;
+    worker_signal idle_;
     std::shared_ptr<worker_cancellation_target<redis_subscription_set>> cancellation_target_;
     redis_subscription_connection* head_{nullptr};
     bool closing_{false};

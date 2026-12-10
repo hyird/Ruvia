@@ -136,6 +136,18 @@ public:
         return {entry_ref{index, next_generation}, true, std::move(evicted), hash};
     }
 
+    [[nodiscard]] std::optional<entry_ref> peek(std::string_view sql, std::span<const unsigned int> types) const noexcept {
+        const auto hash = key_hash(sql, types);
+        const auto cached = entry_index_.find(hash, [&](std::size_t index) noexcept {
+            const auto& existing = entries_[index];
+            return existing.generation_ != 0 && existing.hash_ == hash && existing.sql_ == sql && std::ranges::equal(existing.types_, types);
+        });
+        if (!cached.has_value()) {
+            return std::nullopt;
+        }
+        return entry_ref{*cached, entries_[*cached].generation_};
+    }
+
     [[nodiscard]] payload_type* payload(entry_ref statement) noexcept {
         auto* found = live(statement);
         return found == nullptr ? nullptr : &found->payload_;

@@ -56,13 +56,12 @@ class connection_close_routes final {
         co_return c.text(std::string(large_response_bytes, 'L'));
     }
 
-    ruvia::task<void> ws_close(ruvia::context& c) {
-        (void)c;
+    ruvia::task<void> ws_close(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
 
-    ruvia::task<void> ws_read(ruvia::context& c) {
-        (void)co_await c.websocket().read();
+    ruvia::task<void> ws_read(ruvia::upgraded_context&, ruvia::websocket& ws) {
+        (void)co_await ws.read();
         co_return;
     }
 };
@@ -261,12 +260,12 @@ TEST(Ruvia, server_closes_connections_gracefully) {
 
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 1}).server({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}).listen({
-                                                                                                                           .address_ = "127.0.0.1",
-                                                                                                                           .http_ = plain_endpoint.port(),
-                                                                                                                           .https_ = tls_endpoint.port(),
-                                                                                                                           .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
-                                                                                                                       })
+    app.workers({.worker_count_ = 1}).server({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}).set_listeners({{
+                                                                                                                                  .address_ = "127.0.0.1",
+                                                                                                                                  .http_ = plain_endpoint.port(),
+                                                                                                                                  .https_ = tls_endpoint.port(),
+                                                                                                                                  .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
+                                                                                                                              }})
         .on_start([] {
         started.release();
     });

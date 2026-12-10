@@ -249,45 +249,51 @@ static_assert(sizeof(borrowed_text) == sizeof(std::string_view));
 template <typename element_type>
 class borrowed_span final {
 public:
+    using value_type = std::remove_cv_t<element_type>;
+
     constexpr borrowed_span() noexcept = default;
 
     constexpr borrowed_span(std::span<const element_type> values) noexcept :
         values_(values) {}
 
-    constexpr borrowed_span(std::span<element_type> values) noexcept :
+    constexpr borrowed_span(std::span<element_type> values) noexcept
+        requires(!std::is_const_v<element_type>)
+        :
         values_(values) {}
 
     template <typename range_type>
-        requires(!std::same_as<std::remove_cvref_t<range_type>, borrowed_span>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<const element_type>>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<element_type>>) && std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type> && std::constructible_from<std::span<const element_type>, range_type&>
+        requires(!std::same_as<std::remove_cvref_t<range_type>, borrowed_span>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<const value_type>>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<value_type>>) && std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, value_type> && std::constructible_from<std::span<const element_type>, range_type&>
     constexpr borrowed_span(range_type&& values) noexcept(noexcept(std::span<const element_type>(values))) :
         values_(values) {}
 
-    template <detail::temporary_owning_contiguous_range<element_type> range_type>
+    template <detail::temporary_owning_contiguous_range<value_type> range_type>
     borrowed_span(range_type&&) = delete;
 
-    constexpr borrowed_span(std::initializer_list<element_type>) = delete;
+    constexpr borrowed_span(std::initializer_list<value_type>) = delete;
 
     constexpr borrowed_span& operator=(std::span<const element_type> values) noexcept {
         values_ = values;
         return *this;
     }
 
-    constexpr borrowed_span& operator=(std::span<element_type> values) noexcept {
+    constexpr borrowed_span& operator=(std::span<element_type> values) noexcept
+        requires(!std::is_const_v<element_type>)
+    {
         values_ = values;
         return *this;
     }
 
     template <typename range_type>
-        requires(!std::same_as<std::remove_cvref_t<range_type>, borrowed_span>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<const element_type>>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<element_type>>) && std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type> && std::constructible_from<std::span<const element_type>, range_type&>
+        requires(!std::same_as<std::remove_cvref_t<range_type>, borrowed_span>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<const value_type>>) && (!std::same_as<std::remove_cvref_t<range_type>, std::span<value_type>>) && std::is_lvalue_reference_v<range_type&&> && std::ranges::contiguous_range<range_type> && std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, value_type> && std::constructible_from<std::span<const element_type>, range_type&>
     constexpr borrowed_span& operator=(range_type&& values) noexcept(noexcept(std::span<const element_type>(values))) {
         values_ = std::span<const element_type>(values);
         return *this;
     }
 
-    template <detail::temporary_owning_contiguous_range<element_type> range_type>
+    template <detail::temporary_owning_contiguous_range<value_type> range_type>
     borrowed_span& operator=(range_type&&) = delete;
 
-    constexpr borrowed_span& operator=(std::initializer_list<element_type>) = delete;
+    constexpr borrowed_span& operator=(std::initializer_list<value_type>) = delete;
 
     [[nodiscard]] constexpr std::span<const element_type> view() const noexcept {
         return values_;
@@ -343,16 +349,18 @@ using borrowed_bytes = borrowed_span<std::byte>;
 template <typename element_type>
 class argument_list final {
 public:
+    using value_type = std::remove_cv_t<element_type>;
+
     constexpr argument_list() noexcept = default;
 
     constexpr argument_list(std::span<const element_type> values) noexcept :
         values_(values) {}
 
-    constexpr argument_list(std::initializer_list<element_type> values) noexcept :
+    constexpr argument_list(std::initializer_list<value_type> values) noexcept :
         values_(values.begin(), values.size()) {}
 
     template <typename range_type>
-        requires(!std::same_as<std::remove_cvref_t<range_type>, argument_list>) && std::ranges::contiguous_range<range_type> && std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, element_type> && std::constructible_from<std::span<const element_type>, range_type&>
+        requires(!std::same_as<std::remove_cvref_t<range_type>, argument_list>) && std::ranges::contiguous_range<range_type> && std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, value_type> && std::constructible_from<std::span<const element_type>, range_type&>
     constexpr argument_list(range_type&& values) noexcept(noexcept(std::span<const element_type>(values))) :
         values_(values) {}
 
@@ -363,6 +371,29 @@ public:
         return values_;
     }
     std::span<const element_type> span() const&& = delete;
+
+    [[nodiscard]] constexpr std::size_t size() const noexcept {
+        return values_.size();
+    }
+
+    [[nodiscard]] constexpr bool empty() const noexcept {
+        return values_.empty();
+    }
+
+    [[nodiscard]] constexpr auto begin() const& noexcept RUVIA_LIFETIMEBOUND {
+        return values_.begin();
+    }
+    auto begin() const&& = delete;
+
+    [[nodiscard]] constexpr auto end() const& noexcept RUVIA_LIFETIMEBOUND {
+        return values_.end();
+    }
+    auto end() const&& = delete;
+
+    [[nodiscard]] constexpr const element_type& operator[](std::size_t index) const& noexcept RUVIA_LIFETIMEBOUND {
+        return values_[index];
+    }
+    const element_type& operator[](std::size_t) const&& = delete;
 
 private:
     std::span<const element_type> values_{};

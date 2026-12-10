@@ -297,7 +297,7 @@ public:
     }
 
 private:
-    friend http1_response_stream_plan plan_http1_response_stream(const http1_server_request_parser&, http1_close_policy, http1_request_body_consumption) noexcept;
+    friend http1_response_stream_plan plan_http1_response_stream(const http_request&, http1_request_connection_plan, http1_close_policy, http1_request_body_consumption) noexcept;
 
     http1_response_stream_plan(http1_framing_kind framing, http1_request_connection_plan request_connection_plan, http1_close_policy close_policy, http_known_method request_method) noexcept :
         framing_(framing),
@@ -320,9 +320,17 @@ private:
 // the complete request body before streaming passes `complete`; the parser's
 // body plan still describes the original request framing, so planning for an
 // unread body passes `body_plan_.consumption_if_unread()`.
+[[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
+    const auto framing = request.protocol_version() == http_protocol_version::http11 ? http1_framing_kind::chunked : http1_framing_kind::close_delimited;
+    return http1_response_stream_plan(framing, apply_request_body_consumption(connection_plan, consumption), close_policy, request.known_method());
+}
+
+[[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http1_parsed_request& parsed_value, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
+    return plan_http1_response_stream(parsed_value.request_, parsed_value.connection_plan_, close_policy, consumption);
+}
+
 [[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http1_server_request_parser& parsed_value, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
-    const auto framing = parsed_value.request().protocol_version() == http_protocol_version::http11 ? http1_framing_kind::chunked : http1_framing_kind::close_delimited;
-    return http1_response_stream_plan(framing, apply_request_body_consumption(parsed_value.connection_plan(), consumption), close_policy, parsed_value.request().known_method());
+    return plan_http1_response_stream(parsed_value.request(), parsed_value.connection_plan(), close_policy, consumption);
 }
 
 enum class http1_connection_close_field_policy : std::uint8_t { close_only,

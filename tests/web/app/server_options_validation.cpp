@@ -106,7 +106,7 @@ public:
 
     void operator()() const {}
 
-    ruvia::task<ruvia::http_response> operator()(ruvia::context& context, ruvia::http_error_info) const {
+    ruvia::task<ruvia::http_response> operator()(ruvia::context& context, ruvia::http_error_view) const {
         co_return context.text("error");
     }
 
@@ -156,6 +156,7 @@ TEST(Ruvia, clearing_hooks_and_fallbacks_retires_targets_outside_configuration_l
 }
 
 TEST(Ruvia, listener_config_rejects_invalid_listener_and_tls_states_at_construction) {
+    ruvia::app().listen(nullptr);
     EXPECT_TRUE(throws_invalid([] {
         ruvia::app().listen({});
     }));
@@ -234,6 +235,7 @@ TEST(Ruvia, listener_config_rejects_invalid_listener_and_tls_states_at_construct
 }
 
 TEST(Ruvia, tls_config_rejects_empty_or_duplicate_sni_identity) {
+    ruvia::app().listen(nullptr);
     const auto rejects = [](std::initializer_list<ruvia::tls_sni_config> sni) {
         return throws_invalid([&] {
             ruvia::app().listen({
@@ -259,6 +261,7 @@ TEST(Ruvia, tls_config_rejects_empty_or_duplicate_sni_identity) {
 }
 
 TEST(Ruvia, tls_config_rejects_invalid_or_duplicate_sni_wildcards) {
+    ruvia::app().listen(nullptr);
     const auto listen_with = [](std::vector<ruvia::tls_sni_config> sni) {
         ruvia::app().listen({
             .address_ = "127.0.0.1",
@@ -285,6 +288,7 @@ TEST(Ruvia, tls_config_rejects_invalid_or_duplicate_sni_wildcards) {
 // Each identity comes from exactly one complete source, and each local
 // address is a distinct, specific numeric IP address.
 TEST(Ruvia, tls_config_rejects_ambiguous_identity_sources_and_local_addresses) {
+    ruvia::app().listen(nullptr);
     const auto listen_with = [](ruvia::tls_config tls) {
         ruvia::app().listen({.address_ = "127.0.0.1", .https_ = 8443, .tls_ = std::move(tls)});
     };
@@ -373,7 +377,7 @@ TEST(Ruvia, self_contained_app_callbacks_release_owned_state) {
     {
         auto state_value = std::make_shared<int>(1);
         error_state = state_value;
-        ruvia::http_error_handler callback_value([state_value](ruvia::context&, ruvia::http_error_info) -> ruvia::task<ruvia::http_response> {
+        ruvia::http_error_handler callback_value([state_value](ruvia::context&, ruvia::http_error_view) -> ruvia::task<ruvia::http_response> {
             (void)state_value;
             co_return ruvia::http_response{};
         });
@@ -405,7 +409,7 @@ TEST(Ruvia, app_callbacks_treat_null_function_targets_as_empty) {
     ruvia::access_log_callback access(std::move(access_target));
     EXPECT_TRUE(!access);
 
-    ruvia::task<ruvia::http_response> (*error_target)(ruvia::context&, ruvia::http_error_info) = nullptr;
+    ruvia::task<ruvia::http_response> (*error_target)(ruvia::context&, ruvia::http_error_view) = nullptr;
     ruvia::http_error_handler error(error_target);
     EXPECT_TRUE(!error);
 }
@@ -450,19 +454,21 @@ TEST(Ruvia, noexcept_app_callback_retires_owner_before_target_destruction) {
 
 TEST(Ruvia, application_multi_listen_and_null_handler_validation) {
     auto& app = ruvia::app();
+    app.listen(nullptr);
     EXPECT_TRUE(throws_invalid([&] {
-        app.listen(std::initializer_list<ruvia::listen_config>{});
+        app.set_listeners(std::initializer_list<ruvia::listen_config>{});
     }));
     EXPECT_TRUE(throws_invalid([&] {
-        app.listen({
+        app.set_listeners({
             {.address_ = "127.0.0.1", .http_ = 8080},
             {.address_ = "127.0.0.1", .http_ = 8080},
         });
     }));
-    app.listen({
+    app.set_listeners({
         {.address_ = "127.0.0.1", .http_ = 8080},
         {.address_ = "127.0.0.1", .http_ = 8081},
     });
+    app.listen(nullptr);
 
     EXPECT_TRUE(throws_invalid([&] {
         app.on_start(ruvia::app_hook{});
@@ -479,7 +485,7 @@ TEST(Ruvia, application_multi_listen_and_null_handler_validation) {
     EXPECT_TRUE(throws_invalid([&] {
         app.on_not_found(ruvia::http_not_found_handler{nullptr});
     }));
-    app.on_error([](ruvia::context& c, ruvia::http_error_info info) -> ruvia::task<ruvia::http_response> {
+    app.on_error([](ruvia::context& c, ruvia::http_error_view info) -> ruvia::task<ruvia::http_response> {
         co_return c.error(info);
     });
     app.on_error(nullptr);
@@ -603,7 +609,7 @@ private:
         co_return c.text("limited");
     }
     ruvia::task<ruvia::http_response> small(ruvia::context& c) {
-        const auto body = co_await c.request().body_text();
+        const auto body = co_await c.read_body_text();
         co_return c.body(body);
     }
 
@@ -612,7 +618,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> default_body(ruvia::context& c) {
-        const auto body = co_await c.request().body_text();
+        const auto body = co_await c.read_body_text();
         co_return c.body(body);
     }
 };
@@ -652,7 +658,7 @@ TEST(Ruvia, route_rate_limit_rejection_reaches_the_error_handler) {
     ruvia::test_app app;
     app.controllers<configured_by_type_controller>();
     int calls = 0;
-    app.on_error([counter = &calls](ruvia::context& c, ruvia::http_error_info error) -> ruvia::task<ruvia::http_response> {
+    app.on_error([counter = &calls](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
         ++*counter;
         auto response = c.text(error.code(), {.status_ = error.status()});
         response.header("Cache-Control", "public, max-age=60");
@@ -743,11 +749,11 @@ TEST(Ruvia, route_body_limit_bounds_the_decoded_representation) {
 
     // The compressed body fits the route's ceiling on the wire, but the
     // route reads the decoded representation, which is far larger.
-    const auto rejected = app.dispatch(ruvia::test_request::post("/route-config/small-decoded").header("Content-Encoding", "gzip").body(*encoded));
+    const auto rejected = app.dispatch(ruvia::test_request::post("/route-config/small-decoded").set_header("Content-Encoding", "gzip").body(*encoded));
     EXPECT_EQ(rejected.status(), ruvia::http_status::content_too_large);
 
     // A sibling without the declaration decodes up to the app-wide ceiling.
-    const auto accepted = app.dispatch(ruvia::test_request::post("/route-config/default").header("Content-Encoding", "gzip").body(*encoded));
+    const auto accepted = app.dispatch(ruvia::test_request::post("/route-config/default").set_header("Content-Encoding", "gzip").body(*encoded));
     EXPECT_EQ(accepted.status(), ruvia::http_status::ok);
     EXPECT_EQ(accepted.body(), std::string_view(plain));
 }
@@ -833,7 +839,7 @@ TEST(Ruvia, test_app_releases_registered_middleware_arguments_with_the_app) {
 TEST(Ruvia, app_wide_route_declarations_are_rejected_instead_of_ignored) {
     // Admission reads body_limit from route and controller lists only,
     // so an app-wide registration would silently bound nothing.
-    static_assert(!ruvia::middleware<ruvia::body_limit<16>> && ruvia::route_policy<ruvia::body_limit<16>> && !ruvia::middleware<ruvia::stream_body> && ruvia::route_policy<ruvia::stream_body>);
+    static_assert(!ruvia::middleware<ruvia::body_limit<16>> && ruvia::route_policy<ruvia::body_limit<16>>);
     ruvia::test_app app;
     app.controllers<configured_by_type_controller>();
     const auto rejects = [](auto&& register_value) {

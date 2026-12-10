@@ -52,7 +52,7 @@ namespace {
     return candidate;
 }
 
-[[nodiscard]] static_root_precompression_options make_precompression_options(const document_root_publisher_options& options) {
+[[nodiscard]] static_root_precompression_options make_precompression_options(const document_root_config& options) {
     ensure_positive_size(options.precompress_min_bytes_, "document root precompression minimum size must be greater than zero");
     if (options.precompress_max_bytes_ < options.precompress_min_bytes_) {
         throw std::invalid_argument("document root precompression maximum size must not be smaller than the minimum size");
@@ -68,7 +68,7 @@ namespace {
 
 }  // namespace
 
-document_root_publisher::document_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, timeout_duration interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count) :
+document_root_publisher::document_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count) :
     root_(anchor_refresh_root(root)),
     interval_(interval),
     precompression_(precompression),
@@ -177,14 +177,14 @@ task<void> static_root_runtime::refresh(stop_token stop) {
         std::terminate();
     }
     const auto interval = publisher_->interval();
-    if (interval.value().count() <= 0) {
+    if (!interval.has_value()) {
         co_return;
     }
     for (;;) {
         if (!http_server_worker_running(state_)) {
             co_return;
         }
-        if (co_await sleep_for(worker_, interval, stop) == sleep_status::stop_requested) {
+        if (co_await sleep_for(worker_, *interval, stop) != sleep_status::elapsed) {
             co_return;
         }
         if (!http_server_worker_running(state_)) {
@@ -211,22 +211,19 @@ task<void> static_root_runtime::refresh(stop_token stop) {
     }
 }
 
-standalone_document_root_publisher_state::standalone_document_root_publisher_state(const std::filesystem::path& root, const document_root_publisher_options& options) :
-    root_(anchor_refresh_root(root)),
-    interval_(options.refresh_interval_),
-    precompression_(make_precompression_options(options)),
-    resident_{
-        .max_file_bytes_ = options.static_options_.resident_max_bytes_.value_or(std::size_t{64} * 1024),
-        .budget_bytes_ = options.static_options_.resident_budget_bytes_.value_or(std::size_t{16} * 1024 * 1024),
-    } {
+standalone_document_root_publisher_state::standalone_document_root_publisher_state(const document_root_config& config) :
+    root_(anchor_refresh_root(config.root_)),
+    interval_(config.refresh_interval_),
+    precompression_(make_precompression_options(config)),
+    resident_(make_static_root_resident_options(config.static_options_)) {
     if (root_.empty()) {
         throw std::invalid_argument("document root must not be empty");
     }
-    if (interval_.value().count() < 0) {
-        throw std::invalid_argument("document root refresh interval must not be negative");
+    if (interval_.has_value()) {
+        ensure_positive_duration(*interval_, "document root refresh interval must be greater than zero");
     }
-    validate_static_root_options(options.static_options_);
-    const auto stored_config = store_validated_static_root_config(options.static_options_);
+    validate_static_root_options(config.static_options_);
+    const auto stored_config = store_validated_static_root_config(config.static_options_);
     current_ = build_initial_snapshot(root_, stored_config, precompression_, resident_);
 }
 
@@ -300,14 +297,14 @@ task<bool> standalone_document_root_publisher_state::refresh_async(std::shared_p
 
 task<void> standalone_document_root_publisher_state::run_periodic(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop) {
     const auto interval = self->interval();
-    if (interval.value().count() <= 0) {
+    if (!interval.has_value()) {
         co_return;
     }
     for (;;) {
         if (stop.stop_requested() || !worker.accepting()) {
             co_return;
         }
-        if (co_await sleep_for(worker, interval, stop) == sleep_status::stop_requested) {
+        if (co_await sleep_for(worker, *interval, stop) != sleep_status::elapsed) {
             co_return;
         }
         if (stop.stop_requested() || !worker.accepting()) {
@@ -332,8 +329,8 @@ namespace {
 
 }  // namespace
 
-document_root_publisher::document_root_publisher(const std::filesystem::path& root, document_root_publisher_options options) :
-    state_(std::make_shared<detail::standalone_document_root_publisher_state>(root, options)) {}
+document_root_publisher::document_root_publisher(document_root_config config) :
+    state_(std::make_shared<detail::standalone_document_root_publisher_state>(config)) {}
 
 document_root_publisher::~document_root_publisher() = default;
 
@@ -341,8 +338,8 @@ std::filesystem::path document_root_publisher::path() const {
     return require_publisher_state(state_).path();
 }
 
-timeout_duration document_root_publisher::refresh_interval() const noexcept {
-    return state_ ? state_->interval() : timeout_duration{};
+std::optional<timeout_duration> document_root_publisher::refresh_interval() const noexcept {
+    return state_ ? state_->interval() : std::nullopt;
 }
 
 std::size_t document_root_publisher::refresh_failures() const noexcept {

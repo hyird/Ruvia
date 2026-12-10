@@ -64,10 +64,10 @@ inline constexpr std::size_t known_length_min_read_bytes = std::size_t{64} * 102
 // http_protocol_error lvalue must outlive every read of the view, including
 // one by an error handler across a suspension; a rejection that leaves its
 // scope owns its error instead (http_request_rejection).
-[[nodiscard]] inline http_error_info borrow_http_protocol_error_info(const http_protocol_error& error RUVIA_LIFETIMEBOUND) noexcept {
-    return http_error_info({.status_ = error.status(), .code_ = error.code(), .message_ = std::string_view(error.what())});
+[[nodiscard]] inline http_error_view borrow_http_protocol_error_info(const http_protocol_error& error RUVIA_LIFETIMEBOUND) noexcept {
+    return http_error_view{.status_ = error.status(), .code_ = error.code(), .message_ = std::string_view(error.what())};
 }
-http_error_info borrow_http_protocol_error_info(const http_protocol_error&&) = delete;
+http_error_view borrow_http_protocol_error_info(const http_protocol_error&&) = delete;
 
 // Owner-thread phase of one server worker:
 // - running: admits connections and requests;

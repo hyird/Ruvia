@@ -10,6 +10,9 @@
 #endif
 #else
 #include <mimalloc.h>
+#if defined(_WIN32)
+#include <mimalloc-new-delete.h>
+#endif
 #endif
 
 namespace ruvia::detail {

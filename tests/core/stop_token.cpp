@@ -11,6 +11,7 @@
 #include <exception>
 #include <future>
 #include <initializer_list>
+#include <latch>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -184,7 +185,7 @@ TEST(Ruvia, stop_token_registration_runs_once) {
     ruvia::stop_source source;
     std::atomic_int calls{0};
     ruvia::stop_registration registration;
-    source.token().register_callback(registration, [&] {
+    source.token().register_callback(registration, [&]() noexcept {
         EXPECT_FALSE(registration.registered());
         calls.fetch_add(1, std::memory_order_relaxed);
     });
@@ -195,7 +196,7 @@ TEST(Ruvia, stop_token_registration_runs_once) {
     EXPECT_EQ(calls.load(std::memory_order_relaxed), 1);
 
     ruvia::stop_source next_source;
-    next_source.token().register_callback(registration, [&calls] {
+    next_source.token().register_callback(registration, [&calls]() noexcept {
         calls.fetch_add(1, std::memory_order_relaxed);
     });
     EXPECT_TRUE(registration.registered());
@@ -216,7 +217,7 @@ TEST(Ruvia, stop_token_late_registration_runs_once_after_source_teardown) {
     auto payload = std::make_shared<int>(42);
     const std::weak_ptr<int> retained = payload;
     {
-        auto registration = token.register_callback([&calls, owned = std::move(payload)] {
+        auto registration = token.register_callback([&calls, owned = std::move(payload)]() noexcept {
             ASSERT_TRUE(owned);
             EXPECT_EQ(*owned, 42);
             ++calls;
@@ -233,10 +234,10 @@ TEST(Ruvia, stop_token_registration_reuse_replaces_previous_callback) {
     int first_calls = 0;
     int second_calls = 0;
     ruvia::stop_registration registration;
-    source.token().register_callback(registration, [&first_calls] {
+    source.token().register_callback(registration, [&first_calls]() noexcept {
         ++first_calls;
     });
-    source.token().register_callback(registration, [&second_calls] {
+    source.token().register_callback(registration, [&second_calls]() noexcept {
         ++second_calls;
     });
     EXPECT_TRUE(registration.registered());
@@ -253,20 +254,20 @@ TEST(Ruvia, stop_token_rearms_registration_detached_between_live_callbacks) {
     int newer_calls = 0;
     int rearmed_calls = 0;
 
-    auto older = token.register_callback([&] {
+    auto older = token.register_callback([&]() noexcept {
         ++older_calls;
     });
     ruvia::stop_registration registration;
-    token.register_callback(registration, [] {
+    token.register_callback(registration, []() noexcept {
         ADD_FAILURE() << "a detached callback must not run";
     });
     const auto moved = std::move(token);
-    auto newer = moved.register_callback([&] {
+    auto newer = moved.register_callback([&]() noexcept {
         ++newer_calls;
     });
 
     registration.reset();
-    second.token().register_callback(registration, [&] {
+    second.token().register_callback(registration, [&]() noexcept {
         ++rearmed_calls;
     });
     first.request_stop();
@@ -304,17 +305,17 @@ TEST(Ruvia, stop_token_worker_unregisters_and_rearms_across_independent_sources)
         int first_calls = 0;
         int second_calls = 0;
         int rearmed_calls = 0;
-        auto first_subscriber = first.token().register_callback([&] {
+        auto first_subscriber = first.token().register_callback([&]() noexcept {
             EXPECT_TRUE(worker.is_current());
             ++first_calls;
         });
-        auto second_subscriber = second.token().register_callback([&] {
+        auto second_subscriber = second.token().register_callback([&]() noexcept {
             EXPECT_TRUE(worker.is_current());
             ++second_calls;
         });
         ruvia::stop_registration registration;
         auto retirement = std::make_unique<stop_on_retirement>(first);
-        first.token().register_callback(registration, [retirement = std::move(retirement)] {
+        first.token().register_callback(registration, [retirement = std::move(retirement)]() noexcept {
             ADD_FAILURE() << "reset must unlink the callback before destroying its captures";
         });
 
@@ -326,14 +327,14 @@ TEST(Ruvia, stop_token_worker_unregisters_and_rearms_across_independent_sources)
         EXPECT_TRUE(second_subscriber.registered());
         EXPECT_EQ(second_calls, 0);
 
-        second.token().register_callback(registration, [&] {
+        second.token().register_callback(registration, [&]() noexcept {
             EXPECT_TRUE(worker.is_current());
             ++rearmed_calls;
         });
         EXPECT_TRUE(registration.registered());
 
         int late_calls = 0;
-        auto late = first.token().register_callback([&] {
+        auto late = first.token().register_callback([&]() noexcept {
             EXPECT_TRUE(worker.is_current());
             ++late_calls;
         });
@@ -376,9 +377,9 @@ TEST(Ruvia, stop_token_replacement_preserves_entry_state_when_retirement_clears_
         auto token = source.token();
         ruvia::stop_registration registration;
         auto payload = std::make_unique<clear_token>(token, stop_during_retirement ? &source : nullptr);
-        token.register_callback(registration, [owned = std::move(payload)] {});
+        token.register_callback(registration, [owned = std::move(payload)]() noexcept {});
 
-        token.register_callback(registration, [&calls] {
+        token.register_callback(registration, [&calls]() noexcept {
             ++calls;
         });
         EXPECT_TRUE(!token.has_state());
@@ -404,9 +405,9 @@ TEST(Ruvia, stop_token_replacement_survives_token_destruction) {
     auto token = std::make_unique<ruvia::stop_token>(source.token());
     ruvia::stop_registration registration;
     auto payload = std::make_unique<destroy_token>(token);
-    token->register_callback(registration, [owned = std::move(payload)] {});
+    token->register_callback(registration, [owned = std::move(payload)]() noexcept {});
 
-    token->register_callback(registration, [&calls] {
+    token->register_callback(registration, [&calls]() noexcept {
         ++calls;
     });
     EXPECT_TRUE(!token);
@@ -457,7 +458,7 @@ TEST(Ruvia, stop_token_registration_discards_callback_if_source_retires_during_c
             }
         }
 
-        void operator()() const {
+        void operator()() const noexcept {
             ADD_FAILURE() << "retiring an unstopped source must not invoke the callback";
         }
     };
@@ -472,7 +473,7 @@ TEST(Ruvia, stop_token_registration_discards_callback_if_source_retires_during_c
 
     state.source_.emplace();
     bool called = false;
-    state.source_->token().register_callback(registration, [&called] {
+    state.source_->token().register_callback(registration, [&called]() noexcept {
         called = true;
     });
     state.source_->request_stop();
@@ -515,7 +516,7 @@ TEST(Ruvia, combined_stop_registration_reuses_storage_after_token_dies) {
     int calls = 0;
     ruvia::stop_registration registration;
     ruvia::stop_group group{first.token(), second.token()};
-    group.token().register_callback(registration, [&calls] {
+    group.token().register_callback(registration, [&calls]() noexcept {
         ++calls;
     });
     EXPECT_TRUE(registration.registered());
@@ -533,7 +534,7 @@ TEST(Ruvia, stop_group_propagates_nested_sources) {
     auto nested = outer.token();
     int calls = 0;
     ruvia::stop_registration registration;
-    nested.register_callback(registration, [&calls] {
+    nested.register_callback(registration, [&calls]() noexcept {
         ++calls;
     });
     third.request_stop();
@@ -565,7 +566,7 @@ TEST(Ruvia, stop_group_replacement_observes_stop_requested_during_unsubscribe_on
 
     const auto posted = worker.post([&] {
         int subscriber_calls = 0;
-        auto subscriber = token.register_callback([&] {
+        auto subscriber = token.register_callback([&]() noexcept {
             EXPECT_TRUE(worker.is_current());
             EXPECT_TRUE(upstream.stop_requested());
             EXPECT_TRUE(precursor.stop_requested());
@@ -577,13 +578,13 @@ TEST(Ruvia, stop_group_replacement_observes_stop_requested_during_unsubscribe_on
         int replacement_calls = 0;
         ruvia::stop_registration registration;
         auto retirement = std::make_unique<stop_on_retirement>(upstream);
-        token.register_callback(registration, [retirement = std::move(retirement)] {
+        token.register_callback(registration, [retirement = std::move(retirement)]() noexcept {
             ADD_FAILURE() << "unsubscribe must remove the old callback before retiring its captures";
         });
 
         // Retiring the old callback cancels the entire chain before the new
         // callback is registered. The new callback must run before this returns.
-        token.register_callback(registration, [&] {
+        token.register_callback(registration, [&]() noexcept {
             EXPECT_TRUE(worker.is_current());
             EXPECT_EQ(subscriber_calls, 1);
             ++replacement_calls;
@@ -618,7 +619,7 @@ TEST(Ruvia, stop_group_worker_can_replace_pending_subscriber_during_foreign_stop
     std::array<int, 2> original_calls{};
     std::array<ruvia::stop_registration, 2> subscribers;
     const auto subscribe = [&](std::size_t index) {
-        token.register_callback(subscribers[index], [&, index] {
+        token.register_callback(subscribers[index], [&, index]() noexcept {
             ++original_calls[index];
             // Either subscriber may run first. Pause that one, not a
             // particular position in the cancellation list.
@@ -641,7 +642,7 @@ TEST(Ruvia, stop_group_worker_can_replace_pending_subscriber_during_foreign_stop
             EXPECT_FALSE(subscribers[*running].registered());
             auto& pending = subscribers[1 - *running];
             pending.reset();
-            token.register_callback(pending, [&] {
+            token.register_callback(pending, [&]() noexcept {
                 EXPECT_TRUE(worker.is_current());
                 ++replacement_calls;
             });
@@ -679,9 +680,9 @@ TEST(Ruvia, stop_group_callback_can_rebind_registration_to_another_group) {
     int original_calls = 0;
     int replacement_calls = 0;
 
-    original.token().register_callback(registration, [&] {
+    original.token().register_callback(registration, [&]() noexcept {
         ++original_calls;
-        replacement.token().register_callback(registration, [&] {
+        replacement.token().register_callback(registration, [&]() noexcept {
             ++replacement_calls;
         });
     });
@@ -706,10 +707,10 @@ TEST(Ruvia, stop_group_concurrent_parents_notify_each_registration_once) {
     const auto token = outer.token();
     std::atomic_int calls{0};
     int removed_calls = 0;
-    auto removed = token.register_callback([&] {
+    auto removed = token.register_callback([&]() noexcept {
         ++removed_calls;
     });
-    auto kept = token.register_callback([&] {
+    auto kept = token.register_callback([&]() noexcept {
         ++calls;
     });
     removed.reset();
@@ -746,7 +747,7 @@ TEST(Ruvia, stop_group_supports_many_parents_and_merges_duplicate_notifications)
         tokens[11] = tokens[6];
         ruvia::stop_group group{tokens};
         int calls = 0;
-        auto registration = group.token().register_callback([&calls] {
+        auto registration = group.token().register_callback([&calls]() noexcept {
             ++calls;
         });
         sources[selected].request_stop();
@@ -788,10 +789,10 @@ TEST(Ruvia, stop_group_rebinding_to_a_pre_stopped_parent_runs_immediately) {
     int live_calls = 0;
     int stopped_calls = 0;
 
-    live.token().register_callback(registration, [&] {
+    live.token().register_callback(registration, [&]() noexcept {
         ++live_calls;
     });
-    already_stopped.token().register_callback(registration, [&] {
+    already_stopped.token().register_callback(registration, [&]() noexcept {
         ++stopped_calls;
     });
     EXPECT_FALSE(registration.registered());
@@ -814,7 +815,7 @@ TEST(Ruvia, combined_stop_token_observes_later_sources_after_earlier_source_dies
     EXPECT_TRUE(combined.stoppable());
     int calls = 0;
     ruvia::stop_registration registration;
-    combined.register_callback(registration, [&calls] {
+    combined.register_callback(registration, [&calls]() noexcept {
         ++calls;
     });
     EXPECT_TRUE(registration.registered());
@@ -832,7 +833,7 @@ TEST(Ruvia, stop_token_outlives_its_source_across_threads) {
         auto token = source->token();
         int calls = 0;
         ruvia::stop_registration registration;
-        token.register_callback(registration, [&calls] {
+        token.register_callback(registration, [&calls]() noexcept {
             ++calls;
         });
         if (request_stop) {
@@ -863,7 +864,7 @@ TEST(Ruvia, stop_registration_reset_waits_for_callback_running_on_another_thread
     std::atomic_bool released{false};
     std::atomic_bool returned{false};
     ruvia::stop_registration registration;
-    source.token().register_callback(registration, [&] {
+    source.token().register_callback(registration, [&]() noexcept {
         entered.store(true, std::memory_order_release);
         while (!released.load(std::memory_order_acquire)) {
             std::this_thread::yield();
@@ -903,7 +904,7 @@ TEST(Ruvia, stop_registration_racing_with_stop_invokes_each_callback_once) {
     for (std::size_t index = 0; index < rounds; ++index) {
         gate.arrive_and_wait();
         ruvia::stop_registration registration;
-        sources[index].token().register_callback(registration, [&, index] {
+        sources[index].token().register_callback(registration, [&, index]() noexcept {
             calls[index].fetch_add(1, std::memory_order_relaxed);
         });
         gate.arrive_and_wait();
@@ -948,7 +949,7 @@ TEST(Ruvia, stop_token_registration_synchronous_race_leaves_registration_idle_an
             state_->calls_->fetch_add(1, std::memory_order_relaxed);
             if (state_->reuse_source_ != nullptr) {
                 auto* calls_ptr = state_->calls_;
-                state_->reuse_source_->token().register_callback(*state_->registration_, [calls_ptr] {
+                state_->reuse_source_->token().register_callback(*state_->registration_, [calls_ptr]() noexcept {
                     calls_ptr->fetch_add(10, std::memory_order_relaxed);
                 });
             }
@@ -1031,7 +1032,7 @@ TEST(Ruvia, stop_group_can_be_destroyed_from_its_downstream_callback) {
     auto token = group->token();
     int calls = 0;
     ruvia::stop_registration registration;
-    token.register_callback(registration, [&] {
+    token.register_callback(registration, [&]() noexcept {
         ++calls;
         registration.reset();
         group.reset();
@@ -1050,7 +1051,7 @@ TEST(Ruvia, stop_group_destruction_waits_for_cross_thread_downstream_callback) {
     std::atomic_bool entered{false};
     std::atomic_bool released{false};
     std::atomic_bool returned{false};
-    auto registration = group->token().register_callback([&] {
+    auto registration = group->token().register_callback([&]() noexcept {
         entered.store(true, std::memory_order_release);
         while (!released.load(std::memory_order_acquire)) {
             std::this_thread::yield();
@@ -1072,6 +1073,490 @@ TEST(Ruvia, stop_group_destruction_waits_for_cross_thread_downstream_callback) {
     releaser.join();
     stopper.join();
     EXPECT_TRUE(waited);
+}
+
+TEST(Ruvia, stop_source_request_stop_returns_transition_and_defers_state_to_first_token) {
+    static_assert(sizeof(ruvia::stop_source) == sizeof(std::uintptr_t));
+    {
+        ruvia::stop_source unobserved;
+        EXPECT_FALSE(unobserved.stop_requested());
+        EXPECT_TRUE(unobserved.request_stop());
+        EXPECT_FALSE(unobserved.request_stop());
+        EXPECT_TRUE(unobserved.stop_requested());
+    }
+    {
+        ruvia::stop_source stopped_early;
+        EXPECT_TRUE(stopped_early.request_stop());
+        EXPECT_FALSE(stopped_early.request_stop());
+        const auto token = stopped_early.token();
+        EXPECT_TRUE(token.has_state());
+        EXPECT_TRUE(token.stop_requested());
+        EXPECT_TRUE(token.stoppable());
+        int calls = 0;
+        auto reg = token.register_callback([&calls]() noexcept {
+            ++calls;
+        });
+        EXPECT_EQ(calls, 1);
+        EXPECT_FALSE(reg.registered());
+    }
+}
+
+TEST(Ruvia, stop_registration_reset_allows_reentrant_rearm_from_old_callback_destructor) {
+    struct rearm_on_destroy final {
+        ruvia::stop_token next_token_;
+        ruvia::stop_registration& registration_;
+        int& next_calls_;
+
+        ~rearm_on_destroy() {
+            EXPECT_FALSE(registration_.registered());
+            next_token_.register_callback(registration_, [&calls = next_calls_]() noexcept {
+                ++calls;
+            });
+            EXPECT_TRUE(registration_.registered());
+        }
+    };
+
+    ruvia::stop_source first;
+    ruvia::stop_source second;
+    ruvia::stop_registration registration;
+    int next_calls = 0;
+    auto payload = std::make_unique<rearm_on_destroy>(second.token(), registration, next_calls);
+    first.token().register_callback(registration, [owned = std::move(payload)]() noexcept {
+        ADD_FAILURE() << "reset must unlink the previous callback";
+    });
+    EXPECT_TRUE(registration.registered());
+
+    registration.reset();
+    EXPECT_TRUE(registration.registered());
+    EXPECT_EQ(next_calls, 0);
+    EXPECT_TRUE(first.request_stop());
+    EXPECT_EQ(next_calls, 0);
+    EXPECT_TRUE(second.request_stop());
+    EXPECT_FALSE(second.request_stop());
+    EXPECT_EQ(next_calls, 1);
+    EXPECT_FALSE(registration.registered());
+}
+
+namespace {
+
+struct stop_callback_counts final {
+    int calls_{0};
+    int releases_{0};
+};
+
+class counted_stop_callback final {
+public:
+    explicit counted_stop_callback(stop_callback_counts& counts) noexcept :
+        counts_(&counts) {}
+
+    counted_stop_callback(counted_stop_callback&& other) noexcept :
+        counts_(std::exchange(other.counts_, nullptr)) {}
+
+    ~counted_stop_callback() {
+        if (counts_ != nullptr) {
+            ++counts_->releases_;
+        }
+    }
+
+    void operator()() const noexcept {
+        ++counts_->calls_;
+    }
+
+private:
+    stop_callback_counts* counts_;
+};
+
+struct stop_callback_rebind_state final {
+    ruvia::move_only_function<void() noexcept> on_move_;
+    ruvia::move_only_function<void() noexcept> on_source_destroy_;
+    ruvia::move_only_function<void() noexcept> on_call_;
+    ruvia::move_only_function<void() noexcept> on_final_destroy_;
+    stop_callback_counts counts_;
+    bool armed_{false};
+};
+
+class rebind_during_stop_callback_transfer final {
+public:
+    explicit rebind_during_stop_callback_transfer(stop_callback_rebind_state& state) noexcept :
+        state_(&state) {}
+
+    rebind_during_stop_callback_transfer(rebind_during_stop_callback_transfer&& other) noexcept :
+        state_(other.state_),
+        owns_(std::exchange(other.owns_, false)) {
+        if (std::exchange(state_->armed_, false)) {
+            other.retire_source_ = static_cast<bool>(state_->on_source_destroy_);
+            if (state_->on_move_) {
+                state_->on_move_();
+            }
+        }
+    }
+
+    ~rebind_during_stop_callback_transfer() {
+        if (retire_source_) {
+            state_->on_source_destroy_();
+        }
+        if (owns_) {
+            ++state_->counts_.releases_;
+            if (state_->on_final_destroy_) {
+                state_->on_final_destroy_();
+            }
+        }
+    }
+
+    void operator()() const noexcept {
+        ++state_->counts_.calls_;
+        if (state_->on_call_) {
+            state_->on_call_();
+        }
+    }
+
+private:
+    stop_callback_rebind_state* state_;
+    bool owns_{true};
+    bool retire_source_{false};
+};
+
+static_assert(ruvia::move_only_function_fits_inline<rebind_during_stop_callback_transfer>);
+
+}  // namespace
+
+TEST(Ruvia, stop_registration_foreign_reset_cancels_rebind_staged_during_registration) {
+    for (const bool stop_before_commit : {false, true}) {
+        ruvia::stop_source first;
+        ruvia::stop_source second;
+        const auto next = second.token();
+        stop_callback_rebind_state initial;
+        stop_callback_counts staged;
+        ruvia::stop_registration registration;
+        std::latch rebind_staged{1};
+        std::latch reset_completed{1};
+        int moves = 0;
+        bool staged_during_move = false;
+        initial.on_move_ = [&initial, &moves, &next, &registration, &staged, &staged_during_move, &rebind_staged, &reset_completed]() noexcept {
+            if (++moves != move_into_callback_state) {
+                initial.armed_ = true;
+                return;
+            }
+            next.register_callback(registration, counted_stop_callback(staged));
+            staged_during_move = true;
+            rebind_staged.count_down();
+            reset_completed.wait();
+        };
+        initial.armed_ = true;
+
+        std::thread resetter([&rebind_staged, &staged_during_move, &registration, &second, stop_before_commit, &reset_completed] {
+            rebind_staged.wait();
+            if (!staged_during_move) {
+                return;
+            }
+            registration.reset();
+            if (stop_before_commit) {
+                EXPECT_TRUE(second.request_stop());
+            }
+            reset_completed.count_down();
+        });
+        first.token().register_callback(registration, rebind_during_stop_callback_transfer(initial));
+        if (!staged_during_move) {
+            rebind_staged.count_down();
+        }
+        resetter.join();
+        ASSERT_TRUE(staged_during_move);
+
+        EXPECT_FALSE(registration.registered());
+        EXPECT_EQ(initial.counts_.releases_, 1);
+        EXPECT_EQ(staged.releases_, 1);
+        EXPECT_TRUE(first.request_stop());
+        EXPECT_EQ(second.request_stop(), !stop_before_commit);
+        EXPECT_EQ(initial.counts_.calls_, 0);
+        EXPECT_EQ(staged.calls_, 0);
+    }
+}
+
+TEST(Ruvia, stop_registration_rebinds_from_inline_target_move_and_source_destruction) {
+    for (const bool request_stop : {false, true}) {
+        for (const bool rebind_on_move : {false, true}) {
+            ruvia::stop_source first;
+            ruvia::stop_source second;
+            const auto next = second.token();
+            stop_callback_rebind_state state;
+            stop_callback_counts next_counts;
+            ruvia::stop_registration registration;
+            const auto rebind = [&]() noexcept {
+                EXPECT_FALSE(registration.registered());
+                EXPECT_EQ(first.request_stop(), !request_stop);
+                next.register_callback(registration, counted_stop_callback(next_counts));
+                EXPECT_FALSE(registration.registered());
+                EXPECT_EQ(next_counts.calls_, 0);
+            };
+            if (rebind_on_move) {
+                state.on_move_ = rebind;
+            } else {
+                state.on_source_destroy_ = rebind;
+            }
+            first.token().register_callback(registration, rebind_during_stop_callback_transfer(state));
+            state.armed_ = true;
+
+            if (request_stop) {
+                EXPECT_TRUE(first.request_stop());
+            } else {
+                registration.reset();
+            }
+
+            EXPECT_TRUE(registration.registered());
+            EXPECT_EQ(state.counts_.calls_, static_cast<int>(request_stop));
+            EXPECT_EQ(state.counts_.releases_, 1);
+            EXPECT_EQ(next_counts.calls_, 0);
+            EXPECT_EQ(next_counts.releases_, 0);
+            EXPECT_FALSE(first.request_stop());
+            EXPECT_TRUE(second.request_stop());
+            EXPECT_FALSE(second.request_stop());
+            EXPECT_FALSE(registration.registered());
+            EXPECT_EQ(next_counts.calls_, 1);
+            EXPECT_EQ(next_counts.releases_, 1);
+        }
+    }
+}
+
+TEST(Ruvia, stop_registration_reset_joins_every_claim_displaced_by_inline_rebind) {
+    for (const bool oldest_first : {false, true}) {
+        ruvia::stop_source first;
+        ruvia::stop_source second;
+        ruvia::stop_source last;
+        struct callback_gate final {
+            std::latch entered_{1};
+            std::latch released_{1};
+        };
+        std::array<callback_gate, 2> gates;
+        stop_callback_rebind_state first_callback;
+        stop_callback_rebind_state second_callback;
+        stop_callback_rebind_state last_callback;
+        std::promise<void> retirement_started;
+        std::latch finish_retirement{1};
+        ruvia::stop_registration registration;
+        first_callback.on_move_ = [&second, &registration, &second_callback]() noexcept {
+            second.token().register_callback(registration, rebind_during_stop_callback_transfer(second_callback));
+        };
+        second_callback.on_move_ = [&last, &registration, &last_callback]() noexcept {
+            last.token().register_callback(registration, rebind_during_stop_callback_transfer(last_callback));
+        };
+        last_callback.on_move_ = [&retirement_started, &finish_retirement]() noexcept {
+            retirement_started.set_value();
+            finish_retirement.wait();
+        };
+        first_callback.on_call_ = [&gates]() noexcept {
+            gates[0].entered_.count_down();
+            gates[0].released_.wait();
+        };
+        second_callback.on_call_ = [&gates]() noexcept {
+            gates[1].entered_.count_down();
+            gates[1].released_.wait();
+        };
+        first.token().register_callback(registration, rebind_during_stop_callback_transfer(first_callback));
+        first_callback.armed_ = true;
+
+        std::array<std::thread, 2> stoppers;
+        stoppers[0] = std::thread([&first] {
+            first.request_stop();
+        });
+        gates[0].entered_.wait();
+        EXPECT_TRUE(registration.registered());
+        second_callback.armed_ = true;
+        stoppers[1] = std::thread([&second] {
+            second.request_stop();
+        });
+        gates[1].entered_.wait();
+        EXPECT_TRUE(registration.registered());
+        last_callback.armed_ = true;
+
+        std::promise<void> reset_returned;
+        auto reset_done = reset_returned.get_future();
+        std::thread resetter([&registration, &reset_returned] {
+            registration.reset();
+            reset_returned.set_value();
+        });
+        EXPECT_EQ(retirement_started.get_future().wait_for(std::chrono::seconds(1)), std::future_status::ready);
+
+        // A second reset has no slot to retire, but must join the same claims.
+        std::promise<void> busy_reset_returned;
+        auto busy_reset_done = busy_reset_returned.get_future();
+        std::latch busy_reset_started{1};
+        std::thread busy_resetter([&busy_reset_started, &registration, &busy_reset_returned] {
+            busy_reset_started.count_down();
+            registration.reset();
+            busy_reset_returned.set_value();
+        });
+        busy_reset_started.wait();
+        EXPECT_EQ(busy_reset_done.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+        finish_retirement.count_down();
+
+        const std::size_t released = oldest_first ? 0 : 1;
+        gates[released].released_.count_down();
+        stoppers[released].join();
+        EXPECT_EQ(reset_done.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+        EXPECT_EQ(busy_reset_done.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+        gates[1 - released].released_.count_down();
+        stoppers[1 - released].join();
+        resetter.join();
+        busy_resetter.join();
+        EXPECT_FALSE(registration.registered());
+        EXPECT_TRUE(last.request_stop());
+        EXPECT_EQ(last_callback.counts_.calls_, 0);
+    }
+}
+
+TEST(Ruvia, stop_registration_destroyed_by_displaced_callback_can_be_reused_at_same_address) {
+    ruvia::stop_source first;
+    ruvia::stop_source second;
+    ruvia::stop_source last;
+    stop_callback_rebind_state old_callback;
+    stop_callback_counts last_counts;
+    std::optional<ruvia::stop_registration> slot(std::in_place);
+    std::latch reused{1};
+    std::latch finish_callback{1};
+    old_callback.on_move_ = [&second, &slot]() noexcept {
+        second.token().register_callback(*slot, []() noexcept {
+            ADD_FAILURE() << "destroying the registration must cancel the pending rebind";
+        });
+    };
+    old_callback.on_call_ = [&slot, &last, &last_counts, &reused, &finish_callback]() noexcept {
+        slot.reset();
+        last.token().register_callback(slot.emplace(), counted_stop_callback(last_counts));
+        reused.count_down();
+        finish_callback.wait();
+    };
+    first.token().register_callback(*slot, rebind_during_stop_callback_transfer(old_callback));
+    old_callback.armed_ = true;
+
+    std::thread stopper([&first] {
+        first.request_stop();
+    });
+    reused.wait();
+    EXPECT_TRUE(slot->registered());
+    std::promise<void> reset_returned;
+    auto reset_done = reset_returned.get_future();
+    std::thread resetter([&slot, &reset_returned] {
+        slot->reset();
+        reset_returned.set_value();
+    });
+    EXPECT_EQ(reset_done.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    finish_callback.count_down();
+    resetter.join();
+    stopper.join();
+    EXPECT_TRUE(second.request_stop());
+    EXPECT_TRUE(last.request_stop());
+    EXPECT_EQ(last_counts.calls_, 0);
+}
+
+TEST(Ruvia, stop_registration_reuses_storage_after_nested_synchronous_callbacks_destroy_it) {
+    ruvia::stop_source first;
+    ruvia::stop_source stopped;
+    ruvia::stop_source last;
+    EXPECT_TRUE(stopped.request_stop());
+    const auto stopped_token = stopped.token();
+    const auto last_token = last.token();
+    stop_callback_counts last_counts;
+    std::optional<ruvia::stop_registration> slot(std::in_place);
+    int nested_calls = 0;
+    first.token().register_callback(*slot, [&slot, &nested_calls, &stopped_token, &last_token, &last_counts]() noexcept {
+        stopped_token.register_callback(*slot, [&slot, &nested_calls, &stopped_token, &last_token, &last_counts]() noexcept {
+            ++nested_calls;
+            stopped_token.register_callback(*slot, [&slot, &nested_calls, &last_token, &last_counts]() noexcept {
+                ++nested_calls;
+                slot.reset();
+                last_token.register_callback(slot.emplace(), counted_stop_callback(last_counts));
+            });
+        });
+        EXPECT_EQ(nested_calls, 2);
+    });
+
+    EXPECT_TRUE(first.request_stop());
+    EXPECT_EQ(nested_calls, 2);
+    ASSERT_TRUE(slot.has_value());
+    EXPECT_TRUE(slot->registered());
+    EXPECT_TRUE(last.request_stop());
+    EXPECT_EQ(last_counts.calls_, 1);
+    EXPECT_EQ(last_counts.releases_, 1);
+}
+
+TEST(Ruvia, stop_registration_reset_rebinds_when_same_token_stops_during_inline_source_destruction) {
+    for (const bool already_stopped : {false, true}) {
+        ruvia::stop_source source;
+        const auto token = source.token();
+        stop_callback_rebind_state state;
+        stop_callback_counts next_counts;
+        ruvia::stop_registration registration;
+        state.on_source_destroy_ = [&]() noexcept {
+            if (already_stopped) {
+                EXPECT_TRUE(source.request_stop());
+            }
+            token.register_callback(registration, counted_stop_callback(next_counts));
+            if (!already_stopped) {
+                EXPECT_TRUE(source.request_stop());
+            }
+            EXPECT_EQ(next_counts.calls_, static_cast<int>(already_stopped));
+            EXPECT_EQ(next_counts.releases_, static_cast<int>(already_stopped));
+            EXPECT_FALSE(registration.registered());
+        };
+        token.register_callback(registration, rebind_during_stop_callback_transfer(state));
+        state.armed_ = true;
+
+        registration.reset();
+
+        EXPECT_FALSE(registration.registered());
+        EXPECT_FALSE(source.request_stop());
+        EXPECT_EQ(state.counts_.calls_, 0);
+        EXPECT_EQ(state.counts_.releases_, 1);
+        EXPECT_EQ(next_counts.calls_, 1);
+        EXPECT_EQ(next_counts.releases_, 1);
+    }
+}
+
+TEST(Ruvia, stop_registration_nested_retirement_actions_replace_or_cancel_staged_rebind) {
+    for (const bool cancel : {false, true}) {
+        ruvia::stop_source first;
+        ruvia::stop_source second;
+        const auto next = second.token();
+        stop_callback_rebind_state state;
+        stop_callback_counts staged;
+        stop_callback_counts from_source;
+        stop_callback_counts from_final;
+        stop_callback_counts outer_replacement;
+        ruvia::stop_registration registration;
+        state.on_move_ = [&]() noexcept {
+            next.register_callback(registration, counted_stop_callback(staged));
+        };
+        state.on_source_destroy_ = [&]() noexcept {
+            if (cancel) {
+                registration.reset();
+            } else {
+                next.register_callback(registration, counted_stop_callback(from_source));
+            }
+        };
+        if (!cancel) {
+            state.on_final_destroy_ = [&]() noexcept {
+                EXPECT_TRUE(registration.registered());
+                next.register_callback(registration, counted_stop_callback(from_final));
+            };
+        }
+        first.token().register_callback(registration, rebind_during_stop_callback_transfer(state));
+        state.armed_ = true;
+
+        next.register_callback(registration, counted_stop_callback(outer_replacement));
+
+        EXPECT_EQ(registration.registered(), !cancel);
+        EXPECT_EQ(state.counts_.releases_, 1);
+        EXPECT_EQ(staged.releases_, 1);
+        EXPECT_EQ(from_source.releases_, static_cast<int>(!cancel));
+        EXPECT_EQ(outer_replacement.releases_, 1);
+        EXPECT_TRUE(first.request_stop());
+        EXPECT_TRUE(second.request_stop());
+        EXPECT_EQ(state.counts_.calls_, 0);
+        EXPECT_EQ(staged.calls_, 0);
+        EXPECT_EQ(from_source.calls_, 0);
+        EXPECT_EQ(from_final.calls_, static_cast<int>(!cancel));
+        EXPECT_EQ(from_final.releases_, static_cast<int>(!cancel));
+        EXPECT_EQ(outer_replacement.calls_, 0);
+    }
 }
 
 TEST(Ruvia, operation_options_replace_cancellation_and_keep_tighter_timeout) {

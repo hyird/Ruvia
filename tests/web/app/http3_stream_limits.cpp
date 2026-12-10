@@ -22,6 +22,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request_head_view.h"
+#include "ruvia/http_tunnel.h"
 #include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
 #include "ruvia/worker_timer.h"
@@ -87,7 +88,7 @@ std::span<const std::byte> byte_view(std::string_view value) {
 
 // Lets the peer fill the receive windows and fall silent before the handler
 // consumes anything.
-ruvia::task<void> hold_off(ruvia::context& context) {
+ruvia::task<void> hold_off(const auto& context) {
     if (co_await ruvia::sleep_for(context.worker(), 200ms) != ruvia::sleep_status::elapsed) {
         throw std::runtime_error("test hold-off sleep interrupted");
     }
@@ -95,7 +96,7 @@ ruvia::task<void> hold_off(ruvia::context& context) {
 
 // Parks a handler until the test has seen the server take in what it sent,
 // so the content waits against the inbound budget whatever the scheduling.
-ruvia::task<void> await_release(ruvia::context& context) {
+ruvia::task<void> await_release(const auto& context) {
     const auto deadline = std::chrono::steady_clock::now() + client_timeout;
     while (!observed().release_held_.load()) {
         if (std::chrono::steady_clock::now() >= deadline || co_await ruvia::sleep_for(context.worker(), 1ms, context.stop_token()) != ruvia::sleep_status::elapsed) {
@@ -126,11 +127,11 @@ class stream_limit_routes final {
 public:
     RUVIA_ROUTES_BEGIN(stream_limit_routes)
     RUVIA_POST("/inbound-buffered", inbound_buffered);
-    RUVIA_POST("/inbound-stream", inbound_stream, ruvia::stream_body);
-    RUVIA_POST("/inbound-held-view", inbound_held_view, ruvia::stream_body);
+    RUVIA_POST("/inbound-stream", inbound_stream);
+    RUVIA_POST("/inbound-held-view", inbound_held_view);
     RUVIA_CONNECT("held-tunnel.test:443", held_tunnel);
     RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/held.test/53/", held_udp);
-    RUVIA_POST("/slow-upload", slow_upload, ruvia::stream_body);
+    RUVIA_POST("/slow-upload", slow_upload);
     RUVIA_CONNECT("slow-tunnel.test:443", slow_tunnel);
     RUVIA_POST("/upload", upload);
     RUVIA_POST("/bounded-upload", upload, ruvia::body_limit<16>);
@@ -140,14 +141,14 @@ public:
 
     // Runs only with a complete buffered body.
     ruvia::task<ruvia::http_response> inbound_buffered(ruvia::context& context) {
-        const auto body = co_await context.request().body_text();
+        const auto body = co_await context.read_body_text();
         ++observed().buffered_bodies_;
         co_return context.text(std::string(std::to_string(body.size())));
     }
     // Reads nothing until the test has seen the whole upload acknowledged.
     ruvia::task<ruvia::http_response> inbound_stream(ruvia::context& context) {
         co_await await_release(context);
-        auto& reader = context.request_body();
+        auto& reader = context.body_stream();
         std::size_t received = 0;
         while (const auto chunk = co_await reader.read()) {
             received += chunk->size();
@@ -159,7 +160,7 @@ public:
     // Keeps the view of its first read while the rest of the body exhausts
     // the inbound budget, then reads again.
     ruvia::task<ruvia::http_response> inbound_held_view(ruvia::context& context) {
-        auto& reader = context.request_body();
+        auto& reader = context.body_stream();
         const auto first = co_await reader.read();
         if (!first || first->empty()) {
             throw std::runtime_error("held view request carried no content");
@@ -175,15 +176,14 @@ public:
     }
     // A handler may still be unwinding after the tunnel is cancelled; keep
     // this one parked so the test can check when its unread budget returns.
-    ruvia::task<void> held_tunnel(ruvia::context& context) {
-        (void)context.tunnel();
+    ruvia::task<void> held_tunnel(ruvia::upgraded_context& context, ruvia::http_tunnel&) {
         const auto deadline = std::chrono::steady_clock::now() + client_timeout;
         while (!observed().release_held_.load() && std::chrono::steady_clock::now() < deadline && co_await ruvia::sleep_for(context.worker(), 1ms) == ruvia::sleep_status::elapsed) {
         }
     }
     // Reads its UDP packets only once the test has sent them all.
-    ruvia::task<void> held_udp(ruvia::context& context) {
-        auto tunnel = context.tunnel().udp();
+    ruvia::task<void> held_udp(ruvia::upgraded_context& context, ruvia::http_tunnel& raw_tunnel) {
+        auto tunnel = raw_tunnel.udp();
         co_await await_release(context);
         std::size_t packets = 0;
         std::size_t bytes = 0;
@@ -197,16 +197,15 @@ public:
     }
     ruvia::task<ruvia::http_response> slow_upload(ruvia::context& context) {
         co_await hold_off(context);
-        auto& reader = context.request_body();
+        auto& reader = context.body_stream();
         std::size_t received = 0;
         while (const auto chunk = co_await reader.read()) {
             received += chunk->size();
         }
         co_return context.text(std::string(std::to_string(received)));
     }
-    ruvia::task<void> slow_tunnel(ruvia::context& context) {
+    ruvia::task<void> slow_tunnel(ruvia::upgraded_context& context, ruvia::http_tunnel& tunnel) {
         // Established first: the peer sends tunnel bytes only after the 2xx.
-        auto& tunnel = context.tunnel();
         co_await hold_off(context);
         std::size_t received = 0;
         while (const auto chunk = co_await tunnel.read()) {
@@ -216,7 +215,7 @@ public:
         co_await tunnel.finish();
     }
     ruvia::task<ruvia::http_response> upload(ruvia::context& context) {
-        const auto body = co_await context.request().body_text();
+        const auto body = co_await context.read_body_text();
         observed().uploaded_bytes_ = body.size();
         ++observed().uploads_;
         co_return context.text("uploaded");
@@ -258,12 +257,12 @@ private:
         identity_("localhost") {
         ruvia::app()
             .use<refused_connect_hold>()
-            .listen({
+            .set_listeners({{
                 .address_ = "127.0.0.1",
                 .https_ = tcp_.endpoint().port(),
                 .http3_ = udp_.endpoint().port(),
                 .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity_.ca_file_, .private_key_file_ = identity_.private_key_file()}}},
-            })
+            }})
             .on_start([this] {
             started_.release();
         });

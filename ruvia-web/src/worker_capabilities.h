@@ -8,12 +8,11 @@
 #include <utility>
 #include <vector>
 
-#include <asio/io_context.hpp>
-
 #include "context_services.h"
 #include "http_client_pool.h"
 #include "http_client_registry.h"
 #include "rate_limit.h"
+#include "ruvia/event_loop.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_protocol.h"
@@ -124,8 +123,7 @@ struct worker_capability_options final {
 // the server worker and test_app. Both run on the owning worker.
 class worker_capabilities final {
 public:
-    worker_capabilities(asio::io_context& io_context, const worker_ref& worker_value, worker_capability_definitions definitions, worker_capability_options options);
-    worker_capabilities(asio::io_context&, worker_ref&&, worker_capability_definitions, worker_capability_options) = delete;
+    worker_capabilities(const event_loop& loop, worker_capability_definitions definitions, worker_capability_options options);
     ~worker_capabilities();
 
     worker_capabilities(const worker_capabilities&) = delete;
@@ -143,6 +141,9 @@ public:
     [[nodiscard]] context_services make_context_services(const stop_token& stop_token);
     context_services make_context_services(stop_token&&) = delete;
     [[nodiscard]] worker_client_registry_view client_registries() noexcept;
+    [[nodiscard]] std::span<const worker_capability_slot> extension_slots() const noexcept {
+        return {extensions_.data(), extensions_.size()};
+    }
     [[nodiscard]] const worker_state_registry* worker_states() const noexcept;
     [[nodiscard]] const env* app_env() const noexcept {
         return options_.env_;
@@ -154,14 +155,13 @@ public:
     }
 
 private:
-    const worker_ref& worker_;
-    worker_capability_slot_list extensions_;
+    worker_ref worker_;
+    worker_capability_options options_;
     http_client_worker_services http_client_services_;
-    http_client_registry http_clients_;
+    worker_capability_slot_list extensions_;
     std::span<const worker_state_definition> worker_state_definitions_;
     std::optional<worker_state_registry> worker_states_;
     rate_limiter rate_limiter_;
-    worker_capability_options options_;
     context_worker_services worker_services_;
     bool stopped_{false};
 };
@@ -186,6 +186,10 @@ public:
     borrowed_clients& operator=(const borrowed_clients&) = delete;
 
     [[nodiscard]] bool empty() const noexcept;
+    void set_parent(const borrowed_clients* parent) noexcept;
+    [[nodiscard]] const borrowed_clients* parent() const noexcept;
+    void set_host_extensions(std::span<const worker_capability_slot> slots) noexcept;
+    [[nodiscard]] std::span<const worker_capability_slot> host_extensions() const noexcept;
 
     void bind_http_client(const worker_ref& worker, std::string_view alias, const http_client& client);
     [[nodiscard]] const http_client* http_clients(std::string_view alias) const noexcept;
@@ -194,20 +198,15 @@ public:
     [[nodiscard]] const void* find_extension(const void* kind_key, std::string_view alias) const noexcept;
 
 private:
-    template <typename client_type>
-    struct alias_entry final {
-        std::string alias_;
-        const client_type* client_;
-    };
-
     struct extension_entry final {
         const void* kind_key_{nullptr};
         std::string alias_;
         const void* client_{nullptr};
     };
 
-    std::vector<alias_entry<http_client>> http_clients_;
     std::vector<extension_entry> extensions_;
+    const borrowed_clients* parent_{nullptr};
+    std::span<const worker_capability_slot> host_extensions_{};
 };
 
 }  // namespace detail

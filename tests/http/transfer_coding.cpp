@@ -51,7 +51,7 @@ TEST(RuviaHttpPublicApi, transfer_decoder_enters_failed_state_on_native_allocati
     std::array<char, 1> scratch{};
 
     ASSERT_THROW((void)decoder.decode(wire, scratch), std::bad_alloc);
-    EXPECT_EQ(decoder.state(), ruvia::decoder_state::failed);
+    EXPECT_EQ(decoder.state(), ruvia::codec_state::failed);
     const auto replayed = decoder.decode(wire, {});
     ASSERT_TRUE(replayed.holds<ruvia::http_transfer_coding_decode_failure>());
     EXPECT_EQ(replayed.consumed_bytes(), 0U);
@@ -80,7 +80,7 @@ TEST(Ruvia, transfer_coding_stack_decodes_reverse_order_with_tiny_scratch) {
             const auto result_value = stack.decode(std::string_view(wire).substr(cursor_value, 1), scratch);
             cursor_value += result_value.consumed_bytes();
             if (const auto* output = result_value.get_if<ruvia::decode_output>()) {
-                decoded.append(output->bytes());
+                decoded.append(output->text());
             } else if (result_value.holds<ruvia::http_transfer_coding_decode_failure>()) {
                 EXPECT_TRUE(false);
                 return;
@@ -89,7 +89,7 @@ TEST(Ruvia, transfer_coding_stack_decodes_reverse_order_with_tiny_scratch) {
         for (;;) {
             const auto result_value = stack.decode({}, scratch);
             if (const auto* output = result_value.get_if<ruvia::decode_output>()) {
-                decoded.append(output->bytes());
+                decoded.append(output->text());
                 continue;
             }
             if (result_value.holds<ruvia::decode_need_input>()) {
@@ -119,14 +119,14 @@ TEST(Ruvia, transfer_coding_stack_rejects_overlapping_buffers_without_consuming_
         auto aliased = wire;
         EXPECT_THROW((void)stack.decode(aliased, std::span<char>(aliased).subspan(1)), std::invalid_argument);
         EXPECT_EQ(aliased, wire);
-        ASSERT_EQ(stack.state(), ruvia::decoder_state::active);
+        ASSERT_EQ(stack.state(), ruvia::codec_state::active);
 
         std::array<char, 64> scratch{};
         const auto retried = stack.decode(wire, scratch);
         EXPECT_EQ(retried.consumed_bytes(), wire.size());
         const auto* output = retried.get_if<ruvia::decode_output>();
         ASSERT_NE(output, nullptr);
-        EXPECT_EQ(output->bytes(), plain);
+        EXPECT_EQ(output->text(), plain);
     }
 }
 
@@ -224,26 +224,26 @@ TEST(Ruvia, transfer_coding_stack_owns_sequence_and_decodes_one_deflate_stage) {
 
 TEST(Ruvia, transfer_coding_stack_reports_state_and_decodes_again_after_reset) {
     http_transfer_coding_stack_decoder decoder(std::array{http_content_coding::gzip, http_content_coding::deflate}, protocol_byte_limit::limited(1024));
-    EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
+    EXPECT_EQ(decoder.state(), ruvia::codec_state::active);
     for (const std::string_view plain : {std::string_view("first body"), std::string_view("second body")}) {
         std::string output;
         EXPECT_TRUE(!append_transfer_decoded(decoder, zlib_deflate_compress(gzip_compress(plain)), output).failed_);
         const auto finish_value = decoder.finish_input();
         EXPECT_TRUE(finish_value.holds<ruvia::decode_complete>());
-        EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+        EXPECT_EQ(decoder.state(), ruvia::codec_state::finished);
         EXPECT_EQ(std::string_view(output), plain);
         decoder.reset();
-        EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
+        EXPECT_EQ(decoder.state(), ruvia::codec_state::active);
     }
 
     std::array<char, 64> scratch{};
     const auto invalid = decoder.decode("not-deflate", scratch);
     EXPECT_TRUE(invalid.holds<ruvia::http_transfer_coding_decode_failure>());
-    EXPECT_EQ(decoder.state(), ruvia::decoder_state::failed);
+    EXPECT_EQ(decoder.state(), ruvia::codec_state::failed);
     decoder.reset();
-    EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
+    EXPECT_EQ(decoder.state(), ruvia::codec_state::active);
     EXPECT_TRUE(decoder.finish_input().holds<ruvia::decode_complete>());
-    EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+    EXPECT_EQ(decoder.state(), ruvia::codec_state::finished);
 }
 
 TEST(Ruvia, transfer_coding_stack_finished_replays_its_end_without_consuming_input) {
@@ -251,13 +251,13 @@ TEST(Ruvia, transfer_coding_stack_finished_replays_its_end_without_consuming_inp
     std::string output;
     EXPECT_TRUE(!append_transfer_decoded(decoder, zlib_deflate_compress("done"), output).failed_);
     EXPECT_EQ(std::string_view(output), std::string_view("done"));
-    EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+    EXPECT_EQ(decoder.state(), ruvia::codec_state::finished);
 
     std::array<char, 64> scratch{};
     const auto replay = decoder.decode("more", scratch);
     EXPECT_TRUE(replay.holds<ruvia::decode_complete>());
     EXPECT_EQ(replay.consumed_bytes(), std::size_t{0});
-    EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+    EXPECT_EQ(decoder.state(), ruvia::codec_state::finished);
 }
 
 TEST(Ruvia, http1_body_decoder_replays_transfer_coded_terminal_results_without_scratch) {
@@ -267,7 +267,7 @@ TEST(Ruvia, http1_body_decoder_replays_transfer_coded_terminal_results_without_s
     std::array<char, 64> scratch{};
 
     EXPECT_THROW((void)decoder.decode("bad gzip", {}), std::invalid_argument);
-    ASSERT_EQ(decoder.state(), ruvia::decoder_state::active);
+    ASSERT_EQ(decoder.state(), ruvia::codec_state::active);
     const auto rejected = decoder.decode("bad gzip", scratch);
     ASSERT_TRUE(rejected.holds<ruvia::http1_body_decode_failure>());
     const auto replayed = decoder.finish_input("NEXT", {});
@@ -303,7 +303,7 @@ TEST(Ruvia, http1_body_decoder_rejects_chunk_data_after_the_transfer_coding_ende
         const auto result_value = decoder.decode(std::string_view(wire).substr(consumed), scratch);
         consumed += result_value.consumed_bytes();
         if (const auto* decoded = result_value.get_if<ruvia::decode_output>()) {
-            output.append(decoded->bytes());
+            output.append(decoded->text());
         } else if (const auto* failure = result_value.get_if<ruvia::http1_body_decode_failure>()) {
             EXPECT_TRUE(failure->error() == ruvia::http1_body_decode_error::invalid_transfer_coding);
             failed = true;
@@ -315,7 +315,7 @@ TEST(Ruvia, http1_body_decoder_rejects_chunk_data_after_the_transfer_coding_ende
     EXPECT_EQ(std::string_view(output), std::string_view("done"));
     // The second chunk's size line is consumed; its data is not.
     EXPECT_EQ(consumed, first_chunk_bytes + 3);
-    EXPECT_EQ(decoder.state(), ruvia::decoder_state::failed);
+    EXPECT_EQ(decoder.state(), ruvia::codec_state::failed);
 }
 
 TEST(Ruvia, transfer_coding_stack_applies_decoded_limit_to_each_layer) {
@@ -442,11 +442,11 @@ TEST(Ruvia, transfer_coded_chunked_request_decodes_across_fields_and_preserves_t
                 consumed += result.consumed_bytes();
                 ASSERT_LE(consumed, message_end);
                 if (const auto* bytes = result.get_if<ruvia::decode_output>()) {
-                    output.append(bytes->bytes());
+                    output.append(bytes->text());
                 } else if (const auto* trailers = result.get_if<ruvia::http1_body_trailers>()) {
                     EXPECT_EQ(output, plain);
                     EXPECT_EQ(consumed, message_end);
-                    const auto fields = trailers->fields();
+                    const auto& fields = trailers->fields();
                     ASSERT_EQ(fields.size(), 1U);
                     EXPECT_EQ(fields[0].name(), "content-digest");
                     EXPECT_EQ(fields[0].value(), digest);
@@ -465,7 +465,7 @@ TEST(Ruvia, transfer_coded_chunked_request_decodes_across_fields_and_preserves_t
             const auto complete = decoder.decode(pending, scratch);
             EXPECT_TRUE(complete.holds<ruvia::decode_complete>());
             EXPECT_EQ(complete.consumed_bytes(), 0U);
-            EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+            EXPECT_EQ(decoder.state(), ruvia::codec_state::finished);
             const auto replay = decoder.decode(pending, {});
             EXPECT_TRUE(replay.holds<ruvia::decode_complete>());
             EXPECT_EQ(replay.consumed_bytes(), 0U);
@@ -536,7 +536,7 @@ TEST(Ruvia, transfer_coded_chunked_request_preserves_content_encoding_across_fra
             ASSERT_LE(result.consumed_bytes(), input.size());
             consumed += result.consumed_bytes();
             if (const auto* bytes = result.get_if<ruvia::decode_output>()) {
-                output.append(bytes->bytes());
+                output.append(bytes->text());
             } else if (result.holds<ruvia::http1_body_trailers>()) {
                 ASSERT_FALSE(saw_trailers);
                 saw_trailers = true;
@@ -551,7 +551,7 @@ TEST(Ruvia, transfer_coded_chunked_request_preserves_content_encoding_across_fra
                 break;
             }
         }
-        EXPECT_EQ(decoder.state(), ruvia::decoder_state::finished);
+        EXPECT_EQ(decoder.state(), ruvia::codec_state::finished);
     }
 }
 
@@ -584,7 +584,7 @@ TEST(Ruvia, transfer_coded_close_delimited_response_plan_preserves_all_stages) {
         ASSERT_LE(result.consumed_bytes(), pending.size());
         pending.remove_prefix(result.consumed_bytes());
         if (const auto* bytes = result.get_if<ruvia::decode_output>()) {
-            output.append(bytes->bytes());
+            output.append(bytes->text());
             continue;
         }
         ASSERT_TRUE(result.holds<ruvia::decode_need_input>());
@@ -632,13 +632,13 @@ TEST(Ruvia, transfer_coded_chunked_response_preserves_content_coded_representati
         ASSERT_LE(result.consumed_bytes(), pending.size());
         pending.remove_prefix(result.consumed_bytes());
         if (const auto* bytes = result.get_if<ruvia::decode_output>()) {
-            content.append(bytes->bytes());
+            content.append(bytes->text());
         } else if (!result.holds<ruvia::http1_body_trailers>()) {
             ASSERT_TRUE(result.holds<ruvia::decode_complete>());
             break;
         }
     }
-    ASSERT_EQ(decoder.state(), ruvia::decoder_state::finished);
+    ASSERT_EQ(decoder.state(), ruvia::codec_state::finished);
     EXPECT_TRUE(pending.empty());
     ASSERT_EQ(content, representation);
 
@@ -736,7 +736,7 @@ TEST(Ruvia, transfer_coding_decoder_rebinds_caller_storage_between_steps) {
         const auto result_value = decoder.decode(input, window);
         EXPECT_TRUE(!result_value.holds<ruvia::http_transfer_coding_decode_failure>());
         if (const auto* output = result_value.get_if<ruvia::decode_output>()) {
-            decoded.append(output->bytes());
+            decoded.append(output->text());
         }
         // Replace the old input allocation and poison output immediately after
         // consuming its view. The inflater must only retain its own dictionary.

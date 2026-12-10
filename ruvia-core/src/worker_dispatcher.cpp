@@ -15,6 +15,7 @@
 #include <thread>
 #include <utility>
 
+#include <asio/bind_allocator.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
@@ -38,124 +39,35 @@ worker_shutdown_registration::~worker_shutdown_registration() {
 
 namespace ruvia::detail {
 
-class external_runner_registry final {
-public:
-    [[nodiscard]] bool link(worker_dispatcher& dispatcher) {
-        const std::scoped_lock lock(mutex_);
-        if (last_sequence_ == (std::numeric_limits<std::uint64_t>::max)()) {
-            return false;
-        }
-        auto& link = dispatcher.external_runner_link_;
-        link.sequence_ = ++last_sequence_;
-        link.previous_ = tail_;
-        dispatcher.external_runner_.store(true, std::memory_order_release);
-        if (tail_ == nullptr) {
-            head_ = &link;
-            has_runners_.store(true, std::memory_order_release);
-        } else {
-            tail_->next_ = &link;
-        }
-        tail_ = &link;
-        return true;
-    }
-
-    void unlink(worker_dispatcher& dispatcher) noexcept {
-        auto& link = dispatcher.external_runner_link_;
-        {
-            const std::scoped_lock lock(mutex_);
-            if (link.previous_ == nullptr) {
-                head_ = link.next_;
-            } else {
-                link.previous_->next_ = link.next_;
-            }
-            if (link.next_ == nullptr) {
-                tail_ = link.previous_;
-            } else {
-                link.next_->previous_ = link.previous_;
-            }
-            link.previous_ = nullptr;
-            link.next_ = nullptr;
-            dispatcher.external_runner_.store(false, std::memory_order_release);
-            if (head_ == nullptr) {
-                has_runners_.store(false, std::memory_order_release);
-            }
-        }
-        link.owner_.reset();
-    }
-
-    [[nodiscard]] std::shared_ptr<worker_dispatcher> find_current() noexcept {
-        if (!has_runners_.load(std::memory_order_acquire)) {
-            return nullptr;
-        }
-        std::shared_ptr<worker_dispatcher> candidate;
-        do {
-            advance_candidate(candidate);
-        } while (candidate && !candidate->is_current());
-        return candidate;
-    }
-
-private:
-    void advance_candidate(std::shared_ptr<worker_dispatcher>& candidate) noexcept {
-        // Keep the previous pin until the registry mutex is released.
-        std::shared_ptr<worker_dispatcher> previous;
-        const std::scoped_lock lock(mutex_);
-        const auto* link = head_;
-        if (candidate) {
-            const auto& cursor = candidate->external_runner_link_;
-            if (candidate->external_runner_.load(std::memory_order_relaxed)) {
-                link = cursor.next_;
-            } else {
-                // The pin keeps the detached cursor's sequence alive, not its links.
-                while (link != nullptr && link->sequence_ <= cursor.sequence_) {
-                    link = link->next_;
-                }
-            }
-        }
-        candidate.swap(previous);
-        for (; link != nullptr; link = link->next_) {
-            if (auto next = link->owner_.lock()) {
-                candidate.swap(next);
-                return;
-            }
-        }
-    }
-
-    // Guards the links, sequence assignment and membership changes.
-    std::mutex mutex_;
-    worker_dispatcher::external_runner_link* head_{nullptr};
-    worker_dispatcher::external_runner_link* tail_{nullptr};
-    std::uint64_t last_sequence_{0};
-    std::atomic_bool has_runners_{false};
-};
-
 namespace {
 
-std::atomic<worker_id_type> g_next_worker_id{1};
+std::atomic<worker_id> g_next_worker_id{1};
 thread_local const worker_dispatcher* g_current_worker = nullptr;
+thread_local asio::io_context* g_running_io_context = nullptr;
 
-// A native Asio run does not install g_current_worker. Current-worker
-// discovery there needs the registry of attached contexts.
-external_runner_registry& external_runners() noexcept {
-    static constinit external_runner_registry runners;
-    return runners;
-}
+class io_context_run_guard final {
+public:
+    explicit io_context_run_guard(asio::io_context& context) noexcept :
+        previous_(std::exchange(g_running_io_context, &context)) {}
+
+    ~io_context_run_guard() {
+        g_running_io_context = previous_;
+    }
+
+    io_context_run_guard(const io_context_run_guard&) = delete;
+    io_context_run_guard& operator=(const io_context_run_guard&) = delete;
+
+private:
+    asio::io_context* previous_;
+};
 
 class current_worker_guard final {
 public:
     explicit current_worker_guard(const worker_dispatcher& worker_value) :
-        previous_(std::exchange(g_current_worker, &worker_value)) {
-        if (previous_ != nullptr && previous_ != &worker_value) {
-            g_current_worker = previous_;
-            throw std::logic_error("one thread cannot run multiple Ruvia workers concurrently");
-        }
-    }
+        previous_(worker_value.enter_worker()) {}
 
     ~current_worker_guard() {
-        // Detachment can clear the identity even inside a nested run of the
-        // same worker. Unwinding that run must not restore the retired worker.
-        if (g_current_worker != nullptr) {
-            g_current_worker = previous_;
-        }
+        worker_dispatcher::leave_worker(previous_);
     }
 
     current_worker_guard(const current_worker_guard&) = delete;
@@ -171,12 +83,30 @@ const worker_dispatcher* current_worker_dispatcher() noexcept {
     return g_current_worker;
 }
 
+const worker_dispatcher* worker_dispatcher::enter_worker() const {
+    const auto* const previous = std::exchange(g_current_worker, this);
+    if (previous != nullptr && previous != this) {
+        g_current_worker = previous;
+        throw std::logic_error("one thread cannot run multiple Ruvia workers concurrently");
+    }
+    return previous;
+}
+
+void worker_dispatcher::leave_worker(const worker_dispatcher* previous) noexcept {
+    // Nested entry is only allowed for the current worker. Its exit must
+    // leave both detachment and replacement by a new attachment intact.
+    if (previous == nullptr) {
+        g_current_worker = nullptr;
+    }
+}
+
 worker_dispatcher::worker_dispatcher(asio::io_context& io_context, std::size_t capacity, ruvia::blocking_pool* pool) :
     io_context_(io_context),
     timer_(std::in_place, io_context),
     capacity_(checked_queue_capacity(capacity)),
     blocking_pool_(pool),
-    worker_id_(g_next_worker_id.fetch_add(1, std::memory_order_relaxed)) {
+    worker_id_(g_next_worker_id.fetch_add(1, std::memory_order_relaxed)),
+    resumes_(capacity_ * 2) {
     // At most `capacity_` nodes are pending (reserved or ready) and at most
     // `capacity_` belong to the batch drain() is running, since a batch is
     // the ready list it spliced. Twice the capacity therefore keeps the
@@ -198,9 +128,13 @@ worker_dispatcher::~worker_dispatcher() {
 
 void worker_dispatcher::post_drain_unlocked(bool track_defer, std::size_t rollback_index) {
     try {
-        asio::post(io_context_, [self = shared_from_this()] {
+        asio::post(
+            io_context_,
+            asio::bind_allocator(
+                single_slot_allocator<std::byte>(&drain_wakeup_slot_),
+                [self = shared_from_this()] {
             self->drain();
-        });
+        }));
     } catch (...) {
         bool notify_pending = false;
         bool removed = false;
@@ -406,27 +340,38 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()> task_value,
         throw std::invalid_argument("worker defer requires a callable task");
     }
     const auto post_task = [this, &task_value, report_attached_failure] {
-        if (!report_attached_failure || !attached_failure_handler_) {
-            // Owned contexts observe escaping failures through run_context().
+        if (!report_attached_failure) {
             asio::post(io_context_, std::move(task_value));
             return;
         }
-        // An external owner can drive Asio directly. Settle a failing worker
-        // completion here so the host can keep running unrelated handlers.
-        asio::post(io_context_, [self = shared_from_this(), task = std::move(task_value)]() mutable noexcept {
+        asio::post(io_context_, [self = shared_from_this(), task = std::move(task_value)]() mutable {
+            std::exception_ptr failure;
             try {
                 task();
             } catch (...) {
+                failure = std::current_exception();
                 const bool batch_active = self->begin_stopping(true);
                 task = nullptr;
                 self->notify_stopping(batch_active);
                 self->abandon_queued();
-                self->attached_failure_handler_(std::current_exception());
+                if (self->attached_failure_handler_) {
+                    self->attached_failure_handler_(failure);
+                    failure = nullptr;
+                }
+            }
+            task = nullptr;
+            self->finish_callable_completion(true);
+            if (failure) {
+                std::rethrow_exception(failure);
             }
         });
     };
-    if (running_on_worker()) {
+    const bool local = running_on_worker();
+    if (local && !report_attached_failure) {
         post_task();
+        if (draining_completions_) {
+            defer_posted_during_drain_ = true;
+        }
         return true;
     }
     // Off the worker, admission under the mutex orders this defer before
@@ -438,16 +383,30 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()> task_value,
         if (!context_attached_) {
             return false;
         }
-        ++defer_count_;
+        if (report_attached_failure) {
+            ++callable_completions_;
+        }
+        if (!local) {
+            ++defer_count_;
+        }
     }
     const join_dependency reservation(*this);
     try {
         post_task();
     } catch (...) {
-        finish_defer();
+        if (report_attached_failure) {
+            finish_callable_completion(false);
+        }
+        if (!local) {
+            finish_defer();
+        }
         throw;
     }
-    finish_defer();
+    if (!local) {
+        finish_defer();
+    } else if (draining_completions_) {
+        defer_posted_during_drain_ = true;
+    }
     return true;
 }
 
@@ -455,6 +414,30 @@ void worker_dispatcher::finish_defer() noexcept {
     std::lock_guard lock(mutex_);
     if (--defer_count_ == 0 && !context_attached_) {
         pending_changed_.notify_all();
+    }
+}
+
+void worker_dispatcher::finish_callable_completion(bool on_context) noexcept {
+    waiter_node_type* callbacks;
+    bool wake_runner = false;
+    {
+        const std::lock_guard lock(mutex_);
+        --callable_completions_;
+        // A failed off-thread post can release the last reservation. Hand
+        // terminal cleanup back to the runner, just like a successful post.
+        if (!on_context && retirement_requested_ && callable_completions_ == 0 && !completion_wakeup_scheduled_) {
+            completion_wakeup_scheduled_ = true;
+            ++defer_count_;
+            wake_runner = true;
+        }
+        callbacks = take_idle_callbacks_locked();
+    }
+    if (wake_runner) {
+        post_completion_wakeup_unlocked(true);
+    }
+    notify_waiters(callbacks);
+    if (on_context && retirement_work_) {
+        try_finish_retirement();
     }
 }
 
@@ -547,12 +530,18 @@ bool worker_dispatcher::when_idle(move_only_function<void()> callback_value) {
         if (!context_attached_) {
             return waiter_readiness::detached;
         }
-        return pending_count_ == 0 && active_count_ == 0 ? waiter_readiness::ready : waiter_readiness::pending;
+        return idle_locked() ? waiter_readiness::ready : waiter_readiness::pending;
     });
 }
 
+bool worker_dispatcher::idle_locked() const noexcept {
+    // The wakeup stays claimed through execution and across spliced batches,
+    // including local nodes that are deliberately not accessed off-worker.
+    return pending_count_ == 0 && active_count_ == 0 && !completion_wakeup_scheduled_ && callable_completions_ == 0;
+}
+
 worker_dispatcher::waiter_node_type* worker_dispatcher::take_idle_callbacks_locked() noexcept {
-    if (pending_count_ == 0 && active_count_ == 0) {
+    if (idle_locked()) {
         return idle_waiters_.take_all();
     }
     return nullptr;
@@ -573,7 +562,8 @@ void worker_dispatcher::notify_waiters(waiter_node_type* head, bool invoke) noex
     }
 }
 
-void worker_dispatcher::run_context(move_only_function<void()> startup_handler, move_only_function<void(std::exception_ptr)> failure_handler, move_only_function<void()> shutdown_handler) {
+void worker_dispatcher::run_context(move_only_function<void()> startup_handler, move_only_function<void(std::exception_ptr) noexcept> failure_handler, move_only_function<void() noexcept> shutdown_handler) {
+    io_context_run_guard running_context(io_context_);
     current_worker_guard current(*this);
     bool failure_delivered = false;
     std::exception_ptr deferred_failure;
@@ -584,14 +574,10 @@ void worker_dispatcher::run_context(move_only_function<void()> startup_handler, 
         if (!failure_delivered) {
             failure_delivered = true;
             delivered_failure = failure;
-            try {
-                if (failure_handler) {
-                    failure_handler(failure);
-                } else {
-                    deferred_failure = std::move(failure);
-                }
-            } catch (...) {
-                deferred_failure = std::current_exception();
+            if (failure_handler) {
+                failure_handler(failure);
+            } else {
+                deferred_failure = std::move(failure);
             }
         } else if (!equivalent_failures(failure, delivered_failure)) {
             // Only the first failure is delivered; later ones would vanish.
@@ -607,20 +593,29 @@ void worker_dispatcher::run_context(move_only_function<void()> startup_handler, 
     } catch (...) {
         deliver_failure(std::current_exception());
     }
-    for (;;) {
-        try {
-            io_context_.run();
-            break;
-        } catch (...) {
-            deliver_failure(std::current_exception());
+    const auto drain_context = [this, &deliver_failure] {
+        for (;;) {
+            try {
+                io_context_.run();
+                return;
+            } catch (...) {
+                deliver_failure(std::current_exception());
+            }
         }
-    }
+    };
+    drain_context();
     if (shutdown_handler) {
-        try {
-            shutdown_handler();
-        } catch (...) {
-            std::terminate();
+        // A producer can publish after run() exhausts its Asio work.
+        // Close completion admission atomically with the last drain before
+        // letting the owner destroy state borrowed by those callbacks.
+        if (!retire_context({})) {
+            do {
+                io_context_.restart();
+                drain_context();
+            } while (retirement_work_);
         }
+        const current_worker_guard owner(*this);
+        shutdown_handler();
     }
     if (deferred_failure != nullptr) {
         std::rethrow_exception(deferred_failure);
@@ -631,24 +626,85 @@ void worker_dispatcher::close() noexcept {
     notify_stopping(begin_stopping(false));
 }
 
+void worker_dispatcher::retain_task_worker() noexcept {
+    if (started_tasks_++ == 0) {
+        task_work_.emplace(io_context_.get_executor());
+    }
+}
+
+void worker_dispatcher::release_task_worker() noexcept {
+    if (started_tasks_ == 1 && retirement_work_) {
+        // A handler just posted to this same worker must see its identity.
+        // Keep the last lease charged until the subsequent owner turn.
+        asio::post(io_context_, [self = shared_from_this()] {
+            if (--self->started_tasks_ == 0) {
+                self->task_work_.reset();
+                self->try_finish_retirement();
+            }
+        });
+    } else if (--started_tasks_ == 0) {
+        task_work_.reset();
+    }
+}
+
+bool worker_dispatcher::retire_context(move_only_function<void()> retired) noexcept {
+    retired_ = std::move(retired);
+    retirement_work_.emplace(io_context_.get_executor());
+    return try_finish_retirement();
+}
+
+bool worker_dispatcher::try_finish_retirement() noexcept {
+    {
+        const std::lock_guard lock(mutex_);
+        if (completion_wakeup_scheduled_ || callable_completions_ != 0 || started_tasks_ != 0) {
+            retirement_requested_ = true;
+            return false;
+        }
+        retirement_requested_ = false;
+        accepting_ = false;
+        context_attached_ = false;
+        abandon_drain_ = true;
+    }
+    auto work = std::move(*retirement_work_);
+    retirement_work_.reset();
+    auto retired = std::move(retired_);
+    finish_detaching_context();
+    if (retired) {
+        retired();
+    }
+    return true;
+}
+
 void worker_dispatcher::detach_context() noexcept {
-    bool detaching = false;
+    bool unfinished;
+    {
+        const std::lock_guard lock(mutex_);
+        if (!context_attached_) {
+            return;
+        }
+        // If the host destroys an external context with an outstanding
+        // intrusive wake, no handler can return ownership to its caller.
+        unfinished = completion_wakeup_scheduled_ || started_tasks_ != 0;
+        accepting_ = false;
+        context_attached_ = false;
+        abandon_drain_ = true;
+    }
+    if (unfinished) {
+        report_unhandled_failure("worker context destroyed with pending completions",
+            std::make_exception_ptr(std::logic_error("keep running the context until its worker retires")));
+        std::terminate();
+    }
+    retirement_work_.reset();
+    retired_ = nullptr;
+    finish_detaching_context();
+}
+
+void worker_dispatcher::finish_detaching_context() noexcept {
     {
         std::unique_lock lock(mutex_);
-        if (context_attached_) {
-            accepting_ = false;
-            context_attached_ = false;
-            abandon_drain_ = true;
-            detaching = true;
-        }
-        // Even a repeated detach waits for admitted defers to finish queuing
-        // into the context.
         pending_changed_.wait(lock, [this] {
             return defer_count_ == 0;
         });
-    }
-    if (!detaching) {
-        return;
     }
     {
         // Detached hooks are never notified; their destructors find them
@@ -793,24 +849,21 @@ bool worker_dispatcher::is_current() const noexcept {
 
 void worker_dispatcher::enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> failure_handler) {
     attached_failure_handler_ = std::move(failure_handler);
-    external_runner_link_.owner_ = weak_from_this();
-    if (!external_runners().link(*this)) {
-        throw std::length_error("external worker registration sequence exhausted");
+    external_runner_.store(true, std::memory_order_release);
+    if (g_current_worker == nullptr && g_running_io_context == &io_context_ && attached()) {
+        g_current_worker = this;
     }
 }
 
 void worker_dispatcher::disable_external_runner() noexcept {
-    // The first detach, or destruction as its fallback, owns the unlink.
-    if (external_runner_.load(std::memory_order_acquire)) {
-        external_runners().unlink(*this);
-    }
+    external_runner_.store(false, std::memory_order_release);
 }
 
 bool worker_dispatcher::accepting() const noexcept {
     return accepting_.load(std::memory_order_acquire);
 }
 
-worker_id_type worker_dispatcher::id() const noexcept {
+worker_id worker_dispatcher::id() const noexcept {
     return context_attached_.load(std::memory_order_acquire) ? worker_id_ : 0;
 }
 
@@ -924,6 +977,196 @@ void worker_dispatcher::drain() {
     }
 }
 
+bool worker_dispatcher::schedule_completion_wakeup_locked(bool& track_defer) noexcept {
+    if (completion_wakeup_scheduled_) {
+        return false;
+    }
+    completion_wakeup_scheduled_ = true;
+    track_defer = !running_on_worker();
+    if (track_defer) {
+        ++defer_count_;
+    }
+    return true;
+}
+
+void worker_dispatcher::post_completion_wakeup_unlocked(bool track_defer) noexcept {
+    try {
+        asio::post(
+            io_context_,
+            asio::bind_allocator(
+                single_slot_allocator<std::byte>(&completion_wakeup_slot_),
+                [self = shared_from_this()] {
+            self->drain_completions();
+        }));
+    } catch (...) {
+        report_unhandled_failure("worker_dispatcher::post_completion_wakeup", std::current_exception());
+        if (track_defer) {
+            finish_defer();
+        }
+        std::terminate();
+    }
+    if (track_defer) {
+        finish_defer();
+    }
+}
+
+bool worker_dispatcher::enqueue_completion(worker_completion_node& node) noexcept {
+    if (node.run_ == nullptr) {
+        std::terminate();
+    }
+    bool post_wakeup = false;
+    bool track_defer = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (!context_attached_) {
+            return false;
+        }
+        node.next_ = nullptr;
+        if (completion_tail_ != nullptr) {
+            completion_tail_->next_ = &node;
+        } else {
+            completion_head_ = &node;
+        }
+        completion_tail_ = &node;
+        post_wakeup = schedule_completion_wakeup_locked(track_defer);
+    }
+    if (post_wakeup) {
+        post_completion_wakeup_unlocked(track_defer);
+    }
+    return true;
+}
+
+void worker_dispatcher::enqueue_completion_or_terminate(worker_completion_node& node) noexcept {
+    if (!enqueue_completion(node)) {
+        std::terminate();
+    }
+}
+
+bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noexcept {
+    if (!continuation) {
+        std::terminate();
+    }
+    bool post_wakeup = false;
+    bool track_defer = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (!context_attached_) {
+            return false;
+        }
+        resumes_.push_back(continuation);
+        post_wakeup = schedule_completion_wakeup_locked(track_defer);
+    }
+    if (post_wakeup) {
+        post_completion_wakeup_unlocked(track_defer);
+    }
+    return true;
+}
+
+bool worker_dispatcher::handle_completion_exception(const std::exception_ptr& failure) noexcept {
+    const bool batch_active = begin_stopping(true);
+    notify_stopping(batch_active);
+    abandon_queued();
+    if (attached_failure_handler_) {
+        attached_failure_handler_(failure);
+        return true;
+    }
+    return false;
+}
+
+void worker_dispatcher::drain_completions() {
+    constexpr std::size_t max_completion_batch = 128;
+    struct drain_guard final {
+        explicit drain_guard(bool& flag, bool& defer_flag) noexcept :
+            flag_(flag),
+            defer_flag_(defer_flag),
+            previous_(std::exchange(flag, true)),
+            previous_defer_(std::exchange(defer_flag, false)) {}
+        drain_guard(const drain_guard&) = delete;
+        drain_guard& operator=(const drain_guard&) = delete;
+        void finish() noexcept {
+            if (std::exchange(active_, false)) {
+                flag_ = previous_;
+                defer_flag_ = previous_defer_;
+            }
+        }
+        ~drain_guard() {
+            finish();
+        }
+        bool& flag_;
+        bool& defer_flag_;
+        bool active_{true};
+        bool previous_;
+        bool previous_defer_;
+    } active_guard(draining_completions_, defer_posted_during_drain_);
+
+    std::exception_ptr failure;
+    for (std::size_t ran = 0; ran < max_completion_batch; ++ran) {
+        worker_completion_node* node = nullptr;
+        std::coroutine_handle<> resume{};
+        {
+            const std::lock_guard lock(mutex_);
+            // Alternate between queued callbacks and resumes, even across
+            // batch boundaries and early yields to Asio.
+            if (!resumes_.empty() && (prefer_resume_ || completion_head_ == nullptr)) {
+                resume = resumes_.pop_front();
+                prefer_resume_ = false;
+            } else if (completion_head_ != nullptr) {
+                node = completion_head_;
+                completion_head_ = std::exchange(node->next_, nullptr);
+                if (completion_head_ == nullptr) {
+                    completion_tail_ = nullptr;
+                }
+                prefer_resume_ = true;
+            } else {
+                break;
+            }
+        }
+
+        if (node) {
+            node->run_(node);
+        } else {
+            try {
+                resume.resume();
+            } catch (...) {
+                failure = std::current_exception();
+                break;
+            }
+        }
+        if (std::exchange(defer_posted_during_drain_, false)) {
+            break;
+        }
+    }
+
+    active_guard.finish();
+    bool post_next = false;
+    bool track_defer = false;
+    waiter_node_type* callbacks = nullptr;
+    {
+        std::lock_guard lock(mutex_);
+        if (completion_head_ != nullptr || !resumes_.empty()) {
+            track_defer = !running_on_worker();
+            if (track_defer) {
+                ++defer_count_;
+            }
+            post_next = true;
+        } else {
+            completion_wakeup_scheduled_ = false;
+            callbacks = take_idle_callbacks_locked();
+        }
+    }
+    if (post_next) {
+        post_completion_wakeup_unlocked(track_defer);
+    }
+    notify_waiters(callbacks);
+    const bool rethrow = failure && !handle_completion_exception(failure);
+    if (retirement_work_) {
+        try_finish_retirement();
+    }
+    if (rethrow) {
+        std::rethrow_exception(failure);
+    }
+}
+
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -943,7 +1186,7 @@ bool worker_ref::is_current() const noexcept {
     return dispatcher_ && dispatcher_->is_current();
 }
 
-worker_id_type worker_ref::id() const noexcept {
+worker_id worker_ref::id() const noexcept {
     return dispatcher_ ? dispatcher_->id() : 0;
 }
 
@@ -965,9 +1208,6 @@ worker_ref worker_ref::current() noexcept {
             return {};
         }
         return detail::worker_dispatcher::make_ref(std::const_pointer_cast<detail::worker_dispatcher>(dispatcher->shared_from_this()));
-    }
-    if (auto external = detail::external_runners().find_current()) {
-        return detail::worker_dispatcher::make_ref(std::move(external));
     }
     return {};
 }
@@ -999,12 +1239,19 @@ post_result<> worker_ref::post_task(move_only_function<void()> task_value) const
 }
 
 void worker_ref::defer_resume(std::coroutine_handle<> continuation) const noexcept {
-    if (!dispatcher_) {
+    if (!dispatcher_ || !dispatcher_->enqueue_resume(continuation)) {
         std::terminate();
     }
-    dispatcher_->defer_or_terminate([continuation] {
-        continuation.resume();
-    });
+}
+
+bool worker_ref::enqueue_completion(worker_completion_node& node) const noexcept {
+    return dispatcher_ && dispatcher_->enqueue_completion(node);
+}
+
+void worker_ref::enqueue_completion_or_terminate(worker_completion_node& node) const noexcept {
+    if (!dispatcher_ || !dispatcher_->enqueue_completion(node)) {
+        std::terminate();
+    }
 }
 
 bool worker_ref::defer_completion(move_only_function<void()> completion) const {
@@ -1016,6 +1263,14 @@ bool worker_ref::defer_completion(move_only_function<void()> completion) const {
     return dispatcher && dispatcher->defer_if_attached(std::move(completion), /* report_attached_failure */ true);
 }
 
+void detail::worker_ref_access::retain_task_worker(const worker_ref& worker) noexcept {
+    detail::worker_dispatcher::of(worker)->retain_task_worker();
+}
+
+void detail::worker_ref_access::release_task_worker(const worker_ref& worker) noexcept {
+    detail::worker_dispatcher::of(worker)->release_task_worker();
+}
+
 void detail::worker_ref_access::defer_or_terminate(const worker_ref& worker_value, move_only_function<void()> task_value) noexcept {
     auto* const dispatcher = detail::worker_dispatcher::of(worker_value);
     if (dispatcher == nullptr) {
@@ -1025,16 +1280,10 @@ void detail::worker_ref_access::defer_or_terminate(const worker_ref& worker_valu
 }
 
 void detail::worker_ref_access::resume_later_or_inline(const worker_ref& worker_value, std::coroutine_handle<> continuation) noexcept {
-    try {
-        if (worker_value.defer_completion([continuation] {
-            continuation.resume();
-        })) {
-            return;
-        }
-    } catch (const std::bad_alloc&) {
-        // Fall through to the inline resume a detached worker gets.
+    auto* const dispatcher = detail::worker_dispatcher::of(worker_value);
+    if (dispatcher == nullptr || !dispatcher->enqueue_resume(continuation)) {
+        continuation.resume();
     }
-    continuation.resume();
 }
 
 bool worker_ref::link_shutdown(worker_shutdown_registration& registration, std::weak_ptr<void> owner, const detail::worker_shutdown_operations_type& operations) const {
@@ -1044,7 +1293,10 @@ bool worker_ref::link_shutdown(worker_shutdown_registration& registration, std::
     return dispatcher_->register_shutdown(registration, std::move(owner), operations);
 }
 
-bool worker_timer_registration::schedule(const worker_ref& worker_value, std::chrono::steady_clock::time_point deadline_value, move_only_function<void(worker_timer_status)> completion) & {
+bool worker_timer_registration::schedule(const worker_ref& worker_value, std::chrono::steady_clock::time_point deadline_value, move_only_function<void(worker_timer_status) noexcept> completion) & {
+    if (!completion) {
+        throw std::invalid_argument("worker timer completion must be callable");
+    }
     auto* const dispatcher = detail::worker_dispatcher::of(worker_value);
     if (dispatcher == nullptr) {
         throw std::invalid_argument("worker timer requires a valid worker");

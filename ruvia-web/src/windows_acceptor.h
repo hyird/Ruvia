@@ -124,9 +124,8 @@ public:
     void request_stop() noexcept;
     // Lifecycle thread, after request_stop().
     void join();
-    // Waits for the native thread HANDLE asynchronously; join() afterwards only
-    // reclaims a thread whose exit has already been observed.
-    [[nodiscard]] task<void> join(worker_ref caller, asio::io_context& caller_io);
+    // Joins the acceptor runtime asynchronously from `caller` once `request_stop()` has started shutdown.
+    [[nodiscard]] task<void> join(worker_ref caller);
     [[nodiscard]] std::exception_ptr failure() noexcept;
     // Any thread: sockets the chosen worker's queue refused, and accept
     // failures other than peer disconnects.

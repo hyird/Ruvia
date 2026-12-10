@@ -22,6 +22,8 @@
 #include "context_services.h"
 #include "inbound_buffer_ops.h"
 #include "ruvia/context.h"
+#include "ruvia/http_codec_memory.h"
+#include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
@@ -37,7 +39,7 @@
 
 namespace ruvia::detail {
 
-class context_session_state;
+class decoded_request_body_pipeline;
 
 // Intrusive pre-commit hook node stored on the registering middleware frame.
 // Zero heap allocations; unlinks itself on scope exit.
@@ -263,153 +265,23 @@ private:
     return false;
 }
 
-class request_body_loader final {
-public:
-    // `operation` bounds the wait for body bytes; an interrupted call keeps what
-    // arrived so far and a later call resumes it.
-    using read_all_type = task<std::string_view> (*)(void*, operation_options);
-    using discard_type = task<void> (*)(void*, operation_options);
-
-    struct preread_tag final {};
-
-    constexpr request_body_loader(void* target, read_all_type read_all, discard_type discard) noexcept :
-        target_(target),
-        read_all_(read_all),
-        discard_(discard) {}
-
-    constexpr request_body_loader(preread_tag, std::string_view preread_bytes) noexcept :
-        buffered_body_(preread_bytes),
-        state_(state_type::preread) {}
-
-    request_body_loader(const request_body_loader&) = delete;
-    request_body_loader& operator=(const request_body_loader&) = delete;
-
-    [[nodiscard]] constexpr bool can_read_sync() const noexcept {
-        return state_ != state_type::available;
-    }
-
-    [[nodiscard]] std::string_view read_sync() {
-        switch (state_) {
-            case state_type::preread:
-                state_ = state_type::buffered;
-                return buffered_body_;
-            case state_type::buffered:
-                return buffered_body_;
-            case state_type::consuming:
-                throw std::logic_error("request body consumption is already in progress");
-            case state_type::discarded:
-                throw std::logic_error("request body was discarded");
-            case state_type::failed:
-                throw std::logic_error("request body consumption previously failed");
-            case state_type::available:
-                break;
-        }
-        throw std::logic_error("request body requires asynchronous read");
-    }
-
-    [[nodiscard]] constexpr bool can_discard_sync() const noexcept {
-        return state_ != state_type::available;
-    }
-
-    void discard_sync() {
-        switch (state_) {
-            case state_type::preread:
-                state_ = state_type::discarded;
-                return;
-            case state_type::buffered:
-            case state_type::discarded:
-                return;
-            case state_type::consuming:
-                throw std::logic_error("request body consumption is already in progress");
-            case state_type::failed:
-                throw std::logic_error("request body consumption previously failed");
-            case state_type::available:
-                break;
-        }
-        throw std::logic_error("request body requires asynchronous discard");
-    }
-
-    [[nodiscard]] task<std::string_view> read_all(operation_options operation) {
-        if (state_ != state_type::available) {
-            co_return read_sync();
-        }
-        state_ = state_type::consuming;
-        const operation_steps steps(operation);
-        try {
-            buffered_body_ = co_await read_all_(target_, std::move(operation));
-        } catch (...) {
-            settle_failure(steps);
-            throw;
-        }
-        state_ = state_type::buffered;
-        co_return buffered_body_;
-    }
-
-    task<void> discard(operation_options operation) {
-        if (state_ != state_type::available) {
-            discard_sync();
-            co_return;
-        }
-        state_ = state_type::consuming;
-        const operation_steps steps(operation);
-        try {
-            co_await discard_(target_, std::move(operation));
-        } catch (...) {
-            settle_failure(steps);
-            throw;
-        }
-        state_ = state_type::discarded;
-    }
-
-private:
-    enum class state_type : std::uint8_t {
-        available,
-        preread,
-        consuming,
-        buffered,
-        discarded,
-        failed,
-    };
-
-    // Called while handling a consumption failure: an interruption by the
-    // operation's own bound returns the body to `available`, so a later call
-    // resumes it; any other failure is final.
-    void settle_failure(const operation_steps& steps) noexcept {
-        state_ = state_type::failed;
-        try {
-            throw;
-        } catch (const std::system_error& error) {
-            if (steps.interrupted(error)) {
-                state_ = state_type::available;
-            }
-        } catch (...) {
-        }
-    }
-
-    void* target_;
-    read_all_type read_all_;
-    discard_type discard_;
-    std::string_view buffered_body_;
-    state_type state_{state_type::available};
-};
-
 template <typename reader_type>
 [[nodiscard]] task<std::optional<std::span<const std::byte>>> body_reader_read_thunk(void* target, operation_options&& operation) {
     return static_cast<reader_type*>(target)->read(std::move(operation));
 }
 
 template <typename reader_type>
-[[nodiscard]] body_reader make_body_reader_facade(reader_type& reader_value) noexcept {
-    return streaming_access::make_body_reader(&reader_value, &body_reader_read_thunk<reader_type>);
+[[nodiscard]] body_reader make_body_reader_facade(const worker_ref& worker_value, reader_type& reader_value) noexcept {
+    return streaming_access::make_body_reader(worker_value, &reader_value, &body_reader_read_thunk<reader_type>);
 }
 
 template <typename reader_type>
 class body_reader_binding final {
 public:
     template <typename... args_type>
-    explicit body_reader_binding(args_type&&... args) :
+    explicit body_reader_binding(const worker_ref& worker_value, args_type&&... args) :
         reader_(std::forward<args_type>(args)...),
-        facade_(make_body_reader_facade(reader_)) {}
+        facade_(make_body_reader_facade(worker_value, reader_)) {}
 
     body_reader_binding(const body_reader_binding&) = delete;
     body_reader_binding& operator=(const body_reader_binding&) = delete;
@@ -428,47 +300,64 @@ private:
     body_reader facade_;
 };
 
-template <typename loader_type>
-[[nodiscard]] task<std::string_view> request_body_loader_read_all_thunk(void* target, operation_options operation) {
-    return static_cast<loader_type*>(target)->read_all(std::move(operation));
-}
-
-template <typename loader_type>
-task<void> request_body_loader_discard_thunk(void* target, operation_options operation) {
-    return static_cast<loader_type*>(target)->discard(std::move(operation));
-}
-
-template <typename loader_type>
-[[nodiscard]] request_body_loader make_request_body_loader_facade(loader_type& loader) noexcept {
-    return request_body_loader(&loader, &request_body_loader_read_all_thunk<loader_type>, &request_body_loader_discard_thunk<loader_type>);
-}
-
-template <typename loader_type>
-class request_body_loader_binding final {
+// Pull-based decoded request-body stream owned by context_request_storage.
+// Performs zero-copy passthrough for identity bodies and incremental stack
+// decoding for Content-Encoding (bounding both codec/scratch allocations via
+// inbound_buffer_account and cumulative decoded bytes against max_decoded).
+class decoded_request_body_stream final {
 public:
-    template <typename... args_type>
-    explicit request_body_loader_binding(args_type&&... args) :
-        loader_(std::forward<args_type>(args)...),
-        facade_(make_request_body_loader_facade(loader_)) {}
+    explicit decoded_request_body_stream(context_request_storage& storage) noexcept;
+    ~decoded_request_body_stream();
 
-    request_body_loader_binding(const request_body_loader_binding&) = delete;
-    request_body_loader_binding& operator=(const request_body_loader_binding&) = delete;
-    request_body_loader_binding(request_body_loader_binding&&) = delete;
-    request_body_loader_binding& operator=(request_body_loader_binding&&) = delete;
+    decoded_request_body_stream(const decoded_request_body_stream&) = delete;
+    decoded_request_body_stream& operator=(const decoded_request_body_stream&) = delete;
+    decoded_request_body_stream(decoded_request_body_stream&&) = delete;
+    decoded_request_body_stream& operator=(decoded_request_body_stream&&) = delete;
 
-    [[nodiscard]] loader_type& loader() noexcept {
-        return loader_;
+    void bind_request(const http_request& request) noexcept {
+        request_ = &request;
     }
-    [[nodiscard]] const loader_type& loader() const noexcept {
-        return loader_;
-    }
-    [[nodiscard]] request_body_loader& facade() noexcept {
+
+    [[nodiscard]] body_reader& facade() noexcept {
         return facade_;
     }
 
+    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation);
+    [[nodiscard]] task<std::string_view> read_all_buffered(operation_options operation);
+    [[nodiscard]] task<void> discard(operation_options operation);
+
 private:
-    loader_type loader_;
-    request_body_loader facade_;
+    enum class stream_phase : std::uint8_t {
+        fresh,
+        streaming,
+        buffered,
+        discarded,
+        failed,
+    };
+
+    void ensure_initialized();
+    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk_unlocked(operation_options operation, const operation_steps& steps);
+    void commit_decoded_body(std::string decoded_value);
+    void clear_staged_buffers() noexcept;
+    void note_failure(const operation_steps& steps) noexcept;
+
+    context_request_storage& storage_;
+    const http_request* request_{nullptr};
+    body_reader facade_;
+    std::unique_ptr<decoded_request_body_pipeline> pipeline_;
+    std::string raw_encoded_;
+    inbound_buffer_reservation raw_encoded_reservation_;
+    std::optional<http_content_codings> offload_coding_;
+    std::optional<std::string_view> borrowed_body_;
+    std::size_t total_decoded_bytes_{0};
+    stream_phase phase_{stream_phase::fresh};
+    bool operation_active_{false};
+    bool initialized_{false};
+    bool identity_passthrough_{false};
+    bool in_memory_consumed_{false};
+    bool eof_reached_{false};
+    bool raw_encoded_eof_{false};
+    bool offload_needed_{false};
 };
 
 // A lazily built index for queries(name). Values stay in request order within
@@ -567,62 +456,37 @@ private:
     std::optional<request_query_values> values_;
 };
 
-struct next_access final {
-    struct hop_slot final {
-        next_state::control_type control_{};
-        next next_;
-
-        hop_slot(const middleware_chain& chain, context& context_value, std::size_t index, next_invoke_type invoke) noexcept :
-            control_{},
-            next_(next_state{.chain_ = &chain, .context_ = &context_value, .control_ = &control_, .index_ = index}, invoke) {}
-        hop_slot(const hop_slot&) = delete;
-        hop_slot& operator=(const hop_slot&) = delete;
-    };
-};
-
 // Owns every request-local context value that is not a borrowed pointer: lazy
-// caches, response state, typed bindings, and middleware next() hop storage.
+// caches, response state, typed bindings, and incremental decoded request body.
 // Synchronous construction borrows the input view, then retains one services
 // value here before returning; no reference to the input survives.
 class context_request_storage final {
 public:
     explicit context_request_storage(const context_services& service_view) noexcept :
         services_(service_view),
+        state_(request_bindings_),
+        body_stream_(*this),
         decoded_body_reservation_(services_.inbound_buffers()) {}
 
     context_request_storage(const context_request_storage&) = delete;
     context_request_storage& operator=(const context_request_storage&) = delete;
 
-    [[nodiscard]] next_access::hop_slot& emplace_next_hop(const middleware_chain& chain, context& context_value, std::size_t index, next_invoke_type invoke) {
-        if (inline_next_hops_used_ < inline_next_hops_.size()) {
-            return inline_next_hops_[inline_next_hops_used_++].emplace(chain, context_value, index, invoke);
-        }
-        auto slot = std::make_unique<next_access::hop_slot>(chain, context_value, index, invoke);
-        auto& ref = *slot;
-        overflow_next_hops_.push_back(std::move(slot));
-        return ref;
-    }
-
-    static constexpr std::size_t inline_next_hop_capacity = 4;
     context_services services_;
     context_response_state response_state_;
-    context_session_state* session_state_{nullptr};
     request_bindings request_bindings_;
+    request_state state_;
+    decoded_request_body_stream body_stream_;
 
-    std::optional<std::string> decoded_body_;
+    std::string decoded_body_;
     inbound_buffer_reservation decoded_body_reservation_;
-    bool buffered_body_active_{false};
-    // A completed read whose valid coding stack requires blocking-pool decoding.
-    std::optional<http_content_coding_field_result> body_offload_coding_;
     std::optional<request_name_value_list> headers_;
     std::optional<request_query_cache> query_;
     std::optional<request_name_value_list> cookies_;
     std::string decoded_route_params_;
     // Views borrow route storage, the request path, or decoded_route_params_.
     std::optional<request_name_value_list> route_params_;
-    std::array<std::optional<next_access::hop_slot>, inline_next_hop_capacity> inline_next_hops_{};
-    std::size_t inline_next_hops_used_{0};
-    std::vector<std::unique_ptr<next_access::hop_slot>> overflow_next_hops_{};
+    upgraded_context* active_websocket_context_{nullptr};
+    upgraded_context* active_tunnel_context_{nullptr};
     bool route_params_invalid_{false};
     bool route_params_unencoded_{false};
 };
@@ -696,9 +560,51 @@ struct context_access final {
         return context(request, route_path, param_names, param_values, param_count, route_rate_limit_scope, borrowed_storage);
     }
 
-    [[nodiscard]] static next_access::hop_slot& emplace_next_hop(context& context_value, const middleware_chain& chain, std::size_t index, next_invoke_type invoke) {
-        return context_value.request_storage().emplace_next_hop(chain, context_value, index, invoke);
+    [[nodiscard]] static upgraded_context make_upgraded_context(context& context_value) noexcept {
+        return upgraded_context(context_value);
     }
+
+    [[nodiscard]] static ::ruvia::operation_scope& operation_scope(context& context_value) noexcept {
+        return context_value.operation_scope_;
+    }
+
+    [[nodiscard]] static websocket* active_websocket(context& context_value) noexcept {
+        const auto* output = context_value.response_output().get_websocket();
+        return output == nullptr ? nullptr : &output->get_websocket();
+    }
+
+    [[nodiscard]] static http_tunnel* active_tunnel(context& context_value) noexcept {
+        const auto* output = context_value.response_output().tunnel();
+        return output == nullptr ? nullptr : &output->tunnel();
+    }
+
+    [[nodiscard]] static upgraded_context* bind_websocket_context(context& context_value, upgraded_context* next_context) noexcept {
+        return std::exchange(context_value.request_storage().active_websocket_context_, next_context);
+    }
+
+    [[nodiscard]] static upgraded_context* bind_tunnel_context(context& context_value, upgraded_context* next_context) noexcept {
+        return std::exchange(context_value.request_storage().active_tunnel_context_, next_context);
+    }
+
+    [[nodiscard]] static upgraded_context& require_websocket_context(context& context_value) {
+        auto* active = context_value.request_storage().active_websocket_context_;
+        if (active == nullptr) {
+            throw std::logic_error("route is not an established websocket session");
+        }
+        return *active;
+    }
+
+    [[nodiscard]] static upgraded_context& require_tunnel_context(context& context_value) {
+        auto* active = context_value.request_storage().active_tunnel_context_;
+        if (active == nullptr) {
+            throw std::logic_error("route is not an established tunnel session");
+        }
+        return *active;
+    }
+
+    [[nodiscard]] static task<http_response> make_error_response(context& context_value, http_error_view info, response_options extra = {});
+    [[nodiscard]] static task<void> respond_error(context& context_value, http_error_view info, response_options extra = {});
+    [[nodiscard]] static task<bool> respond_error_outcome(context& context_value, http_error_view info);
 
     // request_exchange::file() and static_file() once the host's request
     // scope is chosen; the options are owned before the task is returned.
@@ -728,8 +634,8 @@ struct context_access final {
         return context_value.request_;
     }
 
-    [[nodiscard]] static const context_request_body_source& request_body_source(const context& context_value) noexcept {
-        return context_value.request_body_source();
+    [[nodiscard]] static decoded_request_body_stream& request_body_stream(const context& context_value) noexcept {
+        return context_value.request_storage().body_stream_;
     }
 
     [[nodiscard]] static context_services& services(context& context_value) noexcept {
@@ -765,39 +671,6 @@ struct context_access final {
 
     [[nodiscard]] static task<void> run_before_commit(context& context_value) {
         return context_value.response_state().run_before_commit(context_value);
-    }
-
-    [[nodiscard]] static operation_lane_lease claim_buffered_body(const context& context_value) {
-        return claim_operation_lane(context_value.request_storage().buffered_body_active_, "buffered request body operation is already active");
-    }
-
-    [[nodiscard]] static std::optional<std::string_view> decoded_body(const context& context_value) noexcept {
-        if (!context_value.body_decoded_) {
-            return std::nullopt;
-        }
-        return std::string_view(*context_value.request_storage_.decoded_body_);
-    }
-
-    [[nodiscard]] static bool body_identity(const context& context_value) noexcept {
-        return context_value.body_identity_;
-    }
-
-    static void mark_body_identity(const context& context_value) noexcept {
-        context_value.body_identity_ = true;
-    }
-
-    [[nodiscard]] static std::optional<http_content_coding_field_result>& body_offload_coding(const context& context_value) noexcept {
-        return context_value.request_storage().body_offload_coding_;
-    }
-
-    [[nodiscard]] static std::string_view store_decoded_body(const context& context_value, std::string&& decoded_content) {
-        auto& storage = context_value.request_storage();
-        storage.decoded_body_reservation_.resize_to(inbound_string_heap_bytes(decoded_content));
-        auto& decoded = context_value.decoded_body();
-        decoded = std::move(decoded_content);
-        storage.decoded_body_reservation_.resize_to(inbound_string_heap_bytes(decoded));
-        context_value.body_decoded_ = true;
-        return std::string_view(decoded);
     }
 
     [[nodiscard]] static detail::rate_limiter* rate_limiter(context& context_value) noexcept {
@@ -862,6 +735,14 @@ struct context_access final {
         return context_value.has_response();
     }
 
+    [[nodiscard]] static http_response& response(context& context_value) {
+        auto* selected = context_value.response_state().final();
+        if (selected == nullptr) {
+            throw std::logic_error("no selected response");
+        }
+        return *selected;
+    }
+
     // The final response, for the dispatcher to return; see
     // context_response_state::take_final.
     [[nodiscard]] static http_response&& take_response(context& context_value) {
@@ -899,16 +780,21 @@ class context_tunnel_binding final {
 public:
     context_tunnel_binding(context& context_value, http_tunnel& tunnel) noexcept :
         context_(context_value),
-        previous_(context_access::bind_tunnel(context_value, tunnel)) {}
+        previous_(context_access::bind_tunnel(context_value, tunnel)),
+        tunnel_context_(context_access::make_upgraded_context(context_value)),
+        previous_tunnel_context_(context_access::bind_tunnel_context(context_value, &tunnel_context_)) {}
     context_tunnel_binding(const context_tunnel_binding&) = delete;
     context_tunnel_binding& operator=(const context_tunnel_binding&) = delete;
     ~context_tunnel_binding() {
+        (void)context_access::bind_tunnel_context(context_, previous_tunnel_context_);
         context_access::restore_response_output(context_, previous_);
     }
 
 private:
     context& context_;
     context_response_output previous_;
+    upgraded_context tunnel_context_;
+    upgraded_context* previous_tunnel_context_;
 };
 
 // The facade borrowed by context is valid only while the established session
@@ -918,7 +804,9 @@ class context_websocket_binding final {
 public:
     context_websocket_binding(context& context_value, websocket& websocket_value) noexcept :
         context_(context_value),
-        previous_(context_access::bind_websocket(context_value, websocket_value)) {}
+        previous_(context_access::bind_websocket(context_value, websocket_value)),
+        websocket_context_(context_access::make_upgraded_context(context_value)),
+        previous_websocket_context_(context_access::bind_websocket_context(context_value, &websocket_context_)) {}
 
     context_websocket_binding(const context_websocket_binding&) = delete;
     context_websocket_binding& operator=(const context_websocket_binding&) = delete;
@@ -926,15 +814,18 @@ public:
     context_websocket_binding& operator=(context_websocket_binding&&) = delete;
 
     ~context_websocket_binding() {
+        (void)context_access::bind_websocket_context(context_, previous_websocket_context_);
         context_access::restore_response_output(context_, previous_);
     }
 
 private:
     context& context_;
     context_response_output previous_;
+    upgraded_context websocket_context_;
+    upgraded_context* previous_websocket_context_;
 };
 
-[[nodiscard]] http_response make_default_error_response(http_error_info error);
+[[nodiscard]] http_response make_default_error_response(http_error_view error);
 
 // The default 404 answer for a request no route matched.
 [[nodiscard]] http_response make_route_not_found_response();
@@ -947,7 +838,13 @@ struct default_exception_response final {
 };
 [[nodiscard]] default_exception_response make_default_exception_response(const std::exception_ptr& exception);
 
-[[nodiscard]] task<http_response> invoke_error_handler(context& context_value, std::variant<http_error_info, std::exception_ptr> failure, http_error_handler_ref handler);
+struct error_handler_outcome final {
+    http_response response_;
+    bool handler_failed_{false};
+};
+
+[[nodiscard]] task<error_handler_outcome> invoke_error_handler_outcome(context& context_value, std::variant<http_error_view, std::exception_ptr> failure, http_error_handler_ref handler);
+[[nodiscard]] task<http_response> invoke_error_handler(context& context_value, std::variant<http_error_view, std::exception_ptr> failure, http_error_handler_ref handler);
 
 // Web-runtime signal for an otherwise valid request whose complete
 // Content-Encoding stack cannot be decoded. The 415 response advertises

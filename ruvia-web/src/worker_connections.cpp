@@ -549,7 +549,7 @@ task<void> worker_connections::rotate_tls_ticket_keys() {
             }
             next = (std::min)(next, ring.next_rotation(now));
         }
-        if (next == (std::chrono::steady_clock::time_point::max)() || co_await sleep_until(worker_, next, stop_token_) == sleep_status::stop_requested) {
+        if (next == (std::chrono::steady_clock::time_point::max)() || co_await sleep_until(worker_, next, stop_token_) != sleep_status::elapsed) {
             break;
         }
     }
@@ -661,7 +661,7 @@ task<void> worker_connections::run_accept_loop(std::size_t index) {
                 continue;
             }
             report_recoverable_accept_error(accept_failures_, error, "recoverable TCP accept error");
-            if (co_await sleep_for(worker_, std::chrono::milliseconds(25), stop_token_) == sleep_status::stop_requested) {
+            if (co_await sleep_for(worker_, std::chrono::milliseconds(25), stop_token_) != sleep_status::elapsed) {
                 break;
             }
         }
@@ -754,7 +754,7 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
         const auto local_address = to_asio_address(lifecycle.local().address());
         std::optional<tls_client_hello_observation> client_hello;
         if (options_.tls_client_hello_ || tls_certificate_selection_enabled(listener_value)) {
-            client_hello.emplace(tls_client_hello_observation{.callback_ = options_.tls_client_hello_, .fields_ = {.endpoints_ = lifecycle.endpoint_snapshot(), .quic_ = false, .message_ = {}}});
+            client_hello.emplace(tls_client_hello_observation{.callback_ = options_.tls_client_hello_, .fields_ = {.endpoints_ = lifecycle.endpoint_snapshot(), .carrier_ = connection_carrier::tcp, .message_ = {}}});
         }
         server_tls_stream tls_stream(input, *listener_value.tls_context_);
         // Fill the existing bounded BIO before flushing, rather than forcing
@@ -968,7 +968,7 @@ void worker_connections::admit_socket(std::size_t listener_index, tcp_socket_typ
             return;
         }
         const auto connection_id = connection_ids_.next();
-        connection_event event(connection_id, {to_ip_address(local.address()), port_number(local.port())}, {to_ip_address(remote->address()), port_number(remote->port())}, false);
+        connection_event event(connection_id, {to_ip_address(local.address()), port_number(local.port())}, {to_ip_address(remote->address()), port_number(remote->port())}, connection_carrier::tcp);
         if (options_.connection_admission_ && !options_.connection_admission_(event)) {
             refused_.fetch_add(1, std::memory_order_relaxed);
             return;

@@ -4,11 +4,13 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -19,10 +21,14 @@
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
+#include "ruvia/http_status.h"
+#include "ruvia/json_codec.h"
 #include "ruvia/middleware.h"
 #include "ruvia/task.h"
+#include "ruvia/utf8.h"
 
 namespace ruvia::detail {
 
@@ -52,13 +58,17 @@ public:
         std::optional<std::string> old_id_;
     };
 
-    context_session_state(const session_cookie_policy& policy, function_ref<session_store&(context&)> resolve_store) noexcept :
+    context_session_state(const session_cookie_policy& policy, session_store_resolver resolve_store) noexcept :
         policy_(&policy),
-        resolve_store_(resolve_store) {}
+        resolve_store_(std::move(resolve_store)),
+        session_(*this) {}
 
     context_session_state(const context_session_state&) = delete;
     context_session_state& operator=(const context_session_state&) = delete;
 
+    [[nodiscard]] request_session& session() noexcept {
+        return session_;
+    }
     [[nodiscard]] const session_cookie_policy* policy() const noexcept {
         return policy_;
     }
@@ -74,16 +84,27 @@ public:
     [[nodiscard]] bool begin_commit();
     void finish_commit() noexcept;
     void fail_commit(std::exception_ptr exception) noexcept;
+    [[nodiscard]] bool failure_already_answered(const context& c) const noexcept {
+        return phase_ == phase_type::failed && c.exception() == failure_ && context_access::has_response(c);
+    }
     void observe_presented_id(std::string_view id);
     void load_recognized(std::string_view payload);
     void load_recognized(std::string&& payload);
     void set(std::string_view payload);
     void set(std::string&& payload);
+    void set_entry(std::string_view key, std::string_view value);
+    void set_entry(std::string_view key, std::string&& value);
+    bool remove_entry(std::string_view key);
     void clear();
     void regenerate();
 
-    [[nodiscard]] std::string_view payload() const& noexcept;
+    [[nodiscard]] std::string_view id() const& noexcept;
+    [[nodiscard]] std::optional<std::string_view> get_entry(std::string_view key) const&;
+    [[nodiscard]] std::size_t entry_count() const;
+    [[nodiscard]] bool is_empty() const noexcept;
+    [[nodiscard]] std::string_view payload() const&;
     [[nodiscard]] std::string_view payload() const&& = delete;
+    void sync_serialized_payload();
 
     [[nodiscard]] const untouched_state* untouched() const& noexcept {
         return std::get_if<untouched_state>(&value_);
@@ -123,39 +144,36 @@ private:
         failed
     };
     void require_mutable() const;
+    void ensure_entries_parsed() const;
+    void ensure_mutable_write_state();
+    [[nodiscard]] std::string_view active_raw_payload() const noexcept;
+    void write_serialized_payload() const;
 
     const session_cookie_policy* policy_{nullptr};
-    function_ref<session_store&(context&)> resolve_store_;
+    session_store_resolver resolve_store_;
     session_store* cached_store_{nullptr};
     phase_type phase_{phase_type::active};
     std::exception_ptr failure_;
-    std::variant<untouched_state, unrecognized_state, loaded_state, persist_new_state, rotate_state, clear_state> value_;
+    mutable std::variant<untouched_state, unrecognized_state, loaded_state, persist_new_state, rotate_state, clear_state> value_;
+    mutable std::map<std::string, std::string, std::less<>> entries_;
+    mutable bool entries_parsed_{false};
+    mutable bool raw_dirty_{false};
+    request_session session_;
 };
 
-// Privileged access to a context's session slot, owned by session_middleware
-// and wired into the response pre-commit hook chain.
-struct session_access final {
-    class binding_guard final {
-    public:
-        binding_guard(context& context_value, context_session_state& state_value);
-        binding_guard(const binding_guard&) = delete;
-        binding_guard& operator=(const binding_guard&) = delete;
-        binding_guard(binding_guard&&) = delete;
-        binding_guard& operator=(binding_guard&&) = delete;
-        ~binding_guard();
+class session_access::binding_guard final {
+public:
+    binding_guard(context& context_value, context_session_state& state_value);
+    binding_guard(const binding_guard&) = delete;
+    binding_guard& operator=(const binding_guard&) = delete;
+    binding_guard(binding_guard&&) = delete;
+    binding_guard& operator=(binding_guard&&) = delete;
+    ~binding_guard() = default;
 
-    private:
-        context& context_;
-        before_commit_registration before_commit_;
-    };
-
-    [[nodiscard]] static bool available(const context& context_value) noexcept {
-        return context_value.session_state_slot() != nullptr;
-    }
-
-    [[nodiscard]] static bool try_commit_sync(void* target, context& context_value);
-    [[nodiscard]] static task<void> commit(void* target, context& context_value);
-    [[nodiscard]] static task<void> commit(context& context_value, context_session_state& state_value);
+private:
+    before_commit_registration before_commit_;
+    session_state_binding binding_;
+    request_state_binding<session_state_binding> state_guard_;
 };
 
 namespace {
@@ -260,21 +278,131 @@ void assign_session_payload(std::variant<context_session_state::untouched_state,
 }
 
 [[nodiscard]] context_response_state& require_unbound_session_response_state(context& context_value) {
-    if (session_access::available(context_value)) {
+    if (try_session(context_value) != nullptr) {
         throw std::logic_error("session middleware is already bound");
     }
     return context_access::response_state(context_value);
 }
 
+void serialize_session_entries(const std::map<std::string, std::string, std::less<>>& entries, std::string& output) {
+    output.clear();
+    output.push_back('{');
+    bool first = true;
+    for (const auto& [key, value] : entries) {
+        if (!first) {
+            output.push_back(',');
+        }
+        first = false;
+        append_json_string(output, key);
+        output.push_back(':');
+        append_json_string(output, value);
+    }
+    output.push_back('}');
+}
+
 }  // namespace
+
+std::string_view context_session_state::active_raw_payload() const noexcept {
+    if (const auto* state = std::get_if<loaded_state>(&value_)) {
+        return state->payload_;
+    }
+    if (const auto* state = std::get_if<persist_new_state>(&value_)) {
+        return state->payload_;
+    }
+    if (const auto* state = std::get_if<rotate_state>(&value_)) {
+        return state->payload_;
+    }
+    return {};
+}
+
+void context_session_state::ensure_entries_parsed() const {
+    if (entries_parsed_) {
+        return;
+    }
+    std::map<std::string, std::string, std::less<>> parsed;
+    const auto raw = active_raw_payload();
+    if (!raw.empty()) {
+        std::string_view input = raw;
+        std::string decoded_key;
+        std::string decoded_val;
+        const bool ok = consume_json_object_members(input, 0, &decoded_key, [&](const json_string_token& key_tok, std::string_view& val_input) {
+            const auto key_text = json_string_text(key_tok, decoded_key);
+            if (key_text.empty()) {
+                return false;
+            }
+            const auto val_tok = parse_json_string(val_input, &decoded_val);
+            if (!val_tok.has_value()) {
+                return false;
+            }
+            const auto val_text = json_string_text(*val_tok, decoded_val);
+            if (!parsed.emplace(std::string(key_text), std::string(val_text)).second) {
+                return false;
+            }
+            return true;
+        });
+        skip_json_whitespace(input);
+        if (!ok || !input.empty()) {
+            throw std::logic_error("session payload is not a valid JSON string map");
+        }
+    }
+    entries_ = std::move(parsed);
+    entries_parsed_ = true;
+}
+
+void context_session_state::ensure_mutable_write_state() {
+    if (auto* loaded_val = std::get_if<loaded_state>(&value_)) {
+        auto id = std::move(loaded_val->id_);
+        auto existing_payload = std::move(loaded_val->payload_);
+        value_.template emplace<rotate_state>(std::move(id), std::move(existing_payload));
+        return;
+    }
+    if (auto* cleared_val = std::get_if<clear_state>(&value_)) {
+        if (cleared_val->old_id_.has_value()) {
+            auto old_id = std::move(*cleared_val->old_id_);
+            value_.template emplace<rotate_state>(std::move(old_id), std::string{});
+        } else {
+            value_.template emplace<persist_new_state>(std::string{});
+        }
+        return;
+    }
+    if (std::holds_alternative<untouched_state>(value_) || std::holds_alternative<unrecognized_state>(value_)) {
+        value_.template emplace<persist_new_state>(std::string{});
+    }
+}
+
+void context_session_state::write_serialized_payload() const {
+    if (!raw_dirty_) {
+        return;
+    }
+    std::string serialized;
+    serialize_session_entries(entries_, serialized);
+    if (auto* loaded_val = std::get_if<loaded_state>(&value_)) {
+        loaded_val->payload_ = std::move(serialized);
+    } else if (auto* fresh = std::get_if<persist_new_state>(&value_)) {
+        fresh->payload_ = std::move(serialized);
+    } else if (auto* rotated = std::get_if<rotate_state>(&value_)) {
+        rotated->payload_ = std::move(serialized);
+    }
+    raw_dirty_ = false;
+}
+
+void context_session_state::sync_serialized_payload() {
+    write_serialized_payload();
+}
 
 void context_session_state::load_recognized(std::string_view payload) {
     require_mutable();
+    entries_.clear();
+    entries_parsed_ = false;
+    raw_dirty_ = false;
     load_recognized_session(value_, payload);
 }
 
 void context_session_state::load_recognized(std::string&& payload) {
     require_mutable();
+    entries_.clear();
+    entries_parsed_ = false;
+    raw_dirty_ = false;
     load_recognized_session(value_, std::move(payload));
 }
 
@@ -284,7 +412,11 @@ void context_session_state::set(std::string_view payload) {
         clear();
         return;
     }
+    // payload may be a view into entries_ returned by get().
     assign_session_payload(value_, payload);
+    entries_.clear();
+    entries_parsed_ = false;
+    raw_dirty_ = false;
 }
 
 void context_session_state::set(std::string&& payload) {
@@ -294,10 +426,72 @@ void context_session_state::set(std::string&& payload) {
         return;
     }
     assign_session_payload(value_, std::move(payload));
+    entries_.clear();
+    entries_parsed_ = false;
+    raw_dirty_ = false;
+}
+
+void context_session_state::set_entry(std::string_view key, std::string_view value) {
+    require_mutable();
+    if (key.empty() || !::ruvia::is_valid_utf8(key)) {
+        throw std::invalid_argument("session key must be non-empty valid UTF-8");
+    }
+    if (!::ruvia::is_valid_utf8(value)) {
+        throw std::invalid_argument("session value must be valid UTF-8");
+    }
+    ensure_entries_parsed();
+    if (const auto it = entries_.find(key); it != entries_.end()) {
+        it->second.assign(value);
+    } else {
+        entries_.emplace(std::string(key), std::string(value));
+    }
+    ensure_mutable_write_state();
+    raw_dirty_ = true;
+}
+
+void context_session_state::set_entry(std::string_view key, std::string&& value) {
+    require_mutable();
+    if (key.empty() || !::ruvia::is_valid_utf8(key)) {
+        throw std::invalid_argument("session key must be non-empty valid UTF-8");
+    }
+    if (!::ruvia::is_valid_utf8(value)) {
+        throw std::invalid_argument("session value must be valid UTF-8");
+    }
+    ensure_entries_parsed();
+    if (const auto it = entries_.find(key); it != entries_.end()) {
+        it->second = std::move(value);
+    } else {
+        entries_.emplace(std::string(key), std::move(value));
+    }
+    ensure_mutable_write_state();
+    raw_dirty_ = true;
+}
+
+bool context_session_state::remove_entry(std::string_view key) {
+    require_mutable();
+    if (key.empty() || is_empty()) {
+        return false;
+    }
+    ensure_entries_parsed();
+    const auto it = entries_.find(key);
+    if (it == entries_.end()) {
+        return false;
+    }
+    ensure_mutable_write_state();
+    entries_.erase(it);
+    if (entries_.empty()) {
+        clear();
+    } else {
+        raw_dirty_ = true;
+    }
+    return true;
 }
 
 void context_session_state::clear() {
     require_mutable();
+    entries_.clear();
+    entries_parsed_ = false;
+    raw_dirty_ = false;
     if (std::get_if<clear_state>(&value_) != nullptr) {
         return;
     }
@@ -320,6 +514,7 @@ void context_session_state::regenerate() {
     if (state == nullptr) {
         return;
     }
+    write_serialized_payload();
     auto old_id = std::move(state->id_);
     auto payload = std::move(state->payload_);
     if (payload.empty()) {
@@ -329,75 +524,165 @@ void context_session_state::regenerate() {
     }
 }
 
-std::string_view context_session_state::payload() const& noexcept {
+std::string_view context_session_state::id() const& noexcept {
     if (const auto* state = std::get_if<loaded_state>(&value_)) {
-        return state->payload_;
+        return state->id_;
     }
-    if (const auto* state = std::get_if<persist_new_state>(&value_)) {
-        return state->payload_;
-    }
-    if (const auto* state = std::get_if<rotate_state>(&value_)) {
-        return state->payload_;
+    if (const auto* rotated = std::get_if<rotate_state>(&value_)) {
+        return rotated->old_id_;
     }
     return {};
 }
 
-session_access::binding_guard::binding_guard(context& context_value, context_session_state& state_value) :
-    context_(context_value),
-    before_commit_(require_unbound_session_response_state(context_value), &state_value, &session_access::try_commit_sync, &session_access::commit) {
-    context_.session_state_slot() = &state_value;
+std::optional<std::string_view> context_session_state::get_entry(std::string_view key) const& {
+    if (key.empty() || is_empty()) {
+        return std::nullopt;
+    }
+    ensure_entries_parsed();
+    const auto it = entries_.find(key);
+    if (it == entries_.end()) {
+        return std::nullopt;
+    }
+    return std::string_view(it->second);
 }
 
-session_access::binding_guard::~binding_guard() {
-    context_.session_state_slot() = nullptr;
+std::size_t context_session_state::entry_count() const {
+    if (is_empty()) {
+        return 0;
+    }
+    ensure_entries_parsed();
+    return entries_.size();
 }
+
+bool context_session_state::is_empty() const noexcept {
+    // Even an empty entry map serializes as "{}", not as an empty payload.
+    return !raw_dirty_ && active_raw_payload().empty();
+}
+
+std::string_view context_session_state::payload() const& {
+    write_serialized_payload();
+    return active_raw_payload();
+}
+
+session_access::binding_guard::binding_guard(context& context_value, context_session_state& state_value) :
+    before_commit_(require_unbound_session_response_state(context_value), &state_value, &session_access::try_commit_sync, &session_access::commit),
+    binding_{&state_value.session()},
+    state_guard_(context_value.state().bind(binding_)) {}
 
 bool session_access::try_commit_sync(void* target, context&) {
     return static_cast<context_session_state*>(target)->try_commit_sync();
 }
 
 task<void> session_access::commit(void* target, context& context_value) {
-    return commit(context_value, *static_cast<context_session_state*>(target));
+    return commit(context_value, *static_cast<context_session_state*>(target), commit_target::stream_or_upgrade_head);
 }
 
 }  // namespace ruvia::detail
 
 namespace ruvia {
 
-std::string_view session::payload() const& noexcept {
+std::string_view request_session::id() const& noexcept {
+    return state_->id();
+}
+
+std::optional<std::string_view> request_session::get(std::string_view key) const& {
+    return state_->get_entry(key);
+}
+
+bool request_session::contains(std::string_view key) const {
+    return state_->get_entry(key).has_value();
+}
+
+std::size_t request_session::size() const {
+    return state_->entry_count();
+}
+
+void request_session::set(std::string_view key, std::string_view value) {
+    state_->set_entry(key, value);
+}
+
+void request_session::set_entry_owned(std::string_view key, std::string&& value) {
+    state_->set_entry(key, std::move(value));
+}
+
+bool request_session::remove(std::string_view key) {
+    return state_->remove_entry(key);
+}
+
+std::string_view request_session::payload() const& {
     return state_->payload();
 }
 
-void session::set(std::string_view payload) {
+bool request_session::empty() const noexcept {
+    return state_->is_empty();
+}
+
+void request_session::set_raw_payload(std::string_view payload) {
     state_->set(payload);
 }
 
-void session::set_owned(std::string&& payload) {
+void request_session::set_raw_payload(byte_view payload) {
+    state_->set(as_chars(payload));
+}
+
+void request_session::set_raw_payload_owned(std::string&& payload) {
     state_->set(std::move(payload));
 }
 
-void session::clear() {
+void request_session::clear() {
     state_->clear();
 }
 
-void session::regenerate() {
+void request_session::regenerate() {
     state_->regenerate();
 }
 
-session context::session() & {
-    auto* state = session_state_slot();
-    if (state == nullptr) {
-        throw std::logic_error("session capability is not bound for this request");
+request_session* try_session(context& c) noexcept {
+    const auto* binding = c.state().try_get<detail::session_state_binding>();
+    return binding != nullptr ? binding->session_ : nullptr;
+}
+
+const request_session* try_session(const context& c) noexcept {
+    const auto* binding = c.state().try_get<detail::session_state_binding>();
+    return binding != nullptr ? binding->session_ : nullptr;
+}
+
+request_session* try_session(upgraded_context& c) noexcept {
+    const auto* binding = c.state().try_get<detail::session_state_binding>();
+    return binding != nullptr ? binding->session_ : nullptr;
+}
+
+const request_session* try_session(const upgraded_context& c) noexcept {
+    const auto* binding = c.state().try_get<detail::session_state_binding>();
+    return binding != nullptr ? binding->session_ : nullptr;
+}
+
+request_session& session(context& c) {
+    if (auto* const found = try_session(c)) {
+        return *found;
     }
-    return ruvia::session(*state);
+    throw std::logic_error("session capability is not bound for this request");
 }
 
-detail::context_session_state*& context::session_state_slot() noexcept {
-    return request_storage().session_state_;
+const request_session& session(const context& c) {
+    if (const auto* const found = try_session(c)) {
+        return *found;
+    }
+    throw std::logic_error("session capability is not bound for this request");
 }
 
-detail::context_session_state* context::session_state_slot() const noexcept {
-    return request_storage().session_state_;
+request_session& session(upgraded_context& c) {
+    if (auto* const found = try_session(c)) {
+        return *found;
+    }
+    throw std::logic_error("session capability is not bound for this request");
+}
+
+const request_session& session(const upgraded_context& c) {
+    if (const auto* const found = try_session(c)) {
+        return *found;
+    }
+    throw std::logic_error("session capability is not bound for this request");
 }
 
 namespace {
@@ -411,27 +696,44 @@ void validate_session_ttl(std::chrono::seconds ttl) {
     }
 }
 
+[[nodiscard]] bool is_secure_scheme(http_scheme scheme) {
+    switch (scheme) {
+        case http_scheme::http:
+            return false;
+        case http_scheme::https:
+            return true;
+    }
+    throw std::invalid_argument("invalid HTTP scheme");
+}
+
 constexpr std::size_t signed_session_cookie_size = secure_token_size + 1 + cookie_signature_size;
 
 const session_config& validate_cookie_config(const session_config& source_value) {
     if (!is_valid_http_header_name(source_value.cookie_name_)) {
         throw std::invalid_argument("session cookie name must be a valid HTTP token");
     }
-    if (source_value.secret_.size() > hmac_max_input_size) {
-        throw std::length_error("session secret is too large");
+    if (!source_value.secret_.empty() && (source_value.secret_.size() < min_session_secret_bytes || source_value.secret_.size() > hmac_max_input_size)) {
+        throw std::invalid_argument("session secret must be at least 32 bytes and within HMAC input limit");
     }
     validate_session_ttl(source_value.ttl_);
-    const cookie_options check_attrs{
-        .path_ = source_value.path_,
-        .domain_ = source_value.domain_,
-        .same_site_ = source_value.same_site_,
-        .http_only_ = cookie_attribute_policy::emit,
-        .secure_ = source_value.secure_.value_or(true) ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
-    };
     std::array<char, signed_session_cookie_size> sample_value{};
     sample_value.fill('0');
     const std::string_view sample(sample_value.data(), source_value.secret_.empty() ? secure_token_size : signed_session_cookie_size);
-    (void)set_cookie_plan(source_value.cookie_name_, sample, check_attrs);
+    const auto validate_with_secure = [&](bool secure_flag) {
+        const cookie_options check_attrs{
+            .path_ = source_value.path_,
+            .domain_ = source_value.domain_,
+            .same_site_ = source_value.same_site_,
+            .http_only_ = cookie_attribute_policy::emit,
+            .secure_ = secure_flag ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
+            .partitioned_ = source_value.partitioned_,
+        };
+        (void)set_cookie_plan(source_value.cookie_name_, sample, check_attrs);
+    };
+    validate_with_secure(source_value.secure_.value_or(false));
+    if (!source_value.secure_.has_value()) {
+        validate_with_secure(true);
+    }
     return source_value;
 }
 
@@ -440,6 +742,30 @@ const session_config& validate_cookie_config(const session_config& source_value)
         throw std::invalid_argument("session store factory must not be null");
     }
     return factory();
+}
+
+[[nodiscard]] task<void> run_session_coro(const session_cookie_policy& policy, session_store_resolver resolve_store, context& c, next& next_value) {
+    detail::context_session_state state_value(policy, std::move(resolve_store));
+    const detail::session_access::binding_guard binding(c, state_value);
+    // A repeated session cookie is treated as absent: loading either occurrence
+    // would let an injected cookie fixate or shadow the session.
+    const auto cookie = c.request().unique_cookie(policy.cookie_name());
+    if (cookie.status_ == unique_lookup_status::found) {
+        if (const auto verified_id = policy.verify_cookie_id(cookie.value_)) {
+            state_value.observe_presented_id(*verified_id);
+            auto stored = co_await state_value.store(c).load(std::string(*verified_id), {.stop_token_ = c.stop_token()});
+            if (stored) {
+                state_value.load_recognized(std::move(*stored));
+            }
+        }
+    }
+
+    co_await next_value();
+    // The chain may have rendered a pre-head failure while unwinding next().
+    // Preserve that exact response (including a custom error handler's result).
+    if (!state_value.failure_already_answered(c) && !state_value.try_commit_sync()) {
+        co_await detail::session_access::commit(c, state_value, detail::session_access::commit_target::buffered_response);
+    }
 }
 
 }  // namespace
@@ -451,9 +777,11 @@ session_cookie_policy::session_cookie_policy(const session_config& config) :
     domain_(config.domain_),
     same_site_(config.same_site_),
     secure_(config.secure_),
+    partitioned_(config.partitioned_),
     secret_(config.secret_) {}
 
-std::optional<std::string_view> session_cookie_policy::verify_cookie_id(std::string_view cookie_value) const {
+std::optional<std::string_view> session_cookie_policy::verify_cookie_id(borrowed_text cookie_value_input) const {
+    const std::string_view cookie_value = cookie_value_input.view();
     if (secret_.empty()) {
         return is_valid_id(cookie_value) ? std::optional<std::string_view>(cookie_value) : std::nullopt;
     }
@@ -475,18 +803,20 @@ std::string session_cookie_policy::format_cookie_value(std::string_view session_
     return sign_cookie_value(secret_, cookie_name_, session_id);
 }
 
-cookie_options session_cookie_policy::cookie_attributes(bool connection_secure) const noexcept {
+cookie_options session_cookie_policy::cookie_attributes(http_scheme scheme) const {
+    const bool connection_secure = is_secure_scheme(scheme);
     return cookie_options{
         .path_ = path_,
         .domain_ = domain_,
         .same_site_ = same_site_,
         .http_only_ = cookie_attribute_policy::emit,
         .secure_ = secure_.value_or(connection_secure) ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
+        .partitioned_ = partitioned_,
     };
 }
 
-cookie_options session_cookie_policy::deletion_cookie_attributes(bool connection_secure) const noexcept {
-    auto attrs = cookie_attributes(connection_secure);
+cookie_options session_cookie_policy::deletion_cookie_attributes(http_scheme scheme) const {
+    auto attrs = cookie_attributes(scheme);
     attrs.expires_ = cookie_deletion_expires;
     return attrs;
 }
@@ -509,15 +839,14 @@ bool session_cookie_policy::is_valid_id(std::string_view session_id) noexcept {
     return true;
 }
 
-task<void> detail::session_access::commit(context& context_value, context_session_state& state_value) {
+task<void> detail::session_access::commit(context& context_value, context_session_state& state_value, commit_target target) {
     if (!state_value.begin_commit()) {
         co_return;
     }
     try {
         if (const auto* policy_ptr = state_value.policy()) {
             const auto& policy = *policy_ptr;
-            const auto connection = context_value.connection();
-            const bool secure = connection.scheme() == http_scheme::https;
+            const auto scheme = context_value.connection().scheme();
             const operation_options store_options{.stop_token_ = context_value.stop_token()};
             // Session Cookie 属于明确的跨替换响应策略，只在最终交付/流提交时应用。
             // 存储成功后通过无分配移动发布完整字段，既有 commit guard 保证只持久化一次。
@@ -526,19 +855,28 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
             // Build and validate the cookie for this transport before changing the store.
             // A failed cookie plan (e.g. SameSite=None over plain HTTP) must not revoke the old ID.
             const auto cookie_name = policy.cookie_name();
+            state_value.sync_serialized_payload();
             if (const auto* cleared = state_value.cleared()) {
-                detail::set_session_cookie(staged, cookie_name, "", policy.deletion_cookie_attributes(secure));
+                detail::set_session_cookie(staged, cookie_name, "", policy.deletion_cookie_attributes(scheme));
                 if (cleared->old_id_.has_value()) {
                     (void)(co_await state_value.store(context_value).destroy(*cleared->old_id_, store_options));
                 }
             } else {
                 auto new_id = session_cookie_policy::generate_id();
-                detail::set_session_cookie(staged, cookie_name, policy.format_cookie_value(new_id), policy.cookie_attributes(secure));
+                detail::set_session_cookie(staged, cookie_name, policy.format_cookie_value(new_id), policy.cookie_attributes(scheme));
                 const auto* rotated = state_value.rotate();
                 auto& store = state_value.store(context_value);
                 auto operation = rotated != nullptr ? store.rotate(rotated->old_id_, std::move(new_id), rotated->payload_, policy.ttl(), store_options) : store.save(std::move(new_id), state_value.persist_new()->payload_, policy.ttl(), store_options);
                 if (!(co_await std::move(operation))) {
-                    throw http_error({.status_ = http_status::conflict, .code_ = "session_conflict", .message_ = "session expired or was revoked; retry with a new session"});
+                    const http_protocol_error conflict(http_status::conflict, static_text{"session_conflict"}, "session expired or was revoked; retry with a new session");
+                    if (target == commit_target::stream_or_upgrade_head) {
+                        // The head transaction may proceed only on success. Its
+                        // dispatch boundary renders the error before any bytes go out.
+                        throw conflict;
+                    }
+                    co_await context_value.respond_error(http_error_view{.status_ = conflict.status(), .code_ = conflict.code(), .message_ = std::string_view(conflict.what())});
+                    state_value.finish_commit();
+                    co_return;
                 }
             }
             response.commit_headers(std::move(staged));
@@ -551,31 +889,16 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
     co_return;
 }
 
-task<void> run_session(const session_cookie_policy& policy, function_ref<session_store&(context&)> resolve_store, context& c, next& next_value) {
-    detail::context_session_state state_value(policy, resolve_store);
-    const detail::session_access::binding_guard binding(c, state_value);
-    // A repeated session cookie is treated as absent: loading either occurrence
-    // would let an injected cookie fixate or shadow the session.
-    const auto cookie = c.request().unique_cookie(policy.cookie_name());
-    if (cookie.status_ == unique_lookup_status::found) {
-        if (const auto verified_id = policy.verify_cookie_id(cookie.value_)) {
-            state_value.observe_presented_id(*verified_id);
-            auto stored = co_await state_value.store(c).load(std::string(*verified_id), {.stop_token_ = c.stop_token()});
-            if (stored) {
-                state_value.load_recognized(std::move(*stored));
-            }
-        }
+task<void> run_session(const session_cookie_policy& policy, session_store_resolver resolve_store, context& c, next& next_value) {
+    if (!resolve_store) {
+        throw std::invalid_argument("session store resolver must not be null");
     }
-
-    co_await next_value();
-    if (!state_value.try_commit_sync()) {
-        co_await detail::session_access::commit(c, state_value);
-    }
+    return detail::context_access::operation_scope(c).attach(run_session_coro(policy, std::move(resolve_store), c, next_value));
 }
 
 task<void> run_session(const session_cookie_policy& policy, session_store& store, context& c, next& next_value) {
-    return run_session(policy, function_ref<session_store&(context&)>::from_raw(&store, [](void* raw, context&) noexcept -> session_store& {
-        return *static_cast<session_store*>(raw);
+    return run_session(policy, session_store_resolver([&store](context&) noexcept -> session_store& {
+        return store;
     }),
         c, next_value);
 }
@@ -588,7 +911,7 @@ session_middleware::session_middleware(std::shared_ptr<session_store> store, con
     }
 }
 
-session_middleware::session_middleware(session_store_factory store_factory, const session_config& config) :
+session_middleware::session_middleware(const session_store_factory& store_factory, const session_config& config) :
     session_middleware(invoke_session_store_factory(store_factory), config) {}
 
 task<void> session_middleware::invoke(context& c, next& next_value) {

@@ -76,7 +76,7 @@ public:
     // client preface, reads until the peer SETTINGS (draining events through
     // the handler), then spawns the reader and writer. The previous
     // generation's tasks must have finished.
-    [[nodiscard]] task<http2_client_session_start_result> start(http2_connection_options options, const operation_deadline& timeout);
+    [[nodiscard]] task<http2_client_session_start_result> start(http2_client_options options, const operation_deadline& timeout);
 
     // The live connection of the current generation; check usable() first.
     [[nodiscard]] ::ruvia::http2_connection& connection() noexcept;
@@ -136,9 +136,9 @@ public:
     // a stream that no longer sends (std::logic_error); other exceptions
     // propagate.
     template <typename stop_type>
-    [[nodiscard]] task<http2_client_data_status> send_data(http_stream_id stream_id, std::string_view bytes, http2_end_stream end_stream, std::size_t chunk_bytes, stop_type stop, bool* end_submitted = nullptr) {
+    [[nodiscard]] task<http2_client_data_status> send_data(http_stream_id stream_id, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, stop_type stop, bool* end_submitted = nullptr) {
         const auto generation = generation_;
-        bool end_pending = http2_ends_stream(end_stream);
+        bool end_pending = http_stream_ends(end_stream);
         while (!bytes.empty() || end_pending) {
             if (ended(generation) || stop()) {
                 co_return http2_client_data_status::stopped;

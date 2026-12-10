@@ -35,25 +35,25 @@ struct user;
 struct course;
 struct student;
 
-RUVIA_DB_ENTITY(department, "orm_relations.orm_department", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_ONE_TO_MANY(employees, employee, department))
+RUVIA_DB_ENTITY(department, "orm_relations.orm_department", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_ONE_TO_MANY(employees, employee, department));
 
-RUVIA_DB_ENTITY(employee, "orm_relations.orm_employee", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(department_id, std::int64_t), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_MANY_TO_ONE(department, department, RUVIA_DB_JOIN_COLUMN(department_id, id)))
+RUVIA_DB_ENTITY(employee, "orm_relations.orm_employee", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(department_id, std::int64_t), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_MANY_TO_ONE(department, department, RUVIA_DB_JOIN_COLUMN(department_id, id)));
 
-RUVIA_DB_ENTITY(profile, "orm_relations.orm_profile", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(display_name, std::string), RUVIA_DB_ONE_TO_ONE(user, user, RUVIA_DB_INVERSE(profile)))
+RUVIA_DB_ENTITY(profile, "orm_relations.orm_profile", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(display_name, std::string), RUVIA_DB_ONE_TO_ONE(user, user, RUVIA_DB_INVERSE(profile)));
 
-RUVIA_DB_ENTITY(user, "orm_relations.orm_user", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(profile_id, std::int64_t), RUVIA_DB_COLUMN(login, std::string), RUVIA_DB_ONE_TO_ONE(profile, profile, RUVIA_DB_JOIN_COLUMN(profile_id, id)))
+RUVIA_DB_ENTITY(user, "orm_relations.orm_user", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(profile_id, std::int64_t), RUVIA_DB_COLUMN(login, std::string), RUVIA_DB_ONE_TO_ONE(profile, profile, RUVIA_DB_JOIN_COLUMN(profile_id, id)));
 
 using student_course_table_type = RUVIA_DB_JOIN_TABLE("orm_relations.orm_student_course", RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(student_id, id)), RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(course_id, id)));
 
-RUVIA_DB_ENTITY(course, "orm_relations.orm_course", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(title, std::string), RUVIA_DB_MANY_TO_MANY(students, student, RUVIA_DB_INVERSE(courses)))
+RUVIA_DB_ENTITY(course, "orm_relations.orm_course", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(title, std::string), RUVIA_DB_MANY_TO_MANY(students, student, RUVIA_DB_INVERSE(courses)));
 
-RUVIA_DB_ENTITY(student, "orm_relations.orm_student", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_MANY_TO_MANY(courses, course, student_course_table_type))
+RUVIA_DB_ENTITY(student, "orm_relations.orm_student", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_MANY_TO_MANY(courses, course, student_course_table_type));
 
-RUVIA_DB_ENTITY(student_course, "orm_relations.orm_student_course", RUVIA_DB_COLUMN(student_id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(course_id, std::int64_t, db_column_options{.primary_key_ = true}))
+RUVIA_DB_ENTITY(student_course, "orm_relations.orm_student_course", RUVIA_DB_COLUMN(student_id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(course_id, std::int64_t, db_column_options{.primary_key_ = true}));
 
 auto migrations() {
     db_schema schema({.driver_ = db_driver::postgresql});
-    schema.create_schema("orm_relations", true);
+    schema.create_schema("orm_relations", {.if_not_exists_ = true});
     // Referenced tables must be created before tables carrying foreign keys.
     schema.create_table<department>();
     schema.create_table<profile>();
@@ -66,7 +66,7 @@ auto migrations() {
 }
 
 task<void> query_example(db_client& db) {
-    auto employees = db.db().repository<employee>();
+    auto employees = db.executor().repository<employee>();
     const std::array<borrowed_text, 2> employee_relations{"department", "department.employees"};
     const std::array employee_order{employee::column<"id">().asc()};
     const db_find_options employee_options{
@@ -100,51 +100,63 @@ task<void> run(db_client& db, event_loop_attachment& attachment) {
     std::exception_ptr failure;
     try {
         co_await db.connect();
-        auto departments = db.db().repository<department>();
-        auto employees = db.db().repository<employee>();
-        auto profiles = db.db().repository<profile>();
-        auto users = db.db().repository<user>();
-        auto courses = db.db().repository<course>();
-        auto students = db.db().repository<student>();
+        auto departments = db.executor().repository<department>();
+        auto employees = db.executor().repository<employee>();
+        auto profiles = db.executor().repository<profile>();
+        auto users = db.executor().repository<user>();
+        auto courses = db.executor().repository<course>();
+        auto students = db.executor().repository<student>();
         for (const auto [id, name] : {std::pair{1LL, "North"}, std::pair{2LL, "South"}}) {
             department row;
             row.set<"id">(id);
             row.set<"name">(name);
-            co_await departments.upsert(row);
+            if ((co_await departments.upsert(row, "id")).affected_rows() != 1) {
+                throw std::runtime_error("department upsert did not affect one row");
+            }
         }
         for (const auto [id, department_value, name] : {std::tuple{1LL, 1LL, "Alice"}, std::tuple{2LL, 1LL, "Bob"}, std::tuple{3LL, 2LL, "Carol"}}) {
             employee row;
             row.set<"id">(id);
             row.set<"department_id">(department_value);
             row.set<"name">(name);
-            co_await employees.upsert(row);
+            if ((co_await employees.upsert(row, "id")).affected_rows() != 1) {
+                throw std::runtime_error("employee upsert did not affect one row");
+            }
         }
         profile profile;
         profile.set<"id">(1);
         profile.set<"display_name">("Demo user");
-        co_await profiles.upsert(profile);
+        if ((co_await profiles.upsert(profile, "id")).affected_rows() != 1) {
+            throw std::runtime_error("profile upsert did not affect one row");
+        }
         user user;
         user.set<"id">(1);
         user.set<"profile_id">(1);
         user.set<"login">("demo");
-        co_await users.upsert(user);
+        if ((co_await users.upsert(user, "id")).affected_rows() != 1) {
+            throw std::runtime_error("user upsert did not affect one row");
+        }
         for (const auto [id, title] : {std::pair{1LL, "Hydraulics"}, std::pair{2LL, "Controls"}}) {
             course course;
             course.set<"id">(id);
             course.set<"title">(title);
-            co_await courses.upsert(course);
+            if ((co_await courses.upsert(course, "id")).affected_rows() != 1) {
+                throw std::runtime_error("course upsert did not affect one row");
+            }
             student student;
             student.set<"id">(id);
             student.set<"name">("Learner");
-            co_await students.upsert(student);
+            if ((co_await students.upsert(student, "id")).affected_rows() != 1) {
+                throw std::runtime_error("student upsert did not affect one row");
+            }
         }
-        auto memberships = db.db().repository<student_course>();
+        auto memberships = db.executor().repository<student_course>();
         const std::array<borrowed_text, 2> membership_keys{"student_id", "course_id"};
         for (const auto [student_id, course_id] : {std::pair{1LL, 1LL}, std::pair{1LL, 2LL}, std::pair{2LL, 2LL}}) {
             student_course membership;
             membership.set<"student_id">(student_id);
             membership.set<"course_id">(course_id);
-            co_await memberships.upsert(membership, {.conflict_target_ = membership_keys, .do_nothing_ = true});
+            (void)co_await memberships.upsert(membership, {.conflict_target_ = membership_keys, .do_nothing_ = true});
         }
         co_await query_example(db);
         const std::array<borrowed_text, 1> department_relations{"employees"};

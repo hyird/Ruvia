@@ -65,8 +65,8 @@ struct http_request_admission_input final {
     std::optional<std::chrono::steady_clock::time_point> pinned_arrival_{};
 };
 
-// Effective request-body ceiling. A route may only tighten the deployment limit.
-[[nodiscard]] protocol_byte_limit http_request_body_limit(const route_resolution& resolution, request_body_mode mode, const http_request_admission_policy& policy) noexcept;
+// Effective request-body ceiling for protocol admission. A route may only tighten the deployment limit.
+[[nodiscard]] protocol_byte_limit http_request_body_limit(const route_resolution& resolution, const http_request_admission_policy& policy) noexcept;
 
 // A server-layer rejection decided before any handler ran. It outlives the
 // scope that decided it and crosses the suspension of the error handler that
@@ -86,10 +86,10 @@ public:
     [[nodiscard]] static http_request_rejection rate_limited(rate_limit_decision rejection) noexcept;
 
     // A view of this rejection's own storage.
-    [[nodiscard]] http_error_info error() const& noexcept RUVIA_LIFETIMEBOUND {
-        return http_error_info({.status_ = error_.status(), .code_ = error_.code(), .message_ = std::string_view(error_.what())});
+    [[nodiscard]] http_error_view error() const& noexcept RUVIA_LIFETIMEBOUND {
+        return http_error_view{.status_ = error_.status(), .code_ = error_.code(), .message_ = std::string_view(error_.what())};
     }
-    http_error_info error() const&& = delete;
+    http_error_view error() const&& = delete;
 
     [[nodiscard]] const rate_limit_decision* rate_limit() const& noexcept RUVIA_LIFETIMEBOUND {
         return rate_limit_ ? &*rate_limit_ : nullptr;
@@ -245,7 +245,6 @@ enum class http_request_endpoint : std::uint8_t {
     websocket,
     tunnel,
     response_stream,
-    stream_body,
     buffered,
 };
 

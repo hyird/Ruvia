@@ -169,15 +169,15 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
     static std::binary_semaphore started{0};
     // Error handling runs while the response is prepared; it is handler work,
     // timed by idle_timeout, not by write_timeout.
-    app.on_error([](ruvia::context& c, ruvia::http_error_info error) -> ruvia::task<ruvia::http_response> {
+    app.on_error([](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
         (void)co_await ruvia::sleep_for(c.worker(), handler_pause);
         co_return c.text("refused", {.status_ = error.status()});
     });
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}).listen({
-                                                                                                                             .address_ = "127.0.0.1",
-                                                                                                                             .https_ = endpoint.port(),
-                                                                                                                             .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
-                                                                                                                         })
+    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}).set_listeners({{
+                                                                                                                                    .address_ = "127.0.0.1",
+                                                                                                                                    .https_ = endpoint.port(),
+                                                                                                                                    .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
+                                                                                                                                }})
         .on_start([] {
         started.release();
     });

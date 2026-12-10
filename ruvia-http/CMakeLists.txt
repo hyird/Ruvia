@@ -45,9 +45,6 @@ set(ruvia_http_sources
     src/http_zlib_codec.cpp
     src/http_zstd_codec.cpp
     src/ip_address.cpp
-    src/json_codec.cpp
-    src/model.cpp
-    src/model_value.cpp
     src/proxy_protocol.cpp
     src/url_encoding.cpp
     src/websocket_client_handshake.cpp
@@ -56,6 +53,9 @@ set(ruvia_http_sources
     src/websocket_frame.cpp
     src/websocket_handshake.cpp
 )
+if(RUVIA_ENABLE_HTTP2 OR RUVIA_ENABLE_HTTP3)
+    list(APPEND ruvia_http_sources src/http_binary_request_head.cpp)
+endif()
 if(RUVIA_ENABLE_HTTP2)
     list(APPEND ruvia_http_sources
         src/http2_connection.cpp
@@ -73,7 +73,6 @@ if(RUVIA_ENABLE_HTTP3)
         src/http3_fingerprint.cpp
         src/http3_inbound.cpp
         src/http3_quic_connection.cpp
-        src/http3_request_head.cpp
         src/http3_submit.cpp
     )
 endif()
@@ -160,18 +159,11 @@ set(ruvia_http_headers
     include/ruvia/http_target_origin.h
     include/ruvia/http_transfer_coding.h
     include/ruvia/ip_address.h
-    include/ruvia/json_codec.h
-    include/ruvia/json_value.h
-    include/ruvia/model_form.h
-    include/ruvia/model_json.h
-    include/ruvia/model_schema.h
-    include/ruvia/model_value.h
     include/ruvia/outbound_bytes.h
     include/ruvia/proxy_protocol.h
     include/ruvia/quic_varint.h
     include/ruvia/url_encoding.h
     include/ruvia/utf8.h
-    include/ruvia/validation_issue.h
     include/ruvia/websocket_client_handshake.h
     include/ruvia/websocket_connection.h
     include/ruvia/websocket_frame.h
@@ -189,7 +181,6 @@ if(RUVIA_ENABLE_HTTP3)
         include/ruvia/http3_connection.h
         include/ruvia/http3_observation.h
         include/ruvia/http3_quic_connection.h
-        include/ruvia/http3_request_head.h
     )
 endif()
 ruvia_install_public_headers(http ${ruvia_http_headers})

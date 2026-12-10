@@ -12,7 +12,6 @@
 
 #include "context_access.h"
 #include "context_services.h"
-#include "rate_limit.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
@@ -32,7 +31,7 @@ namespace ruvia {
 
 namespace {
 
-[[nodiscard]] http_error_info normalize_http_error_info(http_error_info error) noexcept {
+[[nodiscard]] http_error_view normalize_http_error_view(http_error_view error) noexcept {
     auto status = error.status();
     if (!status.is_error()) {
         status = http_status::internal_server_error;
@@ -54,14 +53,18 @@ namespace {
     if (message.empty()) {
         message = status_text;
     }
-    return http_error_info({.status_ = status, .code_ = code, .message_ = message, .status_text_ = status_text, .validation_issues_ = error.validation_issues()});
+    return http_error_view{.status_ = status, .code_ = code, .message_ = message, .details_ = error.details(), .status_text_ = status_text, .validation_issues_ = error.validation_issues(), .accepted_codings_ = error.accepted_codings()};
 }
 
-[[nodiscard]] std::string serialize_error_response(http_error_info error) {
+[[nodiscard]] std::string serialize_error_response(http_error_view error) {
     const auto phrase = http_reason_phrase(error.status());
     const auto title = phrase.empty() ? std::string_view("HTTP Error") : phrase;
     const auto issues = error.validation_issues();
+    const auto details = error.details();
     std::size_t reserve_size = 66U + json_string_size_hint(title) + json_string_size_hint(error.message()) + json_string_size_hint(error.code());
+    if (!details.empty()) {
+        reserve_size += 12U + json_string_size_hint(details);
+    }
     for (const auto& issue : issues) {
         reserve_size += 30U + json_string_size_hint(issue.field()) + json_string_size_hint(issue.code()) + json_string_size_hint(issue.message());
     }
@@ -75,6 +78,10 @@ namespace {
     append_json_string(out, error.message());
     out.append(",\"code\":");
     append_json_string(out, error.code());
+    if (!details.empty()) {
+        out.append(",\"details\":");
+        append_json_string(out, details);
+    }
     if (!issues.empty()) {
         out.append(",\"errors\":[");
         for (std::size_t i = 0; i < issues.size(); ++i) {
@@ -96,47 +103,44 @@ namespace {
 }
 
 // `error` is already normalized.
-[[nodiscard]] http_response make_normalized_error_response(http_error_info error) {
+[[nodiscard]] http_response make_normalized_error_response(http_error_view error) {
     http_response response;
     response.status(error.status());
     response.header("Content-Type", "application/problem+json");
+    if (!error.accepted_codings().empty()) {
+        response.header("Accept-Encoding", error.accepted_codings());
+    }
     response.body(serialize_error_response(error));
     return response;
 }
 
 struct classified_error final {
-    // Exception text and validation issues must survive a suspended on_error.
-    std::optional<http_error> owned_error_{};
-    http_error_info static_error_{};
-    std::string_view accepted_codings_{};
-    std::optional<rate_limit_decision> rate_limit_rejection_{};
+    // Exception text must survive a suspended on_error.
+    std::optional<http_error_value> owned_error_{};
+    http_error_view static_error_{};
     bool unexpected_{false};
 
-    [[nodiscard]] http_error_info info() const noexcept {
-        return owned_error_ ? owned_error_->info() : static_error_;
+    [[nodiscard]] http_error_view view() const noexcept {
+        return owned_error_ ? owned_error_->view() : static_error_;
     }
 };
 
 [[nodiscard]] classified_error classify_exception(const std::exception_ptr& exception) {
     if (exception == nullptr) {
-        return {.static_error_ = http_error_info({.message_ = "unhandled exception"})};
+        return {.static_error_ = http_error_view{.message_ = "unhandled exception"}};
     }
     try {
         std::rethrow_exception(exception);
     } catch (const detail::inbound_transport_error&) {
         throw;
     } catch (const detail::unsupported_request_content_coding& error) {
-        return {.static_error_ = http_error_info({.status_ = http_unsupported_content_coding::status(), .code_ = "unsupported_content_coding", .message_ = error.what()}), .accepted_codings_ = error.accepted_codings()};
-    } catch (const detail::rate_limit_rejected& error) {
-        return {.static_error_ = detail::rate_limit_rejection_error(), .rate_limit_rejection_ = error.rejection()};
-    } catch (const http_error& error) {
-        return {.owned_error_ = error};
+        return {.static_error_ = http_error_view{.status_ = http_unsupported_content_coding::status(), .code_ = "unsupported_content_coding", .message_ = error.what(), .accepted_codings_ = error.accepted_codings()}};
     } catch (const http_protocol_error& error) {
-        return {.owned_error_ = http_error({.status_ = error.status(), .code_ = error.code(), .message_ = error.what()})};
+        return {.owned_error_ = http_error_value(error.status(), std::string(error.code()), std::string(error.what()))};
     } catch (const inbound_buffer_limit_error&) {
-        return {.static_error_ = http_error_info({.status_ = http_status::service_unavailable, .code_ = "inbound_buffer_limit", .message_ = "inbound buffer capacity exhausted"})};
+        return {.static_error_ = http_error_view{.status_ = http_status::service_unavailable, .code_ = "inbound_buffer_limit", .message_ = "inbound buffer capacity exhausted"}};
     } catch (const blocking_operation_rejected& error) {
-        return {.owned_error_ = http_error({.status_ = http_status::service_unavailable, .code_ = "blocking_pool_unavailable", .message_ = error.what()})};
+        return {.owned_error_ = http_error_value(http_status::service_unavailable, "blocking_pool_unavailable", std::string(error.what()))};
     } catch (...) {
         // Unexpected exceptions may carry internal details. The caller keeps
         // the original exception for the error handler or failure reporting.
@@ -144,53 +148,17 @@ struct classified_error final {
     }
 }
 
-void apply_exception_response_metadata(http_response& response, const classified_error& error) {
-    if (!error.accepted_codings_.empty()) {
-        response.header("Accept-Encoding", error.accepted_codings_);
-    } else if (error.rate_limit_rejection_) {
-        apply_rate_limit_headers(response, *error.rate_limit_rejection_);
+void apply_error_response_metadata(http_response& response, http_error_view error) {
+    if (!error.accepted_codings().empty() && !response.header("Accept-Encoding")) {
+        response.header("Accept-Encoding", error.accepted_codings());
     }
 }
 
 [[nodiscard]] http_response make_classified_error_response(const classified_error& error) {
-    auto response = detail::make_default_error_response(error.info());
-    apply_exception_response_metadata(response, error);
-    return response;
+    return detail::make_default_error_response(error.view());
 }
 
 }  // namespace
-
-http_error::http_error(http_error_info_options options) :
-    status_(options.status_),
-    payload_(std::make_shared<const payload_type>(payload_type{
-        .status_text_ = std::string(options.status_text_.view()),
-        .code_ = std::string(options.code_.view()),
-        .message_ = std::string(options.message_.view()),
-        .validation_issues_ = std::vector<validation_issue>(options.validation_issues_.begin(), options.validation_issues_.end()),
-    })) {}
-
-http_error::http_error(http_status_code status, std::string_view code, std::string_view message, std::string_view status_text, std::vector<validation_issue>&& issues) :
-    status_(status),
-    payload_(std::make_shared<const payload_type>(payload_type{
-        .status_text_ = std::string(status_text),
-        .code_ = std::string(code),
-        .message_ = std::string(message),
-        .validation_issues_ = std::move(issues),
-    })) {}
-
-const char* http_error::what() const noexcept {
-    if (payload_ != nullptr && !payload_->message_.empty()) {
-        return payload_->message_.c_str();
-    }
-    return "HTTP error";
-}
-
-http_error_info http_error::info() const& noexcept {
-    if (payload_ == nullptr) {
-        return http_error_info({.status_ = status_});
-    }
-    return http_error_info({.status_ = status_, .code_ = payload_->code_, .message_ = payload_->message_, .status_text_ = payload_->status_text_, .validation_issues_ = payload_->validation_issues_});
-}
 
 std::string_view default_error_code(http_status_code status) noexcept {
     switch (status.value()) {
@@ -248,12 +216,12 @@ std::string exception_text(const std::exception_ptr& exception) {
     }
 }
 
-http_response detail::make_default_error_response(http_error_info error) {
-    return make_normalized_error_response(normalize_http_error_info(error));
+http_response detail::make_default_error_response(http_error_view error) {
+    return make_normalized_error_response(normalize_http_error_view(error));
 }
 
 http_response detail::make_route_not_found_response() {
-    return make_default_error_response(http_error_info({.status_ = http_status::not_found, .message_ = "route not found"}));
+    return make_default_error_response(http_error_view{.status_ = http_status::not_found, .message_ = "route not found"});
 }
 
 detail::default_exception_response detail::make_default_exception_response(const std::exception_ptr& exception) {
@@ -261,8 +229,8 @@ detail::default_exception_response detail::make_default_exception_response(const
     return {.response_ = make_classified_error_response(error), .unexpected_ = error.unexpected_};
 }
 
-task<http_response> detail::invoke_error_handler(context& context_value, std::variant<http_error_info, std::exception_ptr> failure, http_error_handler_ref handler) {
-    http_error_info error;
+task<detail::error_handler_outcome> detail::invoke_error_handler_outcome(context& context_value, std::variant<http_error_view, std::exception_ptr> failure, http_error_handler_ref handler) {
+    http_error_view error;
     std::optional<classified_error> initial_exception;
     if (const auto* exception = std::get_if<std::exception_ptr>(&failure)) {
         rethrow_if_inbound_request_cancellation(*exception, context_access::services(context_value));
@@ -271,11 +239,11 @@ task<http_response> detail::invoke_error_handler(context& context_value, std::va
         if (initial_exception->unexpected_ && handler == nullptr) {
             report_unhandled_failure("request handler", *exception);
         }
-        error = initial_exception->info();
+        error = initial_exception->view();
     } else {
-        error = std::get<http_error_info>(failure);
+        error = std::get<http_error_view>(failure);
     }
-    error = normalize_http_error_info(error);
+    error = normalize_http_error_view(error);
 
     http_response response;
     if (handler != nullptr) {
@@ -291,18 +259,21 @@ task<http_response> detail::invoke_error_handler(context& context_value, std::va
             // exception. The fallback carries only the nested error's metadata.
             const auto nested_error = classify_exception(nested);
             if (!nested_error.unexpected_) {
-                co_return make_classified_error_response(nested_error);
+                co_return error_handler_outcome{.response_ = make_classified_error_response(nested_error), .handler_failed_ = true};
             }
             report_unhandled_failure("error handler", nested);
-            co_return make_default_error_response(http_error_info({.code_ = "error_handler_failed", .message_ = "error handler failed"}));
+            co_return error_handler_outcome{.response_ = make_default_error_response(http_error_view{.code_ = "error_handler_failed", .message_ = "error handler failed"}), .handler_failed_ = true};
         }
     } else {
         response = make_normalized_error_response(error);
     }
-    if (initial_exception) {
-        apply_exception_response_metadata(response, *initial_exception);
-    }
-    co_return response;
+    apply_error_response_metadata(response, error);
+    co_return error_handler_outcome{.response_ = std::move(response), .handler_failed_ = false};
+}
+
+task<http_response> detail::invoke_error_handler(context& context_value, std::variant<http_error_view, std::exception_ptr> failure, http_error_handler_ref handler) {
+    auto outcome = co_await invoke_error_handler_outcome(context_value, std::move(failure), handler);
+    co_return std::move(outcome.response_);
 }
 
 }  // namespace ruvia

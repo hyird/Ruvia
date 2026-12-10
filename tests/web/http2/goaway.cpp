@@ -59,7 +59,7 @@ public:
         auto& state = observed();
         state.entered_ = true;
         const auto result = co_await ruvia::sleep_for(context.worker(), 1h, context.stop_token());
-        state.cancelled_ = result == ruvia::sleep_status::stop_requested;
+        state.cancelled_ = result == ruvia::sleep_status::cancelled;
         co_return context.text("held");
     }
     ruvia::task<ruvia::http_response> brief(ruvia::context& context) {
@@ -69,7 +69,7 @@ public:
         co_return context.text(std::string(std::size_t{64} * 1024, 'x'));
     }
     ruvia::task<ruvia::http_response> upload(ruvia::context& context) {
-        const auto body = co_await context.request().body_text();
+        const auto body = co_await context.read_body_text();
         observed().uploaded_bytes_ = body.size();
         ++observed().uploads_;
         co_return context.text("uploaded");
@@ -183,7 +183,7 @@ void check_stop_closes_connection() {
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms});
-    app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
     app_run run(app);
     if (!state.started_.try_acquire_for(3s)) {
         throw std::runtime_error("HTTP/2 app did not start");
@@ -256,7 +256,7 @@ private:
     static ruvia::application& configure(ruvia::application& app, ruvia::server_config config, const asio::ip::tcp::endpoint& endpoint) {
         register_start_hook(app);
         app.workers({.worker_count_ = 1}).server(std::move(config));
-        app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+        app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
         return app;
     }
 

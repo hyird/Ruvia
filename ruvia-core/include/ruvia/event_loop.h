@@ -17,15 +17,19 @@
 #include <variant>
 
 #include "ruvia/blocking_pool_options.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/one_shot.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_runtime.h"
 
 namespace ruvia {
 
 class event_loop;
+class event_loop_runner_guard;
 
 namespace detail {
 
@@ -95,17 +99,28 @@ public:
 
     void abandon() noexcept {
         std::exception_ptr unobserved;
+        one_shot_completion<void> dropped_waiter;
         {
             const std::lock_guard lock(mutex_);
             if (!owner_alive_) {
                 return;
             }
             owner_alive_ = false;
+            dropped_waiter = std::exchange(async_waiter_, {});
             if (complete_ && report_failure_) {
                 unobserved = failure_;
             }
         }
         report(std::move(unobserved));
+    }
+
+    [[nodiscard]] bool attach_async_waiter(one_shot_completion<void> waiter) noexcept {
+        const std::lock_guard lock(mutex_);
+        if (complete_ || !owner_alive_) {
+            return false;
+        }
+        async_waiter_ = std::move(waiter);
+        return true;
     }
 
     void stage_failure(std::exception_ptr failure, bool report_failure = true) noexcept {
@@ -123,6 +138,7 @@ public:
     [[nodiscard]] bool publish_completion() noexcept {
         std::exception_ptr unobserved;
         bool owner_alive;
+        one_shot_completion<void> waiter;
         {
             const std::lock_guard lock(mutex_);
             if (complete_) {
@@ -130,11 +146,15 @@ public:
             }
             complete_ = true;
             owner_alive = owner_alive_;
+            waiter = std::exchange(async_waiter_, {});
             if (!owner_alive && report_failure_) {
                 unobserved = failure_;
             }
         }
         completed_.notify_all();
+        if (waiter.valid()) {
+            (void)waiter.complete();
+        }
         report(std::move(unobserved));
         return owner_alive;
     }
@@ -145,8 +165,12 @@ public:
     }
 
     [[nodiscard]] std::exception_ptr take_failure() {
-        wait();
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
+        if (!complete_) {
+            lock.unlock();
+            wait();
+            lock.lock();
+        }
         if (!owner_alive_) {
             throw std::logic_error("root task result was already consumed");
         }
@@ -156,8 +180,8 @@ public:
 
 private:
     void require_foreign_thread() const {
-        if (worker_.is_current()) {
-            throw std::logic_error("cannot wait for a root task on its event loop");
+        if (worker_.is_current() || worker_ref::current().valid()) {
+            throw std::logic_error("cannot wait for a root task on a worker thread");
         }
     }
 
@@ -173,6 +197,7 @@ private:
     mutable std::mutex mutex_;
     mutable std::condition_variable completed_;
     std::exception_ptr failure_;
+    one_shot_completion<void> async_waiter_;
     bool complete_{false};
     bool owner_alive_{true};
     bool report_failure_{true};
@@ -239,6 +264,47 @@ public:
             } retire{value_};
             return std::move(*value_);
         }
+    }
+
+    template <typename callback_type>
+        requires std::is_void_v<t_type>
+    static void launch_worker_task(worker_ref worker_value, task<void> task_value, callback_type on_complete) {
+        struct runner final : worker_completion_node {
+            runner(worker_ref worker_in, task<void> task_in, callback_type on_complete_in) :
+                worker_(std::move(worker_in)),
+                task_(std::move(task_in)),
+                on_complete_(std::move(on_complete_in)) {}
+
+            static void on_complete(void* raw) noexcept {
+                auto* const self = static_cast<runner*>(raw);
+                self->run_ = &deliver;
+                const worker_ref worker = self->worker_;
+                if (!worker.enqueue_completion(*self)) {
+                    report_unhandled_failure("worker cleanup task", std::make_exception_ptr(std::logic_error("worker context detached during cleanup task")));
+                    std::terminate();
+                }
+            }
+
+            static void deliver(worker_completion_node* node) noexcept {
+                std::unique_ptr<runner> self(static_cast<runner*>(node));
+                self->task_.prepare_direct_completion();
+                auto failure = self->task_.coroutine().promise().take_failure();
+                self->task_.finish_direct_completion();
+                auto callback = std::move(self->on_complete_);
+                self.reset();
+                callback(std::move(failure));
+            }
+
+            worker_ref worker_;
+            task<void> task_;
+            callback_type on_complete_;
+        };
+        auto owned = std::make_unique<runner>(std::move(worker_value), std::move(task_value), std::move(on_complete));
+        auto* const raw = owned.get();
+        raw->task_.prepare_direct_start();
+        raw->task_.set_completion(raw, &runner::on_complete);
+        owned.release();
+        raw->task_.start();
     }
 
 private:
@@ -336,6 +402,13 @@ public:
     // mutex and may re-enter this root_task. The object must remain alive for
     // the entire synchronous call; replacing its owned state during a move is
     // supported.
+    [[nodiscard]] task<t_type> await(const worker_ref& caller, operation_options options = {}) && {
+        return await_impl(std::move(*this), caller, std::move(options));
+    }
+    void await(const worker_ref&, operation_options = {}) & = delete;
+    void await(const worker_ref&, operation_options = {}) const& = delete;
+    void await(const worker_ref&, operation_options = {}) const&& = delete;
+
     [[nodiscard]] t_type take_value() &&
         requires(!std::is_void_v<t_type>)
     {
@@ -353,6 +426,36 @@ public:
 private:
     explicit root_task(std::shared_ptr<detail::root_task_state<t_type>> state_value) noexcept :
         state_(std::move(state_value)) {}
+
+    [[nodiscard]] static task<t_type> await_impl(root_task owner, worker_ref caller, operation_options options) {
+        if (!caller.is_current()) {
+            throw std::logic_error("root task await must run on its caller worker");
+        }
+        if (!owner.valid()) {
+            throw std::logic_error("root task has no state");
+        }
+        if (!owner.ready()) {
+            auto [done_completion, done_receiver] = make_one_shot<void>(caller);
+            if (owner.state_->completion().attach_async_waiter(std::move(done_completion))) {
+                const auto waited = co_await done_receiver.wait(std::move(options));
+                if (!waited.has_value()) {
+                    if (waited.status() == wait_status::timed_out) {
+                        throw std::runtime_error("root task await timed out");
+                    }
+                    if (waited.status() == wait_status::cancelled) {
+                        throw std::runtime_error("root task await was cancelled");
+                    }
+                    throw std::runtime_error("caller worker is stopping while awaiting root task");
+                }
+            }
+        }
+        if constexpr (std::is_void_v<t_type>) {
+            std::move(owner).take_value();
+            co_return;
+        } else {
+            co_return std::move(owner).take_value();
+        }
+    }
 
     t_type take_result() {
         if (!state_) {
@@ -523,12 +626,10 @@ public:
     // resume lane of an operation the worker already admitted.
     // Does not move or copy fn if retirement protection cannot be acquired.
     template <typename fn_type>
-        requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && detail::move_only_function_target<void, fn_type>
+        requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && move_only_function_target<void(), fn_type>
     [[nodiscard]] bool defer_cleanup(fn_type&& fn) const {
-        if constexpr (std::same_as<std::remove_cvref_t<fn_type>, move_only_function<void()>> || std::is_pointer_v<std::remove_reference_t<fn_type>>) {
-            if (fn == nullptr) {
-                throw std::invalid_argument("event loop cleanup must be callable");
-            }
+        if (detail::is_null_callable(fn)) {
+            throw std::invalid_argument("event loop cleanup must be callable");
         }
         const event_loop snapshot = *this;
         return snapshot.defer_cleanup_task([&fn] {
@@ -576,7 +677,7 @@ public:
     // Cancelling an unstarted callback moves and destroys its target outside
     // the listener lock; those operations may request loop stop.
     template <typename fn_type>
-        requires std::invocable<fn_type&> && std::same_as<std::invoke_result_t<fn_type&>, task<void>> && std::move_constructible<std::decay_t<fn_type>>
+        requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && std::move_constructible<std::decay_t<fn_type>> && std::invocable<std::decay_t<fn_type>&> && std::same_as<std::invoke_result_t<std::decay_t<fn_type>&>, task<void>>
     [[nodiscard]] event_loop_stop_registration on_stop(fn_type&& fn) const {
         const event_loop snapshot = *this;
         return snapshot.register_stop_callback(move_only_function<task<void>()>(std::forward<fn_type>(fn)));
@@ -591,12 +692,14 @@ private:
     friend struct detail::event_loop_access;
     friend class event_loop_pool;
     friend class event_loop_attachment;
+    friend class event_loop_runner_guard;
     friend class worker_runtime;
 };
 
 struct event_loop_pool_options final {
     std::size_t loop_count_{0};
     std::size_t queue_capacity_{1024};
+    worker_io_policy io_policy_{worker_io_policy::single_owner};
     // Pool shared by every loop for run_blocking() and client host lookups.
     // Options make this pool own one; a pointer borrows a caller-owned pool
     // that must outlive this pool; nullptr leaves the loops without one.

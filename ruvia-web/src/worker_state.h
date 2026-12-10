@@ -18,7 +18,8 @@ namespace ruvia::detail {
 // allocation-free binary search.
 class worker_state_registry final {
 public:
-    explicit worker_state_registry(std::span<const worker_state_definition> definitions) {
+    explicit worker_state_registry(std::span<const worker_state_definition> definitions, const worker_state_registry* parent = nullptr) :
+        parent_(parent) {
         entries_.reserve(definitions.size());
         type_index_.reserve(definitions.size());
         try {
@@ -43,12 +44,22 @@ public:
         destroy_entries();
     }
 
+    void set_parent(const worker_state_registry* parent) noexcept {
+        parent_ = parent;
+    }
+
+    [[nodiscard]] const worker_state_registry* parent() const noexcept {
+        return parent_;
+    }
+
     [[nodiscard]] void* instance(const void* type_key) const noexcept {
-        const auto match = std::ranges::lower_bound(type_index_, type_key, std::less<const void*>{}, &type_index_entry_type::type_key_);
-        if (match == type_index_.end() || match->type_key_ != type_key) {
-            return nullptr;
+        for (const auto* current = this; current != nullptr; current = current->parent_) {
+            const auto match = std::ranges::lower_bound(current->type_index_, type_key, std::less<const void*>{}, &type_index_entry_type::type_key_);
+            if (match != current->type_index_.end() && match->type_key_ == type_key) {
+                return match->instance_;
+            }
         }
-        return match->instance_;
+        return nullptr;
     }
 
 private:
@@ -69,6 +80,7 @@ private:
 
     std::vector<instance_owner> entries_;
     std::vector<type_index_entry_type> type_index_;
+    const worker_state_registry* parent_{nullptr};
 };
 
 }  // namespace ruvia::detail

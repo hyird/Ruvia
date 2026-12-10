@@ -60,9 +60,9 @@ void http2_engine::apply_response_priority(http2_stream_state& stream, const htt
     check_nghttp2(nghttp2_session_change_extpri_stream_priority(session_.get(), static_cast<std::int32_t>(stream.id()), &priority, 0));
 }
 
-void http2_engine::submit_header_frames(http2_stream_state& stream, http2_end_stream end_stream) {
+void http2_engine::submit_header_frames(http2_stream_state& stream, http_stream_end end_stream) {
     const auto fields = fields_.nv();
-    check_nghttp2(nghttp2_submit_headers(session_.get(), static_cast<std::uint8_t>(http2_ends_stream(end_stream) ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE), static_cast<std::int32_t>(stream.id()), nullptr, fields.data(), fields.size(), nullptr));
+    check_nghttp2(nghttp2_submit_headers(session_.get(), static_cast<std::uint8_t>(http_stream_ends(end_stream) ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE), static_cast<std::int32_t>(stream.id()), nullptr, fields.data(), fields.size(), nullptr));
     fields_.release();
     if (stream.push_reservation() == http2_push_reservation::local && stream.hold_peer_concurrency_slot()) {
         ++active_local_request_streams_;
@@ -70,7 +70,7 @@ void http2_engine::submit_header_frames(http2_stream_state& stream, http2_end_st
     stream.activate_push();
 }
 
-void http2_engine::send_data(std::uint32_t stream_id, std::string_view bytes, http2_end_stream end_stream) {
+void http2_engine::send_data(std::uint32_t stream_id, std::string_view bytes, http_stream_end end_stream) {
     // The caller clamped `bytes` to both send windows, so nghttp2 sends all of
     // it while this call drains the session: every accepted byte is copied into
     // the output buffer before the drain returns, and the borrow ends on every
@@ -85,7 +85,7 @@ void http2_engine::send_data(std::uint32_t stream_id, std::string_view bytes, ht
     nghttp2_data_provider2 provider{};
     provider.source.ptr = &outbound_data_;
     provider.read_callback = &http2_engine::read_outbound_data;
-    check_nghttp2(nghttp2_submit_data2(session_.get(), static_cast<std::uint8_t>(http2_ends_stream(end_stream) ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE), static_cast<std::int32_t>(stream_id), &provider));
+    check_nghttp2(nghttp2_submit_data2(session_.get(), static_cast<std::uint8_t>(http_stream_ends(end_stream) ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE), static_cast<std::int32_t>(stream_id), &provider));
     flush_session();
     if (!outbound_data_.finished_) {
         // nghttp2 deferred or dropped part of this source; the session cannot continue.
@@ -96,12 +96,12 @@ void http2_engine::send_data(std::uint32_t stream_id, std::string_view bytes, ht
 }
 
 void http2_engine::commit_connect_response_head(http2_stream_state& stream, bool terminal_remote_half) {
-    submit_header_frames(stream, http2_end_stream::keep_open);
+    submit_header_frames(stream, http_stream_end::keep_open);
     (void)stream.accept_connect();
     stream.begin_local_content_unbounded();
     (void)stream.open_local_connect_tunnel();
     if (terminal_remote_half) {
-        publish_event(http2_queued_event(http2_tunnel_end_event(stream.id())));
+        publish_event(http2_queued_event(http_stream_event_access::make<http_stream_tunnel_end_event>(stream.id())));
     }
     flush_session();
 }
@@ -123,7 +123,7 @@ std::optional<http_response_head_error> http2_engine::response_head_admission_er
     return std::nullopt;
 }
 
-bool http2_engine::commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_framed_response_head_plan& head_plan, http2_end_stream end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date) {
+bool http2_engine::commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_framed_response_head_plan& head_plan, http_stream_end end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date) {
     if (!append_http_binary_response_fields(fields_, response, head_plan, max_http_header_bytes, generated_date)) {
         return false;
     }
@@ -136,7 +136,7 @@ bool http2_engine::commit_final_response_head(http2_stream_state& stream, const 
     } else {
         stream.begin_local_content_unbounded();
     }
-    if (http2_ends_stream(end_stream)) {
+    if (http_stream_ends(end_stream)) {
         (void)stream.commit_local_head_end_stream();
     } else {
         (void)stream.begin_local_response_content();
@@ -160,7 +160,7 @@ tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_
     if (!head_plan_result) {
         return tl::unexpected(head_plan_result.error());
     }
-    const auto end_stream = write_plan.send_body() ? http2_end_stream::keep_open : http2_end_stream::end_stream;
+    const auto end_stream = write_plan.send_body() ? http_stream_end::keep_open : http_stream_end::end_stream;
     if (!commit_final_response_head(*stream, response, *head_plan_result, end_stream, write_plan.content_length(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
@@ -177,7 +177,7 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_e
         return tl::unexpected(prepared.error());
     }
     const auto& commit_plan = prepared->head_.commit_plan();
-    const auto end_stream = commit_plan.head_disposition() == http_response_stream_head_disposition::message_ended ? http2_end_stream::end_stream : http2_end_stream::keep_open;
+    const auto end_stream = commit_plan.head_disposition() == http_response_stream_head_disposition::message_ended ? http_stream_end::end_stream : http_stream_end::keep_open;
     if (!commit_final_response_head(*stream, prepared->head_.response(), prepared->fields_, end_stream, prepared->fields_.streaming_content_length(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
@@ -199,12 +199,12 @@ http_submit_status http2_engine::submit_interim_response_head(std::uint32_t stre
     if (!append_http_binary_interim_response_fields(fields_, response, max_http_header_bytes)) {
         return http_submit_status::invalid_message;
     }
-    submit_header_frames(*stream, http2_end_stream::keep_open);
+    submit_header_frames(*stream, http_stream_end::keep_open);
     flush_session();
     return http_submit_status::accepted;
 }
 
-http_data_submit_result http2_engine::submit_data(std::uint32_t stream_id, std::string_view chunk, http2_end_stream end_stream, std::size_t max_payload_bytes) {
+http_data_submit_result http2_engine::submit_data(std::uint32_t stream_id, std::string_view chunk, http_stream_end end_stream, std::size_t max_payload_bytes) {
     auto* stream = find_outbound_stream(stream_id);
     if (stream == nullptr) {
         return {0, http_data_submit_status::closed};
@@ -223,7 +223,7 @@ http_data_submit_result http2_engine::submit_data(std::uint32_t stream_id, std::
     }
     // Check the whole offered input before consuming a prefix. A terminal input
     // that cannot satisfy Content-Length must never partially reach the wire.
-    switch (stream->local_content().check_accept(chunk.size(), http2_ends_stream(end_stream))) {
+    switch (stream->local_content().check_accept(chunk.size(), http_stream_ends(end_stream))) {
         case http_local_content_check::accepted:
             break;
         case http_local_content_check::not_started:
@@ -237,10 +237,10 @@ http_data_submit_result http2_engine::submit_data(std::uint32_t stream_id, std::
     const std::size_t available = window.has_value() ? window->available_ : 0;
     const auto consumed = (std::min)({chunk.size(), max_payload_bytes, available});
     const bool complete = consumed == chunk.size();
-    const auto terminal = complete ? end_stream : http2_end_stream::keep_open;
+    const auto terminal = complete ? end_stream : http_stream_end::keep_open;
     // An END_STREAM without payload is still a DATA frame, which nghttp2 sends
     // only with positive connection and stream windows.
-    const bool empty_terminal = chunk.empty() && http2_ends_stream(terminal);
+    const bool empty_terminal = chunk.empty() && http_stream_ends(terminal);
     if (empty_terminal && !can_send_empty_end_stream(stream_id)) {
         return {0, http_data_submit_status::backpressured};
     }
@@ -248,7 +248,7 @@ http_data_submit_result http2_engine::submit_data(std::uint32_t stream_id, std::
         // Commit before nghttp2 sends the frame: an END_STREAM that completes the
         // stream closes it during the same drain.
         stream->commit_local_content(consumed);
-        if (http2_ends_stream(terminal)) {
+        if (http_stream_ends(terminal)) {
             (void)stream->commit_local_end_stream();
             release_local_request_stream_if_closed(*stream);
         }
@@ -374,11 +374,11 @@ void http2_engine::end_local_stream(http2_stream_state& stream, bool empty_data)
         // stream closes it during the same drain.
         (void)stream.commit_local_end_stream();
         release_local_request_stream_if_closed(stream);
-        send_data(stream_id, {}, http2_end_stream::end_stream);
+        send_data(stream_id, {}, http_stream_end::end_stream);
         retire_stream_if_complete(streams_.find(stream_id));
         return;
     }
-    submit_header_frames(stream, http2_end_stream::end_stream);
+    submit_header_frames(stream, http_stream_end::end_stream);
     (void)stream.commit_local_end_stream();
     release_local_request_stream_if_closed(stream);
     flush_session();
@@ -481,7 +481,7 @@ http_submit_status http2_engine::submit_alternative_service_advertisement(std::u
 }
 
 template <typename prepare_type>
-tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_local_request_head(http2_end_stream end_stream, const prepare_type& prepare) {
+tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_local_request_head(http_stream_end end_stream, const prepare_type& prepare) {
     if (active_local_request_streams_ >= local_settings_.max_concurrent_streams_) {
         return tl::unexpected(http_submit_status::local_stream_capacity_reached);
     }
@@ -495,7 +495,7 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_local_reque
     try {
         prepare(*stream);
         const auto fields = fields_.nv();
-        submitted = nghttp2_submit_headers(session_.get(), static_cast<std::uint8_t>(http2_ends_stream(end_stream) ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE), -1, nullptr, fields.data(), fields.size(), nullptr);
+        submitted = nghttp2_submit_headers(session_.get(), static_cast<std::uint8_t>(http_stream_ends(end_stream) ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE), -1, nullptr, fields.data(), fields.size(), nullptr);
         check_nghttp2(submitted);
     } catch (...) {
         fields_.clear();
@@ -539,20 +539,19 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_request_hea
 
 tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_regular_request_head(const http_request_head_view& request) {
     const auto method = request.method_.view();
-    const auto scheme = request.scheme_.view();
+    const auto known_method = classify_http_method(method);
     const auto authority = request.authority_.has_value() ? std::optional<std::string_view>(request.authority_->view()) : std::nullopt;
     const http_binary_request_content content(request.content_);
-    const auto end_stream = content.ends_with_head() ? http2_end_stream::end_stream : http2_end_stream::keep_open;
+    const auto end_stream = content.ends_with_head() ? http_stream_end::end_stream : http_stream_end::keep_open;
     std::array<char, max_decimal_size> length_buffer;
     const auto content_length_value = content.content_length_field(method, length_buffer);
     // Validate the entire semantic head and decoded-size budget before touching
     // the session, stream metadata, or lifecycle state.
-    if (!http_binary_is_valid_outbound_regular_request_head(request, classify_http_method(method), authority, content.indication(), content_length_value, max_http_header_bytes, request_target_policy_)) {
+    if (!http_binary_is_valid_outbound_regular_request_head(request, known_method, authority, content.indication(), content_length_value, max_http_header_bytes, request_target_policy_)) {
         return tl::unexpected(http_submit_status::invalid_message);
     }
     return submit_local_request_head(end_stream, [&](http2_stream_state& stream) {
-        stream.assign_request_method(method);
-        stream.assign_request_scheme(scheme);
+        stream.set_request_known_method(known_method);
         fields_.prepare_regular_request(request, authority, content_length_value);
         if (const auto length = content.declared_length()) {
             stream.begin_local_content_known_length(*length);
@@ -561,7 +560,7 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_regular_req
         } else {
             stream.begin_local_content_unbounded();
         }
-        if (http2_ends_stream(end_stream)) {
+        if (http_stream_ends(end_stream)) {
             (void)stream.commit_local_head_end_stream();
         } else {
             (void)stream.begin_local_request_content();
@@ -575,9 +574,9 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_connect_req
         return tl::unexpected(http_submit_status::invalid_message);
     }
 
-    return submit_local_request_head(http2_end_stream::keep_open, [&](http2_stream_state& stream) {
+    return submit_local_request_head(http_stream_end::keep_open, [&](http2_stream_state& stream) {
         (void)stream.begin_standard_connect();
-        stream.assign_request_method("CONNECT");
+        stream.set_request_known_method(http_known_method::connect);
         stream.begin_local_content_forbidden();
         (void)stream.begin_local_connect_request();
         fields_.prepare_connect_request(authority, headers);
@@ -594,18 +593,17 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_extended_co
         return tl::unexpected(http_submit_status::invalid_message);
     }
 
-    return submit_local_request_head(http2_end_stream::keep_open, [&](http2_stream_state& stream) {
+    return submit_local_request_head(http_stream_end::keep_open, [&](http2_stream_state& stream) {
         (void)stream.begin_extended_connect();
-        stream.assign_request_method("CONNECT");
-        stream.assign_request_scheme(request.scheme_);
-        stream.set_protocol(*encoded_protocol);
+        stream.set_request_known_method(http_known_method::connect);
+        stream.set_websocket_requested(*encoded_protocol == "websocket");
         stream.begin_local_content_forbidden();
         (void)stream.begin_local_connect_request();
         fields_.prepare_extended_connect_request(request, authority, *encoded_protocol);
     });
 }
 
-tl::expected<http2_request_head_event, http2_push_submit_error> http2_engine::submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request) {
+tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_engine::submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request) {
     const auto* parent_value = streams_.find(associated_stream_id);
     const auto promised_id = static_cast<std::uint32_t>(nghttp2_session_get_next_stream_id(session_.get()));
     if (role_ != http_connection_role::server || !peer_settings_.has_value() || local_connection_state_.open() == nullptr || peer_goaway_ || !parent_value || parent_value->is_aborted() || (associated_stream_id & 1U) == 0 || !http2_remote_final_head_decoded(*parent_value) || parent_value->tunnel().not_connect() == nullptr || parent_value->local_send().end_stream_committed() || promised_id > http2_max_stream_id) {
@@ -625,44 +623,13 @@ tl::expected<http2_request_head_event, http2_push_submit_error> http2_engine::su
     if (stream == nullptr) {
         return tl::unexpected(http2_push_submit_error::stream_limit);
     }
-    std::optional<http2_request_head_event> head_event;
+    std::optional<http_stream_request_head_event> head_event;
     try {
-        stream->assign_request_method(request.method_);
-        stream->assign_request_scheme(request.scheme_);
-        stream->assign_request_authority(authority);
-        stream->assign_request_path(request.target_);
-        stream->mark_scheme(http_uri_scheme_default_port(request.scheme_));
-        stream->mark_authority();
-        stream->mark_path();
-        std::array<char, 64> lower_name_stack;
-        std::string lower_name_scratch;
-        for (std::size_t i = 0; i < request.headers_.size(); ++i) {
-            const auto& header = request.headers_[i];
-            const auto kind = classify_http_field(header.name());
-            if (kind == http_field_kind::host) {
-                stream->mark_host(stream->remote_header_count());
-            }
-            if (kind == http_field_kind::cookie) {
-                if (!stream->append_request_cookie_crumb(header.value())) {
-                    throw std::length_error("HTTP/2 push request cookie is too large");
-                }
-            } else {
-                const auto lower_name = http_lower_header_name(header.name(), [&](std::size_t size) {
-                    if (size <= lower_name_stack.size()) {
-                        return lower_name_stack.data();
-                    }
-                    lower_name_scratch.resize(size);
-                    return lower_name_scratch.data();
-                });
-                if (!stream->append_remote_header(lower_name, header.value(), kind)) {
-                    throw std::length_error("HTTP/2 push request has too many fields");
-                }
-            }
-        }
+        stream->set_request_known_method(known_method);
         (void)stream->record_remote_head_end_stream();
         (void)stream->finalize_remote_content_head();
         stream->reserve_push(http2_push_reservation::local);
-        head_event.emplace(http2_request_head_event::from_stream(*stream, http2_server_request_snapshot{}));
+        head_event.emplace(http_stream_request_head_access::build_outbound_push(promised_id, request, authority));
         fields_.prepare_regular_request(request, authority, {});
         const auto fields = fields_.nv();
         const auto submitted = nghttp2_submit_push_promise(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(associated_stream_id), fields.data(), fields.size(), nullptr);

@@ -28,7 +28,7 @@ class http_response;
 class http_response_headers;
 
 namespace detail {
-struct http_received_header_access;
+struct http_field_block_access;
 
 [[nodiscard]] inline bool has_invalid_http_field_value_word(std::uint64_t bytes_value) noexcept {
     constexpr std::uint64_t ones = 0x0101010101010101ULL;
@@ -658,7 +658,6 @@ public:
 private:
     friend class websocket_client_negotiation;
     friend class http_cors_policy;
-    friend struct detail::http_received_header_access;
 
     constexpr http_header() noexcept = default;
 
@@ -727,13 +726,9 @@ class http_header_view final {
 public:
     constexpr http_header_view() noexcept = default;
 
-    constexpr http_header_view(std::string_view name, std::string_view value) noexcept :
-        name_(name),
-        value_(value) {}
-
-    template <typename name_type, typename value_type>
-        requires(detail::http_temporary_owning_char_string<name_type> || detail::http_temporary_owning_char_string<value_type>)
-    http_header_view(name_type&& name, value_type&& value) = delete;
+    constexpr http_header_view(borrowed_text name, borrowed_text value) noexcept :
+        name_(name.view()),
+        value_(value.view()) {}
 
     [[nodiscard]] constexpr std::string_view name() const noexcept {
         return name_;
@@ -776,6 +771,217 @@ concept http_header_field_range = std::ranges::forward_range<const std::remove_c
 };
 
 using http_unique_field_lookup = unique_lookup<std::string_view>;
+
+// Contiguous single-arena owner for decoded HTTP field lines (response heads,
+// trailers, and push promises). Avoids per-field string heap allocations while
+// exposing value-returning http_header_view iteration and lookups.
+class http_field_block final {
+public:
+    struct entry final {
+        std::size_t name_offset_{0};
+        std::size_t name_length_{0};
+        std::size_t value_offset_{0};
+        std::size_t value_length_{0};
+    };
+
+    using value_type = http_header_view;
+    using size_type = std::size_t;
+    using difference_type = std::ptrdiff_t;
+
+    class const_iterator final {
+    public:
+        using iterator_concept = std::random_access_iterator_tag;
+        using iterator_category = std::input_iterator_tag;
+        using value_type = http_header_view;
+        using difference_type = std::ptrdiff_t;
+
+        struct arrow_proxy final {
+            http_header_view value_;
+
+            [[nodiscard]] constexpr const http_header_view* operator->() const noexcept {
+                return &value_;
+            }
+        };
+
+        constexpr const_iterator() noexcept = default;
+
+        [[nodiscard]] http_header_view operator*() const noexcept;
+        [[nodiscard]] arrow_proxy operator->() const noexcept {
+            return {**this};
+        }
+        [[nodiscard]] http_header_view operator[](difference_type offset) const noexcept;
+
+        constexpr const_iterator& operator++() noexcept {
+            ++index_;
+            return *this;
+        }
+        constexpr const_iterator operator++(int) noexcept {
+            auto copy = *this;
+            ++index_;
+            return copy;
+        }
+        constexpr const_iterator& operator--() noexcept {
+            --index_;
+            return *this;
+        }
+        constexpr const_iterator operator--(int) noexcept {
+            auto copy = *this;
+            --index_;
+            return copy;
+        }
+        constexpr const_iterator& operator+=(difference_type offset) noexcept {
+            index_ = static_cast<std::size_t>(static_cast<difference_type>(index_) + offset);
+            return *this;
+        }
+        constexpr const_iterator& operator-=(difference_type offset) noexcept {
+            index_ = static_cast<std::size_t>(static_cast<difference_type>(index_) - offset);
+            return *this;
+        }
+        [[nodiscard]] friend constexpr const_iterator operator+(const_iterator cursor, difference_type offset) noexcept {
+            cursor += offset;
+            return cursor;
+        }
+        [[nodiscard]] friend constexpr const_iterator operator+(difference_type offset, const_iterator cursor) noexcept {
+            cursor += offset;
+            return cursor;
+        }
+        [[nodiscard]] friend constexpr const_iterator operator-(const_iterator cursor, difference_type offset) noexcept {
+            cursor -= offset;
+            return cursor;
+        }
+        [[nodiscard]] friend constexpr difference_type operator-(const const_iterator& left, const const_iterator& right) noexcept {
+            return static_cast<difference_type>(left.index_) - static_cast<difference_type>(right.index_);
+        }
+        [[nodiscard]] constexpr bool operator==(const const_iterator&) const noexcept = default;
+        [[nodiscard]] constexpr auto operator<=>(const const_iterator&) const noexcept = default;
+
+    private:
+        friend class http_field_block;
+        constexpr const_iterator(const http_field_block* owner, std::size_t index) noexcept :
+            owner_(owner),
+            index_(index) {}
+
+        const http_field_block* owner_{nullptr};
+        std::size_t index_{0};
+    };
+
+    http_field_block() noexcept = default;
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        return entries_.size();
+    }
+    [[nodiscard]] bool empty() const noexcept {
+        return entries_.empty();
+    }
+    [[nodiscard]] std::size_t storage_bytes() const noexcept {
+        return storage_.size();
+    }
+    [[nodiscard]] std::size_t heap_bytes() const noexcept {
+        static const auto inline_capacity = std::string{}.capacity();
+        const auto bytes = storage_.capacity() > inline_capacity ? storage_.capacity() : 0;
+        const auto entries = entries_.capacity() * sizeof(entry);
+        return bytes > (std::numeric_limits<std::size_t>::max)() - entries ? (std::numeric_limits<std::size_t>::max)() : bytes + entries;
+    }
+    // Compact both the field directory and its byte store without reallocating.
+    template <typename predicate>
+        requires std::is_nothrow_invocable_r_v<bool, predicate&, http_header_view>
+    void erase_if(predicate remove) noexcept {
+        std::size_t kept = 0, bytes = 0;
+        for (std::size_t i = 0; i < size(); ++i) {
+            if (remove((*this)[i])) {
+                continue;
+            }
+            auto item = entries_[i];
+            const auto length = item.name_length_ + item.value_length_;
+            if (bytes != item.name_offset_) {
+                std::memmove(storage_.data() + bytes, storage_.data() + item.name_offset_, length);
+            }
+            item.name_offset_ = bytes;
+            item.value_offset_ = bytes + item.name_length_;
+            entries_[kept++] = item;
+            bytes += length;
+        }
+        entries_.resize(kept);
+        storage_.resize(bytes);
+    }
+    [[nodiscard]] std::string_view storage_view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return storage_;
+    }
+    std::string_view storage_view() const&& = delete;
+
+    [[nodiscard]] http_header_view operator[](std::size_t index) const& noexcept RUVIA_LIFETIMEBOUND {
+        const auto& item = entries_[index];
+        return {
+            std::string_view(storage_.data() + item.name_offset_, item.name_length_),
+            std::string_view(storage_.data() + item.value_offset_, item.value_length_),
+        };
+    }
+    http_header_view operator[](std::size_t) const&& = delete;
+
+    [[nodiscard]] http_header_view front() const& noexcept RUVIA_LIFETIMEBOUND {
+        return (*this)[0];
+    }
+    http_header_view front() const&& = delete;
+
+    [[nodiscard]] http_header_view back() const& noexcept RUVIA_LIFETIMEBOUND {
+        return (*this)[entries_.size() - 1];
+    }
+    http_header_view back() const&& = delete;
+
+    [[nodiscard]] const_iterator begin() const& noexcept RUVIA_LIFETIMEBOUND {
+        return {this, 0};
+    }
+    const_iterator begin() const&& = delete;
+
+    [[nodiscard]] const_iterator end() const& noexcept RUVIA_LIFETIMEBOUND {
+        return {this, entries_.size()};
+    }
+    const_iterator end() const&& = delete;
+
+    [[nodiscard]] const_iterator cbegin() const& noexcept RUVIA_LIFETIMEBOUND {
+        return begin();
+    }
+    const_iterator cbegin() const&& = delete;
+
+    [[nodiscard]] const_iterator cend() const& noexcept RUVIA_LIFETIMEBOUND {
+        return end();
+    }
+    const_iterator cend() const&& = delete;
+
+    [[nodiscard]] std::optional<std::string_view> find(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
+    std::optional<std::string_view> find(std::string_view) const&& = delete;
+    [[nodiscard]] http_unique_field_lookup find_unique(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
+    http_unique_field_lookup find_unique(std::string_view) const&& = delete;
+
+    void reserve(std::size_t entry_count);
+    void reserve(std::size_t entry_count, std::size_t storage_bytes_capacity);
+    void clear() noexcept {
+        entries_.clear();
+        storage_.clear();
+    }
+
+    void append(std::string_view name, std::string_view value);
+    void append(http_header_view field) {
+        append(field.name(), field.value());
+    }
+    void append_lowercase(std::string_view name, std::string_view value);
+    friend bool operator==(const http_field_block& left, const http_field_block& right) noexcept;
+
+private:
+    friend struct detail::http_field_block_access;
+    void append_field(std::string_view name, std::string_view value, bool lowercase_name);
+
+    std::string storage_;
+    std::vector<entry> entries_;
+};
+
+inline http_header_view http_field_block::const_iterator::operator*() const noexcept {
+    return (*owner_)[index_];
+}
+
+inline http_header_view http_field_block::const_iterator::operator[](difference_type offset) const noexcept {
+    return (*owner_)[static_cast<std::size_t>(static_cast<difference_type>(index_) + offset)];
+}
 
 class http_header_range_view;
 
@@ -963,8 +1169,6 @@ private:
     void (*next_cursor_)(std::byte*) noexcept {nullptr};
 };
 
-namespace detail {
-
 template <typename source_type>
 concept http_borrowed_header_source = http_header_field_source<source_type> &&
     (std::is_lvalue_reference_v<source_type&&> ||
@@ -973,6 +1177,8 @@ concept http_borrowed_header_source = http_header_field_source<source_type> &&
             { std::forward<source_type>(source).headers() } -> http_header_field_range;
             requires std::ranges::borrowed_range<decltype(std::forward<source_type>(source).headers())>;
         }));
+
+namespace detail {
 
 template <http_borrowed_header_source source_type>
 [[nodiscard]] constexpr decltype(auto) http_lookup_header_lines(source_type&& source) noexcept {
@@ -991,7 +1197,7 @@ template <http_borrowed_header_source source_type>
 // Case-insensitive field-name match over any header field source; stops at
 // the second occurrence. The found value borrows the source's field storage.
 // Only lvalue owners and borrowed views (including temporary spans) may escape.
-template <detail::http_borrowed_header_source source_type>
+template <http_borrowed_header_source source_type>
 [[nodiscard]] constexpr http_unique_field_lookup find_unique_http_header(source_type&& fields, std::string_view name) noexcept {
     const auto& lines = detail::http_lookup_header_lines(std::forward<source_type>(fields));
     http_unique_field_lookup result;
@@ -1008,7 +1214,7 @@ template <detail::http_borrowed_header_source source_type>
 
 // Singular convenience accessors over received fields select the first
 // matching field line (see doc/ruvia-http.md#api-http-header-h) without copying its value.
-template <detail::http_borrowed_header_source source_type>
+template <http_borrowed_header_source source_type>
 [[nodiscard]] constexpr std::optional<std::string_view> find_first_http_header(source_type&& fields, std::string_view name) noexcept {
     const auto& lines = detail::http_lookup_header_lines(std::forward<source_type>(fields));
     for (const auto& field : lines) {
@@ -1018,10 +1224,6 @@ template <detail::http_borrowed_header_source source_type>
     }
     return std::nullopt;
 }
-
-namespace detail {
-struct http_header_edit_access;
-}  // namespace detail
 
 // The single mutable header parameter: a header container edited in place,
 // so a function rewriting fields is declared once and accepts an lvalue
@@ -1042,51 +1244,33 @@ public:
     editable_http_headers(http_response& response) noexcept :
         target_(&response) {}
 
-    // A caller-owned candidate with set/append/remove operations can be edited
-    // directly, without materializing owned http_header objects. Each mutation
-    // must be atomic; remove must not throw and must accept a borrowed name.
-    template <http_header_field_range range_type>
-        requires requires(range_type& fields, std::string_view name, std::string_view value) {
-            fields.set(name, value);
-            fields.append(name, value);
-            { fields.remove(name) } noexcept;
-        }
-    editable_http_headers(range_type& fields) noexcept :
-        target_(custom_target{
-            &fields,
-            +[](const void* target) noexcept -> http_header_range_view {
-                return http_header_range_view(*static_cast<const range_type*>(target));
-            },
-            +[](void* target, std::string_view name) noexcept {
-                static_cast<range_type*>(target)->remove(name);
-            },
-            +[](void* target, std::string_view name, std::string_view value) {
-                static_cast<range_type*>(target)->set(name, value);
-            },
-            +[](void* target, std::string_view name, std::string_view value) {
-                static_cast<range_type*>(target)->append(name, value);
-            }
-        }) {}
-
     // Current field lines. Any mutation below invalidates the view.
     [[nodiscard]] http_header_range_view headers() const noexcept;
     // Erases every line named `name` (case-insensitive); a name no field can
     // carry erases nothing. `name` may borrow from one of this container's own lines.
     void remove(std::string_view name) noexcept;
     // Erases every line whose name `matches`.
-    void remove_if(bool (*matches)(std::string_view field_name) noexcept) noexcept;
+    template <typename predicate_type>
+        requires std::is_nothrow_invocable_r_v<bool, predicate_type&, std::string_view>
+    void remove_if(predicate_type&& matches) noexcept {
+        auto invoke = [&matches](std::string_view field_name) noexcept -> bool {
+            return static_cast<bool>(matches(field_name));
+        };
+        remove_matching(&invoke, [](void* context, std::string_view field_name) noexcept -> bool {
+            return (*static_cast<decltype(invoke)*>(context))(field_name);
+        });
+    }
     // Leaves exactly one line for `name`: the first existing line is replaced
     // and later ones are erased, or the line is added.
     void set(std::string_view name, std::string_view value);
     // Adds one more line for `name`, keeping existing ones.
     void append(std::string_view name, std::string_view value);
 
-    // Runs a multi-write edit as one header transaction. An http_response is
-    // edited through a candidate copy of its header block (with room for
-    // `additional_fields` more lines) that is published without failure only
-    // after `edit` returns, so a throwing write leaves the response unchanged.
-    // A std::vector<http_header> or http_response_headers is already the
-    // caller's own candidate storage and is edited directly.
+    // Runs a multi-write edit as one atomic header transaction. Every target
+    // (std::vector<http_header>, http_response_headers, or http_response) is
+    // edited through a staged candidate copy (with room for `additional_fields`
+    // more lines) and published via a noexcept swap/commit only after `edit`
+    // returns, so a throwing write leaves the target unchanged.
     template <std::invocable<editable_http_headers> edit_type>
     void transact(edit_type edit, std::size_t additional_fields = 0) {
         run_transaction(
@@ -1097,20 +1281,10 @@ public:
     }
 
 private:
-    friend struct detail::http_header_edit_access;
-
-    void remove_matching(const void* context, bool (*matches)(const void*, std::string_view) noexcept) noexcept;
+    void remove_matching(void* context, bool (*matches)(void*, std::string_view) noexcept) noexcept;
     void run_transaction(void (*edit)(void* callable, editable_http_headers candidate), void* callable, std::size_t additional_fields);
 
-    struct custom_target final {
-        void* object_;
-        http_header_range_view (*fields_)(const void*) noexcept;
-        void (*remove_)(void*, std::string_view) noexcept;
-        void (*set_)(void*, std::string_view, std::string_view);
-        void (*append_)(void*, std::string_view, std::string_view);
-    };
-
-    std::variant<std::vector<http_header>*, http_response_headers*, http_response*, custom_target> target_;
+    std::variant<std::vector<http_header>*, http_response_headers*, http_response*> target_;
 };
 
 }  // namespace ruvia

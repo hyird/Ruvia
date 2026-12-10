@@ -42,14 +42,14 @@ constexpr std::size_t connection_read_buffer_retained_bytes = std::size_t{16} * 
     return alpn == client_alpn::http2 || alpn == client_alpn::negotiate;
 }
 
-[[nodiscard]] task<dns_resolve_result> resolve_pool_addresses(void* context, dns_resolver& resolver, const operation_deadline& timeout, std::string_view host, std::uint16_t port) {
+[[nodiscard]] task<dns_resolve_result> resolve_pool_addresses(void* context, dns_resolver& resolver, const operation_deadline& timeout, std::string_view host, port_number port) {
     return static_cast<http_client_pool*>(context)->resolve_addresses(host, port, resolver, timeout);
 }
 
 [[nodiscard]] client_tcp_endpoint http_client_endpoint(http_client_pool& pool, std::string_view dial_host, std::uint16_t dial_port, std::string_view server_name, client_alpn alpn) noexcept {
     const auto& config = pool.config();
     const bool https = config.scheme_ == http_scheme::https;
-    return {.host_ = dial_host, .port_ = dial_port, .tls_ = https ? &config.tls_ : nullptr, .tcp_ = config.tcp_, .alpn_ = https ? client_alpn_bytes(alpn) : std::span<const unsigned char>{}, .identity_host_ = server_name, .resolve_context_ = &pool, .resolve_ = &resolve_pool_addresses};
+    return {.host_ = dial_host, .port_ = port_number(dial_port), .tls_ = https ? &config.tls_ : nullptr, .tcp_ = config.tcp_, .alpn_ = https ? client_alpn_bytes(alpn) : std::span<const unsigned char>{}, .identity_host_ = server_name, .resolve_context_ = &pool, .resolve_ = &resolve_pool_addresses};
 }
 
 }  // namespace
@@ -57,6 +57,7 @@ constexpr std::size_t connection_read_buffer_retained_bytes = std::size_t{16} * 
 http_client_connection::http_client_connection(http_client_pool& pool, std::size_t index, std::uint64_t serial, std::string_view dial_host, std::uint16_t dial_port, std::string_view server_name, bool alias_route, client_alpn alpn) :
     dial_host_(dial_host),
     server_name_(server_name),
+    origin_key_(make_http_origin_pool_key(pool.config().scheme_, origin_pool_key_host(server_name_, dial_host_), dial_port, pool.config().tls_profile_id())),
     transport_(pool.io_context(), pool.tls_context(), pool.worker(), http_client_endpoint(pool, dial_host_, dial_port, server_name_, alpn), pool.wire_counters()),
     read_buffer_(),
     write_buffer_(),

@@ -31,7 +31,7 @@ using namespace ruvia::test;
 namespace {
 
 // Published trailer fields as "name=value;" in received order.
-std::string rendered(std::span<const ruvia::http_header> fields) {
+std::string rendered(const ruvia::http_field_block& fields) {
     std::string text;
     for (const auto& field : fields) {
         text.append(field.name()).append("=").append(field.value()).append(";");
@@ -78,7 +78,7 @@ void expect_following_get_response(std::string_view wire) {
     const auto body = decoder.decode(remaining, scratch);
     const auto* output = body.get_if<ruvia::decode_output>();
     ASSERT_NE(output, nullptr);
-    EXPECT_EQ(output->bytes(), "ok");
+    EXPECT_EQ(output->text(), "ok");
     ASSERT_EQ(body.consumed_bytes(), remaining.size());
     EXPECT_TRUE(decoder.decode({}, scratch).holds<ruvia::decode_complete>());
 }
@@ -92,7 +92,7 @@ TEST(Ruvia, http1_response_body_decoder_fixed_length_preserves_tail_and_eof) {
     auto first = decoder.decode("ab", scratch);
     EXPECT_TRUE(first.holds<ruvia::decode_output>());
     EXPECT_EQ(first.consumed_bytes(), std::size_t{2});
-    EXPECT_EQ(first.get_if<ruvia::decode_output>()->bytes(), "ab");
+    EXPECT_EQ(first.get_if<ruvia::decode_output>()->text(), "ab");
     auto second = decoder.finish_input("cNEXT", scratch);
     EXPECT_TRUE(second.holds<ruvia::decode_output>());
     EXPECT_EQ(second.consumed_bytes(), std::size_t{1});
@@ -217,7 +217,7 @@ TEST(Ruvia, http1_response_body_decoder_chunked_trailers_and_tail) {
     std::array<char, 8> scratch{};
     auto body = decoder.decode("3\r\nabc\r\n0\r\nX-Test: yes\r\n\r\nTAIL", scratch);
     EXPECT_TRUE(body.holds<ruvia::decode_output>());
-    EXPECT_EQ(body.get_if<ruvia::decode_output>()->bytes(), "abc");
+    EXPECT_EQ(body.get_if<ruvia::decode_output>()->text(), "abc");
     auto trailer = decoder.decode("0\r\nX-Test: yes\r\n\r\nTAIL", scratch);
     EXPECT_TRUE(trailer.holds<ruvia::http1_body_trailers>());
     EXPECT_EQ(rendered(trailer.get_if<ruvia::http1_body_trailers>()->fields()), "x-test=yes;");
@@ -266,8 +266,8 @@ TEST(Ruvia, http1_response_preserves_owned_trailer_metadata_and_reusable_boundar
             ASSERT_LE(decoded.consumed_bytes(), available - consumed);
             consumed += decoded.consumed_bytes();
             if (const auto* output = decoded.get_if<ruvia::decode_output>()) {
-                ASSERT_FALSE(output->bytes().empty());
-                body.append(output->bytes());
+                ASSERT_FALSE(output->text().empty());
+                body.append(output->text());
             } else if (decoded.holds<ruvia::decode_need_input>()) {
                 ASSERT_LT(available, input.size());
                 available = input.size();
@@ -278,7 +278,7 @@ TEST(Ruvia, http1_response_preserves_owned_trailer_metadata_and_reusable_boundar
         }
         EXPECT_EQ(body, "abcde");
         ASSERT_EQ(consumed, response_end);
-        const auto trailers = decoder.take_trailers();
+        const auto trailers = decoder.extract_trailers();
         const auto complete = decoder.decode(input.substr(consumed), {});
         ASSERT_TRUE(complete.holds<ruvia::decode_complete>());
         EXPECT_EQ(complete.consumed_bytes(), 0U);
@@ -306,7 +306,7 @@ TEST(Ruvia, http1_response_body_decoder_close_delimited_completes_only_at_eof) {
     auto body = decoder.decode("abcdef", scratch, scratch.size());
     EXPECT_TRUE(body.holds<ruvia::decode_output>());
     EXPECT_EQ(body.consumed_bytes(), std::size_t{3});
-    EXPECT_EQ(body.get_if<ruvia::decode_output>()->bytes(), "abc");
+    EXPECT_EQ(body.get_if<ruvia::decode_output>()->text(), "abc");
     auto rest = decoder.finish_input("def", scratch, scratch.size());
     EXPECT_TRUE(rest.holds<ruvia::decode_output>());
     EXPECT_EQ(rest.consumed_bytes(), std::size_t{3});
@@ -329,7 +329,7 @@ TEST(Ruvia, http1_response_body_decoder_legacy_close_and_keep_alive_have_distinc
         const auto first = decoder.decode("ab", scratch);
         const auto* prefix = first.get_if<ruvia::decode_output>();
         ASSERT_NE(prefix, nullptr);
-        EXPECT_EQ(prefix->bytes(), "ab");
+        EXPECT_EQ(prefix->text(), "ab");
         EXPECT_EQ(first.consumed_bytes(), std::size_t{2});
         EXPECT_TRUE(decoder.decode({}, scratch).holds<ruvia::decode_need_input>());
 
@@ -337,7 +337,7 @@ TEST(Ruvia, http1_response_body_decoder_legacy_close_and_keep_alive_have_distinc
         const auto last = keep_alive ? decoder.decode(last_read, scratch) : decoder.finish_input(last_read, scratch);
         const auto* suffix = last.get_if<ruvia::decode_output>();
         ASSERT_NE(suffix, nullptr);
-        EXPECT_EQ(suffix->bytes(), "c");
+        EXPECT_EQ(suffix->text(), "c");
         ASSERT_EQ(last.consumed_bytes(), std::size_t{1});
 
         const auto remaining = last_read.substr(last.consumed_bytes());
@@ -357,7 +357,7 @@ TEST(Ruvia, http1_response_body_decoder_transfer_completion_waits_for_http_frami
     std::array<char, 16> scratch{};
     const auto output = decoder.decode(deflate_hello, scratch);
     EXPECT_TRUE(output.holds<ruvia::decode_output>());
-    EXPECT_EQ(output.get_if<ruvia::decode_output>()->bytes(), "hello");
+    EXPECT_EQ(output.get_if<ruvia::decode_output>()->text(), "hello");
     const auto still_waiting = decoder.decode({}, scratch);
     EXPECT_TRUE(still_waiting.holds<ruvia::decode_need_input>());
     const auto illegal_tail = decoder.decode("X", scratch);
@@ -514,7 +514,7 @@ TEST(Ruvia, http1_response_body_decoder_accepts_empty_transfer_coded_body) {
         const auto result_value = chunked.decode(input, scratch);
         input.erase(0, result_value.consumed_bytes());
         if (const auto* output = result_value.get_if<ruvia::decode_output>()) {
-            body.append(output->bytes());
+            body.append(output->text());
         }
         if (result_value.holds<ruvia::http1_body_decode_failure>()) {
             break;
@@ -553,7 +553,7 @@ TEST(Ruvia, http1_response_body_decoder_drains_pending_transfer_output_without_w
         const auto first = decoder.decode(input, scratch);
         EXPECT_TRUE(first.holds<ruvia::decode_output>());
         if (const auto* output = first.get_if<ruvia::decode_output>()) {
-            content.append(output->bytes());
+            content.append(output->text());
         }
         input.erase(0, first.consumed_bytes());
         EXPECT_TRUE(input.empty());
@@ -565,7 +565,7 @@ TEST(Ruvia, http1_response_body_decoder_drains_pending_transfer_output_without_w
             if (output == nullptr) {
                 break;
             }
-            content.append(output->bytes());
+            content.append(output->text());
         }
         // All four bytes must be observable before the peer supplies the rest
         // of the encoding or any subsequent chunk framing.
@@ -583,7 +583,7 @@ TEST(Ruvia, http1_response_body_decoder_drains_pending_transfer_output_without_w
             EXPECT_TRUE(!result_value.holds<ruvia::http1_body_decode_failure>());
             EXPECT_TRUE(!result_value.holds<ruvia::decode_need_input>());
             if (const auto* output = result_value.get_if<ruvia::decode_output>()) {
-                content.append(output->bytes());
+                content.append(output->text());
             }
             input.erase(0, result_value.consumed_bytes());
             complete_value = result_value.holds<ruvia::decode_complete>();
@@ -623,7 +623,7 @@ TEST(Ruvia, response_body_decode_continues_draining_after_framing_eof) {
             EXPECT_TRUE(!result.holds<ruvia::decode_need_input>());
             EXPECT_TRUE(!result.holds<ruvia::http1_body_decode_failure>());
             if (const auto* output = result.get_if<ruvia::decode_output>()) {
-                decoded.append(output->bytes());
+                decoded.append(output->text());
             }
             pending.erase(0, result.consumed_bytes());
             if (result.holds<ruvia::decode_complete>()) {
@@ -897,7 +897,7 @@ TEST(Ruvia, http_client_trailer_declaration_metadata_preserves_framed_body_and_n
                     EXPECT_TRUE(!decoded.holds<ruvia::http1_body_decode_failure>());
                     remaining.remove_prefix(decoded.consumed_bytes());
                     if (const auto* output = decoded.get_if<ruvia::decode_output>()) {
-                        body.append(output->bytes());
+                        body.append(output->text());
                     }
                     if (decoded.holds<ruvia::decode_complete>()) {
                         complete = true;
@@ -1920,7 +1920,7 @@ TEST(Ruvia, http1_response_body_decoder_preserves_gzip_range_and_following_respo
     const auto body = decoder.decode(available, scratch);
     const auto* output = body.get_if<ruvia::decode_output>();
     ASSERT_NE(output, nullptr);
-    EXPECT_EQ(output->bytes(), selection);
+    EXPECT_EQ(output->text(), selection);
     ASSERT_EQ(body.consumed_bytes(), range_length);
     available.remove_prefix(body.consumed_bytes());
     const auto complete = decoder.decode(available, scratch);

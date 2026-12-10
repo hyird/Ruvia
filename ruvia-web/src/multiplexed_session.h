@@ -56,6 +56,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
+#include "ruvia/timeout_duration.h"
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
@@ -141,7 +142,7 @@ public:
         open_ = false;
     }
     [[nodiscard]] bool overdue(std::int64_t now_ms, const std::optional<timeout_duration>& inactivity, const std::optional<timeout_duration>& completion) const noexcept {
-        return open_ && ((inactivity.has_value() && now_ms - progress_ms_ >= inactivity->value().count()) || (completion.has_value() && now_ms - opened_ms_ >= completion->value().count()));
+        return open_ && ((inactivity.has_value() && now_ms - progress_ms_ >= ceil_milliseconds(inactivity->value()).count()) || (completion.has_value() && now_ms - opened_ms_ >= ceil_milliseconds(completion->value()).count()));
     }
 
 private:
@@ -183,7 +184,7 @@ public:
     template <typename duration_type, typename expired_type, typename failure_type>
     void arm(const worker_ref& worker_value, duration_type bound, expired_type on_expired, failure_type on_failure) noexcept {
         try {
-            const bool scheduled = timer_.schedule(worker_value, deadline_after(bound), [on_expired](worker_timer_status outcome) {
+            const bool scheduled = timer_.schedule(worker_value, deadline_after(bound), [on_expired](worker_timer_status outcome) noexcept {
                 // Cancellation belongs to worker shutdown, which closes the session.
                 if (outcome == worker_timer_status::expired) {
                     on_expired();
@@ -420,7 +421,7 @@ public:
             output_wait_observed_ms_ = now_ms;
         }
         const auto operation_started_ms = output_operation_started_ms_.value_or(*output_wait_observed_ms_);
-        output_wait_expired_ = (inactivity.has_value() && now_ms - *output_wait_observed_ms_ >= inactivity->value().count()) || (completion.has_value() && now_ms - operation_started_ms >= completion->value().count());
+        output_wait_expired_ = (inactivity.has_value() && now_ms - *output_wait_observed_ms_ >= ceil_milliseconds(inactivity->value()).count()) || (completion.has_value() && now_ms - operation_started_ms >= ceil_milliseconds(completion->value()).count());
         return output_wait_expired_;
     }
 
@@ -557,6 +558,41 @@ public:
         return true;
     }
 
+    [[nodiscard]] std::size_t queued_bytes() const noexcept {
+        return queued_chunk_.size();
+    }
+
+    // Moves queued bytes into `target`/`reservation` (zero-copy swap when
+    // `target` is empty on the same account; retiring append otherwise) and
+    // returns both active and queued receive credit.
+    template <typename wake_writer_type>
+    [[nodiscard]] bool transfer_queued(std::string& target, inbound_buffer_reservation& reservation, wake_writer_type wake_writer) {
+        if (release_active()) {
+            wake_writer();
+        }
+        if (queued_chunk_.empty()) {
+            return false;
+        }
+        if (target.empty() && reservation.account() == queued_reservation_.account()) {
+            target.swap(queued_chunk_);
+            reservation.swap(queued_reservation_);
+            inbound_clear_retaining_small(queued_chunk_, queued_reservation_);
+        } else {
+            inbound_append_retiring(target, reservation, queued_chunk_, queued_reservation_, [this](bool reclaim_source) noexcept {
+                if (reclaim_source) {
+                    inbound_discard(queued_chunk_, queued_reservation_);
+                } else {
+                    inbound_clear_retaining_small(queued_chunk_, queued_reservation_);
+                }
+            });
+        }
+        if (queued_credit_) {
+            queued_credit_.reset();
+            wake_writer();
+        }
+        return true;
+    }
+
     // Every queued byte as storage the consumer owns from here on; its credit
     // returns now.
     [[nodiscard]] std::string take_queued() noexcept {
@@ -645,12 +681,11 @@ public:
     }
 
     // Once per stream: false when its route was already selected.
-    [[nodiscard]] bool select_route(route_resolution resolution, request_body_mode body_mode) noexcept {
+    [[nodiscard]] bool select_route(route_resolution resolution) noexcept {
         if (route_selected_) {
             return false;
         }
         resolution_ = std::move(resolution);
-        body_mode_ = body_mode;
         route_selected_ = true;
         return true;
     }
@@ -661,37 +696,31 @@ public:
         return resolution_;
     }
     const route_resolution& resolution() const&& = delete;
-    [[nodiscard]] request_body_mode body_mode() const noexcept {
-        return body_mode_;
+
+    [[nodiscard]] bool allows_tunnel_data(bool request_stream) const noexcept {
+        if (!route_selected_) {
+            return false;
+        }
+        if (request_stream) {
+            return true;
+        }
+        const auto* resolved = resolution_.resolved();
+        return resolved != nullptr && (resolved->route().endpoint().tunnel() != nullptr || resolved->route().endpoint().websocket() != nullptr);
     }
 
-    // One DATA chunk of the request body. A buffered body takes no credit: it
-    // returns as the content is stored. A streamed body queues the bytes with
-    // their credit until the reader takes them. Credit not moved from stays
-    // with the caller, whose token returns it.
+    // One DATA chunk of the request body. Every stream queues the bytes with
+    // their receive-window credit until the reader takes them. Credit not moved
+    // from stays with the caller, whose token returns it.
     [[nodiscard]] multiplexed_body_store_status store_body(std::string_view data, http_received_data_credit&& credit, protocol_byte_limit total_limit, std::size_t backlog_limit) {
         if (http_request_body_addition_failure(received_bytes_, data.size(), total_limit).has_value()) {
             return multiplexed_body_store_status::too_large;
         }
-        if (body_mode_ == request_body_mode::stream) {
-            if (const auto status = body_queue_.enqueue_bounded(data, std::move(credit), backlog_limit); status != multiplexed_body_store_status::stored) {
-                return status;
-            }
-        } else {
-            try {
-                inbound_append(buffered_body_, buffered_reservation_, data);
-            } catch (const inbound_buffer_limit_error&) {
-                return multiplexed_body_store_status::buffer_limit;
-            }
+        if (const auto status = body_queue_.enqueue_bounded(data, std::move(credit), backlog_limit); status != multiplexed_body_store_status::stored) {
+            return status;
         }
         received_bytes_ += data.size();
         return multiplexed_body_store_status::stored;
     }
-
-    [[nodiscard]] std::string_view buffered_body() const& noexcept RUVIA_LIFETIMEBOUND {
-        return buffered_body_;
-    }
-    std::string_view buffered_body() const&& = delete;
 
     [[nodiscard]] multiplexed_request_body_queue& body_queue() & noexcept RUVIA_LIFETIMEBOUND {
         return body_queue_;
@@ -702,21 +731,16 @@ public:
     }
     const multiplexed_request_body_queue& body_queue() const&& = delete;
 
-    // The failed stream will not deliver any more content. Preserve what a
-    // handler already borrows (a buffered body or the reader's last chunk).
+    // The failed stream will not deliver any more content. Preserve whatever
+    // active chunk the reader still borrows.
     void discard_unread_body() noexcept {
-        if (!dispatched()) {
-            inbound_discard(buffered_body_, buffered_reservation_);
-        }
         body_queue_.discard_unread();
     }
 
     // No handler borrows the content any more (it finished, or never ran):
-    // the storage goes back to the inbound budget, and credit for content
-    // received but never read returns so a stopped reader cannot strand
-    // connection-level credit. True when any credit returned.
+    // credit for content received but never read returns so a stopped reader
+    // cannot strand connection-level credit. True when any credit returned.
     bool discard_body() noexcept {
-        inbound_discard(buffered_body_, buffered_reservation_);
         return body_queue_.discard();
     }
 
@@ -774,7 +798,6 @@ public:
 
 protected:
     explicit multiplexed_request_stream_state(inbound_buffer_account* inbound) noexcept :
-        buffered_reservation_(inbound),
         body_queue_(inbound) {}
     ~multiplexed_request_stream_state() = default;
 
@@ -782,9 +805,6 @@ private:
     http_request_trailers trailers_;
     std::optional<http_priority> priority_{};
     route_resolution resolution_{};
-    request_body_mode body_mode_{request_body_mode::buffered};
-    std::string buffered_body_;
-    inbound_buffer_reservation buffered_reservation_;
     multiplexed_request_body_queue body_queue_;
     std::size_t received_bytes_{0};
     std::optional<multiplexed_stream_signal> signal_;
@@ -913,6 +933,12 @@ public:
     [[nodiscard]] bool aborted() const noexcept {
         return state_.aborted() || (!state_.ended() && (derived().stream_aborted() || signal_.terminated()));
     }
+
+    // Traffic routes the interrupt source of output operations; worker() exposes the loop.
+    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
+        return signal_.worker();
+    }
+    const worker_ref& worker() const&& = delete;
 
     // Routes the stop requests of the writer's output operations.
     [[nodiscard]] operation_interrupt_source& output_interrupts() & noexcept RUVIA_LIFETIMEBOUND {
@@ -1080,12 +1106,16 @@ private:
 };
 
 // Shared streaming request-body reader loop for HTTP/2 and HTTP/3 streams.
-// Derived readers provide the protocol-specific reset check and chunk
-// extraction (returning flow-control credit); end-of-body publishes the
-// terminal trailer section immediately before reporting EOF.
+// Derived readers provide the protocol-specific reset check, credit-return hook,
+// and chunk extraction (returning flow-control credit); end-of-body publishes
+// the terminal trailer section immediately before reporting EOF.
 template <typename derived_type>
 class multiplexed_request_body_reader_base {
 public:
+    static task<std::string_view> read_all_body(void* target, std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation) {
+        return static_cast<derived_type*>(target)->read_all(body, reservation, max_bytes, std::move(operation));
+    }
+
     // An interrupted read leaves queued chunks and flow-control credit for the
     // next read.
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) {
@@ -1112,6 +1142,51 @@ public:
             if (state_.body_queue().ended()) {
                 state_.publish_trailers();
                 co_return std::nullopt;
+            }
+            co_await signal_.wait();
+        }
+    }
+
+    // Transfers queued chunks directly into `body`/`reservation` without
+    // double-charging `inbound_buffer_account`. An interruption retains bytes
+    // already moved into `body` and leaves remaining chunks queued.
+    [[nodiscard]] task<std::string_view> read_all(std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation = {}) {
+        operation_interrupt interrupt(interrupts_, signal_.worker(), operation, &signal_, &wake_signal, "request body read");
+        throw_if_body_failed();
+        if (body.size() > max_bytes) {
+            throw make_http_protocol_error(http_request_body_failure::too_large);
+        }
+        if (auto* continue_output = std::exchange(continue_output_, nullptr)) {
+            if (!continue_output->try_send_continue_sync()) {
+                co_await continue_output->send_continue();
+            }
+        }
+        auto& queue = state_.body_queue();
+        for (;;) {
+            interrupt.throw_if_interrupted();
+            throw_if_body_failed();
+            if (signal_.terminated()) {
+                throw inbound_transport_error(signal_.terminal_error(), derived_type::terminated_error_message);
+            }
+            if (signal_.stopped() || derived().stream_aborted()) {
+                throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), derived_type::reset_error_message);
+            }
+            const auto queued_bytes = queue.queued_bytes();
+            if (queued_bytes != 0) {
+                if (queued_bytes > max_bytes - body.size()) {
+                    throw make_http_protocol_error(http_request_body_failure::too_large);
+                }
+                (void)queue.transfer_queued(body, reservation, [this]() noexcept {
+                    derived().on_credit_returned();
+                });
+                continue;
+            }
+            if (queue.release_active()) {
+                derived().on_credit_returned();
+            }
+            if (queue.ended()) {
+                state_.publish_trailers();
+                co_return std::string_view(body);
             }
             co_await signal_.wait();
         }
@@ -1224,24 +1299,35 @@ private:
     }
 };
 
-// `request_stream`: the connection's listener is a request stream one, whose
-// every request streams its body (a CONNECT is a tunnel request).
-[[nodiscard]] inline std::pair<route_resolution, request_body_mode> resolve_multiplexed_stream_route(const route_table& routes, bool request_stream, std::string_view method_token, std::string_view target_path, std::string_view authority, std::string_view protocol) noexcept {
+// `request_stream`: the connection's listener is a request stream one.
+[[nodiscard]] inline route_resolution resolve_multiplexed_stream_route(const route_table& routes, bool request_stream, std::string_view method_token, std::string_view target_path, std::string_view authority, std::string_view protocol) noexcept {
     const auto method = classify_http_method(method_token);
     if (request_stream) {
-        return {resolve_request_stream_route(method == http_known_method::connect), request_body_mode::stream};
+        return resolve_request_stream_route(method == http_known_method::connect);
     }
     const auto path = target_path.substr(0, target_path.find('?'));
     const auto extended_protocol = http_canonical_extended_connect_protocol(protocol);
-    auto resolution = routes.resolve(route_request_view{method, method_token, path, authority, extended_protocol});
-    auto body_mode = request_body_mode::buffered;
-    if (const auto* resolved = resolution.resolved()) {
-        body_mode = resolved->route().endpoint().request_body_mode();
-        if ((method == http_known_method::connect && resolved->route().endpoint().websocket() != nullptr) || resolved->route().endpoint().tunnel() != nullptr) {
-            body_mode = request_body_mode::stream;
-        }
+    return routes.resolve(route_request_view{method, method_token, path, authority, extended_protocol});
+}
+
+template <typename notify_type>
+[[nodiscard]] inline bool finish_multiplexed_advertisement_submit(http_submit_status status, const char* invalid_message, notify_type&& notify) {
+    switch (status) {
+        case http_submit_status::accepted:
+            std::forward<notify_type>(notify)();
+            return true;
+        case http_submit_status::invalid_message:
+            throw std::invalid_argument(invalid_message);
+        case http_submit_status::closed:
+        case http_submit_status::invalid_state:
+        case http_submit_status::peer_capability_unavailable:
+        case http_submit_status::peer_settings_pending:
+        case http_submit_status::backpressured:
+        case http_submit_status::peer_stream_limit_reached:
+        case http_submit_status::local_stream_capacity_reached:
+            return false;
     }
-    return {std::move(resolution), body_mode};
+    return false;
 }
 
 [[nodiscard]] inline task<http_response> respond_http_request_body_failure(const route_table& routes, const http_request& request, http_request_body_failure failure, const context_services& services, http_response_tail& tail) {
@@ -1260,34 +1346,23 @@ struct multiplexed_request_head_admission final {
 // What a request head decides before any content arrives, alike for HTTP/2
 // and HTTP/3.
 struct multiplexed_request_head_plan final {
-    // Submit 100 Continue now.
+    // 100 Continue is always deferred to the first body pull; Head-First
+    // dispatches immediately on head receipt.
     bool send_continue_{false};
-    // Dispatch now instead of after the content.
-    bool admit_{false};
+    bool admit_{true};
 };
 
-// Same policy as HTTP/1. `resolved_route_` names a resolved route of a
+// Same policy as HTTP/1: `resolved_route_` names a resolved route of a
 // request that is not CONNECT; its declared length past the body limit is
-// recorded as the stream's body failure. 100 Continue is sent when the server
-// starts consuming the content -- now for a buffered route, at the first read
-// for a streaming one -- and never for a request answered from its head alone
-// (RFC 9110 §10.1.1): an unresolved, CONNECT, oversized or
-// rejected-expectation request, or one `dispatch_with_head_` names, waiting
-// for content the client may withhold would stall it. A streaming route
-// whose body is still open is dispatched now to read it.
+// recorded as the stream's body failure. Every request dispatches Head-First;
+// any 100 Continue is deferred until the handler or binder pulls content.
 [[nodiscard]] inline multiplexed_request_head_plan plan_multiplexed_request_head(multiplexed_request_stream_state& stream, const http_request_admission_policy& policy, const multiplexed_request_head_admission& admission) noexcept {
-    bool body_limit_exceeded = false;
     if (admission.resolved_route_ && admission.declared_content_length_.has_value()) {
-        if (const auto failure = http_request_body_size_failure(*admission.declared_content_length_, http_request_body_limit(stream.resolution(), stream.body_mode(), policy))) {
+        if (const auto failure = http_request_body_size_failure(*admission.declared_content_length_, http_request_body_limit(stream.resolution(), policy))) {
             stream.mark_body_failure(*failure);
-            body_limit_exceeded = true;
         }
     }
-    const bool answered_from_head = !admission.resolved_route_ || body_limit_exceeded || admission.dispatch_with_head_ || admission.expectation_ == http_server_expectation_plan::reject_unsupported;
-    return {
-        .send_continue_ = admission.expectation_ == http_server_expectation_plan::send_continue && !answered_from_head && stream.body_mode() == request_body_mode::buffered,
-        .admit_ = answered_from_head || (stream.body_mode() == request_body_mode::stream && admission.body_open_),
-    };
+    return {.send_continue_ = false, .admit_ = true};
 }
 
 // Stores one DATA chunk of a request body that is still wanted and applies
@@ -1317,9 +1392,7 @@ void store_multiplexed_request_body_chunk(multiplexed_request_stream_state& stre
         return;
     }
     if (status == multiplexed_body_store_status::stored) {
-        if (stream.body_mode() != request_body_mode::stream) {
-            wake_writer();
-        } else if (auto* signal = stream.signal()) {
+        if (auto* signal = stream.signal()) {
             signal->wake();
         }
         return;
@@ -1403,7 +1476,7 @@ template <typename writer_type, typename reset_type>
     if (first_ready == nullptr) {
         return false;
     }
-    if (request_services.get_stop_token().stop_requested()) {
+    if (request_services.stop_token().stop_requested()) {
         reset_stream(true);
         return true;
     }
@@ -1441,7 +1514,7 @@ template <typename writer_type, typename reset_type>
         const auto* ready = after_body_failure.ready();
         preparation = ready != nullptr ? *ready : co_await tail.finish_prepare(after_body_failure, response, options, routes, request_services);
     }
-    if (request_services.get_stop_token().stop_requested()) {
+    if (request_services.stop_token().stop_requested()) {
         reset_stream(true);
         co_return;
     }
@@ -1451,7 +1524,7 @@ template <typename writer_type, typename reset_type>
         // response instead of a reset.
         options.connection_failure_.invoke(remote_address, written.file_failure_->fault());
         tail.disable_response_coding();
-        response = co_await tail.effective_routes(routes).respond_exception(request, written.file_failure_->response_error(), tail.effective_services(request_services));
+        response = co_await tail.effective_routes(routes).respond_error(request, written.file_failure_->response_error(), tail.effective_services(request_services));
         const auto after_file_failure = tail.prepare(response, options, request_services.worker());
         const auto* ready = after_file_failure.ready();
         preparation = ready != nullptr ? *ready : co_await tail.finish_prepare(after_file_failure, response, options, routes, request_services);
@@ -1607,7 +1680,7 @@ template <typename adapter_type>
 // protocol-specific request head and channels have been assembled:
 //   admit -> bind body reader / combined stop -> early/body-failure check ->
 //   endpoint switch (rejection / tunnel / websocket / response_stream /
-//   buffered / stream_body) -> sync/async buffered response finish.
+//   buffered) -> sync/async buffered response finish.
 template <typename adapter_type>
 [[nodiscard]] task<void> dispatch_multiplexed_request_stream(adapter_type adapter, multiplexed_request_stream_state& stream, multiplexed_stream_signal& signal, const http_request& request, http_server_expectation_plan expectation_plan, std::chrono::steady_clock::time_point request_start, bool connect_pending, const http_request_admission_policy& admission_policy, const context_services& admission_services, http_interim_response_output& interim_output, const route_table& routes, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound_buffers, std::string_view remote_address) {
     using body_reader_type = typename adapter_type::body_reader_type;
@@ -1615,7 +1688,6 @@ template <typename adapter_type>
     using tunnel_transport_type = typename adapter_type::tunnel_transport_type;
 
     const auto& resolution = stream.resolution();
-    const bool streaming_body = stream.body_mode() == request_body_mode::stream;
     auto admission = admit_http_request(
         {
             .request_ = request,
@@ -1629,13 +1701,13 @@ template <typename adapter_type>
     const auto* resolved = admission.resolved();
 
     std::optional<body_reader_binding<body_reader_type>> body_reader_storage;
-    if (streaming_body && !connect_pending && !stream.body_failure().has_value()) {
+    if (!connect_pending && !stream.body_failure().has_value()) {
         const bool continue_on_read = expectation_plan == http_server_expectation_plan::send_continue && resolved != nullptr;
         adapter.emplace_body_reader(body_reader_storage, continue_on_read ? &interim_output : nullptr);
     }
     auto dispatch_services = request_services;
     if (body_reader_storage) {
-        dispatch_services.bind_streaming_request_body(body_reader_storage->facade());
+        dispatch_services.bind_request_body(body_reader_storage->facade(), &body_reader_storage->reader(), &body_reader_type::read_all_body);
     }
     dispatch_services.bind_lazy_stop_token(&signal, &multiplexed_stream_signal::resolve_combined_stop_token);
 
@@ -1720,8 +1792,6 @@ template <typename adapter_type>
                     co_await routes.dispatch_buffered_response(request, resolution, options.document_root_.binding(), dispatch_services, admission.static_file_mode(), response);
                     break;
                 }
-                [[fallthrough]];
-            case http_request_endpoint::stream_body:
                 body_failure_handled = co_await routes.dispatch_resolved_route(request, *resolved, dispatch_services, &stream.body_failure(), response);
                 break;
         }

@@ -293,16 +293,16 @@ client_tcp_transport::client_tcp_transport(asio::io_context& io, asio::ssl::cont
     endpoint_(endpoint),
     literal_endpoint_([&]() -> std::optional<asio::ip::tcp::endpoint> {
         if (const auto address = try_parse_asio_ip_address(endpoint_.host_)) {
-            return asio::ip::tcp::endpoint(*address, endpoint_.port_);
+            return asio::ip::tcp::endpoint(*address, endpoint_.port_.value());
         }
         return std::nullopt;
     }()),
     counters_(counters),
-    resolver_(worker_value) {
+    resolver_(worker_value),
+    operations_(worker_value) {
     // Owners build their transports eagerly, before any member that must be
     // retired, so a host this worker cannot look up rejects the client itself.
     require_client_host_lookup(endpoint_.host_, worker_);
-    operations_.bind_worker(worker_);
 }
 
 client_tcp_transport::~client_tcp_transport() = default;
@@ -460,6 +460,9 @@ client_transport_result client_tcp_transport::aborted(std::size_t bytes) const n
 client_transport_result client_tcp_transport::finish(lane_deadline& lane, const operation_deadline& timeout, const std::error_code& error, std::size_t bytes, client_transport_status failure) noexcept {
     if ((clear(lane) || timeout.expired()) && abort_reason_ == client_abort_reason::none) {
         abort_reason_ = client_abort_reason::timeout;
+    }
+    if (!worker_.accepting() && error == asio::error::operation_aborted && abort_reason_ == client_abort_reason::none) {
+        abort_reason_ = client_abort_reason::closing;
     }
     if (abort_reason_ != client_abort_reason::none) {
         tls_close_ready_ = false;
@@ -775,11 +778,11 @@ task<client_transport_result> client_tcp_transport::write(std::span<const asio::
     return operations_.attach(write_buffers(buffers, timeout));
 }
 
-task<client_transport_result> client_tcp_transport::shutdown_send(operation_deadline timeout) & {
-    return operations_.attach(finish_send(timeout));
+task<client_transport_result> client_tcp_transport::finish_send(operation_deadline timeout) & {
+    return operations_.attach(finish_send_owned(timeout));
 }
 
-task<client_transport_result> client_tcp_transport::finish_send(operation_deadline timeout) {
+task<client_transport_result> client_tcp_transport::finish_send_owned(operation_deadline timeout) {
     if (abort_reason_ != client_abort_reason::none || timeout.expired()) {
         co_return aborted();
     }

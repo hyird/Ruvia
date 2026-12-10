@@ -192,6 +192,9 @@ class server_listener_backend {
 public:
     [[nodiscard]] static std::shared_ptr<listener_backend> make_listener_backend(std::shared_ptr<derived_type> target) {
         static constexpr listener_backend::operations ops{
+            .own_ = [](void* self, listen_config_source source) {
+            return static_cast<derived_type*>(self)->own_listener_configs(source);
+        },
             .add_ = [](void* self, worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction) {
             return static_cast<derived_type*>(self)->add(std::move(caller), std::move(input), std::move(transaction));
         },

@@ -15,20 +15,41 @@
 #include <vector>
 
 #include "db_pool.h"
+#include "db_query_cache.h"
 #include "db_query_plan.h"
 #include "db_query_storage.h"
 #include "db_sql_dialect.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 
 // An open transaction: it owns a pooled connection until commit, rollback, or
-// destruction, and a transaction abandoned by an unwinding scope must roll back
-// rather than leak the connection.
+// destruction. An uncommitted transaction dropped while its connection is clean
+// and idle schedules asynchronous ROLLBACK cleanup on its pool before return.
 
 namespace ruvia {
 namespace {
+
+class transaction_linked_options final {
+public:
+    transaction_linked_options(std::optional<operation_timeout> timeout, std::span<const stop_token> tokens) :
+        group_(tokens),
+        options_{.timeout_ = std::move(timeout), .stop_token_ = group_.token()} {}
+    transaction_linked_options(const transaction_linked_options&) = delete;
+    transaction_linked_options& operator=(const transaction_linked_options&) = delete;
+
+    [[nodiscard]] const operation_options& options() const& noexcept RUVIA_LIFETIMEBOUND {
+        return options_;
+    }
+    const operation_options& options() const&& = delete;
+
+private:
+    stop_group group_;
+    operation_options options_;
+};
 
 // 事务与流共用逐次准入：预算只能收紧，已停止的用户token不触及连接。
 template <typename guard_type>
@@ -49,6 +70,76 @@ template <typename guard_type>
     }
 }
 
+template <typename state_type, typename guard_type>
+[[nodiscard]] transaction_linked_options admit_transaction_operation(const state_type& state, guard_type& operation, operation_options overrides, const stop_token& request_stop = {}) {
+    const auto& base_options = operation.lease().options_;
+    if (base_options.stop_token_.stop_requested() || request_stop.stop_requested() || overrides.stop_token_.stop_requested()) {
+        const auto driver = detail::db_pool_driver(operation.lease().client_);
+        operation.finish_active();
+        throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
+    }
+    for (const auto* scope = state.active_savepoint_scope_; scope != nullptr; scope = scope->parent_) {
+        if (scope->stop_token_.stop_requested()) {
+            const auto driver = detail::db_pool_driver(operation.lease().client_);
+            operation.finish_active();
+            throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
+        }
+    }
+    const bool outer_lease_expired = operation_deadline(base_options.timeout_).expired();
+    if (!outer_lease_expired) {
+        bool local_expired = overrides.timeout_.has_value() && operation_deadline(overrides.timeout_).expired();
+        for (const auto* scope = state.active_savepoint_scope_; !local_expired && scope != nullptr; scope = scope->parent_) {
+            local_expired = scope->timeout_.has_value() && operation_deadline(scope->timeout_).expired();
+        }
+        if (local_expired) {
+            const auto driver = detail::db_pool_driver(operation.lease().client_);
+            operation.finish_active();
+            throw db_error(backend_error_code::timeout, driver, "database operation timed out");
+        }
+    }
+    operation_options merged{.timeout_ = base_options.timeout_};
+    for (const auto* scope = state.active_savepoint_scope_; scope != nullptr; scope = scope->parent_) {
+        if (scope->timeout_.has_value()) {
+            merged = override_operation_options(merged, operation_options{.timeout_ = scope->timeout_});
+        }
+    }
+    if (overrides.timeout_.has_value()) {
+        merged = override_operation_options(merged, operation_options{.timeout_ = overrides.timeout_});
+    }
+    try {
+        std::array<stop_token, 8> inline_tokens{};
+        std::size_t count = 0;
+        std::vector<stop_token> heap_tokens;
+        const auto push_token = [&](const stop_token& tok) {
+            if (!tok.has_state()) {
+                return;
+            }
+            if (heap_tokens.empty()) {
+                if (count < inline_tokens.size()) {
+                    inline_tokens[count++] = tok;
+                    return;
+                }
+                heap_tokens.assign(inline_tokens.begin(), inline_tokens.end());
+            }
+            heap_tokens.push_back(tok);
+        };
+        if (overrides.stop_token_.has_state()) {
+            push_token(overrides.stop_token_);
+            push_token(request_stop);
+        } else {
+            push_token(base_options.stop_token_);
+        }
+        for (const auto* scope = state.active_savepoint_scope_; scope != nullptr; scope = scope->parent_) {
+            push_token(scope->stop_token_);
+        }
+        const auto span = heap_tokens.empty() ? std::span<const stop_token>(inline_tokens.data(), count) : std::span<const stop_token>(heap_tokens);
+        return transaction_linked_options(std::move(merged.timeout_), span);
+    } catch (...) {
+        operation.lease().abort();
+        throw;
+    }
+}
+
 void fail_transaction_statement(auto& operation, detail::db_transaction_failure_action action) noexcept {
     switch (action) {
         case detail::db_transaction_failure_action::retain_lease:
@@ -63,12 +154,120 @@ void fail_transaction_statement(auto& operation, detail::db_transaction_failure_
     operation.finish_failed();
 }
 
+// MariaDB compares savepoint names as system identifiers, not with the
+// connection collation. Since 11.5 the identifier collation preserves accents.
+// Both utf8mb3 collations use UCS-2 sort weights; converting those weights
+// back to UTF-8 lets their ASCII keys share the round-trip-free path below.
+constexpr std::string_view maria_savepoint_key_sql =
+    "SELECT CONVERT(CONVERT(COALESCE("
+    "/*M!110500 WEIGHT_STRING(name COLLATE utf8mb3_general1400_as_ci), */ "
+    "WEIGHT_STRING(name COLLATE utf8mb3_general_ci)) USING ucs2) USING utf8mb4) "
+    "FROM (SELECT CONVERT(? USING utf8mb3) AS name) AS savepoint_name LIMIT 1";
+
+void apply_savepoint_transition(std::vector<std::string>& savepoints, std::string name, auto sp_op, db_driver driver) {
+    using op_type = decltype(sp_op);
+    const bool maria = driver == db_driver::mariadb;
+    if (!maria && sp_op == op_type::create) {
+        savepoints.emplace_back(std::move(name));
+        return;
+    }
+    for (std::size_t i = savepoints.size(); i > 0; --i) {
+        const auto& saved = savepoints[i - 1];
+        if (saved == name) {
+            if (sp_op == op_type::create) {
+                savepoints.erase(savepoints.begin() + static_cast<std::ptrdiff_t>(i - 1));
+                break;
+            }
+            const auto erase_from = sp_op == op_type::rollback_to ? i : i - 1;
+            savepoints.erase(savepoints.begin() + static_cast<std::ptrdiff_t>(erase_from), savepoints.end());
+            return;
+        }
+    }
+    if (sp_op == op_type::create) {
+        savepoints.emplace_back(std::move(name));
+    }
+}
+
+[[nodiscard]] bool commit_outcome_ambiguous(const std::exception_ptr& failure) noexcept {
+    try {
+        std::rethrow_exception(failure);
+    } catch (const db_error& error) {
+        return error.code() != backend_error_code::command_failed;
+    } catch (...) {
+        return true;
+    }
+}
+
+task<void> invalidate_after_failure(task<void> cleanup, std::exception_ptr failure) {
+    try {
+        co_await std::move(cleanup);
+    } catch (...) {
+        report_unhandled_failure("invalidating cache after failed transaction statement", std::current_exception());
+    }
+    std::rethrow_exception(failure);
+}
+
+std::optional<task<void>> finish_transaction_statement(auto& operation, detail::db_transaction_statement& transaction, request_io_metrics* io_metrics, std::exception_ptr failure) {
+    auto* cache = operation.lease().cache_;
+    if (!failure || transaction.on_failure_ == detail::db_transaction_failure_action::retain_lease) {
+        if (!transaction.committed_.empty()) {
+            operation.lease().committed_writes_.merge_from(std::move(transaction.committed_));
+        }
+        if (failure) {
+            fail_transaction_statement(operation, transaction.on_failure_);
+            std::rethrow_exception(failure);
+        }
+        operation.finish_active();
+        return std::nullopt;
+    }
+    detail::db_write_set committed = std::move(operation.lease().committed_writes_);
+    committed.merge_from(std::move(transaction.committed_));
+    fail_transaction_statement(operation, transaction.on_failure_);
+    if (cache != nullptr && !committed.empty()) {
+        return invalidate_after_failure(detail::invalidate_db_writes(*cache, committed, io_metrics), failure);
+    }
+    std::rethrow_exception(failure);
+}
+
+detail::db_transaction_statement transaction_statement(auto& lease, bool track = true) {
+    return {
+        .slot_ = lease.slot_,
+        .recovery_ = lease.savepoints_.empty() ? detail::db_transaction_recovery::retire_lease : detail::db_transaction_recovery::recover_at_savepoint,
+        .on_failure_ = detail::db_transaction_failure_action::retain_lease,
+        .pending_ = lease.cache_ && track ? &lease.writes_ : nullptr,
+    };
+}
+
 }  // namespace
 
-db_transaction::lease_type::lease_type(detail::db_pool_ref_type client, std::size_t slot, operation_options options) noexcept :
+void detail::db_transaction_statement::record_boundary(bool certain) {
+    if (pending_->empty()) {
+        return;
+    }
+    if (certain && committed_.empty()) {
+        committed_ = std::exchange(*pending_, {});
+        return;
+    }
+    committed_.wildcard_ |= pending_->wildcard_;
+    for (auto& tag : pending_->tables_) {
+        if (std::ranges::find(committed_.tables_, tag) == committed_.tables_.end()) {
+            if (certain) {
+                committed_.tables_.push_back(std::move(tag));
+            } else {
+                committed_.tables_.push_back(tag);
+            }
+        }
+    }
+    if (certain) {
+        *pending_ = {};
+    }
+}
+
+db_transaction::lease_type::lease_type(detail::db_pool_ref_type client, std::size_t slot, operation_options options, detail::db_query_cache_state* cache) noexcept :
     client_(client),
     slot_(slot),
-    options_(std::move(options)) {}
+    options_(std::move(options)),
+    cache_(cache) {}
 
 void db_transaction::lease_type::abort() noexcept {
     detail::visit_db_pool<detail::db_pool_missing::ignore>(client_, [&](auto& client) noexcept {
@@ -76,14 +275,22 @@ void db_transaction::lease_type::abort() noexcept {
     });
 }
 
-db_transaction::db_transaction(detail::db_pool_ref_type client, std::size_t slot, operation_options options) :
-    state_(std::make_unique<state_type>(*this, lease_type{client, slot, std::move(options)})) {}
+void db_transaction::lease_type::schedule_rollback_cleanup() noexcept {
+    detail::visit_db_pool<detail::db_pool_missing::ignore>(client_, [&](auto& client) noexcept {
+        client.schedule_transaction_rollback(slot_);
+    });
+}
+
+db_transaction::db_transaction(detail::db_pool_ref_type client, std::size_t slot, operation_options options, detail::db_query_cache_state* cache, db_statement_policy default_policy) :
+    state_(std::make_shared<state_type>(*this, lease_type{client, slot, std::move(options), cache})),
+    statement_policy_(default_policy) {}
 
 db_transaction::db_transaction(db_transaction&& other) noexcept :
     request_link_(std::move(other.request_link_)),
     state_(std::move(other.state_)),
     io_metrics_(other.io_metrics_),
     request_stop_(std::move(other.request_stop_)),
+    statement_policy_(other.statement_policy_),
     registration_(std::move(other.registration_), *this) {
     if (other.option_borrows_ != 0) {
         std::terminate();
@@ -97,11 +304,33 @@ db_transaction::~db_transaction() {
     if (option_borrows_ != 0) {
         std::terminate();
     }
+    reset();
 }
 
 db_transaction_operations db_transaction::with_options(operation_options options) & {
     registration_.require_active();
-    return db_transaction_operations(*this, std::move(options));
+    return db_transaction_operations(*this, std::move(options), statement_policy_);
+}
+
+db_transaction_operations db_transaction::with_statement_policy(db_statement_policy policy) & {
+    registration_.require_active();
+    return db_transaction_operations(*this, operation_options{}, policy);
+}
+
+db_pipeline db_transaction::pipeline(operation_options options) & {
+    registration_.require_active();
+    if (!active()) {
+        throw std::logic_error("database transaction is not active");
+    }
+    return db_pipeline(*this, std::move(options), statement_policy_);
+}
+
+db_pipeline db_transaction_operations::pipeline(operation_options options) const {
+    registration_.require_active();
+    if (!transaction_->active()) {
+        throw std::logic_error("database transaction is not active");
+    }
+    return db_pipeline(*transaction_, override_operation_options(options_, std::move(options)), statement_policy_);
 }
 
 bool db_transaction::active() const noexcept {
@@ -131,102 +360,72 @@ detail::db_query_backend db_transaction::query_backend(const lease_type& lease) 
     return detail::db_query_backend{lease.client_, io_metrics_};
 }
 
-task<db_rows> db_transaction::query_task(const db_query& query, operation_options options) {
+task<db_rows> db_transaction::query_task(const db_query& query, operation_options options, std::optional<db_statement_policy> policy) {
     registration_.require_active();
+    if (query.cache_enabled().value_or(false)) {
+        throw std::logic_error("database query cache cannot be used inside a transaction");
+    }
     const auto backend = query_backend(state_->operation_.preparation_payload());
     auto plan = detail::db_query_plan::prepare(query, nullptr, backend);
     operation_guard_type operation(state_->operation_);
-    return query_plan_prepared<false>(std::move(plan), backend, std::move(operation), std::move(options), request_stop_);
+    return query_plan_prepared<false>(*state_, std::move(plan), backend, std::move(operation), std::move(options), request_stop_, policy.value_or(statement_policy_));
 }
 
-task<std::pair<db_rows, std::uint64_t>> db_transaction::query_and_count_task(const db_query& query, const db_query& count, operation_options options) {
+task<std::pair<db_rows, std::uint64_t>> db_transaction::query_and_count_task(const db_query& query, const db_query& count, operation_options options, std::optional<db_statement_policy> policy) {
     registration_.require_active();
+    if (query.cache_enabled().value_or(false) || count.cache_enabled().value_or(false)) {
+        throw std::logic_error("database query cache cannot be used inside a transaction");
+    }
     const auto backend = query_backend(state_->operation_.preparation_payload());
     auto plan = detail::db_query_plan::prepare(query, &count, backend);
     operation_guard_type operation(state_->operation_);
-    return query_plan_prepared<true>(std::move(plan), backend, std::move(operation), std::move(options), request_stop_);
+    return query_plan_prepared<true>(*state_, std::move(plan), backend, std::move(operation), std::move(options), request_stop_, policy.value_or(statement_policy_));
 }
 
 template <bool with_count>
-task<detail::db_query_result<with_count>> db_transaction::query_plan_prepared(detail::db_query_plan plan, detail::db_query_backend backend, operation_guard_type pending, operation_options options, stop_token request_stop) {
+task<detail::db_query_result<with_count>> db_transaction::query_plan_prepared(state_type& state, detail::db_query_plan plan, detail::db_query_backend backend, operation_guard_type pending, operation_options options, stop_token request_stop, db_statement_policy policy) {
     operation_guard_type operation(std::move(pending));
     operation.start();
-    auto linked = admit_db_operation(operation, std::move(options), request_stop);
-    const auto& lease_value = operation.lease();
-    const auto recovery = lease_value.savepoints_.empty() ? detail::db_transaction_recovery::retire_lease : detail::db_transaction_recovery::recover_at_savepoint;
-    detail::db_transaction_statement transaction{lease_value.slot_, recovery};
+    auto linked = admit_transaction_operation(state, operation, std::move(options), request_stop);
+    auto transaction = transaction_statement(operation.lease());
+    transaction.on_failure_ = detail::db_transaction_failure_action::abort_lease;
+    std::optional<detail::db_query_result<with_count>> result;
+    std::exception_ptr failure;
     try {
-        auto result_value = co_await detail::execute_db_query_plan<with_count>(std::move(plan), backend, linked.options(), &transaction);
-        operation.finish_active();
-        co_return result_value;
+        result.emplace(co_await detail::execute_db_query_plan<with_count>(std::move(plan), backend, linked.options(), &transaction, policy));
     } catch (...) {
-        fail_transaction_statement(operation, transaction.on_failure_);
-        throw;
+        failure = std::current_exception();
     }
+    if (auto cleanup = finish_transaction_statement(operation, transaction, backend.io_metrics_, failure)) {
+        co_await std::move(*cleanup);
+    }
+    co_return std::move(*result);
 }
-
-namespace {
-
-// MariaDB compares savepoint names as system identifiers, not with the
-// connection collation. Since 11.5 the identifier collation preserves accents.
-// Both utf8mb3 collations use UCS-2 sort weights; converting those weights
-// back to UTF-8 lets their ASCII keys share the round-trip-free path below.
-constexpr std::string_view maria_savepoint_key_sql =
-    "SELECT CONVERT(CONVERT(COALESCE("
-    "/*M!110500 WEIGHT_STRING(name COLLATE utf8mb3_general1400_as_ci), */ "
-    "WEIGHT_STRING(name COLLATE utf8mb3_general_ci)) USING ucs2) USING utf8mb4) "
-    "FROM (SELECT CONVERT(? USING utf8mb3) AS name) AS savepoint_name LIMIT 1";
-
-void apply_savepoint_transition(std::vector<std::string>& savepoints, std::string name, auto sp_op, db_driver driver) {
-    using op_type = decltype(sp_op);
-    const bool maria = driver == db_driver::mariadb;
-    if (!maria && sp_op == op_type::create) {
-        savepoints.emplace_back(std::move(name));
-        return;
-    }
-    for (std::size_t i = savepoints.size(); i > 0; --i) {
-        const auto& saved = savepoints[i - 1];
-        if (saved == name) {
-            if (sp_op == op_type::create) {
-                // MariaDB replaces the older savepoint without dropping the
-                // intervening savepoints. PostgreSQL keeps the older one.
-                savepoints.erase(savepoints.begin() + static_cast<std::ptrdiff_t>(i - 1));
-                break;
-            }
-            const auto erase_from = sp_op == op_type::rollback_to ? i : i - 1;
-            savepoints.erase(savepoints.begin() + static_cast<std::ptrdiff_t>(erase_from), savepoints.end());
-            return;
-        }
-    }
-    if (sp_op == op_type::create) {
-        savepoints.emplace_back(std::move(name));
-    }
-}
-
-}  // namespace
 
 template <typename result_type, bool exec_statement>
-task<result_type> db_transaction::run_statement(std::string sql, std::vector<db_value> params, operation_options options, savepoint_op sp_op, std::string savepoint_name) {
+task<result_type> db_transaction::run_statement(std::string sql, std::vector<db_value> params, db_statement_policy policy, operation_options options, savepoint_op sp_op, std::string savepoint_name, bool attach_to_scope) {
     operation_guard_type operation(state_->operation_);
-    return registration_.attach(statement_task<result_type, exec_statement>(std::move(sql), std::move(params), io_metrics_, std::move(operation), std::move(options), request_stop_, sp_op, std::move(savepoint_name)));
+    auto task_value = statement_task<result_type, exec_statement>(*state_, std::move(sql), std::move(params), policy, io_metrics_, std::move(operation), std::move(options), request_stop_, sp_op, std::move(savepoint_name));
+    return attach_to_scope ? registration_.attach(std::move(task_value)) : std::move(task_value);
 }
 
 template <typename result_type, bool exec_statement>
-task<result_type> db_transaction::statement_task(std::string sql, std::vector<db_value> params, request_io_metrics* io_metrics, operation_guard_type pending, operation_options options, stop_token request_stop, savepoint_op sp_op, std::string savepoint_name) {
+task<result_type> db_transaction::statement_task(state_type& state, std::string sql, std::vector<db_value> params, db_statement_policy policy, request_io_metrics* io_metrics, operation_guard_type pending, operation_options options, stop_token request_stop, savepoint_op sp_op, std::string savepoint_name) {
     scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     operation.start();
-    auto linked = admit_db_operation(operation, std::move(options), request_stop);
+    auto linked = admit_transaction_operation(state, operation, std::move(options), request_stop);
     auto& lease_value = operation.lease();
-    const auto recovery = lease_value.savepoints_.empty() ? detail::db_transaction_recovery::retire_lease : detail::db_transaction_recovery::recover_at_savepoint;
-    detail::db_transaction_statement transaction{lease_value.slot_, recovery, detail::db_transaction_failure_action::retain_lease};
+    auto transaction = transaction_statement(lease_value, sp_op == savepoint_op::none);
+    std::optional<std::conditional_t<std::is_void_v<result_type>, bool, result_type>> result;
+    std::exception_ptr failure;
     try {
         if constexpr (exec_statement) {
             auto driver = db_driver::unspecified;
             std::optional<operation_options> savepoint_budget;
             if (sp_op != savepoint_op::none) {
                 driver = detail::db_pool_driver(lease_value.client_);
-                if (driver == db_driver::mariadb && (sp_op == savepoint_op::create || recovery == detail::db_transaction_recovery::recover_at_savepoint)) {
+                if (driver == db_driver::mariadb && (sp_op == savepoint_op::create || transaction.recovery_ == detail::db_transaction_recovery::recover_at_savepoint)) {
                     if (std::ranges::any_of(savepoint_name, [](unsigned char ch) {
                         return ch >= 0x80;
                     })) {
@@ -235,9 +434,9 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
                         key_params.emplace_back(std::string_view(savepoint_name));
                         savepoint_budget.emplace(detail::db_remaining_options(linked.options(), deadline));
                         const auto keys = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-                            return client.query_on_transaction_slot(transaction, std::string(maria_savepoint_key_sql), std::move(key_params), *savepoint_budget);
+                            return client.query_on_transaction_slot(transaction, std::string(maria_savepoint_key_sql), std::move(key_params), *savepoint_budget, db_statement_policy::unnamed_one_shot);
                         });
-                        const auto key = detail::db_result_access::single_field(keys).value();
+                        const auto key = detail::db_result_access::single_field(keys).raw_text();
                         if (!key) {
                             throw conversion_error(conversion_error::code_type::unexpected_null, "database savepoint sort key is NULL");
                         }
@@ -249,8 +448,6 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
                             throw db_error(backend_error_code::timeout, driver, "database operation timed out");
                         }
                         savepoint_budget->timeout_ = deadline.timeout();
-                        // The lookup did not change the transaction; failure to
-                        // start the next statement can still leave the lease active.
                         transaction.on_failure_ = detail::db_transaction_failure_action::retain_lease;
                     } else {
                         for (char& ch : savepoint_name) {
@@ -262,50 +459,51 @@ task<result_type> db_transaction::statement_task(std::string sql, std::vector<db
                 }
             }
             auto result_value = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-                return client.execute_on_transaction_slot(transaction, std::move(sql), std::move(params), savepoint_budget ? *savepoint_budget : linked.options());
+                return client.execute_on_transaction_slot(transaction, std::move(sql), std::move(params), savepoint_budget ? *savepoint_budget : linked.options(), policy);
             });
             if (sp_op != savepoint_op::none) {
                 apply_savepoint_transition(lease_value.savepoints_, std::move(savepoint_name), sp_op, driver);
             }
-            operation.finish_active();
             if constexpr (!std::is_void_v<result_type>) {
-                co_return result_value;
-            } else {
-                co_return;
+                result.emplace(std::move(result_value));
             }
         } else {
             auto rows = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-                return client.query_on_transaction_slot(transaction, std::move(sql), std::move(params), linked.options());
+                return client.query_on_transaction_slot(transaction, std::move(sql), std::move(params), linked.options(), policy);
             });
             if constexpr (std::is_same_v<result_type, bool>) {
-                const auto result = detail::db_result_access::single_field(rows).template as<bool>();
+                result = detail::db_result_access::single_field(rows).template as<bool>();
                 if (!result) {
                     throw conversion_error(conversion_error::code_type::unexpected_null, "database boolean scalar is NULL");
                 }
-                operation.finish_active();
-                co_return *result;
-            } else {
-                operation.finish_active();
-                if constexpr (!std::is_void_v<result_type>) {
-                    co_return rows;
-                } else {
-                    co_return;
-                }
+            } else if constexpr (!std::is_void_v<result_type>) {
+                result.emplace(std::move(rows));
             }
         }
     } catch (...) {
-        fail_transaction_statement(operation, transaction.on_failure_);
-        throw;
+        failure = std::current_exception();
+    }
+    if (auto cleanup = finish_transaction_statement(operation, transaction, io_metrics, failure)) {
+        co_await std::move(*cleanup);
+    }
+    if constexpr (!std::is_void_v<result_type>) {
+        co_return std::move(*result);
     }
 }
 
 template <bool commit_lease>
-task<void> db_transaction::finish_task(request_io_metrics* io_metrics, operation_guard_type pending, operation_options options, stop_token request_stop) {
+task<void> db_transaction::finish_task(state_type& state, request_io_metrics* io_metrics, operation_guard_type pending, operation_options options, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     operation.start();
-    auto linked = admit_db_operation(operation, std::move(options), request_stop);
+    auto linked = admit_transaction_operation(state, operation, std::move(options), request_stop);
     auto& lease_value = operation.lease();
+    auto* cache = lease_value.cache_;
+    detail::db_write_set committed_writes = std::move(lease_value.committed_writes_);
+    detail::db_write_set pending_writes;
+    if constexpr (commit_lease) {
+        pending_writes = std::move(lease_value.writes_);
+    }
     auto finish = [&] {
         try {
             return detail::visit_db_pool(lease_value.client_, [&](auto& client) {
@@ -316,41 +514,135 @@ task<void> db_transaction::finish_task(request_io_metrics* io_metrics, operation
             throw;
         }
     }();
-    co_await std::move(finish);
+    std::exception_ptr failure;
+    try {
+        co_await std::move(finish);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (failure != nullptr) {
+        operation.finish_failed();
+        if constexpr (commit_lease) {
+            if (commit_outcome_ambiguous(failure)) {
+                committed_writes.merge_from(std::move(pending_writes));
+            }
+        }
+        if (cache != nullptr && !committed_writes.empty()) {
+            try {
+                co_await detail::invalidate_db_writes(*cache, committed_writes, io_metrics);
+            } catch (...) {
+                report_unhandled_failure("invalidating cache after failed transaction finish", std::current_exception());
+            }
+        }
+        std::rethrow_exception(failure);
+    }
     operation.finish_closed();
+    if constexpr (commit_lease) {
+        committed_writes.merge_from(std::move(pending_writes));
+    }
+    if (cache != nullptr && !committed_writes.empty()) {
+        co_await detail::invalidate_db_writes(*cache, committed_writes, io_metrics);
+    }
 }
 
-task<db_rows> db_transaction::start_query(std::string sql, std::vector<db_value> params, operation_options options) {
-    return run_statement<db_rows, false>(std::move(sql), std::move(params), std::move(options));
+task<std::vector<db_pipeline_result>> db_transaction::pipeline_task(std::weak_ptr<state_type> transaction_state, std::vector<detail::db_pipeline_command> commands, operation_options options) {
+    // A queued batch is not a lease. Resolve its original transaction only
+    // when started, after any moves, commit/rollback, or owner destruction.
+    const auto state = transaction_state.lock();
+    if (!state) {
+        throw std::logic_error("database transaction is not active");
+    }
+    operation_guard_type operation(state->operation_);
+    operation.start();
+    auto* io_metrics = state->owner_->io_metrics_;
+    scoped_request_io_timer timer(io_metrics, "db");
+    auto linked = admit_transaction_operation(*state, operation, std::move(options), state->owner_->request_stop_);
+    if (commands.empty()) {
+        operation.finish_active();
+        co_return std::vector<db_pipeline_result>{};
+    }
+    auto& lease_value = operation.lease();
+    auto transaction = transaction_statement(lease_value);
+    detail::db_pipeline_batch batch{commands};
+    std::vector<db_pipeline_result> results;
+    std::exception_ptr failure;
+    try {
+        results = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
+            return client.execute_pipeline_on_transaction_slot(transaction, batch, linked.options());
+        });
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (auto cleanup = finish_transaction_statement(operation, transaction, io_metrics, failure)) {
+        commands.clear();
+        co_await std::move(*cleanup);
+    }
+    co_return results;
 }
 
-task<db_exec_result> db_transaction::start_execute(std::string sql, std::vector<db_value> params, operation_options options) {
-    return run_statement<db_exec_result, true>(std::move(sql), std::move(params), std::move(options));
+task<db_rows> db_transaction::start_query(std::string sql, std::vector<db_value> params, db_statement_policy policy, operation_options options) {
+    return run_statement<db_rows, false>(std::move(sql), std::move(params), policy, std::move(options));
+}
+
+task<db_exec_result> db_transaction::start_execute(std::string sql, std::vector<db_value> params, db_statement_policy policy, operation_options options) {
+    return run_statement<db_exec_result, true>(std::move(sql), std::move(params), policy, std::move(options));
+}
+
+template <bool commit_lease>
+task<void> db_transaction::start_finish(operation_options options, bool attach_to_scope) {
+    registration_.require_active();
+    auto task_value = finish_task<commit_lease>(*state_, io_metrics_, operation_guard_type(state_->operation_), std::move(options), request_stop_);
+    return attach_to_scope ? registration_.attach(std::move(task_value)) : std::move(task_value);
 }
 
 task<void> db_transaction::commit(operation_options options) & {
-    registration_.require_active();
-    return registration_.attach(finish_task<true>(io_metrics_, operation_guard_type(state_->operation_), std::move(options), request_stop_));
+    return start_finish<true>(std::move(options), true);
 }
 
 task<void> db_transaction::rollback(operation_options options) & {
-    registration_.require_active();
-    return registration_.attach(finish_task<false>(io_metrics_, operation_guard_type(state_->operation_), std::move(options), request_stop_));
+    return start_finish<false>(std::move(options), true);
+}
+
+task<void> db_transaction::commit_in_scope(operation_options options) {
+    return start_finish<true>(std::move(options), false);
+}
+
+task<void> db_transaction::rollback_in_scope(operation_options options) {
+    return start_finish<false>(std::move(options), false);
 }
 
 task<void> db_transaction::savepoint(std::string_view name, operation_options options) & {
-    return run_identifier_command("SAVEPOINT ", name, std::move(options), savepoint_op::create);
+    return run_identifier_command("SAVEPOINT ", name, std::move(options), savepoint_op::create, true);
 }
 
 task<void> db_transaction::rollback_to_savepoint(std::string_view name, operation_options options) & {
-    return run_identifier_command("ROLLBACK TO SAVEPOINT ", name, std::move(options), savepoint_op::rollback_to);
+    return run_identifier_command("ROLLBACK TO SAVEPOINT ", name, std::move(options), savepoint_op::rollback_to, true);
 }
 
 task<void> db_transaction::release_savepoint(std::string_view name, operation_options options) & {
-    return run_identifier_command("RELEASE SAVEPOINT ", name, std::move(options), savepoint_op::release);
+    return run_identifier_command("RELEASE SAVEPOINT ", name, std::move(options), savepoint_op::release, true);
 }
 
-task<void> db_transaction::run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op) {
+task<void> db_transaction::savepoint_in_scope(std::string_view name, operation_options options) {
+    return run_identifier_command("SAVEPOINT ", name, std::move(options), savepoint_op::create, false);
+}
+
+task<void> db_transaction::rollback_to_savepoint_in_scope(std::string_view name, operation_options options) {
+    return run_identifier_command("ROLLBACK TO SAVEPOINT ", name, std::move(options), savepoint_op::rollback_to, false);
+}
+
+task<void> db_transaction::release_savepoint_in_scope(std::string_view name, operation_options options) {
+    return run_identifier_command("RELEASE SAVEPOINT ", name, std::move(options), savepoint_op::release, false);
+}
+
+void db_transaction::validate_savepoint_entry(std::string_view name) const {
+    registration_.require_active();
+    const auto& lease_value = state_->operation_.preparation_payload();
+    const auto& policy = detail::sql_dialect_policy(detail::db_pool_driver(lease_value.client_));
+    detail::validate_db_identifier(name, policy);
+}
+
+task<void> db_transaction::run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op, bool attach_to_scope) {
     registration_.require_active();
     const auto& lease_value = state_->operation_.preparation_payload();
     const auto& policy = detail::sql_dialect_policy(detail::db_pool_driver(lease_value.client_));
@@ -360,63 +652,111 @@ task<void> db_transaction::run_identifier_command(std::string_view prefix, std::
     sql.append(prefix);
     detail::append_db_quoted_identifier(sql, name, policy);
     auto sp_name = sp_op == savepoint_op::none ? std::string{} : std::string(name);
-    return run_statement<void, true>(std::move(sql), std::vector<db_value>{}, std::move(options), sp_op, std::move(sp_name));
+    return run_statement<void, true>(std::move(sql), std::vector<db_value>{}, db_statement_policy::unnamed_one_shot, std::move(options), sp_op, std::move(sp_name), attach_to_scope);
 }
 
 void db_transaction::require_postgresql_transaction(std::string_view feature) const {
+    registration_.require_active();
     if (query_driver() != db_driver::postgresql) {
         throw std::invalid_argument(std::string(feature) + " requires PostgreSQL");
     }
 }
 
-template <typename result_type>
-task<result_type> db_transaction::run_advisory_lock(std::string_view sql, std::span<const db_value> params, operation_options options) {
-    require_postgresql_transaction(std::is_void_v<result_type> ? "advisory_lock" : "try_advisory_lock");
-    return run_statement<result_type, false>(std::string(sql), detail::clone_db_values(params), std::move(options));
+pg_transaction::pg_transaction(db_transaction& transaction) :
+    transaction_(&transaction),
+    options_(),
+    statement_policy_(transaction.statement_policy_) {
+    transaction_->require_postgresql_transaction("pg_transaction");
+    ++transaction_->option_borrows_;
 }
 
-task<void> db_transaction::notify(std::string_view channel, std::string_view payload, operation_options options) & {
-    require_postgresql_transaction("database notify");
+pg_transaction::pg_transaction(const db_transaction_operations& operations) :
+    transaction_(operations.transaction_),
+    options_(operations.options_),
+    statement_policy_(operations.statement_policy_) {
+    transaction_->require_postgresql_transaction("pg_transaction");
+    ++transaction_->option_borrows_;
+}
+
+pg_transaction::pg_transaction(const pg_transaction& other) noexcept :
+    transaction_(other.transaction_),
+    options_(other.options_),
+    statement_policy_(other.statement_policy_) {
+    ++transaction_->option_borrows_;
+}
+
+pg_transaction::~pg_transaction() {
+    --transaction_->option_borrows_;
+}
+
+pg_transaction pg_transaction::with_options(operation_options options) const {
+    transaction_->registration_.require_active();
+    return pg_transaction(*transaction_, override_operation_options(options_, std::move(options)), statement_policy_);
+}
+
+pg_transaction pg_transaction::with_statement_policy(db_statement_policy policy) const {
+    transaction_->registration_.require_active();
+    return pg_transaction(*transaction_, options_, policy);
+}
+
+pg_transaction::pg_transaction(db_transaction& transaction, operation_options options, db_statement_policy statement_policy) noexcept :
+    transaction_(&transaction),
+    options_(std::move(options)),
+    statement_policy_(statement_policy) {
+    ++transaction_->option_borrows_;
+}
+
+task<void> pg_transaction::notify(std::string_view channel, std::string_view payload, operation_options options) const {
+    transaction_->require_postgresql_transaction("database notify");
     auto statement = detail::prepare_db_notify(channel, payload);
-    return run_statement<void, false>(std::move(statement.sql_), std::move(statement.params_), std::move(options));
+    return transaction_->run_statement<void, false>(std::move(statement.sql_), std::move(statement.params_), statement_policy_, override_operation_options(options_, std::move(options)));
 }
 
-task<void> db_transaction::advisory_lock(std::int64_t key, operation_options options) & {
+task<void> pg_transaction::advisory_lock(std::int64_t key, operation_options options) const {
+    transaction_->require_postgresql_transaction("advisory_lock");
     const std::array<db_value, 1> params{db_value(key)};
-    return run_advisory_lock<void>("SELECT \"pg_advisory_xact_lock\"($1::bigint)", params, std::move(options));
+    return transaction_->run_statement<void, false>("SELECT \"pg_advisory_xact_lock\"($1::bigint)", detail::clone_db_values(params), statement_policy_, override_operation_options(options_, std::move(options)));
 }
 
-task<void> db_transaction::advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) & {
+task<void> pg_transaction::advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) const {
+    transaction_->require_postgresql_transaction("advisory_lock");
     const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
-    return run_advisory_lock<void>("SELECT \"pg_advisory_xact_lock\"($1::integer, $2::integer)", params, std::move(options));
+    return transaction_->run_statement<void, false>("SELECT \"pg_advisory_xact_lock\"($1::integer, $2::integer)", detail::clone_db_values(params), statement_policy_, override_operation_options(options_, std::move(options)));
 }
 
-task<void> db_transaction::advisory_lock(std::string_view key, std::int64_t seed, operation_options options) & {
+task<void> pg_transaction::advisory_lock(std::string_view key, std::int64_t seed, operation_options options) const {
+    transaction_->require_postgresql_transaction("advisory_lock");
     const std::array<db_value, 2> params{db_value(key), db_value(seed)};
-    return run_advisory_lock<void>("SELECT \"pg_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", params, std::move(options));
+    return transaction_->run_statement<void, false>("SELECT \"pg_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params), statement_policy_, override_operation_options(options_, std::move(options)));
 }
 
-task<bool> db_transaction::try_advisory_lock(std::int64_t key, operation_options options) & {
+task<bool> pg_transaction::try_advisory_lock(std::int64_t key, operation_options options) const {
+    transaction_->require_postgresql_transaction("try_advisory_lock");
     const std::array<db_value, 1> params{db_value(key)};
-    return run_advisory_lock<bool>("SELECT \"pg_try_advisory_xact_lock\"($1::bigint)", params, std::move(options));
+    return transaction_->run_statement<bool, false>("SELECT \"pg_try_advisory_xact_lock\"($1::bigint)", detail::clone_db_values(params), statement_policy_, override_operation_options(options_, std::move(options)));
 }
 
-task<bool> db_transaction::try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) & {
+task<bool> pg_transaction::try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) const {
+    transaction_->require_postgresql_transaction("try_advisory_lock");
     const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
-    return run_advisory_lock<bool>("SELECT \"pg_try_advisory_xact_lock\"($1::integer, $2::integer)", params, std::move(options));
+    return transaction_->run_statement<bool, false>("SELECT \"pg_try_advisory_xact_lock\"($1::integer, $2::integer)", detail::clone_db_values(params), statement_policy_, override_operation_options(options_, std::move(options)));
 }
 
-task<bool> db_transaction::try_advisory_lock(std::string_view key, std::int64_t seed, operation_options options) & {
+task<bool> pg_transaction::try_advisory_lock(std::string_view key, std::int64_t seed, operation_options options) const {
+    transaction_->require_postgresql_transaction("try_advisory_lock");
     const std::array<db_value, 2> params{db_value(key), db_value(seed)};
-    return run_advisory_lock<bool>("SELECT \"pg_try_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", params, std::move(options));
+    return transaction_->run_statement<bool, false>("SELECT \"pg_try_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params), statement_policy_, override_operation_options(options_, std::move(options)));
 }
 
-task<void> db_transaction::declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params, bool scroll, operation_options options) & {
-    require_postgresql_transaction("declare_cursor");
+task<void> pg_transaction::declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params, pg_cursor_scroll scroll, operation_options options) const {
+    transaction_->require_postgresql_transaction("declare_cursor");
+    if (scroll != pg_cursor_scroll::no_scroll && scroll != pg_cursor_scroll::scroll) {
+        throw std::invalid_argument("unknown PostgreSQL cursor scroll mode");
+    }
     detail::validate_db_sql_text(sql);
     constexpr const auto& policy = detail::postgresql_dialect_policy;
     detail::validate_db_identifier(name, policy);
-    const std::string_view mode = scroll ? " SCROLL CURSOR FOR " : " NO SCROLL CURSOR FOR ";
+    const std::string_view mode = scroll == pg_cursor_scroll::scroll ? " SCROLL CURSOR FOR " : " NO SCROLL CURSOR FOR ";
     std::string command;
     command.reserve(8 + name.size() + 2 + mode.size() + sql.size());
     command.append("DECLARE ");
@@ -424,41 +764,44 @@ task<void> db_transaction::declare_cursor(std::string_view name, std::string_vie
     command.append(mode);
     command.append(sql);
     auto owned_params = detail::clone_db_values(params);
-    return run_statement<void, true>(std::move(command), std::move(owned_params), std::move(options));
+    return transaction_->run_statement<void, true>(std::move(command), std::move(owned_params), db_statement_policy::unnamed_one_shot, override_operation_options(options_, std::move(options)));
 }
 
-task<db_rows> db_transaction::fetch_cursor(std::string_view name, std::uint64_t count, operation_options options) & {
-    require_postgresql_transaction("fetch_cursor");
-    // PostgreSQL parses numeric FETCH counts as signed 32-bit integer literals.
-    if (count > static_cast<std::uint64_t>((std::numeric_limits<std::int32_t>::max)())) {
-        throw std::invalid_argument("cursor fetch count exceeds PostgreSQL's signed 32-bit range");
-    }
+task<db_rows> pg_transaction::fetch_cursor(std::string_view name, pg_cursor_count count, operation_options options) const {
+    transaction_->require_postgresql_transaction("fetch_cursor");
     constexpr const auto& policy = detail::postgresql_dialect_policy;
     detail::validate_db_identifier(name, policy);
     std::string sql;
     sql.reserve(14 + 20 + 6 + name.size() + 2);
     sql.append("FETCH FORWARD ");
-    detail::append_db_number(sql, count);
+    detail::append_db_number(sql, static_cast<std::uint64_t>(count.value()));
     sql.append(" FROM ");
     detail::append_db_quoted_identifier(sql, name, policy);
-    return run_statement<db_rows, false>(std::move(sql), std::vector<db_value>{}, std::move(options));
+    return transaction_->run_statement<db_rows, false>(std::move(sql), std::vector<db_value>{}, db_statement_policy::unnamed_one_shot, override_operation_options(options_, std::move(options)));
 }
 
-task<void> db_transaction::close_cursor(std::string_view name, operation_options options) & {
-    require_postgresql_transaction("close_cursor");
-    return run_identifier_command("CLOSE ", name, std::move(options));
+task<void> pg_transaction::close_cursor(std::string_view name, operation_options options) const {
+    transaction_->require_postgresql_transaction("close_cursor");
+    return transaction_->run_identifier_command("CLOSE ", name, override_operation_options(options_, std::move(options)));
 }
 
 void db_transaction::reset() noexcept {
     if (state_ != nullptr) {
-        state_->operation_.reset();
+        if (auto active = state_->operation_.release_active(); active.has_value()) {
+            auto* cache = active->cache_;
+            auto committed = std::move(active->committed_writes_);
+            active->schedule_rollback_cleanup();
+            if (cache != nullptr && !committed.empty()) {
+                cache->schedule_invalidate_writes(std::move(committed));
+            }
+        } else {
+            state_->operation_.reset();
+        }
     }
+    request_stop_ = {};
 }
 
-// A streaming query result: the rows arrive one at a time from a pooled
-// connection the result holds for as long as it is active, and every exit --
-// exhaustion, explicit close, failure, or destruction -- must return that
-// connection exactly once.
+// Streaming result implementation.
 
 db_stream_result::lease_type::lease_type(detail::db_pool_ref_type client, std::size_t slot, operation_options options) noexcept :
     client_(client),
@@ -471,9 +814,13 @@ void db_stream_result::lease_type::abort() noexcept {
     });
 }
 
-db_stream_result::state_type::state_type(lease_type lease, std::vector<std::string> column_names) noexcept :
-    column_names_(std::move(column_names)),
-    operation_(std::move(lease)) {}
+db_stream_result::state_type::state_type(lease_type lease, std::vector<std::string> column_names) :
+    column_names_(column_names),
+    row_storage_(),
+    operation_(std::move(lease)) {
+    row_storage_.column_names_ = std::move(column_names);
+    detail::db_result_access::finalize_columns(row_storage_);
+}
 
 db_stream_result::db_stream_result(detail::db_pool_ref_type client, std::size_t slot, std::vector<std::string> column_names, operation_options options) :
     state_(std::make_unique<state_type>(lease_type{client, slot, std::move(options)}, std::move(column_names))) {}
@@ -509,10 +856,10 @@ void db_stream_result::expire_capability() noexcept {
 
 task<std::optional<db_row>> db_stream_result::read(operation_options operation) & {
     registration_.require_active();
-    return registration_.attach(read_task(io_metrics_, operation_guard_type(state_->operation_), state_->column_names_, std::move(operation), request_stop_));
+    return registration_.attach(read_task(io_metrics_, state_->row_storage_, operation_guard_type(state_->operation_), std::move(operation), request_stop_));
 }
 
-task<std::optional<db_row>> db_stream_result::read_task(request_io_metrics* io_metrics, operation_guard_type pending, std::vector<std::string>& column_names, operation_options operation_value, stop_token request_stop) {
+task<std::optional<db_row>> db_stream_result::read_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type pending, operation_options operation_value, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     operation.start();
@@ -521,17 +868,26 @@ task<std::optional<db_row>> db_stream_result::read_task(request_io_metrics* io_m
     auto read_op = [&] {
         try {
             return detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-                return client.read_stream_row(lease_value.slot_, lease_value.fields_, column_names, effective.options());
+                return client.read_stream_row(lease_value.slot_, row_storage, effective.options());
             });
         } catch (...) {
+            row_storage = {};
             lease_value.abort();
             throw;
         }
     }();
-    auto row = co_await std::move(read_op);
+    std::optional<db_row> row;
+    try {
+        row = co_await std::move(read_op);
+    } catch (...) {
+        row_storage = {};
+        operation.finish_failed();
+        throw;
+    }
     if (row) {
         operation.finish_active();
     } else {
+        row_storage = {};
         operation.finish_closed();
     }
     co_return row;
@@ -539,13 +895,14 @@ task<std::optional<db_row>> db_stream_result::read_task(request_io_metrics* io_m
 
 task<void> db_stream_result::close(operation_options operation) & {
     registration_.require_active();
-    return registration_.attach(close_task(io_metrics_, operation_guard_type(state_->operation_), std::move(operation), request_stop_));
+    return registration_.attach(close_task(io_metrics_, state_->row_storage_, operation_guard_type(state_->operation_), std::move(operation), request_stop_));
 }
 
-task<void> db_stream_result::close_task(request_io_metrics* io_metrics, operation_guard_type pending, operation_options operation_value, stop_token request_stop) {
+task<void> db_stream_result::close_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type pending, operation_options operation_value, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     if (operation.finished()) {
+        row_storage = {};
         co_return;
     }
     operation.start();
@@ -557,17 +914,26 @@ task<void> db_stream_result::close_task(request_io_metrics* io_metrics, operatio
                 return client.close_stream(lease_value.slot_, effective.options());
             });
         } catch (...) {
+            row_storage = {};
             lease_value.abort();
             throw;
         }
     }();
-    co_await std::move(close_op);
+    try {
+        co_await std::move(close_op);
+    } catch (...) {
+        row_storage = {};
+        operation.finish_failed();
+        throw;
+    }
+    row_storage = {};
     operation.finish_closed();
 }
 
 void db_stream_result::reset() noexcept {
     if (state_ != nullptr) {
         state_->operation_.reset();
+        state_->row_storage_ = {};
     }
     request_stop_ = {};
 }

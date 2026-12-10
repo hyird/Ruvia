@@ -50,10 +50,10 @@ std::optional<bool> parse_http_capsule_protocol(std::string_view value) noexcept
     // RFC 8941 4.2: only SP surrounds a top-level Item; OWS (with HTAB)
     // belongs between List and Dictionary members.
     parser.spaces();
-    if (!parser.empty() || item.kind_ != http_structured_item::kind_type::boolean) {
+    if (!parser.empty()) {
         return std::nullopt;
     }
-    return item.boolean_;
+    return item.boolean();
 }
 
 std::optional<http_udp_datagram_view> decode_http_udp_datagram(byte_view input) noexcept {
@@ -84,8 +84,8 @@ tl::expected<std::size_t, http_capsule_codec_error> encode_http_capsule_header(m
 
 http_capsule_decoder::http_capsule_decoder(http_capsule_options config) :
     config_(config) {
-    if (config.max_capsule_bytes_ > quic_varint_max) {
-        throw std::invalid_argument("capsule length exceeds varint range");
+    if (config.max_capsule_bytes_ == 0 || config.max_capsule_bytes_ > quic_varint_max) {
+        throw std::invalid_argument("invalid capsule byte limit");
     }
 }
 
@@ -97,25 +97,29 @@ void http_capsule_decoder::reset() noexcept {
     remaining_ = 0;
     mode_ = payload_mode::deliver;
     payload_ = false;
-    state_ = decoder_state::active;
+    state_ = codec_state::active;
 }
 
-http_capsule_feed_result http_capsule_decoder::feed(byte_view input, bool fin, http_capsule_callback_type callback_value, void* context_value, http_capsule_retention retention) & {
-    return feed_impl(input, fin, callback_value, context_value, false, retention);
+http_capsule_feed_result http_capsule_decoder::feed(byte_view input, http_stream_end end_stream, http_capsule_callback callback_value, void* context_value, http_capsule_retention retention) & {
+    return feed_impl(input, end_stream, callback_value, context_value, false, retention);
 }
 
-http_capsule_feed_result http_capsule_decoder::feed_one(byte_view input, bool fin, http_capsule_callback_type callback_value, void* context_value, http_capsule_retention retention) & {
-    return feed_impl(input, fin, callback_value, context_value, true, retention);
+http_capsule_feed_result http_capsule_decoder::feed_one(byte_view input, http_stream_end end_stream, http_capsule_callback callback_value, void* context_value, http_capsule_retention retention) & {
+    return feed_impl(input, end_stream, callback_value, context_value, true, retention);
 }
 
-http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, bool fin, http_capsule_callback_type callback_value, void* context_value, bool one, http_capsule_retention retention) {
+http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, http_stream_end end_stream, http_capsule_callback callback_value, void* context_value, bool one, http_capsule_retention retention) {
+    if (end_stream != http_stream_end::keep_open && end_stream != http_stream_end::end_stream) {
+        throw std::invalid_argument("invalid HTTP stream end flag");
+    }
+    const bool fin = http_stream_ends(end_stream);
     if (feeding_) {
         throw std::logic_error("recursive capsule feed");
     }
-    if (state_ == decoder_state::failed) {
+    if (state_ == codec_state::failed) {
         return http_capsule_feed_result(0, http_capsule_decode_failure(error_));
     }
-    if (state_ == decoder_state::finished) {
+    if (state_ == codec_state::finished) {
         return http_capsule_feed_result(0, decode_complete{});
     }
     struct feeding_guard final {
@@ -132,7 +136,7 @@ http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, bool f
     bool completed{};
     const auto fail = [&](http_capsule_decode_error error) noexcept {
         error_ = error;
-        state_ = decoder_state::failed;
+        state_ = codec_state::failed;
         return http_capsule_feed_result(initial_size - input.size(), http_capsule_decode_failure(error));
     };
     const auto limit_reached = [&]() noexcept {
@@ -237,18 +241,18 @@ http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, bool f
             if (payload_ || header_size_ != 0) {
                 return fail(http_capsule_decode_error::truncated);
             }
-            state_ = decoder_state::finished;
+            state_ = codec_state::finished;
         }
         if (one && completed) {
             return http_capsule_feed_result(consumed, http_capsule_boundary{});
         }
-        if (state_ == decoder_state::finished) {
+        if (state_ == codec_state::finished) {
             return http_capsule_feed_result(consumed, decode_complete{});
         }
         return http_capsule_feed_result(consumed, decode_need_input{});
     } catch (...) {
         error_ = http_capsule_decode_error::truncated;
-        state_ = decoder_state::failed;
+        state_ = codec_state::failed;
         throw;
     }
 }

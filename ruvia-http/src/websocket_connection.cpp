@@ -231,7 +231,7 @@ public:
         }
         websocket_frame_header_bytes header{};
         const bool masked = role_ == websocket_connection_role::client;
-        websocket_mask_key_type mask{};
+        websocket_mask_key mask{};
         if (masked && !mask_key_generator_(mask_key_context_, mask)) {
             throw std::runtime_error("failed to generate WebSocket client mask key");
         }
@@ -272,15 +272,15 @@ public:
         }
     }
 
-    void fail(std::uint16_t code) {
+    void fail(websocket_close_code code) {
         if (eof_received_) {
             close_phase_ = close_phase_type::transport_end_ready;
             return;
         }
         if (close_phase_ == close_phase_type::open) {
             // Every protocol failure code is a valid Close code, so encoding succeeds.
-            const auto payload_value = encode_websocket_close_payload(websocket_close_code(code), {});
-            append_frame(websocket_opcode::close, payload_value.encoded()->view());
+            const auto payload_value = encode_websocket_close_payload(code, {});
+            append_frame(websocket_opcode::close, payload_value->text());
             close_phase_ = close_phase_type::final_output_queued;
             return;
         }
@@ -446,7 +446,7 @@ public:
     std::optional<websocket_outbound_fragments> outbound_fragments_;
 
     websocket_connection_role role_{websocket_connection_role::server};
-    websocket_mask_key_generator_type mask_key_generator_{nullptr};
+    websocket_mask_key_generator mask_key_generator_{nullptr};
     void* mask_key_context_{nullptr};
 
     close_phase_type close_phase_{close_phase_type::open};
@@ -515,7 +515,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
         impl_->assembler_.release_completed(impl_->receive_storage_);
 
         const auto protocol_failure_event = [this](websocket_protocol_failure failure) {
-            const auto close_code = websocket_protocol_failure_close_code(failure);
+            const websocket_close_code close_code(websocket_protocol_failure_close_code(failure));
             impl_->fail(close_code);
             impl_->record_termination(websocket_failure_termination(failure));
             return websocket_event::protocol_error(close_code);
@@ -527,7 +527,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
         };
         for (;;) {
             const auto read = websocket_try_read_frame(*impl_->input_, impl_->pending_consume_, impl_->receive_message_limit_, frame_options);
-            if (const auto* need_input = read.need_input()) {
+            if (const auto* need_input = read.get_if<websocket_frame_need_input>()) {
                 if (impl_->eof_received_) {
                     impl_->finish_at_eof();
                     impl_->assembler_.discard(impl_->receive_storage_);
@@ -537,12 +537,12 @@ std::optional<websocket_event> websocket_connection::next_event() & {
                 impl_->needed_input_bytes_ = need_input->missing_bytes();
                 return std::nullopt;
             }
-            if (const auto* failure = read.failure()) {
+            if (const auto* failure = read.get_if<websocket_frame_read_failure>()) {
                 return protocol_failure_event(failure->error());
             }
 
             impl_->bytes_received_ = saturating_add<std::uint64_t>(impl_->bytes_received_, impl_->pending_consume_);
-            const auto& frame = *read.frame();
+            const auto& frame = *read.get_if<websocket_frame_view>();
             const auto inbound = impl_->assembler_.accept(frame, impl_->receive_message_limit_, impl_->receive_storage_);
             if (const auto* failure = inbound.failure()) {
                 return protocol_failure_event(failure->error());
@@ -564,18 +564,20 @@ std::optional<websocket_event> websocket_connection::next_event() & {
                 if (control->opcode() == websocket_opcode::pong) {
                     return websocket_event::pong(payload_value);
                 }
-                // Close: the frame reader admits no other control opcode.
-                std::uint16_t code = 1005;
+                // Close: the frame reader admits no other control opcode, and
+                // already validated any 2-byte status code against websocket_close_code.
+                std::optional<websocket_close_code> code;
                 if (payload_value.size() >= 2) {
-                    code = detail::read_websocket_uint16(as_bytes(payload_value));
+                    code = websocket_close_code(detail::read_websocket_uint16(as_bytes(payload_value)));
                 }
                 const auto reason = payload_value.size() > 2 ? payload_value.substr(2) : std::string_view{};
                 if (impl_->eof_received_) {
                     impl_->record_termination(impl_->close_phase_ == close_phase_type::open ? websocket_termination::peer_close : websocket_termination::local_close);
                     impl_->close_phase_ = close_phase_type::transport_end_ready;
                 } else if (impl_->close_phase_ == close_phase_type::open) {
-                    // Echo when the status is also valid for our role.
-                    const auto reply = can_send_websocket_close_code(impl_->role_, code) ? payload_value : std::string_view{};
+                    // Echo when the status is also valid for our role; an empty
+                    // Close payload (no wire status code) echoes an empty Close.
+                    const auto reply = (code.has_value() && can_send_websocket_close_code(impl_->role_, code->value())) ? payload_value : std::string_view{};
                     impl_->append_frame(websocket_opcode::close, reply);
                     impl_->close_phase_ = impl_->handshake_complete_phase();
                     impl_->record_termination(websocket_termination::peer_close);
@@ -590,7 +592,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
 
             const auto& inbound_message = *inbound.message();
             const auto& message = inbound_message.message();
-            auto payload = message.payload();
+            auto payload = message.text();
             const bool compressed = inbound_message.content_encoding() == detail::websocket_inbound_content_encoding::per_message_deflate;
             if (compressed) {
                 // The decoder appends; start each message with an empty output
@@ -740,7 +742,7 @@ websocket_frame_submit_status websocket_connection::submit_frame(websocket_opcod
 }
 
 websocket_frame_submit_status websocket_connection::submit_frame(websocket_opcode opcode, websocket_borrowed_payload payload_value, websocket_frame_options options) {
-    return impl_->submit_frame(opcode, payload_value.bytes(), options, websocket_payload_storage::borrow);
+    return impl_->submit_frame(opcode, payload_value.text(), options, websocket_payload_storage::borrow);
 }
 
 websocket_close_submit_status websocket_connection::submit_close(websocket_close_code code, std::string_view reason) {
@@ -755,15 +757,15 @@ websocket_close_submit_status websocket_connection::submit_close(websocket_close
         return websocket_close_submit_status::invalid_code;
     }
     const auto payload_value = encode_websocket_close_payload(code, reason);
-    if (const auto* failure = payload_value.failure()) {
-        switch (failure->error()) {
+    if (!payload_value) {
+        switch (payload_value.error()) {
             case websocket_close_payload_encode_error::invalid_reason:
                 return websocket_close_submit_status::invalid_reason;
             case websocket_close_payload_encode_error::reason_too_large:
                 return websocket_close_submit_status::reason_too_large;
         }
     }
-    impl_->append_frame(websocket_opcode::close, payload_value.encoded()->view());
+    impl_->append_frame(websocket_opcode::close, payload_value->text());
     impl_->close_phase_ = close_phase_type::local_close_queued;
     return websocket_close_submit_status::accepted;
 }

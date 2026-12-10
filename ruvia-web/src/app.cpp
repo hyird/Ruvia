@@ -59,7 +59,8 @@ void set_worker_config(app_state& state_value, const application_worker_config& 
 
 }  // namespace
 
-app_state::app_state() {
+app_state::app_state() :
+    env_(env::from_process()) {
     // listen() keeps loaded TLS credentials here; initializing OpenSSL first registers its atexit cleanup before the app singleton completes, so the app is destroyed first.
     if (OPENSSL_init_ssl(0, nullptr) != 1) {
         throw std::runtime_error("failed to initialize OpenSSL");
@@ -231,7 +232,9 @@ application& application::document_root(document_root_config config) & {
     if (config.root_.empty()) {
         throw std::invalid_argument("document root must not be empty");
     }
-    detail::ensure_positive_duration(config.refresh_interval_, "document root refresh interval must be greater than zero");
+    if (config.refresh_interval_.has_value()) {
+        detail::ensure_positive_duration(*config.refresh_interval_, "document root refresh interval must be greater than zero");
+    }
     detail::validate_static_root_options(config.static_options_);
     const auto precompression = make_static_root_precompression_options(config);
 
@@ -239,10 +242,7 @@ application& application::document_root(document_root_config config) & {
     http_assign_native_path(replacement.root_, config.root_);
     replacement.refresh_interval_ = config.refresh_interval_;
     replacement.precompression_ = precompression;
-    replacement.resident_ = detail::static_root_resident_options{
-        .max_file_bytes_ = config.static_options_.resident_max_bytes_.value_or(std::size_t{64} * 1024),
-        .budget_bytes_ = config.static_options_.resident_budget_bytes_.value_or(std::size_t{16} * 1024 * 1024),
-    };
+    replacement.resident_ = detail::make_static_root_resident_options(config.static_options_);
 
     std::optional<detail::app_document_root_config> retired;
     return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&replacement, &retired](detail::app_state& state_value) {

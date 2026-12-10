@@ -10,6 +10,8 @@
 #include <string_view>
 #include <utility>
 
+#include <tl/expected.hpp>
+
 #include "context_access.h"
 #include "http_client_response_state.h"
 #include "inline_storage.h"
@@ -37,17 +39,11 @@
 namespace ruvia {
 namespace {
 
-void check_response_operation_affinity(const detail::http_client_response_state& state_value) noexcept {
-    if (!state_value.memory_domain().worker().is_current()) {
-        std::terminate();
-    }
-}
-
 detail::http_client_response_state& require_response_body_state(detail::http_client_response_state* state_value) {
     if (state_value == nullptr) {
         throw std::logic_error("response owner has moved");
     }
-    check_response_operation_affinity(*state_value);
+    state_value->require_owner_worker("HTTP response requires its owner worker");
     return *state_value;
 }
 
@@ -116,7 +112,7 @@ void announce_forwarded_trailers(http_response_headers& headers, std::string_vie
         return valid;
     });
     if (valid && !prefix.empty()) {
-        headers.header("trailer", filtered.empty() ? prefix : std::string_view(filtered), {.mode_ = announced ? http_response_header_mode::append : http_response_header_mode::replace});
+        headers.header("trailer", filtered.empty() ? prefix : std::string_view(filtered), announced ? http_response_header_mode::append : http_response_header_mode::replace);
         announced = true;
     }
 }
@@ -133,7 +129,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
         throw std::logic_error("cannot forward decoded HTTP response content with Cache-Control: no-transform; repeat the upstream request with decode_content_ = false");
     }
     auto& head = detail::context_access::stream_head(output.context_);
-    const auto fields = std::span<const http_header>(state.headers_);
+    const auto& fields = state.headers_;
     const auto nominated = parse_http_connection_nominated_fields(fields);
     if (nominated.status() != http_connection_fields_status::valid) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
@@ -165,7 +161,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
             continue;
         }
         if (!is_http_hop_by_hop_or_nominated_field(name, nominated) && !describes_original_bytes(name, change)) {
-            const bool repeated = std::any_of(fields.begin(), field, [name](const http_header& previous) {
+            const bool repeated = std::any_of(fields.begin(), field, [name](http_header_view previous) {
                 return previous.name().size() == name.size() && http_ascii_equals_ignore_case(previous.name(), name);
             });
             const auto mode = repeated ? http_response_header_mode::append : http_response_header_mode::replace;
@@ -173,9 +169,9 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
             // Content codings are part of the representation, so the wire
             // validator cannot remain strong after decoding (RFC 9110 §8.8.3.3).
             if (change == forwarded_body_change::decoded && http_ascii_equals_ignore_case(name, "etag") && is_strong_http_entity_tag(http_trim_ows(value))) {
-                staged.header(name, weaken_http_etag(value), {.mode_ = mode});
+                staged.header(name, weaken_http_etag(value), mode);
             } else {
-                staged.header(name, value, {.mode_ = mode});
+                staged.header(name, value, mode);
             }
         }
     }
@@ -242,8 +238,8 @@ task<void> finish_forwarded_response(response_stream_writer& writer, const detai
 
 // Each frame binds one scope. The destination frame also pins response storage
 // while its source-bound consumer commits headers, writes and finishes.
-task<void> pipe_response_in_destination([[maybe_unused]] http_client_response response, task<void> source) {
-    co_await std::move(source);
+task<tl::expected<void, http_client_failure>> pipe_response_in_destination([[maybe_unused]] http_client_response response, task<tl::expected<void, http_client_failure>> source) {
+    co_return co_await std::move(source);
 }
 
 }  // namespace
@@ -251,84 +247,107 @@ task<void> pipe_response_in_destination([[maybe_unused]] http_client_response re
 namespace detail {
 
 template <>
-task<void> http_client_response_state::consume_body<void>(operation_options operation, http_client_response_output output) {
+task<tl::expected<void, http_client_failure>> http_client_response_state::consume_body<void>(operation_options operation, http_client_response_output output) {
     auto& state_value = *this;
-    auto activity = claim_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
+    auto activity = acquire_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
     const operation_steps steps(operation);
-    const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
     auto change = forwarded_body_change::unchanged;
-    if (output.forwarded_) {
-        state_value.throw_if_read_interrupted();
-        state_value.release_consumed_body_prefix();
-        // Capture application consumption before any downstream writes advance
-        // the shared cursor. The trailers use the same decision as the head.
-        change = forwarded_body_changes(state_value, *output.forwarded_);
-        auto prepare = [&] {
-            prepare_forwarded_response_head(state_value, *output.forwarded_, change);
-        };
-        try {
-            if (co_await streaming_access::commit_prepared(output.writer_, function_ref<void()>(prepare), state_value.downstream_step(steps)) == stream_commit_result::completed) {
-                co_return;
-            }
-        } catch (...) {
-            state_value.rethrow_downstream_failure(steps);
+    bool forwarded_head = false;
+    const auto require_source = [&state_value] {
+        state_value.rethrow_response_failure();
+        if (state_value.pool_closed_) {
+            throw state_value.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body forwarding failed");
         }
-    }
-    for (;;) {
-        // A forward is bounded as a whole: its bound also ends it between
-        // chunks that are already buffered.
-        state_value.throw_if_read_interrupted();
-        // Reclaim a returned borrow only at the next consumption step. A pipe
-        // commits its cursor only after the downstream write succeeds.
-        state_value.release_consumed_body_prefix();
-        while (state_value.awaiting_body_delivery()) {
+    };
+    try {
+        const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
+        if (output.forwarded_) {
             state_value.throw_if_read_interrupted();
-            co_await state_value.body_signal_.wait();
-        }
-        promote_pending_body();
-        if (state_value.offset_ == state_value.buffered_.size()) {
-            state_value.rethrow_response_failure();
-            if (state_value.pool_closed_) {
-                throw state_value.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body forwarding failed");
-            }
-            state_value.discard_response_body();
-            if (output.forwarded_) {
-                try {
-                    co_await finish_forwarded_response(output.writer_, state_value, change, steps);
-                } catch (...) {
-                    state_value.rethrow_downstream_failure(steps);
+            state_value.release_consumed_body_prefix();
+            // Capture application consumption before any downstream writes advance
+            // the shared cursor. The trailers use the same decision as the head.
+            change = forwarded_body_changes(state_value, *output.forwarded_);
+            auto prepare = [&] {
+                require_source();
+                prepare_forwarded_response_head(state_value, *output.forwarded_, change);
+            };
+            try {
+                if (co_await streaming_access::commit_prepared(output.writer_, function_ref<void()>(prepare), state_value.downstream_step(steps)) == stream_commit_result::completed) {
+                    co_return tl::expected<void, http_client_failure>{};
                 }
+                forwarded_head = true;
+            } catch (...) {
+                state_value.rethrow_downstream_failure(steps);
             }
-            co_return;
         }
-        const auto available = state_value.buffered_.size() - state_value.offset_;
-        const auto chunk = std::string_view(state_value.buffered_).substr(state_value.offset_, available);
-        try {
-            co_await streaming_access::write_borrowed(output.writer_, chunk, state_value.downstream_step(steps));
-        } catch (...) {
-            state_value.rethrow_downstream_failure(steps);
+        for (;;) {
+            // A forward is bounded as a whole: its bound also ends it between
+            // chunks that are already buffered.
+            state_value.throw_if_read_interrupted();
+            // Reclaim a returned borrow only at the next consumption step. A pipe
+            // commits its cursor only after the downstream write succeeds.
+            state_value.release_consumed_body_prefix();
+            promote_pending_body();
+            while (state_value.awaiting_body_delivery()) {
+                state_value.throw_if_read_interrupted();
+                co_await state_value.body_signal_.wait();
+                promote_pending_body();
+            }
+            promote_pending_body();
+            const auto buffered = state_value.buffered_body();
+            if (state_value.offset_ == buffered.size()) {
+                require_source();
+                state_value.discard_response_body();
+                if (output.forwarded_) {
+                    try {
+                        co_await finish_forwarded_response(output.writer_, state_value, change, steps);
+                    } catch (...) {
+                        state_value.rethrow_downstream_failure(steps);
+                    }
+                }
+                co_return tl::expected<void, http_client_failure>{};
+            }
+            const auto chunk = buffered.substr(state_value.offset_);
+            try {
+                co_await streaming_access::write_borrowed(output.writer_, chunk, state_value.downstream_step(steps));
+            } catch (...) {
+                state_value.rethrow_downstream_failure(steps);
+            }
+            state_value.offset_ += chunk.size();
+            state_value.consumed_body_bytes_ = saturating_add(state_value.consumed_body_bytes_, static_cast<std::uint64_t>(chunk.size()));
         }
-        state_value.offset_ += available;
-        state_value.consumed_body_bytes_ = saturating_add(state_value.consumed_body_bytes_, static_cast<std::uint64_t>(available));
+    } catch (const http_client_error& error) {
+        // A terminal upstream failure must not let handler return synthesize
+        // a clean end-of-body. A body-only local read interrupt, unlike a
+        // failed exchange, leaves the source available to resume.
+        if (forwarded_head || (!output.forwarded_ && (state_value.failure_ || state_value.pool_closed_))) {
+            streaming_access::abort_committed(output.writer_);
+        }
+        co_return tl::unexpected(http_client_failure::from_error(error));
     }
 }
 
 }  // namespace detail
 
-task<void> http_client_response_body::pipe_to(response_stream_writer& output, operation_options operation) & {
+task<tl::expected<void, http_client_failure>> http_client_response_body::pipe_to(response_stream_writer& output, operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
-    return state_value.body_operation_scope_.attach(state_value.consume_body<void>(std::move(operation), {output}));
+    auto& destination = detail::streaming_access::operation_scope(output);
+    if (!state_value.body_operation_scope_.active() || !destination.active()) {
+        throw std::logic_error("HTTP response pipe_to scope is closed");
+    }
+    auto source = state_value.body_operation_scope_.attach(state_value.consume_body<void>(std::move(operation), {output}));
+    return destination.attach(pipe_response_in_destination(http_client_response(&state_value), std::move(source)));
 }
 
-task<void> http_client_response::pipe_to(context& output, operation_options operation) & {
+task<tl::expected<void, http_client_failure>> http_client_response::pipe_to(context& output, operation_options operation) & {
     return pipe_to_destination(output, output.stream(), output.operation_scope_, std::move(operation));
 }
 
-task<void> http_client_response::pipe_to(request_stream& output, operation_options operation) & {
+task<tl::expected<void, http_client_failure>> http_client_response::pipe_to(request_stream& output, operation_options operation) & {
     return pipe_to_destination(output.context_, output.stream(), output.operation_scope_, std::move(operation));
 }
 
-task<void> http_client_response::pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::operation_scope& destination, operation_options operation) {
+task<tl::expected<void, http_client_failure>> http_client_response::pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::operation_scope& destination, operation_options operation) {
     if (state_ == nullptr) {
         throw std::logic_error("response owner has moved");
     }

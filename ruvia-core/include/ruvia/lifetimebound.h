@@ -15,3 +15,17 @@
 #define RUVIA_LIFETIMEBOUND
 #endif
 #endif
+
+#ifndef RUVIA_LIFETIME_CAPTURE_BY_THIS
+#if defined(__has_cpp_attribute)
+#if __has_cpp_attribute(clang::lifetime_capture_by_this)
+#define RUVIA_LIFETIME_CAPTURE_BY_THIS [[clang::lifetime_capture_by_this]]
+#elif __has_cpp_attribute(clang::lifetime_capture_by)
+#define RUVIA_LIFETIME_CAPTURE_BY_THIS [[clang::lifetime_capture_by(this)]]
+#else
+#define RUVIA_LIFETIME_CAPTURE_BY_THIS
+#endif
+#else
+#define RUVIA_LIFETIME_CAPTURE_BY_THIS
+#endif
+#endif

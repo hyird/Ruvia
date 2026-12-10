@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_DATABASE
+
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -174,3 +176,5 @@ private:
 };
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_DATABASE

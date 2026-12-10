@@ -56,31 +56,25 @@ namespace ruvia::detail {
 // completed (0-RTT), and the abort/close lifecycle of the QUIC stream.
 class http3_stream final : public multiplexed_request_stream_state {
 public:
-    http3_stream(http3_request_head head, route_resolution resolution, request_body_mode body_mode, inbound_buffer_account* inbound = nullptr) noexcept :
+    http3_stream(http_stream_request_head_event head, route_resolution resolution, inbound_buffer_account* inbound = nullptr) noexcept :
         multiplexed_request_stream_state(inbound),
         head_(std::move(head)),
         inbound_(inbound) {
-        (void)select_route(std::move(resolution), body_mode);
+        (void)select_route(std::move(resolution));
     }
 
     [[nodiscard]] http_stream_id id() const noexcept {
         return head_.stream_id();
     }
-    [[nodiscard]] const http3_request_head& head() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const http_stream_request_head_event& head() const& noexcept RUVIA_LIFETIMEBOUND {
         return head_;
     }
-    const http3_request_head& head() const&& = delete;
+    const http_stream_request_head_event& head() const&& = delete;
     void defer_dispatch() noexcept {
         dispatch_pending_ = true;
     }
     [[nodiscard]] bool dispatch_pending() const noexcept {
         return dispatch_pending_ && !dispatched();
-    }
-    void defer_continue() noexcept {
-        continue_pending_ = true;
-    }
-    [[nodiscard]] bool take_continue_pending() noexcept {
-        return std::exchange(continue_pending_, false);
     }
 
     // HTTP Datagrams of a tunnel (RFC 9297) waiting for its reader, their
@@ -175,7 +169,7 @@ private:
         std::string payload_;
     };
 
-    http3_request_head head_;
+    http_stream_request_head_event head_;
     inbound_buffer_account* inbound_;
     std::optional<std::deque<queued_datagram>> datagrams_;
     std::size_t datagram_bytes_{0};
@@ -184,7 +178,6 @@ private:
     bool peer_abandoned_{false};
     bool handler_done_{false};
     bool dispatch_pending_{false};
-    bool continue_pending_{false};
 };
 
 }  // namespace ruvia::detail
@@ -242,7 +235,7 @@ private:
 struct http3_worker_services;
 
 // Per-stream DATA a connection holds between submission and the peer's
-// acknowledgement (http3_connection_options::max_stream_output_bytes_).
+// acknowledgement (http3_quic_server_http_options::max_stream_output_bytes_).
 inline constexpr std::size_t http3_stream_output_bytes = 256 * 1024;
 // Largest UDP payload this server sends: fits a 1500-byte Ethernet MTU behind
 // IPv6, UDP and common tunnel headers, without path MTU discovery.
@@ -417,17 +410,17 @@ private:
     void fail_connection(std::exception_ptr failure) noexcept;
     void dispatch_events(bool refresh_priorities = false);
     void start_application();
-    void on_request_head(http3_request_head_event& event);
+    void on_request_head(http_stream_request_head_event& event);
     void on_data(http_stream_data_event& event);
     void on_datagram(const http3_datagram_event& event);
     void on_message_end(http_stream_message_end_event& event);
+    void on_tunnel_end(const http_stream_tunnel_end_event& tunnel_end);
     void on_stream_end(http_stream_id stream_id);
     void on_stream_abort(const http3_transport_action_event& event) noexcept;
     void on_stream_close(const http_stream_closed_event& event) noexcept;
     void wake_output_waiters() noexcept;
 
     // Requests.
-    [[nodiscard]] bool send_continue_or_reset(http_stream_id stream_id);
     [[nodiscard]] bool admit_stream(http_stream_id stream_id);
     [[nodiscard]] task<void> dispatch_one(http_stream_id stream_id);
     void finish_stream_handler(http_stream_id stream_id) noexcept;
@@ -473,7 +466,7 @@ private:
     http3_quic_tls_session tls_;
     // Destroyed first: ngtcp2 still references the TLS objects above.
     std::optional<http3_quic_connection> connection_;
-    http3_quic_datagram datagram_;
+    std::array<std::byte, http3_max_datagram_bytes> datagram_bytes_{};
     std::string client_certificate_;
     std::optional<tls_served_certificate> served_certificate_;
     inbound_buffer_account inbound_buffers_;

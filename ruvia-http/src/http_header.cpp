@@ -186,9 +186,6 @@ http_header_range_view editable_http_headers::headers() const noexcept {
     if (const auto* const block = std::get_if<http_response_headers*>(&target_)) {
         return http_header_range_view(**block);
     }
-    if (const auto* const custom = std::get_if<custom_target>(&target_)) {
-        return custom->fields_(custom->object_);
-    }
     return http_header_range_view(*std::get<http_response*>(target_));
 }
 
@@ -213,8 +210,6 @@ void editable_http_headers::remove(std::string_view name) noexcept {
                 ++write_index;
             }
             fields.erase(fields.begin() + static_cast<std::ptrdiff_t>(write_index), fields.end());
-        } else if constexpr (std::same_as<decltype(target), custom_target>) {
-            target.remove_(target.object_, name);
         } else if (is_valid_http_header_name(name) && detail::response_header_storage_size_fits(name.size(), 0)) {
             // A response block rejects a name no field can carry; no line has
             // such a name, so there is nothing to erase.
@@ -223,11 +218,7 @@ void editable_http_headers::remove(std::string_view name) noexcept {
     }, target_);
 }
 
-void editable_http_headers::remove_if(bool (*matches)(std::string_view field_name) noexcept) noexcept {
-    detail::http_header_edit_access::remove_matching(*this, matches);
-}
-
-void editable_http_headers::remove_matching(const void* context, bool (*matches)(const void*, std::string_view) noexcept) noexcept {
+void editable_http_headers::remove_matching(void* context, bool (*matches)(void*, std::string_view) noexcept) noexcept {
     if (auto* const lines = std::get_if<std::vector<http_header>*>(&target_)) {
         std::erase_if(**lines, [context, matches](const http_header& field) noexcept {
             return matches(context, field.name());
@@ -238,22 +229,7 @@ void editable_http_headers::remove_matching(const void* context, bool (*matches)
         (*block)->remove_headers_if(context, matches);
         return;
     }
-    if (auto* const response = std::get_if<http_response*>(&target_)) {
-        (*response)->headers_.remove_headers_if(context, matches);
-        return;
-    }
-    // A custom target only provides removal by name. Refresh its view after
-    // each removal.
-    for (bool removed = true; removed;) {
-        removed = false;
-        for (const auto field : headers()) {
-            if (matches(context, field.name())) {
-                remove(field.name());
-                removed = true;
-                break;
-            }
-        }
-    }
+    std::get<http_response*>(target_)->headers_.remove_headers_if(context, matches);
 }
 
 void editable_http_headers::set(std::string_view name, std::string_view value) {
@@ -274,8 +250,6 @@ void editable_http_headers::set(std::string_view name, std::string_view value) {
                 return http_ascii_equals_ignore_case(field.name(), retained_name);
             }),
                 target->end());
-        } else if constexpr (std::same_as<decltype(target), custom_target>) {
-            target.set_(target.object_, name, value);
         } else {
             target->header(name, value);
         }
@@ -286,10 +260,8 @@ void editable_http_headers::append(std::string_view name, std::string_view value
     std::visit([name, value](auto target) {
         if constexpr (http_header_vector_target<decltype(target)>) {
             target->emplace_back(name, value);
-        } else if constexpr (std::same_as<decltype(target), custom_target>) {
-            target.append_(target.object_, name, value);
         } else {
-            target->header(name, value, {.mode_ = http_response_header_mode::append});
+            target->header(name, value, http_response_header_mode::append);
         }
     }, target_);
 }
@@ -301,7 +273,88 @@ void editable_http_headers::run_transaction(void (*edit)(void* callable, editabl
         (*response)->commit_headers(std::move(candidate));
         return;
     }
-    edit(callable, *this);
+    if (auto* const block = std::get_if<http_response_headers*>(&target_)) {
+        auto candidate = (*block)->clone(additional_fields);
+        edit(callable, candidate);
+        (*block)->commit(std::move(candidate));
+        return;
+    }
+    auto& lines = **std::get_if<std::vector<http_header>*>(&target_);
+    if (additional_fields > lines.max_size() - lines.size()) {
+        throw std::length_error("HTTP header vector transaction exceeds max_size");
+    }
+    std::vector<http_header> candidate;
+    candidate.reserve(lines.size() + additional_fields);
+    candidate.insert(candidate.end(), lines.begin(), lines.end());
+    edit(callable, candidate);
+    lines.swap(candidate);
+}
+
+std::optional<std::string_view> http_field_block::find(std::string_view name) const& noexcept {
+    return find_first_http_header(*this, name);
+}
+
+http_unique_field_lookup http_field_block::find_unique(std::string_view name) const& noexcept {
+    return find_unique_http_header(*this, name);
+}
+
+void http_field_block::reserve(std::size_t entry_count) {
+    entries_.reserve(entry_count);
+}
+
+void http_field_block::reserve(std::size_t entry_count, std::size_t storage_bytes_capacity) {
+    entries_.reserve(entry_count);
+    storage_.reserve(storage_bytes_capacity);
+}
+
+void http_field_block::append(std::string_view name, std::string_view value) {
+    append_field(name, value, false);
+}
+
+void http_field_block::append_lowercase(std::string_view name, std::string_view value) {
+    append_field(name, value, true);
+}
+
+void http_field_block::append_field(std::string_view name, std::string_view value, bool lowercase_name) {
+    const auto name_size = name.size();
+    const auto value_size = value.size();
+    if (name_size > storage_.max_size() - storage_.size() || value_size > storage_.max_size() - storage_.size() - name_size) {
+        throw std::length_error("HTTP field block exceeds storage limit");
+    }
+    const auto total_added = name_size + value_size;
+    const detail::http_append_text_source name_source(name, storage_);
+    const detail::http_append_text_source value_source(value, storage_);
+
+    detail::reserve_geometric(entries_, entries_.size() + 1);
+    detail::reserve_geometric(storage_, storage_.size() + total_added);
+
+    const auto name_offset = storage_.size();
+    if (lowercase_name) {
+        storage_.resize(name_offset + name_size);
+        const auto prefix = name_source.prefix(storage_);
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            storage_[name_offset + i] = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(prefix[i])));
+        }
+    } else {
+        name_source.append(storage_);
+    }
+    const auto value_offset = storage_.size();
+    value_source.append(storage_);
+    entries_.push_back({name_offset, name_size, value_offset, value_size});
+}
+
+bool operator==(const http_field_block& left, const http_field_block& right) noexcept {
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        const auto a = left[i];
+        const auto b = right[i];
+        if (a.name() != b.name() || a.value() != b.value()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace ruvia

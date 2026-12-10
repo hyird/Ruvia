@@ -38,6 +38,7 @@
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/static_root.h"
 #include "worker_task_fixture.h"
 namespace static_file_test {
 
@@ -73,7 +74,7 @@ public:
     [[nodiscard]] ruvia::test_request request() const {
         auto request_value = ruvia::test_request::method(method_, target_);
         for (const auto& [name, value] : headers_) {
-            request_value.header(name, value);
+            request_value.append_header(name, value);
         }
         return request_value;
     }
@@ -117,11 +118,7 @@ decltype(auto) with_static_context(const static_file_test_request& request, call
 [[nodiscard]] ruvia::http_status_code static_file_status(const ruvia::static_root& root, std::string_view path) {
     static_file_test_request request;
     return with_static_context(request, [&](ruvia::context& ctx) -> ruvia::task<ruvia::http_status_code> {
-        try {
-            co_return (co_await ctx.static_file(root, {.relative_path_ = path})).status();
-        } catch (const ruvia::http_error& error) {
-            co_return error.info().status();
-        }
+        co_return (co_await ctx.static_file(root, {.relative_path_ = path})).status();
     });
 }
 
@@ -171,7 +168,7 @@ TEST(Ruvia, static_root_serves_utf8_file_and_directory_urls) {
         }
     }
 
-    ruvia::static_root root(dir, {.index_file_ = "index.html"});
+    ruvia::static_root root(dir, {.index_file_ = "index.html", .resident_max_bytes_ = std::nullopt});
     struct case_value final {
         std::string_view relative_url_;
         std::string_view relative_path_;
@@ -271,7 +268,7 @@ TEST(Ruvia, file_response_preserves_normal_status_before_evaluating_request_cond
         {ruvia::http_status::temporary_redirect, {"If-Match", "\"different\""}},
         {ruvia::http_status::created, {"Range", "bytes=0-1"}},
     };
-    ruvia::static_root root(dir, {.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all}});
+    ruvia::static_root root(dir, {.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = std::nullopt});
     for (const auto& [indexed, item] : std::array{std::pair{false, cases[0]}, std::pair{true, cases[0]}, std::pair{false, cases[1]}, std::pair{true, cases[1]}, std::pair{false, cases[2]}, std::pair{true, cases[2]}}) {
         static_file_test_request request;
         request.add_header(item.condition_);
@@ -279,13 +276,10 @@ TEST(Ruvia, file_response_preserves_normal_status_before_evaluating_request_cond
             const std::array headers{ruvia::http_header_view{"X-Context", "preserved"}};
             const ruvia::response_options head{.status_ = item.status_, .headers_ = headers};
             std::optional<ruvia::http_response> response;
-            try {
-                if (indexed) {
-                    response.emplace(co_await context_value.static_file(root, {.relative_path_ = "payload.txt"}, head));
-                } else {
-                    response.emplace(co_await context_value.file({.path_ = path}, head));
-                }
-            } catch (const ruvia::http_error&) {
+            if (indexed) {
+                response.emplace(co_await context_value.static_file(root, {.relative_path_ = "payload.txt"}, head));
+            } else {
+                response.emplace(co_await context_value.file({.path_ = path}, head));
             }
             EXPECT_TRUE(response.has_value());
             if (response) {
@@ -326,7 +320,8 @@ TEST(Ruvia, static_file_response_owns_path_after_handler_local_root_is_destroyed
         {
             ruvia::static_root_options options;
             options.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
-            ruvia::static_root handler_local_root(dir, std::move(options));
+            options.resident_max_bytes_ = std::nullopt;
+            auto handler_local_root = co_await ruvia::static_root::open_async(dir, std::move(options));
             response.emplace(co_await context_value.static_file(handler_local_root, {.relative_path_ = "payload.txt", .content_type_ = "text/plain"}));
         }
 
@@ -335,6 +330,146 @@ TEST(Ruvia, static_file_response_owns_path_after_handler_local_root_is_destroyed
         if (file.has_value()) {
             EXPECT_EQ(read_file_response_body(*file), std::string("owned-static-path"));
         }
+    });
+}
+
+TEST(Ruvia, static_file_cold_task_completes_safely_after_local_root_is_moved_or_destroyed) {
+    const ruvia::test::scoped_temp_directory directory("ruvia_static_cold_task_root_lifetime");
+    const ruvia::test::scoped_temp_directory replacement_directory("ruvia_static_cold_task_replacement");
+    const auto& dir = directory.path();
+    const auto& other_dir = replacement_directory.path();
+    constexpr std::string_view expected_body = "cold-task-survives-local-root-move-and-destruction";
+    {
+        std::ofstream output(dir / "payload.txt", std::ios::binary | std::ios::trunc);
+        output << expected_body;
+    }
+    {
+        std::ofstream output(other_dir / "payload.txt", std::ios::binary | std::ios::trunc);
+        output << "different-root-payload";
+    }
+
+    for (const bool resident : {true, false}) {
+        SCOPED_TRACE(resident);
+        static_file_test_request request;
+        request.set_method("GET");
+        with_static_context(request, [dir, other_dir, resident, expected_body](ruvia::context& context_value) -> ruvia::task<void> {
+            const auto make_options = [resident] {
+                ruvia::static_root_options options;
+                options.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
+                if (!resident) {
+                    options.resident_max_bytes_ = std::nullopt;
+                    options.resident_budget_bytes_ = std::nullopt;
+                }
+                return options;
+            };
+
+            // 1. Move-construct and move-assign over local_root before co_awaiting the cold task.
+            auto local_root = co_await ruvia::static_root::open_async(dir, make_options());
+            auto moved_task = context_value.static_file(local_root, {.relative_path_ = "payload.txt", .content_type_ = "text/plain"});
+            auto moved_target = std::move(local_root);
+            EXPECT_FALSE(local_root.valid());
+            moved_target = co_await ruvia::static_root::open_async(other_dir, make_options());
+
+            const auto moved_response = co_await std::move(moved_task);
+            EXPECT_EQ(moved_response.status(), ruvia::http_status::ok);
+            if (resident) {
+                EXPECT_FALSE(moved_response.file_body().has_value());
+                EXPECT_EQ(moved_response.body(), expected_body);
+            } else {
+                EXPECT_TRUE(moved_response.file_body().has_value());
+                if (moved_response.file_body().has_value()) {
+                    EXPECT_EQ(read_file_response_body(*moved_response.file_body()), expected_body);
+                }
+            }
+
+            // 2. Destroy local_root completely before co_awaiting the cold task.
+            std::optional<ruvia::task<ruvia::http_response>> destroyed_root_task;
+            {
+                auto ephemeral_root = co_await ruvia::static_root::open_async(dir, make_options());
+                destroyed_root_task.emplace(context_value.static_file(ephemeral_root, {.relative_path_ = "payload.txt", .content_type_ = "text/plain"}));
+            }
+            const auto destroyed_response = co_await std::move(*destroyed_root_task);
+            EXPECT_EQ(destroyed_response.status(), ruvia::http_status::ok);
+            if (resident) {
+                EXPECT_FALSE(destroyed_response.file_body().has_value());
+                EXPECT_EQ(destroyed_response.body(), expected_body);
+            } else {
+                EXPECT_TRUE(destroyed_response.file_body().has_value());
+                if (destroyed_response.file_body().has_value()) {
+                    EXPECT_EQ(read_file_response_body(*destroyed_response.file_body()), expected_body);
+                }
+            }
+        });
+    }
+}
+
+TEST(Ruvia, static_root_open_async_owns_borrowed_options_before_await) {
+    const ruvia::test::scoped_temp_directory directory("ruvia_static_open_async_borrowed_options");
+    const auto& dir = directory.path();
+    {
+        std::ofstream output(dir / "asset.custom", std::ios::binary | std::ios::trunc);
+        output << "custom-payload";
+    }
+    {
+        std::ofstream output(dir / "home.html", std::ios::binary | std::ios::trunc);
+        output << "<h1>home</h1>";
+    }
+    {
+        std::ofstream output(dir / "plain.unknown", std::ios::binary | std::ios::trunc);
+        output << "raw-bytes";
+    }
+
+    static_file_test_request request;
+    request.set_method("GET");
+    with_static_context(request, [&](ruvia::context&) -> ruvia::task<void> {
+        std::optional<ruvia::task<ruvia::static_root>> pending;
+        {
+            std::string cache_control = "public, max-age=3600";
+            std::string index_file = "home.html";
+            std::string default_type = "application/x-fallback";
+            std::string custom_ext = ".custom";
+            std::string custom_mime = "application/x-custom-asset";
+
+            ruvia::static_root_options options;
+            options.cache_control_ = cache_control;
+            options.index_file_ = index_file;
+            options.default_content_type_ = default_type;
+            options.mime_types_.push_back({.extension_ = custom_ext, .content_type_ = custom_mime});
+            options.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
+            pending.emplace(ruvia::static_root::open_async(dir, std::move(options)));
+
+            // Overwrite and destroy every source string before awaiting the cold task.
+            cache_control.assign(64, 'x');
+            index_file.assign(64, 'y');
+            default_type.assign(64, 'z');
+            custom_ext.assign(64, 'w');
+            custom_mime.assign(64, 'v');
+        }
+
+        const auto root = co_await std::move(*pending);
+        const auto metadata = root.find("asset.custom");
+        EXPECT_TRUE(metadata.has_value());
+        if (metadata.has_value()) {
+            EXPECT_EQ(metadata->content_type_, "application/x-custom-asset");
+            EXPECT_EQ(metadata->cache_control_, "public, max-age=3600");
+        }
+        const auto fallback = root.find("plain.unknown");
+        EXPECT_TRUE(fallback.has_value());
+        if (fallback.has_value()) {
+            EXPECT_EQ(fallback->content_type_, "application/x-fallback");
+            EXPECT_EQ(fallback->cache_control_, "public, max-age=3600");
+        }
+        const auto index_meta = root.resolve("");
+        EXPECT_TRUE(index_meta.has_value());
+        if (index_meta.has_value()) {
+            EXPECT_EQ(index_meta->size_, std::uint64_t{13});
+            EXPECT_EQ(index_meta->cache_control_, "public, max-age=3600");
+        }
+
+        // Invalid options must also fail synchronously before returning a cold task.
+        ruvia::static_root_options invalid_options;
+        invalid_options.cache_control_ = "public\r\nX-Injected: 1";
+        EXPECT_THROW((void)ruvia::static_root::open_async(dir, std::move(invalid_options)), std::invalid_argument);
     });
 }
 
@@ -349,7 +484,7 @@ TEST(Ruvia, static_file_responses_share_resident_bytes_beyond_root_lifetime) {
     with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
         std::optional<ruvia::http_response> retained;
         {
-            const ruvia::static_root root(dir, {.resident_max_bytes_ = expected.size(), .resident_budget_bytes_ = expected.size()});
+            const auto root = co_await ruvia::static_root::open_async(dir, {.resident_max_bytes_ = expected.size(), .resident_budget_bytes_ = expected.size()});
             retained.emplace(co_await context_value.static_file(root, {.relative_path_ = "resident.txt"}));
             const auto second = co_await context_value.static_file(root, {.relative_path_ = "resident.txt"});
             EXPECT_TRUE(retained->has_file_representation());
@@ -552,13 +687,7 @@ TEST(Ruvia, static_file_takes_decoded_path_and_stays_traversal_safe) {
         static_file_test_request request;
         request.set_method("GET");
         return with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<ruvia::http_status_code> {
-            ruvia::http_status_code status = ruvia::http_status::internal_server_error;
-            try {
-                status = (co_await context_value.static_file(root, {.relative_path_ = path, .content_type_ = "text/plain"})).status();
-            } catch (const ruvia::http_error& error) {
-                status = error.info().status();
-            }
-            co_return status;
+            co_return (co_await context_value.static_file(root, {.relative_path_ = path, .content_type_ = "text/plain"})).status();
         });
     };
 
@@ -653,11 +782,7 @@ TEST(Ruvia, context_file_serves_borrowed_utf8_text_paths) {
     request.set_method("GET");
     with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
         const auto status_of = [&](ruvia::borrowed_file_path path) -> ruvia::task<ruvia::http_status_code> {
-            try {
-                co_return (co_await context_value.file({.path_ = path})).status();
-            } catch (const ruvia::http_error& error) {
-                co_return error.info().status();
-            }
+            co_return (co_await context_value.file({.path_ = path})).status();
         };
         const auto matches_borrowed_body = [](const ruvia::http_response& response) {
             return response.file_body().has_value() && response.file_body()->length() == std::string_view("borrowed").size();
@@ -732,7 +857,7 @@ TEST(Ruvia, file_and_static_file_own_their_options_before_returning) {
         std::ofstream out(dir / "data.txt", std::ios::binary | std::ios::trunc);
         out << "owned-options";
     }
-    ruvia::static_root root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}});
+    ruvia::static_root root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = std::nullopt});
 
     static_file_test_request request;
     request.set_method("GET");
@@ -835,9 +960,9 @@ TEST(Ruvia, static_selected_encodings_revalidate_only_their_own_representation) 
         ruvia::http_client client(loop, {.base_url_ = origin, .decode_content_ = false, .versions_ = {.http2_ = false}});
         const auto fetch = [&](std::string_view encoding, std::string_view etag = {}) {
             auto request = client.ref().get("/asset.txt");
-            request.header("Accept-Encoding", encoding);
+            request.set_header("Accept-Encoding", encoding);
             if (!etag.empty()) {
-                request.header("If-None-Match", etag);
+                request.set_header("If-None-Match", etag);
             }
             return std::move(request).send();
         };
@@ -863,8 +988,11 @@ TEST(Ruvia, static_selected_encodings_revalidate_only_their_own_representation) 
             EXPECT_EQ(response.header("Content-Type"), "text/plain; charset=utf-8");
             EXPECT_EQ(response.header("Content-Encoding"), gzip ? std::optional<std::string_view>{"gzip"} : std::nullopt);
             expect_cache_fields(response);
-            const auto body = co_await response.collect_body();
-            EXPECT_EQ(body.text(), gzip ? *encoded : plain);
+            const auto body = co_await response.bytes();
+            EXPECT_TRUE(body.has_value());
+            if (body.has_value()) {
+                EXPECT_EQ(body->text(), gzip ? *encoded : plain);
+            }
         };
 
         std::exception_ptr failure;
@@ -877,7 +1005,7 @@ TEST(Ruvia, static_selected_encodings_revalidate_only_their_own_representation) 
             std::array<std::string, 2> tags;
             for (std::size_t i = 0; i < preferences.size(); ++i) {
                 SCOPED_TRACE(preferences[i]);
-                auto response = co_await fetch(preferences[i]);
+                auto response = (co_await fetch(preferences[i])).value();
                 co_await expect_content(response, i == 1);
                 const auto tag = response.header("ETag").value_or("");
                 if (tag.size() < 2 || !tag.starts_with('"') || !tag.ends_with('"')) {
@@ -889,7 +1017,7 @@ TEST(Ruvia, static_selected_encodings_revalidate_only_their_own_representation) 
 
             // Either representation is legal at equal quality; its bytes,
             // content coding and strong validator must agree.
-            auto tied = co_await fetch("identity;q=0.5, gzip;q=0.5");
+            auto tied = (co_await fetch("identity;q=0.5, gzip;q=0.5")).value();
             const bool gzip = tied.header("Content-Encoding").has_value();
             co_await expect_content(tied, gzip);
             EXPECT_EQ(tied.header("ETag"), tags[gzip ? 1 : 0]);
@@ -897,14 +1025,17 @@ TEST(Ruvia, static_selected_encodings_revalidate_only_their_own_representation) 
             for (std::size_t i = 0; i < preferences.size(); ++i) {
                 SCOPED_TRACE(preferences[i]);
                 for (const auto& tag : {tags[i], "W/" + tags[i]}) {
-                    auto current = co_await fetch(preferences[i], tag);
+                    auto current = (co_await fetch(preferences[i], tag)).value();
                     EXPECT_EQ(current.status(), ruvia::http_status::not_modified);
                     EXPECT_EQ(current.header("ETag"), tags[i]);
                     expect_cache_fields(current);
-                    const auto body = co_await current.collect_body();
-                    EXPECT_TRUE(body.text().empty());
+                    const auto body = co_await current.bytes();
+                    EXPECT_TRUE(body.has_value());
+                    if (body.has_value()) {
+                        EXPECT_TRUE(body->text().empty());
+                    }
                 }
-                auto other = co_await fetch(preferences[i], "W/" + tags[1 - i]);
+                auto other = (co_await fetch(preferences[i], "W/" + tags[1 - i])).value();
                 co_await expect_content(other, i == 1);
                 EXPECT_EQ(other.header("ETag"), tags[i]);
             }
@@ -996,10 +1127,10 @@ TEST(Ruvia, file_if_range_same_second_updates_require_an_etag) {
         const auto serve = [&](bool range, std::optional<std::string_view> if_range) {
             auto request = ruvia::test_request::get("/data.txt");
             if (range) {
-                request.header("Range", "bytes=4-8");
+                request.set_header("Range", "bytes=4-8");
             }
             if (if_range) {
-                request.header("If-Range", *if_range);
+                request.set_header("If-Range", *if_range);
             }
             observation result{};
             (void)ruvia::test::with_context(request, [&](ruvia::context& context) -> ruvia::task<void> {
@@ -1066,9 +1197,9 @@ TEST(Ruvia, file_partial_responses_to_if_range_omit_repeated_representation_fiel
     for (const bool use_static : {false, true}) {
         const auto serve = [&](std::string_view range, std::optional<std::string_view> if_range) {
             auto request = ruvia::test_request::get("/data.txt");
-            request.header("Range", range);
+            request.set_header("Range", range);
             if (if_range) {
-                request.header("If-Range", *if_range);
+                request.set_header("If-Range", *if_range);
             }
             observation result{};
             (void)ruvia::test::with_context(request, [&](ruvia::context& context) -> ruvia::task<void> {
@@ -1337,12 +1468,8 @@ TEST(Ruvia, static_file_without_response_validators_still_enforces_preconditions
             request.add_header(http_header_view{name, value});
         }
         return with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<conditional_result> {
-            try {
-                const auto response = co_await context_value.static_file(root, {.relative_path_ = "data.txt", .content_type_ = "text/plain"});
-                co_return conditional_result{response.status(), response.header("ETag").has_value(), response.header("Last-Modified").has_value()};
-            } catch (const ruvia::http_error& error) {
-                co_return conditional_result{error.info().status(), false, false};
-            }
+            const auto response = co_await context_value.static_file(root, {.relative_path_ = "data.txt", .content_type_ = "text/plain"});
+            co_return conditional_result{response.status(), response.header("ETag").has_value(), response.header("Last-Modified").has_value()};
         });
     };
 
@@ -1394,16 +1521,8 @@ TEST(Ruvia, static_file_if_match_takes_precedence_over_if_unmodified_since) {
             request.add_header(http_header_view{header.name_, header.value_});
         }
         return with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<std::pair<ruvia::http_status_code, std::string>> {
-            ruvia::http_status_code status = ruvia::http_status::internal_server_error;
-            std::string etag{};
-            try {
-                const auto response = co_await context_value.static_file(root, {.relative_path_ = "data.txt", .content_type_ = "text/plain"});
-                status = response.status();
-                etag.assign(response.header("ETag").value_or(""));
-            } catch (const ruvia::http_error& error) {
-                status = error.info().status();
-            }
-            co_return std::pair<ruvia::http_status_code, std::string>(status, std::move(etag));
+            const auto response = co_await context_value.static_file(root, {.relative_path_ = "data.txt", .content_type_ = "text/plain"});
+            co_return std::pair<ruvia::http_status_code, std::string>(response.status(), std::string(response.header("ETag").value_or("")));
         });
     };
     const auto serve = [&serve_method](std::initializer_list<header> headers) {
@@ -1522,22 +1641,9 @@ TEST(Ruvia, static_file_conditional_request_serving) {
     const std::string malformed_list = std::string("\"stale, ") + etag;
     EXPECT_EQ(serve("If-None-Match", malformed_list).first, ruvia::http_status::ok);
 
-    // If-Match against a non-matching ETag is a 412 precondition failure (thrown).
-    bool precondition = false;
-    try {
-        (void)serve("If-Match", "\"stale\"");
-    } catch (const ruvia::http_error& error) {
-        precondition = error.info().status() == ruvia::http_status::precondition_failed;
-    }
-    EXPECT_TRUE(precondition);
-
-    precondition = false;
-    try {
-        (void)serve("If-Match", malformed_list);
-    } catch (const ruvia::http_error& error) {
-        precondition = error.info().status() == ruvia::http_status::precondition_failed;
-    }
-    EXPECT_TRUE(precondition);
+    // If-Match against a non-matching ETag returns 412 precondition failure.
+    EXPECT_EQ(serve("If-Match", "\"stale\"").first, ruvia::http_status::precondition_failed);
+    EXPECT_EQ(serve("If-Match", malformed_list).first, ruvia::http_status::precondition_failed);
 }
 
 TEST(Ruvia, static_root_lookup_resolves_indexes_and_rejects_hidden_or_escaping_paths) {
@@ -1640,6 +1746,22 @@ TEST(Ruvia, static_root_rejects_invalid_static_options_at_construction) {
         options.response_validators_ = std::bit_cast<ruvia::static_response_validator_policy>(std::uint8_t{42});
         rejects(std::move(options));
     }
+    {
+        static_root_options options;
+        options.resident_max_bytes_ = 0;
+        rejects(std::move(options));
+    }
+    {
+        static_root_options options;
+        options.resident_budget_bytes_ = 0;
+        rejects(std::move(options));
+    }
+    {
+        static_root_options options;
+        options.resident_max_bytes_ = 64;
+        options.resident_budget_bytes_ = 32;
+        rejects(std::move(options));
+    }
 }
 
 TEST(Ruvia, static_file_directory_root_index_and_403) {
@@ -1658,11 +1780,7 @@ TEST(Ruvia, static_file_directory_root_index_and_403) {
         static_file_test_request request;
         request.set_method("GET");
         return with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<ruvia::http_status_code> {
-            try {
-                co_return (co_await context_value.static_file(root, {.relative_path_ = "", .content_type_ = "text/html"})).status();
-            } catch (const ruvia::http_error& error) {
-                co_return error.info().status();
-            }
+            co_return (co_await context_value.static_file(root, {.relative_path_ = "", .content_type_ = "text/html"})).status();
         });
     };
 
@@ -1714,12 +1832,8 @@ TEST(Ruvia, static_file_directory_indexes_survive_path_normalization_storage_gro
             SCOPED_TRACE(path);
             static_file_test_request request;
             const auto response = with_static_context(request, [&](ruvia::context& ctx) -> ruvia::task<std::pair<ruvia::http_status_code, std::string>> {
-                try {
-                    const auto result = co_await ctx.static_file(root, {.relative_path_ = path});
-                    co_return std::pair(result.status(), std::string(result.body()));
-                } catch (const ruvia::http_error& error) {
-                    co_return std::pair(error.info().status(), std::string{});
-                }
+                const auto result = co_await ctx.static_file(root, {.relative_path_ = path});
+                co_return std::pair(result.status(), std::string(result.body()));
             });
             EXPECT_EQ(response.first, ruvia::http_status::ok);
             EXPECT_EQ(response.second, expected);
@@ -1759,11 +1873,7 @@ TEST(Ruvia, file_response_rejects_a_fifo_without_blocking_the_worker) {
 
     static_file_test_request request;
     const auto status = with_static_context(request, [&](ruvia::context& context_value) -> ruvia::task<ruvia::http_status_code> {
-        try {
-            co_return (co_await context_value.file({.path_ = fifo})).status();
-        } catch (const ruvia::http_error& error) {
-            co_return error.info().status();
-        }
+        co_return (co_await context_value.file({.path_ = fifo})).status();
     });
     {
         std::lock_guard lock(mutex);
@@ -1796,7 +1906,7 @@ TEST(Ruvia, static_file_refuses_a_directory_swapped_for_a_symlink_after_indexing
         output << "indexed";
     }
     fs::create_hard_link(root_dir / "assets" / "a.txt", outside / "a.txt");
-    ruvia::static_root root(root_dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}});
+    ruvia::static_root root(root_dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = std::nullopt});
     EXPECT_TRUE(static_file_status(root, "assets/a.txt") == ruvia::http_status::ok);
 
     fs::rename(root_dir / "assets", base / "moved_assets");

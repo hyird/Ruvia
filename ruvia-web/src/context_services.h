@@ -30,6 +30,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_observation.h"
@@ -52,86 +53,12 @@ class env;
 
 namespace detail {
 
-class request_body_loader;
-class context_request_body_source;
 class context_response_output;
 class rate_limiter;
 class http_interim_response_output;
 class route_table;
 class tls_served_certificate;
 class worker_state_registry;
-
-// A context always has exactly one request-body source. The buffered alternative
-// means the complete bytes are already exposed by http_request; the other two
-// borrow non-null runtime facades for the duration of dispatch.
-class context_buffered_request_body_source final {
-private:
-    friend class context_request_body_source;
-    constexpr context_buffered_request_body_source() noexcept = default;
-};
-
-class context_lazy_request_body_source final {
-public:
-    [[nodiscard]] constexpr request_body_loader& loader() const noexcept {
-        return *loader_;
-    }
-
-private:
-    friend class context_request_body_source;
-
-    explicit constexpr context_lazy_request_body_source(request_body_loader& loader) noexcept :
-        loader_(&loader) {}
-
-    request_body_loader* loader_;
-};
-
-class context_streaming_request_body_source final {
-public:
-    [[nodiscard]] constexpr body_reader& reader() const noexcept {
-        return *reader_;
-    }
-
-private:
-    friend class context_request_body_source;
-
-    explicit constexpr context_streaming_request_body_source(body_reader& reader_value) noexcept :
-        reader_(&reader_value) {}
-
-    body_reader* reader_;
-};
-
-class context_request_body_source final {
-public:
-    constexpr context_request_body_source() noexcept :
-        value_(context_buffered_request_body_source{}) {}
-
-    [[nodiscard]] static constexpr context_request_body_source lazy(request_body_loader& loader) noexcept {
-        return context_request_body_source(context_lazy_request_body_source(loader));
-    }
-
-    [[nodiscard]] static constexpr context_request_body_source streaming(body_reader& reader_value) noexcept {
-        return context_request_body_source(context_streaming_request_body_source(reader_value));
-    }
-
-    [[nodiscard]] constexpr const context_lazy_request_body_source* lazy() const& noexcept {
-        return std::get_if<context_lazy_request_body_source>(&value_);
-    }
-    [[nodiscard]] constexpr const context_lazy_request_body_source* lazy() const&& = delete;
-
-    [[nodiscard]] constexpr const context_streaming_request_body_source* streaming() const& noexcept {
-        return std::get_if<context_streaming_request_body_source>(&value_);
-    }
-    [[nodiscard]] constexpr const context_streaming_request_body_source* streaming() const&& = delete;
-
-private:
-    using value_type = std::variant<context_buffered_request_body_source, context_lazy_request_body_source, context_streaming_request_body_source>;
-
-    template <typename source>
-    explicit constexpr context_request_body_source(source source_value) noexcept :
-        value_(source_value) {}
-
-    value_type value_;
-};
 
 // A context likewise has exactly one response output. The buffered alternative
 // uses the ordinary http_response return path; long-lived outputs borrow one
@@ -250,28 +177,24 @@ private:
     value_type value_;
 };
 
-using http_error_handler_ref = function_ref<task<http_response>(context&, http_error_info)>;
+using http_error_handler_ref = function_ref<task<http_response>(context&, http_error_view)>;
 using http_not_found_handler_ref = function_ref<task<http_response>(context&)>;
 
 struct streaming_access final {
-    [[nodiscard]] static body_reader make_body_reader(void* target, body_reader::read_type::invoke_type read) noexcept {
-        return body_reader(target, read);
+    [[nodiscard]] static body_reader make_body_reader(const worker_ref& worker_value, void* target, body_reader::read_type::invoke_type read) noexcept {
+        return body_reader(worker_value, target, read);
     }
 
-    [[nodiscard]] static response_stream_writer make_response_stream_writer(void* target, operation_interrupt_source& interrupts, response_stream_writer::commit_type commit, response_stream_writer::write_type write, response_stream_writer::end_type end, response_stream_writer::sleep_type sleep, response_stream_writer::bind_context_type bind_context, response_stream_writer::release_context_type release_context, response_stream_writer::committed_type committed, response_stream_writer::aborted_type aborted) noexcept {
-        return response_stream_writer(target, interrupts, commit, write, end, sleep, bind_context, release_context, committed, aborted);
-    }
-
-    static void bind_worker(body_reader& reader, const worker_ref& worker_value) {
-        reader.bind_worker(worker_value);
-    }
-
-    static void bind_worker(response_stream_writer& writer, const worker_ref& worker_value) {
-        writer.bind_worker(worker_value);
+    [[nodiscard]] static response_stream_writer make_response_stream_writer(const worker_ref& worker_value, void* target, operation_interrupt_source& interrupts, response_stream_writer::commit_type commit, response_stream_writer::write_type write, response_stream_writer::end_type end, response_stream_writer::sleep_type sleep, response_stream_writer::bind_context_type bind_context, response_stream_writer::release_context_type release_context, response_stream_writer::committed_type committed, response_stream_writer::aborted_type aborted) noexcept {
+        return response_stream_writer(worker_value, target, interrupts, commit, write, end, sleep, bind_context, release_context, committed, aborted);
     }
 
     [[nodiscard]] static bool& output_lane(response_stream_writer& writer) noexcept {
         return writer.output_active_;
+    }
+
+    [[nodiscard]] static ::ruvia::operation_scope& operation_scope(response_stream_writer& writer) noexcept {
+        return writer.operation_scope_;
     }
 
     // The preparation callback borrows its caller until this commit completes.
@@ -281,6 +204,8 @@ struct streaming_access final {
     // The internal consumer pins immutable bytes until the awaited write finishes.
     // Public write() still takes an owning snapshot before returning its cold task.
     [[nodiscard]] static task<void> write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation);
+
+    static void abort_committed(response_stream_writer& writer) noexcept;
 
     static void bind_context(response_stream_writer& writer, context& context_value, stop_token stop_token_value) {
         writer.bind_context(context_value, std::move(stop_token_value));
@@ -311,14 +236,14 @@ private:
 // Request-scoped typed access to the owning connection's advertisement lane.
 class http_connection_advertisement_output final {
 public:
-    using origins_type = void (*)(void*, std::span<const std::string_view>);
-    using alternative_service_type = void (*)(void*, std::string_view);
+    using origins_type = bool (*)(void*, std::span<const std::string_view>);
+    using alternative_service_type = bool (*)(void*, std::string_view);
     http_connection_advertisement_output(void* target, origins_type origins, alternative_service_type service) noexcept :
         target_(target),
         origins_(origins),
         service_(service) {}
-    void advertise_origins(std::span<const std::string_view> origins);
-    void advertise_alternative_service(std::string_view value);
+    [[nodiscard]] bool advertise_origins(std::span<const std::string_view> origins);
+    [[nodiscard]] bool advertise_alternative_service(std::string_view value);
 
 private:
     void* target_;
@@ -332,12 +257,14 @@ class http_interim_response_output final {
 public:
     using write_type = task<void> (*)(void*, const http_interim_response_head&);
     using sync_write_type = void (*)(void*, const http_interim_response_head&);
-    http_interim_response_output(void* target, write_type write) noexcept :
+    http_interim_response_output(void* target, write_type write, const worker_ref& worker_value) noexcept :
         target_(target),
-        write_(write) {}
-    http_interim_response_output(void* target, sync_write_type write_sync) noexcept :
+        write_(write),
+        scope_(worker_value) {}
+    http_interim_response_output(void* target, sync_write_type write_sync, const worker_ref& worker_value) noexcept :
         target_(target),
-        write_sync_(write_sync) {}
+        write_sync_(write_sync),
+        scope_(worker_value) {}
 
     // An interrupted inform() resets the request of `context_value`.
     [[nodiscard]] task<void> inform(const http_interim_response_head& response, operation_options operation, context& context_value);
@@ -352,7 +279,7 @@ public:
         if (final_committed_) {
             return true;
         }
-        auto lease = claim_operation_lane(output_active_, "interim response output is already active");
+        auto lease = acquire_operation_lane(output_active_, "interim response output is already active");
         write_sync_(target_, http_interim_response_head(http_status::continue_));
         return true;
     }
@@ -451,11 +378,14 @@ struct context_request_channels final {
 
 struct context_request_services final {
     using lazy_stop_token_fn_type = const stop_token* (*)(void*, const stop_token&) noexcept;
+    using wire_read_all_fn_type = task<std::string_view> (*)(void* target, std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation);
 
     std::reference_wrapper<const stop_token> stop_token_;
     lazy_stop_token_fn_type lazy_stop_token_fn_{nullptr};
     void* lazy_stop_target_{nullptr};
-    context_request_body_source body_source_{};
+    body_reader* wire_body_reader_{nullptr};
+    void* wire_read_all_target_{nullptr};
+    wire_read_all_fn_type wire_read_all_fn_{nullptr};
     const http_request_trailers* trailers_{};
     const bool* trailers_published_{};
     context_request_channels channels_{};
@@ -492,7 +422,23 @@ public:
     context_services(const context_worker_services&, stop_token&&) = delete;
 
     [[nodiscard]] constexpr worker_client_registry_view client_registries() const noexcept {
-        return connection_services_.router_clients_ != nullptr ? worker_client_registry_view(*connection_services_.router_clients_) : worker_services_->clients_;
+        return worker_services_->clients_.with_overlay(connection_services_.router_clients_);
+    }
+
+    [[nodiscard]] constexpr worker_client_registry_view base_client_registries() const noexcept {
+        return worker_services_->clients_;
+    }
+
+    [[nodiscard]] constexpr const borrowed_clients* router_clients() const noexcept {
+        return connection_services_.router_clients_;
+    }
+
+    [[nodiscard]] const worker_state_registry* base_worker_states() const noexcept {
+        return worker_services_->states_;
+    }
+
+    [[nodiscard]] constexpr const worker_state_registry* router_states() const noexcept {
+        return connection_services_.router_states_;
     }
 
     // Either argument may be null to keep the worker's own capability.
@@ -540,6 +486,10 @@ public:
         request_services_.route_body_limit_ = limit;
     }
 
+    [[nodiscard]] constexpr std::size_t route_body_limit() const noexcept {
+        return request_services_.route_body_limit_;
+    }
+
     [[nodiscard]] request_io_metrics* io_metrics() const noexcept {
         return request_services_.io_metrics_;
     }
@@ -560,26 +510,26 @@ public:
         return worker_services_->worker_.get();
     }
 
-    [[nodiscard]] const stop_token& get_stop_token() const noexcept {
+    [[nodiscard]] const ::ruvia::stop_token& stop_token() const noexcept {
         if (request_services_.lazy_stop_token_fn_ != nullptr) {
             return *request_services_.lazy_stop_token_fn_(request_services_.lazy_stop_target_, request_services_.stop_token_.get());
         }
         return request_services_.stop_token_.get();
     }
 
-    [[nodiscard]] const stop_token& worker_stop_token() const noexcept {
+    [[nodiscard]] const ::ruvia::stop_token& worker_stop_token() const noexcept {
         return worker_stop_token_.get();
     }
 
     // A transport that can observe the client leaving binds a request stop
     // that also fires then, on a request-local copy; `token` must observe the previous one and
     // outlive every context dispatched with these services.
-    void bind_stop_token(const stop_token& token) noexcept {
+    void bind_stop_token(const ::ruvia::stop_token& token) noexcept {
         request_services_.stop_token_ = token;
         request_services_.lazy_stop_token_fn_ = nullptr;
         request_services_.lazy_stop_target_ = nullptr;
     }
-    void bind_stop_token(stop_token&&) = delete;
+    void bind_stop_token(::ruvia::stop_token&&) = delete;
 
     void bind_lazy_stop_token(void* target, context_request_services::lazy_stop_token_fn_type resolve) noexcept {
         request_services_.lazy_stop_target_ = target;
@@ -633,17 +583,34 @@ public:
         connection_services_.route_rate_limiter_ = &limiter;
     }
 
-    [[nodiscard]] constexpr const context_request_body_source& request_body_source() const noexcept {
-        return request_services_.body_source_;
+    [[nodiscard]] constexpr body_reader* wire_request_body() const noexcept {
+        return request_services_.wire_body_reader_;
+    }
+
+    [[nodiscard]] constexpr bool has_wire_read_all() const noexcept {
+        return request_services_.wire_read_all_fn_ != nullptr;
+    }
+
+    [[nodiscard]] constexpr void* wire_read_all_target() const noexcept {
+        return request_services_.wire_read_all_target_;
+    }
+
+    [[nodiscard]] constexpr context_request_services::wire_read_all_fn_type wire_read_all_fn() const noexcept {
+        return request_services_.wire_read_all_fn_;
     }
 
     // Bind on a request-local copy; the worker and connection views stay shared.
-    void bind_streaming_request_body(body_reader& value) {
-        streaming_access::bind_worker(value, worker());
-        request_services_.body_source_ = context_request_body_source::streaming(value);
+    void bind_request_body(body_reader& value, void* read_all_target = nullptr, context_request_services::wire_read_all_fn_type read_all_fn = nullptr) noexcept {
+        request_services_.wire_body_reader_ = &value;
+        request_services_.wire_read_all_target_ = read_all_target;
+        request_services_.wire_read_all_fn_ = read_all_fn;
     }
-    void bind_lazy_request_body(request_body_loader& value) noexcept {
-        request_services_.body_source_ = context_request_body_source::lazy(value);
+
+    [[nodiscard]] task<std::string_view> read_all_wire_request_body(std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation = {}) const {
+        if (request_services_.wire_read_all_fn_ == nullptr) {
+            throw std::logic_error("wire request body does not support read_all");
+        }
+        return request_services_.wire_read_all_fn_(request_services_.wire_read_all_target_, body, reservation, max_bytes, std::move(operation));
     }
 
     [[nodiscard]] const http_request_trailers* request_trailers() const noexcept {
@@ -694,8 +661,7 @@ public:
         return request_services_.response_output_;
     }
 
-    void bind_response_stream(response_stream_writer& value) {
-        streaming_access::bind_worker(value, worker());
+    void bind_response_stream(response_stream_writer& value) noexcept {
         request_services_.response_output_ = context_response_output::response_stream(value);
     }
 
@@ -704,7 +670,7 @@ public:
     }
 
     // Subrequests inherit the parent connection identity, one dispatch level deeper.
-    [[nodiscard]] context_services for_subrequest(const stop_token& stop_token_value) const {
+    [[nodiscard]] context_services for_subrequest(const ::ruvia::stop_token& stop_token_value) const {
         context_services services(*worker_services_, worker_stop_token_.get());
         services.bind_stop_token(stop_token_value);
         services.connection_services_.info_ = connection_services_.info_;
@@ -720,7 +686,7 @@ public:
         services.request_services_.pinned_arrival_ = request_services_.pinned_arrival_;
         return services;
     }
-    context_services for_subrequest(stop_token&&) const = delete;
+    context_services for_subrequest(::ruvia::stop_token&&) const = delete;
 
     // Server-owned static-file policy. When response compression is enabled,
     // static_file() may negotiate an indexed precompressed variant. It never
@@ -889,7 +855,7 @@ private:
     }
 
     const context_worker_services* worker_services_;
-    std::reference_wrapper<const stop_token> worker_stop_token_;
+    std::reference_wrapper<const ::ruvia::stop_token> worker_stop_token_;
     context_connection_services connection_services_{.info_ = connection_info::plain({}, {})};
     context_request_services request_services_;
 };

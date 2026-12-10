@@ -2,20 +2,25 @@
 
 #include <coroutine>
 #include <exception>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
+#include "task_allocator.h"
 
 namespace ruvia {
+
+operation_scope::operation_scope(const worker_ref& worker) :
+    worker_(worker.valid() ? worker : throw std::invalid_argument("operation scope worker must be valid")) {}
 
 // The stack header blocks reentrant retirement and is a stable cursor while
 // cold-frame cleanup can unlink any of its neighbors.
 struct operation_scope::drain_guard final {
     explicit drain_guard(operation_scope& scope) noexcept {
         scope.link(sentinel_);
-        sentinel_.phase_ = detail::task_frame_header::scope_phase::retiring;
+        sentinel_.phase_ = detail::scoped_task_node::scope_phase::retiring;
     }
 
     ~drain_guard() {
@@ -25,18 +30,24 @@ struct operation_scope::drain_guard final {
         if (scope->head_ == &sentinel_ && sentinel_.next_ == nullptr) {
             scope->expire_capabilities();
         }
-        sentinel_.phase_ = detail::task_frame_header::scope_phase::expired;
+        sentinel_.phase_ = detail::scoped_task_node::scope_phase::expired;
         scope->unlink(sentinel_);
         // The joiner may retire this scope's owner once resumed. No further scope access.
         scope->finish_retirement_if_idle();
     }
 
-    detail::task_frame_header sentinel_{nullptr};
+    detail::scoped_task_node sentinel_{};
 };
+
+operation_scope::join_operation::~join_operation() {
+    if (suspended_) {
+        std::terminate();
+    }
+}
 
 operation_scope::join_operation::join_operation(join_operation&& other) noexcept :
     scope_(std::exchange(other.scope_, nullptr)) {
-    if (other.started_) {
+    if (other.started_ || other.suspended_) {
         std::terminate();
     }
 }
@@ -67,8 +78,13 @@ bool operation_scope::join_operation::await_suspend(std::coroutine_handle<> cont
     if (scope_->head_ == nullptr || scope_->join_continuation_ != nullptr) {
         std::terminate();
     }
+    suspended_ = true;
     scope_->join_continuation_ = continuation;
     return true;
+}
+
+void operation_scope::join_operation::await_resume() noexcept {
+    suspended_ = false;
 }
 
 void operation_scope::close() noexcept {
@@ -80,8 +96,11 @@ void operation_scope::close_scope(bool destroying) noexcept {
         active_ = false;
         return;
     }
+    if (!on_bound_worker()) {
+        std::terminate();
+    }
     for (auto* operation = head_; operation != nullptr; operation = operation->next_) {
-        if (operation->phase_ == detail::task_frame_header::scope_phase::running || operation->phase_ == detail::task_frame_header::scope_phase::completing || (destroying && operation->phase_ == detail::task_frame_header::scope_phase::retiring)) {
+        if (operation->phase_ == detail::scoped_task_node::scope_phase::running || operation->phase_ == detail::scoped_task_node::scope_phase::completing || (destroying && operation->phase_ == detail::scoped_task_node::scope_phase::retiring)) {
             std::terminate();
         }
     }
@@ -92,6 +111,13 @@ void operation_scope::close_scope(bool destroying) noexcept {
 void operation_scope::seal() noexcept {
     if (!active_) {
         return;
+    }
+    if (head_ == nullptr && capability_head_ == nullptr && join_continuation_ == nullptr) {
+        active_ = false;
+        return;
+    }
+    if (!on_bound_worker()) {
+        std::terminate();
     }
     expire_for_join();
 }
@@ -106,7 +132,7 @@ void operation_scope::expire_for_join() noexcept {
     auto& cursor = drain.sentinel_;
     for (;;) {
         auto* operation = cursor.next_;
-        while (operation != nullptr && operation->phase_ != detail::task_frame_header::scope_phase::cold) {
+        while (operation != nullptr && operation->phase_ != detail::scoped_task_node::scope_phase::cold) {
             operation = operation->next_;
         }
         if (operation == nullptr) {
@@ -141,23 +167,13 @@ void operation_scope::finish_retirement_if_idle() noexcept {
         return;
     }
     const auto continuation = std::exchange(join_continuation_, {});
-    const auto* bound_worker = worker_;
+    const worker_ref& bound_worker = worker_;
     join_complete_ = true;
-    detail::worker_ref_access::resume_later_or_inline(bound_worker != nullptr ? *bound_worker : worker_ref::current(), continuation);
+    detail::worker_ref_access::resume_later_or_inline(bound_worker, continuation);
 }
 
 bool operation_scope::on_bound_worker() const noexcept {
-    return worker_ == nullptr || worker_->is_current();
-}
-
-void operation_scope::bind_worker(const worker_ref& worker) & {
-    if (!worker.valid()) {
-        throw std::invalid_argument("operation scope worker must be valid");
-    }
-    if (worker_ != nullptr || head_ != nullptr || capability_head_ != nullptr || !active_) {
-        throw std::logic_error("operation scope worker can only be bound once before use");
-    }
-    worker_ = &worker;
+    return worker_.is_current();
 }
 
 void operation_scope::check_worker() const {
@@ -166,10 +182,22 @@ void operation_scope::check_worker() const {
     }
 }
 
-capability_link::capability_link(operation_scope& scope, void* target, void (*cleanup)(void*) noexcept) noexcept :
+detail::scoped_task_node* operation_scope::attach_cold_frame(void* coroutine_address) {
+    if (!active_) {
+        std::coroutine_handle<>::from_address(coroutine_address).destroy();
+        return nullptr;
+    }
+    void* block = detail::allocate_task_storage(sizeof(detail::scoped_task_node), alignof(detail::scoped_task_node));
+    auto* node = ::new (block) detail::scoped_task_node(coroutine_address);
+    link(*node);
+    return node;
+}
+
+capability_link::capability_link(operation_scope& scope, void* target, void (*cleanup)(void*) noexcept) :
     target_(target),
-    cleanup_(cleanup),
-    active_(scope.active()) {
+    cleanup_(cleanup) {
+    scope.check_worker();
+    active_ = scope.active();
     if (active_) {
         link(scope);
     }
@@ -179,8 +207,13 @@ capability_link::capability_link(const capability_link& other, void* target) noe
     target_(target),
     cleanup_(other.cleanup_),
     active_(other.active_) {
-    if (active_ && other.scope_ != nullptr) {
-        link(*other.scope_);
+    if (other.scope_ != nullptr) {
+        if (!other.scope_->on_bound_worker()) {
+            std::terminate();
+        }
+        if (active_) {
+            link(*other.scope_);
+        }
     }
 }
 
@@ -191,6 +224,9 @@ capability_link::capability_link(capability_link&& other, void* target) noexcept
     target_(target),
     cleanup_(other.cleanup_),
     active_(other.active_) {
+    if (scope_ != nullptr && !scope_->on_bound_worker()) {
+        std::terminate();
+    }
     other.replace_in_list(this);
     other.target_ = nullptr;
     other.cleanup_ = nullptr;
@@ -198,6 +234,9 @@ capability_link::capability_link(capability_link&& other, void* target) noexcept
 }
 
 capability_link::~capability_link() {
+    if (scope_ != nullptr && !scope_->on_bound_worker()) {
+        std::terminate();
+    }
     replace_in_list(nullptr);
 }
 
@@ -212,10 +251,11 @@ operation_scope& capability_link::scope() const& {
     return *scope_;
 }
 
-void capability_link::bind(operation_scope& scope, void* target, void (*cleanup)(void*) noexcept) {
+void capability_link::bind(operation_scope& scope, void* target, void (*cleanup)(void*) noexcept) & {
     if (scope_ != nullptr || active_) {
         throw std::logic_error("capability link is already bound");
     }
+    scope.check_worker();
     target_ = target;
     cleanup_ = cleanup;
     active_ = scope.active();
@@ -257,7 +297,7 @@ void capability_link::expire() noexcept {
     }
 }
 
-void operation_scope::link(detail::task_frame_header& operation, detail::task_frame_header* previous) noexcept {
+void operation_scope::link(detail::scoped_task_node& operation, detail::scoped_task_node* previous) noexcept {
     auto& next = previous == nullptr ? head_ : previous->next_;
     operation.scope_ = this;
     operation.previous_ = previous;
@@ -268,7 +308,7 @@ void operation_scope::link(detail::task_frame_header& operation, detail::task_fr
     next = &operation;
 }
 
-void operation_scope::unlink(detail::task_frame_header& operation) noexcept {
+void operation_scope::unlink(detail::scoped_task_node& operation) noexcept {
     if (operation.previous_ != nullptr) {
         operation.previous_->next_ = operation.next_;
     } else if (head_ == &operation) {
@@ -284,51 +324,31 @@ void operation_scope::unlink(detail::task_frame_header& operation) noexcept {
 
 namespace detail {
 
-void task_frame_header::bind_scope(operation_scope& scope) {
-    if (phase_ != scope_phase::unscoped || started_ || coroutine_address_ == nullptr) {
-        throw std::logic_error("scoped operation registration is already bound");
-    }
-    if (!scope.active()) {
-        scope.check_worker();
-        phase_ = scope_phase::retiring;
-        inc_ref();
-        destroy_coroutine_frame();
-        phase_ = scope_phase::expired;
-        dec_ref();
-        return;
-    }
-    phase_ = scope_phase::cold;
-    scope.link(*this);
-}
-
-void task_frame_header::prepare_start_slow() const {
+void scoped_task_node::prepare_start() const {
     if (phase_ == scope_phase::expired) {
         throw std::logic_error("capability operation scope has expired");
     }
-    if (phase_ != scope_phase::unscoped && phase_ != scope_phase::cold) {
+    if (phase_ != scope_phase::cold) {
         throw std::logic_error("capability operation can only be awaited once");
     }
-    if (phase_ == scope_phase::cold) {
-        scope_->check_worker();
-    }
+    scope_->check_worker();
     if (coroutine_address_ == nullptr || started_) {
         throw std::logic_error("cannot start an empty ruvia::task");
     }
 }
 
-void task_frame_header::prepare_completion() noexcept {
+const worker_ref& scoped_task_node::bound_worker() const noexcept {
+    return scope_->worker_;
+}
+
+void scoped_task_node::prepare_completion() noexcept {
     if (phase_ != scope_phase::running || !scope_->on_bound_worker()) [[unlikely]] {
         std::terminate();
     }
     phase_ = scope_phase::completing;
 }
 
-void task_frame_header::finish_completion() noexcept {
-    if (phase_ == scope_phase::unscoped) {
-        destroy_coroutine_frame();
-        dec_ref();
-        return;
-    }
+void scoped_task_node::finish_completion() noexcept {
     if (phase_ != scope_phase::completing) [[unlikely]] {
         std::terminate();
     }
@@ -338,11 +358,11 @@ void task_frame_header::finish_completion() noexcept {
     dec_ref();
 }
 
-void task_frame_header::retire_from_scope() noexcept {
+void scoped_task_node::retire_from_scope() noexcept {
     if (phase_ != scope_phase::cold || !scope_->on_bound_worker()) [[unlikely]] {
         std::terminate();
     }
-    // Pin the header across frame destruction in case a cold coroutine local's
+    // Pin the node across frame destruction in case a cold coroutine local's
     // destructor reentrantly destroys the owning task<T> handle.
     inc_ref();
     phase_ = scope_phase::retiring;
@@ -352,7 +372,7 @@ void task_frame_header::retire_from_scope() noexcept {
     dec_ref();
 }
 
-void task_frame_header::leave_scope() noexcept {
+void scoped_task_node::leave_scope() noexcept {
     if (scope_ != nullptr) {
         auto* scope = scope_;
         scope->unlink(*this);

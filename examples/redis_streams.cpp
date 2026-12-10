@@ -50,7 +50,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> publish(ruvia::context& c) {
-        const auto body = co_await c.request().body_text();
+        const auto body = co_await c.read_body_text();
         auto result_value = co_await ruvia::redis(c).command("XADD", stream_key, "*", "body", body);
         co_return c.text(result_value.string());
     }
@@ -91,7 +91,7 @@ int main() {
         auto config = example::redis_config(env_value);
         // Blocking readers do not occupy ordinary command connections.
         config.blocking_pool_size_per_worker_ = 2;
-        ruvia::use_redis(app, config)
+        app.install(ruvia::use_redis(config))
             .workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .listen({.address_ = "127.0.0.1", .http_ = 8095})
             .run();

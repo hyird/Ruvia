@@ -33,8 +33,7 @@ private:
         co_return c.text("ready\n");
     }
 
-    ruvia::task<void> bytes(ruvia::context& c) {
-        auto& tunnel = c.tunnel();
+    ruvia::task<void> bytes(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
         while (auto chunk = co_await tunnel.read()) {
             // 借用块保持有效至下一次 read；write 在返回任务前拥有化输入。
             co_await tunnel.write(*chunk);
@@ -42,10 +41,10 @@ private:
         co_await tunnel.finish();
     }
 
-    ruvia::task<void> udp(ruvia::context& c) {
+    ruvia::task<void> udp(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
         // This protocol route has already negotiated CONNECT-UDP. Capsule
         // limits can be passed directly to udp(http_capsule_options).
-        auto stream = c.tunnel().udp();
+        auto stream = tunnel.udp();
         while (auto packet = co_await stream.read()) {
             // The adapter handles context ID 0 and ignores unknown contexts.
             // A zero-byte payload is a valid UDP packet, not an EOF marker.

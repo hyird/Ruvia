@@ -88,7 +88,7 @@ event_loop_pool::impl_type::impl_type(event_loop_pool_options options) {
     }
     loops_.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-        loops_.push_back(std::make_shared<detail::event_loop_state>(options.queue_capacity_, pool));
+        loops_.push_back(std::make_shared<detail::event_loop_state>(options.queue_capacity_, options.io_policy_, pool));
         loops_.back()->install_shutdown_registration();
     }
 }
@@ -108,7 +108,7 @@ void event_loop_pool::impl_type::bind_callbacks(const std::shared_ptr<impl_type>
         };
         auto* const stable_runtime = &loop->owned_runtime();
         stable_runtime->configure({
-            .stop_admission_ = [weak_loop, stable_runtime] {
+            .stop_admission_ = [weak_loop, stable_runtime]() noexcept {
             if (const auto locked_loop = weak_loop.lock()) {
                 locked_loop->complete_stop_admission();
             } else {
@@ -180,11 +180,7 @@ event_loop_pool::~event_loop_pool() {
     const auto failure = impl_->join();
     if (impl_->owned_blocking_pool_) {
         impl_->owned_blocking_pool_->request_stop();
-        try {
-            impl_->owned_blocking_pool_->join();
-        } catch (...) {
-            report_unhandled_failure("event loop pool blocking pool", std::current_exception());
-        }
+        impl_->owned_blocking_pool_->join();
     }
     if (failure) {
         // Destroying a pool that was never joined explicitly makes this the
@@ -209,14 +205,7 @@ void event_loop_pool::join() {
     impl_->request_stop();
     const auto failure = impl_->join();
     if (impl_->owned_blocking_pool_) {
-        try {
-            impl_->owned_blocking_pool_->join();
-        } catch (...) {
-            if (failure) {
-                report_unhandled_failure("event loop pool", failure);
-            }
-            throw;
-        }
+        impl_->owned_blocking_pool_->join();
     }
     if (failure) {
         std::rethrow_exception(failure);
@@ -340,7 +329,7 @@ void external_context_claim::release(event_loop_state* state_value) noexcept {
     service_->release_state(state_value);
 }
 
-attached_context::attached_context(asio::io_context& io_context, std::size_t queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr)> failure) :
+attached_context::attached_context(asio::io_context& io_context, std::size_t queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr) noexcept> failure) :
     claim_(io_context),
     dispatcher_(std::make_shared<worker_dispatcher>(io_context, queue_capacity, pool)),
     worker_(worker_dispatcher::make_ref(dispatcher_)),
@@ -371,7 +360,7 @@ public:
         std::shared_ptr<event_loop_state> active_loop;
         {
             const std::lock_guard lock(mutex_);
-            if (phase_ == phase::started || phase_ == phase::cancelled) {
+            if (phase_ == phase::started || phase_ == phase::completed || phase_ == phase::cancelled) {
                 return;
             }
             phase_ = phase::cancelled;
@@ -384,6 +373,14 @@ public:
         if (active_loop) {
             active_loop->retirement_.finish();
         }
+    }
+
+    [[nodiscard]] bool registered() const noexcept {
+        if (!worker_.valid()) {
+            return false;
+        }
+        const std::lock_guard lock(mutex_);
+        return phase_ != phase::completed && phase_ != phase::cancelled;
     }
 
     void worker_stopping() noexcept {
@@ -410,11 +407,16 @@ private:
         registered,
         queued,
         started,
+        completed,
         cancelled,
     };
 
     void finish_callback(std::exception_ptr failure) noexcept {
         auto active_loop = std::move(active_loop_);
+        {
+            const std::lock_guard lock(mutex_);
+            phase_ = phase::completed;
+        }
         if (failure != nullptr) {
             active_loop->route_failure(std::move(failure), "event loop stop callback");
         }
@@ -446,16 +448,16 @@ private:
     worker_ref worker_;
     asio::io_context::executor_type executor_;
     // Protects phase_ and the retirement pin until cancellation or start claims it.
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     phase phase_{phase::registered};
     move_only_function<task<void>()> callback_;
     std::weak_ptr<event_loop_state> loop_;
     std::shared_ptr<event_loop_state> active_loop_;
 };
 
-event_loop_state::event_loop_state(std::size_t queue_capacity, event_loop_blocking_pool pool) :
+event_loop_state::event_loop_state(std::size_t queue_capacity, worker_io_policy io_policy, event_loop_blocking_pool pool) :
     blocking_pool_(std::move(pool)),
-    context_ownership_(std::in_place_type<worker_runtime>, worker_runtime_options{.queue_capacity_ = queue_capacity, .blocking_pool_ = observe_blocking_pool(blocking_pool_)}),
+    context_ownership_(std::in_place_type<worker_runtime>, worker_runtime_options{.queue_capacity_ = queue_capacity, .io_policy_ = io_policy, .blocking_pool_ = observe_blocking_pool(blocking_pool_)}),
     io_context_(asio_context(owned_runtime())),
     executor_(io_context_.get_executor()),
     dispatcher_(owned_runtime().dispatcher()),
@@ -468,7 +470,7 @@ event_loop_state::event_loop_state(worker_runtime& runtime) :
     dispatcher_(runtime.dispatcher()),
     worker_(runtime.worker()) {}
 
-event_loop_state::event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr)> failure) :
+event_loop_state::event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr) noexcept> failure) :
     blocking_pool_(std::move(pool)),
     context_ownership_(std::in_place_type<attached_context>, external_context, queue_capacity, observe_blocking_pool(blocking_pool_), std::move(failure)),
     io_context_(external_context),
@@ -490,14 +492,15 @@ void event_loop_state::attach(const std::shared_ptr<event_loop_state>& self) {
         // Only stop() requests this chain, so its gate is already sealing.
         // Joining it keeps the chain from finalizing before the gate drains.
         .stop_admission_ =
-            [this] {
+            [this]() noexcept {
         complete_stop_admission();
     },
         // Releasing the claim can destroy this state together with its chain;
         // the chain then releases its work guard on the still-running context.
-        .finalize_ = [this, &attached] {
-        dispatcher_.detach_context();
-        attached.claim_.release(this);
+        .finalize_ = [this, &attached]() noexcept {
+        dispatcher_.retire_context([this, &attached] {
+            attached.claim_.release(this);
+        });
     },
     });
     attached.claim_.retain(self);
@@ -509,13 +512,42 @@ void event_loop_state::attach(const std::shared_ptr<event_loop_state>& self) {
     }
 }
 
+void event_loop_state::track_stop_listener(const std::shared_ptr<event_loop_stop_listener>& listener) {
+    const std::lock_guard lock(stop_listeners_mutex_);
+    std::erase_if(stop_listeners_, [](const std::weak_ptr<event_loop_stop_listener>& entry) noexcept {
+        return entry.expired();
+    });
+    stop_listeners_.emplace_back(listener);
+}
+
+void event_loop_state::cancel_unstarted_stop_listeners() noexcept {
+    std::vector<std::weak_ptr<event_loop_stop_listener>> tracked;
+    {
+        const std::lock_guard lock(stop_listeners_mutex_);
+        tracked.swap(stop_listeners_);
+    }
+    for (const auto& weak_listener : tracked) {
+        if (const auto listener = weak_listener.lock()) {
+            listener->cancel();
+        }
+    }
+}
+
 void event_loop_state::shutdown_external_context() noexcept {
     // Only attach() retains a state with this service, so it is an attached loop.
     auto& attached = *std::get_if<attached_context>(&context_ownership_);
     retirement_.close_admission();
+    stopping_.store(true, std::memory_order_release);
+    attached.stop_.abandon();
+    // Drain/abandon queued cold root tasks and unstarted stop listeners
+    // before validating remaining retirement work.
+    dispatcher_.detach_context();
+    dispatcher_.wait_for_reservations();
+    cancel_unstarted_stop_listeners();
     if (retirement_.pending() != 0) {
-        // Their frames and leases are owned by handlers that this shutdown
-        // destroys without running; nothing can retire them safely.
+        // Their frames and leases are owned by started tasks, started stop
+        // callbacks, or cleanup handlers that this shutdown destroys without
+        // running; nothing can retire them safely.
         std::exception_ptr failure;
         try {
             failure = std::make_exception_ptr(std::logic_error("io_context destroyed while its attached event loop still had root tasks, stop callbacks, or cleanup pending; keep running the context until the attachment retires"));
@@ -525,10 +557,6 @@ void event_loop_state::shutdown_external_context() noexcept {
         report_unhandled_failure("attached event loop", std::move(failure));
         std::terminate();
     }
-    stopping_.store(true, std::memory_order_release);
-    attached.stop_.abandon();
-    dispatcher_.detach_context();
-    dispatcher_.wait_for_reservations();
 }
 void event_loop_state::install_shutdown_registration() {
     if (!worker_.register_shutdown(shared_from_this(), &event_loop_state::shutdown_registration_)) {
@@ -555,11 +583,7 @@ void event_loop_state::report_attached_failure(std::exception_ptr failure) noexc
         report_unhandled_failure("attached event loop failure", std::move(failure));
         return;
     }
-    try {
-        receiver(std::move(failure));
-    } catch (...) {
-        report_unhandled_failure("attached event loop failure callback", std::current_exception());
-    }
+    receiver(std::move(failure));
 }
 
 void event_loop_state::fail_teardown_start(std::exception_ptr failure) noexcept {
@@ -671,7 +695,7 @@ event_loop_stop_registration& event_loop_stop_registration::operator=(event_loop
 }
 
 bool event_loop_stop_registration::registered() const noexcept {
-    return listener_ != nullptr;
+    return listener_ != nullptr && listener_->registered();
 }
 
 void event_loop_stop_registration::reset() noexcept {
@@ -783,6 +807,7 @@ event_loop_stop_registration event_loop::register_stop_callback(move_only_functi
     }
     auto listener_value = std::make_shared<detail::event_loop_stop_listener>(state_->worker_, state_->executor_, std::move(callback_value), state_);
     listener_value->install_shutdown_registration();
+    state_->track_stop_listener(listener_value);
     return event_loop_stop_registration(std::move(listener_value));
 }
 
@@ -820,6 +845,27 @@ void event_loop_attachment::request_stop() noexcept {
     if (state_) {
         state_->stop();
     }
+}
+
+event_loop_runner_guard::event_loop_runner_guard(const event_loop_attachment& attachment) :
+    event_loop_runner_guard(attachment.state_) {}
+
+event_loop_runner_guard::event_loop_runner_guard(const event_loop& loop) :
+    event_loop_runner_guard(loop.state_) {}
+
+event_loop_runner_guard::event_loop_runner_guard(std::shared_ptr<detail::event_loop_state> state) :
+    state_(std::move(state)) {
+    if (!state_) {
+        throw std::logic_error("cannot guard a default-constructed event loop");
+    }
+    if (!state_->worker_.valid()) {
+        throw std::logic_error("event loop execution context is detached");
+    }
+    previous_ = state_->dispatcher_.enter_worker();
+}
+
+event_loop_runner_guard::~event_loop_runner_guard() {
+    detail::worker_dispatcher::leave_worker(previous_);
 }
 
 }  // namespace ruvia

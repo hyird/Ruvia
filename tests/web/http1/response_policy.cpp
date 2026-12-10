@@ -53,7 +53,7 @@ std::vector<access_entry> access_entries{};
 // Every fixture passes the same configuration: whichever case runs first
 // fixes the shared application's server_config.
 [[nodiscard]] ruvia::server_config cors_server() {
-    return {.connection_scan_interval_ = std::chrono::milliseconds(5), .cors_ = ruvia::http_cors_policy_options{}};
+    return {.connection_scan_interval_ = std::chrono::milliseconds(5), .cors_ = ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true}};
 }
 
 [[maybe_unused]] const bool policy_configured = [] {
@@ -89,9 +89,8 @@ std::string read_after_write_body{};
 // Rejects the CONNECT before the tunnel handshake is committed.
 class connect_denying_middleware final {
 public:
-    ruvia::task<void> invoke(ruvia::context&, ruvia::next&) {
-        throw ruvia::http_error({.status_ = ruvia::http_status::forbidden, .message_ = "denied"});
-        co_return;
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) {
+        co_await c.respond_error({.status_ = ruvia::http_status::forbidden, .message_ = "denied"});
     }
 };
 
@@ -129,7 +128,7 @@ private:
 class session_clearing_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
-        c.session().clear();
+        ruvia::session(c).clear();
         co_await next_value();
     }
 };
@@ -138,11 +137,18 @@ public:
 // error-wrapping middleware does.
 class exception_converting_middleware final {
 public:
-    ruvia::task<void> invoke(ruvia::context&, ruvia::next& next_value) {
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
+        bool convert = false;
         try {
             co_await next_value();
         } catch (...) {
-            throw ruvia::http_error({.status_ = ruvia::http_status::internal_server_error, .message_ = "converted"});
+            if (c.committed()) {
+                throw;
+            }
+            convert = true;
+        }
+        if (convert) {
+            co_await c.respond_error({.status_ = ruvia::http_status::internal_server_error, .message_ = "converted"});
         }
     }
 };
@@ -169,7 +175,8 @@ class response_policy_routes final {
             // 已暂存但未提交的流头不进入错误响应。
             const std::array headers{ruvia::http_header_view{"Content-Range", "bytes 0-2/10"}};
             static_cast<void>(context_value.stream({.headers_ = headers}));
-            throw ruvia::http_error({.status_ = ruvia::http_status::conflict});
+            co_await context_value.respond_error({.status_ = ruvia::http_status::conflict});
+            co_return;
         }
         if (co_await context_value.stream().commit() == ruvia::stream_commit_result::completed) {
             co_return;
@@ -244,7 +251,7 @@ class response_policy_routes final {
             if (phase == ruvia::stream_commit_result::body) {
                 co_await output.write("first");
             }
-            const auto body = co_await context_value.request().body_text();
+            const auto body = co_await context_value.read_body_text();
             {
                 std::lock_guard lock(read_after_write_mutex);
                 read_after_write_body.assign(body);
@@ -275,12 +282,12 @@ class response_policy_routes final {
         co_return context_value.text("plain");
     }
 
-    ruvia::task<void> websocket(ruvia::context&) {
+    ruvia::task<void> websocket(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
 
-    ruvia::task<void> tunnel(ruvia::context& context_value) {
-        co_await context_value.tunnel().finish();
+    ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel_value) {
+        co_await tunnel_value.finish();
     }
 };
 

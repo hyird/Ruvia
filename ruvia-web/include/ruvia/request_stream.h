@@ -55,7 +55,7 @@ struct request_stream_access;
 class router_state;
 class websocket_route_endpoint;
 // Commits a tunnel request's success head and returns the established tunnel.
-using request_stream_tunnel_accept = function_ref<task<std::reference_wrapper<http_tunnel>>(http_status_code, http_tunnel_route_config)>;
+using request_stream_tunnel_accept = function_ref<task<http_tunnel*>(http_status_code, http_tunnel_route_config)>;
 // Negotiates against a validated endpoint the caller keeps alive until the
 // returned task completes.
 using request_stream_websocket_accept = function_ref<task<websocket_accept_result>(const websocket_route_endpoint&)>;
@@ -94,27 +94,27 @@ public:
     request_stream(request_stream&&) = delete;
     request_stream& operator=(request_stream&&) = delete;
 
-    // Method, target and header fields; the body arrives through request_body().
+    // Method, target and header fields; the body arrives through body_stream().
     [[nodiscard]] const http_request& request() const& noexcept RUVIA_LIFETIMEBOUND;
     const http_request& request() const&& = delete;
 
     // 终结当前请求；HTTP/2、HTTP/3 只重置本流，HTTP/1 关闭连接。
     // 默认分别使用 CANCEL / H3_REQUEST_CANCELLED。正常返回不再自动生成响应；
     // 后续异常仍上报。显式协议错误码与当前协议不匹配时抛 invalid_argument。
-    void reset() &;
-    void reset() && = delete;
-    void reset(http2_error_code error) &;
-    void reset(http2_error_code) && = delete;
-    void reset(http3_error_code error) &;
-    void reset(http3_error_code) && = delete;
+    void reset_stream() &;
+    void reset_stream() && = delete;
+    void reset_stream(http2_error_code error) &;
+    void reset_stream(http2_error_code) && = delete;
+    void reset_stream(http3_error_code error) &;
+    void reset_stream(http3_error_code) && = delete;
 
     [[nodiscard]] request_body_state body_state() const noexcept;
 
     // The streamed request content. Its first read sends a pending
     // 100 Continue. Throws std::logic_error for a tunnel request, whose bytes
     // after the head belong to the tunnel.
-    [[nodiscard]] body_reader& request_body() & RUVIA_LIFETIMEBOUND;
-    body_reader& request_body() && = delete;
+    [[nodiscard]] body_reader& body_stream() & RUVIA_LIFETIMEBOUND;
+    body_reader& body_stream() && = delete;
 
     // Transfers all response metadata and body ownership without sending yet.
     // The existing final-response driver sends buffers, files and multipart
@@ -141,8 +141,8 @@ public:
     // config.datagrams_ explicitly enables Capsule/HTTP Datagram semantics
     // for an upgrade protocol; plain CONNECT rejects it. CONNECT-UDP enables
     // them automatically and uses the protocol's existing handshake checks.
-    [[nodiscard]] task<std::reference_wrapper<http_tunnel>> accept_tunnel(http_status_code status = http_status::ok, http_tunnel_route_config config = {}) &;
-    task<std::reference_wrapper<http_tunnel>> accept_tunnel(http_status_code = http_status::ok, http_tunnel_route_config = {}) && = delete;
+    [[nodiscard]] task<http_tunnel*> accept_tunnel(http_status_code status = http_status::ok, http_tunnel_route_config config = {}) &;
+    task<http_tunnel*> accept_tunnel(http_status_code = http_status::ok, http_tunnel_route_config = {}) && = delete;
 
     // Negotiates a WebSocket on an offered HTTP/1.1 Upgrade or extended
     // CONNECT through the server's normal handshake and session driver.
@@ -166,9 +166,8 @@ private:
         context_(context_value),
         response_(response),
         accept_tunnel_(accept_tunnel),
-        accept_websocket_(accept_websocket) {
-        operation_scope_.bind_worker(context_value.worker());
-    }
+        accept_websocket_(accept_websocket),
+        operation_scope_(context_value.worker()) {}
 
     [[nodiscard]] ruvia::worker_services services() const noexcept {
         return context_.services().with_operation_scope(operation_scope_);
@@ -178,7 +177,7 @@ private:
         return context_;
     }
 
-    [[nodiscard]] task<std::reference_wrapper<http_tunnel>> accept_tunnel_impl(http_status_code status, http_tunnel_route_config config);
+    [[nodiscard]] task<http_tunnel*> accept_tunnel_impl(http_status_code status, http_tunnel_route_config config);
     [[nodiscard]] task<websocket_accept_result> accept_websocket_impl(websocket_route_config config);
     [[nodiscard]] operation_lane_lease claim_websocket_accept();
     void require_unselected_response() const;
@@ -196,6 +195,6 @@ private:
 // application may share one target across workers; http_server_group builds
 // a target per worker. The request ends when its returned task completes.
 // 空函数指针与目标析构重入的契约同 access_log_callback。
-using request_stream_callback = move_only_function<task<void>(request_stream&)>;
+using request_stream_callback = move_only_function<task<void>(request_stream&) const>;
 
 }  // namespace ruvia

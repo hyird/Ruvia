@@ -33,6 +33,7 @@
 #include "ruvia/operation_scope.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
 #include "transport_stream_end.h"
@@ -196,7 +197,7 @@ task<std::error_code> tls_tunnel_output::flush() {
     return flush(http_stream_end::keep_open);
 }
 task<std::error_code> tls_tunnel_output::finish() {
-    return flush(http_stream_end::end);
+    return flush(http_stream_end::end_stream);
 }
 task<std::error_code> tls_tunnel_output::flush(http_stream_end end) {
     if (!worker_.is_current() || !started_) {
@@ -205,7 +206,7 @@ task<std::error_code> tls_tunnel_output::flush(http_stream_end end) {
     if (error_) {
         co_return error_;
     }
-    if (end == http_stream_end::end && !send_ended_) {
+    if (end == http_stream_end::end_stream && !send_ended_) {
         ERR_clear_error();
         const auto result_value = SSL_shutdown(&ssl_);
         if (result_value < 0) {
@@ -245,13 +246,13 @@ private:
     http_tunnel_session_core& owner_;
 };
 
-http_tunnel_session_core::http_tunnel_session_core(duplex_byte_transport& transport, const worker_ref& worker_value, inbound_buffer_account* inbound, std::string_view pending) :
+http_tunnel_session_core::http_tunnel_session_core(duplex_byte_transport transport, const worker_ref& worker_value, inbound_buffer_account* inbound, std::string_view pending) :
     transport_(transport),
     worker_(worker_value),
     read_reservation_(inbound),
     pending_reservation_(inbound),
-    delivered_reservation_(inbound) {
-    operations_.bind_worker(worker_value);
+    delivered_reservation_(inbound),
+    operations_(worker_value) {
     if (!pending.empty()) {
         try {
             inbound_append(pending_, pending_reservation_, pending);
@@ -262,16 +263,16 @@ http_tunnel_session_core::http_tunnel_session_core(duplex_byte_transport& transp
     }
 }
 
-void http_tunnel_session_core::abort(bool malformed) noexcept {
+void http_tunnel_session_core::abort(duplex_abort_mode mode) noexcept {
     aborted_ = true;
-    transport_.abort(malformed);
+    transport_.abort(mode);
 }
 
 task<void> http_tunnel_session_core::finish(operation_options operation) {
     if (!ended_) {
         operation_interrupt interrupt(interrupts_, worker_, operation, this, &abort_thunk_default, "HTTP tunnel finish");
         const write_activity activity(*this);
-        const auto error = co_await transport_.write_bytes({}, http_stream_end::end);
+        const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
         interrupt.throw_if_interrupted();
         if (error) {
             throw inbound_transport_error(error, "HTTP tunnel finish");
@@ -282,7 +283,7 @@ task<void> http_tunnel_session_core::finish(operation_options operation) {
 
 void http_tunnel_session_core::watch_idle(connection_scanner::entry& scanner, std::optional<timeout_duration> timeout) noexcept {
     if (timeout.has_value()) {
-        idle_timeout_ms_ = timeout->value().count();
+        idle_timeout_ms_ = ceil_milliseconds(timeout->value()).count();
         scanner.register_periodic_check(idle_check_, this, &idle_tick);
     }
 }
@@ -352,7 +353,7 @@ void http_tunnel_session_core::abort_thunk(void* raw, bool malformed) noexcept {
         std::terminate();
     }
     if (owner_value.operations_.active()) {
-        owner_value.abort(malformed);
+        owner_value.abort(malformed ? duplex_abort_mode::malformed_payload : duplex_abort_mode::normal);
     }
 }
 
@@ -382,7 +383,7 @@ task<bool> http_tunnel_session_core::read_some() {
 // The returned view borrows delivered_ (preread input) or read_buffer_
 // until the next read starts; an empty chunk is never returned.
 task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_chunk(operation_options operation) {
-    auto lease = claim_operation_lane(read_active_, tunnel_lane_in_progress);
+    auto lease = acquire_operation_lane(read_active_, tunnel_lane_in_progress);
     inbound_discard(delivered_, delivered_reservation_);
     operation_interrupt interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "HTTP tunnel read");
     if (!pending_.empty()) {
@@ -405,7 +406,7 @@ task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_c
 }
 
 task<void> http_tunnel_session_core::write_chunk(std::string bytes_value, operation_options operation) {
-    auto lease = claim_operation_lane(write_active_, tunnel_lane_in_progress);
+    auto lease = acquire_operation_lane(write_active_, tunnel_lane_in_progress);
     if (ended_) {
         throw std::logic_error("HTTP tunnel send direction has ended");
     }
@@ -419,12 +420,12 @@ task<void> http_tunnel_session_core::write_chunk(std::string bytes_value, operat
 }
 
 task<void> http_tunnel_session_core::finish_output(operation_options operation) {
-    auto lease = claim_operation_lane(write_active_, tunnel_lane_in_progress);
+    auto lease = acquire_operation_lane(write_active_, tunnel_lane_in_progress);
     co_await finish(std::move(operation));
 }
 
 task<std::optional<http_tunnel_input>> http_tunnel_session_core::read_datagram(operation_options operation) {
-    auto lease = claim_operation_lane(read_active_, tunnel_lane_in_progress);
+    auto lease = acquire_operation_lane(read_active_, tunnel_lane_in_progress);
     inbound_discard(delivered_, delivered_reservation_);
     operation_interrupt interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "HTTP tunnel read");
     if (!pending_.empty()) {
@@ -443,7 +444,7 @@ task<std::optional<http_tunnel_input>> http_tunnel_session_core::read_datagram(o
 }
 
 task<bool> http_tunnel_session_core::write_datagram(std::string_view bytes, operation_options operation) {
-    auto lease = claim_operation_lane(write_active_, tunnel_lane_in_progress);
+    auto lease = acquire_operation_lane(write_active_, tunnel_lane_in_progress);
     if (ended_) {
         throw std::logic_error("HTTP tunnel send direction has ended");
     }

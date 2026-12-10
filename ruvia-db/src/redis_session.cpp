@@ -125,10 +125,10 @@ public:
             return redis_.with_options(std::move(options)).eval_script(rotation_script, keys, args);
         }();
         const auto result_value = co_await std::move(eval_task);
-        if (result_value.kind() == redis_value::kind_type::error) {
+        if (result_value.is_error()) {
             throw redis_error(backend_error_code::command_failed, result_value.error());
         }
-        if (result_value.kind() != redis_value::kind_type::integer) {
+        if (!result_value.is_integer()) {
             throw redis_error(backend_error_code::protocol_error, "redis session rotation returned non-integer reply");
         }
         co_return result_value.integer() == 1;
@@ -169,15 +169,12 @@ std::shared_ptr<session_store> make_redis_session_store(const redis_executor& re
     return std::make_shared<redis_session_store<std::string>>(redis, std::move(key_prefix));
 }
 
-redis_session_middleware::redis_session_middleware() :
-    redis_session_middleware(redis_session_config{}) {}
-
 redis_session_middleware::redis_session_middleware(const redis_session_config& config) :
     redis_alias_(validate_redis_session_config(config).redis_alias_),
     key_prefix_(config.key_prefix_),
     cookie_policy_(config.session_) {}
 
-task<void> redis_session_middleware::invoke(context& c, next& next_value) {
+task<void> redis_session_middleware::invoke(context& c, next& next_value) const {
     std::optional<redis_session_store<std::string_view>> store;
     auto resolve_store = [&](context& ctx) -> session_store& {
         if (!store.has_value()) {

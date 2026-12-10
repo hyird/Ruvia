@@ -465,7 +465,7 @@ TEST(Ruvia, request_stream_abort_connection_wakes_every_http2_body_reader) {
             }
             entered.release();
             try {
-                (void)co_await stream.request_body().read_text();
+                (void)co_await stream.body_stream().read_text();
             } catch (const std::system_error&) {
             }
             left.release();
@@ -524,7 +524,7 @@ TEST(Ruvia, request_stream_abort_connection_wakes_every_http3_body_reader) {
             }
             entered.release();
             try {
-                (void)co_await stream.request_body().read_text();
+                (void)co_await stream.body_stream().read_text();
             } catch (const std::system_error&) {
             }
             left.release();
@@ -596,7 +596,7 @@ TEST(Ruvia, application_hooks_connection_id_control_context_abort_and_virtual_lo
     std::atomic<std::uint64_t> id{};
     auto& app = ruvia::app();
     app.workers({.worker_count_ = 2})
-        .listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port()})
+        .set_listeners({{.address_ = "127.0.0.1", .http_ = port.endpoint().port()}})
         .on_start(nullptr)
         .on_start([&] {
         ready.release();

@@ -65,13 +65,13 @@ private:
         throw std::runtime_error("example streaming producer failed");
     }
 
-    ruvia::task<ruvia::http_response> health(ruvia::context& c) {
-        co_return ruvia::make_health_response(c);
+    ruvia::task<ruvia::http_response> health(ruvia::context&) {
+        co_return ruvia::make_health_response();
     }
 
     ruvia::task<ruvia::http_response> ready(ruvia::context& c) {
         const bool database_ready = c.request().query("db").value_or("up") != "down";
-        co_return ruvia::make_readiness_response(c,
+        co_return ruvia::make_readiness_response(
             {
                 .state_ = database_ready ? ruvia::readiness_state::ready : ruvia::readiness_state::unavailable,
                 .unavailable_reason_ = "database is not ready",

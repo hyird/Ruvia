@@ -18,12 +18,9 @@
 #include "ruvia/checked_integer.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_protocol.h"
+#include "ruvia/websocket_frame.h"
 
 namespace ruvia {
-// Each WebSocket connection buffer: transport input, pending output,
-// compressed outbound payload and decompressed inbound message.
-inline constexpr std::size_t websocket_retained_buffer_bytes = std::size_t{16} * 1024;
-
 // Transport read that waits for the next frame on a server WebSocket
 // connection whose recent frames were small. It bounds the read storage an
 // idle connection holds; a larger frame grows the buffer on demand.
@@ -39,40 +36,6 @@ enum class websocket_liveness_mode : std::uint8_t { open,
     awaiting_peer_eof,
     inactive };
 
-namespace detail {
-struct websocket_close_code_policy final {
-    static constexpr bool implicit_conversion = false;
-    static constexpr const char* invalid_value_message = "invalid WebSocket Close status code";
-
-    template <detail::standard_integer integer_type>
-    [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        return (std::cmp_greater_equal(value, 1000) && std::cmp_less_equal(value, 1003)) || (std::cmp_greater_equal(value, 1007) && std::cmp_less_equal(value, 1014)) || (std::cmp_greater_equal(value, 3000) && std::cmp_less_equal(value, 4999));
-    }
-};
-}  // namespace detail
-
-// The supported Close status space from RFC 6455 section 7.4 and the IANA
-// WebSocket Close Code registry. Role-specific restrictions remain with the
-// connection. Local-only sentinel codes such as 1005/1006 are not wire values.
-class websocket_close_code final : public checked_integer<websocket_close_code, std::uint16_t, detail::websocket_close_code_policy> {
-public:
-    using checked_integer::checked_integer;
-};
-
-static_assert(std::is_trivially_copyable_v<websocket_close_code>);
-static_assert(sizeof(websocket_close_code) == sizeof(std::uint16_t));
-
-namespace websocket_close_status {
-inline constexpr auto normal_closure = websocket_close_code(1000);
-inline constexpr auto going_away = websocket_close_code(1001);
-inline constexpr auto internal_error = websocket_close_code(1011);
-}  // namespace websocket_close_status
-
-enum class websocket_opcode : std::uint8_t { text = 0x1,
-    binary = 0x2,
-    close = 0x8,
-    ping = 0x9,
-    pong = 0xA };
 // Exact RFC 7692 negotiation, including independent sender dictionaries and
 // windows. Omitted max-window parameters imply 15; presence also controls the
 // negotiated extension's wire metadata.
@@ -162,19 +125,19 @@ public:
     // until the next websocket read() on the same connection (the same rule as
     // body_reader::read). Copy the payload before the next read if it must
     // outlive the current message.
-    [[nodiscard]] constexpr std::string_view payload() const noexcept {
+    [[nodiscard]] constexpr std::string_view text() const noexcept {
         return payload_;
     }
 
-    [[nodiscard]] byte_view payload_bytes() const noexcept {
+    [[nodiscard]] byte_view bytes() const noexcept {
         return as_bytes(payload_);
     }
 
-    [[nodiscard]] bool text() const noexcept {
+    [[nodiscard]] constexpr bool is_text() const noexcept {
         return opcode_ == websocket_opcode::text;
     }
 
-    [[nodiscard]] bool binary() const noexcept {
+    [[nodiscard]] constexpr bool is_binary() const noexcept {
         return opcode_ == websocket_opcode::binary;
     }
 
@@ -239,29 +202,24 @@ enum class websocket_output_consume_status : std::uint8_t { pending,
     out_of_range };
 enum class websocket_connection_role : std::uint8_t { server,
     client };
-using websocket_mask_key_type = std::array<std::byte, 4>;
-// Client transports must supply a fresh cryptographically random key per call.
-// The context is borrowed and must outlive the connection. Failure is fatal to
-// the transport: operations may throw and the caller must abort the connection.
-using websocket_mask_key_generator_type = bool (*)(void*, websocket_mask_key_type&) noexcept;
 
-// The pending transport output: bytes() followed by borrowed_bytes(), written in
-// that order. borrowed_bytes() is a payload the driver submitted by reference
-// (websocket_connection::submit_frame with a websocket_borrowed_payload); it is
-// empty otherwise.
+// The pending transport output: frame_bytes() followed by
+// borrowed_payload_bytes(), written in that order. borrowed_payload_bytes() is
+// a payload the driver submitted by reference (websocket_connection::submit_frame
+// with a websocket_borrowed_payload); it is empty otherwise.
 class websocket_output_plan final {
 public:
-    [[nodiscard]] constexpr std::string_view bytes() const noexcept {
-        return bytes_;
-    }
     [[nodiscard]] byte_view frame_bytes() const noexcept {
         return as_bytes(bytes_);
     }
-    [[nodiscard]] constexpr std::string_view borrowed_bytes() const noexcept {
-        return borrowed_bytes_;
+    [[nodiscard]] constexpr std::string_view frame_text() const noexcept {
+        return bytes_;
     }
     [[nodiscard]] byte_view borrowed_payload_bytes() const noexcept {
         return as_bytes(borrowed_bytes_);
+    }
+    [[nodiscard]] constexpr std::string_view borrowed_payload_text() const noexcept {
+        return borrowed_bytes_;
     }
     // Total pending bytes: what consume_output() takes once both are written.
     [[nodiscard]] constexpr std::size_t size() const noexcept {
@@ -284,10 +242,10 @@ private:
 
 class websocket_ping_event final {
 public:
-    [[nodiscard]] constexpr std::string_view payload() const noexcept {
+    [[nodiscard]] constexpr std::string_view text() const noexcept {
         return payload_;
     }
-    [[nodiscard]] byte_view payload_bytes() const noexcept {
+    [[nodiscard]] byte_view bytes() const noexcept {
         return as_bytes(payload_);
     }
 
@@ -300,10 +258,10 @@ private:
 
 class websocket_pong_event final {
 public:
-    [[nodiscard]] constexpr std::string_view payload() const noexcept {
+    [[nodiscard]] constexpr std::string_view text() const noexcept {
         return payload_;
     }
-    [[nodiscard]] byte_view payload_bytes() const noexcept {
+    [[nodiscard]] byte_view bytes() const noexcept {
         return as_bytes(payload_);
     }
 
@@ -316,9 +274,8 @@ private:
 
 class websocket_close_event final {
 public:
-    // RFC 6455 section 7.1.5 uses 1005 when the peer supplied no status code;
-    // section 7.4.1 reserves it from ever being emitted on wire.
-    [[nodiscard]] constexpr std::uint16_t close_code() const noexcept {
+    // Empty Close payload (RFC 6455 §5.5.1, §7.1.5) carries no wire status code.
+    [[nodiscard]] constexpr std::optional<websocket_close_code> close_code() const noexcept {
         return close_code_;
     }
     [[nodiscard]] constexpr std::string_view reason() const noexcept {
@@ -327,24 +284,24 @@ public:
 
 private:
     friend class websocket_event;
-    constexpr websocket_close_event(std::uint16_t close_code, std::string_view reason) noexcept :
+    constexpr websocket_close_event(std::optional<websocket_close_code> close_code, std::string_view reason) noexcept :
         close_code_(close_code),
         reason_(reason) {}
-    std::uint16_t close_code_;
+    std::optional<websocket_close_code> close_code_;
     std::string_view reason_;
 };
 
 class websocket_protocol_error_event final {
 public:
-    [[nodiscard]] constexpr std::uint16_t close_code() const noexcept {
+    [[nodiscard]] constexpr websocket_close_code close_code() const noexcept {
         return close_code_;
     }
 
 private:
     friend class websocket_event;
-    explicit constexpr websocket_protocol_error_event(std::uint16_t close_code) noexcept :
+    explicit constexpr websocket_protocol_error_event(websocket_close_code close_code) noexcept :
         close_code_(close_code) {}
-    std::uint16_t close_code_;
+    websocket_close_code close_code_;
 };
 
 class websocket_transport_end_event final {
@@ -403,10 +360,10 @@ private:
     [[nodiscard]] static websocket_event pong(std::string_view payload_value) noexcept {
         return websocket_event(websocket_pong_event(payload_value));
     }
-    [[nodiscard]] static websocket_event close(std::uint16_t code, std::string_view reason) noexcept {
+    [[nodiscard]] static websocket_event close(std::optional<websocket_close_code> code, std::string_view reason) noexcept {
         return websocket_event(websocket_close_event(code, reason));
     }
-    [[nodiscard]] static websocket_event protocol_error(std::uint16_t code) noexcept {
+    [[nodiscard]] static websocket_event protocol_error(websocket_close_code code) noexcept {
         return websocket_event(websocket_protocol_error_event(code));
     }
     [[nodiscard]] static websocket_event make_transport_end() noexcept {
@@ -425,6 +382,11 @@ enum class websocket_inflate_status : std::uint8_t {
     ok,
     error,
     too_large,
+};
+
+struct websocket_deflate_message_options final {
+    int compression_level_{6};
+    int window_bits_{15};
 };
 
 // RFC 7692 permessage-deflate codecs for directions negotiated without context
@@ -452,7 +414,7 @@ public:
     // level is 0 through 9 and the negotiated window 8 through 15; anything
     // else throws std::invalid_argument. false reports a codec failure;
     // allocation exceptions propagate with their original type.
-    [[nodiscard]] bool deflate_message(std::string_view payload, std::string& out, int compression_level, int window_bits);
+    [[nodiscard]] bool deflate_message(std::string_view payload, std::string& out, websocket_deflate_message_options options = {});
 
     // Appends the decompressed message to `out`, bounded by `message_limit`
     // across everything this call appends (RFC 7692 section 7.2.2).
@@ -497,11 +459,11 @@ public:
     template <detail::temporary_owning_contiguous_range<std::byte> range_type>
     explicit websocket_borrowed_payload(range_type&&) = delete;
 
-    [[nodiscard]] constexpr std::string_view bytes() const noexcept {
+    [[nodiscard]] constexpr std::string_view text() const noexcept {
         return bytes_.view();
     }
 
-    [[nodiscard]] byte_view raw_bytes() const noexcept {
+    [[nodiscard]] byte_view bytes() const noexcept {
         return as_bytes(bytes_.view());
     }
 
@@ -529,7 +491,7 @@ struct websocket_connection_options final {
     protocol_byte_limit receive_message_limit_{};
     websocket_compression compression_{(websocket_compression{})};
     websocket_connection_role role_{websocket_connection_role::server};
-    websocket_mask_key_generator_type mask_key_generator_{nullptr};
+    websocket_mask_key_generator mask_key_generator_{nullptr};
     void* mask_key_context_{nullptr};
     // The private deflater of a direction negotiated with context takeover.
     websocket_zlib_options deflater_{};
@@ -564,7 +526,7 @@ struct websocket_connection_options final {
 class websocket_connection final {
 public:
     explicit websocket_connection(websocket_connection_options options = {});
-    explicit websocket_connection(http_io_buffer& input, websocket_connection_options options = {});
+    explicit websocket_connection(http_io_buffer& input RUVIA_LIFETIMEBOUND, websocket_connection_options options = {});
     ~websocket_connection();
     websocket_connection(const websocket_connection&) = delete;
     websocket_connection& operator=(const websocket_connection&) = delete;
@@ -636,10 +598,11 @@ public:
         return submit_frame(opcode, as_chars(byte_view(std::forward<bytes_type>(payload))), options);
     }
     // The same submission queuing an uncompressed, unmasked payload by
-    // reference: output_plan() exposes it as borrowed_bytes() after the frame
-    // header. Its bytes must stay alive and unchanged until consume_output()
-    // has acknowledged them, abort(), or destruction. A masked (client) or
-    // compressed frame, or a payload overlapping the pending output, is copied.
+    // reference: output_plan() exposes it as borrowed_payload_bytes() after
+    // the frame header. Its bytes must stay alive and unchanged until
+    // consume_output() has acknowledged them, abort(), or destruction. A masked
+    // (client) or compressed frame, or a payload overlapping the pending output,
+    // is copied.
     [[nodiscard]] websocket_frame_submit_status submit_frame(websocket_opcode opcode, websocket_borrowed_payload payload, websocket_frame_options options = {});
     [[nodiscard]] websocket_close_submit_status submit_close(websocket_close_code code, std::string_view reason);
 

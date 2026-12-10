@@ -154,7 +154,7 @@ public:
     [[nodiscard]] proxy_protocol_parse_result parse(std::span<const std::byte> input) &;
     proxy_protocol_parse_result parse(std::span<const std::byte> input) && = delete;
 
-    [[nodiscard]] decoder_state state() const noexcept {
+    [[nodiscard]] codec_state state() const noexcept {
         return state_;
     }
     // Finished parsers only; otherwise throws std::logic_error. Its views stay
@@ -192,7 +192,7 @@ private:
     std::size_t v2_remaining_{0};
     std::uint8_t v2_family_{0};
     parse_phase phase_{parse_phase::signature};
-    decoder_state state_{decoder_state::active};
+    codec_state state_{codec_state::active};
     // Meaningful only while state_ is failed.
     proxy_protocol_parse_error failure_{proxy_protocol_parse_error::invalid_signature};
 };

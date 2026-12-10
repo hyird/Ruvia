@@ -13,10 +13,12 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 #include <asio/io_context.hpp>
 #include <asio/ssl/context.hpp>
+#include <tl/expected.hpp>
 
 #include "http3_client_connection.h"
 #include "http_client_config_storage.h"
@@ -260,18 +262,18 @@ public:
     http_client_pool(const http_client_pool&) = delete;
     http_client_pool& operator=(const http_client_pool&) = delete;
 
-    [[nodiscard]] task<http_client_response> execute(http_client_request_storage request, operation_options options);
+    [[nodiscard]] task<tl::expected<http_client_response, http_client_failure>> execute(http_client_request_storage request, operation_options options);
     [[nodiscard]] http_client_exchange open_request(http_client_request_storage request, http_client_upload_config upload, operation_options options);
-    [[nodiscard]] task<http_client_tunnel_result> open_tunnel(http_client_request_storage request, http_client_tunnel_config config, operation_options options);
+    [[nodiscard]] task<tl::expected<http_client_tunnel_result, http_client_failure>> open_tunnel(http_client_request_storage request, http_client_tunnel_config config, operation_options options);
     void close_now() noexcept;
     [[nodiscard]] task<void> join();
     [[nodiscard]] http_client_stats stats() const noexcept;
     [[nodiscard]] std::vector<http_client_endpoint_address> dns_snapshot() const;
     void update_dns(std::span<const http_client_endpoint_address> addresses);
-    [[nodiscard]] static task<void> refresh_dns(std::shared_ptr<http_client_pool> self, operation_options options, stop_token host_stop);
+    [[nodiscard]] static task<tl::expected<void, http_client_failure>> refresh_dns(std::shared_ptr<http_client_pool> self, operation_options options, stop_token host_stop);
     [[nodiscard]] bool close_connection(std::uint64_t id) noexcept;
     [[nodiscard]] std::uint64_t next_connection_id() noexcept;
-    [[nodiscard]] task<dns_resolve_result> resolve_addresses(std::string_view host, std::uint16_t port, dns_resolver& resolver, const operation_deadline& timeout);
+    [[nodiscard]] task<dns_resolve_result> resolve_addresses(std::string_view host, port_number port, dns_resolver& resolver, const operation_deadline& timeout);
     [[nodiscard]] task<void> prepare_tls(const operation_deadline& timeout, stop_token stop);
     [[nodiscard]] std::optional<http_client_advertisement> next_advertisement() {
         return advertisements_.next();
@@ -298,7 +300,7 @@ public:
     void observe_alt_svc(const http_client_route& route, const http_header_range_view& fields, std::optional<std::time_t> request_time = std::nullopt);
 #ifdef RUVIA_ENABLE_HTTP3
     [[nodiscard]] bool can_observe_alt_svc(const http_client_route& route) const noexcept;
-    [[nodiscard]] static task<void> migrate_http3(std::shared_ptr<http_client_pool> self, std::string local_address, std::uint16_t port, operation_options options, stop_token host_stop);
+    [[nodiscard]] static task<tl::expected<void, http_client_failure>> migrate_http3(std::shared_ptr<http_client_pool> self, ip_address local_address, std::uint16_t port, operation_options options, stop_token host_stop);
     // `operation` follows the client's per-operation contract: an interrupted
     // read keeps queued input, an interrupted send abandons the tunnel.
     [[nodiscard]] task<std::optional<http_tunnel_input>> read_http3_tunnel_input(http_client_response_state& state, operation_options operation);
@@ -336,7 +338,7 @@ public:
     [[nodiscard]] task_scope& tasks() noexcept {
         return background_tasks_;
     }
-    [[nodiscard]] stop_token pool_stop_token() const noexcept {
+    [[nodiscard]] stop_token pool_stop_token() const {
         return dns_stop_.token();
     }
     [[nodiscard]] const std::shared_ptr<http_client_cancellation_target>& cancellation_target() const noexcept {
@@ -435,6 +437,8 @@ private:
     // recently used idle connection (reclaimed later).
     [[nodiscard]] bool admits_new_connection() noexcept;
     void mark_idle(std::uint64_t& idle_order, bool multiplexed) noexcept;
+    void register_origin_slot(const http_origin_pool_key& key, bool http3, std::size_t index);
+    void unregister_origin_slot(const http_origin_pool_key& key, bool http3, std::size_t index) noexcept;
     void enforce_idle_limits() noexcept;
     void start_reclaimer();
     [[nodiscard]] task<void> run_reclaimer();
@@ -489,6 +493,26 @@ private:
     bool tls_ready_{};
     std::shared_ptr<http_client_cancellation_target> cancellation_target_;
     task_scope background_tasks_;
+    struct origin_connection_bucket final {
+        // Construct the first slot with the map node: if it cannot be
+        // allocated, try_emplace publishes neither the key nor an empty bucket.
+        origin_connection_bucket(bool http3, std::size_t index) {
+            slots(http3).push_back(index);
+        }
+        [[nodiscard]] std::vector<std::size_t>& slots(bool http3) noexcept {
+            return http3 ? http3_slots_ : tcp_slots_;
+        }
+
+        std::vector<std::size_t> tcp_slots_;
+        std::vector<std::size_t> http3_slots_;
+    };
+    using origin_bucket_map_type = std::unordered_map<http_origin_pool_key, origin_connection_bucket, http_origin_pool_key_hash, http_origin_pool_key_equal>;
+    struct idle_slot final {
+        std::size_t index_;
+        std::uint64_t order_;
+        bool http3_;
+    };
+    [[nodiscard]] std::optional<idle_slot> oldest_idle_slot(std::optional<bool> multiplexed) const noexcept;
     // Owners stay at one address; a null entry is a free position.
     std::vector<connection_owner_type> connections_;
 #ifdef RUVIA_ENABLE_HTTP3
@@ -500,6 +524,7 @@ private:
     std::unique_ptr<http3_client_tls> http3_tls_{};
     std::vector<std::unique_ptr<http3_client_connection>> http3_connections_{};
 #endif
+    origin_bucket_map_type origin_buckets_;
     worker_signal admission_signal_;
     worker_signal reclaim_signal_;
     admission_waiter* admission_waiters_{};

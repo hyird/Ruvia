@@ -156,6 +156,6 @@ private:
 // connection_failure_ unless it is a peer reset or close, or I/O the
 // server cancelled (timeouts or host shutdown).
 // 空函数指针与目标析构重入的契约同 access_log_callback。
-using connection_callback = move_only_function<task<void>(server_connection&)>;
+using connection_callback = move_only_function<task<void>(server_connection&) const>;
 
 }  // namespace ruvia

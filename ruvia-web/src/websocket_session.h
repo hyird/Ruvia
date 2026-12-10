@@ -83,7 +83,7 @@ public:
         reason_size_ = static_cast<std::uint8_t>(count);
     }
 
-    [[nodiscard]] std::optional<std::uint16_t> code() const noexcept {
+    [[nodiscard]] std::optional<websocket_close_code> code() const noexcept {
         return code_;
     }
 
@@ -93,7 +93,7 @@ public:
     std::string_view reason() const&& = delete;
 
 private:
-    std::optional<std::uint16_t> code_{};
+    std::optional<websocket_close_code> code_{};
     std::array<char, 123> reason_{};
     std::uint8_t reason_size_{0};
 };
@@ -157,9 +157,8 @@ class websocket_state final {
 public:
     websocket_state(const worker_ref& worker, websocket_session_core& core) :
         worker_(worker),
-        core_(core) {
-        operation_scope_.bind_worker(worker_);
-    }
+        core_(core),
+        operation_scope_(worker_) {}
     websocket_state(const websocket_state&) = delete;
     websocket_state& operator=(const websocket_state&) = delete;
     ~websocket_state() {
@@ -186,7 +185,7 @@ public:
     task<void> write(websocket_opcode, outbound_bytes, bool, operation_options, websocket_write_extent = websocket_write_extent::message);
 
     [[nodiscard]] std::string_view subprotocol() const noexcept;
-    [[nodiscard]] std::optional<std::uint16_t> peer_close_code() const noexcept;
+    [[nodiscard]] std::optional<websocket_close_code> peer_close_code() const noexcept;
     [[nodiscard]] std::string_view peer_close_reason() const& noexcept;
     [[nodiscard]] websocket_termination termination() const noexcept;
     [[nodiscard]] std::uint64_t bytes_received() const noexcept;
@@ -212,7 +211,7 @@ public:
 // websocket_session owns it at a stable address.
 class websocket_session_core final {
 public:
-    websocket_session_core(duplex_byte_transport& transport, const worker_ref& worker_value, websocket_session_options options);
+    websocket_session_core(duplex_byte_transport transport, const worker_ref& worker_value, websocket_session_options options);
     ~websocket_session_core();
 
     websocket_session_core(const websocket_session_core&) = delete;
@@ -256,7 +255,7 @@ public:
     }
     std::string_view subprotocol() const&& = delete;
 
-    [[nodiscard]] std::optional<std::uint16_t> peer_close_code() const noexcept {
+    [[nodiscard]] std::optional<websocket_close_code> peer_close_code() const noexcept {
         return peer_close_.code();
     }
 
@@ -273,6 +272,12 @@ public:
     const websocket_connection& protocol() const&& = delete;
 
     void require_current_worker() const noexcept;
+    [[nodiscard]] task<void> attach_session_close(task<void> operation) {
+        return close_operations_.attach(std::move(operation));
+    }
+    [[nodiscard]] task<void> attach_session_join(task<void> operation) {
+        return join_operations_.attach(std::move(operation));
+    }
     // Seals a borrowed facade, stops the liveness timer, aborts the transport
     // and joins every operation, heartbeat write and facade operation.
     [[nodiscard]] task<void> detach_and_drain_writes();
@@ -319,7 +324,7 @@ private:
     using cancellation_target_type = worker_cancellation_target<websocket_session_core>;
 
     static void heartbeat_tick_thunk(void* target, std::int64_t now) noexcept;
-    static bool generate_mask_key(void* context, websocket_mask_key_type& key) noexcept;
+    static bool generate_mask_key(void* context, websocket_mask_key& key) noexcept;
     static bool resize_receive_storage(void* context, std::size_t bytes) noexcept;
     static void throw_if_read_interrupted_thunk(void* target);
     static void throw_if_write_interrupted_thunk(void* target);
@@ -356,7 +361,7 @@ private:
     }
 
     std::shared_ptr<websocket_state> facade_;
-    duplex_byte_transport& transport_;
+    duplex_byte_transport transport_;
     // Owned: signals, scopes and the facade borrow it.
     worker_ref worker_;
     connection_scanner::entry* scanner_entry_{nullptr};
@@ -397,6 +402,11 @@ private:
     std::optional<std::int64_t> message_deadline_ms_;
     std::optional<std::int64_t> message_remaining_ms_;
     task_scope background_tasks_;
+    // Tracks cold/in-flight websocket_session::close() and join() tasks so
+    // unstarted cold frames are retired before core_ dies and unjoined
+    // in-flight operations terminate on destruction.
+    operation_scope close_operations_;
+    operation_scope join_operations_;
     // How often a session without a scanner ticks; nullopt without any timeout.
     std::optional<std::chrono::milliseconds> liveness_interval_;
     bool liveness_stopped_{false};
@@ -422,7 +432,7 @@ public:
 
     websocket_session_connection(stream_argument_type stream, const worker_ref& worker_value, websocket_session_options options) :
         transport_(std::forward<stream_argument_type>(stream)),
-        session_(transport_, worker_value, std::move(options)) {}
+        session_(transport_.transport(), worker_value, std::move(options)) {}
 
     websocket_session_connection(const websocket_session_connection&) = delete;
     websocket_session_connection& operator=(const websocket_session_connection&) = delete;

@@ -77,6 +77,9 @@ namespace detail {
 http_content_decoder_stream::http_content_decoder_stream(http_content_coding coding, http_content_decode_options options) :
     coding_(coding),
     options_(options) {
+    if (options_.max_memory_bytes_ == 0) {
+        throw std::invalid_argument("HTTP content decoder memory budget must be positive");
+    }
     initialize();
 }
 
@@ -103,16 +106,16 @@ void http_content_decoder_stream::initialize() {
 }
 
 http_content_decode_result http_content_decoder_stream::fail(std::size_t consumed, http_content_decode_error error) noexcept {
-    phase_ = decoder_state::failed;
+    phase_ = codec_state::failed;
     failure_ = error;
     return {consumed, http_content_decode_failure(error)};
 }
 
 http_content_decode_result http_content_decoder_stream::decode_active(std::string_view input, std::span<char> output) {
-    if (phase_ == decoder_state::failed) {
+    if (phase_ == codec_state::failed) {
         return {0, http_content_decode_failure(failure_)};
     }
-    if (phase_ == decoder_state::finished) {
+    if (phase_ == codec_state::finished) {
         return {0, decode_complete{}};
     }
     if (coding_ == http_content_coding::identity) {
@@ -134,7 +137,7 @@ http_content_decode_result http_content_decoder_stream::decode_active(std::strin
                 if (consumed != input.size()) {
                     return fail(consumed, http_content_decode_error::invalid_content);
                 }
-                phase_ = decoder_state::finished;
+                phase_ = codec_state::finished;
                 return {consumed, decode_complete{}};
             }
             if (consumed == input.size()) {
@@ -172,7 +175,7 @@ http_content_decode_result http_content_decoder_stream::decode_active(std::strin
         if (failure) {
             // Preserve valid output and exact input progress even when the
             // native library reports an error in the same call.
-            phase_ = decoder_state::failed;
+            phase_ = codec_state::failed;
             failure_ = *failure;
         }
         if (step.produced_ != 0) {
@@ -198,24 +201,24 @@ http_content_decode_result http_content_decoder_stream::decode(std::string_view 
     try {
         return decode_active(input, output);
     } catch (...) {
-        phase_ = decoder_state::failed;
+        phase_ = codec_state::failed;
         throw;
     }
 }
 
 http_content_decode_result http_content_decoder_stream::finish_input(empty_coded_input empty_input) noexcept {
-    if (phase_ == decoder_state::failed) {
+    if (phase_ == codec_state::failed) {
         return {0, http_content_decode_failure(failure_)};
     }
-    if (phase_ == decoder_state::finished || coding_ == http_content_coding::identity || boundary_ || (!received_input_ && empty_input == empty_coded_input::allow)) {
-        phase_ = decoder_state::finished;
+    if (phase_ == codec_state::finished || coding_ == http_content_coding::identity || boundary_ || (!received_input_ && empty_input == empty_coded_input::allow)) {
+        phase_ = codec_state::finished;
         return {0, decode_complete{}};
     }
     return fail(0, http_content_decode_error::invalid_content);
 }
 
 void http_content_decoder_stream::reset() {
-    phase_ = decoder_state::failed;
+    phase_ = codec_state::failed;
     if (stream_.has_value() && !stream_->valueless_by_exception()) {
         if (auto* stream = std::get_if<zlib_inflate_stream>(&*stream_)) {
             if (!stream->reset()) {
@@ -235,7 +238,7 @@ void http_content_decoder_stream::reset() {
     received_input_ = false;
     boundary_ = false;
     failure_ = http_content_decode_error::invalid_content;
-    phase_ = decoder_state::active;
+    phase_ = codec_state::active;
 }
 
 }  // namespace detail
@@ -257,7 +260,7 @@ http_content_decoder::~http_content_decoder() = default;
 
 http_content_decode_result http_content_decoder::decode(std::string_view input, std::span<char> output) & {
     auto& stream = impl_->stream_;
-    if (stream.state() == decoder_state::active) {
+    if (stream.state() == codec_state::active) {
         const char* error = output.empty() ? "content decoding needs output space" : nullptr;
         if (error == nullptr && stream.coding_ != http_content_coding::identity && detail::http_text_overlaps(input, std::string_view(output.data(), output.size()))) {
             error = "compressed content input overlaps output";
@@ -274,7 +277,7 @@ http_content_decode_result http_content_decoder::finish_input() & noexcept {
     return impl_->stream_.finish_input(detail::empty_coded_input::allow);
 }
 
-decoder_state http_content_decoder::state() const noexcept {
+codec_state http_content_decoder::state() const noexcept {
     return impl_->stream_.state();
 }
 

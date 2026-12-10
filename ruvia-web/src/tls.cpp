@@ -1,6 +1,7 @@
 #include "tls.h"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,10 @@
 namespace ruvia::detail {
 namespace {
 
+// Reads OpenSSL trust-path environment overrides (SSL_CERT_FILE / SSL_CERT_DIR)
+// during startup or blocking_pool trust-store preparation while process
+// environment variables are stable. On POSIX, std::getenv assumes no concurrent
+// setenv/unsetenv mutations.
 std::optional<std::string> tls_environment_variable(const char* name) {
 #ifdef _WIN32
     char* buffer = nullptr;
@@ -58,9 +63,13 @@ int enforce_security(const SSL*, const SSL_CTX*, int, int, int, void*, void*) no
 void guard_native_handshake(const SSL*, int, int) noexcept;
 
 struct tls_context_policy final {
-    tls_context_policy(SSL_CTX& context, std::string_view host, std::uint64_t limit) :
+    tls_context_policy(SSL_CTX& context, std::string_view host, std::uint64_t limit, const client_tls_config_storage* tls_config = nullptr) :
         host_(host),
         record_limit_(limit),
+        has_tls_config_(tls_config != nullptr),
+        minimum_version_(tls_config != nullptr ? tls_config->minimum_version_ : tls_version::tls_1_2),
+        trust_store_(tls_config != nullptr ? tls_config->trust_store_ : std::nullopt),
+        certificate_(tls_config != nullptr ? tls_config->certificate_ : std::nullopt),
         original_security_(SSL_CTX_get_security_callback(&context)),
         original_security_data_(SSL_CTX_get0_security_ex_data(&context)),
         original_info_(SSL_CTX_get_info_callback(&context)) {
@@ -75,6 +84,11 @@ struct tls_context_policy final {
     }
     std::string host_;
     std::uint64_t record_limit_;
+    bool has_tls_config_{false};
+    tls_version minimum_version_{tls_version::tls_1_2};
+    std::optional<tls_trust_store> trust_store_;
+    std::optional<tls_certificate> certificate_;
+    std::atomic<bool> failed_{false};
     security_callback original_security_;
     void* original_security_data_;
     void (*original_info_)(const SSL*, int, int);
@@ -82,7 +96,8 @@ struct tls_context_policy final {
 
 int enforce_security(const SSL* ssl, const SSL_CTX* context, int operation, int bits, int nid, void* other, void* opaque) noexcept {
     const auto& policy = *static_cast<const tls_context_policy*>(opaque);
-    if (operation == SSL_SECOP_VERSION && nid < TLS1_2_VERSION) {
+    const int required_version = policy.minimum_version_ == tls_version::tls_1_3 ? TLS1_3_VERSION : TLS1_2_VERSION;
+    if (operation == SSL_SECOP_VERSION && nid < required_version) {
         return 0;
     }
     if (operation == SSL_SECOP_COMPRESSION) {
@@ -147,18 +162,6 @@ int tls_record_state_index() {
     return index;
 }
 
-void guard_native_handshake(const SSL* ssl, int where, int result) noexcept {
-    if ((where & SSL_CB_HANDSHAKE_START) != 0) {
-        // Unlike SSL_new's ex_data notification, this runs only after the
-        // connection is initialized and before any handshake is processed.
-        SSL_set_options(const_cast<SSL*>(ssl), SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
-    }
-    const auto* policy = static_cast<const tls_context_policy*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), tls_context_policy_index()));
-    if (policy && policy->original_info_) {
-        policy->original_info_(ssl, where, result);
-    }
-}
-
 long deny_output(BIO* bio, int operation, const char*, std::size_t, int, long, int result, std::size_t* processed) noexcept {
     if (operation == BIO_CB_WRITE) {
         ERR_raise_data(ERR_LIB_SSL, ERR_R_OPERATION_FAIL, "TLS outgoing record limit or policy allocation failure");
@@ -169,6 +172,47 @@ long deny_output(BIO* bio, int operation, const char*, std::size_t, int, long, i
         return 0;
     }
     return result;
+}
+
+void deny_native_handshake(SSL* ssl, tls_context_policy* policy) noexcept {
+    ERR_raise_data(ERR_LIB_SSL, ERR_R_OPERATION_FAIL, "failed to apply client TLS policy");
+    if (policy != nullptr) {
+        policy->failed_.store(true, std::memory_order_release);
+    }
+    SSL_set_verify(ssl, SSL_VERIFY_PEER, nullptr);
+    if (auto* bio = SSL_get_wbio(ssl)) {
+        BIO_set_callback_ex(bio, deny_output);
+    }
+}
+
+void guard_native_handshake(const SSL* ssl, int where, int result) noexcept {
+    auto* const policy = static_cast<tls_context_policy*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), tls_context_policy_index()));
+    if ((where & SSL_CB_HANDSHAKE_START) != 0) {
+        // Unlike SSL_new's ex_data notification, this runs only after the
+        // connection is initialized and before any handshake is processed.
+        auto* const mutable_ssl = const_cast<SSL*>(ssl);
+        SSL_set_options(mutable_ssl, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
+        if (policy != nullptr && policy->has_tls_config_) {
+            bool ok = SSL_set_min_proto_version(mutable_ssl, static_cast<int>(policy->minimum_version_)) == 1 && SSL_set_max_proto_version(mutable_ssl, 0) == 1 && SSL_set_cipher_list(mutable_ssl, tls_cipher_suites) == 1;
+            SSL_set_verify(mutable_ssl, SSL_VERIFY_PEER, nullptr);
+            if (ok && !policy->host_.empty() && !is_client_ip_address(policy->host_)) {
+                ok = SSL_set_tlsext_host_name(mutable_ssl, policy->host_.c_str()) == 1;
+            }
+            if (ok) {
+                X509_STORE* const store = policy->trust_store_.has_value() ? tls_trust_store_access::native_handle(*policy->trust_store_) : nullptr;
+                ok = store != nullptr && SSL_set1_verify_cert_store(mutable_ssl, store) == 1;
+            }
+            if (ok && policy->certificate_.has_value()) {
+                ok = policy->certificate_->present(*mutable_ssl);
+            }
+            if (!ok) {
+                deny_native_handshake(mutable_ssl, policy);
+            }
+        }
+    }
+    if (policy && policy->original_info_) {
+        policy->original_info_(ssl, where, result);
+    }
 }
 
 void block_messages(int writing, int, int, const void*, std::size_t, SSL* ssl, void*) noexcept {
@@ -234,6 +278,10 @@ int deny_certificate(X509_STORE_CTX*, void*) noexcept {
 
 int verify_native_certificate(X509_STORE_CTX* store, void* opaque) noexcept {
     const auto& policy = *static_cast<const tls_context_policy*>(opaque);
+    if (policy.failed_.load(std::memory_order_acquire)) {
+        X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
+        return 0;
+    }
     // MariaDB 的默认回调会延迟并容忍部分错误；这里在握手内完成严格校验。
     X509_STORE_CTX_set_verify_cb(store, accept_verified_chain);
     if (X509_verify_cert(store) != 1) {
@@ -298,6 +346,31 @@ native_tls_context_scope::native_tls_context_scope(borrowed_text host, std::uint
     current_ = host_.empty() ? nullptr : this;
 }
 
+native_tls_context_scope::native_tls_context_scope(borrowed_text host, const client_tls_config_storage& tls_config) :
+    host_(tls_config.mode_ == client_tls_mode::verify_identity ? tls_config.tls_host(host.view()) : std::string_view{}),
+    record_limit_(tls_config.max_outgoing_records_),
+    tls_config_(tls_config.mode_ == client_tls_mode::verify_identity ? &tls_config : nullptr),
+    previous_(current_) {
+    validate_tls_record_limit(record_limit_);
+    if (tls_config_ == nullptr) {
+        current_ = nullptr;
+        return;
+    }
+    validate_client_origin_host(host_, "TLS host must not be empty", "TLS host is invalid");
+    if (host_.ends_with('.')) {
+        host_.remove_suffix(1);
+    }
+    if (!tls_config.trust_store_.has_value()) {
+        throw std::logic_error("client TLS trust store was not parsed");
+    }
+    if (tls_config.has_identity_ && !tls_config.certificate_.has_value()) {
+        throw std::logic_error("client TLS certificate was not parsed");
+    }
+    (void)detail::tls_record_state_index();
+    (void)detail::tls_context_policy_index();
+    current_ = this;
+}
+
 native_tls_context_scope::~native_tls_context_scope() {
     current_ = previous_;
 }
@@ -315,7 +388,7 @@ void native_tls_context_scope::new_context(void* parent, void*, CRYPTO_EX_DATA* 
     }
     auto* context = static_cast<SSL_CTX*>(parent);
     try {
-        auto owner = std::make_unique<tls_context_policy>(*context, current_->host_, current_->record_limit_);
+        auto owner = std::make_unique<tls_context_policy>(*context, current_->host_, current_->record_limit_, current_->tls_config_);
         if (CRYPTO_set_ex_data(storage, index, owner.get()) != 1) {
             throw std::bad_alloc();
         }
@@ -903,6 +976,10 @@ tls_trust_store::~tls_trust_store() = default;
 
 void tls_trust_store::install(SSL_CTX& context) const noexcept {
     SSL_CTX_set1_cert_store(&context, store_.get());
+}
+
+x509_store_st* detail::tls_trust_store_access::native_handle(const tls_trust_store& store) noexcept {
+    return store.store_.get();
 }
 
 }  // namespace ruvia

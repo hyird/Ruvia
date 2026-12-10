@@ -494,7 +494,8 @@ struct http_response_headers::set_cookie_storage_key final {
     }
 };
 
-void http_response_headers::allow_methods(std::uint32_t method_mask, std::span<const std::string_view> extension_methods) {
+void http_response_headers::allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods_list) {
+    const auto extension_methods = extension_methods_list.span();
     const auto value_size = allow_header_value_size(method_mask, extension_methods);
     for (const auto token : extension_methods) {
         if (!is_valid_http_method_token(token)) {
@@ -539,10 +540,10 @@ void http_response_headers::allow_methods(std::uint32_t method_mask, std::span<c
     write_allow_header_value(header_value, method_mask, extension_methods);
 }
 
-void http_response_headers::content_range(http_content_length offset_value, http_content_length length_value, http_content_length size_value) {
-    const auto offset = offset_value.value();
-    const auto length = length_value.value();
-    const auto size = size_value.value();
+void http_response_headers::content_range(http_content_range_spec spec) {
+    const auto offset = spec.offset_.value();
+    const auto length = spec.length_.value();
+    const auto size = spec.total_.value();
     if (length == 0) {
         throw std::logic_error("file response byte range length must not be zero");
     }
@@ -581,7 +582,7 @@ void http_response_headers::set_cookie(const set_cookie_plan& plan) {
     });
     if (retained == nullptr) {
         auto& header_value = append_header_uninitialized_value("Set-Cookie", plan.size(), detail::response_header_set_cookie);
-        plan.write(detail::http_response_header_access::value_begin(header_value));
+        (void)plan.write(std::span<char>(detail::http_response_header_access::value_begin(header_value), plan.size()));
         return;
     }
 
@@ -948,10 +949,6 @@ void http_response_headers::rebuild_known_header_index() noexcept {
     }
 }
 
-void http_response_headers::header(std::string_view key, std::string_view value) {
-    header(key, value, {});
-}
-
 void http_response_headers::content_type(http_content_type type) {
     publish_header(detail::static_content_type_header(type));
 }
@@ -1002,9 +999,9 @@ void http_response_headers::publish_header(http_response_header prepared) {
     });
 }
 
-void http_response_headers::header(std::string_view key, std::string_view value, http_response_header_options options) {
+void http_response_headers::header(std::string_view key, std::string_view value, http_response_header_mode mode) {
     const auto known_bit = validate_response_header_field(key, value);
-    if (response_header_mode_appends(options.mode_)) {
+    if (response_header_mode_appends(mode)) {
         if (detail::response_header_append_forbidden(known_bit)) {
             throw std::invalid_argument("HTTP response header cannot be appended");
         }
@@ -1107,7 +1104,7 @@ bool http_response_headers::remove_known_headers(std::uint32_t bits) noexcept {
     });
 }
 
-void http_response_headers::remove_headers_if(const void* context, bool (*matches)(const void*, std::string_view) noexcept) noexcept {
+void http_response_headers::remove_headers_if(void* context, bool (*matches)(void*, std::string_view) noexcept) noexcept {
     erase_headers_if(mutable_begin(), [context, matches](const http_response_header& header) noexcept {
         return matches(context, header.name());
     });

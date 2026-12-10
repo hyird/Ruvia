@@ -6,7 +6,6 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decode_step.h"
@@ -47,19 +46,19 @@ enum class http1_body_decode_error : std::uint8_t {
 // keeps a field: names are lowercase, an accepted obs-fold is already replaced
 // with SP (RFC 9112 section 5.2), and fields RFC 9110 section 6.5.1 forbids in
 // trailers of that message are discarded (RFC 9112 section 7.1.2). They stay
-// valid until the next decode(), finish_input() or reset() call, or until the
-// decoder is destroyed.
+// valid until extract_trailers(), the next decode(), finish_input() or reset()
+// call, or until the decoder is destroyed.
 class http1_body_trailers final {
 public:
-    [[nodiscard]] constexpr std::span<const http_header> fields() const noexcept {
+    [[nodiscard]] constexpr const http_field_block& fields() const noexcept {
         return fields_;
     }
 
 private:
     friend class http1_body_decoder;
-    explicit constexpr http1_body_trailers(std::span<const http_header> fields) noexcept :
+    explicit constexpr http1_body_trailers(const http_field_block& fields RUVIA_LIFETIMEBOUND) noexcept :
         fields_(fields) {}
-    std::span<const http_header> fields_;
+    const http_field_block& fields_;
 };
 
 using http1_body_decode_failure = decode_failure<http1_body_decode_error>;
@@ -130,11 +129,11 @@ public:
     // unread request body) while the connection stays reusable.
     void discard_content() noexcept;
 
-    [[nodiscard]] decoder_state state() const noexcept;
+    [[nodiscard]] codec_state state() const noexcept;
     // Extracts owned trailers after decode() or finish_input() reported
-    // http1_body_trailers, avoiding a copy into http_request_trailers.
-    [[nodiscard]] std::vector<http_header> take_trailers() & noexcept;
-    std::vector<http_header> take_trailers() && = delete;
+    // http1_body_trailers, without copying the fields.
+    [[nodiscard]] http_field_block extract_trailers() & noexcept;
+    http_field_block extract_trailers() && = delete;
     // Starts another body with the constructed framing and configuration.
     // Allocation failure while recreating discarded codecs preserves the
     // previous body's state and progress.
@@ -175,7 +174,7 @@ private:
     http1_body_decoder_options config_;
     std::optional<http_transfer_coding_stack_decoder> transfer_;
     std::optional<http1_chunked_body_decoder> chunked_;
-    decoder_state state_{decoder_state::active};
+    codec_state state_{codec_state::active};
     // Meaningful only while state_ is failed.
     http1_body_decode_error error_{http1_body_decode_error::invalid_framing};
     std::uint64_t remaining_{0};

@@ -155,12 +155,9 @@ struct http_content_encoder::impl_type final {
                 return;
             }
         }
-        // libbrotli has no state reset; release its multi-MiB encoder state
-        // while idle in a codec pool unless a caller tracks live codec memory.
+        // libbrotli has no native state reset; rebuild a fresh stream.
         stream_.reset();
-        if (options_.memory_ != nullptr) {
-            ensure_stream();
-        }
+        ensure_stream();
     }
 
     void ensure_stream() {
@@ -182,6 +179,9 @@ struct http_content_encoder::impl_type final {
 
 http_content_encoder::http_content_encoder(http_content_coding coding, http_content_encoder_options options) :
     coding_(coding) {
+    if (options.max_memory_bytes_ == 0) {
+        throw std::invalid_argument("HTTP content encoder memory budget must be positive");
+    }
     if (const auto level = resolve_encoder_level(coding_, options.compression_level_)) {
         const encoder_stream_options stream_options{
             .max_memory_bytes_ = options.max_memory_bytes_,
@@ -242,7 +242,7 @@ void http_content_encoder::finish(std::string& output) {
     }
 }
 
-std::optional<std::string> http_content_encoder::encode(std::string_view input, http_content_encode_options options) {
+tl::expected<std::string, http_content_encode_error> http_content_encoder::encode(std::string_view input, http_content_encode_options options) {
     if (phase_ != phase::fresh) {
         throw std::logic_error("whole-buffer encoding requires a fresh HTTP content encoder");
     }
@@ -266,7 +266,7 @@ std::optional<std::string> http_content_encoder::encode(std::string_view input, 
     }
     phase_ = phase::finished;
     if (!fits) {
-        return std::nullopt;
+        return tl::unexpected(http_content_encode_error::encoded_size_exceeded);
     }
     return output;
 }
@@ -283,43 +283,51 @@ void http_content_encoder::reset() {
     phase_ = phase::fresh;
 }
 
+http_content_codecs::http_content_codecs(http_content_encoder_options options) :
+    options_(options) {
+    if (options_.max_memory_bytes_ == 0) {
+        throw std::invalid_argument("HTTP content encoder memory budget must be positive");
+    }
+}
+
 http_content_codecs::~http_content_codecs() = default;
 
-http_content_codecs::encoder_pool_type& http_content_codecs::pool(http_content_coding coding) {
+http_content_codecs::encoder_pool_type* http_content_codecs::pool(http_content_coding coding) {
     switch (coding) {
         case http_content_coding::gzip:
-            return gzip_;
+            return &gzip_;
         case http_content_coding::deflate:
-            return deflate_;
-        case http_content_coding::brotli:
-            return brotli_;
+            return &deflate_;
         case http_content_coding::zstd:
-            return zstd_;
+            return &zstd_;
+        case http_content_coding::brotli:
         case http_content_coding::identity:
-            break;
+            return nullptr;
     }
-    throw std::logic_error("identity content coding has no encoder");
+    throw std::invalid_argument("unsupported HTTP content coding");
 }
 
 http_content_encoder_lease http_content_codecs::acquire_encoder(http_content_coding coding) & {
-    auto& encoders = pool(coding);
-    if (encoders.count_ != 0) {
-        return http_content_encoder_lease(*this, std::move(encoders.free_[--encoders.count_]));
+    auto* const encoders = pool(coding);
+    if (encoders != nullptr && encoders->count_ != 0) {
+        return http_content_encoder_lease(*this, std::move(encoders->free_[--encoders->count_]));
     }
     return http_content_encoder_lease(*this, std::make_unique<http_content_encoder>(coding, options_));
 }
 
 void http_content_codecs::release_encoder(std::unique_ptr<http_content_encoder> encoder) noexcept {
-    if (encoder->state() == decoder_state::failed) {
+    if (encoder == nullptr || !encoder->recyclable()) {
         return;
     }
-    auto& encoders = pool(encoder->coding());
-    if (encoders.count_ < encoders.free_.size()) {
+    auto* const encoders = pool(encoder->coding());
+    if (encoders != nullptr && encoders->count_ < encoders->free_.size()) {
         try {
-            encoder->reset();
+            if (encoder->needs_reset()) {
+                encoder->reset();
+            }
             // An allocator callback during reset may return another lease.
-            if (encoders.count_ < encoders.free_.size()) {
-                encoders.free_[encoders.count_++] = std::move(encoder);
+            if (encoders->count_ < encoders->free_.size()) {
+                encoders->free_[encoders->count_++] = std::move(encoder);
             }
         } catch (...) {
             // An encoder that cannot reset is destroyed instead of pooled.
@@ -337,9 +345,9 @@ namespace {
     for (;;) {
         const auto step = decoder.decode(input, scratch);
         input.remove_prefix(step.consumed_bytes());
-        if (const auto* bytes = step.get_if<decode_output>()) {
-            detail::reserve_geometric(output, output.size() + bytes->bytes().size());
-            output.append(bytes->bytes());
+        if (const auto* chunk = step.get_if<decode_output>()) {
+            detail::reserve_geometric(output, output.size() + chunk->text().size());
+            output.append(chunk->text());
             continue;
         }
         if (const auto* failure = step.get_if<http_content_decode_failure>()) {
@@ -361,7 +369,7 @@ namespace {
 
 }  // namespace
 
-std::optional<std::string> encode_http_content(http_content_coding coding, std::string_view input, http_content_encode_options options, http_content_encoder_options encoder_options) {
+tl::expected<std::string, http_content_encode_error> encode_http_content(http_content_coding coding, std::string_view input, http_content_encode_options options, http_content_encoder_options encoder_options) {
     http_content_encoder encoder(coding, encoder_options);
     return encoder.encode(input, options);
 }
@@ -371,6 +379,12 @@ tl::expected<std::string, http_content_decode_error> decode_http_content(http_co
 }
 
 tl::expected<std::string, http_content_decode_error> decode_http_content(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options) {
+    if (options.max_memory_bytes_ == 0) {
+        throw std::invalid_argument("HTTP content decoder memory budget must be positive");
+    }
+    if (codings.size() > max_content_codings) {
+        return tl::unexpected(http_content_decode_error::unsupported_coding);
+    }
     // Identity stages borrow their input; enforce their limit without copying.
     std::optional<std::string> current;
     for (auto coding = codings.rbegin(); coding != codings.rend(); ++coding) {

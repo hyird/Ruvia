@@ -79,7 +79,7 @@ namespace {
 }  // namespace
 
 #if defined(__unix__)
-native_file_descriptor open_native_file_beneath(int directory, const http_native_path_char_type* relative, std::error_code& ec) noexcept {
+native_file_descriptor open_native_file_beneath(int directory, const http_native_path_char* relative, std::error_code& ec) noexcept {
 #if defined(__linux__) && defined(SYS_openat2)
     // The kernel ABI (include/uapi/linux/openat2.h) defined here so the build
     // only needs the syscall number from the libc headers.
@@ -139,11 +139,11 @@ response_file_failure response_file_failure::read_threw(std::exception_ptr excep
     return response_file_failure(false, std::move(exception));
 }
 
-std::exception_ptr response_file_failure::response_error() const {
+http_error_view response_file_failure::response_error() const noexcept {
     if (unavailable_) {
-        return std::make_exception_ptr(http_error({.status_ = ruvia::http_status::service_unavailable, .code_ = "file_read_unavailable", .message_ = "file could not be read in time"}));
+        return http_error_view{.status_ = ruvia::http_status::service_unavailable, .code_ = "file_read_unavailable", .message_ = "file could not be read in time"};
     }
-    return std::make_exception_ptr(http_error({.status_ = ruvia::http_status::internal_server_error, .code_ = "file_read_failed", .message_ = "file could not be read"}));
+    return http_error_view{.status_ = ruvia::http_status::internal_server_error, .code_ = "file_read_failed", .message_ = "file could not be read"};
 }
 
 char* response_file_source::read_buffer::prepare(std::size_t bytes) & {
@@ -176,7 +176,7 @@ void response_file_source::select_file(http_response_file_view file) {
         if (opened == nullptr) {
             state_.path_.assign(file.native_path_c_str());
         } else {
-            http_native_path_string_type().swap(state_.path_);
+            http_native_path_string().swap(state_.path_);
         }
         current_path_ = file.native_path_c_str();
         state_.size_ = file.size();

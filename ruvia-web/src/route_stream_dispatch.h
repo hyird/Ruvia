@@ -110,7 +110,7 @@ bool response_stream_committed_thunk(void* target) noexcept {
 
 template <typename sink>
 [[nodiscard]] response_stream_writer make_response_stream_writer(sink& sink_value) noexcept {
-    return streaming_access::make_response_stream_writer(&sink_value, sink_value.output_interrupts(), &response_stream_commit_thunk<sink>, &response_stream_write_thunk<sink>, &response_stream_end_thunk<sink>, &response_stream_sleep_thunk<sink>, &response_stream_bind_context_thunk<sink>, &response_stream_release_context_thunk<sink>, &response_stream_committed_thunk<sink>, &response_stream_aborted_thunk<sink>);
+    return streaming_access::make_response_stream_writer(sink_value.worker(), &sink_value, sink_value.output_interrupts(), &response_stream_commit_thunk<sink>, &response_stream_write_thunk<sink>, &response_stream_end_thunk<sink>, &response_stream_sleep_thunk<sink>, &response_stream_bind_context_thunk<sink>, &response_stream_release_context_thunk<sink>, &response_stream_committed_thunk<sink>, &response_stream_aborted_thunk<sink>);
 }
 
 class response_stream_completed final {
@@ -654,11 +654,11 @@ struct tunnel_upgrade_session_operation final {
         co_return;
     }
 
-    [[nodiscard]] task<std::reference_wrapper<http_tunnel>> accept_request_stream_tunnel(context& context_value, http_tunnel_route_config config) {
+    [[nodiscard]] task<http_tunnel*> accept_request_stream_tunnel(context& context_value, http_tunnel_route_config config) {
         config_ = route_endpoint::validate_tunnel_config(kind_, config);
         co_await establish(context_value);
         scanner_entry_.enter_long_lived();
-        co_return std::ref(session_->tunnel());
+        co_return &session_->tunnel();
     }
 
     [[nodiscard]] websocket_accept_result accept_websocket_attempt(const websocket_route_endpoint& websocket_endpoint, websocket_upgrade_attempt<transport_type>&& attempt) {

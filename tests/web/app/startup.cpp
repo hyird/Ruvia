@@ -28,6 +28,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/test_app.h"
+#include "ruvia/websocket.h"
 namespace startup_test {
 
 using namespace std::chrono_literals;
@@ -87,12 +88,11 @@ public:
         co_return context.text(std::string_view("accepted"));
     }
 
-    ruvia::task<void> read_websocket(ruvia::context& context) {
+    ruvia::task<void> read_websocket(ruvia::upgraded_context& context, ruvia::websocket& websocket_value) {
         auto& state_value = *context.worker_state<worker_state>().state_;
-        auto& websocket_value = context.websocket();
         try {
             const auto first = co_await websocket_value.read();
-            state_value.websocket_message_ = first.has_value() && first->payload() == std::string_view("hi");
+            state_value.websocket_message_ = first.has_value() && first->text() == std::string_view("hi");
             const auto end = co_await websocket_value.read();
             state_value.websocket_end_ = !end.has_value();
         } catch (...) {
@@ -377,13 +377,13 @@ TEST(Ruvia, app_trusted_proxy_config_requires_network_addresses_and_valid_prefix
         app.trusted_proxies({.cidrs_ = {entry.cidr_}});
         ruvia::test_app probe;
         probe.controllers<trusted_proxy_client_controller>().trusted_proxies({.cidrs_ = {entry.cidr_}});
-        const auto trusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote(entry.trusted_peer_, 1234).header("X-Forwarded-For", "203.0.113.9"));
+        const auto trusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote(entry.trusted_peer_, 1234).set_header("X-Forwarded-For", "203.0.113.9"));
         EXPECT_EQ(trusted.body(), "203.0.113.9");
         if (entry.untrusted_peer_ != nullptr) {
-            const auto untrusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote(entry.untrusted_peer_, 1234).header("X-Forwarded-For", "203.0.113.9"));
+            const auto untrusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote(entry.untrusted_peer_, 1234).set_header("X-Forwarded-For", "203.0.113.9"));
             EXPECT_EQ(untrusted.body(), entry.untrusted_peer_);
         } else {
-            const auto mapped_v4 = probe.dispatch(ruvia::test_request::get("/client-ip").remote("198.51.100.2", 1234).header("X-Forwarded-For", "203.0.113.9"));
+            const auto mapped_v4 = probe.dispatch(ruvia::test_request::get("/client-ip").remote("198.51.100.2", 1234).set_header("X-Forwarded-For", "203.0.113.9"));
             EXPECT_EQ(mapped_v4.body(), "203.0.113.9");
         }
     }
@@ -403,9 +403,9 @@ TEST(Ruvia, app_trusted_proxy_config_accepts_only_strict_ip_literals) {
         app.trusted_proxies({.cidrs_ = {literal}});
         ruvia::test_app probe;
         probe.controllers<trusted_proxy_client_controller>().trusted_proxies({.cidrs_ = {literal}});
-        const auto trusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote(literal, 1234).header("X-Forwarded-For", "203.0.113.9"));
+        const auto trusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote(literal, 1234).set_header("X-Forwarded-For", "203.0.113.9"));
         EXPECT_EQ(trusted.body(), "203.0.113.9");
-        const auto untrusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote("198.51.100.2", 1234).header("X-Forwarded-For", "203.0.113.9"));
+        const auto untrusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote("198.51.100.2", 1234).set_header("X-Forwarded-For", "203.0.113.9"));
         EXPECT_EQ(untrusted.body(), "198.51.100.2");
     }
     for (const std::string_view literal : {std::string_view{}, std::string_view("not an address"), std::string_view("192.0.2.1\0suffix", 16), std::string_view("192.0.2.1:80"), std::string_view("[::1]"), std::string_view("01.2.3.4"), std::string_view("fe80::1%0")}) {
@@ -439,7 +439,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
     // HTTPS is explicit within a single listen_config.
     bool duplicate_rejected = false;
     try {
-        app.listen({
+        app.set_listeners({
             {.address_ = "127.0.0.1", .http_ = 12345, .https_ = 12345, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}},
             {.address_ = "127.0.0.1", .http_ = 12345},
         });
@@ -465,7 +465,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
         ruvia::test::tcp_port_reservation reservation(io);
         const auto available_endpoint = reservation.endpoint();
         const auto occupied_port = occupied.local_endpoint().port();
-        app.listen({.address_ = "127.0.0.1", .http_ = occupy_http ? occupied_port : available_endpoint.port(), .https_ = occupy_http ? available_endpoint.port() : occupied_port, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}});
+        app.set_listeners({{.address_ = "127.0.0.1", .http_ = occupy_http ? occupied_port : available_endpoint.port(), .https_ = occupy_http ? available_endpoint.port() : occupied_port, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}});
         auto failed_run = std::async(std::launch::async, [&app] {
             try {
                 app.run();
@@ -518,7 +518,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
             auto started = workers.front().submit([state_value](ruvia::web_worker_context& context_value) -> ruvia::task<void> {
                 state_value->hook_entered_.release();
                 const auto result_value = co_await ruvia::sleep_for(context_value.worker(), 1h, context_value.stop_token());
-                state_value->startup_job_cancelled_.store(result_value == ruvia::sleep_status::stop_requested);
+                state_value->startup_job_cancelled_.store(result_value == ruvia::sleep_status::cancelled);
             });
             if (!started.accepted()) {
                 throw std::runtime_error("ready worker rejected startup initialization");
@@ -564,7 +564,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
         ruvia::test::tcp_port_reservation tls_reservation(io);
         const auto endpoint = reservation.endpoint();
         const auto tls_endpoint = tls_reservation.endpoint();
-        app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port(), .https_ = tls_endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}, .client_certificates_ = {.ca_file_ = identity.ca_file_}}});
+        app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port(), .https_ = tls_endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}, .client_certificates_ = {.ca_file_ = identity.ca_file_}}}});
         startup_run run(app, *state_value);
         const auto owner_thread = run.id();
         const bool entered = state_value->hook_entered_.try_acquire_for(3s);
@@ -680,7 +680,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
         asio::io_context io;
         ruvia::test::tcp_port_reservation reservation(io);
         const auto endpoint = reservation.endpoint();
-        app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+        app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
         app.request_stop();
         auto latched = std::async(std::launch::async, [&app] {
             app.run();
@@ -721,7 +721,7 @@ TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
     auto& app = ruvia::app();
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
-    app.workers({.worker_count_ = 1, .worker_queue_capacity_ = 1}).listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port()});
+    app.workers({.worker_count_ = 1, .worker_queue_capacity_ = 1}).set_listeners({{.address_ = "127.0.0.1", .http_ = port.endpoint().port()}});
     std::binary_semaphore blocker_entered(0);
     std::binary_semaphore release_blocker(0);
     std::atomic<bool> ran{false};

@@ -217,7 +217,7 @@ TEST(RuviaHttpPublicApi, open_ended_and_suffix_ranges_keep_partial_response_meta
     constexpr std::string_view media_type = "text/plain; charset=utf-8";
     constexpr std::string_view etag = R"("digits")";
     constexpr std::string_view last_modified = "Sun, 06 Nov 1994 08:49:37 GMT";
-    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = false, .keep_alive_ = false});
 
     for (const auto field : {"bytes=0-", "bytes=-10"}) {
         SCOPED_TRACE(field);
@@ -264,7 +264,7 @@ TEST(RuviaHttpPublicApi, open_ended_and_suffix_ranges_keep_partial_response_meta
         const auto decoded = decoder.decode(std::string_view(wire).substr(result.consumed_bytes()), {});
         const auto* output = decoded.get_if<ruvia::decode_output>();
         ASSERT_NE(output, nullptr);
-        EXPECT_EQ(output->bytes(), payload);
+        EXPECT_EQ(output->text(), payload);
         EXPECT_EQ(result.consumed_bytes() + decoded.consumed_bytes(), wire.size());
         EXPECT_TRUE(decoder.decode({}, {}).holds<ruvia::decode_complete>());
     }
@@ -589,7 +589,7 @@ TEST(Ruvia, multipart_range_plan_moved_from_and_empty_file_path_are_rejected_cle
 
     bool moved_plan_rejected = false;
     try {
-        const ruvia::http_native_path_string_type non_empty(1, static_cast<ruvia::http_native_path_char_type>('a'));
+        const ruvia::http_native_path_string non_empty(1, static_cast<ruvia::http_native_path_char>('a'));
         response.multipart_file_body(non_empty, 10, ruvia::http_response_file_identity::unchecked(), std::move(plan));
     } catch (const std::invalid_argument&) {
         moved_plan_rejected = true;
@@ -664,7 +664,7 @@ TEST(RuviaHttpPublicApi, representation_range_plan_slices_binary_octets_with_exa
     response.header("Content-Type", multipart.content_type());
     response.body(std::move(multipart_body));
     const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
-    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = false, .keep_alive_ = false});
     const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
     ruvia::http_response_head_buffer head;
     ASSERT_TRUE(ruvia::append_http1_response_head(response, head, head_plan).has_value());
@@ -683,7 +683,7 @@ TEST(RuviaHttpPublicApi, representation_range_plan_slices_binary_octets_with_exa
     const auto decoded = decoder.decode(std::string_view(wire).substr(result.consumed_bytes()), {});
     const auto* output = decoded.get_if<ruvia::decode_output>();
     ASSERT_NE(output, nullptr);
-    EXPECT_EQ(output->bytes(), expected);
+    EXPECT_EQ(output->text(), expected);
     EXPECT_EQ(result.consumed_bytes() + decoded.consumed_bytes(), wire.size());
     EXPECT_TRUE(decoder.decode({}, {}).holds<ruvia::decode_complete>());
 }
@@ -710,7 +710,7 @@ TEST(RuviaHttpPublicApi, http1_partial_response_preserves_unknown_complete_lengt
     const auto body = decoder.decode(wire.substr(result.consumed_bytes()), {});
     const auto* output = body.get_if<ruvia::decode_output>();
     ASSERT_NE(output, nullptr);
-    EXPECT_EQ(output->bytes(), "xy");
+    EXPECT_EQ(output->text(), "xy");
     EXPECT_EQ(result.consumed_bytes() + body.consumed_bytes(), wire.size());
     EXPECT_TRUE(decoder.decode({}, {}).holds<ruvia::decode_complete>());
 }
@@ -743,10 +743,10 @@ TEST(RuviaHttpPublicApi, matching_range_serializes_final_octets_of_maximum_repre
     response.status(plan.status());
     response.header("Date", "Sun, 06 Nov 1994 08:49:37 GMT");
     response.header("ETag", etag);
-    response.content_range(plan.partial()->offset(), plan.partial()->length(), size);
+    response.content_range({.offset_ = plan.partial()->offset(), .length_ = plan.partial()->length(), .total_ = size});
     response.body(std::move(body));
     const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
-    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = false, .keep_alive_ = false});
     const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
     ruvia::http_response_head_buffer head;
     ASSERT_TRUE(ruvia::append_http1_response_head(response, head, head_plan).has_value());
@@ -756,5 +756,6 @@ TEST(RuviaHttpPublicApi, matching_range_serializes_final_octets_of_maximum_repre
 }
 
 TEST(RuviaHttpPublicApi, byte_range_order_policy_rejects_out_of_range_enum) {
+    EXPECT_THROW((void)ruvia::resolve_http_byte_range_set("bytes=0-1", 10, {.max_ranges_ = 0}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::resolve_http_byte_range_set("bytes=0-1", 10, {.order_policy_ = static_cast<ruvia::http_byte_range_order_policy>(99)}), std::invalid_argument);
 }

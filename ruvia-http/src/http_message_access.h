@@ -193,18 +193,6 @@ struct http_request_access final {
     return http_response_content_semantics::with_content;
 }
 
-struct http_header_edit_access final {
-    template <typename predicate_type>
-        requires requires(const predicate_type& matches, std::string_view name) {
-            { matches(name) } noexcept -> std::same_as<bool>;
-        }
-    static void remove_matching(editable_http_headers& headers, const predicate_type& matches) noexcept {
-        headers.remove_matching(&matches, [](const void* context, std::string_view name) noexcept {
-            return (*static_cast<const predicate_type*>(context))(name);
-        });
-    }
-};
-
 struct http_response_body_access final {
     [[nodiscard]] static const http_response_body& body(const http_response& response) noexcept {
         return response.body_;
@@ -309,109 +297,20 @@ inline void validate_response_header_storage_size(std::size_t name_size, std::si
     return http_text_overlaps({name.data(), name.size() + header_value.value().size()}, value);
 }
 
-struct http_received_header_access final {
-    template <std::size_t n>
-    [[nodiscard]] static http_header static_header(std::string_view name, const char (&bytes_value)[n]) noexcept {
-        static_assert(n > 1);
-        return http_header(bytes_value, name.size(), n - 1 - name.size());
+struct http_field_block_access final {
+    [[nodiscard]] static http_field_block make(std::string storage, std::vector<http_field_block::entry> entries) noexcept {
+        http_field_block block;
+        block.storage_ = std::move(storage);
+        block.entries_ = std::move(entries);
+        return block;
     }
 
-    [[nodiscard]] static http_header make(std::string_view name, std::string_view value) {
-        switch (name.size()) {
-            case 4:
-                if (name == "Vary") {
-                    if (value == "Accept-Encoding") {
-                        return static_header("Vary", "VaryAccept-Encoding");
-                    }
-                    if (value == "Origin") {
-                        return static_header("Vary", "VaryOrigin");
-                    }
-                } else if (name == "vary") {
-                    if (value == "Accept-Encoding") {
-                        return static_header("vary", "varyAccept-Encoding");
-                    }
-                    if (value == "Origin") {
-                        return static_header("vary", "varyOrigin");
-                    }
-                }
-                break;
-            case 10:
-                if (name == "Connection") {
-                    if (value == "keep-alive") {
-                        return static_header("Connection", "Connectionkeep-alive");
-                    }
-                    if (value == "close") {
-                        return static_header("Connection", "Connectionclose");
-                    }
-                }
-                break;
-            case 12:
-                if (name == "Content-Type") {
-                    if (value == "text/plain; charset=UTF-8") {
-                        return static_header("Content-Type", "Content-Typetext/plain; charset=UTF-8");
-                    }
-                    if (value == "application/json") {
-                        return static_header("Content-Type", "Content-Typeapplication/json");
-                    }
-                    if (value == "text/html; charset=UTF-8") {
-                        return static_header("Content-Type", "Content-Typetext/html; charset=UTF-8");
-                    }
-                    if (value == "application/octet-stream") {
-                        return static_header("Content-Type", "Content-Typeapplication/octet-stream");
-                    }
-                } else if (name == "content-type") {
-                    if (value == "text/plain; charset=UTF-8") {
-                        return static_header("content-type", "content-typetext/plain; charset=UTF-8");
-                    }
-                    if (value == "application/json") {
-                        return static_header("content-type", "content-typeapplication/json");
-                    }
-                    if (value == "text/html; charset=UTF-8") {
-                        return static_header("content-type", "content-typetext/html; charset=UTF-8");
-                    }
-                    if (value == "application/octet-stream") {
-                        return static_header("content-type", "content-typeapplication/octet-stream");
-                    }
-                }
-                break;
-            case 13:
-                if (name == "Cache-Control") {
-                    if (value == "no-store") {
-                        return static_header("Cache-Control", "Cache-Controlno-store");
-                    }
-                    if (value == "no-cache") {
-                        return static_header("Cache-Control", "Cache-Controlno-cache");
-                    }
-                } else if (name == "cache-control") {
-                    if (value == "no-store") {
-                        return static_header("cache-control", "cache-controlno-store");
-                    }
-                    if (value == "no-cache") {
-                        return static_header("cache-control", "cache-controlno-cache");
-                    }
-                } else if (name == "Accept-Ranges" && value == "bytes") {
-                    return static_header("Accept-Ranges", "Accept-Rangesbytes");
-                } else if (name == "accept-ranges" && value == "bytes") {
-                    return static_header("accept-ranges", "accept-rangesbytes");
-                }
-                break;
-            case 17:
-                if (name == "Transfer-Encoding" && value == "chunked") {
-                    return static_header("Transfer-Encoding", "Transfer-Encodingchunked");
-                }
-                break;
-            case 22:
-                if (name == "X-Content-Type-Options" && value == "nosniff") {
-                    return static_header("X-Content-Type-Options", "X-Content-Type-Optionsnosniff");
-                }
-                if (name == "x-content-type-options" && value == "nosniff") {
-                    return static_header("x-content-type-options", "x-content-type-optionsnosniff");
-                }
-                break;
-            default:
-                break;
-        }
-        return http_header(name, value);
+    [[nodiscard]] static std::string& storage(http_field_block& block) noexcept {
+        return block.storage_;
+    }
+
+    [[nodiscard]] static std::vector<http_field_block::entry>& entries(http_field_block& block) noexcept {
+        return block.entries_;
     }
 };
 
@@ -420,7 +319,7 @@ struct http_client_response_head_access final {
         return http_client_response_head(status, protocol_version);
     }
 
-    [[nodiscard]] static std::vector<http_header>& headers(http_client_response_head& head) noexcept {
+    [[nodiscard]] static http_field_block& headers(http_client_response_head& head) noexcept {
         return head.headers_;
     }
     static void content_length(http_client_response_head& head, std::optional<std::uint64_t> value) noexcept {

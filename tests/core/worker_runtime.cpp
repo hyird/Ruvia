@@ -22,6 +22,8 @@
 #include <pthread.h>
 #endif
 
+#include <asio/io_context.hpp>
+#include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
 #include "ruvia/asio_bridge.h"
@@ -60,7 +62,7 @@ TEST(Ruvia, worker_runtime_hook_moves_can_query_failure_during_configuration) {
                 (void)runtime_->observe_failure();
             }
         }
-        void operator()() {
+        void operator()() noexcept {
             if (started_ != nullptr) {
                 *started_ = true;
                 runtime_->mark_ready();
@@ -108,7 +110,7 @@ TEST(Ruvia, worker_runtime_finalize_hook_move_can_reenter_finalize) {
                 runtime_->finalize();
             }
         }
-        void operator()() {
+        void operator()() noexcept {
             *invoked_ = true;
         }
     };
@@ -196,7 +198,7 @@ TEST(Ruvia, worker_runtime_drains_accepted_work_and_settled_continuation_on_stop
             worker.defer_resume(stop_coro.continuation_);
             EXPECT_EQ(delivered_result, 0);
         },
-            .shutdown_ = [&] {
+            .shutdown_ = [&]() noexcept {
             shutdown_saw_drained_work = worker.is_current() && work_runs == 1 && delivered_result == 42;
         },
         });
@@ -224,6 +226,35 @@ TEST(Ruvia, worker_runtime_drains_accepted_work_and_settled_continuation_on_stop
     }
 }
 
+TEST(Ruvia, worker_defer_resume_preserves_fifo_across_runner_guard) {
+    asio::io_context io_context;
+    ruvia::event_loop_attachment attachment(io_context, {.queue_capacity_ = 1});
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    std::vector<int> resumed;
+    const auto record = [](const ruvia::worker_ref& owner, std::vector<int>& order, int value) -> runtime_stop_continuation {
+        EXPECT_TRUE(owner.is_current());
+        order.push_back(value);
+        co_return;
+    };
+    auto first = record(worker, resumed, 1);
+    auto second = record(worker, resumed, 2);
+
+    asio::post(io_context, [&worker, &first] {
+        worker.defer_resume(first.continuation_);
+    });
+    {
+        const ruvia::event_loop_runner_guard runner(attachment);
+        EXPECT_EQ(io_context.run_one(), 1U);
+    }
+    worker.defer_resume(second.continuation_);
+    EXPECT_TRUE(resumed.empty());
+
+    attachment.request_stop();
+    attachment.run();
+    EXPECT_EQ(resumed, (std::vector<int>{1, 2}));
+}
+
 TEST(Ruvia, worker_runtime_cold_stop_cancels_io_and_reclaims_inputs_before_shutdown) {
     ruvia::worker_runtime runtime;
     const auto worker = runtime.worker();
@@ -239,11 +270,11 @@ TEST(Ruvia, worker_runtime_cold_stop_cancels_io_and_reclaims_inputs_before_shutd
     });
     runtime.configure({
         .stop_admission_ =
-            [&] {
+            [&]() noexcept {
         timer.cancel();
         runtime.finalize();
     },
-        .shutdown_ = [&] {
+        .shutdown_ = [&]() noexcept {
         shutdown_after_completion = worker.is_current() && completion_on_owner && lifetime.expired();
     },
     });
@@ -274,17 +305,17 @@ TEST(Ruvia, worker_runtime_keeps_owner_until_external_producers_quiesce) {
         ready.set_value();
     },
         .stop_admission_ =
-            [&] {
+            [&]() noexcept {
         phases.push_back(2);
         stopped_on_owner.store(worker_value.is_current());
         admission_stopped.set_value();
     },
         .finalize_ =
-            [&] {
+            [&]() noexcept {
         phases.push_back(3);
         finalized_on_owner = worker_value.is_current();
     },
-        .shutdown_ = [&] {
+        .shutdown_ = [&]() noexcept {
         phases.push_back(4);
         shutdown_on_owner = worker_value.is_current();
     },
@@ -326,7 +357,7 @@ TEST(Ruvia, worker_runtime_failure_cancels_then_drains_io_before_shutdown) {
         throw std::runtime_error("owner initialization failed");
     },
         .stop_admission_ =
-            [&] {
+            [&]() noexcept {
         phases.push_back(2);
         timer.cancel();
         runtime.finalize();
@@ -337,7 +368,7 @@ TEST(Ruvia, worker_runtime_failure_cancels_then_drains_io_before_shutdown) {
         failure_on_owner = worker_value.is_current();
         reported = error;
     },
-        .shutdown_ = [&] {
+        .shutdown_ = [&]() noexcept {
         shutdown_after_completion = completion_on_owner && worker_value.is_current();
         phases.push_back(4);
     },
@@ -361,11 +392,11 @@ TEST(Ruvia, worker_runtime_concurrent_stop_and_join_share_one_barrier) {
         std::atomic<int> shutdowns{};
         runtime.configure({
             .stop_admission_ =
-                [&] {
+                [&]() noexcept {
             ++stops;
             runtime.finalize();
         },
-            .shutdown_ = [&] {
+            .shutdown_ = [&]() noexcept {
             ++shutdowns;
         },
         });
@@ -401,14 +432,14 @@ TEST(Ruvia, worker_runtime_finalize_before_start_retires_on_owner) {
         startup_ran = true;
     },
         .stop_admission_ =
-            [&] {
+            [&]() noexcept {
         stop_ran = worker_value.is_current();
     },
         .finalize_ =
-            [&] {
+            [&]() noexcept {
         finalizer_ran = worker_value.is_current();
     },
-        .shutdown_ = [&] {
+        .shutdown_ = [&]() noexcept {
         shutdown_ran = worker_value.is_current();
     },
     });
@@ -468,7 +499,7 @@ TEST(Ruvia, worker_runtime_cold_shutdown_can_repeat_stop_and_rejects_self_join) 
     int shutdowns = 0;
     bool self_join_rejected = false;
     bool admission_closed = false;
-    runtime.configure({.shutdown_ = [&] {
+    runtime.configure({.shutdown_ = [&]() noexcept {
         ++shutdowns;
         runtime.request_stop();
         admission_closed = !runtime.worker().accepting();
@@ -532,7 +563,7 @@ TEST(Ruvia, worker_runtime_stop_before_readiness_aborts_startup) {
 
     ruvia::worker_runtime unlaunched;
     int shutdowns = 0;
-    unlaunched.configure({.shutdown_ = [&] {
+    unlaunched.configure({.shutdown_ = [&]() noexcept {
         ++shutdowns;
     }});
     unlaunched.request_stop();
@@ -914,7 +945,7 @@ TEST(Ruvia, worker_group_cold_shutdown_hooks_observe_and_reenter_stop) {
     int shutdowns = 0;
     bool observed_stop = true;
     for (auto* member : {&first, &second}) {
-        member->configure({.shutdown_ = [&] {
+        member->configure({.shutdown_ = [&]() noexcept {
             observed_stop = observed_stop && group.stop_requested();
             group.request_stop();
             ++shutdowns;
@@ -945,7 +976,7 @@ TEST(Ruvia, worker_group_stop_during_startup_aborts_readiness_and_retires_member
             [&] {
         second_served = true;
     },
-        .shutdown_ = [&] {
+        .shutdown_ = [&]() noexcept {
         second_retired = group.stop_requested() && second.worker().is_current();
         group.request_stop();
     },
@@ -969,13 +1000,13 @@ TEST(Ruvia, worker_group_cold_retirement_waits_for_producer_shutdown) {
     std::atomic<bool> shutdown_finished{};
     bool consumer_after_producer = false;
     bool admissions_closed = false;
-    producer.configure({.shutdown_ = [&] {
+    producer.configure({.shutdown_ = [&]() noexcept {
         group.request_stop();
         shutdown_started.release();
         finish_shutdown.acquire();
         shutdown_finished.store(true);
     }});
-    consumer.configure({.shutdown_ = [&] {
+    consumer.configure({.shutdown_ = [&]() noexcept {
         consumer_after_producer = shutdown_finished.load() && producer.state() == state::stopped;
     }});
     group.add(producer);
@@ -1012,7 +1043,7 @@ TEST(Ruvia, worker_group_external_failure_preserves_cause_while_hook_reenters_st
         failure_started.release();
         finish_failure.acquire();
     },
-        .shutdown_ = [&] {
+        .shutdown_ = [&]() noexcept {
         shutdown_on_owner = producer.worker().is_current();
     },
     });
@@ -1158,7 +1189,7 @@ TEST(Ruvia, worker_group_serve_failure_closes_every_members_admission) {
         consumer_served.store(true);
     },
         // The consumer stays stopping until its producer joins.
-        .stop_admission_ = [] {},
+        .stop_admission_ = []() noexcept {},
     });
     ruvia::worker_group group;
     group.add(consumer);
@@ -1217,7 +1248,7 @@ TEST(Ruvia, worker_group_member_exit_wakes_an_earlier_asynchronous_startup) {
             });
             startup_waiting.set_value();
         },
-            .stop_admission_ = [&] {
+            .stop_admission_ = [&]() noexcept {
             startup_timer.cancel();
             pending.finalize();
         },
@@ -1561,7 +1592,7 @@ TEST(Ruvia, worker_runtime_loop_gates_stop_admission_on_its_roots) {
             [&] {
         runtime.mark_ready();
     },
-        .stop_admission_ = [&] {
+        .stop_admission_ = [&]() noexcept {
         admitted_after_root = root_finished.load();
         admission_ran = true;
         runtime.finalize();
@@ -1650,6 +1681,24 @@ TEST(Ruvia, worker_ref_post_payload_returns_refused_payload) {
     EXPECT_EQ(future.get(), 3);
     loops.request_stop();
     loops.join();
+}
+
+TEST(Ruvia, worker_io_policy_defaults_to_single_owner_across_options) {
+    constexpr ruvia::worker_runtime_options runtime_defaults{};
+    constexpr ruvia::event_loop_pool_options pool_defaults{};
+    EXPECT_EQ(runtime_defaults.io_policy_, ruvia::worker_io_policy::single_owner);
+    EXPECT_EQ(pool_defaults.io_policy_, ruvia::worker_io_policy::single_owner);
+
+    for (const auto policy : {ruvia::worker_io_policy::single_owner, ruvia::worker_io_policy::synchronized}) {
+        ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8, .io_policy_ = policy});
+        loops.start();
+        auto root = loops.loop(0).submit([]() -> ruvia::task<int> {
+            co_return 7;
+        }())
+                        .take_value();
+        EXPECT_EQ(std::move(root).take_value(), 7);
+        loops.join();
+    }
 }
 
 }  // namespace worker_runtime_test

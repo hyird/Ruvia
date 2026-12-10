@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <initializer_list>
 #include <mutex>
 #include <optional>
@@ -25,6 +24,7 @@ namespace detail {
 
 class stop_state;
 class stop_callback_node;
+class stop_callback_invocation;
 
 enum class stop_registration_phase : std::uint8_t {
     idle,
@@ -34,6 +34,9 @@ enum class stop_registration_phase : std::uint8_t {
     reset_pending,
     resetting,
 };
+
+inline constexpr std::uintptr_t stop_source_unallocated_idle = 0;
+inline constexpr std::uintptr_t stop_source_unallocated_stopped = 1;
 
 // Shared ownership of one stop_state. Copies retain it; the last owner, on
 // whichever thread it retires, returns the state to its memory resource.
@@ -61,6 +64,8 @@ public:
 
 private:
     friend class stop_state;
+    friend class ::ruvia::stop_source;
+    friend class ::ruvia::stop_registration;
 
     // Adopts a reference the caller already holds.
     explicit stop_state_ref(stop_state* adopted) noexcept :
@@ -69,19 +74,26 @@ private:
     stop_state* state_{nullptr};
 };
 
-// The state one stop_source shares with its tokens and registrations. It is
-// allocated from the process-lifetime mimalloc resource, which supports
-// releasing its last owner on any thread, even after the allocating thread exits.
+// The state one stop_source lazily shares with its tokens and registrations.
+// It is allocated only when token() is requested, from the process-lifetime
+// mimalloc resource, and lives until the source and every token and
+// registration observing it retire, on whichever thread that is.
 //
 // Callbacks form an intrusive list under a mutex. request_stop() runs each one
 // with the mutex released; unlinking a callback that is running on another
 // thread waits for it to return, while a callback unlinking itself does not.
-class stop_state final {
+class alignas(8) stop_state final {
 public:
     stop_state(const stop_state&) = delete;
     stop_state& operator=(const stop_state&) = delete;
 
-    [[nodiscard]] static stop_state_ref create();
+    [[nodiscard]] static stop_state* create_for_source(bool initially_stopped);
+    void destroy_unshared() noexcept {
+        delete this;
+    }
+    void sync_requested_unshared(bool stopped) noexcept {
+        flags_.store(static_cast<std::uint8_t>(source_flag | (stopped ? requested_flag : 0)), std::memory_order_relaxed);
+    }
     void retain() noexcept {
         references_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -101,16 +113,19 @@ public:
     void retire_source() noexcept {
         flags_.fetch_and(static_cast<std::uint8_t>(~source_flag), std::memory_order_acq_rel);
     }
-    void request_stop() noexcept;
+    [[nodiscard]] bool request_stop() noexcept;
 
 private:
     friend class ::ruvia::stop_registration;
     friend class stop_callback_node;
+    friend class stop_callback_invocation;
 
     static constexpr std::uint8_t source_flag = 1;
     static constexpr std::uint8_t requested_flag = 2;
 
-    stop_state() noexcept = default;
+    stop_state(bool initially_stopped, std::size_t initial_references) noexcept :
+        flags_(static_cast<std::uint8_t>(source_flag | (initially_stopped ? requested_flag : 0))),
+        references_(initial_references) {}
     ~stop_state() = default;
 
     void destroy() noexcept;
@@ -120,6 +135,9 @@ private:
     void unlink(stop_callback_node& node) noexcept;
     // Requires mutex_ and a node still in the list.
     void detach_linked(stop_callback_node& node) noexcept;
+    // Waits for a change to running_ or invocations_ with mutex_ held.
+    void await_run_change(std::unique_lock<std::mutex>& lock) noexcept;
+    void notify_run_change() noexcept;
 
     std::atomic<std::uint8_t> flags_{source_flag};
     std::atomic<std::size_t> references_{1};
@@ -129,12 +147,12 @@ private:
     // thread running it.
     stop_callback_node* running_{nullptr};
     std::thread::id requester_;
-    // An unlink on another thread blocks on run_epoch_ until the running
-    // callback returns. The wait lives here, not in the node: the requester
-    // must not touch a node after its run, since the waiter may free it, while
-    // the state outlives both through the node's and the requester's references.
+    // Requester stack records for registrations anchored to this state.
+    // The same mutex guards this list, its sequence, and the wait epoch.
+    stop_callback_invocation* invocations_{nullptr};
+    std::uint64_t invocation_sequence_{0};
     bool run_awaited_{false};
-    std::atomic<std::uint32_t> run_epoch_{0};
+    std::atomic<std::uint64_t> run_epoch_{0};
 };
 
 inline stop_state_ref::stop_state_ref(const stop_state_ref& other) noexcept :
@@ -150,59 +168,28 @@ inline stop_state_ref::~stop_state_ref() {
     }
 }
 
-// One registration's link into one stop state. Destruction unlinks a linked
-// node; if the callback is running on another thread, it waits for that run to
-// return before destroying the stored callback.
+// The address-stable link of one registration into one stop state.
 class stop_callback_node final {
 public:
-    stop_callback_node(const stop_state_ref& state_value, std::atomic<stop_registration_phase>& phase, move_only_function<void()>&& callback_value) noexcept :
+    stop_callback_node(const stop_state_ref& state_value, stop_registration& registration, move_only_function<void() noexcept>&& callback_value) noexcept :
         state_(state_value),
-        phase_(phase),
+        registration_(registration),
         callback_(std::move(callback_value)) {}
-    ~stop_callback_node() {
-        if (linked_) {
-            state_->unlink(*this);
-        }
-    }
 
     stop_callback_node(const stop_callback_node&) = delete;
     stop_callback_node& operator=(const stop_callback_node&) = delete;
     stop_callback_node(stop_callback_node&&) = delete;
     stop_callback_node& operator=(stop_callback_node&&) = delete;
 
-    [[nodiscard]] move_only_function<void()> take() noexcept {
-        if (invoked_.test_and_set(std::memory_order_acq_rel)) {
-            return {};
-        }
-        return std::move(callback_);
-    }
-
-    static void invoke(move_only_function<void()>&& callback) noexcept {
-        if (!callback) {
-            return;
-        }
-        try {
-            callback();
-        } catch (...) {
-            std::terminate();
-        }
-    }
-
-    void invoke() noexcept {
-        invoke(take());
-    }
-
 private:
     friend class ::ruvia::stop_registration;
     friend class stop_state;
 
     stop_state_ref state_;
-    std::atomic<stop_registration_phase>& phase_;
-    move_only_function<void()> callback_;
+    stop_registration& registration_;
+    move_only_function<void() noexcept> callback_;
     stop_callback_node* previous_{nullptr};
     stop_callback_node* next_{nullptr};
-    std::atomic_flag invoked_{};
-    bool linked_{false};
 };
 
 }  // namespace detail
@@ -210,35 +197,18 @@ private:
 class stop_registration final {
 public:
     stop_registration() noexcept = default;
-    ~stop_registration() {
-        reset();
-    }
+    ~stop_registration();
 
     stop_registration(const stop_registration&) = delete;
     stop_registration& operator=(const stop_registration&) = delete;
     stop_registration(stop_registration&&) = delete;
     stop_registration& operator=(stop_registration&&) = delete;
 
-    void reset() noexcept {
-        auto phase = phase_.load(std::memory_order_acquire);
-        for (;;) {
-            if (phase == registration_phase_type::idle || phase == registration_phase_type::reset_pending || phase == registration_phase_type::resetting) {
-                return;
-            }
-            if (phase == registration_phase_type::registering) {
-                if (phase_.compare_exchange_weak(phase, registration_phase_type::reset_pending, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                    return;
-                }
-                continue;
-            }
-            if (phase_.compare_exchange_weak(phase, registration_phase_type::resetting, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                // Unlink waits for an invocation on another thread before retiring its state.
-                callback_.reset();
-                phase_.store(registration_phase_type::idle, std::memory_order_release);
-                return;
-            }
-        }
-    }
+    // Unlinks the current callback and joins invocations already claimed on
+    // other threads, including ones displaced by a rebind. A callback resetting
+    // its own registration does not join displaced invocations.
+    // Resetting an unfinished registration also discards a staged rebind.
+    void reset() noexcept;
 
     // Reports whether the callback is still queued, not whether it is running.
     [[nodiscard]] bool registered() const noexcept {
@@ -247,39 +217,36 @@ public:
 
 private:
     friend class stop_token;
+    friend class detail::stop_state;
+    friend class detail::stop_callback_invocation;
 
     using registration_phase_type = detail::stop_registration_phase;
+    using callback_type = move_only_function<void() noexcept>;
 
-    stop_registration(const detail::stop_state_ref& state, move_only_function<void()>&& callback_value) noexcept {
+    struct pending_callback;
+    class callback_actions;
+    enum class reset_claim : std::uint8_t {
+        clear,
+        busy,
+        retire,
+    };
+
+    stop_registration(const detail::stop_state_ref& state, move_only_function<void() noexcept>&& callback_value) noexcept {
         register_callback(state, std::move(callback_value));
     }
 
-    void register_callback(const detail::stop_state_ref& state, move_only_function<void()>&& callback_value) noexcept {
-        if (!callback_value || !state || !state->stop_possible()) {
-            return;
-        }
-        if (state->stop_requested()) {
-            detail::stop_callback_node::invoke(std::move(callback_value));
-            return;
-        }
-
-        auto expected = registration_phase_type::idle;
-        if (!phase_.compare_exchange_strong(expected, registration_phase_type::registering, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            std::terminate();
-        }
-        callback_.emplace(state, phase_, std::move(callback_value));
-        if (state->link(*callback_)) {
-            return;
-        }
-        auto callback = callback_->take();
-        callback_.reset();
-        const auto previous_phase = phase_.exchange(registration_phase_type::idle, std::memory_order_acq_rel);
-        if (previous_phase != registration_phase_type::reset_pending && state->stop_requested()) {
-            detail::stop_callback_node::invoke(std::move(callback));
-        }
-    }
+    void replace_callback(const detail::stop_state_ref& state, callback_type&& callback_value) noexcept;
+    void register_callback(const detail::stop_state_ref& state, callback_type&& callback_value) noexcept;
+    [[nodiscard]] reset_claim claim_reset() noexcept;
+    [[nodiscard]] bool retire_callback() noexcept;
+    [[nodiscard]] callback_type take_callback(pending_callback& pending) noexcept;
+    void invoke_claimed() noexcept;
 
     std::atomic<registration_phase_type> phase_{registration_phase_type::idle};
+    // Retains the first state used to construct a node until destruction.
+    // Published before leaving idle; the state's mutex guards invocation_owner_.
+    std::atomic<detail::stop_state*> invocation_state_{nullptr};
+    std::uint64_t invocation_owner_{0};
     std::optional<detail::stop_callback_node> callback_;
 };
 
@@ -311,7 +278,7 @@ public:
     // that affect worker-owned state must post only an id/generation to that
     // worker and let the owner validate it there.
     // Callback retirement or moves may destroy this token; retain its entry state.
-    [[nodiscard]] stop_registration register_callback(move_only_function<void()> callback_value) const noexcept {
+    [[nodiscard]] stop_registration register_callback(move_only_function<void() noexcept> callback_value) const noexcept {
         const auto state = state_;
         return stop_registration(state, std::move(callback_value));
     }
@@ -321,10 +288,13 @@ public:
     // callback after an operation has published its id/generation in
     // await_suspend; it preserves the embedded, zero-allocation node
     // representation.
-    void register_callback(stop_registration& registration, move_only_function<void()> callback_value) const noexcept {
+    // A same-thread rebind during a target move is committed after the storage
+    // can be safely reused. Already-stopped callbacks still run synchronously.
+    // A nested reset or rebind can supersede the replacement; a foreign reset
+    // that cancels the in-progress registration also cancels its staged rebind.
+    void register_callback(stop_registration& registration, move_only_function<void() noexcept> callback_value) const noexcept {
         const auto state = state_;
-        registration.reset();
-        registration.register_callback(state, std::move(callback_value));
+        registration.replace_callback(state, std::move(callback_value));
     }
 
 private:
@@ -337,39 +307,44 @@ private:
     detail::stop_state_ref state_;
 };
 
-// Owns one stop state and requests its stop. The state comes from
-// the process-lifetime mimalloc resource and lives until this source and every
-// token and registration observing it retire, on whichever thread that is.
+// Owns one cancellation signal and lazily allocates shared stop_state on the
+// first token() call. Sources whose token() is never observed incur zero heap
+// allocations across construction, request_stop(), and destruction. Once
+// allocated, the state comes from the process-lifetime mimalloc resource and
+// lives until this source and every token and registration observing it retire.
 class stop_source final {
 public:
-    stop_source();
-    ~stop_source() {
-        state_->retire_source();
-    }
+    constexpr stop_source() noexcept = default;
+    ~stop_source();
     stop_source(const stop_source&) = delete;
     stop_source& operator=(const stop_source&) = delete;
     stop_source(stop_source&&) = delete;
     stop_source& operator=(stop_source&&) = delete;
 
-    // Callbacks run on this thread before it returns. One of them may destroy
-    // this source, so the request holds its own reference to the state.
-    void request_stop() noexcept {
-        const auto state_value = state_;
-        state_value->request_stop();
-    }
+    // Transitions the source to stopped once; returns true on the first call
+    // and false if stop was already requested. Callbacks run on this thread
+    // before it returns, and one of them may destroy this source.
+    bool request_stop() noexcept;
 
     [[nodiscard]] bool stop_requested() const noexcept {
-        return state_->stop_requested();
+        const auto raw = state_.load(std::memory_order_acquire);
+        if (raw == detail::stop_source_unallocated_idle) {
+            return false;
+        }
+        if (raw == detail::stop_source_unallocated_stopped) {
+            return true;
+        }
+        return reinterpret_cast<const detail::stop_state*>(raw)->stop_requested();
     }
 
-    [[nodiscard]] stop_token token() const& noexcept {
-        return stop_token(state_);
-    }
+    [[nodiscard]] stop_token token() const&;
     stop_token token() const&& = delete;
 
 private:
-    detail::stop_state_ref state_;
+    mutable std::atomic<std::uintptr_t> state_{detail::stop_source_unallocated_idle};
 };
+
+static_assert(alignof(detail::stop_state) >= 2);
 
 // Address-stable owner of parent registrations and one downstream cancellation
 // state. Keep it alive until all operations using token() have completed/joined.

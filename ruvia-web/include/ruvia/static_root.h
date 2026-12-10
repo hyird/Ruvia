@@ -10,12 +10,15 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/lifetimebound.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 
 namespace ruvia {
 
+class blocking_pool;
 class static_root;
 class worker_ref;
 
@@ -64,13 +67,13 @@ struct static_root_options final {
     // publishes hidden paths (for example .well-known/ for ACME).
     static_dotfile_policy dotfiles_{static_dotfile_policy::deny};
     // Keep the bytes of files up to resident_max_bytes_, at most
-    // resident_budget_bytes_ in total (in index order). Unspecified values
-    // resolve to zero for a standalone static_root, or 64 KiB / 16 MiB for
-    // application::document_root. An explicit zero for either disables it.
-    // Resident files are served as indexed until the next snapshot, even
-    // after a disk edit; a standalone root is never refreshed.
-    std::optional<std::size_t> resident_max_bytes_{};
-    std::optional<std::size_t> resident_budget_bytes_{};
+    // resident_budget_bytes_ in total (in index order). Enabled by default at
+    // 64 KiB per file and 16 MiB total; std::nullopt disables residency, 0
+    // throws std::invalid_argument, and resident_max_bytes_ <= resident_budget_bytes_
+    // is enforced when both are set. Resident files are served as indexed until
+    // the next snapshot, even after a disk edit.
+    std::optional<std::size_t> resident_max_bytes_{std::size_t{64} * 1024};
+    std::optional<std::size_t> resident_budget_bytes_{std::size_t{16} * 1024 * 1024};
 };
 
 namespace detail {
@@ -123,14 +126,29 @@ struct static_file_metadata final {
 
 class static_root final {
 public:
+    // Synchronous directory scan & ETag indexing. Must not be called on an
+    // active worker event loop thread (throws std::logic_error); use
+    // open_async() inside worker coroutines.
     explicit static_root(const std::filesystem::path& root, static_root_options options = {});
+
+    // Offloads directory traversal, identity capture, ETag computation, and
+    // resident preloading onto `pool` (or the current/explicit worker's pool)
+    // and resumes on the calling worker.
+    [[nodiscard]] static task<static_root> open_async(blocking_pool& pool RUVIA_LIFETIMEBOUND, std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
+    static task<static_root> open_async(blocking_pool&&, std::filesystem::path, static_root_options = {}, operation_options = {}) = delete;
+    [[nodiscard]] static task<static_root> open_async(worker_ref worker, std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
+    [[nodiscard]] static task<static_root> open_async(std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
+
     ~static_root();
 
     static_root(const static_root&) = delete;
     static_root& operator=(const static_root&) = delete;
-    static_root(static_root&&) = delete;
-    static_root& operator=(static_root&&) = delete;
+    static_root(static_root&&) noexcept;
+    static_root& operator=(static_root&&) noexcept;
 
+    [[nodiscard]] bool valid() const noexcept {
+        return state_ != nullptr;
+    }
     [[nodiscard]] std::filesystem::path path() const;
     [[nodiscard]] std::size_t entry_count() const noexcept;
     // Exact normalized relative-path lookup (e.g. "assets/app.js"); borrows this static_root.
@@ -142,31 +160,20 @@ public:
     std::optional<static_file_metadata> resolve(std::string_view) const&& = delete;
 
 private:
-    struct state_deleter_type final {
-        void operator()(detail::static_root_state* state) const noexcept;
-    };
-
-public:
-    struct internal_construct_token final {
-    private:
-        explicit internal_construct_token() = default;
-        friend class detail::static_root_access;
-    };
-
-    explicit static_root(internal_construct_token, std::unique_ptr<detail::static_root_state, state_deleter_type> state) noexcept;
-
-private:
-    explicit static_root(std::unique_ptr<detail::static_root_state, state_deleter_type> state) noexcept;
+    explicit static_root(std::shared_ptr<detail::static_root_state> state) noexcept;
     friend class detail::static_root_access;
 
-    std::unique_ptr<detail::static_root_state, state_deleter_type> state_;
+    std::shared_ptr<detail::static_root_state> state_;
 };
 
-struct document_root_publisher_options final {
+// Shared document-root configuration for both application::document_root() and
+// standalone document_root_publisher. When refresh_interval_ is std::nullopt,
+// periodic full-tree rebuilds are disabled (snapshots update only when
+// refresh_now() is invoked); when set, refresh_interval_ must be > 0.
+struct document_root_config final {
+    std::filesystem::path root_{};
     static_root_options static_options_{};
-    // Zero disables periodic full-tree rebuilds; snapshots update only when
-    // refresh_now() is invoked.
-    timeout_duration refresh_interval_{std::chrono::milliseconds{0}};
+    std::optional<timeout_duration> refresh_interval_{std::chrono::seconds(1)};
     bool precompress_gzip_{false};
     bool precompress_brotli_{false};
     bool precompress_zstd_{false};
@@ -179,15 +186,14 @@ struct document_root_publisher_options final {
 // mounted onto per-worker routers (router::set_document_root) or consumed
 // directly via snapshot() inside http_server callbacks.
 //
-// Resident limits default to 64 KiB per file and 16 MiB total when unspecified
-// in static_options_ (matching application::document_root); an explicit zero
-// disables residency. When refresh_interval_ is zero, no background full-tree
-// scan runs and snapshots change only on explicit refresh_now() calls. Failed
-// refreshes keep the previous complete snapshot active and increment
-// refresh_failures().
+// Resident limits default to 64 KiB per file and 16 MiB total; std::nullopt
+// disables residency and 0 throws std::invalid_argument. When refresh_interval_
+// is std::nullopt, no background full-tree scan runs and snapshots change only
+// on explicit refresh_now() calls. Failed refreshes keep the previous complete
+// snapshot active and increment refresh_failures().
 class document_root_publisher final {
 public:
-    explicit document_root_publisher(const std::filesystem::path& root, document_root_publisher_options options = {});
+    explicit document_root_publisher(document_root_config config);
     document_root_publisher(const document_root_publisher&) noexcept = default;
     document_root_publisher& operator=(const document_root_publisher&) noexcept = default;
     document_root_publisher(document_root_publisher&&) noexcept = default;
@@ -199,7 +205,7 @@ public:
     }
 
     [[nodiscard]] std::filesystem::path path() const;
-    [[nodiscard]] timeout_duration refresh_interval() const noexcept;
+    [[nodiscard]] std::optional<timeout_duration> refresh_interval() const noexcept;
     [[nodiscard]] std::size_t refresh_failures() const noexcept;
     // Monotonic snapshot generation starting at 1; advances only when a rebuild
     // publishes a changed tree.

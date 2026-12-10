@@ -31,7 +31,7 @@ public:
     RUVIA_GET("/safe", safe);
     RUVIA_GET("/redirect", redirect);
     RUVIA_GET("/download", download);
-    RUVIA_POST("/upload", upload, ruvia::stream_body, ruvia::body_limit<1024 * 1024>);
+    RUVIA_POST("/upload", upload, ruvia::body_limit<1024 * 1024>);
     RUVIA_GET_WS("/ws", websocket);
     RUVIA_ROUTES_END
 
@@ -48,9 +48,9 @@ private:
         if ((protocol == ruvia::http_protocol_version::http2 || protocol == ruvia::http_protocol_version::http3) && connection.tls()) {
             // Advertisements never change the client's trusted origin.
             const std::array<std::string_view, 1> origins{"https://localhost:8444"};
-            c.advertise_origins(origins);
+            (void)c.advertise_origins(origins);
             if (protocol == ruvia::http_protocol_version::http2) {
-                c.advertise_alternative_service("h2=\":8444\"; ma=60");
+                (void)c.advertise_alternative_service("h2=\":8444\"; ma=60");
             }
         }
         std::array<ruvia::http_header_view, 1> push_header{};
@@ -98,7 +98,7 @@ private:
 
     ruvia::task<ruvia::http_response> upload(ruvia::context& c) {
         std::size_t bytes_value = 0;
-        auto& body = c.request_body();
+        auto& body = c.body_stream();
         while (const auto chunk = co_await body.read()) {
             bytes_value += chunk->size();
         }
@@ -110,8 +110,7 @@ private:
         co_return c.text(std::move(result_value));
     }
 
-    ruvia::task<void> websocket(ruvia::context& c) {
-        auto& socket = c.websocket();
+    ruvia::task<void> websocket(ruvia::upgraded_context&, ruvia::websocket& socket) {
         while (auto message = co_await socket.read()) {
             // Borrow the payload for the echo; send() holds the read lane until
             // the frame is written, so the next read cannot replace it early.

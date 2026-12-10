@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_DATABASE
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -52,9 +54,8 @@ template <db_mapped_value t_type>
     }
 }
 
-template <db_mapped_value t_type, typename field_type>
-    requires std::same_as<std::remove_const_t<field_type>, db_field>
-void decode_db_field(field_type& field, t_type& out) {
+template <db_mapped_value t_type>
+void decode_db_field(const db_field& field, t_type& out) {
     using u_type = std::remove_cv_t<t_type>;
     if constexpr (is_optional<u_type>::value) {
         using v_type = typename is_optional<u_type>::value_type;
@@ -66,57 +67,62 @@ void decode_db_field(field_type& field, t_type& out) {
         decode_db_field(field, inner);
     } else if constexpr (is_std_vector<u_type>::value) {
         using v_type = typename is_std_vector<u_type>::value_type;
-        const auto source_value = field.value();
-        if (!source_value) {
+        if (field.is_null()) {
             throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
         }
-        out.clear();
-        for_each_postgresql_array_element(*source_value, [&out](std::optional<std::string_view> element) {
-            if (!element) {
-                if constexpr (is_optional<v_type>::value) {
-                    out.emplace_back(std::nullopt);
+        const auto decode_array_from_text = [&out](std::string_view text) {
+            out.clear();
+            for_each_postgresql_array_element(text, [&out](std::optional<std::string_view> element) {
+                if (!element) {
+                    if constexpr (is_optional<v_type>::value) {
+                        out.emplace_back(std::nullopt);
+                    } else {
+                        throw conversion_error(conversion_error::code_type::invalid_format, "NULL array element");
+                    }
                 } else {
-                    throw conversion_error(conversion_error::code_type::invalid_format, "NULL array element");
+                    out.push_back(decode_array_element<v_type>(*element));
                 }
-            } else {
-                out.push_back(decode_array_element<v_type>(*element));
-            }
-        }, [&out](std::size_t count) {
-            out.reserve(count);
-        });
-    } else if constexpr (std::is_same_v<u_type, std::string>) {
-        if constexpr (!std::is_const_v<field_type>) {
-            if (db_result_access::has_owned_string(field)) {
-                out = db_result_access::take_string(field);
-                return;
-            }
+            }, [&out](std::size_t count) {
+                out.reserve(count);
+            });
+        };
+        if (const auto source_value = field.raw_text()) {
+            decode_array_from_text(*source_value);
+        } else if (auto owned_text = field.template as<std::string>()) {
+            decode_array_from_text(*owned_text);
+        } else {
+            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
         }
-        if (auto value = field.template as<std::string_view>()) {
-            out.assign(*value);
+    } else if constexpr (std::is_same_v<u_type, std::string>) {
+        if (field.is_null()) {
+            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
+        }
+        if (const auto text = field.raw_text()) {
+            out.assign(*text);
+        } else if (auto value = field.template as<std::string>()) {
+            out = std::move(*value);
         } else {
             throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
         }
     } else if constexpr (std::is_same_v<u_type, string>) {
-        if constexpr (!std::is_const_v<field_type>) {
-            if (db_result_access::has_owned_string(field)) {
-                out.assign(db_result_access::take_string(field));
-                return;
-            }
+        if (field.is_null()) {
+            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
         }
-        if (auto value = field.template as<std::string_view>()) {
-            out.assign(*value);
+        if (const auto text = field.raw_text()) {
+            out.assign(*text);
+        } else if (auto value = field.template as<std::string>()) {
+            out.assign(std::move(*value));
         } else {
             throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
         }
     } else if constexpr (std::is_same_v<u_type, bytes>) {
-        if constexpr (!std::is_const_v<field_type>) {
-            if (db_result_access::has_owned_bytes(field)) {
-                out = db_result_access::take_bytes(field);
-                return;
-            }
+        if (field.is_null()) {
+            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
         }
-        if (const auto raw = field.bytes()) {
+        if (const auto raw = field.raw_bytes()) {
             out = bytes(*raw);
+        } else if (auto value = field.template as<bytes>()) {
+            out = std::move(*value);
         } else {
             throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
         }
@@ -129,8 +135,8 @@ void decode_db_field(field_type& field, t_type& out) {
     }
 }
 
-template <typename e_type, typename c_type, typename field_type>
-void decode_entity_field(e_type& entity, field_type& field) {
+template <typename e_type, typename c_type>
+void decode_entity_field(e_type& entity, const db_field& field) {
     if (field.is_null()) {
         if constexpr (c_type::options.nullable_) {
             entity.template set_null<c_type::name>();
@@ -141,21 +147,21 @@ void decode_entity_field(e_type& entity, field_type& field) {
     }
     using value_type = typename c_type::value_type;
     if constexpr (std::is_same_v<value_type, std::string> || std::is_same_v<value_type, string>) {
-        if constexpr (!std::is_const_v<field_type>) {
-            if (db_result_access::has_owned_string(field)) {
-                entity.template set<c_type::name>(db_result_access::take_string(field));
-                return;
-            }
+        if (const auto text = field.raw_text()) {
+            entity.template set<c_type::name>(*text);
+        } else if (auto value = field.template as<std::string>()) {
+            entity.template set<c_type::name>(std::move(*value));
+        } else {
+            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable database entity column");
         }
-        entity.template set<c_type::name>(*field.value());
     } else if constexpr (std::is_same_v<value_type, bytes>) {
-        if constexpr (!std::is_const_v<field_type>) {
-            if (db_result_access::has_owned_bytes(field)) {
-                entity.template set<c_type::name>(db_result_access::take_bytes(field));
-                return;
-            }
+        if (const auto raw = field.raw_bytes()) {
+            entity.template set<c_type::name>(bytes(*raw));
+        } else if (auto value = field.template as<bytes>()) {
+            entity.template set<c_type::name>(std::move(*value));
+        } else {
+            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable database entity column");
         }
-        entity.template set<c_type::name>(bytes(*field.bytes()));
     } else {
         auto value = entity_value_slot<value_type>::make_value();
         decode_db_field(field, value);
@@ -174,21 +180,9 @@ public:
         selected_(selected),
         wildcard_(wildcard) {}
 
-    e_type decode(const db_row& row) {
-        return decode_row(row, row);
-    }
-
-    e_type decode(db_rows& rows, std::size_t row_index) {
-        return decode_row(rows[row_index], db_result_access::row_fields(rows, row_index));
-    }
-
-private:
-    template <typename fields_container>
-    e_type decode_row(const db_row& row, fields_container&& fields) {
+    [[nodiscard]] e_type decode(const db_row& row) {
         const auto names = row.column_names();
         if (!schema_ || schema_->data() != names.data() || schema_->size() != names.size()) {
-            // Entity column names are unique, so a result naming exactly the
-            // entity columns in declaration order cannot repeat a name.
             bool ordered = names.size() == column_count;
             for_each_descriptor<columns_type>([&]<typename column_type, std::size_t i> {
                 ordered = ordered && names[i] == column_type::name.view();
@@ -202,12 +196,16 @@ private:
                     indices_[i] = missing_column;
                     return;
                 }
-                // SQL permits repeated result names; a mapped column must name exactly one.
-                const auto lookup = row.find(column_type::name.view());
-                if (lookup.status_ == unique_lookup_status::repeated) {
-                    throw conversion_error(conversion_error::code_type::invalid_format, "database result has ambiguous mapped column names");
+                std::size_t match_index = missing_column;
+                for (std::size_t j = 0; j < names.size(); ++j) {
+                    if (names[j] == column_type::name.view()) {
+                        if (match_index != missing_column) {
+                            throw conversion_error(conversion_error::code_type::invalid_format, "database result has ambiguous mapped column names");
+                        }
+                        match_index = j;
+                    }
                 }
-                indices_[i] = lookup.status_ == unique_lookup_status::found ? static_cast<std::size_t>(lookup.value_ - row.begin()) : missing_column;
+                indices_[i] = match_index;
             });
             schema_ = names;
         }
@@ -219,14 +217,15 @@ private:
             if (indices_[i] == missing_column) {
                 throw conversion_error(conversion_error::code_type::missing_column, "database result has no such column");
             }
-            decode_entity_field<e_type, column_type>(result, fields[indices_[i]]);
+            decode_entity_field<e_type, column_type>(result, row[indices_[i]]);
         });
+        result.clear_dirty();
         return result;
     }
 
 private:
     std::array<bool, column_count> selected_{};
-    std::array<std::size_t, column_count> indices_;
+    std::array<std::size_t, column_count> indices_{};
     bool wildcard_{false};
     // Used only while synchronously mapping a live, immutable db_rows result.
     std::optional<std::span<const std::string>> schema_{};
@@ -369,14 +368,9 @@ template <typename entity_type>
 template <typename entity_type>
     requires(db_entity<entity_type> || db_projection<entity_type>)
 [[nodiscard]] entity_rows<entity_type> decode_db_rows(db_rows&& rows) {
-    auto result = detail::db_result_access::make_entity_rows<entity_type>(rows.size());
-    std::array<bool, std::tuple_size_v<typename entity_type::columns_type>> selected;
-    selected.fill(true);
-    detail::db_entity_row_decoder<entity_type> decoder(selected);
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        result.push_back(decoder.decode(rows, i));
-    }
-    return result;
+    return decode_db_rows<entity_type>(std::as_const(rows));
 }
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_DATABASE

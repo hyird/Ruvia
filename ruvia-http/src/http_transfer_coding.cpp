@@ -41,7 +41,7 @@ struct http_transfer_coding_stack_decoder::impl_type final {
 
     [[nodiscard]] bool finished() const noexcept {
         for (std::size_t index = 0; index < stage_count_; ++index) {
-            if (stages_[index]->state() != decoder_state::finished || (index + 1 < stage_count_ && !edges_[index].pending_.empty())) {
+            if (stages_[index]->state() != codec_state::finished || (index + 1 < stage_count_ && !edges_[index].pending_.empty())) {
                 return false;
             }
         }
@@ -56,14 +56,14 @@ struct http_transfer_coding_stack_decoder::impl_type final {
     std::optional<http_content_decode_error> failure_;
 };
 
-http_transfer_coding_stack_decoder::http_transfer_coding_stack_decoder(std::span<const http_content_coding> codings, protocol_byte_limit decoded_limit, http_codec_memory* memory) {
+http_transfer_coding_stack_decoder::http_transfer_coding_stack_decoder(argument_list<http_content_coding> codings, protocol_byte_limit decoded_limit, http_codec_memory* memory) {
     if (codings.empty() || codings.size() > max_content_codings) {
         throw std::invalid_argument("invalid transfer-coding stack length");
     }
     if (!std::ranges::all_of(codings, is_http_transfer_coding)) {
         throw std::invalid_argument("unsupported HTTP transfer coding");
     }
-    impl_ = std::make_unique<impl_type>(codings, decoded_limit, memory);
+    impl_ = std::make_unique<impl_type>(codings.span(), decoded_limit, memory);
 }
 
 http_transfer_coding_stack_decoder::~http_transfer_coding_stack_decoder() = default;
@@ -96,7 +96,7 @@ http_transfer_coding_decode_result http_transfer_coding_stack_decoder::decode(st
             }
             auto* const previous = index == 0 ? nullptr : &impl_->edges_[index - 1];
             const auto layer_input = previous == nullptr ? input.substr(wire_consumed) : previous->pending_;
-            if (stage.state() == decoder_state::finished) {
+            if (stage.state() == codec_state::finished) {
                 if (!layer_input.empty()) {
                     impl_->failure_ = http_content_decode_error::invalid_content;
                     return failed(wire_consumed);
@@ -120,12 +120,12 @@ http_transfer_coding_decode_result http_transfer_coding_stack_decoder::decode(st
                 previous->pending_.remove_prefix(consumed);
             }
             progressed = progressed || consumed != 0;
-            if (const auto* bytes = decoded.get_if<decode_output>()) {
+            if (const auto* chunk = decoded.get_if<decode_output>()) {
                 progressed = true;
                 if (next == nullptr) {
-                    return http_transfer_coding_decode_result(wire_consumed, decode_output(bytes->bytes()));
+                    return http_transfer_coding_decode_result(wire_consumed, decode_output(chunk->text()));
                 }
-                next->pending_ = bytes->bytes();
+                next->pending_ = chunk->text();
                 continue;
             }
             if (const auto* protocol_failure = decoded.get_if<http_transfer_coding_decode_failure>()) {
@@ -146,11 +146,11 @@ http_transfer_coding_decode_result http_transfer_coding_stack_decoder::decode(st
     }
 }
 
-decoder_state http_transfer_coding_stack_decoder::state() const noexcept {
+codec_state http_transfer_coding_stack_decoder::state() const noexcept {
     if (impl_->failure_.has_value()) {
-        return decoder_state::failed;
+        return codec_state::failed;
     }
-    return impl_->finished() ? decoder_state::finished : decoder_state::active;
+    return impl_->finished() ? codec_state::finished : codec_state::active;
 }
 
 void http_transfer_coding_stack_decoder::reset() {

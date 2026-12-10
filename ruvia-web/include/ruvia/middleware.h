@@ -30,9 +30,7 @@ using route_handler = function_ref<task<http_response>(context&)>;
 using route_stream_handler = function_ref<task<void>(context&)>;
 using route_middleware = function_ref<task<void>(context&, next&)>;
 
-}  // namespace ruvia
-
-namespace ruvia::detail {
+namespace detail {
 
 // Two kinds share one intrusive list but never answer each other's lookups.
 // Only validators supply model arguments to route handlers. Hand-bound state
@@ -51,27 +49,31 @@ struct request_binding_node final {
     request_binding_kind kind_;
 };
 
+}  // namespace detail
+
 // The RAII guard a binder holds for as long as the value must stay visible.
 // Neither copyable nor movable: the node it owns is linked into an intrusive
 // stack by address, so it must not be relocated, and its scope IS the binding's
 // lifetime. Held in the binding coroutine's frame across co_await next().
 template <typename t_type>
-class request_binding_guard final {
+class request_state_binding final {
 public:
-    request_binding_guard(const request_binding_guard&) = delete;
-    request_binding_guard& operator=(const request_binding_guard&) = delete;
-    request_binding_guard(request_binding_guard&&) = delete;
-    request_binding_guard& operator=(request_binding_guard&&) = delete;
-    ~request_binding_guard() noexcept;
+    request_state_binding(const request_state_binding&) = delete;
+    request_state_binding& operator=(const request_state_binding&) = delete;
+    request_state_binding(request_state_binding&&) = delete;
+    request_state_binding& operator=(request_state_binding&&) = delete;
+    ~request_state_binding() noexcept;
 
 private:
-    friend class request_bindings;
+    friend class detail::request_bindings;
 
-    request_binding_guard(request_bindings& bindings, const t_type& value, request_binding_kind kind) noexcept;
+    request_state_binding(detail::request_bindings& bindings, const t_type& value, detail::request_binding_kind kind) noexcept;
 
-    request_bindings* bindings_;
-    request_binding_node node_;
+    detail::request_bindings* bindings_;
+    detail::request_binding_node node_;
 };
+
+namespace detail {
 
 // context owns only the intrusive head. Every binder owns its value and its
 // binding node, so nested next() calls form a naturally scoped, allocation-free
@@ -110,24 +112,24 @@ public:
     }
 
     template <typename t_type>
-    [[nodiscard]] request_binding_guard<t_type> bind_validated(const t_type& value) {
-        return request_binding_guard<t_type>(*this, value, request_binding_kind::validated_model);
+    [[nodiscard]] request_state_binding<t_type> bind_validated(const t_type& value) {
+        return request_state_binding<t_type>(*this, value, request_binding_kind::validated_model);
     }
     template <typename t_type>
         requires(!std::is_lvalue_reference_v<t_type>)
-    request_binding_guard<std::remove_cvref_t<t_type>> bind_validated(t_type&&) = delete;
+    request_state_binding<std::remove_cvref_t<t_type>> bind_validated(t_type&&) = delete;
 
     template <typename t_type>
-    [[nodiscard]] request_binding_guard<t_type> bind_state(const t_type& value) {
-        return request_binding_guard<t_type>(*this, value, request_binding_kind::request_state);
+    [[nodiscard]] request_state_binding<t_type> bind_state(const t_type& value) {
+        return request_state_binding<t_type>(*this, value, request_binding_kind::request_state);
     }
     template <typename t_type>
         requires(!std::is_lvalue_reference_v<t_type>)
-    request_binding_guard<std::remove_cvref_t<t_type>> bind_state(t_type&&) = delete;
+    request_state_binding<std::remove_cvref_t<t_type>> bind_state(t_type&&) = delete;
 
 private:
     template <typename t_type>
-    friend class request_binding_guard;
+    friend class ::ruvia::request_state_binding;
     void push(request_binding_node& node_value) noexcept {
         node_value.previous_ = head_;
         head_ = &node_value;
@@ -163,21 +165,19 @@ private:
     request_binding_node* head_{nullptr};
 };
 
+}  // namespace detail
+
 template <typename t_type>
-request_binding_guard<t_type>::request_binding_guard(request_bindings& bindings, const t_type& value, request_binding_kind kind) noexcept :
+request_state_binding<t_type>::request_state_binding(detail::request_bindings& bindings, const t_type& value, detail::request_binding_kind kind) noexcept :
     bindings_(&bindings),
     node_{type_key<t_type>(), &value, nullptr, kind} {
     bindings_->push(node_);
 }
 
 template <typename t_type>
-request_binding_guard<t_type>::~request_binding_guard() noexcept {
+request_state_binding<t_type>::~request_state_binding() noexcept {
     bindings_->pop(node_);
 }
-
-}  // namespace ruvia::detail
-
-namespace ruvia {
 
 // Declared before body admission, not executed as middleware. Route and
 // controller ceilings can only tighten the server limit; the strictest wins.
@@ -195,7 +195,7 @@ struct middleware_scope_options final {
 
 namespace detail {
 struct next_access;
-struct middleware_chain;
+struct pipeline_coordinator_state;
 
 struct next_state final {
     enum class invocation_type : std::uint8_t {
@@ -227,16 +227,16 @@ struct next_state final {
         phase_type phase_{phase_type::fresh};
     };
 
-    // The chain being walked, the request it runs for, this hop's single-shot
-    // control block, and the frame index the continuation resumes at.
-    const middleware_chain* chain_{nullptr};
+    pipeline_coordinator_state* coordinator_{nullptr};
     context* context_{nullptr};
     control_type* control_{nullptr};
-    std::size_t index_{0};
+    std::size_t slot_index_{0};
     invocation_type invocation_{invocation_type::ready};
 };
 
-using next_invoke_type = task<void> (*)(next_state);
+[[nodiscard]] bool prepare_next_await(next_state& state);
+[[nodiscard]] std::coroutine_handle<> suspend_next_await(const next_state& state, std::coroutine_handle<> continuation) noexcept;
+void resume_next_await(const next_state& state);
 }  // namespace detail
 
 class next final {
@@ -250,15 +250,15 @@ public:
             awaiter& operator=(awaiter&&) = delete;
 
             [[nodiscard]] bool await_ready() const noexcept {
-                return awaiter_.await_ready();
+                return ready_;
             }
 
             [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) noexcept {
-                return awaiter_.await_suspend(continuation);
+                return detail::suspend_next_await(state_, continuation);
             }
 
             void await_resume() {
-                awaiter_.await_resume();
+                detail::resume_next_await(state_);
             }
 
             const awaiter* operator&() const = delete;
@@ -267,10 +267,12 @@ public:
         private:
             friend class awaitable;
 
-            explicit awaiter(task<void>&& task_value) :
-                awaiter_(std::move(task_value).operator co_await()) {}
+            explicit awaiter(detail::next_state state_value, bool ready) noexcept :
+                state_(state_value),
+                ready_(ready) {}
 
-            decltype(std::declval<task<void>>().operator co_await()) awaiter_;
+            detail::next_state state_;
+            bool ready_;
         };
 
     public:
@@ -279,14 +281,7 @@ public:
         awaitable(awaitable&&) = delete;
         awaitable& operator=(awaitable&&) = delete;
 
-        [[nodiscard]] awaiter operator co_await() && {
-            auto state_value = state_;
-            if (phase_ == phase_type::awaited) {
-                state_value.invocation_ = detail::next_state::invocation_type::repeated;
-            }
-            phase_ = phase_type::awaited;
-            return awaiter(invoke_(state_value));
-        }
+        [[nodiscard]] awaiter operator co_await() &&;
         [[nodiscard]] auto operator co_await() & = delete;
         [[nodiscard]] auto operator co_await() const& = delete;
         [[nodiscard]] auto operator co_await() const&& = delete;
@@ -296,12 +291,10 @@ public:
     private:
         friend class next;
 
-        constexpr awaitable(detail::next_state state_value, detail::next_invoke_type invoke) noexcept :
-            state_(state_value),
-            invoke_(invoke) {}
+        constexpr explicit awaitable(detail::next_state state_value) noexcept :
+            state_(state_value) {}
 
         detail::next_state state_;
-        detail::next_invoke_type invoke_{nullptr};
         enum class phase_type : std::uint8_t {
             fresh,
             awaited,
@@ -324,12 +317,10 @@ public:
 private:
     friend struct detail::next_access;
 
-    constexpr next(detail::next_state state_value, detail::next_invoke_type invoke) noexcept :
-        state_(state_value),
-        invoke_(invoke) {}
+    explicit constexpr next(detail::next_state state_value) noexcept :
+        state_(state_value) {}
 
     detail::next_state state_;
-    detail::next_invoke_type invoke_{nullptr};
 };
 
 // A middleware is any final class with a public
@@ -346,14 +337,12 @@ private:
 template <typename middleware_type>
 concept middleware = std::is_class_v<middleware_type> && std::is_final_v<middleware_type> && (requires { static_cast<task<void> (middleware_type::*)(context&, next&)>(&middleware_type::invoke); } || requires { static_cast<task<void> (middleware_type::*)(context&, next&) const>(&middleware_type::invoke); });
 template <typename policy_type>
-concept route_policy = std::is_class_v<policy_type> && std::is_final_v<policy_type> && !middleware<policy_type> && (requires {
+concept route_policy = std::is_class_v<policy_type> && std::is_final_v<policy_type> && !middleware<policy_type> && requires {
     { policy_type::ruvia_request_body_limit_bytes } -> std::convertible_to<std::size_t>;
-} || requires {
-    { policy_type::ruvia_stream_request_body } -> std::convertible_to<bool>;
-});
+};
 
 template <typename modifier_type>
-concept route_modifier = middleware<modifier_type> || route_policy<modifier_type>;
+concept route_modifier = middleware<std::remove_cvref_t<modifier_type>> || route_policy<std::remove_cvref_t<modifier_type>>;
 
 // Internal startup-time middleware descriptor.
 namespace detail {
@@ -363,19 +352,20 @@ class controller_middleware_descriptor;
 template <middleware middleware_type, typename args_type>
 [[nodiscard]] controller_middleware_descriptor describe_middleware(const void* args) noexcept;
 
+template <typename modifier_type>
+[[nodiscard]] controller_middleware_descriptor make_route_modifier_descriptor_value(modifier_type&& value);
+
 template <route_policy policy_type>
-[[nodiscard]] constexpr controller_middleware_descriptor describe_route_policy() noexcept;
+[[nodiscard]] controller_middleware_descriptor describe_route_policy() noexcept;
 
 class controller_middleware_descriptor final {
 public:
     using invoke_type = route_middleware::invoke_type;
-    // `args` points at the argument tuple captured by use<T>(args...), or is
-    // null when the middleware is default constructed. The tuple belongs to the
-    // owned_middleware_descriptor the app configuration keeps, which outlives
-    // every plan compiled from it and every instance a worker's route table
-    // materializes from this descriptor.
+    // `args` points at the argument tuple captured by use<T>(args...), a
+    // retained middleware snapshot, or is null when default-constructed.
     using create_type = void* (*)(const void* args);
     using destroy_type = void (*)(void*) noexcept;
+    using restore_type = void (*)(const void* args, void* target) noexcept;
 
     [[nodiscard]] invoke_type invoke() const noexcept {
         return invoke_;
@@ -393,20 +383,21 @@ public:
         return destroy_;
     }
 
+    [[nodiscard]] restore_type restore() const noexcept {
+        return restore_;
+    }
+
     [[nodiscard]] const void* validated_model_type_key() const noexcept {
         return validated_model_type_key_;
     }
 
     // Empty means app-wide. Otherwise the middleware runs exactly on requests
-    // whose path is under this prefix. The compiled route plan decides that per
-    // route and only checks the request path at dispatch for a route serving
-    // paths on both sides of the scope. The text is registration-owned and
-    // outlives the plan.
+    // whose path is under this prefix.
     [[nodiscard]] std::string_view prefix() const noexcept {
         return prefix_;
     }
 
-    [[nodiscard]] controller_middleware_descriptor scoped_to(std::string_view prefix) const noexcept {
+    [[nodiscard]] controller_middleware_descriptor scoped_to(std::string_view prefix) const {
         auto scoped = *this;
         scoped.prefix_ = prefix;
         return scoped;
@@ -427,17 +418,15 @@ public:
         return uses_route_rate_limit_;
     }
 
-    [[nodiscard]] bool stream_request_body() const noexcept {
-        return stream_request_body_;
-    }
-
 private:
     template <middleware middleware_type, typename args_type>
     friend controller_middleware_descriptor describe_middleware(const void* args) noexcept;
+    template <typename modifier_type>
+    friend controller_middleware_descriptor make_route_modifier_descriptor_value(modifier_type&& value);
     template <route_policy policy_type>
-    friend constexpr controller_middleware_descriptor describe_route_policy() noexcept;
+    friend controller_middleware_descriptor describe_route_policy() noexcept;
 
-    constexpr controller_middleware_descriptor(invoke_type invoke, create_type create, destroy_type destroy, const void* args, const void* validated_model_type_key, bool uses_route_rate_limit, bool runs_on_unmatched_requests, std::size_t request_body_limit, bool stream_request_body = false) noexcept :
+    constexpr controller_middleware_descriptor(invoke_type invoke, create_type create, destroy_type destroy, const void* args, const void* validated_model_type_key, bool uses_route_rate_limit, bool runs_on_unmatched_requests, std::size_t request_body_limit) noexcept :
         invoke_(invoke),
         create_(create),
         destroy_(destroy),
@@ -445,18 +434,31 @@ private:
         validated_model_type_key_(validated_model_type_key),
         uses_route_rate_limit_(uses_route_rate_limit),
         request_body_limit_(request_body_limit),
+        runs_on_unmatched_requests_(runs_on_unmatched_requests) {}
+
+    controller_middleware_descriptor(invoke_type invoke, create_type create, destroy_type destroy, restore_type restore, const void* args, const void* validated_model_type_key, bool uses_route_rate_limit, bool runs_on_unmatched_requests, std::size_t request_body_limit, std::shared_ptr<const void> retained_state) noexcept :
+        invoke_(invoke),
+        create_(create),
+        destroy_(destroy),
+        restore_(restore),
+        args_(args),
+        validated_model_type_key_(validated_model_type_key),
+        uses_route_rate_limit_(uses_route_rate_limit),
+        request_body_limit_(request_body_limit),
         runs_on_unmatched_requests_(runs_on_unmatched_requests),
-        stream_request_body_(stream_request_body) {}
+        retained_state_(std::move(retained_state)) {}
+
     invoke_type invoke_{nullptr};
     create_type create_{nullptr};
     destroy_type destroy_{nullptr};
+    restore_type restore_{nullptr};
     const void* args_{nullptr};
     const void* validated_model_type_key_{nullptr};
     std::string_view prefix_{};
     bool uses_route_rate_limit_{false};
     std::size_t request_body_limit_{0};
     bool runs_on_unmatched_requests_{false};
-    bool stream_request_body_{false};
+    std::shared_ptr<const void> retained_state_{};
 };
 
 // An app-level use<T>(args...) registration: the descriptor plus ownership of
@@ -538,6 +540,11 @@ template <typename middleware_type, typename args_type>
     }
 }
 
+template <middleware middleware_type>
+[[nodiscard]] void* create_middleware_from_copy(const void* source) {
+    return static_cast<void*>(std::make_unique<middleware_type>(*static_cast<const middleware_type*>(source)).release());
+}
+
 template <typename middleware_type>
 void destroy_middleware(void* target) noexcept {
     std::default_delete<middleware_type>{}(static_cast<middleware_type*>(target));
@@ -593,20 +600,11 @@ template <typename middleware_type>
     }
 }
 
-template <typename middleware_type>
-[[nodiscard]] constexpr bool middleware_stream_request_body() noexcept {
-    if constexpr (requires { middleware_type::ruvia_stream_request_body; }) {
-        return middleware_type::ruvia_stream_request_body;
-    } else {
-        return false;
-    }
-}
-
 // The one description of a middleware type: its entry points and declared
 // route properties, bound to the argument tuple (null when there is none).
 template <middleware middleware_type, typename args_type>
 [[nodiscard]] controller_middleware_descriptor describe_middleware(const void* args) noexcept {
-    return controller_middleware_descriptor(&invoke_middleware<middleware_type>, &create_middleware<middleware_type, args_type>, &destroy_middleware<middleware_type>, args, middleware_validated_model_type_key<middleware_type>(), middleware_uses_route_rate_limit<middleware_type>(), middleware_runs_on_unmatched_requests<middleware_type>(), middleware_request_body_limit<middleware_type>(), middleware_stream_request_body<middleware_type>());
+    return controller_middleware_descriptor(&invoke_middleware<middleware_type>, &create_middleware<middleware_type, args_type>, &destroy_middleware<middleware_type>, args, middleware_validated_model_type_key<middleware_type>(), middleware_uses_route_rate_limit<middleware_type>(), middleware_runs_on_unmatched_requests<middleware_type>(), middleware_request_body_limit<middleware_type>());
 }
 
 // A default-constructed middleware, as controller and route middleware lists
@@ -619,17 +617,39 @@ template <middleware middleware_type>
 }
 
 template <route_policy policy_type>
-[[nodiscard]] constexpr controller_middleware_descriptor describe_route_policy() noexcept {
-    return controller_middleware_descriptor(nullptr, nullptr, nullptr, nullptr, nullptr, false, false, middleware_request_body_limit<policy_type>(), middleware_stream_request_body<policy_type>());
+[[nodiscard]] controller_middleware_descriptor describe_route_policy() noexcept {
+    return controller_middleware_descriptor(nullptr, nullptr, nullptr, nullptr, nullptr, false, false, middleware_request_body_limit<policy_type>());
 }
 
 template <route_modifier modifier_type>
 [[nodiscard]] controller_middleware_descriptor make_route_modifier_descriptor() noexcept {
-    if constexpr (route_policy<modifier_type>) {
-        return describe_route_policy<modifier_type>();
+    using raw_type = std::remove_cvref_t<modifier_type>;
+    if constexpr (route_policy<raw_type>) {
+        return describe_route_policy<raw_type>();
     } else {
-        return make_middleware_descriptor<modifier_type>();
+        return make_middleware_descriptor<raw_type>();
     }
+}
+
+template <typename modifier_type>
+[[nodiscard]] controller_middleware_descriptor make_route_modifier_descriptor_value(modifier_type&& value) {
+    using raw_type = std::remove_cvref_t<modifier_type>;
+    static_assert(route_modifier<raw_type>, "route modifier value must satisfy middleware or route_policy");
+    if constexpr (route_policy<raw_type>) {
+        return describe_route_policy<raw_type>();
+    } else if constexpr (std::is_empty_v<raw_type> && std::is_default_constructible_v<raw_type>) {
+        return make_middleware_descriptor<raw_type>();
+    } else {
+        static_assert(std::copy_constructible<raw_type>, "stateful middleware value must be copy constructible for per-worker instantiation");
+        auto snapshot = std::make_shared<const raw_type>(std::forward<modifier_type>(value));
+        const void* raw = snapshot.get();
+        return controller_middleware_descriptor(&invoke_middleware<raw_type>, &create_middleware_from_copy<raw_type>, &destroy_middleware<raw_type>, nullptr, raw, middleware_validated_model_type_key<raw_type>(), middleware_uses_route_rate_limit<raw_type>(), middleware_runs_on_unmatched_requests<raw_type>(), middleware_request_body_limit<raw_type>(), std::move(snapshot));
+    }
+}
+
+template <typename modifier_type>
+[[nodiscard]] owned_middleware_descriptor make_owned_value_middleware_descriptor(modifier_type&& value) {
+    return owned_middleware_descriptor(make_route_modifier_descriptor_value(std::forward<modifier_type>(value)), nullptr);
 }
 
 // Registers one app-level middleware type together with the arguments every

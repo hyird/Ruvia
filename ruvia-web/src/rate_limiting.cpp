@@ -422,13 +422,42 @@ void set_unsigned_header(http_response& response, std::string_view name, std::ui
 
 }  // namespace
 
-http_error_info rate_limit_rejection_error() noexcept {
-    return http_error_info({.status_ = ruvia::http_status::too_many_requests, .code_ = rate_limit_error_code.view(), .message_ = "rate limit exceeded"});
+rate_limit_rule make_rate_limit_rule(const rate_limit_options& options) {
+    if (options.rps_ > 0 && options.max_requests_ > 0) {
+        throw std::invalid_argument("rate_limit requires either rps_ or max_requests_, not both");
+    }
+    rate_limit_rule rule{};
+    if (options.rps_ > 0) {
+        if (options.window_.value().count() <= 0 || options.window_ != timeout_duration(std::chrono::seconds(1))) {
+            throw std::invalid_argument("rate_limit with rps_ requires a 1s window");
+        }
+        rule.max_requests_ = options.rps_;
+        rule.window_ = std::chrono::seconds(1);
+    } else {
+        rule.max_requests_ = options.max_requests_;
+        rule.window_ = ceil_milliseconds(options.window_.value());
+    }
+    rule.overflow_policy_ = options.overflow_policy_;
+    return validate_route_rate_limit_rule(rule);
 }
 
-void enforce_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) {
-    if (const auto rejection = decide_route_rate_limit(context_value, declaration, rule)) {
-        throw rate_limit_rejected(*rejection);
+rate_limit_rule validate_route_rate_limit_rule(const rate_limit_rule& rule) {
+    validate_rate_limit_config({.rule_ = rule, .capacity_per_worker_ = default_rate_limit_capacity_per_worker});
+    return rule;
+}
+
+http_error_view rate_limit_rejection_error() noexcept {
+    return http_error_view{.status_ = ruvia::http_status::too_many_requests, .code_ = rate_limit_error_code.view(), .message_ = "rate limit exceeded"};
+}
+
+std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) noexcept {
+    return decide_route_rate_limit(context_value, declaration, rule);
+}
+
+task<void> respond_rate_limit_rejected(context& context_value, rate_limit_decision decision) {
+    const bool handler_succeeded = co_await context_access::respond_error_outcome(context_value, rate_limit_rejection_error());
+    if (handler_succeeded && context_access::has_response(context_value)) {
+        apply_rate_limit_headers(context_access::response(context_value), decision);
     }
 }
 
@@ -440,9 +469,10 @@ std::string_view format_rate_limit_address_key(const ip_address& address, std::s
     return detail::rate_limit_key_for(address, buffer);
 }
 
-std::string_view format_rate_limit_address_key(std::string_view address, std::span<char, rate_limit_key_buffer_bytes> buffer) noexcept {
-    const auto parsed = ip_address::try_parse(address);
-    return parsed ? detail::rate_limit_key_for(*parsed, buffer) : address;
+std::string_view format_rate_limit_address_key(borrowed_text address, std::span<char, rate_limit_key_buffer_bytes> buffer) noexcept {
+    const auto text = address.view();
+    const auto parsed = ip_address::try_parse(text);
+    return parsed ? detail::rate_limit_key_for(*parsed, buffer) : text;
 }
 
 namespace {
@@ -509,26 +539,30 @@ std::size_t sliding_window_rate_limiter::capacity() const noexcept {
     return impl_ != nullptr ? impl_->limiter_.capacity() : 0;
 }
 
-rate_limit_decision sliding_window_rate_limiter::decide(std::string_view key, std::chrono::steady_clock::time_point now) noexcept {
+rate_limit_decision sliding_window_rate_limiter::decide(std::string_view key, std::chrono::steady_clock::time_point now) {
     if (impl_ == nullptr) {
-        return rate_limit_decision{};
+        throw std::logic_error("sliding_window_rate_limiter has been moved from");
+    }
+    if (!impl_->limiter_.has_default_rule()) {
+        throw std::logic_error("sliding_window_rate_limiter has no default rule configured");
     }
     return impl_->limiter_.decide_default(key, now);
 }
 
-rate_limit_decision sliding_window_rate_limiter::decide(const ip_address& address, std::chrono::steady_clock::time_point now) noexcept {
+rate_limit_decision sliding_window_rate_limiter::decide(const ip_address& address, std::chrono::steady_clock::time_point now) {
     char key_buffer[rate_limit_key_buffer_bytes];
     return decide(detail::rate_limit_key_for(address, key_buffer), now);
 }
 
-rate_limit_decision sliding_window_rate_limiter::decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope, std::chrono::steady_clock::time_point now) noexcept {
-    if (impl_ == nullptr || rule.max_requests_ == 0 || rule.window_.count() <= 0) {
-        return rate_limit_decision{};
+rate_limit_decision sliding_window_rate_limiter::decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope, std::chrono::steady_clock::time_point now) {
+    if (impl_ == nullptr) {
+        throw std::logic_error("sliding_window_rate_limiter has been moved from");
     }
+    (void)detail::validate_route_rate_limit_rule(rule);
     return impl_->limiter_.decide_rule({.route_ = scope, .rule_ = scope == 0 ? 2U : 1U}, key, rule, now);
 }
 
-rate_limit_decision sliding_window_rate_limiter::decide(const ip_address& address, const rate_limit_rule& rule, std::uintptr_t scope, std::chrono::steady_clock::time_point now) noexcept {
+rate_limit_decision sliding_window_rate_limiter::decide(const ip_address& address, const rate_limit_rule& rule, std::uintptr_t scope, std::chrono::steady_clock::time_point now) {
     char key_buffer[rate_limit_key_buffer_bytes];
     return decide(detail::rate_limit_key_for(address, key_buffer), rule, scope, now);
 }

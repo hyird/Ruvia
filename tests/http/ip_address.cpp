@@ -156,8 +156,8 @@ TEST(RuviaHttp, ip_cidr_preserves_family_prefix_and_inclusive_endpoints) {
         SCOPED_TRACE(entry.text_);
         const auto cidr = ruvia::ip_cidr::try_parse(entry.text_);
         ASSERT_TRUE(cidr);
-        EXPECT_EQ(cidr->prefix_bits(), entry.bits_);
-        EXPECT_EQ(cidr->network(), ruvia::ip_address::try_parse(entry.first_));
+        EXPECT_EQ(cidr->prefix_length(), entry.bits_);
+        EXPECT_EQ(cidr->network_address(), ruvia::ip_address::try_parse(entry.first_));
         EXPECT_EQ(cidr->first_address(), ruvia::ip_address::try_parse(entry.first_));
         EXPECT_EQ(cidr->last_address(), ruvia::ip_address::try_parse(entry.last_));
         EXPECT_TRUE(cidr->contains(cidr->first_address()));
@@ -200,6 +200,22 @@ TEST(RuviaHttp, ip_prefix_parses_masks_detects_host_bits_and_matches_same_family
     EXPECT_EQ(v4_masked.prefix_length(), 24U);
     EXPECT_FALSE(v4_masked.has_host_bits());
     EXPECT_EQ(v4_masked.to_string(), "192.0.2.0/24");
+    EXPECT_EQ(v4->network_address(), ruvia::ip_address("192.0.2.0"));
+    EXPECT_EQ(v4->first_address(), ruvia::ip_address("192.0.2.0"));
+    EXPECT_EQ(v4->last_address(), ruvia::ip_address("192.0.2.255"));
+
+    std::array<char, ruvia::ip_prefix::max_text_size> prefix_buf{};
+    const auto formatted_prefix = v4->format_to(prefix_buf);
+    EXPECT_EQ(formatted_prefix, "192.0.2.5/24");
+    EXPECT_EQ(formatted_prefix.data(), prefix_buf.data());
+
+    const ruvia::ip_cidr cidr_v4("192.0.2.0/24");
+    std::array<char, ruvia::ip_cidr::max_text_size> cidr_buf{};
+    const auto formatted_cidr = cidr_v4.format_to(cidr_buf);
+    EXPECT_EQ(formatted_cidr, "192.0.2.0/24");
+    EXPECT_EQ(formatted_cidr.data(), cidr_buf.data());
+    EXPECT_EQ(cidr_v4.to_string(), "192.0.2.0/24");
+    EXPECT_EQ(ruvia::ip_cidr("2001:db8::/64").to_string(), "2001:db8::/64");
 
     // Containment ignores nonzero host bits in the prefix and enforces same-family matching.
     EXPECT_TRUE(v4->contains(ruvia::ip_address("192.0.2.0")));
@@ -246,3 +262,38 @@ TEST(RuviaHttp, ip_prefix_parses_masks_detects_host_bits_and_matches_same_family
         EXPECT_FALSE(ruvia::ip_prefix::try_parse(invalid));
     }
 }
+
+namespace {
+
+template <typename value_type>
+concept can_construct_ip_prefix_from_length = std::is_constructible_v<ruvia::ip_prefix, const ruvia::ip_address&, value_type>;
+
+template <typename value_type>
+concept can_try_from_ip_prefix_length = requires(const ruvia::ip_address& address, value_type value) {
+    ruvia::ip_prefix::try_from_value(address, value);
+};
+
+static_assert(can_construct_ip_prefix_from_length<std::uint8_t>);
+static_assert(can_construct_ip_prefix_from_length<int>);
+static_assert(can_construct_ip_prefix_from_length<std::size_t>);
+static_assert(can_try_from_ip_prefix_length<std::uint8_t>);
+static_assert(can_try_from_ip_prefix_length<int>);
+static_assert(can_try_from_ip_prefix_length<std::size_t>);
+static_assert(!can_construct_ip_prefix_from_length<bool>);
+static_assert(!can_try_from_ip_prefix_length<bool>);
+static_assert(!can_construct_ip_prefix_from_length<char>);
+static_assert(!can_try_from_ip_prefix_length<char>);
+static_assert(!can_construct_ip_prefix_from_length<wchar_t>);
+static_assert(!can_try_from_ip_prefix_length<wchar_t>);
+static_assert(!can_construct_ip_prefix_from_length<char8_t>);
+static_assert(!can_try_from_ip_prefix_length<char8_t>);
+static_assert(!can_construct_ip_prefix_from_length<char16_t>);
+static_assert(!can_try_from_ip_prefix_length<char16_t>);
+static_assert(!can_construct_ip_prefix_from_length<char32_t>);
+static_assert(!can_try_from_ip_prefix_length<char32_t>);
+static_assert(!can_construct_ip_prefix_from_length<float>);
+static_assert(!can_try_from_ip_prefix_length<float>);
+static_assert(!can_construct_ip_prefix_from_length<double>);
+static_assert(!can_try_from_ip_prefix_length<double>);
+
+}  // namespace

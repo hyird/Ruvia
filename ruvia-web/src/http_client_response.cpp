@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -19,6 +20,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <tl/expected.hpp>
 
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
@@ -218,9 +221,11 @@ http_client_response_state::http_client_response_state(http_client_response_memo
     trailers_reservation_(&memory_domain),
     informational_reservation_(&memory_domain),
     datagram_reservation_(&memory_domain),
-    memory_domain_(memory_domain) {
-    body_operation_scope_.bind_worker(memory_domain.worker());
-}
+    push_response_(memory_domain.worker()),
+    body_operation_scope_(memory_domain.worker()),
+    memory_domain_(memory_domain) {}
+
+http_client_response_state::~http_client_response_state() = default;
 
 void http_client_response_state::require_owner_worker(const char* message) const {
     if (!memory_domain_.worker().is_current()) {
@@ -302,6 +307,17 @@ http_client_result_budget_lease::http_client_result_budget_lease(http_client_res
     domain_(std::move(other.domain_)),
     bytes_(std::exchange(other.bytes_, 0)) {}
 
+http_client_result_budget_lease& http_client_result_budget_lease::operator=(http_client_result_budget_lease&& other) noexcept {
+    if (this != &other) {
+        if (domain_) {
+            domain_->release(bytes_);
+        }
+        domain_ = std::move(other.domain_);
+        bytes_ = std::exchange(other.bytes_, 0);
+    }
+    return *this;
+}
+
 http_client_result_budget_lease::~http_client_result_budget_lease() {
     if (domain_ != nullptr) {
         domain_->release(bytes_);
@@ -315,90 +331,287 @@ std::optional<http_client_result_budget_lease> http_client_result_budget_lease::
     return http_client_result_budget_lease(domain, bytes_value);
 }
 
-namespace {
+// http_io_buffer reports its exact next allocation. The old capacity stays
+// charged until reallocation has copied it, even when both buffers belong to
+// the same stage. No reservation is released by merely consuming input.
+class http_client_decode_buffer final {
+public:
+    explicit http_client_decode_buffer(http_client_response_memory_domain& domain) noexcept :
+        reservation_(&domain) {}
 
-// An encoded body must be collected to FIN before any bytes can be returned
-// to the consumer.
+    void append(std::string_view bytes) {
+        const auto old = buffer_.capacity();
+        const auto next = buffer_.capacity_after_write(bytes.size());
+        if (next == old) {
+            buffer_.append(bytes);
+            return;
+        }
+        reservation_.resize_to(saturating_add(old, next));
+        try {
+            buffer_.append(bytes);
+        } catch (...) {
+            reservation_.shrink_to(old);
+            throw;
+        }
+        reservation_.shrink_to(next);
+    }
+
+    void clear(std::size_t retain) noexcept {
+        buffer_.clear_retaining_small(retain);
+        reservation_.shrink_to(buffer_.capacity());
+    }
+
+    void consume(std::size_t bytes) noexcept {
+        buffer_.consume(bytes);
+    }
+
+    [[nodiscard]] std::string_view view() const noexcept {
+        return buffer_.view();
+    }
+
+private:
+    http_client_in_flight_reservation reservation_;
+    http_io_buffer buffer_;
+};
+
+class http_client_content_decoder final {
+public:
+    http_client_content_decoder(http_client_response_memory_domain& domain, std::span<const http_content_coding> codings, std::size_t max_decoded_bytes, std::size_t max_decompression_ratio) :
+        output_(domain),
+        max_decoded_bytes_(max_decoded_bytes),
+        max_decompression_ratio_(max_decompression_ratio) {
+        const http_content_decode_options options{.max_decoded_bytes_ = max_decoded_bytes_};
+        for (auto it = codings.rbegin(); it != codings.rend(); ++it) {
+            if (*it == http_content_coding::identity) {
+                continue;
+            }
+            stages_.emplace_back(domain, *it, options);
+        }
+    }
+
+    [[nodiscard]] bool finished() const noexcept {
+        return finished_ || stages_.empty();
+    }
+
+    [[nodiscard]] bool has_pending_work() const noexcept {
+        if (finished()) {
+            return false;
+        }
+        for (const auto& stage : stages_) {
+            if (stage.may_have_buffered_output_ || !stage.input_.view().empty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::string_view output() const noexcept {
+        return output_.view();
+    }
+
+    void clear_output(std::size_t retain) noexcept {
+        output_.clear(retain);
+    }
+
+    void discard_stages() noexcept {
+        stages_.clear();
+        finished_ = true;
+    }
+
+    void pump(std::string_view wire_input, bool wire_eof, std::size_t target_output_size, std::size_t& consumed_wire_bytes) {
+        consumed_wire_bytes = 0;
+        if (finished()) {
+            return;
+        }
+        if (!wire_input.empty()) {
+            any_wire_input_ = true;
+        }
+        constexpr std::size_t stage_buffer_cap_bytes = std::size_t{16} * 1024;
+        std::array<char, stage_buffer_cap_bytes> scratch;
+        while (output().size() < target_output_size && !finished_) {
+            bool made_progress = false;
+            for (std::size_t idx = stages_.size(); idx > 0; --idx) {
+                const std::size_t stage_index = idx - 1;
+                auto& stage = stages_[stage_index];
+                if (stage.finished_) {
+                    continue;
+                }
+                if (stage_index + 1 < stages_.size()) {
+                    const auto& next_stage = stages_[stage_index + 1];
+                    if (next_stage.input_.view().size() >= stage_buffer_cap_bytes) {
+                        continue;
+                    }
+                }
+                const bool is_first = stage_index == 0;
+                const bool is_last = stage_index + 1 == stages_.size();
+                const std::string_view src = is_first ? wire_input.substr(consumed_wire_bytes) : stage.input_.view();
+                const bool upstream_eof = is_first ? wire_eof : stages_[stage_index - 1].finished_;
+                if (src.empty() && !stage.may_have_buffered_output_) {
+                    if (!upstream_eof) {
+                        continue;
+                    }
+                    if (any_wire_input_ && !stage.saw_input_) {
+                        throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
+                    }
+                    const auto end = stage.decoder_.finish_input();
+                    if (const auto* failure = end.get_if<http_content_decode_failure>()) {
+                        throw_decode_failure(failure->error());
+                    }
+                    stage.finished_ = true;
+                    made_progress = true;
+                    if (is_last) {
+                        finished_ = true;
+                        break;
+                    }
+                    continue;
+                }
+                const auto room = is_last ? target_output_size - output().size() : stage_buffer_cap_bytes - stages_[stage_index + 1].input_.view().size();
+                const auto step = stage.decoder_.decode(src, std::span(scratch).first((std::min)(room, scratch.size())));
+                const std::size_t used = step.consumed_bytes();
+                if (used != 0) {
+                    stage.saw_input_ = true;
+                    if (is_first) {
+                        consumed_wire_bytes += used;
+                        total_wire_bytes_ += used;
+                    } else {
+                        stage.input_.consume(used);
+                        if (stage.input_.view().empty()) {
+                            stage.input_.clear(stage_buffer_cap_bytes);
+                        }
+                    }
+                }
+                if (const auto* decoded_chunk = step.get_if<decode_output>()) {
+                    made_progress = true;
+                    stage.may_have_buffered_output_ = true;
+                    const std::string_view chunk = decoded_chunk->text();
+                    stage.total_output_bytes_ += chunk.size();
+                    validate_decompression_bounds(stage.total_output_bytes_);
+                    if (is_last) {
+                        output_.append(chunk);
+                    } else {
+                        auto& next_stage = stages_[stage_index + 1];
+                        next_stage.input_.append(chunk);
+                        next_stage.saw_input_ = true;
+                    }
+                    if (output().size() >= target_output_size) {
+                        break;
+                    }
+                } else if (const auto* failure = step.get_if<http_content_decode_failure>()) {
+                    throw_decode_failure(failure->error());
+                } else if (step.holds<decode_complete>()) {
+                    made_progress = true;
+                    stage.may_have_buffered_output_ = false;
+                    // A coding can end before its framed input (or the previous
+                    // stage) does. Never hand that unvalidated suffix onward.
+                    if (used != src.size()) {
+                        throw_decode_failure(http_content_decode_error::invalid_content);
+                    }
+                } else {
+                    stage.may_have_buffered_output_ = false;
+                    if (used != 0 || upstream_eof) {
+                        made_progress = true;
+                    }
+                }
+            }
+            if (!made_progress) {
+                break;
+            }
+        }
+        if (finished_) {
+            stages_.clear();
+        }
+    }
+
+private:
+    struct stage_state final {
+        stage_state(http_client_response_memory_domain& domain, http_content_coding coding, http_content_decode_options options) :
+            decoder_(coding, options),
+            input_(domain) {}
+
+        http_content_decoder decoder_;
+        http_client_decode_buffer input_;
+        std::size_t total_output_bytes_{0};
+        bool saw_input_{false};
+        bool may_have_buffered_output_{false};
+        bool finished_{false};
+    };
+
+    [[noreturn]] static void throw_decode_failure(http_content_decode_error error) {
+        if (error == http_content_decode_error::decoded_size_exceeded) {
+            throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
+        }
+        throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
+    }
+
+    void validate_decompression_bounds(std::size_t decoded_bytes) const {
+        if (decoded_bytes > max_decoded_bytes_) {
+            throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
+        }
+        constexpr std::size_t ratio_grace_bytes = std::size_t{1} << 20;
+        if (decoded_bytes <= ratio_grace_bytes || max_decompression_ratio_ == 0) {
+            return;
+        }
+        const std::size_t denominator = (std::max<std::size_t>)(1, total_wire_bytes_);
+        const std::size_t max_allowed = denominator <= (std::numeric_limits<std::size_t>::max)() / max_decompression_ratio_ ? denominator * max_decompression_ratio_ : (std::numeric_limits<std::size_t>::max)();
+        if (decoded_bytes > max_allowed) {
+            throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response decompression ratio exceeds configured limit");
+        }
+    }
+
+    http_client_decode_buffer output_;
+    std::size_t max_decoded_bytes_{std::size_t{64} * 1024 * 1024};
+    std::size_t max_decompression_ratio_{100};
+    std::size_t total_wire_bytes_{0};
+    std::deque<stage_state> stages_;
+    bool any_wire_input_{false};
+    bool finished_{false};
+};
+
+// Configures incremental Content-Encoding decoding at head arrival so
+// responses still deliver headers first without pre-buffering to EOF.
 void configure_http_client_response_decoding(http_client_response_state& state_value, const http_response_body_plan& plan) {
-    state_value.body_decode_required_ = false;
+    state_value.body_decoded_ = false;
     state_value.body_decode_blocks_forwarding_ = false;
-    state_value.content_coding_.reset();
+    state_value.content_decoder_.reset();
     // A 206 body (single range or multipart/byteranges) holds slices of the
     // encoded representation that cannot be decoded alone (RFC 9110 §14,
     // §15.3.7); it is exposed as received, with Content-Encoding kept.
     if (!state_value.decode_content_ || plan.body_suppressed() || plan.response_status() == http_status::partial_content) {
         return;
     }
-    // Parsed once with the final head; decoding reuses this result at FIN.
-    auto& parsed_coding = state_value.content_coding_.emplace(parse_http_content_coding_headers(state_value.headers_));
+    const auto parsed_coding = parse_http_content_coding_headers(state_value.headers_);
     // Content codings are an open registry (RFC 9110 §8.4.1, §16.6.1), and a
     // request without Accept-Encoding accepts every coding (§12.5.3). A
-    // syntactically valid stack this client cannot fully decode is therefore
-    // exposed as received, with Content-Encoding kept, like a 206 body.
+    // syntactically valid stack with an unsupported token (not over-deep) is
+    // exposed as received, with Content-Encoding kept.
     const auto* unsupported = parsed_coding.unsupported();
     if (unsupported != nullptr && !unsupported->depth_exceeded()) {
-        state_value.content_coding_.reset();
         return;
     }
-    // The parser omits identity from the returned decoding stack.
-    const bool transforms_body = !parsed_coding.codings().empty();
-    state_value.body_decode_required_ = transforms_body || unsupported != nullptr || parsed_coding.invalid() != nullptr;
-    // Decode for an endpoint consumer as configured, but remember the wire
-    // directive even if application code takes the headers before forwarding.
-    state_value.body_decode_blocks_forwarding_ = transforms_body && has_http_cache_no_transform(std::span<const http_header>(state_value.headers_));
-    if (!state_value.body_decode_required_) {
-        state_value.content_coding_.reset();
-    }
-}
-
-// Uses the parser-computed body plan and keeps decoded output bounded by the
-// response's configured byte limit.
-void decode_http_client_response_body(http_client_response_state& state_value, bool content_semantics_present, std::size_t max_decoded_bytes) {
-    if (!content_semantics_present || !state_value.body_decode_required_) {
-        return;
-    }
-    try {
-        const auto& parsed_coding = *state_value.content_coding_;
-        if (parsed_coding.invalid() != nullptr || parsed_coding.unsupported() != nullptr) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
-        }
-        // await_head withholds the response until decoding finishes. With no
-        // consumer yet, the transport has stored all encoded bytes in pending_.
-        const auto decoded_limit = (std::min)(max_decoded_bytes, state_value.buffered_limit_);
-        auto decoded = decode_http_content(parsed_coding.codings(), state_value.pending_, {.max_decoded_bytes_ = decoded_limit});
-        if (decoded) {
-            std::string{}.swap(state_value.pending_);
-            state_value.body_reservation_.clear();
-            state_value.body_reservation_.resize_to(http_client_response_state::string_heap_bytes(*decoded));
-            state_value.buffered_.swap(*decoded);
-            state_value.body_decode_required_ = false;
-            state_value.body_decoded_ = true;
-            state_value.content_coding_.reset();
-            std::erase_if(state_value.headers_, [](const http_header& field) noexcept {
-                return http_ascii_equals_ignore_case(field.name(), "Content-Encoding") || http_ascii_equals_ignore_case(field.name(), "Content-Length");
-            });
-            state_value.headers_reservation_.shrink_to(http_client_response_state::headers_heap_bytes(state_value.headers_, state_value.headers_.capacity()));
-            state_value.notify_producer_space();
-            return;
-        }
-        if (decoded.error() == http_content_decode_error::decoded_size_exceeded) {
-            throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
-        }
+    if (parsed_coding.invalid() != nullptr || unsupported != nullptr) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
-    } catch (...) {
-        // Encoded bytes were never exposed: the head selected collection before
-        // waking any consumer. Release that retained input on every decode error.
-        state_value.content_coding_.reset();
-        state_value.discard_response_body();
-        throw;
     }
+    if (parsed_coding.codings().empty()) {
+        return;
+    }
+    state_value.body_decode_blocks_forwarding_ = has_http_cache_no_transform(state_value.headers_);
+    state_value.body_decoded_ = true;
+    state_value.content_decoder_ = std::make_unique<http_client_content_decoder>(
+        state_value.memory_domain(),
+        parsed_coding.codings(),
+        state_value.max_decompressed_response_bytes_,
+        state_value.max_decompression_ratio_);
+    if (state_value.content_decoder_->finished()) {
+        state_value.content_decoder_.reset();
+    }
+    state_value.headers_.erase_if([](http_header_view field) noexcept {
+        return http_ascii_equals_ignore_case(field.name(), "Content-Encoding") || http_ascii_equals_ignore_case(field.name(), "Content-Length");
+    });
 }
 
 [[noreturn]] void throw_body_decoding_timeout() {
     throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP response body decoding timed out");
 }
-
-}  // namespace
 
 void retain_http_client_binary_response_head(http_client_response_state& state_value, http_client_response_head&& head) {
     state_value.content_length_ = head.content_length();
@@ -447,7 +660,7 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
 #endif
     auto* const tunnel = state_value.tunnel_ ? &*state_value.tunnel_ : nullptr;
     if (tunnel != nullptr) {
-        if (head.opens_tunnel_ && tunnel->udp_ && validate_http_connect_udp_response(state_value.protocol_version_, status, state_value.headers_) != http_connect_udp_status::valid) {
+        if (head.opens_tunnel_ && tunnel->udp_ && !validate_http_connect_udp_response(state_value.protocol_version_, status, state_value.headers_).has_value()) {
             throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid CONNECT-UDP response head");
         }
         tunnel->accepted_ = head.opens_tunnel_;
@@ -464,12 +677,8 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
     }
 }
 
-void finish_http_client_response_body(http_client_response_state& state_value, const operation_deadline& timeout, bool content_semantics_present, std::size_t max_decoded_bytes) {
-    if (timeout.expired()) {
-        throw_body_decoding_timeout();
-    }
-    decode_http_client_response_body(state_value, content_semantics_present, max_decoded_bytes);
-    if (timeout.expired()) {
+void finish_http_client_response_body(http_client_response_state& state_value, const operation_deadline& timeout, bool /*content_semantics_present*/, std::size_t /*max_decoded_bytes*/) {
+    if (state_value.content_decoder_ != nullptr && timeout.expired()) {
         throw_body_decoding_timeout();
     }
 }
@@ -479,44 +688,53 @@ void finish_http_client_response_body(http_client_response_state& state_value, c
 namespace ruvia {
 
 http_client_response_bytes::http_client_response_bytes(std::span<const char> buffered, std::span<const char> pending, detail::http_client_result_budget_lease&& lease_value) :
-    data_(std::make_unique_for_overwrite<char[]>(lease_value.size())),
-    size_(lease_value.size()) {
+    lease_(std::move(lease_value)),
+    data_(std::make_unique_for_overwrite<char[]>(lease_.size())) {
     if (!buffered.empty()) {
         std::memcpy(data_.get(), buffered.data(), buffered.size());
     }
     if (!pending.empty()) {
         std::memcpy(data_.get() + buffered.size(), pending.data(), pending.size());
     }
-    budget_domain_ = std::move(lease_value).take_domain();
 }
 
-http_client_response_bytes::http_client_response_bytes(http_client_response_bytes&& other) noexcept :
-    budget_domain_(std::move(other.budget_domain_)),
-    data_(std::move(other.data_)),
-    size_(std::exchange(other.size_, 0)) {}
+http_client_response_bytes::http_client_response_bytes(http_client_response_bytes&&) noexcept = default;
 
 http_client_response_bytes& http_client_response_bytes::operator=(http_client_response_bytes&& other) noexcept {
     if (this != &other) {
-        release();
-        budget_domain_ = std::move(other.budget_domain_);
         data_ = std::move(other.data_);
-        size_ = std::exchange(other.size_, 0);
+        lease_ = std::move(other.lease_);
     }
     return *this;
 }
 
-http_client_response_bytes::~http_client_response_bytes() {
-    release();
+http_client_response_bytes::~http_client_response_bytes() = default;
+
+std::vector<std::byte> http_client_response_bytes::take_bytes() && {
+    const auto count = size();
+    if (count == 0) {
+        data_.reset();
+        lease_ = {};
+        return {};
+    }
+    const auto view = bytes();
+    std::vector<std::byte> owned(view.begin(), view.end());
+    data_.reset();
+    lease_ = {};
+    return owned;
 }
 
-void http_client_response_bytes::release() noexcept {
-    // Free the owned byte buffer before making its reservation available to another result.
-    data_.reset();
-    if (budget_domain_ != nullptr) {
-        budget_domain_->release(size_);
-        budget_domain_.reset();
+std::string http_client_response_bytes::take_text() && {
+    const auto count = size();
+    if (count == 0) {
+        data_.reset();
+        lease_ = {};
+        return {};
     }
-    size_ = 0;
+    std::string owned(data_.get(), count);
+    data_.reset();
+    lease_ = {};
+    return owned;
 }
 
 const std::error_category& http_client_category() noexcept {
@@ -557,6 +775,8 @@ const std::error_category& http_client_category() noexcept {
                     return "WebSocket message too large";
                 case http_client_errc::websocket_eof_before_close:
                     return "WebSocket EOF before Close";
+                case http_client_errc::invalid_json:
+                    return "HTTP response JSON payload is invalid";
             }
             return "unknown HTTP client error";
         }
@@ -585,7 +805,7 @@ detail::http_client_response_state& require_response_state(detail::http_client_r
 
 detail::http_client_response_state& require_response_body_state(detail::http_client_response_state* state_value) {
     auto& state = require_response_state(state_value);
-    check_response_operation_affinity(&state);
+    state.require_owner_worker("HTTP response requires its owner worker");
     return state;
 }
 }  // namespace
@@ -672,34 +892,39 @@ std::optional<std::uint64_t> http_client_response::content_length() const {
 const http_client_connection_info& http_client_response::connection_info() const& {
     return require_response_state(state_).connection_info_;
 }
-void http_client_response::reprioritize(http_priority priority) & {
+tl::expected<void, http_client_failure> http_client_response::reprioritize(http_priority priority) & {
     auto& state_value = require_response_state(state_);
-    check_response_operation_affinity(&state_value);
+    state_value.require_owner_worker("HTTP response requires its owner worker");
     if (state_value.complete_) {
         // The peer already finished the stream; there is nothing left to schedule.
-        return;
+        return {};
     }
     if (state_value.abandoned_ || state_value.pool_ == nullptr) {
-        throw state_value.make_response_error(make_error_code(http_client_errc::closing), "response transport is retired");
+        return tl::unexpected(http_client_failure::from_error(state_value.make_response_error(make_error_code(http_client_errc::closing), "response transport is retired")));
     }
-    state_value.pool_->reprioritize(state_value, priority);
+    try {
+        state_value.pool_->reprioritize(state_value, priority);
+        return {};
+    } catch (const http_client_error& error) {
+        return tl::unexpected(http_client_failure::from_error(error));
+    }
 }
-std::span<const http_header> http_client_response::headers() const& {
+const http_field_block& http_client_response::headers() const& {
     return require_response_state(state_).headers_;
 }
-std::vector<http_header> http_client_response::take_headers() && {
+http_field_block http_client_response::take_headers() && {
     auto& state_value = require_response_state(state_);
-    check_response_operation_affinity(&state_value);
+    state_value.require_owner_worker("HTTP response requires its owner worker");
     auto extracted = std::exchange(state_value.headers_, {});
     state_value.headers_reservation_.clear();
     return extracted;
 }
-std::span<const http_header> http_client_response::trailers() const& {
+const http_field_block& http_client_response::trailers() const& {
     return require_response_state(state_).trailers_;
 }
-std::vector<http_header> http_client_response::take_trailers() && {
+http_field_block http_client_response::take_trailers() && {
     auto& state_value = require_response_state(state_);
-    check_response_operation_affinity(&state_value);
+    state_value.require_owner_worker("HTTP response requires its owner worker");
     auto extracted = std::exchange(state_value.trailers_, {});
     state_value.trailers_reservation_.clear();
     return extracted;
@@ -769,8 +994,11 @@ task<void> detail::http_client_response_state::dispatch_informational(const oper
         if (cancellation.token().stop_requested()) {
             throw http_client_error(std::make_error_code(std::errc::operation_canceled), "informational callback cancelled");
         }
-        // 每头字段独立拥有；外层 vector 的移动不改变字段 span 的地址。
-        co_await (*callback)(informational_[index].status(), informational_[index].headers(), cancellation.token());
+        // Later interim heads may relocate informational_ while the callback is
+        // suspended. Borrow from the coroutine frame until delivery completes.
+        auto fields = std::move(informational_[index].headers_);
+        co_await (*callback)(informational_[index].status(), fields, cancellation.token());
+        informational_[index].headers_ = std::move(fields);
         if (timeout.expired()) {
             throw http_client_error(std::make_error_code(std::errc::timed_out), "informational callback deadline expired");
         }
@@ -785,26 +1013,11 @@ task<void> detail::http_client_response_state::await_head(std::string_view head_
         throw_if_read_interrupted();
         co_await head_signal_.wait();
     }
-    if (!head_ready_ || informational_active() || informational_phase_ == informational_delivery_phase::failed || body_decode_required_) {
+    if (!head_ready_ || informational_active() || informational_phase_ == informational_delivery_phase::failed) {
         rethrow_response_failure();
     }
     if (pool_closed_) {
         throw http_client_error(make_error_code(http_client_errc::closing), head_message, std::nullopt, bound_connection_info());
-    }
-    if ((tunnel_ && tunnel_->accepted_) || !body_decode_required_) {
-        co_return;
-    }
-    if (pool_ != nullptr) {
-        pool_->release_response_data(*this);
-    }
-    notify_producer_space();
-    while (!complete_) {
-        throw_if_read_interrupted();
-        co_await body_signal_.wait();
-    }
-    rethrow_response_failure();
-    if (pool_closed_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client encoded response failed", std::nullopt, bound_connection_info());
     }
 }
 
@@ -875,6 +1088,10 @@ void detail::http_client_operation_interruption::abort_output(void* state) noexc
     }
 }
 
+std::string_view detail::http_client_response_state::buffered_body() const noexcept {
+    return content_decoder_ ? content_decoder_->output() : std::string_view(buffered_);
+}
+
 void detail::http_client_response_state::discard_response_body() noexcept {
     {
         std::string empty_buffered;
@@ -884,228 +1101,400 @@ void detail::http_client_response_state::discard_response_body() noexcept {
     }
     body_reservation_.clear();
     offset_ = 0;
+    pending_offset_ = 0;
+    content_decoder_.reset();
     notify_producer_space();
 }
 
 void detail::http_client_response_state::discard_failed_encoded_response() noexcept {
-    if (!complete_ && body_decode_required_) {
-        // Encoded bytes are withheld until the complete representation decodes.
-        content_coding_.reset();
-        discard_response_body();
+    if (!complete_ && content_decoder_ != nullptr) {
+        // A producer-side failure is not a consumer read. Keep the allocation
+        // backing the last delivered slice until the next read (or destruction).
+        std::string{}.swap(pending_);
+        pending_offset_ = 0;
+        content_decoder_->discard_stages();
+        shrink_body_in_flight();
+        notify_producer_space();
     }
 }
 
+bool detail::http_client_response_state::has_pending_decoder_work() const noexcept {
+    return content_decoder_ != nullptr && content_decoder_->has_pending_work();
+}
+
+bool detail::http_client_response_state::finish_decoder_at_eof() {
+    if (content_decoder_ == nullptr || content_decoder_->finished() || failure_ || pool_closed_) {
+        return true;
+    }
+    try {
+        std::size_t consumed_wire = 0;
+        content_decoder_->pump({}, true, saturating_add(offset_, response_body_read_chunk_bytes), consumed_wire);
+    } catch (...) {
+        failure_ = std::current_exception();
+        // complete() is observational: it must not invalidate a delivered view.
+        content_decoder_->discard_stages();
+        if (pool_ != nullptr && !complete_ && !abandoned_) {
+            pool_->abandon_response(*this, true);
+        }
+        return true;
+    }
+    return offset_ == buffered_body().size() && content_decoder_->finished();
+}
+
 void detail::http_client_response_state::release_consumed_body_prefix() {
-    if (offset_ > buffered_.size()) {
+    const auto size = buffered_body().size();
+    if (offset_ > size) {
         std::terminate();
     }
     // A partly consumed buffer keeps its prefix behind the cursor: compacting
     // it on every chunk would move the unread tail once per read. Producers
     // only append to pending_, so the retained prefix never limits them.
-    if (offset_ == 0 || offset_ != buffered_.size()) {
+    if (offset_ == 0 || offset_ != size) {
         return;
     }
-    http_clear_string_retaining_small(buffered_, response_body_read_chunk_bytes);
-    shrink_body_in_flight();
-    offset_ = 0;
-    if (pending_.empty() && buffered_.capacity() > pending_.capacity()) {
-        pending_.swap(buffered_);
+    if (content_decoder_) {
+        content_decoder_->clear_output(response_body_read_chunk_bytes);
+    } else {
+        http_clear_string_retaining_small(buffered_, response_body_read_chunk_bytes);
+        shrink_body_in_flight();
+        if (pending_.empty() && pending_offset_ == 0 && buffered_.capacity() > pending_.capacity()) {
+            pending_.swap(buffered_);
+        }
     }
-    notify_producer_space();
+    offset_ = 0;
+    if (content_decoder_ == nullptr || (pending_offset_ == pending_.size() && !content_decoder_->has_pending_work())) {
+        notify_producer_space();
+    }
 }
 
 void detail::http_client_response_state::promote_pending_body() {
     auto& state_value = *this;
-    if (state_value.offset_ != state_value.buffered_.size() || state_value.pending_.empty()) {
+    if (state_value.offset_ != state_value.buffered_body().size()) {
         return;
     }
-    if (state_value.pool_ != nullptr) {
-        state_value.pool_->release_response_data(state_value);
+    state_value.release_consumed_body_prefix();
+    if (state_value.content_decoder_ == nullptr) {
+        state_value.compact_pending_body();
+        if (state_value.pending_.empty()) {
+            return;
+        }
+        if (state_value.pool_ != nullptr) {
+            state_value.pool_->release_response_data(state_value);
+        }
+        http_clear_string_retaining_small(state_value.buffered_, response_body_read_chunk_bytes);
+        state_value.shrink_body_in_flight();
+        state_value.offset_ = 0;
+        state_value.buffered_.swap(state_value.pending_);
+        state_value.notify_producer_space();
+        return;
     }
-    http_clear_string_retaining_small(state_value.buffered_, response_body_read_chunk_bytes);
-    state_value.shrink_body_in_flight();
-    state_value.offset_ = 0;
-    state_value.buffered_.swap(state_value.pending_);
-    state_value.notify_producer_space();
+    if (state_value.content_decoder_->finished()) {
+        state_value.compact_pending_body();
+        return;
+    }
+    const bool wire_eof = state_value.receive_complete() && !state_value.failure_ && !state_value.pool_closed_;
+    const bool has_wire = state_value.pending_offset_ < state_value.pending_.size();
+    if (!has_wire && !state_value.content_decoder_->has_pending_work() && !wire_eof) {
+        return;
+    }
+    try {
+        std::size_t consumed_wire = 0;
+        const std::string_view wire_view = has_wire ? std::string_view(state_value.pending_).substr(state_value.pending_offset_) : std::string_view{};
+        state_value.content_decoder_->pump(wire_view, wire_eof, response_body_read_chunk_bytes, consumed_wire);
+        state_value.pending_offset_ += consumed_wire;
+        if (state_value.pending_offset_ >= state_value.pending_.size()) {
+            state_value.pending_offset_ = 0;
+            http_clear_string_retaining_small(state_value.pending_, response_body_read_chunk_bytes);
+        } else if (state_value.pending_offset_ >= response_body_read_chunk_bytes) {
+            state_value.compact_pending_body();
+        }
+        state_value.shrink_body_in_flight();
+    } catch (...) {
+        state_value.failure_ = std::current_exception();
+        state_value.discard_response_body();
+        if (state_value.pool_ != nullptr && !state_value.complete_ && !state_value.abandoned_) {
+            state_value.pool_->abandon_response(state_value, true);
+        }
+        state_value.rethrow_response_failure();
+    }
+    if (state_value.pending_offset_ == state_value.pending_.size() && !state_value.content_decoder_->has_pending_work()) {
+        if (state_value.pool_ != nullptr) {
+            state_value.pool_->release_response_data(state_value);
+        }
+        state_value.notify_producer_space();
+    }
 }
 
-bool http_client_response_body::complete() const {
-    if (state_ == nullptr) {
-        return true;
+void detail::http_client_response_state::promote_pending_for_collection(std::size_t limit) {
+    if (content_decoder_ == nullptr) {
+        compact_pending_body();
+        return;
     }
-    if (!state_->receive_complete() || state_->offset_ != state_->buffered_.size() || !state_->pending_.empty()) {
+    release_consumed_body_prefix();
+    if (content_decoder_->finished() || (content_decoder_->output().size() - offset_) > limit) {
+        return;
+    }
+    const bool wire_eof = receive_complete() && !failure_ && !pool_closed_;
+    const bool has_wire = pending_offset_ < pending_.size();
+    if (!has_wire && !content_decoder_->has_pending_work() && !wire_eof) {
+        return;
+    }
+    const std::size_t stop_at = limit == (std::numeric_limits<std::size_t>::max)() ? limit : saturating_add(saturating_add(limit, std::size_t{1}), offset_);
+    try {
+        std::size_t consumed_wire = 0;
+        const std::string_view wire_view = has_wire ? std::string_view(pending_).substr(pending_offset_) : std::string_view{};
+        content_decoder_->pump(wire_view, wire_eof, stop_at, consumed_wire);
+        pending_offset_ += consumed_wire;
+        if (pending_offset_ >= pending_.size()) {
+            pending_offset_ = 0;
+            http_clear_string_retaining_small(pending_, response_body_read_chunk_bytes);
+        } else if (pending_offset_ >= response_body_read_chunk_bytes) {
+            compact_pending_body();
+        }
+        shrink_body_in_flight();
+    } catch (...) {
+        failure_ = std::current_exception();
+        discard_response_body();
+        if (pool_ != nullptr && !complete_ && !abandoned_) {
+            pool_->abandon_response(*this, true);
+        }
+        rethrow_response_failure();
+    }
+    if (pending_offset_ == pending_.size() && !content_decoder_->has_pending_work()) {
+        if (pool_ != nullptr) {
+            pool_->release_response_data(*this);
+        }
+        notify_producer_space();
+    }
+}
+
+tl::expected<bool, http_client_failure> http_client_response_body::verify_complete() const {
+    auto& state_value = require_response_body_state(state_);
+    if (!state_value.receive_complete() || state_value.offset_ != state_value.buffered_body().size() || state_value.pending_offset_ != state_value.pending_.size() || state_value.has_pending_decoder_work()) {
         return false;
     }
-    state_->rethrow_response_failure();
-    if (state_->pool_closed_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP response body read failed", std::nullopt, state_->bound_connection_info());
+    if (!state_value.finish_decoder_at_eof()) {
+        return false;
     }
-    return true;
+    try {
+        state_value.rethrow_response_failure();
+        if (state_value.pool_closed_) {
+            return tl::unexpected(http_client_failure(make_error_code(http_client_errc::closing), "HTTP response body read failed", std::nullopt, state_value.bound_connection_info()));
+        }
+        return true;
+    } catch (const http_client_error& error) {
+        return tl::unexpected(http_client_failure::from_error(error));
+    }
 }
 
-task<std::optional<std::span<const std::byte>>> http_client_response_body::read(operation_options operation) & {
+task<tl::expected<std::optional<std::span<const std::byte>>, http_client_failure>> http_client_response_body::read(operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
     return state_value.body_operation_scope_.attach(state_value.consume_body<std::span<const std::byte>>(std::move(operation)));
 }
 
-task<std::optional<std::string_view>> http_client_response_body::read_text(operation_options operation) & {
+task<tl::expected<std::optional<std::string_view>, http_client_failure>> http_client_response_body::read_text(operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
     return state_value.body_operation_scope_.attach(state_value.consume_body<std::string_view>(std::move(operation)));
 }
 
 template <typename view>
-task<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>> detail::http_client_response_state::consume_body(operation_options operation, std::conditional_t<std::is_void_v<view>, http_client_response_output, std::nullptr_t>) {
+task<tl::expected<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>, http_client_failure>> detail::http_client_response_state::consume_body(operation_options operation, std::conditional_t<std::is_void_v<view>, http_client_response_output, std::nullptr_t>) {
     static_assert(!std::is_void_v<view>, "void consume_body is specialized in http_client_context_pipe.cpp");
     auto& state_value = *this;
-    auto activity = claim_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
-    const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
-    for (;;) {
-        // Reclaim a returned borrow only at the next consumption step.
-        state_value.release_consumed_body_prefix();
-        while (state_value.awaiting_body_delivery()) {
-            state_value.throw_if_read_interrupted();
-            co_await state_value.body_signal_.wait();
-        }
-        promote_pending_body();
-        if (state_value.offset_ == state_value.buffered_.size()) {
-            state_value.rethrow_response_failure();
-            if (state_value.pool_closed_) {
-                throw state_value.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body read failed");
+    auto activity = acquire_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
+    try {
+        const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
+        for (;;) {
+            // Reclaim a returned borrow only at the next consumption step.
+            state_value.release_consumed_body_prefix();
+            state_value.promote_pending_body();
+            while (state_value.awaiting_body_delivery()) {
+                state_value.throw_if_read_interrupted();
+                co_await state_value.body_signal_.wait();
+                state_value.promote_pending_body();
             }
-            state_value.discard_response_body();
-            co_return std::nullopt;
+            state_value.promote_pending_body();
+            const auto buffered = state_value.buffered_body();
+            if (state_value.offset_ == buffered.size()) {
+                state_value.rethrow_response_failure();
+                if (state_value.pool_closed_) {
+                    throw state_value.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body read failed");
+                }
+                state_value.discard_response_body();
+                co_return std::optional<view>{std::nullopt};
+            }
+            const auto available = buffered.size() - state_value.offset_;
+            const auto count = (std::min)(response_body_read_chunk_bytes, available);
+            const auto chunk = buffered.substr(state_value.offset_, count);
+            state_value.offset_ += count;
+            state_value.consumed_body_bytes_ = saturating_add(state_value.consumed_body_bytes_, static_cast<std::uint64_t>(count));
+            if constexpr (std::same_as<view, std::string_view>) {
+                co_return std::optional<std::string_view>{chunk};
+            } else {
+                co_return std::optional<std::span<const std::byte>>{std::as_bytes(std::span(chunk.data(), chunk.size()))};
+            }
         }
-        const auto available = state_value.buffered_.size() - state_value.offset_;
-        const auto count = (std::min)(response_body_read_chunk_bytes, available);
-        const auto chunk = std::string_view(state_value.buffered_).substr(state_value.offset_, count);
-        state_value.offset_ += count;
-        state_value.consumed_body_bytes_ = saturating_add(state_value.consumed_body_bytes_, static_cast<std::uint64_t>(count));
-        if constexpr (std::same_as<view, std::string_view>) {
-            co_return chunk;
-        } else {
-            co_return std::as_bytes(std::span(chunk.data(), chunk.size()));
-        }
+    } catch (const http_client_error& error) {
+        co_return tl::unexpected(http_client_failure::from_error(error));
     }
 }
 
-template task<std::optional<std::span<const std::byte>>> detail::http_client_response_state::consume_body<std::span<const std::byte>>(operation_options, std::nullptr_t);
-template task<std::optional<std::string_view>> detail::http_client_response_state::consume_body<std::string_view>(operation_options, std::nullptr_t);
+template task<tl::expected<std::optional<std::span<const std::byte>>, http_client_failure>> detail::http_client_response_state::consume_body<std::span<const std::byte>>(operation_options, std::nullptr_t);
+template task<tl::expected<std::optional<std::string_view>, http_client_failure>> detail::http_client_response_state::consume_body<std::string_view>(operation_options, std::nullptr_t);
 
-task<http_client_response_bytes> http_client_response::collect_body(std::size_t max_bytes, operation_options operation) & {
+task<tl::expected<http_client_response_bytes, http_client_failure>> http_client_response::bytes(std::size_t max_bytes, operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
     return state_value.body_operation_scope_.attach(state_value.collect_body<http_client_response_bytes>(max_bytes, std::move(operation)));
+}
+
+http_client_failure http_client_response::make_invalid_json_failure(std::string_view message, std::vector<validation_issue> issues) {
+    return http_client_failure(make_error_code(http_client_errc::invalid_json), message, std::nullopt, nullptr, true, 0, std::move(issues));
 }
 
 ::ruvia::operation_scope& http_client_response::body_scope() & {
     return require_response_body_state(state_).body_operation_scope_;
 }
 
-bool http_client_response::try_parse_ready_response_body(detail::http_client_response_state& state_value, std::size_t max_bytes, const operation_options& operation, function_ref<void(std::string_view)> parse) {
+tl::expected<bool, http_client_failure> http_client_response::try_parse_ready_response_body(detail::http_client_response_state& state_value, std::size_t max_bytes, const operation_options& operation, detail::http_client_json_parser parse) {
     const auto effective_limit = (std::min)(max_bytes, state_value.buffered_limit_);
     const operation_deadline deadline(operation.timeout_);
     if (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit) && !operation.stop_token_.stop_requested() && !deadline.expired()) {
         return false;
     }
-    auto activity = ruvia::claim_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
-    if (operation.stop_token_.stop_requested()) {
-        throw_interrupted(state_value, ruvia::operation_interrupt_cause::cancelled, "HTTP client read timed out", "HTTP client read cancelled");
+    auto activity = ruvia::acquire_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
+    try {
+        if (operation.stop_token_.stop_requested()) {
+            throw_interrupted(state_value, ruvia::operation_interrupt_cause::cancelled, "HTTP client read timed out", "HTTP client read cancelled");
+        }
+        if (deadline.expired()) {
+            throw_interrupted(state_value, ruvia::operation_interrupt_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
+        }
+        state_value.release_consumed_body_prefix();
+        state_value.promote_pending_for_collection(effective_limit);
+        if (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit)) {
+            return false;
+        }
+        state_value.finish_collection<void>(effective_limit, parse);
+        return true;
+    } catch (const http_client_error& error) {
+        return tl::unexpected(http_client_failure::from_error(error));
     }
-    if (deadline.expired()) {
-        throw_interrupted(state_value, ruvia::operation_interrupt_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
-    }
-    state_value.release_consumed_body_prefix();
-    state_value.finish_collection<void>(effective_limit, parse);
-    return true;
 }
 
-task<void> http_client_response::parse_response_body(detail::http_client_response_state& state, std::size_t max_bytes, operation_options operation, function_ref<void(std::string_view)> parse) {
+task<tl::expected<void, http_client_failure>> http_client_response::parse_response_body(detail::http_client_response_state& state, std::size_t max_bytes, operation_options operation, detail::http_client_json_parser parse) {
     return state.collect_body<void>(max_bytes, std::move(operation), parse);
 }
 
 template <typename result_type>
-result_type detail::http_client_response_state::finish_collection(std::size_t effective_limit, function_ref<void(std::string_view)> parse) {
+result_type detail::http_client_response_state::finish_collection(std::size_t effective_limit, http_client_json_parser parse) {
     auto& state_value = *this;
     state_value.rethrow_response_failure();
     if (state_value.pool_closed_) {
         throw state_value.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body read failed");
     }
-    const auto remaining = state_value.buffered_.size() - state_value.offset_;
+    state_value.promote_pending_for_collection(effective_limit);
+    const auto remaining = state_value.buffered_body().size() - state_value.offset_;
     if (state_value.exceeds_body_limit(effective_limit)) {
         throw state_value.make_response_error(make_error_code(http_client_errc::response_too_large), "HTTP response body exceeds its collection byte limit");
     }
-    const auto total_remaining = remaining + state_value.pending_.size();
+    const auto unread_pending = state_value.pending_.size() - state_value.pending_offset_;
+    const auto total_remaining = remaining + unread_pending;
     if (total_remaining == 0) {
         state_value.discard_response_body();
         if constexpr (std::is_void_v<result_type>) {
-            parse({});
+            parse({}, {});
             return;
         } else {
-            return http_client_response_bytes{};
+            return result_type{};
         }
     }
-    auto reservation = detail::http_client_result_budget_lease::try_acquire(state_value.memory_domain_.result_budget_domain_, total_remaining);
+    auto reservation = http_client_result_budget_lease::try_acquire(memory_domain_.result_budget_domain_, total_remaining);
     if (!reservation) {
-        throw state_value.make_response_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client retained result byte budget is exhausted");
+        throw make_response_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client retained result byte budget is exhausted");
     }
-    const auto consume = [&state_value, total_remaining]() noexcept {
-        state_value.consumed_body_bytes_ = saturating_add(state_value.consumed_body_bytes_, static_cast<std::uint64_t>(total_remaining));
-        state_value.discard_response_body();
+    const auto buffered = buffered_body().substr(offset_);
+    const auto pending = std::string_view(pending_).substr(pending_offset_);
+    const auto consume = [this, total_remaining]() noexcept {
+        consumed_body_bytes_ = saturating_add(consumed_body_bytes_, static_cast<std::uint64_t>(total_remaining));
+        discard_response_body();
     };
-    const auto buffered = std::string_view(state_value.buffered_).substr(state_value.offset_);
-    const std::string_view pending = state_value.pending_;
     if constexpr (std::is_void_v<result_type>) {
-        if (buffered.empty() || pending.empty()) {
-            // Parsing here is synchronous and produces an owning result. The
-            // read lane keeps the borrowed bytes stable until parsing returns.
-            try {
-                parse(buffered.empty() ? pending : buffered);
-            } catch (...) {
-                consume();
-                throw;
+        // The parser borrows a contiguous slice; only split input needs joining.
+        try {
+            if (buffered.empty() || pending.empty()) {
+                parse(buffered.empty() ? pending : buffered, std::move(*reservation));
+            } else {
+                std::string joined;
+                joined.reserve(total_remaining);
+                joined.append(buffered).append(pending);
+                parse(joined, std::move(*reservation));
             }
+        } catch (...) {
             consume();
-            return;
+            throw;
         }
-    }
-    http_client_response_bytes result_value{std::span(buffered), std::span(pending), std::move(*reservation)};
-    consume();
-    if constexpr (std::is_void_v<result_type>) {
-        parse(result_value.text());
-        return;
+        consume();
     } else {
+        http_client_response_bytes result_value{std::span(buffered), std::span(pending), std::move(*reservation)};
+        consume();
         return result_value;
     }
 }
 
 template <typename result_type>
-task<result_type> detail::http_client_response_state::collect_body(std::size_t max_bytes, operation_options operation, function_ref<void(std::string_view)> parse) {
+task<tl::expected<result_type, http_client_failure>> detail::http_client_response_state::collect_body(std::size_t max_bytes, operation_options operation, http_client_json_parser parse) {
     auto& state_value = *this;
-    auto activity = claim_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
+    auto activity = acquire_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
     const operation_deadline deadline(operation.timeout_);
-    if (deadline.expired() && !operation.stop_token_.stop_requested()) {
-        throw_interrupted(state_value, operation_interrupt_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
-    }
-    operation.timeout_ = deadline.timeout();
-    const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
-    state_value.release_consumed_body_prefix();
-    const auto effective_limit = (std::min)(max_bytes, state_value.buffered_limit_);
-    if (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit)) {
-        state_value.collection_limit_ = effective_limit;
-        if (state_value.pool_ != nullptr) {
-            state_value.pool_->release_response_data(state_value);
+    const operation_options interrupt_options{.timeout_ = deadline.timeout(), .stop_token_ = operation.stop_token_};
+    try {
+        const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, interrupt_options);
+        if (deadline.expired() && !operation.stop_token_.stop_requested()) {
+            throw_interrupted(state_value, operation_interrupt_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
         }
-        state_value.notify_producer_space();
-        while (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit) && !state_value.read_interrupted() && !deadline.expired()) {
-            co_await state_value.body_signal_.wait();
+        state_value.release_consumed_body_prefix();
+        const auto effective_limit = (std::min)(max_bytes, state_value.buffered_limit_);
+        state_value.promote_pending_for_collection(effective_limit);
+        if (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit)) {
+            state_value.collection_limit_ = effective_limit;
+            struct collection_limit_guard final {
+                explicit collection_limit_guard(std::optional<std::size_t>& limit) noexcept :
+                    limit_(limit) {}
+                collection_limit_guard(const collection_limit_guard&) = delete;
+                collection_limit_guard& operator=(const collection_limit_guard&) = delete;
+                ~collection_limit_guard() {
+                    limit_.reset();
+                }
+
+                std::optional<std::size_t>& limit_;
+            };
+            const collection_limit_guard reset_collection_limit(state_value.collection_limit_);
+            while (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit) && !state_value.read_interrupted() && !deadline.expired()) {
+                if (state_value.pool_ != nullptr && (!state_value.content_decoder_ || (state_value.pending_offset_ == state_value.pending_.size() && !state_value.has_pending_decoder_work()))) {
+                    state_value.pool_->release_response_data(state_value);
+                }
+                state_value.notify_producer_space();
+                co_await state_value.body_signal_.wait();
+                state_value.promote_pending_for_collection(effective_limit);
+            }
         }
-        state_value.collection_limit_.reset();
+        // A ready body can reach this point before the timer callback runs.
+        if (const auto cause = state_value.read_operation_->cause(); cause || deadline.expired()) {
+            throw_interrupted(state_value, cause.value_or(operation_interrupt_cause::timed_out), "HTTP client read timed out", "HTTP client read cancelled");
+        }
+        if constexpr (std::is_void_v<result_type>) {
+            state_value.finish_collection<void>(effective_limit, parse);
+            co_return tl::expected<void, http_client_failure>{};
+        } else {
+            co_return state_value.finish_collection<result_type>(effective_limit, parse);
+        }
+    } catch (const http_client_error& error) {
+        co_return tl::unexpected(http_client_failure::from_error(error));
     }
-    // A ready body can reach this point before the timer callback runs.
-    if (const auto cause = state_value.read_operation_->cause(); cause || deadline.expired()) {
-        throw_interrupted(state_value, cause.value_or(operation_interrupt_cause::timed_out), "HTTP client read timed out", "HTTP client read cancelled");
-    }
-    co_return state_value.finish_collection<result_type>(effective_limit, parse);
 }
+
+template task<tl::expected<http_client_response_bytes, http_client_failure>> detail::http_client_response_state::collect_body<http_client_response_bytes>(std::size_t, operation_options, detail::http_client_json_parser);
+template task<tl::expected<void, http_client_failure>> detail::http_client_response_state::collect_body<void>(std::size_t, operation_options, detail::http_client_json_parser);
 
 std::optional<std::string_view> http_client_response::header(std::string_view name) const& {
     return find_first_http_header(require_response_state(state_).headers_, name);

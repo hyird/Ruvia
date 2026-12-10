@@ -43,7 +43,7 @@ public:
 
     // Validate the original integer before converting to the stored size.
     // Negative inputs must not become effectively unbounded positive ceilings.
-    template <detail::standard_integer integer_type>
+    template <standard_integer integer_type>
     [[nodiscard]] static protocol_byte_limit limited(integer_type bytes_value) {
         if (!std::in_range<std::size_t>(bytes_value) || bytes_value == 0) {
             throw std::invalid_argument("protocol byte limit must be positive and representable");
@@ -108,6 +108,15 @@ private:
     static_text code_;
     std::array<char, 128> message_{};
 };
+
+enum class http_stream_end : std::uint8_t {
+    keep_open,
+    end_stream,
+};
+
+[[nodiscard]] constexpr bool http_stream_ends(http_stream_end value) noexcept {
+    return value == http_stream_end::end_stream;
+}
 
 enum class http_parse_error : std::uint8_t { header_too_large,
     uri_too_long,

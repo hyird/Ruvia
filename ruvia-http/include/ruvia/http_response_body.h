@@ -22,27 +22,33 @@ namespace ruvia {
 
 // Platform-native path text (wchar_t on Windows, char elsewhere), as carried
 // by response file bodies.
-using http_native_path_char_type = std::filesystem::path::value_type;
-using http_native_path_string_type = std::basic_string<http_native_path_char_type>;
-using http_native_path_view_type = std::basic_string_view<http_native_path_char_type>;
+using http_native_path_char = std::filesystem::path::value_type;
+using http_native_path_string = std::basic_string<http_native_path_char>;
+using http_native_path_view = std::basic_string_view<http_native_path_char>;
 
-[[nodiscard]] inline http_native_path_view_type http_native_path_view(const std::filesystem::path& path RUVIA_LIFETIMEBOUND) noexcept {
-    return http_native_path_view_type(path.native());
+[[nodiscard]] inline http_native_path_view as_http_native_path_view(const std::filesystem::path& path RUVIA_LIFETIMEBOUND) noexcept {
+    return http_native_path_view(path.native());
 }
-http_native_path_view_type http_native_path_view(const std::filesystem::path&&) = delete;
+http_native_path_view as_http_native_path_view(const std::filesystem::path&&) = delete;
 
-inline void http_assign_native_path(http_native_path_string_type& output, const std::filesystem::path& path) {
-    const auto native = http_native_path_view(path);
+inline void http_assign_native_path(http_native_path_string& output, const std::filesystem::path& path) {
+    const auto native = as_http_native_path_view(path);
     output.assign(native.data(), native.size());
 }
 
-[[nodiscard]] inline std::filesystem::path http_make_path_from_native_path(const http_native_path_char_type* path) {
+[[nodiscard]] inline std::filesystem::path http_make_path_from_native_path(const http_native_path_char* path) {
     return path == nullptr ? std::filesystem::path{} : std::filesystem::path(path);
 }
 
-[[nodiscard]] inline std::filesystem::path http_make_path_from_native_path(const http_native_path_string_type& path) {
+[[nodiscard]] inline std::filesystem::path http_make_path_from_native_path(const http_native_path_string& path) {
     return http_make_path_from_native_path(path.c_str());
 }
+
+struct http_file_slice final {
+    http_content_length size_{0};
+    http_content_length offset_{0};
+    http_content_length length_{0};
+};
 
 // Opaque runtime-supplied identity of the file whose metadata was used to
 // frame a response. HTTP transports this token; the runtime validates it after
@@ -143,15 +149,15 @@ private:
 // it was obtained.
 class http_response_file_view final {
 public:
-    constexpr http_response_file_view(const http_native_path_char_type* native_path, std::uint64_t size, std::uint64_t offset, std::uint64_t length, http_response_file_identity identity, const http_response_file_descriptor* opened = nullptr) noexcept :
+    constexpr http_response_file_view(const http_native_path_char* native_path, http_file_slice slice, http_response_file_identity identity, const http_response_file_descriptor* opened = nullptr) noexcept :
         native_path_(native_path),
         opened_(opened != nullptr && *opened ? opened : nullptr),
-        size_(size),
-        offset_(offset),
-        length_(length),
+        size_(slice.size_.value()),
+        offset_(slice.offset_.value()),
+        length_(slice.length_.value()),
         identity_(identity) {}
 
-    [[nodiscard]] constexpr const http_native_path_char_type* native_path_c_str() const noexcept {
+    [[nodiscard]] constexpr const http_native_path_char* native_path_c_str() const noexcept {
         return native_path_;
     }
     [[nodiscard]] std::filesystem::path to_path() const {
@@ -176,7 +182,7 @@ public:
     }
 
 private:
-    const http_native_path_char_type* native_path_;
+    const http_native_path_char* native_path_;
     const http_response_file_descriptor* opened_;
     std::uint64_t size_;
     std::uint64_t offset_;
@@ -356,14 +362,14 @@ public:
     }
 
     [[nodiscard]] http_response_file_view view() const& noexcept RUVIA_LIFETIMEBOUND {
-        return http_response_file_view(native_path_.c_str(), size_, offset_, length_, identity_, &opened_);
+        return http_response_file_view(native_path_.c_str(), {.size_ = http_content_length(size_), .offset_ = http_content_length(offset_), .length_ = http_content_length(length_)}, identity_, &opened_);
     }
     [[nodiscard]] http_response_file_view view() const&& = delete;
 
 private:
     friend class http_response_body;
 
-    http_owned_response_file(http_native_path_string_type&& native_path, std::uint64_t size, std::uint64_t offset, std::uint64_t length, http_response_file_identity identity, http_response_file_descriptor opened) noexcept :
+    http_owned_response_file(http_native_path_string&& native_path, std::uint64_t size, std::uint64_t offset, std::uint64_t length, http_response_file_identity identity, http_response_file_descriptor opened) noexcept :
         native_path_(std::move(native_path)),
         size_(size),
         offset_(offset),
@@ -371,7 +377,7 @@ private:
         identity_(identity),
         opened_(std::move(opened)) {}
 
-    http_native_path_string_type native_path_;
+    http_native_path_string native_path_;
     std::uint64_t size_;
     std::uint64_t offset_;
     std::uint64_t length_;
@@ -381,7 +387,7 @@ private:
 
 class http_multipart_response_body final {
 public:
-    http_multipart_response_body(http_native_path_string_type&& path, std::uint64_t size, http_response_file_identity identity, http_multipart_byte_range_plan plan, http_response_file_descriptor opened) :
+    http_multipart_response_body(http_native_path_string&& path, std::uint64_t size, http_response_file_identity identity, http_multipart_byte_range_plan plan, http_response_file_descriptor opened) :
         native_path_(std::move(path)),
         plan_(std::move(plan)),
         size_(size),
@@ -412,28 +418,28 @@ public:
         if (item.kind_ == http_multipart_byte_range_plan::segment_kind::metadata) {
             return {.bytes_ = plan_.metadata().substr(item.metadata_offset_, item.metadata_length_)};
         }
-        return {.file_ = http_response_file_view(native_path_.c_str(), size_, item.file_offset_, item.file_length_, identity_, &opened_)};
+        return {.file_ = http_response_file_view(native_path_.c_str(), {.size_ = http_content_length(size_), .offset_ = http_content_length(item.file_offset_), .length_ = http_content_length(item.file_length_)}, identity_, &opened_)};
     }
     http_response_body_segment_view segment(std::size_t) const&& = delete;
     [[nodiscard]] std::uint64_t content_length() const noexcept {
         return plan_.content_length();
     }
     [[nodiscard]] http_response_file_view file() const& noexcept RUVIA_LIFETIMEBOUND {
-        return http_response_file_view(native_path_.c_str(), size_, 0, size_, identity_, &opened_);
+        return http_response_file_view(native_path_.c_str(), {.size_ = http_content_length(size_), .offset_ = http_content_length(0), .length_ = http_content_length(size_)}, identity_, &opened_);
     }
     http_response_file_view file() const&& = delete;
 
 private:
     friend class http_response_body;
 
-    http_multipart_response_body(http_native_path_string_type&& native_path, http_multipart_byte_range_plan&& plan, std::uint64_t size, http_response_file_identity identity, http_response_file_descriptor opened) noexcept :
+    http_multipart_response_body(http_native_path_string&& native_path, http_multipart_byte_range_plan&& plan, std::uint64_t size, http_response_file_identity identity, http_response_file_descriptor opened) noexcept :
         native_path_(std::move(native_path)),
         plan_(std::move(plan)),
         size_(size),
         identity_(identity),
         opened_(std::move(opened)) {}
 
-    http_native_path_string_type native_path_;
+    http_native_path_string native_path_;
     http_multipart_byte_range_plan plan_;
     std::uint64_t size_{};
     http_response_file_identity identity_{http_response_file_identity::unchecked()};
@@ -578,12 +584,12 @@ private:
         replace(std::move(body));
     }
 
-    void set_owned_file(http_native_path_string_type&& file, std::uint64_t size, std::uint64_t offset, std::uint64_t length, http_response_file_identity identity, http_response_file_descriptor opened) noexcept {
+    void set_owned_file(http_native_path_string&& file, std::uint64_t size, std::uint64_t offset, std::uint64_t length, http_response_file_identity identity, http_response_file_descriptor opened) noexcept {
         http_owned_response_file body(std::move(file), size, offset, length, identity, std::move(opened));
         replace(std::move(body));
     }
 
-    void set_multipart(http_native_path_string_type&& file, std::uint64_t size, http_response_file_identity identity, http_multipart_byte_range_plan plan, http_response_file_descriptor opened) {
+    void set_multipart(http_native_path_string&& file, std::uint64_t size, http_response_file_identity identity, http_multipart_byte_range_plan plan, http_response_file_descriptor opened) {
         http_multipart_response_body replacement(std::move(file), size, identity, std::move(plan), std::move(opened));
         replace(std::move(replacement));
     }

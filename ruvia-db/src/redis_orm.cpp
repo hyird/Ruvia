@@ -16,6 +16,7 @@
 
 #include "redis_codec.h"
 #include "redis_pool.h"
+#include "ruvia/binary_text_encoding.h"
 #include "ruvia/decimal_text.h"
 
 namespace ruvia::detail {
@@ -36,9 +37,6 @@ constexpr std::string_view write_script = R"lua(
 local kind = redis.call('TYPE', KEYS[1]).ok
 local exists = kind ~= 'none'
 if exists and kind ~= 'hash' then return redis.error_reply('WRONGTYPE entity key is not a hash') end
-if exists and redis.call('HGET', KEYS[1], '__ruvia_entity') ~= '1' then
-    return redis.error_reply('entity key is not owned by this repository')
-end
 if (ARGV[1] == 'insert' and exists) or (ARGV[1] == 'update' and not exists) then return 0 end
 local required = tonumber(ARGV[4])
 local start = 5 + required
@@ -55,7 +53,6 @@ for i = start, #ARGV, 3 do
     if ARGV[i] == 's' then redis.call('HSET', KEYS[1], ARGV[i + 1], ARGV[i + 2])
     else redis.call('HDEL', KEYS[1], ARGV[i + 1]) end
 end
-redis.call('HSET', KEYS[1], '__ruvia_entity', '1')
 if ARGV[2] == 'expire' then redis.call('PEXPIRE', KEYS[1], ARGV[3])
 elseif ARGV[2] == 'persist' then redis.call('PERSIST', KEYS[1]) end
 if exists then return 2 else return 1 end
@@ -65,9 +62,6 @@ constexpr std::string_view delete_script = R"lua(
 local kind = redis.call('TYPE', KEYS[1]).ok
 if kind == 'none' then return 0 end
 if kind ~= 'hash' then return redis.error_reply('WRONGTYPE entity key is not a hash') end
-if redis.call('HGET', KEYS[1], '__ruvia_entity') ~= '1' then
-    return redis.error_reply('entity key is not owned by this repository')
-end
 return redis.call('DEL', KEYS[1])
 )lua";
 
@@ -147,6 +141,14 @@ std::uint64_t redis_orm_count(const redis_value& reply) {
 }
 
 std::uint64_t redis_orm_count_result(redis_value&& reply) {
+    if (reply.is_map()) {
+        for (const auto& entry : reply.map()) {
+            if (redis_value_string(entry.key_) == "total_results") {
+                return redis_orm_count(entry.value_);
+            }
+        }
+        throw redis_error(backend_error_code::protocol_error, "invalid entity count map reply");
+    }
     const auto values = redis_value_array(reply);
     if (values.size() != 1) {
         throw redis_error(backend_error_code::protocol_error, "invalid entity count reply");
@@ -167,11 +169,16 @@ namespace {
 // below which every integer is stored exactly, so predicate literals and
 // written values both stay within it.
 constexpr double redis_max_exact_integer = 9007199254740991.0;
-constexpr std::string_view present_value = "1";
-
 constexpr std::string_view tag_shadow = "__ruvia_tag_";
-constexpr std::string_view sort_shadow = "__ruvia_sort_";
-constexpr std::string_view present_shadow = "__ruvia_present_";
+constexpr std::string_view tag_sort_alias = "__ruvia_sort_";
+
+std::string tag_sort_field(std::string_view column) {
+    std::string result;
+    result.reserve(tag_sort_alias.size() + column.size());
+    result.append(tag_sort_alias);
+    result.append(column);
+    return result;
+}
 
 using node_kind = redis_predicate_node::kind_type;
 
@@ -229,18 +236,6 @@ void require_index_fits_column(redis_index_kind index_kind, redis_column_kind co
     result_value.reserve(prefix.size() + 4U);
     result_value.append(prefix);
     result_value.append(":idx");
-    return result_value;
-}
-
-// Shadow hash fields share the reserved __ruvia_ namespace with the entity
-// marker. Index columns are safe identifiers (normalize_redis_mapping), and
-// queries only name shadows of index columns; entity writes use the declared
-// column names as they are.
-[[nodiscard]] std::string shadow_field(std::string_view shadow, std::string_view field) {
-    std::string result_value;
-    result_value.reserve(shadow.size() + field.size());
-    result_value.append(shadow);
-    result_value.append(field);
     return result_value;
 }
 
@@ -362,25 +357,213 @@ struct redis_column_comparison final {
     return {column, nodes[node.operands_[1]], mapping.column_index_kinds_[ordinal]};
 }
 
-// `@shadow_field:{value}`
-void append_shadow_tag_term(std::string& output, std::string_view shadow, std::string_view field, std::string_view value) {
-    output.reserve(output.size() + 4U + shadow.size() + field.size() + value.size());
-    output.push_back('@');
-    output.append(shadow);
-    output.append(field);
-    output.append(":{");
-    output.append(value);
-    output.push_back('}');
+[[nodiscard]] bool needs_text_escape(unsigned char ch) noexcept {
+    switch (ch) {
+        case ',':
+        case '.':
+        case '<':
+        case '>':
+        case '{':
+        case '}':
+        case '[':
+        case ']':
+        case '"':
+        case '\'':
+        case ':':
+        case ';':
+        case '!':
+        case '@':
+        case '#':
+        case '$':
+        case '%':
+        case '^':
+        case '&':
+        case '*':
+        case '(':
+        case ')':
+        case '-':
+        case '+':
+        case '=':
+        case '~':
+        case '|':
+        case '\\':
+        case '/':
+        case '?':
+        case ' ':
+        case '\t':
+        case '\r':
+        case '\n':
+            return true;
+        default:
+            return false;
+    }
 }
 
-// `@field:{x<hex>}`
-void append_encoded_tag_term(std::string& output, std::string_view field, std::string_view raw_value) {
-    output.reserve(output.size() + 5U + field.size() + raw_value.size() * 2U);
+// HASH TAG strings split on commas, trim whitespace and stop at NUL.
+// Use only ASCII tokens. Search truncates each token at 4096 bytes, so
+// long values use positional chunks and distinguish the last chunk.
+constexpr std::size_t tag_chunk_bytes = 2000;
+
+template <typename emit_type>
+void visit_tag_chunks(std::string_view raw, emit_type emit) {
+    std::array<char, max_decimal_size> digits;
+    std::size_t index = 0;
+    do {
+        const auto chunk = raw.substr(0, tag_chunk_bytes);
+        raw.remove_prefix(chunk.size());
+        const auto position = index == 0 ? std::string_view{} : format_decimal(digits, index);
+        emit(position, chunk, !raw.empty());
+        ++index;
+    } while (!raw.empty());
+}
+
+void append_tag_chunk(std::string& output, std::string_view position, std::string_view chunk, bool more) {
+    if (!position.empty()) {
+        output.push_back('p');
+        output.append(position);
+    }
+    output.push_back('x');
+    append_lower_hex(output, chunk);
+    if (more) {
+        output.push_back('z');
+    }
+}
+
+void append_tag_bulk(std::string& output, std::string_view value) {
+    std::size_t size = 0;
+    visit_tag_chunks(value, [&](std::string_view position, std::string_view chunk, bool more) {
+        // Later chunks have a comma separator and a 'p' before the position.
+        add_resp_serialized_size(size, 1U + chunk.size() * 2U + (more ? 1U : 0U) + (position.empty() ? 0U : 2U + position.size()));
+    });
+    append_resp_bulk_prefix(output, size);
+    visit_tag_chunks(value, [&](std::string_view position, std::string_view chunk, bool more) {
+        if (!position.empty()) {
+            output.push_back(',');
+        }
+        append_tag_chunk(output, position, chunk, more);
+    });
+    output.append("\r\n");
+}
+
+void append_tag_term(std::string& output, std::string_view field, std::string_view value) {
+    const bool multiple = value.size() > tag_chunk_bytes;
+    if (multiple) {
+        output.push_back('(');
+    }
+    visit_tag_chunks(value, [&](std::string_view position, std::string_view chunk, bool more) {
+        if (!position.empty()) {
+            output.push_back(' ');
+        }
+        output.push_back('@');
+        output.append(tag_shadow);
+        output.append(field);
+        output.append(":{");
+        append_tag_chunk(output, position, chunk, more);
+        output.push_back('}');
+    });
+    if (multiple) {
+        output.push_back(')');
+    }
+}
+
+void append_escaped_text_phrase(std::string& output, std::string_view raw) {
+    if (raw.empty()) {
+        throw std::invalid_argument("Redis TEXT predicate value cannot be empty");
+    }
+    output.push_back('"');
+    for (const char ch : raw) {
+        if (ch == '"' || ch == '\\') {
+            output.push_back('\\');
+        }
+        output.push_back(ch);
+    }
+    output.push_back('"');
+}
+
+[[nodiscard]] bool is_text_whitespace(unsigned char ch) noexcept {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+void append_escaped_text_word(std::string& output, std::string_view token) {
+    for (const unsigned char ch : token) {
+        if (needs_text_escape(ch)) {
+            output.push_back('\\');
+        }
+        output.push_back(static_cast<char>(ch));
+    }
+}
+
+void append_escaped_text_tokens(std::string& output, std::string_view raw, bool wrap_prefix, bool wrap_suffix, bool wrap_group_always) {
+    if (raw.empty()) {
+        throw std::invalid_argument("Redis TEXT query must not be empty");
+    }
+    auto for_each_token = [raw](auto&& emit) {
+        std::size_t pos = 0;
+        while (pos < raw.size()) {
+            while (pos < raw.size() && is_text_whitespace(static_cast<unsigned char>(raw[pos]))) {
+                ++pos;
+            }
+            const std::size_t start = pos;
+            while (pos < raw.size() && !is_text_whitespace(static_cast<unsigned char>(raw[pos]))) {
+                ++pos;
+            }
+            if (pos > start) {
+                emit(raw.substr(start, pos - start));
+            }
+        }
+    };
+    std::size_t count = 0;
+    for_each_token([&](std::string_view) noexcept {
+        ++count;
+    });
+    if (count == 0U) {
+        throw std::invalid_argument("Redis TEXT query must contain at least one token");
+    }
+    const bool group = wrap_group_always || count > 1U;
+    if (group) {
+        output.push_back('(');
+    }
+    bool first = true;
+    for_each_token([&](std::string_view token) {
+        if (!first) {
+            output.push_back(' ');
+        }
+        first = false;
+        if (wrap_prefix) {
+            output.push_back('*');
+        }
+        append_escaped_text_word(output, token);
+        if (wrap_suffix) {
+            output.push_back('*');
+        }
+    });
+    if (group) {
+        output.push_back(')');
+    }
+}
+
+void append_text_term(std::string& output, std::string_view field, std::string_view raw, redis_binary_operator operation) {
+    output.reserve(output.size() + 8U + field.size() + raw.size());
     output.push_back('@');
     output.append(field);
-    output.append(":{x");
-    append_lower_hex(output, raw_value);
-    output.push_back('}');
+    output.push_back(':');
+    switch (operation) {
+        case redis_binary_operator::equal:
+        case redis_binary_operator::not_equal:
+            append_escaped_text_phrase(output, raw);
+            return;
+        case redis_binary_operator::matches:
+            append_escaped_text_tokens(output, raw, false, false, true);
+            return;
+        case redis_binary_operator::starts_with:
+            append_escaped_text_tokens(output, raw, false, true, false);
+            return;
+        case redis_binary_operator::contains:
+            append_escaped_text_tokens(output, raw, true, true, false);
+            return;
+        default:
+            throw std::invalid_argument("unsupported Redis TEXT predicate");
+    }
 }
 
 // `@field:[low high]`; a bound prefixed with '(' is exclusive.
@@ -395,19 +578,35 @@ void append_numeric_range(std::string& output, std::string_view field, std::stri
     output.push_back(']');
 }
 
-void append_presence(std::string& output, std::string_view field) {
-    // Presence markers are written as the raw value 1. They are indexed as a
-    // TAG shadow field, but are not passed through the user TAG encoding.
-    append_shadow_tag_term(output, present_shadow, field, present_value);
+void append_ismissing(std::string& output, std::string_view field, redis_index_kind kind) {
+    output.append("ismissing(@");
+    if (kind == redis_index_kind::tag) {
+        output.append(tag_shadow);
+    }
+    output.append(field);
+    output.push_back(')');
 }
 
-// `field IS NULL` / `field IS NOT NULL` through the presence shadow.
-void append_null_comparison(std::string& output, std::string_view field, redis_binary_operator operation, const char* unsupported) {
+void append_presence(std::string& output, std::string_view field, redis_index_kind kind) {
+    if (kind == redis_index_kind::numeric) {
+        append_numeric_range(output, field, "-inf", "+inf");
+        return;
+    }
+    output.push_back('-');
+    append_ismissing(output, field, kind);
+}
+
+// `field IS NULL` / `field IS NOT NULL`
+void append_null_comparison(std::string& output, std::string_view field, redis_index_kind kind, redis_binary_operator operation, const char* unsupported) {
     if (operation == redis_binary_operator::equal) {
-        output.push_back('-');
-        append_presence(output, field);
+        if (kind == redis_index_kind::numeric) {
+            output.push_back('-');
+            append_numeric_range(output, field, "-inf", "+inf");
+        } else {
+            append_ismissing(output, field, kind);
+        }
     } else if (operation == redis_binary_operator::not_equal) {
-        append_presence(output, field);
+        append_presence(output, field, kind);
     } else {
         throw std::invalid_argument(unsupported);
     }
@@ -415,20 +614,19 @@ void append_null_comparison(std::string& output, std::string_view field, redis_b
 
 void append_tag_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_column_kind column_kind, redis_binary_operator operation) {
     if (value.kind() == redis_literal_kind::null) {
-        append_null_comparison(output, field, operation, "unsupported NULL TAG comparison");
+        append_null_comparison(output, field, redis_index_kind::tag, operation, "unsupported NULL TAG comparison");
         return;
     }
     const auto raw = raw_tag_value(value, column_kind);
     switch (operation) {
         case redis_binary_operator::equal:
-            append_encoded_tag_term(output, field, raw);
+            append_tag_term(output, field, raw);
             return;
         case redis_binary_operator::not_equal:
-            output.reserve(output.size() + 14U + present_shadow.size() + field.size() * 2U + raw.size() * 2U);
             output.push_back('(');
-            append_presence(output, field);
+            append_presence(output, field, redis_index_kind::tag);
             output.append(" -");
-            append_encoded_tag_term(output, field, raw);
+            append_tag_term(output, field, raw);
             output.push_back(')');
             return;
         default:
@@ -436,9 +634,29 @@ void append_tag_comparison(std::string& output, std::string_view field, const re
     }
 }
 
+void append_text_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_binary_operator operation) {
+    if (value.kind() == redis_literal_kind::null) {
+        append_null_comparison(output, field, redis_index_kind::text, operation, "unsupported NULL TEXT comparison");
+        return;
+    }
+    if (value.kind() != redis_literal_kind::string) {
+        throw std::invalid_argument("Redis TEXT predicate requires a string value");
+    }
+    const auto raw = value.text();
+    if (operation == redis_binary_operator::not_equal) {
+        output.push_back('(');
+        append_presence(output, field, redis_index_kind::text);
+        output.append(" -");
+        append_text_term(output, field, raw, redis_binary_operator::equal);
+        output.push_back(')');
+        return;
+    }
+    append_text_term(output, field, raw, operation);
+}
+
 void append_numeric_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_binary_operator operation) {
     if (value.kind() == redis_literal_kind::null) {
-        append_null_comparison(output, field, operation, "unsupported NULL NUMERIC comparison");
+        append_null_comparison(output, field, redis_index_kind::numeric, operation, "unsupported NULL NUMERIC comparison");
         return;
     }
     redis_numeric_bound_buffer number_buffer;
@@ -503,7 +721,7 @@ public:
     [[nodiscard]] std::string sort_field(std::string_view field) const {
         validate_sort_field(field);
         if (mapping_.index_kind(field) == redis_index_kind::tag) {
-            return shadow_field(sort_shadow, field);
+            return tag_sort_field(field);
         }
         return std::string(field);
     }
@@ -562,18 +780,16 @@ private:
             case redis_index_kind::tag:
                 append_tag_comparison(output, field, value, comparison.column_.kind_, node.binary_);
                 return;
+            case redis_index_kind::text:
+                append_text_comparison(output, field, value, node.binary_);
+                return;
             case redis_index_kind::numeric:
                 append_numeric_comparison(output, field, value, node.binary_);
                 return;
             default:
                 break;
         }
-        // A TEXT index only answers presence tests.
-        if (value.kind() == redis_literal_kind::null && (node.binary_ == redis_binary_operator::equal || node.binary_ == redis_binary_operator::not_equal)) {
-            append_null_comparison(output, field, node.binary_, {});
-            return;
-        }
-        throw std::invalid_argument("Redis TEXT predicates are not exposed by redis_predicate");
+        throw std::invalid_argument("Redis query column has unsupported index kind");
     }
 
     void append_in_list(std::string& output, nodes_type nodes, const redis_predicate_node& node) const {
@@ -582,22 +798,32 @@ private:
         const auto& items = comparison.operand_.operands_;
         const bool negated = node.binary_ == redis_binary_operator::not_in;
         const auto kind = require_index_kind(comparison.index_kind_);
-        if (kind == redis_index_kind::text) {
-            throw std::invalid_argument("Redis TEXT predicates are not supported");
-        }
         if (items.empty() && negated) {
-            append_presence(output, field);
+            append_presence(output, field, kind);
             return;
         }
         if (items.empty()) {
-            // Presence markers only ever hold 1, so this matches nothing.
-            append_shadow_tag_term(output, present_shadow, field, "x00");
+            if (kind == redis_index_kind::numeric) {
+                append_numeric_range(output, field, "1", "0");
+            } else if (kind == redis_index_kind::tag) {
+                // No encoded TAG chunk starts with 'n'.
+                output.push_back('@');
+                output.append(tag_shadow);
+                output.append(field);
+                output.append(":{n}");
+            } else {
+                output.push_back('(');
+                append_text_term(output, field, "_ruvia_empty", redis_binary_operator::equal);
+                output.append(" -");
+                append_text_term(output, field, "_ruvia_empty", redis_binary_operator::equal);
+                output.push_back(')');
+            }
             return;
         }
         output.push_back('(');
         if (negated) {
-            append_presence(output, field);
-            output += " -(";
+            append_presence(output, field, kind);
+            output.append(" -(");
         }
         for (std::size_t index = 0; index < items.size(); ++index) {
             if (index != 0U) {
@@ -611,7 +837,12 @@ private:
                 throw std::invalid_argument("Redis primary key cannot be empty");
             }
             if (kind == redis_index_kind::tag) {
-                append_encoded_tag_term(output, field, raw_tag_value(value, comparison.column_.kind_));
+                append_tag_term(output, field, raw_tag_value(value, comparison.column_.kind_));
+            } else if (kind == redis_index_kind::text) {
+                if (value.kind() != redis_literal_kind::string) {
+                    throw std::invalid_argument("Redis TEXT IN list requires string values");
+                }
+                append_text_term(output, field, value.text(), redis_binary_operator::equal);
             } else {
                 redis_numeric_bound_buffer number_buffer;
                 const auto number = format_canonical_numeric(number_buffer, value);
@@ -655,22 +886,20 @@ void require_exact_numeric_text(std::string_view value) {
     require_redis_exact_number(*number);
 }
 
-void append_hex_tag_resp_bulk(std::string& output, std::string_view value) {
-    if (value.size() > ((std::numeric_limits<std::size_t>::max)() - 1U) / 2U) {
-        throw std::length_error("redis RESP command is too large");
-    }
-    const std::size_t encoded_size = 1U + value.size() * 2U;
-    append_resp_bulk_prefix(output, encoded_size);
-    output.push_back('x');
-    append_lower_hex(output, value);
-    output.append("\r\n", 2);
-}
-
 [[nodiscard]] std::string redis_entity_storage_prefix(std::string_view prefix) {
     std::string result;
-    result.reserve(redis_entity_key_root.size() + prefix.size() * 2U + 1U);
-    result.append(redis_entity_key_root);
-    append_lower_hex(result, prefix);
+    result.reserve(prefix.size() + 1U);
+    // ':' separates the namespace from the opaque (possibly binary) id.
+    // Escape the escape marker too, so even literal "%3A" is unambiguous.
+    for (const char ch : prefix) {
+        if (ch == ':') {
+            result.append("%3A");
+        } else if (ch == '%') {
+            result.append("%25");
+        } else {
+            result.push_back(ch);
+        }
+    }
     result.push_back(':');
     return result;
 }
@@ -791,6 +1020,21 @@ redis_compiled_command redis_search_mapping::compile_find(const redis_find_optio
                 throw std::invalid_argument("invalid Redis order direction");
         }
     }
+    std::vector<std::string_view> selected_fields;
+    if (!options.select_.empty()) {
+        selected_fields.reserve(options.select_.size());
+        for (const auto& item : options.select_.view()) {
+            const auto field_name = item.view();
+            if (field_name.empty()) {
+                throw std::invalid_argument("Redis projection field name must not be empty");
+            }
+            (void)detail::find_column_info(mapping.columns_, field_name);
+            if (std::ranges::find(selected_fields, field_name) != selected_fields.end()) {
+                throw std::invalid_argument("duplicate Redis projection field");
+            }
+            selected_fields.push_back(field_name);
+        }
+    }
     std::string query;
     if (const auto* predicate = detail::redis_predicate_access::storage(options.where_)) {
         query.reserve(predicate->nodes_.size() * 24U);
@@ -799,7 +1043,7 @@ redis_compiled_command redis_search_mapping::compile_find(const redis_find_optio
         query = "*";
     }
     std::vector<std::string> args;
-    args.reserve(sort_field_name.has_value() ? 11U : 8U);
+    args.reserve((sort_field_name.has_value() ? 11U : 8U) + (limit != 0 && !selected_fields.empty() ? 2U + selected_fields.size() : 0U));
     args.emplace_back("FT.SEARCH");
     args.push_back(detail::redis_index_name(mapping.prefix_));
     args.emplace_back(std::move(query));
@@ -814,6 +1058,15 @@ redis_compiled_command redis_search_mapping::compile_find(const redis_find_optio
         append_decimal(encoded_limit, limit);
         args.emplace_back(std::move(encoded_offset));
         args.emplace_back(std::move(encoded_limit));
+    }
+    if (limit != 0 && !selected_fields.empty()) {
+        args.emplace_back("RETURN");
+        std::string encoded_return_count;
+        append_decimal(encoded_return_count, selected_fields.size());
+        args.emplace_back(std::move(encoded_return_count));
+        for (const auto field_name : selected_fields) {
+            args.emplace_back(field_name);
+        }
     }
     if (sort_field_name.has_value()) {
         args.emplace_back("SORTBY");
@@ -834,10 +1087,18 @@ redis_compiled_command redis_search_mapping::compile_create_index() const {
     }
     std::size_t arg_count = 8U;
     for (const auto& definition : mapping.indexes_) {
-        if (definition.kind_ == redis_index_kind::tag) {
-            arg_count += definition.sortable_ ? 16U : 10U;
-        } else {
-            arg_count += definition.sortable_ ? 8U : 7U;
+        switch (definition.kind_) {
+            case redis_index_kind::tag:
+                arg_count += definition.sortable_ ? 10U : 4U;
+                break;
+            case redis_index_kind::text:
+                arg_count += definition.sortable_ ? 4U : 3U;
+                break;
+            case redis_index_kind::numeric:
+                arg_count += definition.sortable_ ? 3U : 2U;
+                break;
+            case redis_index_kind::none:
+                break;
         }
     }
     std::vector<std::string> args;
@@ -851,33 +1112,40 @@ redis_compiled_command redis_search_mapping::compile_create_index() const {
     args.emplace_back(mapping.storage_prefix_);
     args.emplace_back("SCHEMA");
     for (const auto& definition : mapping.indexes_) {
-        const std::string_view field = definition.column_;
-        if (definition.kind_ == redis_index_kind::tag) {
-            args.push_back(detail::shadow_field(detail::tag_shadow, field));
-            args.emplace_back("AS");
-            args.emplace_back(field);
-            args.emplace_back("TAG");
-            args.emplace_back("CASESENSITIVE");
-        } else {
-            args.emplace_back(field);
-            args.emplace_back(definition.kind_ == redis_index_kind::text ? "TEXT" : "NUMERIC");
-            if (definition.sortable_) {
-                args.emplace_back("SORTABLE");
-            }
-        }
-        auto presence = detail::shadow_field(detail::present_shadow, field);
-        args.emplace_back(presence);
-        args.emplace_back("AS");
-        args.push_back(std::move(presence));
-        args.emplace_back("TAG");
-        args.emplace_back("CASESENSITIVE");
-        if (definition.kind_ == redis_index_kind::tag && definition.sortable_) {
-            args.emplace_back(field);
-            args.emplace_back("AS");
-            args.push_back(detail::shadow_field(detail::sort_shadow, field));
-            args.emplace_back("TAG");
-            args.emplace_back("SORTABLE");
-            args.emplace_back("NOINDEX");
+        switch (definition.kind_) {
+            case redis_index_kind::tag:
+                args.emplace_back(detail::tag_shadow).append(definition.column_);
+                args.emplace_back("TAG");
+                args.emplace_back("CASESENSITIVE");
+                args.emplace_back("INDEXMISSING");
+                if (definition.sortable_) {
+                    // Sort the raw value under a separate name. RETURN <column>
+                    // must load the original bytes, not a normalized sort key.
+                    args.emplace_back(definition.column_);
+                    args.emplace_back("AS");
+                    args.push_back(detail::tag_sort_field(definition.column_));
+                    args.emplace_back("TAG");
+                    args.emplace_back("SORTABLE");
+                    args.emplace_back("NOINDEX");
+                }
+                break;
+            case redis_index_kind::text:
+                args.emplace_back(definition.column_);
+                args.emplace_back("TEXT");
+                if (definition.sortable_) {
+                    args.emplace_back("SORTABLE");
+                }
+                args.emplace_back("INDEXMISSING");
+                break;
+            case redis_index_kind::numeric:
+                args.emplace_back(definition.column_);
+                args.emplace_back("NUMERIC");
+                if (definition.sortable_) {
+                    args.emplace_back("SORTABLE");
+                }
+                break;
+            case redis_index_kind::none:
+                break;
         }
     }
     return redis_compiled_command(std::move(args));
@@ -935,8 +1203,15 @@ redis_orm_write_builder::redis_orm_write_builder(std::string_view storage_prefix
     if (id.empty()) {
         throw std::invalid_argument("Redis entity ID must not be empty");
     }
-    if (options.ttl_ && (options.persist_ || options.ttl_->count() <= 0 || options.ttl_->count() > 9007199254740991LL)) {
-        throw std::invalid_argument("entity TTL must be positive, at most 2^53-1 milliseconds, and cannot combine with persist");
+    std::int64_t ttl_ms = 0;
+    if (options.ttl_) {
+        if (options.persist_ || options.ttl_->value().count() <= 0) {
+            throw std::invalid_argument("entity TTL must be positive, at most 2^53-1 milliseconds, and cannot combine with persist");
+        }
+        ttl_ms = ceil_milliseconds(options.ttl_->value()).count();
+        if (ttl_ms <= 0 || ttl_ms > 9007199254740991LL) {
+            throw std::invalid_argument("entity TTL must be positive, at most 2^53-1 milliseconds, and cannot combine with persist");
+        }
     }
     if (id.size() > (std::numeric_limits<std::size_t>::max)() - storage_prefix.size()) {
         throw std::length_error("redis RESP command is too large");
@@ -956,7 +1231,7 @@ redis_orm_write_builder::redis_orm_write_builder(std::string_view storage_prefix
     append_arg(options.ttl_ ? "expire" : (options.persist_ ? "persist" : "keep"));
     if (options.ttl_) {
         std::array<char, max_decimal_size> ttl_scratch{};
-        append_arg(format_decimal(ttl_scratch, static_cast<std::int64_t>(options.ttl_->count())));
+        append_arg(format_decimal(ttl_scratch, ttl_ms));
     } else {
         append_arg("0");
     }
@@ -967,7 +1242,7 @@ void redis_orm_write_builder::append_arg(std::string_view value) {
     append_resp_bulk(call_.evalsha_wire_, value);
 }
 
-void redis_orm_write_builder::append_field(std::string_view field, std::optional<std::string_view> value, bool numeric_index, bool write_tag_shadow) {
+void redis_orm_write_builder::append_field(std::string_view field, std::optional<std::string_view> value, redis_column_kind column_kind, bool numeric_index) {
     if (value && numeric_index) {
         require_exact_numeric_text(*value);
     }
@@ -975,17 +1250,13 @@ void redis_orm_write_builder::append_field(std::string_view field, std::optional
     append_arg(op);
     append_arg(field);
     append_arg(value.value_or(std::string_view{}));
-    append_arg(op);
-    consume_write_arg(remaining_args_);
-    append_prefixed_resp_bulk(call_.evalsha_wire_, present_shadow, field);
-    append_arg(value ? present_value : std::string_view{});
-    if (write_tag_shadow) {
+    if (redis_has_tag_shadow(column_kind)) {
         append_arg(op);
         consume_write_arg(remaining_args_);
         append_prefixed_resp_bulk(call_.evalsha_wire_, tag_shadow, field);
         if (value) {
             consume_write_arg(remaining_args_);
-            append_hex_tag_resp_bulk(call_.evalsha_wire_, *value);
+            append_tag_bulk(call_.evalsha_wire_, *value);
         } else {
             append_arg({});
         }

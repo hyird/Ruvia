@@ -1,9 +1,17 @@
 #include <cstddef>
 #include <exception>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
+#include <typeindex>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "join_dependency.h"
 #include "ruvia/failure_report.h"
@@ -11,6 +19,54 @@
 #include "worker_dispatcher.h"
 
 namespace ruvia {
+
+namespace {
+
+struct std_failure_key final {
+    std::type_index type_;
+    std::string what_;
+    std::string report_detail_;
+
+    [[nodiscard]] friend bool operator==(const std_failure_key& left, const std_failure_key& right) noexcept {
+        return left.type_ == right.type_ && left.what_ == right.what_;
+    }
+};
+
+struct std_failure_key_hash final {
+    [[nodiscard]] std::size_t operator()(const std_failure_key& key) const noexcept {
+        std::size_t seed = key.type_.hash_code();
+        seed ^= std::hash<std::string_view>{}(key.what_) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+        return seed;
+    }
+};
+
+[[nodiscard]] std::optional<std_failure_key> classify_failure(const std::exception_ptr& failure) {
+    if (failure == nullptr) {
+        return std::nullopt;
+    }
+    try {
+        std::rethrow_exception(failure);
+    } catch (const std::system_error& error) {
+        const char* const text = error.what();
+        std::string what_text = text != nullptr ? std::string(text) : std::string{};
+        std::string detail = system_error_text(error);
+        return std_failure_key{std::type_index(typeid(error)), std::move(what_text), std::move(detail)};
+    } catch (const std::exception& error) {
+        const char* const text = error.what();
+        std::string what_text = text != nullptr ? std::string(text) : std::string{};
+        return std_failure_key{std::type_index(typeid(error)), what_text, what_text};
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+struct failure_summary_group final {
+    std::exception_ptr first_;
+    std::string detail_;
+    std::size_t count_{0};
+};
+
+}  // namespace
 
 worker_group::~worker_group() {
     for (auto* member : members_) {
@@ -206,25 +262,60 @@ std::exception_ptr worker_group::join_members(std::exception_ptr primary) noexce
     // so equivalent failures collapse into a single line with their count.
     // Each member's failure is read once with ownership: it is returned as the
     // primary, collapsed into it, or reported here.
-    for (std::size_t index = 0; index != members_.size(); ++index) {
-        const auto failure = members_[index]->observe_failure();
-        if (failure == nullptr || equivalent_failures(failure, primary)) {
-            continue;
-        }
-        bool reported = false;
-        for (std::size_t earlier = 0; earlier != index && !reported; ++earlier) {
-            reported = equivalent_failures(members_[earlier]->recorded_failure(), failure);
-        }
-        if (reported) {
-            continue;
-        }
-        std::size_t occurrences = 1;
-        for (auto later = index + 1; later != members_.size(); ++later) {
-            if (equivalent_failures(members_[later]->recorded_failure(), failure)) {
-                ++occurrences;
+    std::size_t index = 0;
+    std::vector<failure_summary_group> groups;
+    try {
+        // Compute primary_key lazily so a single-failure pool never invokes primary's what() twice.
+        std::optional<std::optional<std_failure_key>> primary_key;
+        std::unordered_map<std_failure_key, std::size_t, std_failure_key_hash> keyed_groups;
+        std::vector<std::size_t> unkeyed_groups;
+        for (; index != members_.size(); ++index) {
+            const auto failure = members_[index]->observe_failure();
+            if (failure == nullptr || failure == primary) {
+                continue;
+            }
+            if (!primary_key.has_value()) {
+                primary_key.emplace(classify_failure(primary));
+            }
+            if (auto key = classify_failure(failure); key.has_value()) {
+                if (primary_key->has_value() && *key == **primary_key) {
+                    continue;
+                }
+                std::string detail = std::move(key->report_detail_);
+                const auto [it, inserted] = keyed_groups.emplace(std::move(*key), groups.size());
+                if (inserted) {
+                    groups.push_back({failure, std::move(detail), 1});
+                } else {
+                    ++groups[it->second].count_;
+                }
+            } else {
+                bool matched = false;
+                for (const auto group_index : unkeyed_groups) {
+                    if (groups[group_index].first_ == failure) {
+                        ++groups[group_index].count_;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    unkeyed_groups.push_back(groups.size());
+                    groups.push_back({failure, std::string("unknown exception"), 1});
+                }
             }
         }
-        report_unhandled_failure("additional worker", failure, occurrences);
+        for (const auto& group : groups) {
+            detail::report_unhandled_failure_detail("additional worker", group.detail_, group.count_);
+        }
+    } catch (...) {
+        for (const auto& group : groups) {
+            report_unhandled_failure("additional worker", group.first_, group.count_);
+        }
+        for (; index != members_.size(); ++index) {
+            const auto failure = members_[index]->observe_failure();
+            if (failure != nullptr && !equivalent_failures(failure, primary)) {
+                report_unhandled_failure("additional worker", failure, 1);
+            }
+        }
     }
     const std::lock_guard lock(mutex_);
     join_failure_ = std::move(primary);

@@ -119,7 +119,7 @@ public:
     void finish_input() noexcept;
     void reset() noexcept;
 
-    [[nodiscard]] decoder_state state() const noexcept {
+    [[nodiscard]] codec_state state() const noexcept {
         return state_;
     }
     // The stream's last event ID string, set by each blank line from the id
@@ -188,6 +188,6 @@ private:
     bool bom_settled_{false};
     line_phase phase_{line_phase::name};
     field_kind field_{field_kind::ignored};
-    decoder_state state_{decoder_state::active};
+    codec_state state_{codec_state::active};
 };
 }  // namespace ruvia

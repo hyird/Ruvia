@@ -42,6 +42,29 @@ inline constexpr std::size_t brotli_decoder_table_allowance = 3U * 1024U * 1024U
     return http_c_library_memory((std::min)(native_budget, max_memory_bytes), max_memory_bytes < native_budget, memory);
 }
 
+[[nodiscard]] std::size_t estimate_brotli_encoder_working_set(int window_bits, int quality) noexcept {
+    // Query Brotli's worst-case peak working-set for the configured window and
+    // quality using an input size covering the full window.
+    const auto full_window_input = window_bits >= 0 && window_bits < static_cast<int>(sizeof(std::size_t) * 8) ? (std::size_t{1} << window_bits) : (std::numeric_limits<std::size_t>::max)();
+    const auto estimate = BrotliEncoderEstimatePeakMemoryUsage(quality, window_bits, full_window_input);
+    if (quality < 10) {
+        return (std::max)(estimate, std::size_t{4096});
+    }
+    // Upstream libbrotli adds a hardcoded 200 MiB enwik8 constant for
+    // quality >= 10 regardless of window_bits. Replace that constant with
+    // window-proportional HQ block-splitting and Zopfli headroom, bounded above
+    // by upstream's estimate; soft budget fallback absorbs transient spikes.
+    constexpr std::size_t brotli_hq_enwik8_allowance = std::size_t{200} << 20;
+    const auto max_size = (std::numeric_limits<std::size_t>::max)();
+    const auto hq_headroom = full_window_input > max_size / 8 ? max_size : full_window_input * 8;
+    if (estimate > brotli_hq_enwik8_allowance) {
+        const auto base = estimate - brotli_hq_enwik8_allowance;
+        const auto adjusted = hq_headroom > max_size - base ? max_size : base + hq_headroom;
+        return (std::max)((std::min)(estimate, adjusted), std::size_t{4096});
+    }
+    return (std::max)(estimate, std::size_t{4096});
+}
+
 }  // namespace
 
 brotli_decoder_stream::brotli_decoder_stream(std::size_t max_decoded_bytes, std::size_t max_memory_bytes, http_codec_memory* memory) :
@@ -56,14 +79,17 @@ brotli_decoder_stream::~brotli_decoder_stream() = default;
 
 brotli_encoder_stream::brotli_encoder_stream(int window_bits, std::size_t max_memory_bytes, http_codec_memory* memory, int quality) :
     allocation_(max_memory_bytes, max_memory_bytes != (std::numeric_limits<std::size_t>::max)(), memory),
-    state_(BrotliEncoderCreateInstance(&http_c_library_memory::allocate_opaque_first, &http_c_library_memory::deallocate_opaque_first, &allocation_)),
+    state_(nullptr),
     window_bits_(window_bits) {
+    allocation_.pre_reserve(estimate_brotli_encoder_working_set(window_bits, quality));
+    state_.reset(BrotliEncoderCreateInstance(&http_c_library_memory::allocate_opaque_first, &http_c_library_memory::deallocate_opaque_first, &allocation_));
     if (state_ != nullptr && (BrotliEncoderSetParameter(state_.get(), BROTLI_PARAM_QUALITY, static_cast<std::uint32_t>(quality)) != BROTLI_TRUE || BrotliEncoderSetParameter(state_.get(), BROTLI_PARAM_LGWIN, static_cast<std::uint32_t>(window_bits)) != BROTLI_TRUE)) {
         state_.reset();
     }
     if (state_ == nullptr) {
         allocation_.rethrow_if_failed();
     }
+    allocation_.enable_soft_budget_fallback();
 }
 
 brotli_encoder_stream::~brotli_encoder_stream() = default;

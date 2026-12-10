@@ -256,7 +256,7 @@ public:
 
     // Like read(), an interruption keeps the bytes already appended to `body`
     // and the decoder state; the next call resumes.
-    [[nodiscard]] task<std::string_view> read_all(std::string& body, inbound_buffer_reservation& body_reservation, operation_options operation = {});
+    [[nodiscard]] task<std::string_view> read_all(std::string& body, inbound_buffer_reservation& body_reservation, std::size_t max_bytes, operation_options operation = {});
 
 private:
     enum class state_type : std::uint8_t { active,
@@ -307,38 +307,6 @@ private:
     void* completion_target_{};
     completion_observer_type completion_observer_{};
     operation_interrupt_source interrupts_;
-};
-
-class lazy_buffered_body final {
-public:
-    lazy_buffered_body(server_byte_stream& stream, inbound_buffer_account* inbound_buffers, std::string_view initial_body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker);
-
-    [[nodiscard]] http1_request_body_consumption consumption() const noexcept {
-        return reader_.consumption();
-    }
-    [[nodiscard]] stream_body_reader& reader() & noexcept RUVIA_LIFETIMEBOUND {
-        return reader_;
-    }
-    stream_body_reader& reader() && = delete;
-    [[nodiscard]] const http_request_trailers& trailers() const& noexcept RUVIA_LIFETIMEBOUND {
-        return reader_.trailers();
-    }
-    const http_request_trailers& trailers() const&& = delete;
-
-    [[nodiscard]] std::size_t pipeline_size() const noexcept {
-        return reader_.pipeline_size();
-    }
-    [[nodiscard]] inbound_buffer_account* inbound_buffers() const noexcept {
-        return reader_.inbound_buffers();
-    }
-
-    [[nodiscard]] task<std::string_view> read_all(operation_options operation);
-    [[nodiscard]] task<void> discard(operation_options operation);
-
-private:
-    stream_body_reader reader_;
-    inbound_buffer_reservation body_reservation_;
-    std::string body_;
 };
 
 // HTTP/1 流式响应的读侧终止检测：请求体完整消费后由 route 自动启动（同 Go
@@ -483,32 +451,36 @@ template <typename make_completion_type>
     });
 }
 
-struct http_lazy_buffered_body_route_state final {
-    std::optional<request_body_loader_binding<lazy_buffered_body>> body_;
+struct http1_request_body_route_state final {
+    std::optional<body_reader_binding<stream_body_reader>> body_;
 
-    void emplace(server_byte_stream& stream, inbound_buffer_account* inbound_buffers, std::string_view body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker) {
-        body_.emplace(stream, inbound_buffers, body_and_pipeline, body_plan, body_limit_value, scanner_entry, interim_output, worker);
+    static task<std::string_view> read_all_body(void* target, std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation) {
+        return static_cast<stream_body_reader*>(target)->read_all(body, reservation, max_bytes, std::move(operation));
     }
 
-    [[nodiscard]] context_services with_loader(const context_services& base_services) noexcept {
+    void emplace(server_byte_stream& stream, inbound_buffer_account* inbound_buffers, std::string_view body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker) {
+        body_.emplace(worker, stream, inbound_buffers, body_and_pipeline, body_plan, body_limit_value, scanner_entry, interim_output, worker);
+    }
+
+    [[nodiscard]] context_services with_body(const context_services& base_services) noexcept {
         auto services = base_services;
-        services.bind_lazy_request_body(body_->facade());
-        services.bind_request_trailers(body_->loader().trailers());
+        services.bind_request_body(body_->facade(), &body_->reader(), &read_all_body);
+        services.bind_request_trailers(body_->reader().trailers());
         return services;
     }
 
-    [[nodiscard]] const lazy_buffered_body& body() const noexcept {
-        return body_->loader();
+    [[nodiscard]] const stream_body_reader& reader() const noexcept {
+        return const_cast<body_reader_binding<stream_body_reader>&>(*body_).reader();
     }
 
-    [[nodiscard]] lazy_buffered_body& body() noexcept {
-        return body_->loader();
+    [[nodiscard]] stream_body_reader& reader() noexcept {
+        return body_->reader();
     }
 };
 
 // Returns the setup failure (allocation included) so the caller answers it
 // through the route failure path instead of unwinding the session.
-[[nodiscard]] inline std::exception_ptr try_prepare_http_lazy_buffered_body_route(http_lazy_buffered_body_route_state& state_value, const http1_route_dispatch& d, protocol_byte_limit body_limit_value, std::string_view body_and_pipeline) {
+[[nodiscard]] inline std::exception_ptr try_prepare_http1_request_body_route(http1_request_body_route_state& state_value, const http1_route_dispatch& d, protocol_byte_limit body_limit_value, std::string_view body_and_pipeline) {
     try {
         // Every HTTP/1 request's services carry its session's interim lane.
         state_value.emplace(d.stream_, &d.inbound_buffers_, body_and_pipeline, d.parsed_.body_plan(), body_limit_value, d.scanner_entry_, *d.base_route_services_.interim_output(), d.base_route_services_.worker());
@@ -714,7 +686,8 @@ private:
 
 class http1_interim_response_sink final {
 public:
-    http1_interim_response_sink(server_byte_stream& stream, const http_request& request, http1_response_output& pending, connection_scanner::entry& scanner_entry);
+    http1_interim_response_sink(server_byte_stream& stream, const http_request& request, http1_response_output& pending, connection_scanner::entry& scanner_entry, const worker_ref& worker);
+    http1_interim_response_sink(server_byte_stream&, const http_request&, http1_response_output&, connection_scanner::entry&, worker_ref&&) = delete;
     [[nodiscard]] http_interim_response_output& output() noexcept {
         return output_;
     }
@@ -735,9 +708,14 @@ private:
 // slow reader and not the time a handler spends waiting for its next event.
 class response_stream_sink final {
 public:
-    response_stream_sink(server_byte_stream& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, lazy_buffered_body& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined) noexcept;
+    response_stream_sink(server_byte_stream& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, stream_body_reader& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined) noexcept;
 
-    response_stream_sink(server_byte_stream&, worker_codecs&, http_response_head_buffer&, connection_scanner::entry&, worker_ref&&, const http_cors_policy*, http1_response_stream_plan, http1_response_stream_plan, lazy_buffered_body&, http_response_coding_selection, const compression_config*, stop_source&, bool) = delete;
+    response_stream_sink(server_byte_stream&, worker_codecs&, http_response_head_buffer&, connection_scanner::entry&, worker_ref&&, const http_cors_policy*, http1_response_stream_plan, http1_response_stream_plan, stream_body_reader&, http_response_coding_selection, const compression_config*, stop_source&, bool) = delete;
+
+    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
+        return worker_;
+    }
+    const worker_ref& worker() const&& = delete;
 
     response_stream_sink(const response_stream_sink&) = delete;
     response_stream_sink& operator=(const response_stream_sink&) = delete;
@@ -831,7 +809,7 @@ private:
     // admits when that length delimits the stream.
     http1_framing_kind framing_{http1_framing_kind::chunked};
     std::uint64_t remaining_content_length_{0};
-    lazy_buffered_body& request_body_;
+    stream_body_reader& request_body_;
     http1_request_connection_plan connection_plan_;
     http_streaming_response_compression compression_;
     response_stream_state state_;

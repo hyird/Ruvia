@@ -551,10 +551,13 @@ void validate_owned_inherited_sockets(std::span<const listen_config> configs) {
     return std::ranges::find(sockets, socket) != sockets.end();
 }
 
-// A failed listen() or add_listener() closes every handle it was given that
-// no definition it built owns -- those close with their definition -- each
-// handle once. No run has claimed any of them yet.
-void close_unowned_inherited_sockets(std::span<const listen_config> configs, std::span<const detail::http_server_listener_definition> built) noexcept {
+[[nodiscard]] bool holds_inherited_socket(const detail::http_server_listener_definition& definition, native_socket socket) noexcept {
+    const auto& inherited = definition.inherited_sockets_;
+    return inherited != nullptr && (holds_socket(inherited->tcp(), socket) || holds_socket(inherited->udp(), socket));
+}
+
+// Close each newly handed-over handle once, excluding any current owner.
+void close_unowned_inherited_sockets(std::span<const listen_config> configs, detail::listener_socket_lookup owns_socket = {}) noexcept {
     std::size_t position = 0;
     visit_inherited_sockets(configs, [&](native_socket socket) {
         const auto current = position++;
@@ -563,11 +566,7 @@ void close_unowned_inherited_sockets(std::span<const listen_config> configs, std
         visit_inherited_sockets(configs, [&](native_socket other) {
             repeated = repeated || (earlier++ < current && other == socket);
         });
-        const bool owned = std::ranges::any_of(built, [socket](const auto& definition) {
-            const auto& inherited = definition.inherited_sockets_;
-            return inherited != nullptr && (holds_socket(inherited->tcp(), socket) || holds_socket(inherited->udp(), socket));
-        });
-        if (!repeated && !owned) {
+        if (!repeated && (!owns_socket || !owns_socket(socket))) {
             detail::close_native_socket(socket);
         }
     });
@@ -646,6 +645,57 @@ void detail::ensure_new_listener_endpoints(std::span<const http_server_listener_
     }
 }
 
+void detail::ensure_distinct_listen_endpoints(const owned_listen_configs& existing, const owned_listen_configs& added) {
+    for (const auto& candidate : added.configs_) {
+        const auto candidate_addr = detail::normalize_listen_address(candidate.address_.view());
+        for (const auto& current : existing.configs_) {
+            const auto current_addr = detail::normalize_listen_address(current.address_.view());
+            if (candidate_addr != current_addr) {
+                continue;
+            }
+            const std::array candidate_ports{candidate.http_, candidate.https_};
+            const std::array current_ports{current.http_, current.https_};
+            for (std::size_t ci = 0; ci != candidate_ports.size(); ++ci) {
+                if (!candidate_ports[ci] || (ci == 1 && candidate_ports[ci] == candidate.http_)) {
+                    continue;
+                }
+                for (std::size_t ei = 0; ei != current_ports.size(); ++ei) {
+                    if (!current_ports[ei] || (ei == 1 && current_ports[ei] == current.http_)) {
+                        continue;
+                    }
+                    if (*candidate_ports[ci] == *current_ports[ei]) {
+                        throw std::invalid_argument("duplicate listen endpoint");
+                    }
+                }
+            }
+            if (candidate.http3_ && current.http3_ && *candidate.http3_ == *current.http3_) {
+                throw std::invalid_argument("duplicate HTTP/3 listen endpoint");
+            }
+        }
+    }
+}
+
+void detail::ensure_distinct_listen_endpoints(const http_server_listener_definition& existing, const owned_listen_configs& added) {
+    for (const auto& candidate : added.configs_) {
+        const auto candidate_addr = detail::normalize_listen_address(candidate.address_.view());
+        if (candidate_addr != existing.endpoint_.address()) {
+            continue;
+        }
+        const std::array candidate_ports{candidate.http_, candidate.https_};
+        for (std::size_t ci = 0; ci != candidate_ports.size(); ++ci) {
+            if (!candidate_ports[ci] || (ci == 1 && candidate_ports[ci] == candidate.http_)) {
+                continue;
+            }
+            if (candidate_ports[ci]->value() == existing.endpoint_.port()) {
+                throw std::invalid_argument("duplicate listen endpoint");
+            }
+        }
+        if (candidate.http3_ && existing.http3_ && candidate.http3_->value() == existing.http3_->port_) {
+            throw std::invalid_argument("duplicate HTTP/3 listen endpoint");
+        }
+    }
+}
+
 std::vector<detail::http_server_listener_definition> detail::load_server_listeners(std::span<listen_config> configs) {
     const tls_secret_span_cleanser secret_cleanser(configs);
     std::vector<http_server_listener_definition> listeners;
@@ -655,39 +705,70 @@ std::vector<detail::http_server_listener_definition> detail::load_server_listene
         }
         append_listen_configs(listeners, configs);
     } catch (...) {
-        close_unowned_inherited_sockets(configs, listeners);
+        const auto owns_socket = [&listeners](native_socket socket) noexcept {
+            return std::ranges::any_of(listeners, [socket](const auto& definition) {
+                return holds_inherited_socket(definition, socket);
+            });
+        };
+        close_unowned_inherited_sockets(configs, owns_socket);
         throw;
     }
     return listeners;
 }
 
-detail::owned_listen_configs::owned_listen_configs(listen_config config) {
-    const detail::tls_secret_cleanser input_secrets(config.tls_);
-    try {
-        configs_.reserve(1);
-        configs_.push_back(std::move(config));
-        own_addresses();
-        validate_owned_inherited_sockets(configs_);
-    } catch (...) {
-        close_unowned_inherited_sockets(configs_.empty() ? std::span<const listen_config>(&config, 1) : std::span<const listen_config>(configs_), {});
-        const tls_secret_span_cleanser owned_secrets(configs_);
-        throw;
-    }
-}
+void detail::owned_listen_configs::acquire(listen_config_source source, listener_socket_lookup owns_socket) {
+    const auto* const movable = std::get_if<std::reference_wrapper<listen_config>>(&source);
+    const auto configs = movable != nullptr ? std::span<const listen_config>(&movable->get(), 1) : std::get<std::span<const listen_config>>(source);
+    const tls_secret_span_cleanser input_secrets(movable != nullptr ? std::span<listen_config>(&movable->get(), 1) : std::span<listen_config>{});
 
-detail::owned_listen_configs::owned_listen_configs(std::span<const listen_config> configs) {
+    // Check custody before even copying, normalizing or validating configs.
+    // On collision all old owners must survive, not just the first match.
+    bool repeated = false;
+    visit_inherited_sockets(configs, [&](native_socket socket) {
+        repeated = repeated || owns_socket(socket);
+    });
+    if (repeated) {
+        close_unowned_inherited_sockets(configs, owns_socket);
+        throw std::invalid_argument("a listener socket was handed over twice");
+    }
     try {
         configs_.reserve(configs.size());
-        for (const auto& config : configs) {
-            configs_.push_back(config);
+        if (movable != nullptr) {
+            configs_.push_back(std::move(movable->get()));
+        } else {
+            for (const auto& config : configs) {
+                configs_.push_back(config);
+            }
         }
-        own_addresses();
-        validate_owned_inherited_sockets(configs_);
     } catch (...) {
-        close_unowned_inherited_sockets(configs, {});
-        const tls_secret_span_cleanser owned_secrets(configs_);
+        close_unowned_inherited_sockets(configs);
         throw;
     }
+    inherited_owned_ = true;
+    own_addresses();
+    validate_owned_inherited_sockets(configs_);
+}
+
+bool detail::owned_listen_configs::owns_socket(native_socket socket) const noexcept {
+    return inherited_owned_ && std::ranges::any_of(configs_, [socket](const auto& config) {
+        if (!config.inherited_sockets_) {
+            return false;
+        }
+        const auto& sockets = *config.inherited_sockets_;
+        return holds_socket(sockets.http_, socket) || holds_socket(sockets.https_, socket) || holds_socket(sockets.http3_, socket);
+    });
+}
+
+bool detail::owns_stopped_app_listener_socket(const app_state& state, native_socket socket) noexcept {
+    if (state.lifecycle_.active()) {
+        return false;
+    }
+    return std::ranges::any_of(state.staged_listeners_, [socket](const auto& input) {
+        return input->owns_socket(socket);
+    }) ||
+        std::ranges::any_of(state.listeners_, [socket](const auto& definition) {
+        return holds_inherited_socket(*definition, socket);
+    });
 }
 
 void detail::owned_listen_configs::own_addresses() {
@@ -727,7 +808,7 @@ void detail::owned_listen_configs::own_addresses() {
 detail::owned_listen_configs::~owned_listen_configs() {
     const tls_secret_span_cleanser secrets(configs_);
     if (inherited_owned_) {
-        close_unowned_inherited_sockets(configs_, {});
+        close_unowned_inherited_sockets(configs_);
     }
 }
 
@@ -744,37 +825,69 @@ bool detail::owned_listen_configs::needs_tls_preparation() const noexcept {
 
 namespace {
 
-application& stage_application_listeners(application& app_value, detail::app_state& state, std::unique_ptr<detail::owned_listen_configs> replacement) {
-    for (auto& config : replacement->configs_) {
+void normalize_application_listen_configs(detail::owned_listen_configs& owned) {
+    for (auto& config : owned.configs_) {
         if (!config.dispatch_) {
             config.dispatch_ = listener_dispatch::routes;
             (void)connection_dispatch_alpn(config);
         }
     }
-    if (replacement->configs_.empty()) {
+    if (owned.configs_.empty()) {
         throw std::invalid_argument("listen config list must not be empty");
     }
-    std::vector<std::unique_ptr<detail::http_server_listener_definition>> retired;
-    detail::mutate_stopped_app(app_value, state, "cannot change listeners while app is running", [&replacement, &retired](detail::app_state& state_value) {
-        state_value.staged_listeners_.swap(replacement);
-        retired.swap(state_value.listeners_);
-    });
+}
+
+application& stage_application_listeners(application& app_value, detail::app_state& state, detail::listen_config_source source, detail::listener_stage operation) {
+    detail::owned_listen_configs candidate;
+    std::unique_ptr<detail::owned_listen_configs> prepared;
+    std::vector<std::unique_ptr<detail::owned_listen_configs>> retired_staged;
+    std::vector<std::unique_ptr<detail::http_server_listener_definition>> retired_loaded;
+    {
+        // Keep custody checks and publication in the same critical section.
+        std::lock_guard lock(state.mutex_);
+        const auto owns_socket = [&state](native_socket socket) noexcept {
+            return detail::owns_stopped_app_listener_socket(state, socket);
+        };
+        candidate.acquire(source, owns_socket);
+        detail::ensure_app_not_running(state.lifecycle_.active(), "cannot change listeners while app is running");
+        normalize_application_listen_configs(candidate);
+        if (operation == detail::listener_stage::append) {
+            for (const auto& loaded : state.listeners_) {
+                detail::ensure_distinct_listen_endpoints(*loaded, candidate);
+            }
+            for (const auto& staged : state.staged_listeners_) {
+                detail::ensure_distinct_listen_endpoints(*staged, candidate);
+            }
+        }
+        prepared = std::make_unique<detail::owned_listen_configs>(std::move(candidate));
+        if (operation == detail::listener_stage::replace) {
+            retired_staged.push_back(std::move(prepared));
+            retired_staged.swap(state.staged_listeners_);
+            retired_loaded.swap(state.listeners_);
+        } else {
+            state.staged_listeners_.push_back(std::move(prepared));
+        }
+    }
     return app_value;
 }
 
 }  // namespace
 
 application& application::listen(listen_config config) & {
-    const detail::tls_secret_cleanser input_secrets(config.tls_);
-    return stage_application_listeners(*this, *state_, std::make_unique<detail::owned_listen_configs>(std::move(config)));
+    return stage_application_listeners(*this, *state_, std::ref(config), detail::listener_stage::append);
 }
 
-application& application::listen(std::span<const listen_config> configs) & {
-    return stage_application_listeners(*this, *state_, std::make_unique<detail::owned_listen_configs>(configs));
+application& application::set_listeners(argument_list<listen_config> configs) & {
+    return stage_application_listeners(*this, *state_, configs.span(), detail::listener_stage::replace);
 }
 
-application& application::listen(std::initializer_list<listen_config> configs) & {
-    return listen(std::span<const listen_config>(configs.begin(), configs.size()));
+application& application::clear_listeners() & {
+    std::vector<std::unique_ptr<detail::owned_listen_configs>> retired_staged;
+    std::vector<std::unique_ptr<detail::http_server_listener_definition>> retired_loaded;
+    return detail::mutate_stopped_app(*this, *state_, "cannot change listeners while app is running", [&](detail::app_state& state_value) {
+        retired_staged.swap(state_value.staged_listeners_);
+        retired_loaded.swap(state_value.listeners_);
+    });
 }
 
 prepared_listener::prepared_listener(std::shared_ptr<detail::prepared_listener_state> state) noexcept :

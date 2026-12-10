@@ -6,16 +6,9 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request_content_plan.h"
+#include "ruvia/http_request_expectation.h"
 
 namespace ruvia {
-
-// Transport-independent sender policy for RFC 9110's only standardized
-// request expectation. Every writer owns generation of the Expect field so
-// callers cannot create a wire/state-machine mismatch.
-enum class http_client_request_expectation : std::uint8_t {
-    none,
-    continue_,
-};
 
 // RFC 9110 section 2.2 distinguishes forwarding received fields from generating
 // them. Forwarded Content-Type, Origin and CORS request values are preserved;

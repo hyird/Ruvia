@@ -15,11 +15,9 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 
-namespace asio {
-class io_context;
-}  // namespace asio
-
 namespace ruvia {
+
+class event_loop;
 
 inline constexpr std::string_view default_capability_alias = "default";
 
@@ -217,7 +215,7 @@ private:
 
 struct worker_capability_extension final {
     using peer_lookup_type = void* (*)(void* lookup_context, const void* key) noexcept;
-    using create_type = void* (*)(asio::io_context&, const worker_ref&, const void* app_config, peer_lookup_type lookup_peer, void* lookup_context);
+    using create_type = void* (*)(const event_loop& loop, const void* app_config, peer_lookup_type lookup_peer, void* lookup_context);
 
     const void* key_{nullptr};
     int start_order_{0};

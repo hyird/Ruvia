@@ -130,6 +130,7 @@ void redis_client_runtime::close_now() noexcept {
 task<void> redis_client_runtime::join() {
     co_await general_.join();
     co_await blocking_.join();
+    co_await subscriptions_.join();
 }
 
 redis_executor redis_client_runtime::executor(operation_scope& scope, request_io_metrics* io_metrics) {
@@ -148,9 +149,12 @@ public:
     redis_client_state& operator=(const redis_client_state&) = delete;
 
     [[nodiscard]] client_lifecycle<redis_client_state>& lifecycle() noexcept {
-        return lifecycle_;
+        return *lifecycle_;
     }
-    [[nodiscard]] redis_executor redis();
+    void init_lifecycle() {
+        lifecycle_.emplace(*this, loop_);
+    }
+    [[nodiscard]] redis_executor executor();
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
@@ -168,25 +172,24 @@ private:
     worker_ref worker_;
     redis_client_runtime runtime_;
     // Retires scopes before backend storage is destroyed.
-    client_lifecycle<redis_client_state> lifecycle_;
+    std::optional<client_lifecycle<redis_client_state>> lifecycle_;
 };
 redis_client_state::redis_client_state(event_loop loop, const redis_config& config) :
     loop_(client_lifecycle<redis_client_state>::require_loop(std::move(loop))),
     worker_(loop_.worker()),
-    runtime_(asio_context(loop_), worker_, redis_config_storage(config)),
-    lifecycle_(*this, loop_, worker_) {}
+    runtime_(asio_context(loop_), worker_, redis_config_storage(config)) {}
 
 void redis_client_state::throw_not_ready() {
     throw std::logic_error("redis client is not connected");
 }
 
-redis_executor redis_client_state::redis() {
-    lifecycle_.require_ready();
+redis_executor redis_client_state::executor() {
+    lifecycle().require_ready();
     // Unbounded blocking commands/subscriptions require an explicit lifetime.
     // Use the client's lifetime as the default, not as an extra user source.
     // A with_options() token replaces it; runtime_.close_now() independently
     // cancels all command pools and subscriptions during client shutdown.
-    return runtime_.executor(lifecycle_.operation_scope(), {.stop_token_ = lifecycle_.token()});
+    return runtime_.executor(lifecycle().operation_scope(), {.stop_token_ = lifecycle().token()});
 }
 
 }  // namespace ruvia::detail
@@ -195,23 +198,23 @@ namespace ruvia {
 
 redis_client::redis_client(event_loop loop, const redis_config& config) :
     state_(std::make_shared<detail::redis_client_state>(std::move(loop), config)) {
-    state_->lifecycle().bind_stop();
+    state_->init_lifecycle();
 }
 
 redis_client::~redis_client() {
-    state_->lifecycle().request_close();
+    state_->lifecycle().request_stop();
 }
 
 task<void> redis_client::connect(operation_options options) & {
     return state_->lifecycle().connect(std::move(options));
 }
 
-redis_executor redis_client::redis() const& {
-    return state_->redis();
+redis_executor redis_client::executor() const& {
+    return state_->executor();
 }
 
 void redis_client::request_stop() noexcept {
-    state_->lifecycle().request_close();
+    state_->lifecycle().request_stop();
 }
 
 task<void> redis_client::shutdown() & {

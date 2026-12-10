@@ -30,6 +30,7 @@
 #include <gtest/gtest.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <tl/expected.hpp>
 
 #include "http_server_fixture.h"
 #include "ruvia/event_loop.h"
@@ -41,6 +42,20 @@
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
+
+namespace {
+
+template <typename value_type>
+[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure> result) {
+    if (!result) {
+        const auto& error = result.error();
+        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
+    }
+    return *std::move(result);
+}
+
+}  // namespace
+
 namespace websocket_client_test {
 
 template <typename value_type>
@@ -58,7 +73,7 @@ ruvia::task<void> receive_payload(ruvia::task<std::optional<ruvia::websocket_mes
     if (!message) {
         throw std::runtime_error("WebSocket client message expected");
     }
-    payload.assign(message->payload());
+    payload.assign(message->text());
 }
 
 }  // namespace websocket_client_test
@@ -126,14 +141,14 @@ void check_peer_exchange(bool reply_close, bool truncated_frame = false) {
         std::exception_ptr failure;
         std::optional<ruvia::websocket> websocket;
         try {
-            websocket.emplace(co_await client.ref().websocket("/").connect());
+            websocket.emplace(unwrap_client(co_await client.ref().websocket("/").connect()));
             const auto greeting = co_await websocket->read();
             if (truncated_frame) {
                 ADD_FAILURE() << "truncated WebSocket frame returned instead of reporting EOF";
             } else {
                 EXPECT_TRUE(greeting.has_value());
                 if (greeting) {
-                    EXPECT_EQ(greeting->payload(), std::string_view("hello"));
+                    EXPECT_EQ(greeting->text(), std::string_view("hello"));
                 }
                 if (reply_close) {
                     ruvia::task_scope closing(client.worker());
@@ -250,7 +265,7 @@ void check_server_closes_first(bool client_initiates, bool server_closes) {
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url});
         std::exception_ptr failure;
         try {
-            auto websocket = co_await client.ref().websocket("/").lifecycle({.close_handshake_timeout_ = server_closes ? std::chrono::milliseconds(10000) : std::chrono::milliseconds(100)}).connect();
+            auto websocket = unwrap_client(co_await client.ref().websocket("/").lifecycle({.close_handshake_timeout_ = server_closes ? std::chrono::milliseconds(10000) : std::chrono::milliseconds(100)}).connect());
             auto& client_socket = websocket;
             EXPECT_TRUE(client_socket.connected());
             EXPECT_TRUE(client_socket.subprotocol().empty());
@@ -261,9 +276,9 @@ void check_server_closes_first(bool client_initiates, bool server_closes) {
                 EXPECT_TRUE(!message.has_value());
             }
             EXPECT_TRUE(!client_socket.connected());
-            EXPECT_EQ(client_socket.peer_close_code(), std::optional<std::uint16_t>(1000));
+            EXPECT_EQ(client_socket.peer_close_code(), std::optional<ruvia::websocket_close_code>(ruvia::websocket_close_status::normal_closure));
             EXPECT_EQ(client_socket.peer_close_reason(), std::string_view("bye"));
-            EXPECT_EQ(websocket.peer_close_code(), std::optional<std::uint16_t>(1000));
+            EXPECT_EQ(websocket.peer_close_code(), std::optional<ruvia::websocket_close_code>(ruvia::websocket_close_status::normal_closure));
             EXPECT_EQ(websocket.peer_close_reason(), std::string_view("bye"));
             completed = true;
             completed_after_server_close = server_closed;
@@ -331,12 +346,12 @@ TEST(Ruvia, websocket_client_negotiates_deflate_and_can_skip_individual_messages
             protocol_input.append(std::string_view(bytes_value.data(), count));
             while (auto event = protocol.next_event()) {
                 if (const auto* message = event->message()) {
-                    EXPECT_EQ(message->payload(), payload_value);
+                    EXPECT_EQ(message->text(), payload_value);
                     ++messages;
-                    EXPECT_TRUE(protocol.submit_frame(ruvia::websocket_opcode::text, message->payload()) == ruvia::websocket_frame_submit_status::accepted);
+                    EXPECT_TRUE(protocol.submit_frame(ruvia::websocket_opcode::text, message->text()) == ruvia::websocket_frame_submit_status::accepted);
                     const auto output = protocol.output_plan();
-                    co_await asio::async_write(socket, asio::buffer(output.bytes()), asio::use_awaitable);
-                    (void)protocol.consume_output(output.bytes().size());
+                    co_await asio::async_write(socket, asio::buffer(output.frame_text()), asio::use_awaitable);
+                    (void)protocol.consume_output(output.frame_text().size());
                 }
             }
         }
@@ -351,7 +366,7 @@ TEST(Ruvia, websocket_client_negotiates_deflate_and_can_skip_individual_messages
         {
             auto cold = client.ref().websocket("/").deflate({.compression_ = {.enabled_ = true}}).connect();
         }
-        auto websocket = co_await client.ref().websocket("/").deflate({.compression_ = {.enabled_ = true}}).connect();
+        auto websocket = unwrap_client(co_await client.ref().websocket("/").deflate({.compression_ = {.enabled_ = true}}).connect());
         auto& client_socket = websocket;
         {
             auto first_write = client_socket.text("discarded");
@@ -402,7 +417,7 @@ TEST(Ruvia, websocket_client_negotiates_deflate_and_can_skip_individual_messages
         const auto second_message = co_await std::move(second_read);
         EXPECT_TRUE(second_message.has_value());
         if (second_message) {
-            EXPECT_EQ(second_message->payload(), payload_value);
+            EXPECT_EQ(second_message->text(), payload_value);
         }
         for (unsigned i = 2; i < 4; ++i) {
             const std::string source(payload_value);
@@ -416,7 +431,7 @@ TEST(Ruvia, websocket_client_negotiates_deflate_and_can_skip_individual_messages
             const auto message = co_await client_socket.read();
             EXPECT_TRUE(message.has_value());
             if (message) {
-                EXPECT_EQ(message->payload(), payload_value);
+                EXPECT_EQ(message->text(), payload_value);
             }
             EXPECT_TRUE(websocket.connected());
             EXPECT_TRUE(client_socket.connected());
@@ -470,7 +485,7 @@ TEST(Ruvia, websocket_client_event_loop_stop_joins_pending_connect) {
         const std::string base_url("http://127.0.0.1:" + std::string(std::to_string(peer.local_endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url});
         try {
-            auto websocket = co_await client.ref().websocket("/").connect();
+            auto websocket = unwrap_client(co_await client.ref().websocket("/").connect());
         } catch (const ruvia::http_client_error&) {
             connect_failed = true;
         }
@@ -538,7 +553,7 @@ TEST(Ruvia, websocket_client_handshake_sends_heads_beyond_the_retained_buffer) {
         try {
             auto pending = [&] {
                 std::string path("/owned/handshake");
-                auto informational = [&](ruvia::http_status_code status, std::span<const ruvia::http_header> fields, ruvia::stop_token) -> ruvia::task<void> {
+                auto informational = [&](ruvia::http_status_code status, const ruvia::http_field_block& fields, ruvia::stop_token) -> ruvia::task<void> {
                     received_informational = status == ruvia::http_status::early_hints && fields.size() == 1 && ruvia::http_ascii_equals_ignore_case(fields.front().name(), "x-hint") && fields.front().value() == "owned";
                     co_return;
                 };
@@ -550,9 +565,9 @@ TEST(Ruvia, websocket_client_handshake_sends_heads_beyond_the_retained_buffer) {
                     .dial_port_ = peer.local_endpoint().port()
                 };
                 auto builder = client.ref().websocket(path);
-                return std::move(builder).headers(large_headers).configure(std::move(options)).connect();
+                return std::move(builder).append_headers(large_headers).configure(std::move(options)).connect();
             }();
-            auto websocket = co_await std::move(pending);
+            auto websocket = unwrap_client(co_await std::move(pending));
             connected = websocket.connected();
         } catch (...) {
             failure = std::current_exception();
@@ -625,7 +640,7 @@ TEST(Ruvia, websocket_client_preserves_subprotocol_offer_order_and_optional_sele
             for (const auto expected : {offered.back(), std::string_view{}}) {
                 auto request = client.ref().websocket("/");
                 request.subprotocol(offered.front()).subprotocol(offered.back()).configure({.timeouts_ = {.connect_ = std::chrono::seconds(2), .read_ = std::chrono::seconds(2)}});
-                auto websocket = co_await std::move(request).connect();
+                auto websocket = unwrap_client(co_await std::move(request).connect());
                 EXPECT_TRUE(websocket.connected());
                 EXPECT_EQ(websocket.subprotocol(), expected);
             }
@@ -692,7 +707,7 @@ TEST(Ruvia, websocket_client_handshake_sends_the_default_user_agent_unless_heade
             ruvia::http_client client(attachment.loop(), config);
             std::exception_ptr failure;
             try {
-                auto websocket = co_await client.ref().websocket("/").headers(test_case.headers_).connect();
+                (void)unwrap_client(co_await client.ref().websocket("/").append_headers(test_case.headers_).connect());
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -765,7 +780,7 @@ TEST(Ruvia, websocket_client_event_loop_stop_joins_connected_heartbeat_and_pendi
     const auto run_client = [&]() -> ruvia::task<void> {
         const std::string base_url("http://127.0.0.1:" + std::string(std::to_string(peer.local_endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url});
-        auto websocket = co_await client.ref().websocket("/").lifecycle({.heartbeat_ = {.ping_interval_ = std::chrono::milliseconds(20), .pong_timeout_ = std::chrono::seconds(5)}}).connect();
+        auto websocket = unwrap_client(co_await client.ref().websocket("/").lifecycle({.heartbeat_ = {.ping_interval_ = std::chrono::milliseconds(20), .pong_timeout_ = std::chrono::seconds(5)}}).connect());
         connected = websocket.connected();
         try {
             read_cancelled = !(co_await websocket.read()).has_value();
@@ -873,7 +888,7 @@ TEST(Ruvia, websocket_client_heartbeat_pings_after_a_blocked_message_write) {
     const auto run_client = [&]() -> ruvia::task<void> {
         const std::string base_url("http://127.0.0.1:" + std::string(std::to_string(peer.local_endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url});
-        auto websocket = co_await client.ref().websocket("/").max_message_bytes(payload_size).lifecycle({.heartbeat_ = {.ping_interval_ = std::chrono::milliseconds(20), .pong_timeout_ = std::chrono::seconds(5)}}).connect();
+        auto websocket = unwrap_client(co_await client.ref().websocket("/").max_message_bytes(payload_size).lifecycle({.heartbeat_ = {.ping_interval_ = std::chrono::milliseconds(20), .pong_timeout_ = std::chrono::seconds(5)}}).connect());
         const std::string payload(payload_size, 'x');
         co_await websocket.binary(std::as_bytes(std::span(std::string_view(payload))));
         wrote = true;
@@ -938,7 +953,7 @@ TEST(Ruvia, websocket_client_heartbeat_aborts_a_write_stalled_by_a_non_reading_p
     const auto run_client = [&]() -> ruvia::task<void> {
         const std::string base_url("http://127.0.0.1:" + std::string(std::to_string(peer.local_endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url, .write_timeout_ = std::nullopt, .request_timeout_ = std::nullopt});
-        auto websocket = co_await client.ref().websocket("/").max_message_bytes(payload_size).lifecycle({.heartbeat_ = {.ping_interval_ = std::chrono::milliseconds(50), .pong_timeout_ = std::chrono::milliseconds(100)}}).connect();
+        auto websocket = unwrap_client(co_await client.ref().websocket("/").max_message_bytes(payload_size).lifecycle({.heartbeat_ = {.ping_interval_ = std::chrono::milliseconds(50), .pong_timeout_ = std::chrono::milliseconds(100)}}).connect());
         const std::string payload(payload_size, 'x');
         try {
             co_await websocket.binary(std::as_bytes(std::span(std::string_view(payload))));
@@ -1028,9 +1043,9 @@ TEST(Ruvia, websocket_client_reads_frame_above_default_message_limit) {
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url, .read_timeout_ = std::chrono::seconds(10)});
         std::exception_ptr failure;
         try {
-            auto websocket = co_await client.ref().websocket("/").max_message_bytes(payload_value.size()).connect();
+            auto websocket = unwrap_client(co_await client.ref().websocket("/").max_message_bytes(payload_value.size()).connect());
             const auto message = co_await websocket.read();
-            matched = message.has_value() && message->payload() == payload_value;
+            matched = message.has_value() && message->text() == payload_value;
             co_await websocket.close({});
         } catch (...) {
             failure = std::current_exception();
@@ -1102,7 +1117,7 @@ TEST(Ruvia, websocket_client_rejects_untrusted_tls_peer) {
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url});
         std::exception_ptr failure;
         try {
-            auto websocket = co_await client.ref().websocket("/").connect();
+            (void)unwrap_client(co_await client.ref().websocket("/").connect());
         } catch (const ruvia::http_client_error& error) {
             tls_failure = error.code() == ruvia::make_error_code(ruvia::http_client_errc::tls_failed);
         } catch (...) {
@@ -1218,14 +1233,14 @@ void check_heartbeat_policy(bool enabled) {
             ruvia::websocket_lifecycle_options lifecycle;
             lifecycle.heartbeat_.ping_interval_ = enabled ? std::optional(std::chrono::milliseconds(20)) : std::nullopt;
             lifecycle.heartbeat_.pong_timeout_ = enabled ? std::optional(std::chrono::milliseconds(50)) : std::nullopt;
-            auto websocket = co_await client.ref().websocket("/").lifecycle(lifecycle).connect();
+            auto websocket = unwrap_client(co_await client.ref().websocket("/").lifecycle(lifecycle).connect());
             if (!enabled) {
                 (void)co_await ruvia::sleep_for(websocket.worker(), std::chrono::milliseconds(200));
                 EXPECT_TRUE(websocket.connected());
             }
             co_await websocket.text("check");
             const auto ready = co_await websocket.read();
-            EXPECT_TRUE(ready && ready->payload() == "ready");
+            EXPECT_TRUE(ready && ready->text() == "ready");
             if (enabled) {
                 const auto started = std::chrono::steady_clock::now();
                 EXPECT_FALSE((co_await websocket.read()).has_value());
@@ -1311,7 +1326,7 @@ void check_client_failure_termination(client_failure_scenario scenario) {
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url, .read_timeout_ = std::chrono::seconds(5)});
         std::exception_ptr failure;
         try {
-            auto websocket = co_await client.ref().websocket("/").max_message_bytes(4).connect();
+            auto websocket = unwrap_client(co_await client.ref().websocket("/").max_message_bytes(4).connect());
             EXPECT_TRUE(websocket.termination() == ruvia::websocket_termination::none);
             if (scenario == client_failure_scenario::aborted) {
                 websocket.abort();
@@ -1416,12 +1431,12 @@ TEST(Ruvia, websocket_client_keeps_a_peer_whose_pong_waits_for_the_next_read) {
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url});
         std::exception_ptr failure;
         try {
-            auto websocket = co_await client.ref().websocket("/").lifecycle({.heartbeat_ = {.ping_interval_ = std::chrono::milliseconds(20), .pong_timeout_ = std::chrono::milliseconds(50)}}).connect();
+            auto websocket = unwrap_client(co_await client.ref().websocket("/").lifecycle({.heartbeat_ = {.ping_interval_ = std::chrono::milliseconds(20), .pong_timeout_ = std::chrono::milliseconds(50)}}).connect());
             // The answered Ping's Pong stays unread far past its timeout.
             (void)co_await ruvia::sleep_for(client.worker(), std::chrono::milliseconds(300));
             connected_before_read = websocket.connected();
             const auto message = co_await websocket.read();
-            received = message.has_value() && message->payload() == std::string_view("ready");
+            received = message.has_value() && message->text() == std::string_view("ready");
             co_await websocket.close({});
         } catch (...) {
             failure = std::current_exception();
@@ -1481,12 +1496,12 @@ TEST(Ruvia, websocket_client_read_progresses_between_back_to_back_writes) {
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url});
         std::exception_ptr failure;
         try {
-            auto websocket = co_await client.ref().websocket("/").connect();
+            auto websocket = unwrap_client(co_await client.ref().websocket("/").connect());
             ruvia::task_scope reader(client.worker());
             const auto receive = [&]() -> ruvia::task<void> {
                 const auto message = co_await websocket.read();
                 writes_before_read = writes;
-                received = message.has_value() && message->payload() == std::string_view("hello");
+                received = message.has_value() && message->text() == std::string_view("hello");
             };
             reader.spawn(receive());
             for (; writes != write_count; ++writes) {
@@ -1536,7 +1551,7 @@ TEST(Ruvia, websocket_client_handshake_rejection_records_upstream_http_status) {
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url});
         std::exception_ptr failure;
         try {
-            auto websocket = co_await client.ref().websocket("/").connect();
+            (void)unwrap_client(co_await client.ref().websocket("/").connect());
         } catch (const ruvia::http_client_error& error) {
             error_code = error.code();
             status_code = error.status();

@@ -87,8 +87,8 @@ public:
     // have sent a prefix and always retires the stream.
     [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
     task<void> write(outbound_bytes, operation_options = {}) && = delete;
-    [[nodiscard]] task<void> write(std::span<const byte_view> chunks, operation_options operation = {}) &;
-    task<void> write(std::span<const byte_view>, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> write(argument_list<byte_view> chunks, operation_options operation = {}) &;
+    task<void> write(argument_list<byte_view>, operation_options = {}) && = delete;
     // Ends the send direction (TCP FIN or TLS outbound close_notify) while
     // keeping read() available until peer EOF. Idempotent once completed;
     // subsequent write() calls throw std::logic_error.

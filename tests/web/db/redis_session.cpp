@@ -23,6 +23,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/redis_orm.h"
+#include "ruvia/session.h"
 #include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 
@@ -60,6 +61,14 @@ TEST(Ruvia, session_middleware_rejects_invalid_config_before_use) {
     EXPECT_TRUE(rejected(config));
     config.session_.ttl_ = (std::chrono::seconds::max)();
     EXPECT_TRUE(rejected(config));
+
+    config = ruvia::redis_session_config{};
+    config.session_.secret_ = "short-secret";
+    EXPECT_TRUE(rejected(config));
+    config.session_.secret_ = std::string(ruvia::min_session_secret_bytes - 1, 'k');
+    EXPECT_TRUE(rejected(config));
+    config.session_.secret_ = std::string(ruvia::min_session_secret_bytes, 'k');
+    EXPECT_FALSE(rejected(config));
 }
 
 namespace session_test {
@@ -77,7 +86,7 @@ public:
 private:
     ruvia::task<ruvia::http_response> same_name_cookie(ruvia::context& c) {
         const std::array cookies{ruvia::set_cookie_options{.name_ = "ruvia_session", .value_ = "handler"}};
-        c.session().clear();
+        ruvia::session(c).clear();
         co_return c.text("ok", {.cookies_ = cookies});
     }
 };
@@ -95,33 +104,33 @@ public:
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> read(ruvia::context& c) {
-        auto value = c.session();
+        const auto& value = ruvia::session(c);
         co_return c.text(value.payload().empty() ? "empty" : value.payload());
     }
 
     ruvia::task<ruvia::http_response> set(ruvia::context& c) {
-        c.session().set("private");
+        ruvia::session(c).set_raw_payload("private");
         co_return c.text("set");
     }
 
     ruvia::task<ruvia::http_response> set_owned(ruvia::context& c) {
         std::string owned_payload(200, 's');
         const char* const ptr = owned_payload.data();
-        auto value = c.session();
-        value.set(std::move(owned_payload));
+        auto& value = ruvia::session(c);
+        value.set_raw_payload(std::move(owned_payload));
         if (value.payload().data() != ptr) {
-            throw std::runtime_error("session::set(std::string&&) did not transfer buffer zero-copy");
+            throw std::runtime_error("request_session::set_raw_payload(std::string&&) did not transfer buffer zero-copy");
         }
         co_return c.text("set-owned");
     }
 
     ruvia::task<ruvia::http_response> clear(ruvia::context& c) {
-        c.session().clear();
+        ruvia::session(c).clear();
         co_return c.text("clear");
     }
 
     ruvia::task<ruvia::http_response> rotate(ruvia::context& c) {
-        c.session().regenerate();
+        ruvia::session(c).regenerate();
         co_return c.text("rotate");
     }
 
@@ -132,7 +141,7 @@ public:
             const std::string key = "sess:a" + std::string(*id);
             (void)co_await ruvia::redis(c).del(key);
         }
-        c.session().regenerate();
+        ruvia::session(c).regenerate();
         co_return c.text("stale");
     }
 
@@ -228,7 +237,8 @@ TEST(Ruvia, session_ids_isolate_prefixes_and_preserve_fixed_length_lifecycle) {
         store.emplace("sess:" + std::string(48, 'c'), "existing");
         return store;
     }());
-    ruvia::use_redis(ruvia::app(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)})
+    ruvia::app()
+        .install(ruvia::use_redis({.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)}))
         .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/a"}, ruvia::redis_session_config{.key_prefix_ = "sess:", .session_ = {.cookie_name_ = "sid_a"}})
         .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/b"}, ruvia::redis_session_config{.key_prefix_ = "sess:a", .session_ = {.cookie_name_ = "sid_b"}});
     decltype(auto) io = ruvia::test::new_test_io_context();
@@ -308,6 +318,62 @@ TEST(Ruvia, session_ids_isolate_prefixes_and_preserve_fixed_length_lifecycle) {
     EXPECT_TRUE(stale.cookie_.empty());
     expect("/session-ids/b/read", created.cookie_, "empty");
     server.finish();
+}
+
+TEST(Ruvia, make_redis_session_store_enforces_prefix_expiration_and_rotation_conflict_contracts) {
+    static_assert(!std::is_default_constructible_v<ruvia::redis_session_middleware>);
+
+    ruvia::test::redis_session_store_peer peer;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(io);
+    ruvia::redis_client client(attachment.loop(), {
+                                                      .host_ = "127.0.0.1",
+                                                      .port_ = peer.port(),
+                                                      .tls_ = {.mode_ = ruvia::client_tls_mode::disabled},
+                                                      .pool_size_per_worker_ = 1,
+                                                      .connect_timeout_ = std::chrono::seconds(2),
+                                                      .command_timeout_ = std::chrono::seconds(2),
+                                                  });
+
+    const std::string id_a(48, 'a');
+    const std::string id_b(48, 'b');
+    const std::string id_c(48, 'c');
+    const std::string missing_id(48, 'f');
+
+    const auto run = [&]() -> ruvia::task<void> {
+        co_await client.connect();
+        const auto redis = client.executor();
+        EXPECT_THROW((void)ruvia::make_redis_session_store(redis, ""), std::invalid_argument);
+
+        auto store = ruvia::make_redis_session_store(redis, "custom:");
+        EXPECT_TRUE(co_await store->save(id_a, "payload-a", std::chrono::seconds(60)));
+        EXPECT_FALSE(co_await store->save(id_a, "overwrite-attempt", std::chrono::seconds(60)));
+        EXPECT_EQ(co_await store->load(id_a), std::optional<std::string>("payload-a"));
+
+        // Rotating a missing source session fails without creating the target key.
+        EXPECT_FALSE(co_await store->rotate(missing_id, id_c, "from-missing", std::chrono::seconds(60)));
+        EXPECT_FALSE((co_await store->load(id_c)).has_value());
+
+        // Rotating onto an already-occupied target ID fails without overwriting target or deleting source.
+        EXPECT_TRUE(co_await store->save(id_b, "payload-b", std::chrono::seconds(60)));
+        EXPECT_FALSE(co_await store->rotate(id_a, id_b, "collided", std::chrono::seconds(60)));
+        EXPECT_EQ(co_await store->load(id_a), std::optional<std::string>("payload-a"));
+        EXPECT_EQ(co_await store->load(id_b), std::optional<std::string>("payload-b"));
+
+        // Valid rotation atomically replaces old key with new key.
+        EXPECT_TRUE(co_await store->rotate(id_a, id_c, "rotated-a", std::chrono::seconds(60)));
+        EXPECT_FALSE((co_await store->load(id_a)).has_value());
+        EXPECT_EQ(co_await store->load(id_c), std::optional<std::string>("rotated-a"));
+        EXPECT_TRUE(co_await store->destroy(id_b));
+
+        // Once the owning worker's redis_executor scope expires, every store entrypoint throws std::logic_error.
+        co_await client.shutdown();
+        EXPECT_THROW((void)co_await store->load(id_c), std::logic_error);
+        EXPECT_THROW((void)co_await store->save(id_a, "x", std::chrono::seconds(60)), std::logic_error);
+        EXPECT_THROW((void)co_await store->rotate(id_c, id_a, "x", std::chrono::seconds(60)), std::logic_error);
+        EXPECT_THROW((void)co_await store->destroy(id_c), std::logic_error);
+    };
+    ruvia::test::run_worker_tasks(attachment, run());
 }
 
 #endif

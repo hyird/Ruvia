@@ -29,8 +29,10 @@
 #include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
+#endif
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
 namespace stream_disconnect_test {
@@ -87,7 +89,7 @@ class routes final {
         // 超大无符号等待不得窄化成负值后立即完成；客户端断开仍须唤醒它。
         const auto huge = std::chrono::duration<std::uint64_t, std::milli>{(std::numeric_limits<std::uint64_t>::max)()};
         const auto result = mode == "writer" ? co_await writer.sleep(huge, original) : co_await ruvia::sleep_for(c.worker(), 10s, token);
-        if (result == ruvia::sleep_status::stop_requested) {
+        if (result == ruvia::sleep_status::cancelled) {
             cancelled.fetch_add(1);
         }
         if (original.stop_requested()) {
@@ -101,7 +103,7 @@ class routes final {
             co_return;
         }
         co_await writer.write("pipeline-first");
-        if (co_await ruvia::sleep_for(c.worker(), 100ms, c.stop_token()) == ruvia::sleep_status::stop_requested) {
+        if (co_await ruvia::sleep_for(c.worker(), 100ms, c.stop_token()) == ruvia::sleep_status::cancelled) {
             pipeline_cancelled.fetch_add(1);
         }
         co_await writer.write("pipeline-last");
@@ -114,7 +116,7 @@ class routes final {
             co_return;
         }
         co_await writer.write("wait-first");
-        if (co_await ruvia::sleep_for(c.worker(), 150ms, c.stop_token()) == ruvia::sleep_status::stop_requested) {
+        if (co_await ruvia::sleep_for(c.worker(), 150ms, c.stop_token()) == ruvia::sleep_status::cancelled) {
             pipeline_cancelled.fetch_add(1);
         }
         co_await writer.write("wait-last");
@@ -127,24 +129,24 @@ class routes final {
         const bool early = c.request().query("early").has_value();
         if (early) {
             if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
-                static_cast<void>(co_await c.request().body_text());
+                static_cast<void>(co_await c.read_body_text());
                 co_return;
             }
             co_await writer.write("early");
         }
-        const auto received = co_await c.request().body_text();
+        const auto received = co_await c.read_body_text();
         body_complete.fetch_add(1);
         if (!early && co_await writer.commit() == ruvia::stream_commit_result::completed) {
             co_return;
         }
         co_await writer.write(received);
-        if (c.request().query("wait").has_value() && co_await ruvia::sleep_for(c.worker(), 10s, c.stop_token()) == ruvia::sleep_status::stop_requested) {
+        if (c.request().query("wait").has_value() && co_await ruvia::sleep_for(c.worker(), 10s, c.stop_token()) == ruvia::sleep_status::cancelled) {
             body_cancelled.fetch_add(1);
         }
     }
 
     ruvia::task<void> post_sse(ruvia::context& c) {
-        const auto received = co_await c.request().body_text();
+        const auto received = co_await c.read_body_text();
         auto writer = c.stream_sse();
         if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
             co_return;
@@ -153,7 +155,7 @@ class routes final {
     }
 
     ruvia::task<ruvia::http_response> echo(ruvia::context& c) {
-        const auto text = co_await c.request().body_text();
+        const auto text = co_await c.read_body_text();
         co_return c.text(text);
     }
 
@@ -173,19 +175,19 @@ class routes final {
     }
 
     // The WebSocket route keeps its default lifecycle: no heartbeat.
-    ruvia::task<void> websocket_stall(ruvia::context& c) {
+    ruvia::task<void> websocket_stall(ruvia::upgraded_context&, ruvia::websocket& ws) {
         stalled_upgrade_writes.fetch_add(1);
         try {
-            co_await c.websocket().binary(std::string(stalled_upgrade_bytes, 'w'));
+            co_await ws.binary(std::string(stalled_upgrade_bytes, 'w'));
         } catch (const std::system_error&) {
             stalled_upgrade_failures.fetch_add(1);
         }
     }
 
-    ruvia::task<void> tunnel_stall(ruvia::context& c) {
+    ruvia::task<void> tunnel_stall(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
         stalled_upgrade_writes.fetch_add(1);
         try {
-            co_await c.tunnel().write(std::string(stalled_upgrade_bytes, 't'));
+            co_await tunnel.write(std::string(stalled_upgrade_bytes, 't'));
         } catch (const std::system_error&) {
             stalled_upgrade_failures.fetch_add(1);
         }
@@ -554,7 +556,7 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
     const auto tls_endpoint = tls_reservation.endpoint();
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 2}).server({.idle_timeout_ = 15s, .connection_scan_interval_ = 5ms, .write_timeout_ = 150ms}).listen({.address_ = "127.0.0.1", .http_ = plain_endpoint.port(), .https_ = tls_endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}).on_error([](ruvia::context& c, ruvia::http_error_info error) -> ruvia::task<ruvia::http_response> {
+    app.workers({.worker_count_ = 2}).server({.idle_timeout_ = 15s, .connection_scan_interval_ = 5ms, .write_timeout_ = 150ms}).set_listeners({{.address_ = "127.0.0.1", .http_ = plain_endpoint.port(), .https_ = tls_endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}).on_error([](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
         errors.fetch_add(1);
         std::cerr << "stream_disconnect error: " << error.code() << ": " << error.message() << '\n';
         co_return c.text("unexpected-error", {.status_ = error.status()});

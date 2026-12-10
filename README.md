@@ -5,8 +5,8 @@ Ruvia 是基于 C++20 协程的 HTTP/Web 框架，提供协程路由处理、声
 | 库目录 | CMake Target | 职责与公开依赖 |
 | --- | --- | --- |
 | `ruvia-core` | `ruvia::core` | 协程任务、事件循环、有界通道、连接槽位池与阻塞卸载池；依赖 standalone Asio、`Threads::Threads` 与 mimalloc。 |
-| `ruvia-http` | `ruvia::http` | 独立 sans-I/O 的 HTTP/1.0、HTTP/1.1、可选 HTTP/2 与 HTTP/3、声明式类型化 Model/JSON、内容压缩及 WebSocket 协议层；公开依赖 `tl::expected`（`tl-expected`），HTTP/2 会话与 HPACK 内部封装 nghttp2，HTTP/3 的 QPACK/QUIC 内部封装 nghttp3 与 ngtcp2。 |
-| `ruvia-web` | `ruvia::web` | 服务端、出站客户端、路由、中间件、Model 请求绑定、Session 抽象、TLS 与 JWT；零 DB/Redis 依赖与宏，依赖 `ruvia::core`、`ruvia::http` 与 OpenSSL 3.0+，HTTP/3 通过 ngtcp2 的 OpenSSL 适配层接入 QUIC TLS。 |
+| `ruvia-http` | `ruvia::http` | 独立 sans-I/O 的 HTTP/1.0、HTTP/1.1、可选 HTTP/2 与 HTTP/3、首部/字段块（`http_field_block`）、Cookie/Multipart、内容压缩、Capsule 及 WebSocket 帧协议层；公开依赖 `tl::expected`（`tl-expected`），HTTP/2 会话与 HPACK 内部封装 nghttp2，HTTP/3 的 QPACK/QUIC 内部封装 nghttp3 与 ngtcp2。 |
+| `ruvia-web` | `ruvia::web` | 服务端、出站客户端、路由、中间件、声明式类型化 Model/JSON/Form/Schema 与校验、Session 抽象、TLS 与 JWT；零 DB/Redis 依赖与宏，依赖 `ruvia::core`、`ruvia::http` 与 OpenSSL 3.0+，HTTP/3 通过 ngtcp2 的 OpenSSL 适配层接入 QUIC TLS。 |
 | `ruvia-db` | `ruvia::db` | 可选数据访问层：PostgreSQL / MariaDB 连接池、事务、迁移、跨方言 SQL/DDL 与 PostgreSQL 专有方言、关系型 ORM、查询缓存、Redis / RediSearch ORM 与 Redis Session；依赖 `ruvia::web` 及按需启用的 PostgreSQL / MariaDB / hiredis 驱动。 |
 
 ## 构建与接入
@@ -14,6 +14,8 @@ Ruvia 是基于 C++20 协程的 HTTP/Web 框架，提供协程路由处理、声
 需要 CMake 3.28+、支持 C++20 的编译器，以及已引导的 vcpkg 检出目录（设置环境变量 `VCPKG_ROOT`）。Linux 可使用 glibc 或项目的 musl 工具链；Windows 要求 MSVC 与静态运行时。
 
 构建选项、依赖要求与安装包/子项目接入统一见[构建、安装与 CMake 接入](doc/README.md#2-构建安装与-cmake-接入)。
+
+从 `1.3.x` 试用 `2.0.0-b1` 时，先阅读 [2.0 Beta 升级指南](doc/README.md#从-13x-升级到-20-beta)。
 
 ## 快速开始与最小上手
 

@@ -55,120 +55,23 @@ using http2_field_list = http_binary_field_section<nghttp2_nv, NGHTTP2_NV_FLAG_N
 }
 
 struct http2_header_decode_context final {
-    http2_header_decode_context(http2_stream_state& stream_value, std::size_t max_header_list_size = max_http_header_bytes) noexcept :
+    http2_header_decode_context(http2_stream_state* stream_value, std::size_t max_header_list_size = max_http_header_bytes) noexcept :
         stream_(stream_value),
         decoded_header_list_size_(max_header_list_size) {}
 
-    http2_stream_state& stream_;
+    http2_stream_state* stream_;
     binary_field_section_size decoded_header_list_size_;
     http_field_section_budget trailer_budget_{http_trailer_section_budget()};
-    request_field_state request_fields_{request_field_framing::binary};
 };
 
-[[nodiscard]] inline bool http2_on_decoded_initial_header(http2_header_decode_context& context_value, std::string_view name, std::string_view value, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) {
-    if (!context_value.decoded_header_list_size_.add(name, value)) {
-        return false;
-    }
-
-    auto& stream = context_value.stream_;
-    if (name.empty()) {
-        return false;
-    }
-
-    if (name.front() == ':') {
-        if (stream.regular_header_seen()) {
-            return false;
-        }
-        if (name == ":method") {
-            if (stream.has_method() || !is_valid_http_method_token(value)) {
-                return false;
-            }
-            stream.assign_request_method(value);
-            stream.record_request_pseudo_header(http2_request_pseudo_header::method);
-            return true;
-        }
-        if (name == ":protocol") {
-            if (stream.has_protocol() || !is_valid_http_header_name(value)) {
-                return false;
-            }
-            stream.set_protocol(value);
-            stream.record_request_pseudo_header(http2_request_pseudo_header::protocol);
-            return true;
-        }
-        if (name == ":scheme") {
-            if (stream.has_scheme() || !is_valid_uri_scheme(value)) {
-                return false;
-            }
-            stream.assign_request_scheme(value);
-            stream.mark_scheme(http_uri_scheme_default_port(value));
-            stream.record_request_pseudo_header(http2_request_pseudo_header::scheme);
-            return true;
-        }
-        if (name == ":authority") {
-            if (stream.has_authority() || !is_valid_uri_authority(value)) {
-                return false;
-            }
-            stream.assign_request_authority(value);
-            stream.mark_authority();
-            stream.record_request_pseudo_header(http2_request_pseudo_header::authority);
-            return true;
-        }
-        if (name == ":path") {
-            // Only syntax can be checked here; :method and :scheme may follow.
-            if (stream.has_path() || (!value.empty() && value != "*" && !is_valid_binary_request_path_components(value, target_policy))) {
-                return false;
-            }
-            stream.assign_request_path(value);
-            stream.mark_path();
-            stream.record_request_pseudo_header(http2_request_pseudo_header::path);
-            return true;
-        }
-        return false;
-    }
-
-    if (!http2_is_valid_regular_header(name, value)) {
-        return false;
-    }
-    stream.mark_regular_header_seen();
-    const auto kind = classify_http_field(name);
-    if (validate_request_field(kind, value, http_field_list_role::recipient, context_value.request_fields_) != request_field_status::ok) {
-        return false;
-    }
-    switch (kind) {
-        case http_field_kind::host:
-            if (stream.has_authority() && !authority_matches_host(stream.request_authority(), value, stream.scheme_default_port())) {
-                return false;
-            }
-            stream.mark_host(stream.remote_header_count());
-            break;
-        case http_field_kind::cookie:
-            return stream.append_request_cookie_crumb(value);
-        case http_field_kind::expect:
-            // Expect is an extensible semantic list. Preserve unsupported but
-            // syntactically valid members for the Web product's 417 policy.
-            stream.parse_request_expectation_field(value);
-            break;
-        case http_field_kind::content_length: {
-            http_content_length_state content_length;
-            if (content_length.parse_field(value) != http_content_length_parse_status::ok || !stream.declare_remote_content_length(*content_length.value())) {
-                return false;
-            }
-            break;
-        }
-        default:
-            break;
-    }
-    return stream.append_remote_header(name, value, kind);
-}
-
-[[nodiscard]] inline bool http2_on_decoded_trailer(http2_header_decode_context& context_value, http_connection_role receiver, std::string_view name, std::string_view value) {
+[[nodiscard]] inline bool http2_on_decoded_trailer(http2_header_decode_context& context_value, http_field_block& trailers, http_connection_role receiver, std::string_view name, std::string_view value) {
     if (!context_value.decoded_header_list_size_.add(name, value)) {
         return false;
     }
 
     switch (classify_received_binary_trailer(context_value.trailer_budget_, receiver, name, value)) {
         case binary_trailer_field_disposition::retain:
-            context_value.stream_.append_remote_trailer(name, value);
+            trailers.append(name, value);
             return true;
         case binary_trailer_field_disposition::discard:
             return true;
@@ -214,7 +117,7 @@ struct http2_data_record final {
 // alternative: an empty queue is represented by peek_event() returning null.
 class http2_queued_event final {
 public:
-    using value_type = std::variant<http_stream_informational_head_event, http2_request_head_event, http_stream_response_head_event, http2_data_record, http_stream_message_end_event, http2_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, http2_goaway_event, http2_push_promise_event, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, http2_received_settings, http2_received_window_update, http2_received_priority>;
+    using value_type = std::variant<http_stream_informational_head_event, http_stream_request_head_event, http_stream_response_head_event, http2_data_record, http_stream_message_end_event, http_stream_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, http2_goaway_event, http2_push_promise_event, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, http2_received_settings, http2_received_window_update, http2_received_priority>;
 
     template <typename event_type>
         requires(!std::is_same_v<event_type, http2_queued_event>)
@@ -280,7 +183,7 @@ public:
         segments_.push_back(segment_type{begin, bytes_.size(), stream_id, is_data});
     }
 
-    [[nodiscard]] http2_output_batch_result drain_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer_type observer, void* observer_context) {
+    [[nodiscard]] http2_output_batch_result drain_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer observer, void* observer_context) {
         if (consumed_ == bytes_.size()) {
             return {http2_output_batch_status::empty, 0};
         }
@@ -776,18 +679,21 @@ private:
 };
 
 // The local SETTINGS frame of the connection preface. Only a client may
-// advertise ENABLE_PUSH=1 (RFC 9113 §6.5.2).
-[[nodiscard]] inline std::array<nghttp2_settings_entry, 8> http2_local_settings_entries(bool enable_push, const http2_local_settings& settings) noexcept {
-    return {{
-        {NGHTTP2_SETTINGS_HEADER_TABLE_SIZE, settings.header_table_size_},
-        {NGHTTP2_SETTINGS_ENABLE_PUSH, enable_push ? 1U : 0U},
-        {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, settings.max_concurrent_streams_},
-        {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, settings.initial_window_size_},
-        {NGHTTP2_SETTINGS_MAX_FRAME_SIZE, settings.max_frame_size_},
-        {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, settings.max_header_list_size_},
-        {NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL, settings.enable_connect_protocol_},
-        {NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES, 1},
-    }};
+// advertise ENABLE_PUSH=1 (RFC 9113 §6.5.2), and only a server may advertise
+// ENABLE_CONNECT_PROTOCOL (RFC 8441 §3).
+[[nodiscard]] inline std::size_t http2_local_settings_entries(http_connection_role role, bool enable_push, const http2_local_settings& settings, std::array<nghttp2_settings_entry, 8>& out) noexcept {
+    std::size_t count = 0;
+    out[count++] = {NGHTTP2_SETTINGS_HEADER_TABLE_SIZE, settings.header_table_size_};
+    out[count++] = {NGHTTP2_SETTINGS_ENABLE_PUSH, enable_push ? 1U : 0U};
+    out[count++] = {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, settings.max_concurrent_streams_};
+    out[count++] = {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, settings.initial_window_size_};
+    out[count++] = {NGHTTP2_SETTINGS_MAX_FRAME_SIZE, settings.max_frame_size_};
+    out[count++] = {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, settings.max_header_list_size_};
+    if (role == http_connection_role::server) {
+        out[count++] = {NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL, settings.enable_connect_protocol_};
+    }
+    out[count++] = {NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES, 1};
+    return count;
 }
 
 class http2_local_connection_open final {};
@@ -904,9 +810,28 @@ struct http2_extension_payload final {
     std::string_view field_value_{};
 };
 
+struct http2_engine_options final {
+    bool enable_push_{false};
+    bool receive_origin_advertisements_{false};
+    bool receive_frame_metadata_{false};
+    http2_frame_observer frame_observer_{nullptr};
+    http2_header_observer header_observer_{nullptr};
+    void* observer_context_{nullptr};
+    std::uint32_t max_non_progress_frames_{1000};
+    std::uint32_t header_table_size_{4096};
+    std::uint32_t max_concurrent_streams_{128};
+    std::uint32_t initial_window_size_{1024 * 1024};
+    std::uint32_t max_frame_size_{http2_default_max_frame_size};
+    std::uint32_t max_header_list_size_{static_cast<std::uint32_t>(max_http_header_bytes)};
+    bool enable_connect_protocol_{true};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
+    http_codec_memory* memory_{nullptr};
+    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+};
+
 class http2_engine final {
 public:
-    http2_engine(http_connection_role role, const http2_connection_options& options);
+    http2_engine(http_connection_role role, const http2_engine_options& options);
     ~http2_engine();
     http2_engine(const http2_engine&) = delete;
     http2_engine& operator=(const http2_engine&) = delete;
@@ -938,7 +863,7 @@ public:
     [[nodiscard]] http2_stream_receive_status stream_receive_status(std::uint32_t stream_id) const noexcept;
 
     // --- outbound --------------------------------------------------------------
-    [[nodiscard]] http2_output_batch_result drain_output_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer_type observer, void* observer_context);
+    [[nodiscard]] http2_output_batch_result drain_output_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer observer, void* observer_context);
     [[nodiscard]] bool wants_write() const noexcept {
         return output_.wants_write();
     }
@@ -948,11 +873,11 @@ public:
     // semantics are rejected as well.
     [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(std::uint32_t stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date);
     [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(std::uint32_t stream_id, http_response head, http_response_trailer_intent trailer_intent, std::optional<std::time_t> generated_date);
-    [[nodiscard]] http_data_submit_result submit_data(std::uint32_t stream_id, std::string_view chunk, http2_end_stream end_stream, std::size_t max_payload_bytes);
+    [[nodiscard]] http_data_submit_result submit_data(std::uint32_t stream_id, std::string_view chunk, http_stream_end end_stream, std::size_t max_payload_bytes);
     [[nodiscard]] http_submit_status submit_interim_response_head(std::uint32_t stream_id, const http_interim_response_head& response);
     [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(std::uint32_t stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options, std::optional<std::time_t> generated_date);
     [[nodiscard]] http_submit_status submit_connect_response_head(std::uint32_t stream_id, const http_response& response, std::optional<std::time_t> generated_date);
-    [[nodiscard]] tl::expected<http2_request_head_event, http2_push_submit_error> submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request);
+    [[nodiscard]] tl::expected<http_stream_request_head_event, http2_push_submit_error> submit_push_promise(std::uint32_t associated_stream_id, const http_request_head_view& request);
     [[nodiscard]] http_finish_status finish_request(std::uint32_t stream_id, std::span<const http_header_view> trailers = {});
     [[nodiscard]] http_finish_status finish_response(std::uint32_t stream_id, const http_response_trailer_section& trailers);
     [[nodiscard]] http_finish_status finish_stream(std::uint32_t stream_id);
@@ -990,6 +915,9 @@ public:
     }
     [[nodiscard]] bool drained() const noexcept {
         return drain_final() && streams_.size() == 0;
+    }
+    [[nodiscard]] std::size_t live_native_memory_bytes() const noexcept {
+        return memory_.live_bytes();
     }
     [[nodiscard]] bool header_block_in_progress() const noexcept {
         return inbound_header_block_bytes_.has_value();
@@ -1041,16 +969,18 @@ private:
         push_promise,
     };
     struct header_block_type final {
-        header_block_type(header_block_kind kind, http2_stream_state& stream, std::size_t max_header_list_size) noexcept :
+        header_block_type(header_block_kind kind, http2_stream_state* stream, std::size_t max_header_list_size) noexcept :
             kind_(kind),
             context_(stream, max_header_list_size) {}
 
         header_block_kind kind_;
         http2_header_decode_context context_;
-        // Response heads: a 1xx keeps its fields separately from the final head.
-        std::vector<http_header> informational_fields_;
+        std::optional<binary_request_head_decoder> request_decoder_;
+        // Response heads (1xx or final) and trailers write into one field block.
+        http_field_block fields_;
         std::optional<http_received_status> status_;
         http_response_content_semantics content_semantics_{http_response_content_semantics::with_content};
+        std::uint32_t push_promised_stream_id_{0};
         bool saw_regular_{false};
         // PUSH_PROMISE on a connected tunnel (RFC 9113 §8.5): decoded, then refused.
         bool reject_connected_tunnel_{false};
@@ -1086,7 +1016,7 @@ private:
     void record_callback_failure() noexcept;
 
     int on_begin_frame(const nghttp2_frame_hd& header);
-    // The non-progress frame budget (http2_connection_options::max_non_progress_frames_).
+    // The non-progress frame budget (max_non_progress_frames_).
     void charge_non_progress_frame();
     void refund_non_progress_frames(std::size_t data_bytes) noexcept;
     int receive_input(std::string_view input);
@@ -1111,9 +1041,9 @@ private:
     // Validates one decoded field against the active block; false is malformed.
     [[nodiscard]] bool accept_header_field(std::string_view name, std::string_view value);
     void finish_header_block(const nghttp2_frame& frame);
-    [[nodiscard]] bool finish_request_head(http2_stream_state& stream);
+    [[nodiscard]] bool finish_request_head(http2_stream_state& stream, header_block_type& block);
     [[nodiscard]] bool finish_response_head(http2_stream_state& stream, header_block_type& block);
-    [[nodiscard]] bool finish_trailers(http2_stream_state& stream);
+    [[nodiscard]] bool finish_trailers(http2_stream_state& stream, header_block_type& block);
     void finish_push_promise(const nghttp2_frame& frame, header_block_type& block);
     // nghttp2 discards a PUSH_PROMISE whose associated stream closes before the
     // block ends; the promised stream it already reserved is cancelled here.
@@ -1130,7 +1060,7 @@ private:
     void reject_header_block(std::uint32_t stream_id, bool malformed_request_head);
 
     // Emit message_head (and message_end when the peer already ended the stream).
-    void emit_request_headers(http2_stream_state& stream);
+    void emit_request_headers(http2_stream_state& stream, header_block_type& block);
 
     // --- stream lifecycle -------------------------------------------------------
     [[nodiscard]] http2_stream_state* create_stream(std::uint32_t stream_id);
@@ -1138,7 +1068,7 @@ private:
     // Queues the staged request fields as the next client stream's HEADERS.
     // A failure consumes neither a stream identifier nor a concurrency slot.
     template <typename prepare_type>
-    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_local_request_head(http2_end_stream end_stream, const prepare_type& prepare);
+    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_local_request_head(http_stream_end end_stream, const prepare_type& prepare);
     [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_regular_request_head(const http_request_head_view& request);
     [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_connect_request_head(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source);
     [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_extended_connect_request_head(const http_request_head_view& request, std::string_view authority);
@@ -1150,14 +1080,14 @@ private:
     void consume_received(std::uint32_t stream_id, std::size_t bytes);
 
     // Submits HEADERS for `stream` from the staged field list.
-    void submit_header_frames(http2_stream_state& stream, http2_end_stream end_stream);
+    void submit_header_frames(http2_stream_state& stream, http_stream_end end_stream);
     [[nodiscard]] std::optional<http_response_head_error> response_head_admission_error(const http2_stream_state* stream, http_status_code status) const noexcept;
-    [[nodiscard]] bool commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_framed_response_head_plan& head_plan, http2_end_stream end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date);
+    [[nodiscard]] bool commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_framed_response_head_plan& head_plan, http_stream_end end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date);
     void commit_connect_response_head(http2_stream_state& stream, bool terminal_remote_half);
     void apply_response_priority(http2_stream_state& stream, const http_response_headers& headers);
     // Sends `bytes` (already clamped to both send windows) as DATA within this
     // call; the session drain copies them into output_ before it returns.
-    void send_data(std::uint32_t stream_id, std::string_view bytes, http2_end_stream end_stream);
+    void send_data(std::uint32_t stream_id, std::string_view bytes, http_stream_end end_stream);
     // Commits the local END_STREAM, then sends it as empty DATA or with the
     // staged trailer fields.
     void end_local_stream(http2_stream_state& stream, bool empty_data);
@@ -1224,9 +1154,6 @@ private:
     std::vector<std::uint32_t> owner_resets_;
     std::string extension_payload_;
     std::optional<header_block_type> header_block_;
-    // A PUSH_PROMISE's request decodes into scratch storage; the promised
-    // stream's own receive state awaits the pushed response.
-    std::optional<http2_stream_state> push_scratch_;
     std::uint32_t push_associated_stream_id_{0};
     std::exception_ptr callback_failure_;
 
@@ -1245,8 +1172,8 @@ private:
     std::size_t inbound_payload_remaining_{0};
     std::optional<std::uint64_t> inbound_header_block_bytes_;
     bool end_header_block_on_payload_end_{false};
-    http2_frame_observer_type frame_observer_{nullptr};
-    http2_header_observer_type header_observer_{nullptr};
+    http2_frame_observer frame_observer_{nullptr};
+    http2_header_observer header_observer_{nullptr};
     void* observer_context_{nullptr};
     http2_frame_metadata observed_frame_{};
     std::uint64_t observed_next_sequence_{0};

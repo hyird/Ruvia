@@ -18,6 +18,7 @@
 #include <asio/error.hpp>
 #include <asio/ip/address.hpp>
 #include <asio/ip/tcp.hpp>
+#include <tl/expected.hpp>
 
 #include "http_client_config_storage.h"
 #include "http_client_pool.h"
@@ -314,7 +315,7 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
         const bool include_received = config_.received_cookies_ != http_client_received_cookie_policy::ignore;
         jar_->visit_matching_cookies(request.target(), include_received, std::chrono::system_clock::now(), [&](std::string_view name, std::string_view value) {
             const auto pair_size = cookie_request_pair_size(name, value);
-            (void)write_cookie_request_pair(ensure_cookie_space(pair_size), name, value);
+            (void)write_cookie_request_pair(std::span<char>(ensure_cookie_space(pair_size), pair_size), name, value);
         });
     }
     const auto cookie_header_view = cookie_overflowed ? std::string_view(scratch.overflow_cookie_header_) : std::string_view(scratch.inline_cookie_header_.data(), inline_cookie_size);
@@ -335,7 +336,7 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
     return result;
 }
 
-void client_request_policy::retain_response_cookies(std::string_view request_target, std::span<const http_header> headers) {
+void client_request_policy::retain_response_cookies(std::string_view request_target, const http_header_range_view& headers) {
     if (!jar_ || config_.received_cookies_ == http_client_received_cookie_policy::ignore) {
         return;
     }
@@ -355,15 +356,26 @@ void append_query_component(std::string& output, std::string_view value) {
     }
 }
 
-void replace_field(std::vector<http_header>& fields, std::string_view name, std::string_view value) {
+void set_request_header(std::vector<http_header>& fields, std::string_view name, std::string_view value) {
     http_header replacement(name, value);
     const auto found = std::ranges::find_if(fields, [name](const http_header& field) {
         return http_ascii_equals_ignore_case(field.name(), name);
     });
     if (found == fields.end()) {
         fields.push_back(std::move(replacement));
-    } else {
-        *found = std::move(replacement);
+        return;
+    }
+    *found = std::move(replacement);
+    fields.erase(
+        std::remove_if(found + 1, fields.end(), [name](const http_header& field) {
+        return http_ascii_equals_ignore_case(field.name(), name);
+    }),
+        fields.end());
+}
+
+void validate_tunnel_policy(const http_client_tunnel_config& config, const char* message) {
+    if (config.max_chunk_bytes_ == 0 || config.max_chunk_bytes_ > default_max_buffered_body_bytes || (config.idle_timeout_ && config.idle_timeout_->value().count() <= 0)) {
+        throw std::invalid_argument(message);
     }
 }
 
@@ -442,11 +454,15 @@ http_client_request http_client_ref::options(std::string_view path) const {
     return request("OPTIONS", path);
 }
 
-http_client_request& http_client_request::header(std::string_view name, std::string_view value) & {
-    replace_field(headers_, name, value);
+http_client_request& http_client_request::set_header(std::string_view name, std::string_view value) & {
+    set_request_header(headers_, name, value);
     return *this;
 }
-http_client_request& http_client_request::headers(argument_list<http_header_view> fields) & {
+http_client_request& http_client_request::append_header(std::string_view name, std::string_view value) & {
+    headers_.emplace_back(name, value);
+    return *this;
+}
+http_client_request& http_client_request::append_headers(argument_list<http_header_view> fields) & {
     append_request_headers(headers_, fields.span());
     return *this;
 }
@@ -468,7 +484,7 @@ http_client_request& http_client_request::query(std::string_view name, std::stri
     return *this;
 }
 http_client_request& http_client_request::body(outbound_bytes value) & {
-    body_ = std::move(value).take_string();
+    body_ = std::move(value).take_text();
     has_body_ = true;
     return *this;
 }
@@ -491,11 +507,9 @@ http_client_request& http_client_request::redirects(std::size_t maximum) & {
     return *this;
 }
 
-task<http_client_tunnel_result> http_client_request::connect(http_client_tunnel_config config) && {
+task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_request::upgrade(http_client_tunnel_config config) && {
     client_.registration_.require_active();
-    if (config.max_chunk_bytes_ == 0 || config.max_chunk_bytes_ > default_max_buffered_body_bytes) {
-        throw std::invalid_argument("invalid HTTP Upgrade tunnel policy");
-    }
+    validate_tunnel_policy(config, "invalid HTTP Upgrade tunnel policy");
     detail::http_client_request_storage request(std::move(method_), std::move(target_), std::move(headers_));
     request.options_ = std::move(request_options_);
     request.informational_ = std::move(informational_callback_);
@@ -508,7 +522,7 @@ task<http_client_tunnel_result> http_client_request::connect(http_client_tunnel_
     return client_.registration_.attach(client_.pool_->open_tunnel(std::move(request), config, client_.options_));
 }
 
-task<http_client_response> http_client_request::send() && {
+task<tl::expected<http_client_response, http_client_failure>> http_client_request::send() && {
     client_.registration_.require_active();
     if (max_redirects_ == 0) {
         detail::http_client_request_storage stored(std::move(method_), std::move(target_), std::move(headers_));
@@ -540,204 +554,214 @@ namespace {
 
 }  // namespace
 
-task<http_client_response> http_client_request::follow_redirects(http_client_request request, std::optional<http_client_response> initial_response, std::optional<operation_deadline> initial_deadline) {
+task<tl::expected<http_client_response, http_client_failure>> http_client_request::follow_redirects(http_client_request request, std::optional<http_client_response> initial_response, std::optional<operation_deadline> initial_deadline) {
     // Start one deadline with the cold operation, or retain the upload handoff's
     // existing bound. The same frame owns the request throughout every hop.
     const auto total = initial_deadline.has_value() ? *initial_deadline : operation_deadline(request.client_.options_.timeout_).constrained_by(request.client_.pool_->config().request_timeout_);
     const bool upload_initial_hop = initial_response.has_value();
     std::shared_ptr<const std::string> replay_body;
     std::string fragment_suffix;
-    for (std::size_t redirects = 0;; ++redirects) {
-        std::optional<http_client_response> hop_response;
-        if (redirects == 0 && initial_response.has_value()) {
-            hop_response.emplace(std::move(*initial_response));
-            initial_response.reset();
-        } else {
-            request.client_.registration_.require_active();
-            if (total.expired()) {
-                throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP redirect deadline expired", std::nullopt, nullptr, redirects != 0, redirects);
-            }
-            request.client_.options_.timeout_ = total.timeout();
-            const bool last_hop = redirects == request.max_redirects_;
-            auto task_value = [&] {
-                auto stored = last_hop
-                    ? detail::http_client_request_storage(std::move(request.method_), std::move(request.target_), std::move(request.headers_))
-                    : detail::http_client_request_storage(request.method_, request.target_, request.headers_);
-                stored.options_ = last_hop ? std::move(request.request_options_) : detail::copy_http_client_request_settings(request.request_options_);
-                stored.informational_ = last_hop ? std::move(request.informational_callback_) : request.informational_callback_;
-                stored.pool_owner_ = request.client_.pool_owner_;
-                stored.set_host_stop(request.client_.host_stop_token_);
-                if (request.has_body_) {
-                    // A prior hop's driver may still have a pending write after
-                    // delivering its response head. Each driver keeps its own share.
-                    if (!last_hop && !replay_body && request.body_.size() > std::string{}.capacity()) {
-                        replay_body = std::make_shared<const std::string>(std::move(request.body_));
-                    }
-                    if (replay_body) {
-                        stored.share_body(last_hop ? std::move(replay_body) : replay_body);
-                    } else {
-                        stored.set_body(last_hop ? std::move(request.body_) : request.body_);
-                    }
-                }
-                return request.client_.pool_->execute(std::move(stored), request.client_.options_);
-            }();
-            try {
-                if (redirects != 0 || upload_initial_hop) {
-                    hop_response.emplace(co_await request.client_.registration_.attach(std::move(task_value)));
-                } else {
-                    hop_response.emplace(co_await std::move(task_value));
-                }
-            } catch (const http_client_error& error) {
-                if (redirects != 0 && error.redirect_hops() == 0) {
-                    throw http_client_error(error.code(), error.what(), error.status(), error.connection_info(), error.request_written(), redirects);
-                }
-                throw;
-            }
-        }
-
-        auto response = std::move(*hop_response);
-        if (redirects == request.max_redirects_) {
-            co_return response;
-        }
-        const auto status = response.status();
-        if (!is_http_redirect_status(status)) {
-            co_return response;
-        }
-        const auto action = plan_http_client_redirect_request(request.method_, status);
-        const bool drop = action != http_client_redirect_request_action::preserve;
-        if (upload_initial_hop && redirects == 0 && !drop) {
-            co_return response;
-        }
-
-        const auto location_lookup = response.unique_header("location");
-        if (location_lookup.status_ == unique_lookup_status::repeated) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_error), "repeated redirect Location", std::nullopt, &response.connection_info(), true, redirects);
-        }
-        if (location_lookup.status_ == unique_lookup_status::absent) {
-            co_return response;
-        }
-        const std::string_view location = location_lookup.value_;
-        const auto current_origin = request_origin(request.client_, request.request_options_);
-        const std::string_view source_target = request.target_;
-        const bool source_asterisk = source_target == "*";
-        // RFC 9112 §§3.2.1, 3.3: OPTIONS * has an empty URI path, which
-        // projects to "/" when resolving a resource's origin-form target.
-        const auto resolution_target = source_asterisk ? std::string_view("/") : source_target;
-        auto resolved = resolve_http_client_redirect_target(current_origin, {.current_target_ = resolution_target, .location_ = location, .request_target_policy_ = request.client_.pool_->config().request_target_policy_});
-        if (!resolved) {
-            co_return response;
-        }
-        auto* next = &*resolved;
-        const bool has_custom_policy = static_cast<bool>(request.redirect_observer_) || static_cast<bool>(request.async_redirect_observer_);
-        const auto reference = source_asterisk || has_custom_policy ? http_trim_ows(location) : std::string_view{};
-        const bool query_only = source_asterisk && reference.starts_with('?');
-        const bool inherit_empty_path = source_asterisk && (query_only || reference.empty() || reference.front() == '#');
-        // Without a resource path or query, an unchanged OPTIONS remains server-wide.
-        const bool keep_asterisk = inherit_empty_path && !query_only && !drop;
-
-        const bool cross_origin = next->cross_origin();
-        std::string_view location_fragment_suffix;
-        if (has_custom_policy) {
-            // RFC 9110 §10.2.2: inherit only when the fragment component is
-            // missing. Retain the '#' so an explicitly empty fragment replaces it.
-            if (const auto hash = reference.find('#'); hash != std::string_view::npos) {
-                location_fragment_suffix = reference.substr(hash);
-            }
-            const auto target = keep_asterisk ? source_target : next->target();
-            const auto source_url = format_origin_target_url(current_origin, source_asterisk ? std::string_view{} : source_target, fragment_suffix);
-            // The leading slash for an empty URI path belongs only to origin-form.
-            const auto target_path_and_query = inherit_empty_path ? next->target().substr(1) : next->target();
-            const auto target_url = format_origin_target_url(next->origin(), target_path_and_query, location_fragment_suffix.empty() ? std::string_view(fragment_suffix) : location_fragment_suffix);
-            const http_client_redirect_hop hop_event(redirects, current_origin, source_target, source_url, response.connection_info(), status, location, next->origin(), target, target_url, cross_origin);
-            if (request.redirect_observer_) {
-                if (!request.redirect_observer_(hop_event)) {
-                    co_return response;
-                }
+    try {
+        for (std::size_t redirects = 0;; ++redirects) {
+            std::optional<http_client_response> hop_response;
+            if (redirects == 0 && initial_response.has_value()) {
+                hop_response.emplace(std::move(*initial_response));
+                initial_response.reset();
+            } else {
                 request.client_.registration_.require_active();
-            }
-            if (request.async_redirect_observer_) {
-                stop_source deadline_stop;
-                stop_group cancellation{request.client_.options_.stop_token_, request.client_.host_stop_token_, deadline_stop.token()};
-                worker_timer_registration timer;
-                if (const auto deadline_value = total.deadline()) {
-                    (void)timer.schedule(request.client_.pool_->worker(), *deadline_value, [&deadline_stop](worker_timer_status outcome) noexcept {
-                        if (outcome == worker_timer_status::expired) {
-                            deadline_stop.request_stop();
+                if (total.expired()) {
+                    throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP redirect deadline expired", std::nullopt, nullptr, redirects != 0, redirects);
+                }
+                request.client_.options_.timeout_ = total.timeout();
+                const bool last_hop = redirects == request.max_redirects_;
+                auto task_value = [&] {
+                    auto stored = last_hop
+                        ? detail::http_client_request_storage(std::move(request.method_), std::move(request.target_), std::move(request.headers_))
+                        : detail::http_client_request_storage(request.method_, request.target_, request.headers_);
+                    stored.options_ = last_hop ? std::move(request.request_options_) : detail::copy_http_client_request_settings(request.request_options_);
+                    stored.informational_ = last_hop ? std::move(request.informational_callback_) : request.informational_callback_;
+                    stored.pool_owner_ = request.client_.pool_owner_;
+                    stored.set_host_stop(request.client_.host_stop_token_);
+                    if (request.has_body_) {
+                        // A prior hop's driver may still have a pending write after
+                        // delivering its response head. Each driver keeps its own share.
+                        if (!last_hop && !replay_body && request.body_.size() > std::string{}.capacity()) {
+                            replay_body = std::make_shared<const std::string>(std::move(request.body_));
                         }
-                    });
-                }
-                const auto require_live_observer = [&]() {
-                    if (total.expired()) {
-                        throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP redirect policy deadline expired", std::nullopt, &response.connection_info(), true, redirects);
+                        if (replay_body) {
+                            stored.share_body(last_hop ? std::move(replay_body) : replay_body);
+                        } else {
+                            stored.set_body(last_hop ? std::move(request.body_) : request.body_);
+                        }
                     }
-                    if (cancellation.token().stop_requested()) {
-                        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP redirect policy cancelled", std::nullopt, &response.connection_info(), true, redirects);
+                    return request.client_.pool_->execute(std::move(stored), request.client_.options_);
+                }();
+                auto hop_result = (redirects != 0 || upload_initial_hop)
+                    ? co_await request.client_.registration_.attach(std::move(task_value))
+                    : co_await std::move(task_value);
+                if (!hop_result) {
+                    const auto& failure = hop_result.error();
+                    if (redirects != 0 && failure.redirect_hops() == 0) {
+                        co_return tl::unexpected(http_client_failure(
+                            failure.code(),
+                            failure.message(),
+                            failure.status(),
+                            failure.connection_info(),
+                            failure.request_written(),
+                            redirects,
+                            failure.issues()));
                     }
-                };
-                require_live_observer();
-                const auto accepted = co_await request.async_redirect_observer_(hop_event, cancellation.token());
-                require_live_observer();
-                if (!accepted) {
-                    co_return response;
+                    co_return tl::unexpected(std::move(hop_result.error()));
                 }
-                request.client_.registration_.require_active();
+                hop_response.emplace(std::move(*hop_result));
             }
-        }
 
-        auto next_pool = request.client_.pool_owner_;
-        if (cross_origin) {
-            if (!has_custom_policy && request.client_.scheme() == http_scheme::https && next->scheme() != http_scheme::https) {
+            auto response = std::move(*hop_response);
+            if (redirects == request.max_redirects_) {
                 co_return response;
             }
-            auto authority = format_http_origin_authority(next->origin());
-            // Route overrides belong to the origin that set them.
-            clear_route_overrides(request.request_options_);
-            if (!request.client_.pool_->config().fixed_origin_ && has_custom_policy && next->scheme() == request.client_.scheme()) {
-                // An alias without a fixed origin reaches the accepted origin itself.
-                request.request_options_.authority_.emplace(std::move(authority));
-            } else {
-                if (request.client_.registry_ == nullptr) {
-                    co_return response;
+            const auto status = response.status();
+            if (!is_http_redirect_status(status)) {
+                co_return response;
+            }
+            const auto action = plan_http_client_redirect_request(request.method_, status);
+            const bool drop = action != http_client_redirect_request_action::preserve;
+            if (upload_initial_hop && redirects == 0 && !drop) {
+                co_return response;
+            }
+
+            const auto location_lookup = response.unique_header("location");
+            if (location_lookup.status_ == unique_lookup_status::repeated) {
+                throw http_client_error(make_error_code(http_client_errc::protocol_error), "repeated redirect Location", std::nullopt, &response.connection_info(), true, redirects);
+            }
+            if (location_lookup.status_ == unique_lookup_status::absent) {
+                co_return response;
+            }
+            const std::string_view location = location_lookup.value_;
+            const auto current_origin = request_origin(request.client_, request.request_options_);
+            const std::string_view source_target = request.target_;
+            const bool source_asterisk = source_target == "*";
+            // RFC 9112 §§3.2.1, 3.3: OPTIONS * has an empty URI path, which
+            // projects to "/" when resolving a resource's origin-form target.
+            const auto resolution_target = source_asterisk ? std::string_view("/") : source_target;
+            auto resolved = resolve_http_client_redirect_target(current_origin, {.current_target_ = resolution_target, .location_ = location, .request_target_policy_ = request.client_.pool_->config().request_target_policy_});
+            if (!resolved) {
+                co_return response;
+            }
+            auto* next = &*resolved;
+            const bool has_custom_policy = static_cast<bool>(request.redirect_observer_) || static_cast<bool>(request.async_redirect_observer_);
+            const auto reference = source_asterisk || has_custom_policy ? http_trim_ows(location) : std::string_view{};
+            const bool query_only = source_asterisk && reference.starts_with('?');
+            const bool inherit_empty_path = source_asterisk && (query_only || reference.empty() || reference.front() == '#');
+            // Without a resource path or query, an unchanged OPTIONS remains server-wide.
+            const bool keep_asterisk = inherit_empty_path && !query_only && !drop;
+
+            const bool cross_origin = next->cross_origin();
+            std::string_view location_fragment_suffix;
+            if (has_custom_policy) {
+                // RFC 9110 §10.2.2: inherit only when the fragment component is
+                // missing. Retain the '#' so an explicitly empty fragment replaces it.
+                if (const auto hash = reference.find('#'); hash != std::string_view::npos) {
+                    location_fragment_suffix = reference.substr(hash);
                 }
-                next_pool = request.client_.registry_->find_origin(next->scheme(), authority);
-                if (next_pool == nullptr) {
-                    co_return response;
+                const auto target = keep_asterisk ? source_target : next->target();
+                const auto source_url = format_origin_target_url(current_origin, source_asterisk ? std::string_view{} : source_target, fragment_suffix);
+                // The leading slash for an empty URI path belongs only to origin-form.
+                const auto target_path_and_query = inherit_empty_path ? next->target().substr(1) : next->target();
+                const auto target_url = format_origin_target_url(next->origin(), target_path_and_query, location_fragment_suffix.empty() ? std::string_view(fragment_suffix) : location_fragment_suffix);
+                const http_client_redirect_hop hop_event(redirects, current_origin, source_target, source_url, response.connection_info(), status, location, next->origin(), target, target_url, cross_origin);
+                if (request.redirect_observer_) {
+                    if (!request.redirect_observer_(hop_event)) {
+                        co_return response;
+                    }
+                    request.client_.registration_.require_active();
+                }
+                if (request.async_redirect_observer_) {
+                    stop_source deadline_stop;
+                    stop_group cancellation{request.client_.options_.stop_token_, request.client_.host_stop_token_, deadline_stop.token()};
+                    worker_timer_registration timer;
+                    if (const auto deadline_value = total.deadline()) {
+                        (void)timer.schedule(request.client_.pool_->worker(), *deadline_value, [&deadline_stop](worker_timer_status outcome) noexcept {
+                            if (outcome == worker_timer_status::expired) {
+                                deadline_stop.request_stop();
+                            }
+                        });
+                    }
+                    const auto require_live_observer = [&]() {
+                        if (total.expired()) {
+                            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP redirect policy deadline expired", std::nullopt, &response.connection_info(), true, redirects);
+                        }
+                        if (cancellation.token().stop_requested()) {
+                            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP redirect policy cancelled", std::nullopt, &response.connection_info(), true, redirects);
+                        }
+                    };
+                    require_live_observer();
+                    const auto accepted = co_await request.async_redirect_observer_(hop_event, cancellation.token());
+                    require_live_observer();
+                    if (!accepted) {
+                        co_return response;
+                    }
+                    request.client_.registration_.require_active();
                 }
             }
-        }
 
-        if (upload_initial_hop && redirects == 0 && response.state_ != nullptr && response.state_->upload_) {
-            response.state_->upload_->abandoned_ = true;
-            response.state_->upload_->output_.stop();
-        }
-
-        if (action == http_client_redirect_request_action::get_without_content) {
-            request.method_ = "GET";
-        }
-        if (!keep_asterisk) {
-            request.target_ = std::move(*next).take_target();
-        }
-        if (!location_fragment_suffix.empty()) {
-            fragment_suffix.assign(location_fragment_suffix);
-        }
-        std::erase_if(request.headers_, [&](const http_header& field) {
-            const auto name = field.name();
-            if (http_ascii_equals_ignore_case(name, "host") || (cross_origin && (http_ascii_equals_ignore_case(name, "authorization") || http_ascii_equals_ignore_case(name, "proxy-authorization") || http_ascii_equals_ignore_case(name, "cookie")))) {
-                return true;
+            auto next_pool = request.client_.pool_owner_;
+            if (cross_origin) {
+                if (!has_custom_policy && request.client_.scheme() == http_scheme::https && next->scheme() != http_scheme::https) {
+                    co_return response;
+                }
+                auto authority = format_http_origin_authority(next->origin());
+                // Route overrides belong to the origin that set them.
+                clear_route_overrides(request.request_options_);
+                if (!request.client_.pool_->config().fixed_origin_ && has_custom_policy && next->scheme() == request.client_.scheme()) {
+                    // An alias without a fixed origin reaches the accepted origin itself.
+                    request.request_options_.authority_.emplace(std::move(authority));
+                } else {
+                    if (request.client_.registry_ == nullptr) {
+                        co_return response;
+                    }
+                    next_pool = request.client_.registry_->find_origin(next->scheme(), authority, request.client_.pool_->config().tls_profile_id());
+                    if (next_pool == nullptr) {
+                        co_return response;
+                    }
+                }
             }
-            return drop && (http_ascii_equals_ignore_case(name.substr(0, 8), "content-") || http_ascii_equals_ignore_case(name, "digest") || http_ascii_equals_ignore_case(name, "repr-digest") || http_ascii_equals_ignore_case(name, "last-modified") || http_ascii_equals_ignore_case(name, "transfer-encoding") || http_ascii_equals_ignore_case(name, "trailer") || http_ascii_equals_ignore_case(name, "expect"));
-        });
-        if (drop) {
-            request.has_body_ = false;
-            replay_body.reset();
-            std::string(request.body_.get_allocator()).swap(request.body_);
+
+            if (upload_initial_hop && redirects == 0 && response.state_ != nullptr && response.state_->upload_) {
+                response.state_->upload_->abandoned_ = true;
+                response.state_->upload_->output_.stop();
+            }
+
+            if (action == http_client_redirect_request_action::get_without_content) {
+                request.method_ = "GET";
+            }
+            if (!keep_asterisk) {
+                request.target_ = std::move(*next).take_target();
+            }
+            if (!location_fragment_suffix.empty()) {
+                fragment_suffix.assign(location_fragment_suffix);
+            }
+            std::erase_if(request.headers_, [&](const http_header& field) {
+                const auto name = field.name();
+                if (http_ascii_equals_ignore_case(name, "host") || (cross_origin && (http_ascii_equals_ignore_case(name, "authorization") || http_ascii_equals_ignore_case(name, "proxy-authorization") || http_ascii_equals_ignore_case(name, "cookie") || http_ascii_equals_ignore_case(name, "cookie2")))) {
+                    return true;
+                }
+                return drop && (http_ascii_equals_ignore_case(name.substr(0, 8), "content-") || http_ascii_equals_ignore_case(name, "digest") || http_ascii_equals_ignore_case(name, "repr-digest") || http_ascii_equals_ignore_case(name, "last-modified") || http_ascii_equals_ignore_case(name, "transfer-encoding") || http_ascii_equals_ignore_case(name, "trailer") || http_ascii_equals_ignore_case(name, "expect"));
+            });
+            if (drop) {
+                request.has_body_ = false;
+                replay_body.reset();
+                std::string(request.body_.get_allocator()).swap(request.body_);
+            }
+            request.client_.pool_owner_ = std::move(next_pool);
+            request.client_.pool_ = request.client_.pool_owner_.get();
         }
-        request.client_.pool_owner_ = std::move(next_pool);
-        request.client_.pool_ = request.client_.pool_owner_.get();
+    } catch (const http_client_error& error) {
+        co_return tl::unexpected(http_client_failure::from_error(error));
     }
 }
 
-task<http_client_exchange> http_client_request::upload(http_client_upload_config config) && {
+task<tl::expected<http_client_exchange, http_client_failure>> http_client_request::upload(http_client_upload_config config) && {
     if (has_body_) {
         throw std::invalid_argument("streamed upload cannot also have a buffered body");
     }
@@ -748,80 +772,90 @@ task<http_client_exchange> http_client_request::upload(http_client_upload_config
     return client_.registration_.attach(upload_owned(std::move(*this), config));
 }
 
-task<http_client_exchange> http_client_request::upload_owned(http_client_request request, http_client_upload_config config) {
-    auto exchange = [&] {
-        if (request.max_redirects_ == 0) {
-            detail::http_client_request_storage storage(std::move(request.method_), std::move(request.target_), std::move(request.headers_));
-            storage.options_ = std::move(request.request_options_);
-            storage.informational_ = std::move(request.informational_callback_);
+task<tl::expected<http_client_exchange, http_client_failure>> http_client_request::upload_owned(http_client_request request, http_client_upload_config config) {
+    try {
+        auto exchange = [&] {
+            if (request.max_redirects_ == 0) {
+                detail::http_client_request_storage storage(std::move(request.method_), std::move(request.target_), std::move(request.headers_));
+                storage.options_ = std::move(request.request_options_);
+                storage.informational_ = std::move(request.informational_callback_);
+                storage.pool_owner_ = request.client_.pool_owner_;
+                storage.set_host_stop(request.client_.host_stop_token_);
+                return request.client_.pool_->open_request(std::move(storage), config, request.client_.options_);
+            }
+            const detail::inline_http_header_views<16> fields(request.headers_);
+            detail::http_client_request_storage storage(request.method_, request.target_, fields.view());
+            storage.options_ = detail::copy_http_client_request_settings(request.request_options_);
+            storage.informational_ = request.informational_callback_;
             storage.pool_owner_ = request.client_.pool_owner_;
             storage.set_host_stop(request.client_.host_stop_token_);
             return request.client_.pool_->open_request(std::move(storage), config, request.client_.options_);
+        }();
+        if (request.max_redirects_ != 0 && exchange.body().state_ != nullptr && exchange.body().state_->upload_) {
+            exchange.body().state_->upload_->redirect_request_ = std::make_unique<http_client_request>(std::move(request));
         }
-        const detail::inline_http_header_views<16> fields(request.headers_);
-        detail::http_client_request_storage storage(request.method_, request.target_, fields.view());
-        storage.options_ = detail::copy_http_client_request_settings(request.request_options_);
-        storage.informational_ = request.informational_callback_;
-        storage.pool_owner_ = request.client_.pool_owner_;
-        storage.set_host_stop(request.client_.host_stop_token_);
-        return request.client_.pool_->open_request(std::move(storage), config, request.client_.options_);
-    }();
-    if (request.max_redirects_ != 0 && exchange.body().state_ != nullptr && exchange.body().state_->upload_) {
-        exchange.body().state_->upload_->redirect_request_ = std::make_unique<http_client_request>(std::move(request));
+        co_return exchange;
+    } catch (const http_client_error& error) {
+        co_return tl::unexpected(http_client_failure::from_error(error));
     }
-    co_return exchange;
 }
 
-http_client_connect_request::http_client_connect_request(const http_client_ref& client, std::string_view authority, std::string_view target, bool udp) :
+http_client_tunnel_request::http_client_tunnel_request(const http_client_ref& client, std::string_view authority, std::string_view target, bool udp) :
     client_(client),
     authority_(authority),
     protocol_(),
     target_(target),
     headers_(),
     udp_(udp) {}
-http_client_connect_request http_client_ref::connect(std::string_view authority) const {
+http_client_tunnel_request http_client_ref::connect(std::string_view authority) const {
     registration_.require_active();
-    return http_client_connect_request(*this, authority, {}, false);
+    return http_client_tunnel_request(*this, authority, {}, false);
 }
-http_client_connect_request http_client_ref::connect_udp(std::string_view path) const {
+http_client_tunnel_request http_client_ref::connect_udp(std::string_view path) const {
     registration_.require_active();
-    return http_client_connect_request(*this, pool_->config().authority_, path, true);
+    return http_client_tunnel_request(*this, pool_->config().authority_, path, true);
 }
-http_client_connect_request& http_client_connect_request::header(std::string_view name, std::string_view value) & {
-    replace_field(headers_, name, value);
+http_client_tunnel_request& http_client_tunnel_request::set_header(std::string_view name, std::string_view value) & {
+    set_request_header(headers_, name, value);
     return *this;
 }
-http_client_connect_request& http_client_connect_request::headers(argument_list<http_header_view> fields) & {
+http_client_tunnel_request& http_client_tunnel_request::append_header(std::string_view name, std::string_view value) & {
+    headers_.emplace_back(name, value);
+    return *this;
+}
+http_client_tunnel_request& http_client_tunnel_request::append_headers(argument_list<http_header_view> fields) & {
     append_request_headers(headers_, fields.span());
     return *this;
 }
-http_client_connect_request& http_client_connect_request::configure(http_client_request_options options) & {
+http_client_tunnel_request& http_client_tunnel_request::configure(http_client_request_options options) & {
     detail::validate_http_client_request_options(options);
     informational_callback_ = detail::share_http_client_informational(std::move(options.informational_));
     request_options_ = std::move(options);
     return *this;
 }
-http_client_connect_request& http_client_connect_request::protocol(std::string_view value) & {
+http_client_tunnel_request& http_client_tunnel_request::protocol(std::string_view value) & {
     if (udp_) {
         throw std::logic_error("CONNECT protocol cannot be changed");
     }
     protocol_.assign(value);
     return *this;
 }
-http_client_connect_request& http_client_connect_request::target(std::string_view value) & {
+http_client_tunnel_request& http_client_tunnel_request::target(std::string_view value) & {
     target_.assign(value);
     return *this;
 }
-task<http_client_tunnel_result> http_client_connect_request::open(http_client_tunnel_config config) && {
+task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_tunnel_request::open(http_client_tunnel_config config) && {
     client_.registration_.require_active();
     {
         const auto target_policy = client_.pool_->config().request_target_policy_;
         detail::inline_http_header_views<16> fields(headers_.size() + (udp_ ? 1U : 0U));
         if (udp_) {
-            if (!is_valid_http_origin_form_target(target_, target_policy) || config.max_chunk_bytes_ == 0 || config.max_chunk_bytes_ > default_max_buffered_body_bytes) {
+            validate_tunnel_policy(config, "invalid CONNECT-UDP request or tunnel policy");
+            if (!is_valid_http_origin_form_target(target_, target_policy)) {
                 throw std::invalid_argument("invalid CONNECT-UDP request or tunnel policy");
             }
         }
+        validate_tunnel_policy(config, "invalid CONNECT request or tunnel policy");
         for (const auto& field : headers_) {
             if (udp_ && http_ascii_equals_ignore_case(field.name(), "capsule-protocol")) {
                 throw std::invalid_argument("CONNECT-UDP Capsule-Protocol is driver-owned");
@@ -834,10 +868,10 @@ task<http_client_tunnel_result> http_client_connect_request::open(http_client_tu
         const std::string_view protocol = udp_ ? std::string_view("connect-udp") : std::string_view(protocol_);
         const std::string_view authority = udp_ && request_options_.authority_ ? std::string_view(*request_options_.authority_) : std::string_view(authority_);
         const http_request_head_view head{.method_ = "CONNECT", .protocol_ = protocol.empty() ? std::optional<borrowed_text>() : std::optional<borrowed_text>(protocol), .authority_ = authority, .target_ = target_, .headers_ = fields.view()};
-        if (head.kind() != (protocol.empty() ? http_request_head_kind::connect : http_request_head_kind::extended_connect) || config.max_chunk_bytes_ == 0 || config.max_chunk_bytes_ > default_max_buffered_body_bytes || (protocol.empty() ? (!is_valid_http_connect_authority(authority) || !head.target_.empty()) : (!is_valid_http_method_token(protocol) || !is_valid_http_origin_form_target(head.target_, target_policy) || !parse_http_authority(authority)))) {
+        if (head.kind() != (protocol.empty() ? http_request_head_kind::connect : http_request_head_kind::extended_connect) || (protocol.empty() ? (!is_valid_http_connect_authority(authority) || !head.target_.empty()) : (!is_valid_http_method_token(protocol) || !is_valid_http_origin_form_target(head.target_, target_policy) || !parse_http_authority(authority)))) {
             throw std::invalid_argument("invalid CONNECT request or tunnel policy");
         }
-        if (protocol == "connect-udp" && validate_http_connect_udp_request_to_send(http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = client_.scheme() == http_scheme::https ? "https" : "http", .authority_ = authority, .target_ = target_, .headers_ = fields.view()}, target_policy) != http_connect_udp_status::valid) {
+        if (protocol == "connect-udp" && !validate_http_connect_udp_request_to_send(http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = client_.scheme() == http_scheme::https ? "https" : "http", .authority_ = authority, .target_ = target_, .headers_ = fields.view()}, target_policy).has_value()) {
             throw std::invalid_argument("invalid CONNECT-UDP request head");
         }
     }
@@ -856,71 +890,87 @@ task<http_client_tunnel_result> http_client_connect_request::open(http_client_tu
 }
 
 #ifdef RUVIA_ENABLE_HTTP3
-task<void> http_client_ref::migrate(std::string_view local_address, std::uint16_t port) const {
+task<tl::expected<void, http_client_failure>> http_client_ref::migrate(ip_address local_address, std::optional<port_number> port) const {
     registration_.require_active();
-    return registration_.attach(detail::http_client_pool::migrate_http3(pool_owner_, std::string(local_address), port, options_, host_stop_token_));
+    if (!pool_->worker().is_current()) {
+        throw std::logic_error("HTTP/3 migration requires its owner worker");
+    }
+    return registration_.attach(detail::http_client_pool::migrate_http3(pool_owner_, local_address, port ? port->value() : static_cast<std::uint16_t>(0), options_, host_stop_token_));
 }
 #else
-task<void> http_client_ref::migrate(std::string_view, std::uint16_t) const {
+namespace {
+[[nodiscard]] task<tl::expected<void, http_client_failure>> make_http3_disabled_migration_result() {
+    co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 support is disabled", std::nullopt, nullptr, false));
+}
+}  // namespace
+
+task<tl::expected<void, http_client_failure>> http_client_ref::migrate(ip_address, std::optional<port_number>) const {
     registration_.require_active();
-    throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 support is disabled");
+    if (!pool_->worker().is_current()) {
+        throw std::logic_error("HTTP/3 migration requires its owner worker");
+    }
+    return registration_.attach(make_http3_disabled_migration_result());
 }
 #endif
 
 namespace {
 
-[[nodiscard]] task<std::vector<ip_address>> resolve_dns_owned(worker_ref worker, std::string host, operation_options options, std::shared_ptr<detail::http_client_pool> pool = nullptr, stop_token call_stop = {}, stop_token host_stop = {}) {
-    const linked_operation_options linked(options, std::move(call_stop), std::move(host_stop));
-    const auto& stop = linked.options().stop_token_;
-    const operation_deadline timeout(options.timeout_);
-    if (stop.stop_requested()) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false);
-    }
-    if (timeout.expired()) {
-        throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false);
-    }
-    dns_resolver resolver(worker);
-    const auto validator = pool ? pool->config().address_validator_ : nullptr;
-    const auto validator_port = pool ? pool->config().dial_port_ : static_cast<std::uint16_t>(80);
-    auto pending = resolver.resolve(std::move(host), validator_port, timeout, stop);
-    dns_resolve_result result;
-    if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
-        result = std::move(*immediate);
-    } else {
-        result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
-    }
-    if (stop.stop_requested() || result.error_ == asio::error::operation_aborted) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false);
-    }
-    if (timeout.expired() || result.error_ == asio::error::timed_out) {
-        throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false);
-    }
-    if (result.error_ == asio::error::no_buffer_space) {
-        throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP DNS resolution blocking pool queue full", std::nullopt, nullptr, false);
-    }
-    if (result.error_ || (!result.literal_ && result.addresses_.empty())) {
-        throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed", std::nullopt, nullptr, false);
-    }
-    std::vector<ip_address> addresses;
-    const auto append_endpoint = [&](const asio::ip::tcp::endpoint& endpoint) {
-        const auto resolved_ip = to_ip_address(endpoint.address()).normalized_ipv4();
-        if (validator && !(*validator)(resolved_ip, endpoint.port())) {
-            throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP dial address rejected", std::nullopt, nullptr, false);
+[[nodiscard]] task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns_owned(worker_ref worker, std::string host, operation_options options, std::shared_ptr<detail::http_client_pool> pool = nullptr, stop_token call_stop = {}, stop_token host_stop = {}) {
+    try {
+        const linked_operation_options linked(options, std::move(call_stop), std::move(host_stop));
+        const auto& stop = linked.options().stop_token_;
+        const operation_deadline timeout(options.timeout_);
+        if (stop.stop_requested()) {
+            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false);
         }
-        addresses.push_back(resolved_ip);
-    };
-    if (result.literal_) {
-        append_endpoint(*result.literal_);
-    } else {
-        addresses.reserve(result.addresses_.size());
-        for (const auto& entry : result.addresses_) {
-            append_endpoint(entry.endpoint());
+        if (timeout.expired()) {
+            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false);
         }
+        dns_resolver resolver(worker);
+        const auto validator = pool ? pool->config().address_validator_ : nullptr;
+        const port_number validator_port(pool ? pool->config().dial_port_ : static_cast<std::uint16_t>(80));
+        auto pending = resolver.resolve(std::move(host), validator_port, timeout, stop);
+        dns_resolve_result result;
+        if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
+            result = std::move(*immediate);
+        } else {
+            result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
+        }
+        if (stop.stop_requested() || result.error_ == asio::error::operation_aborted) {
+            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false);
+        }
+        if (timeout.expired() || result.error_ == asio::error::timed_out) {
+            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false);
+        }
+        if (result.error_ == asio::error::no_buffer_space) {
+            throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP DNS resolution blocking pool queue full", std::nullopt, nullptr, false);
+        }
+        if (result.error_ || (!result.literal_ && result.addresses_.empty())) {
+            throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed", std::nullopt, nullptr, false);
+        }
+        std::vector<ip_address> addresses;
+        const auto append_endpoint = [&](const asio::ip::tcp::endpoint& endpoint) {
+            const auto resolved_ip = to_ip_address(endpoint.address()).normalized_ipv4();
+            if (validator && !(*validator)(resolved_ip, port_number(endpoint.port()))) {
+                throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP dial address rejected", std::nullopt, nullptr, false);
+            }
+            addresses.push_back(resolved_ip);
+        };
+        if (result.literal_) {
+            append_endpoint(*result.literal_);
+        } else {
+            addresses.reserve(result.addresses_.size());
+            for (const auto& entry : result.addresses_) {
+                append_endpoint(entry.endpoint());
+            }
+        }
+        std::ranges::sort(addresses);
+        const auto unique_range = std::ranges::unique(addresses);
+        addresses.erase(unique_range.begin(), unique_range.end());
+        co_return addresses;
+    } catch (const http_client_error& error) {
+        co_return tl::unexpected(http_client_failure::from_error(error));
     }
-    std::ranges::sort(addresses);
-    const auto unique_range = std::ranges::unique(addresses);
-    addresses.erase(unique_range.begin(), unique_range.end());
-    co_return addresses;
 }
 }  // namespace
 
@@ -974,10 +1024,17 @@ void http_client_ref::update_dns(argument_list<http_client_endpoint_address> add
     registration_.require_active();
     pool_->update_dns(addresses.span());
 }
-task<void> http_client_ref::refresh_dns() const {
+task<tl::expected<void, http_client_failure>> http_client_ref::refresh_dns() const {
+    registration_.require_active();
+    if (!pool_->worker().is_current()) {
+        throw std::logic_error("HTTP DNS refresh requires its owner worker");
+    }
+    if (pool_->config().dial_host_.empty()) {
+        throw std::logic_error("HTTP client alias without a fixed origin or dial host has no DNS snapshot");
+    }
     return registration_.attach(detail::http_client_pool::refresh_dns(pool_owner_, options_, host_stop_token_));
 }
-task<std::vector<ip_address>> http_client_ref::resolve_dns(operation_options options) const {
+task<tl::expected<std::vector<ip_address>, http_client_failure>> http_client_ref::resolve_dns(operation_options options) const {
     registration_.require_active();
     if (pool_->config().dial_host_.empty()) {
         throw std::logic_error("HTTP client alias without a fixed origin or dial host has no default DNS target");
@@ -985,7 +1042,7 @@ task<std::vector<ip_address>> http_client_ref::resolve_dns(operation_options opt
     return resolve_dns(pool_->config().dial_host_, std::move(options));
 }
 
-task<std::vector<ip_address>> http_client_ref::resolve_dns(std::string_view host, operation_options options) const {
+task<tl::expected<std::vector<ip_address>, http_client_failure>> http_client_ref::resolve_dns(std::string_view host, operation_options options) const {
     registration_.require_active();
     if (host.empty() || host.find('\0') != std::string_view::npos) {
         throw std::invalid_argument("DNS host must not be empty or contain NUL");
@@ -1016,9 +1073,9 @@ std::string_view http_client_ref::host() const& {
     return pool_->host();
 }
 
-std::uint16_t http_client_ref::port() const {
+port_number http_client_ref::port() const {
     registration_.require_active();
-    return pool_->port();
+    return port_number(pool_->port());
 }
 
 http_scheme http_client_ref::scheme() const {
@@ -1031,7 +1088,7 @@ http_origin_view http_client_ref::origin() const& {
     return pool_->origin();
 }
 
-task<std::vector<ip_address>> resolve_dns(const worker_ref& worker, std::string_view host, operation_options options) {
+task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(const worker_ref& worker, std::string_view host, operation_options options) {
     if (!worker.valid()) {
         throw std::invalid_argument("DNS resolution requires a valid worker handle");
     }
@@ -1042,7 +1099,7 @@ task<std::vector<ip_address>> resolve_dns(const worker_ref& worker, std::string_
     return resolve_dns_owned(worker, std::string(host), std::move(options));
 }
 
-task<std::vector<ip_address>> resolve_dns(event_loop loop, std::string_view host, operation_options options) {
+task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(event_loop loop, std::string_view host, operation_options options) {
     return resolve_dns(loop.worker(), host, std::move(options));
 }
 }  // namespace ruvia

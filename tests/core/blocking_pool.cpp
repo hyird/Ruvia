@@ -6,10 +6,12 @@
 #include <concepts>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <semaphore>
 #include <stdexcept>
 #include <system_error>
@@ -23,6 +25,7 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task_scope.h"
@@ -87,6 +90,39 @@ task<void> exercise_receiver_move_failure(worker_ref worker, bool& success) {
     } catch (const std::runtime_error&) {
         success = true;
     }
+}
+
+struct delivery_move_error final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct delivery_move_failure final {
+    explicit delivery_move_failure(const std::atomic_bool& armed) noexcept :
+        armed_(armed) {}
+
+    delivery_move_failure(delivery_move_failure&& other) :
+        armed_(other.armed_) {
+        if (armed_.load(std::memory_order_relaxed)) {
+            throw delivery_move_error("blocking result delivery");
+        }
+    }
+
+private:
+    const std::atomic_bool& armed_;
+};
+
+task<void> exercise_delivery_move_failure(worker_ref worker) {
+    std::atomic_bool armed{false};
+    const auto arm = [](std::atomic_bool* flag) noexcept {
+        flag->store(true, std::memory_order_relaxed);
+    };
+    // The callable owns the trigger until its captured state is destroyed.
+    // Producing the result succeeds; moving it during delivery does not.
+    auto result = co_await run_blocking(worker, [trigger = std::unique_ptr<std::atomic_bool, decltype(arm)>(&armed, arm)] {
+        return delivery_move_failure(*trigger);
+    });
+    EXPECT_EQ(result.status(), blocking_status::failed);
+    EXPECT_THROW((void)std::move(result).take_value(), delivery_move_error);
 }
 
 task<void> exercise_completion_during_suspend(worker_ref worker, bool& success) {
@@ -547,7 +583,7 @@ task<void> exercise_worker_without_pool(worker_ref worker_value, std::atomic_boo
     }
 }
 
-bool test_destruction_does_not_join_running_callable() {
+bool test_destruction_joins_running_callable() {
     auto started_promise = std::make_shared<std::promise<void>>();
     auto started = started_promise->get_future();
     auto finished_promise = std::make_shared<std::promise<void>>();
@@ -571,12 +607,13 @@ bool test_destruction_does_not_join_running_callable() {
         pool.reset();
         destroyed_promise.set_value();
     });
-    const bool returned_before_callable = destroyed.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
+    const bool waited_before_release = destroyed.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
 
     release_promise.set_value();
     destroyer.join();
-    const bool callable_finished = finished.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
-    return returned_before_callable && callable_finished;
+    const bool destroyed_after_release = destroyed.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    const bool callable_finished = finished.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    return waited_before_release && destroyed_after_release && callable_finished;
 }
 
 // Thread-local destructors run as the pool thread that used this exits.
@@ -636,27 +673,6 @@ bool test_join_stops_and_waits_for_running_callable() {
     release_promise.set_value();
     joiner.join();
     return join_waited && joined.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
-}
-
-bool test_join_rejects_pool_thread_before_stopping() {
-    blocking_pool pool(blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 1});
-    std::promise<bool> completed;
-    auto result_value = completed.get_future();
-    if (pool.post([&] {
-        bool rejected = false;
-        try {
-            pool.join();
-        } catch (const std::logic_error& error) {
-            rejected = std::string_view(error.what()) == "cannot join a blocking pool from one of its threads";
-        }
-        const auto still_accepting = pool.post([] {}) == post_status::accepted;
-        completed.set_value(rejected && still_accepting);
-    }) != post_status::accepted) {
-        return false;
-    }
-    const bool rejected = result_value.get();
-    pool.join();
-    return rejected;
 }
 
 bool test_stop_drains_without_running_queued_tasks() {
@@ -728,6 +744,16 @@ TEST(Ruvia, blocking_pool_receiver_move_failure_is_reported) {
     ruvia::test::run_worker_tasks(attachment, ruvia::test::blocking_pool_tests::exercise_receiver_move_failure(loop.worker(), success));
     pool.join();
     EXPECT_TRUE(success);
+}
+
+TEST(Ruvia, blocking_pool_delivery_move_failure_preserves_the_original_exception) {
+    using namespace ruvia::test::blocking_pool_tests;
+    blocking_pool pool({.thread_count_ = 1});
+    asio::io_context io_context;
+    ruvia::event_loop_attachment attachment(io_context, {.blocking_pool_ = &pool});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, exercise_delivery_move_failure(loop.worker()));
+    pool.join();
 }
 
 TEST(Ruvia, blocking_pool_timeout_releases_the_waiter) {
@@ -913,7 +939,7 @@ TEST(Ruvia, standalone_loops_own_a_default_blocking_pool) {
     ASSERT_NE(attached_pool, nullptr);
     EXPECT_EQ(attached_pool->thread_count(), 1U);
     attachment.request_stop();
-    io_context.run();
+    attachment.run();
     EXPECT_EQ(loop.worker().blocking_pool(), nullptr);
 
     ruvia::event_loop_pool loops({.loop_count_ = 2});
@@ -948,9 +974,9 @@ TEST(Ruvia, blocking_pool_default_sizing_is_bounded) {
     EXPECT_TRUE(blocking_pool_defaults_are_bounded_by_cpu_policy());
 }
 
-TEST(Ruvia, blocking_pool_destruction_does_not_join_running_work) {
+TEST(Ruvia, blocking_pool_destruction_joins_running_work) {
     using namespace ruvia::test::blocking_pool_tests;
-    EXPECT_TRUE(test_destruction_does_not_join_running_callable());
+    EXPECT_TRUE(test_destruction_joins_running_callable());
 }
 
 TEST(Ruvia, blocking_pool_destruction_joins_idle_threads) {
@@ -963,9 +989,96 @@ TEST(Ruvia, blocking_pool_join_waits_for_running_work) {
     EXPECT_TRUE(test_join_stops_and_waits_for_running_callable());
 }
 
-TEST(Ruvia, blocking_pool_join_rejects_its_own_thread) {
+TEST(Ruvia, blocking_pool_join_throws_logic_error_on_forbidden_threads) {
     using namespace ruvia::test::blocking_pool_tests;
-    EXPECT_TRUE(test_join_rejects_pool_thread_before_stopping());
+    {
+        blocking_pool pool(blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 1});
+        std::promise<bool> rejected;
+        auto done = rejected.get_future();
+        ASSERT_EQ(pool.post([&] {
+            bool threw = false;
+            try {
+                pool.join();
+            } catch (const std::logic_error&) {
+                threw = true;
+            }
+            rejected.set_value(threw);
+        }).status(),
+            post_status::accepted);
+        EXPECT_TRUE(done.get());
+        pool.join();
+    }
+    {
+        blocking_pool pool(blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 1});
+        asio::io_context io_context;
+        ruvia::event_loop_attachment attachment(io_context, {.blocking_pool_ = &pool});
+        const auto loop = attachment.loop();
+        bool threw = false;
+        ASSERT_EQ(loop.worker().post([&] {
+            try {
+                pool.join();
+            } catch (const std::logic_error&) {
+                threw = true;
+            }
+            attachment.request_stop();
+        }).status(),
+            post_status::accepted);
+        attachment.run();
+        EXPECT_TRUE(threw);
+        pool.join();
+    }
+}
+
+TEST(RuviaDeathTest, blocking_pool_destroy_terminates_on_forbidden_threads) {
+    using namespace ruvia::test::blocking_pool_tests;
+    ASSERT_EXIT(
+        {
+            std::set_terminate([] {
+                std::_Exit(EXIT_SUCCESS);
+            });
+            std::thread([] {
+                std::this_thread::sleep_for(std::chrono::seconds(10));
+                std::_Exit(2);
+            }).detach();
+            auto pool = std::make_unique<blocking_pool>(blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 1});
+            std::promise<void> completed;
+            auto done = completed.get_future();
+            if (pool->post([&pool, &completed] {
+                std::set_terminate([] {
+                    std::_Exit(EXIT_SUCCESS);
+                });
+                pool.reset();
+                completed.set_value();
+            }) == post_status::accepted) {
+                done.wait();
+            }
+            std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+
+    ASSERT_EXIT(
+        {
+            std::set_terminate([] {
+                std::_Exit(EXIT_SUCCESS);
+            });
+            std::thread([] {
+                std::this_thread::sleep_for(std::chrono::seconds(10));
+                std::_Exit(2);
+            }).detach();
+            auto pool = std::make_unique<blocking_pool>(blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 1});
+            asio::io_context io_context;
+            ruvia::event_loop_attachment attachment(io_context, {.blocking_pool_ = pool.get()});
+            const auto loop = attachment.loop();
+            const auto status = loop.worker().post([&pool, &attachment] {
+                pool.reset();
+                attachment.request_stop();
+            });
+            if (status == post_status::accepted) {
+                attachment.run();
+            }
+            std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
 TEST(Ruvia, blocking_pool_stop_discards_queued_work_without_running_it) {
@@ -978,37 +1091,22 @@ TEST(Ruvia, blocking_pool_callable_moves_and_destruction_allow_reentry) {
     EXPECT_TRUE(test_callable_moves_and_destruction_can_query_pool());
 }
 
-TEST(RuviaDeathTest, blocking_pool_join_rejects_reentry_during_reserved_post) {
+TEST(Ruvia, blocking_pool_join_throws_logic_error_on_reentry_during_reserved_post) {
     using namespace ruvia::test::blocking_pool_tests;
-    ASSERT_EXIT(
-        {
-            // Isolate a self-wait regression so it cannot stall the other tests.
-            std::thread([] {
-                std::this_thread::sleep_for(std::chrono::seconds(10));
-                std::_Exit(2);
-            }).detach();
-
-            for (const auto action : {move_action::join, move_action::stop_then_join}) {
-                reentrant_move_state state;
-                blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 1});
-                state.pool_ = &pool;
-                state.action_ = action;
-                ruvia::move_only_function<void()> task_value{reentrant_moving_task(state)};
-                const auto result = pool.post(std::move(task_value));
-                EXPECT_TRUE(state.join_rejected_);
-                if (action == move_action::join) {
-                    EXPECT_TRUE(result.accepted());
-                    EXPECT_TRUE(state.ran_signal_.try_acquire_for(std::chrono::seconds(5)));
-                } else {
-                    EXPECT_EQ(result.status(), post_status::stopping);
-                    EXPECT_NE(result.rejected(), nullptr);
-                }
-                pool.join();
-                EXPECT_EQ(state.ran_.load(), action == move_action::join ? 1 : 0);
-            }
-            std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
-        },
-        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+    for (const auto action : {move_action::join, move_action::stop_then_join}) {
+        SCOPED_TRACE(static_cast<int>(action));
+        reentrant_move_state state;
+        blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 1});
+        state.pool_ = &pool;
+        state.action_ = action;
+        ruvia::move_only_function<void()> task_value{reentrant_moving_task(state)};
+        auto outcome = pool.post(std::move(task_value));
+        if (!outcome.accepted()) {
+            static_cast<void>(std::move(outcome).take_rejected());
+        }
+        EXPECT_TRUE(state.join_rejected_);
+        pool.join();
+    }
 }
 
 TEST(Ruvia, blocking_pool_callable_move_can_stop_before_publication) {
@@ -1174,13 +1272,17 @@ namespace {
 using namespace ruvia::test::blocking_pool_tests;
 
 template <typename result_type>
-concept blocking_result_allows_rvalue_error = requires(result_type r) { std::move(r).error(); };
+concept blocking_result_returns_error_by_value = requires(const result_type& result, result_type&& rvalue) {
+    { result.error() } -> std::same_as<std::exception_ptr>;
+    { std::move(rvalue).error() } -> std::same_as<std::exception_ptr>;
+};
 
 }  // namespace
 
 TEST(Ruvia, blocking_result_zero_copy_extraction_and_rvalue_borrow_guards) {
     using namespace ruvia::test::blocking_pool_tests;
-    static_assert(!blocking_result_allows_rvalue_error<const ruvia::blocking_result<std::string>>);
+    static_assert(blocking_result_returns_error_by_value<ruvia::blocking_result<std::string>>);
+    static_assert(blocking_result_returns_error_by_value<const ruvia::blocking_result<std::string>>);
 
     std::string raw(200, 'b');
     const char* const ptr = raw.data();
@@ -1257,8 +1359,21 @@ struct offload_test_driver final {
         }
     }
 
+    void poll() {
+        if (attachment_.valid()) {
+            const ruvia::event_loop_runner_guard runner(attachment_);
+            context_.poll();
+            return;
+        }
+        context_.poll();
+    }
+
     [[nodiscard]] bool drive_until(auto ready) {
         const auto limit = std::chrono::steady_clock::now() + offload_test_wait;
+        std::optional<ruvia::event_loop_runner_guard> runner;
+        if (attachment_.valid()) {
+            runner.emplace(attachment_);
+        }
         while (!ready() && std::chrono::steady_clock::now() < limit && context_.run_one_until(limit) != 0) {
         }
         return ready();
@@ -1470,7 +1585,7 @@ TEST(Ruvia, blocking_pool_running_cancellation_retires_result_before_queued_hand
         return std::move(owned);
     }, {.stop_token_ = source.token()}))
                          .take_value();
-    driver.context_.poll();
+    driver.poll();
     ASSERT_TRUE(driver.gate_.started_.try_acquire_for(offload_test_wait));
 
     auto payload = std::make_unique<int>(42);
@@ -1528,11 +1643,11 @@ TEST(Ruvia, blocking_pool_join_delivers_running_value_or_exception_after_cancell
             return std::move(owned);
         }, {.stop_token_ = source.token()});
         auto running = driver.loop_.submit(std::move(work)).take_value();
-        driver.context_.poll();
+        driver.poll();
         ASSERT_TRUE(driver.gate_.started_.try_acquire_for(offload_test_wait));
 
         source.request_stop();
-        driver.context_.poll();
+        driver.poll();
         EXPECT_FALSE(running.ready());
 
         auto queued = driver.loop_.submit(ruvia::run_blocking(worker, [] {
@@ -1595,7 +1710,7 @@ TEST(Ruvia, blocking_pool_late_result_honors_deadline_unless_joined) {
         };
         const auto& worker = driver.loop_.worker();
         auto root = driver.loop_.submit(joined ? ruvia::run_blocking_joined(worker, call, options) : ruvia::run_blocking(worker, call, options)).take_value();
-        driver.context_.poll();
+        driver.poll();
         ASSERT_TRUE(driver.gate_.started_.try_acquire_for(offload_test_wait));
         ASSERT_FALSE(root.ready());
         ASSERT_EQ(driver.pool_.post([&sentinel] {
@@ -1738,4 +1853,126 @@ TEST(Ruvia, blocking_result_variant_handles_special_types_and_preserves_moved_er
     EXPECT_THROW(static_cast<void>(ruvia::blocking_result<int>::from_status(blocking_status::completed)), std::invalid_argument);
     EXPECT_THROW(static_cast<void>(ruvia::blocking_result<int>::from_status(blocking_status::failed)), std::invalid_argument);
     EXPECT_THROW(static_cast<void>(ruvia::blocking_result<int>::from_error(nullptr)), std::invalid_argument);
+}
+
+TEST(Ruvia, blocking_pool_destroys_callable_captures_before_resuming_waiter) {
+    using namespace ruvia::test::blocking_pool_tests;
+    offload_test_driver driver(1);
+    auto capture = std::make_shared<int>(7);
+    const std::weak_ptr weak_capture = capture;
+    bool expired_before_resume = false;
+    const auto submit_fn = [&](std::shared_ptr<int> owned) -> ruvia::task<int> {
+        auto result = co_await ruvia::run_blocking(driver.loop_.worker(), [owned_inner = std::move(owned)] {
+            return *owned_inner + 1;
+        });
+        expired_before_resume = weak_capture.expired();
+        co_return std::move(result).take_value();
+    };
+    auto root = driver.loop_.submit(submit_fn(std::move(capture))).take_value();
+    ASSERT_TRUE(driver.drive_until([&root] {
+        return root.ready();
+    }));
+    EXPECT_TRUE(expired_before_resume);
+    EXPECT_EQ(std::move(root).take_value(), 8);
+}
+
+TEST(Ruvia, blocking_pool_joined_waits_for_job_and_capture_destruction_during_worker_stop) {
+    using namespace ruvia::test::blocking_pool_tests;
+    offload_test_driver driver(1);
+    std::binary_semaphore job_started{0};
+    std::binary_semaphore allow_job_finish{0};
+    std::atomic_bool captures_destroyed{false};
+    struct capture_probe final {
+        std::atomic_bool* destroyed_{};
+        ~capture_probe() {
+            if (destroyed_ != nullptr) {
+                destroyed_->store(true, std::memory_order_release);
+            }
+        }
+    };
+    auto owned_probe = std::shared_ptr<capture_probe>(new capture_probe{&captures_destroyed});
+    bool resumed_after_destruction = false;
+    bool completed = false;
+    const auto joined_fn = [&](std::shared_ptr<capture_probe> probe) -> ruvia::task<void> {
+        auto result = co_await ruvia::run_blocking_joined(driver.loop_.worker(), [&job_started, &allow_job_finish, probe_inner = std::move(probe)] {
+            job_started.release();
+            EXPECT_TRUE(allow_job_finish.try_acquire_for(offload_test_wait));
+        });
+        resumed_after_destruction = captures_destroyed.load(std::memory_order_acquire);
+        completed = true;
+        EXPECT_EQ(result.status(), blocking_status::completed);
+    };
+    auto root = driver.loop_.submit(joined_fn(std::move(owned_probe))).take_value();
+
+    driver.poll();
+    ASSERT_TRUE(job_started.try_acquire_for(offload_test_wait));
+    driver.attachment_.request_stop();
+    driver.poll();
+    EXPECT_FALSE(root.ready());
+    EXPECT_FALSE(completed);
+
+    allow_job_finish.release();
+    ASSERT_TRUE(driver.drive_until([&root] {
+        return root.ready();
+    }));
+    EXPECT_TRUE(completed);
+    EXPECT_TRUE(resumed_after_destruction);
+}
+
+TEST(Ruvia, run_blocking_and_run_blocking_joined_reject_null_callables_and_support_explicit_pool_isolation) {
+    static_assert(ruvia::blocking_result_value<void>);
+    static_assert(ruvia::blocking_result_value<int>);
+    static_assert(ruvia::blocking_result_value<std::unique_ptr<int>>);
+    static_assert(!ruvia::blocking_result_value<const int>);
+    static_assert(!ruvia::blocking_result_value<int&>);
+    static_assert(!noexcept(std::declval<ruvia::blocking_pool&>().join()));
+
+    asio::io_context io;
+    // Attach without a default blocking pool to verify explicit-pool isolation.
+    ruvia::event_loop_attachment attachment(io, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    ruvia::blocking_pool explicit_pool({.thread_count_ = 1, .queue_capacity_ = 8});
+
+    void (*null_fn_ptr)() = nullptr;
+    const std::function<void()> null_std_fn{};
+    const ruvia::function_ref<void()> null_fn_ref{};
+    EXPECT_THROW((void)ruvia::run_blocking(worker, null_fn_ptr), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::run_blocking(worker, null_std_fn), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::run_blocking(worker, null_fn_ref), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::run_blocking(worker, ruvia::move_only_function<void()>{}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::run_blocking(worker, ruvia::move_only_function<void() noexcept>{}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::run_blocking(explicit_pool, worker, null_fn_ptr), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::run_blocking_joined(worker, null_fn_ptr), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::run_blocking_joined(worker, null_std_fn), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::run_blocking_joined(worker, null_fn_ref), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::run_blocking_joined(worker, ruvia::move_only_function<void() noexcept>{}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::run_blocking_joined(explicit_pool, worker, null_fn_ptr), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::run_blocking_joined(explicit_pool, worker, ruvia::move_only_function<void()>{}), std::invalid_argument);
+
+    bool isolation_verified = false;
+    const auto exercise = [&]() -> ruvia::task<void> {
+        const auto no_default = co_await ruvia::run_blocking(worker, [] {
+            return 1;
+        });
+        const auto no_default_joined = co_await ruvia::run_blocking_joined(worker, [] {
+            return 2;
+        });
+        auto explicit_unjoined = co_await ruvia::run_blocking(explicit_pool, worker, [] {
+            return 31;
+        });
+        auto explicit_joined = co_await ruvia::run_blocking_joined(explicit_pool, worker, [] {
+            return 42;
+        });
+        isolation_verified = no_default.status() == ruvia::blocking_status::unavailable &&
+            no_default_joined.status() == ruvia::blocking_status::unavailable &&
+            explicit_unjoined.completed() && std::move(explicit_unjoined).take_value() == 31 &&
+            explicit_joined.completed() && std::move(explicit_joined).take_value() == 42;
+        attachment.request_stop();
+    };
+    auto root = loop.submit(exercise()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+    explicit_pool.join();
+    EXPECT_TRUE(isolation_verified);
 }

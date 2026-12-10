@@ -168,12 +168,12 @@ sse_parser::sse_parser(sse_parser&& other) noexcept :
     bom_settled_(other.bom_settled_),
     phase_(other.phase_),
     field_(other.field_),
-    state_(std::exchange(other.state_, decoder_state::failed)) {
+    state_(std::exchange(other.state_, codec_state::failed)) {
     other.last_event_id_.clear();
 }
 
 sse_parse_result sse_parser::parse(std::string_view input) & try {
-    if (state_ != decoder_state::active) {
+    if (state_ != codec_state::active) {
         throw std::logic_error("SSE parser is not active");
     }
     release_event_buffers();
@@ -273,14 +273,14 @@ sse_parse_result sse_parser::parse(std::string_view input) & try {
     return sse_parse_result(position, decode_need_input{});
 } catch (...) {
     // A failed call cannot report which bytes the parser already consumed.
-    if (state_ == decoder_state::active) {
+    if (state_ == codec_state::active) {
         fail();
     }
     throw;
 }
 
 void sse_parser::finish_input() noexcept {
-    if (state_ != decoder_state::active) {
+    if (state_ != codec_state::active) {
         return;
     }
     release_event_buffers();
@@ -289,7 +289,7 @@ void sse_parser::finish_input() noexcept {
     http_clear_string_retaining_small(event_type_);
     http_clear_string_retaining_small(last_event_id_buffer_);
     event_id_pending_ = false;
-    state_ = decoder_state::finished;
+    state_ = codec_state::finished;
 }
 
 void sse_parser::reset() noexcept {
@@ -304,7 +304,7 @@ void sse_parser::reset() noexcept {
     skip_line_feed_ = false;
     bom_matched_ = 0;
     bom_settled_ = false;
-    state_ = decoder_state::active;
+    state_ = codec_state::active;
 }
 
 std::size_t sse_parser::buffered_bytes() const noexcept {
@@ -429,7 +429,7 @@ void sse_parser::fail() noexcept {
     http_clear_string_retaining_small(event_type_);
     http_clear_string_retaining_small(last_event_id_buffer_);
     event_id_pending_ = false;
-    state_ = decoder_state::failed;
+    state_ = codec_state::failed;
 }
 
 void append_sse_message(std::string& output, const sse_message& message) {

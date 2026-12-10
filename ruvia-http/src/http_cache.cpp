@@ -319,13 +319,10 @@ struct targeted_cache_control_access final {
                 return std::nullopt;
             }
             saw_member = true;
-            http_structured_item item{
-                .kind_ = http_structured_item::kind_type::boolean,
-                .boolean_ = true,
-            };
+            auto item = http_structured_item::make_boolean(true);
             if (parser.consume('=')) {
                 item = {};
-                const bool retain_text = (key == "private" || key == "no-cache") && !parser.empty() && parser.input_.peek() != ':' && parser.input_.peek() != '%';
+                const bool retain_text = (key == "private" || key == "no-cache") && !parser.empty() && parser.peek() != ':' && parser.peek() != '%';
                 if (!parser.member(item, retain_text)) {
                     return std::nullopt;
                 }
@@ -334,8 +331,8 @@ struct targeted_cache_control_access final {
             }
 
             const auto apply_bool_directive = [&](cache_control_directive dir) noexcept {
-                if (item.kind_ == http_structured_item::kind_type::boolean) {
-                    if (item.boolean_) {
+                if (const auto b = item.boolean()) {
+                    if (*b) {
                         result.set(dir);
                     } else {
                         result.clear_directive(dir);
@@ -345,29 +342,29 @@ struct targeted_cache_control_access final {
                 }
             };
             const auto apply_delta_directive = [&](std::optional<std::uint64_t>& target) noexcept {
-                if (item.kind_ == http_structured_item::kind_type::integer && item.integer_ >= 0) {
-                    target = static_cast<std::uint64_t>(item.integer_);
+                if (const auto value = item.integer(); value && *value >= 0) {
+                    target = static_cast<std::uint64_t>(*value);
                 } else {
                     target.reset();
                 }
             };
             const auto apply_qualified_directive = [&](cache_control_directive flag_dir, cache_control_directive unqual_dir, cache_control::nominated_field_set& fields) noexcept {
-                if (item.kind_ == http_structured_item::kind_type::boolean) {
+                if (const auto b = item.boolean()) {
                     fields.clear();
-                    if (item.boolean_) {
+                    if (*b) {
                         result.set(flag_dir);
                         result.set(unqual_dir);
                     } else {
                         result.clear_directive(flag_dir);
                         result.clear_directive(unqual_dir);
                     }
-                } else if (item.kind_ == http_structured_item::kind_type::string || item.kind_ == http_structured_item::kind_type::token) {
+                } else if (item.kind() == http_structured_item::kind_type::string || item.kind() == http_structured_item::kind_type::token) {
                     fields.clear();
                     result.clear_directive(unqual_dir);
                     result.set(flag_dir);
                     std::array<char, 256> unescaped{};
                     std::string_view list_text = item.text();
-                    if (item.kind_ == http_structured_item::kind_type::string && item.has_escapes_) {
+                    if (item.kind() == http_structured_item::kind_type::string && item.has_escapes()) {
                         std::size_t out_len = 0;
                         for (std::size_t i = 0; i < item.text().size(); ++i) {
                             if (item.text()[i] == '\\' && i + 1U < item.text().size()) {
@@ -432,12 +429,12 @@ struct targeted_cache_control_access final {
             } else if (key == "min-fresh") {
                 apply_delta_directive(result.min_fresh_);
             } else if (key == "max-stale") {
-                if (item.kind_ == http_structured_item::kind_type::boolean && item.boolean_) {
+                if (const auto b = item.boolean(); b && *b) {
                     result.set(cache_control_directive::max_stale_any);
                     result.max_stale_.reset();
-                } else if (item.kind_ == http_structured_item::kind_type::integer && item.integer_ >= 0) {
+                } else if (const auto value = item.integer(); value && *value >= 0) {
                     result.clear_directive(cache_control_directive::max_stale_any);
-                    result.max_stale_ = static_cast<std::uint64_t>(item.integer_);
+                    result.max_stale_ = static_cast<std::uint64_t>(*value);
                 } else {
                     result.clear_directive(cache_control_directive::max_stale_any);
                     result.max_stale_.reset();
@@ -518,7 +515,7 @@ targeted_cache_control_selection resolve_targeted_cache_control(const http_heade
     };
 }
 
-bool strip_http_cache_private_headers(editable_http_headers headers, const cache_control& control, std::span<const std::string_view> protected_fields) noexcept {
+bool strip_http_cache_private_headers(editable_http_headers headers, const cache_control& control, argument_list<std::string_view> protected_fields) noexcept {
     if (control.no_store() || control.is_unqualified_private()) {
         return false;
     }
@@ -528,7 +525,7 @@ bool strip_http_cache_private_headers(editable_http_headers headers, const cache
         }
     }
     if (control.private_field_count() != 0) {
-        detail::http_header_edit_access::remove_matching(headers, [&control](std::string_view name) noexcept {
+        headers.remove_if([&control](std::string_view name) noexcept {
             return control.has_private_field(name);
         });
     }
@@ -540,7 +537,7 @@ bool strip_http_cache_no_cache_headers(editable_http_headers headers, const cach
         return false;
     }
     if (control.no_cache_field_count() != 0) {
-        detail::http_header_edit_access::remove_matching(headers, [&control](std::string_view name) noexcept {
+        headers.remove_if([&control](std::string_view name) noexcept {
             return control.has_no_cache_field(name);
         });
     }

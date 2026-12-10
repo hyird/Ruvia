@@ -40,11 +40,19 @@ enum class channel_send_status : std::uint8_t {
 };
 
 template <typename t_type>
+concept channel_object = std::is_object_v<t_type> && !std::is_const_v<t_type> && !std::is_volatile_v<t_type>;
+
+template <typename t_type>
+concept channel_value = channel_object<t_type> && std::move_constructible<t_type>;
+
+template <channel_object t_type>
 class channel_sender;
-template <typename t_type>
+template <channel_object t_type>
 class channel_receiver;
-template <typename t_type>
+template <channel_object t_type>
 class channel_send_operation;
+template <channel_object t_type>
+class channel_receive_operation;
 
 struct channel_options final {
     // Bounds buffered and reserved sends. One extra slot permits a value
@@ -53,7 +61,7 @@ struct channel_options final {
     std::size_t capacity_{0};
 };
 
-template <typename t_type>
+template <channel_object t_type>
 using channel_send_result = delivery_result<t_type, channel_send_status, channel_send_status::sent>;
 
 namespace detail {
@@ -62,12 +70,93 @@ struct channel_open final {};
 struct channel_closed final {};
 struct channel_worker_stopping final {};
 
+template <typename waiter_type>
+struct channel_wake_list final {
+    waiter_type* head_{nullptr};
+    waiter_type* tail_{nullptr};
+
+    void push_back(waiter_type& waiter) noexcept {
+        waiter.wake_next_ = nullptr;
+        auto* const entry = std::addressof(waiter);
+        if (tail_ != nullptr) {
+            tail_->wake_next_ = entry;
+        } else {
+            head_ = entry;
+        }
+        tail_ = entry;
+    }
+
+    void wake_all() noexcept {
+        auto* cursor = std::exchange(head_, nullptr);
+        tail_ = nullptr;
+        while (cursor != nullptr) {
+            auto* const current = std::exchange(cursor, cursor->wake_next_);
+            current->wake_next_ = nullptr;
+            current->wake();
+        }
+    }
+};
+
+template <typename t_type>
+struct channel_state;
+
+template <typename t_type>
+struct channel_foreign_worker_watcher final {
+    channel_foreign_worker_watcher(std::weak_ptr<channel_state<t_type>> channel, worker_id id) noexcept :
+        channel_(std::move(channel)),
+        worker_id_(id) {}
+
+    void worker_stopping() noexcept {
+        if (auto channel = channel_.lock()) {
+            channel->foreign_worker_stopping(*this);
+        }
+    }
+
+    // First member: unlinks after the other members are destroyed.
+    worker_shutdown_registration shutdown_registration_;
+    std::weak_ptr<channel_state<t_type>> channel_;
+    const worker_id worker_id_;
+    // Under the channel lock, the active list owns one watcher per foreign
+    // worker with queued sends. previous_link_ points to the link owning this
+    // entry; next_ is reused to batch unregistration outside the channel lock.
+    std::shared_ptr<channel_foreign_worker_watcher>* previous_link_{nullptr};
+    std::shared_ptr<channel_foreign_worker_watcher> next_;
+    std::size_t pending_waiters_{0};
+};
+
+template <typename t_type>
+struct channel_send_wake_batch final {
+    channel_wake_list<channel_send_operation<t_type>> waiters_;
+    std::shared_ptr<channel_foreign_worker_watcher<t_type>> retired_watchers_;
+
+    void release_watchers() noexcept {
+        while (retired_watchers_) {
+            auto watcher = std::move(retired_watchers_);
+            retired_watchers_ = std::move(watcher->next_);
+        }
+    }
+
+    void wake_all() noexcept {
+        release_watchers();
+        waiters_.wake_all();
+    }
+};
+
+template <typename t_type>
+struct channel_wake_batch final {
+    channel_wake_list<channel_receive_operation<t_type>> receives_;
+    channel_send_wake_batch<t_type> sends_;
+};
+
 template <typename t_type>
 struct channel_state final {
     struct node final {
         std::optional<t_type> value_;
         node* next_{nullptr};
     };
+
+    using foreign_worker_watcher = channel_foreign_worker_watcher<t_type>;
+    using send_wake_batch = channel_send_wake_batch<t_type>;
 
     static std::size_t slot_count(std::size_t capacity) {
         if (capacity == 0) {
@@ -98,10 +187,6 @@ struct channel_state final {
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
-    }
-
-    [[nodiscard]] worker_wait_slot<node*, channel_state>& wait_slot() noexcept {
-        return wait_slot_;
     }
 
     [[nodiscard]] std::optional<channel_send_status> check_open_locked() const noexcept {
@@ -156,37 +241,56 @@ struct channel_state final {
         free_ = slot;
     }
 
+    // The channel lock guards both the send FIFO and watcher membership.
+    bool detach_send_waiter(channel_send_operation<t_type>& waiter, send_wake_batch& send_wakes) noexcept;
+
     // Called under mutex_ whenever capacity may have been released: hands
     // each free slot, in FIFO order, to a waiting send_wait() as a
     // reservation it fills once it resumes on its own worker.
-    void grant_send_waiters() noexcept;
+    void grant_send_waiters(send_wake_batch& send_wakes) noexcept;
     // Called under mutex_ by close and worker shutdown.
-    void complete_send_waiters(channel_send_status status) noexcept;
+    void complete_send_waiters(channel_send_status status, send_wake_batch& send_wakes) noexcept;
+    void complete_receive_waiters(wait_status status, bool preserve_ended, channel_wake_list<channel_receive_operation<t_type>>& receive_wakes) noexcept;
 
-    // Called under mutex_: publishes a filled reservation to the pending
-    // receiver or the queue. Returns the rejection when the channel closed or
-    // stopped since the reservation, leaving the value in the slot.
-    [[nodiscard]] std::optional<channel_send_status> publish_reserved(node* slot) noexcept {
-        --reserved_;
-        auto rejection = check_open_locked();
-        if (!rejection) {
-            wait_slot_.complete_ended_wait();
-            if (wait_slot_.occupied()) {
-                wait_slot_.complete(wait_result<node*>::from_value(slot));
-                // A direct handoff never occupied the queue.
-                grant_send_waiters();
-            } else {
-                enqueue(slot);
-            }
-        }
-        return rejection;
+    using receive_wake_list = channel_wake_list<channel_receive_operation<t_type>>;
+    // The first batch claims the publisher. Later batches append in commit
+    // order; only the publisher may enqueue their continuations on the worker.
+    void order_receive_wakes_locked(receive_wake_list& wakes) noexcept;
+    void wake_receivers(receive_wake_list& wakes) noexcept;
+    void wake(channel_wake_batch<t_type>& wakes) noexcept {
+        wakes.sends_.release_watchers();
+        wake_receivers(wakes.receives_);
+        wakes.sends_.waiters_.wake_all();
     }
 
+    [[nodiscard]] foreign_worker_watcher* find_foreign_watcher_locked(worker_id id) const noexcept {
+        for (auto* watcher = foreign_watchers_.get(); watcher != nullptr; watcher = watcher->next_.get()) {
+            if (watcher->worker_id_ == id) {
+                return watcher;
+            }
+        }
+        return nullptr;
+    }
+
+    void link_foreign_watcher_locked(std::shared_ptr<foreign_worker_watcher> watcher) noexcept {
+        watcher->previous_link_ = &foreign_watchers_;
+        if (foreign_watchers_) {
+            foreign_watchers_->previous_link_ = &watcher->next_;
+        }
+        watcher->next_ = std::move(foreign_watchers_);
+        foreign_watchers_ = std::move(watcher);
+    }
+
+    // Called under mutex_: publishes a filled reservation to the first live
+    // pending receiver or the queue. Returns the rejection when the channel
+    // closed or stopped since the reservation, leaving the value in the slot.
+    [[nodiscard]] std::optional<channel_send_status> publish_reserved(node* slot, channel_wake_batch<t_type>& wakes) noexcept;
+
     // Called under mutex_ when a filled reservation is abandoned.
-    void release_reserved(node* slot) noexcept {
+    void release_reserved(node* slot, send_wake_batch& send_wakes) noexcept {
         --reserved_;
         recycle(slot);
-        grant_send_waiters();
+        grant_send_waiters(send_wakes);
     }
 
     // Owns one reserved or claimed slot; user destruction runs without mutex_.
@@ -200,9 +304,13 @@ struct channel_state final {
         ~node_guard() {
             if (slot_ != nullptr) {
                 slot_->value_.reset();
-                auto lock = state_.lock_state();
-                state_.recycle(slot_);
-                state_.grant_send_waiters();
+                send_wake_batch send_wakes;
+                {
+                    auto lock = state_.lock_state();
+                    state_.recycle(slot_);
+                    state_.grant_send_waiters(send_wakes);
+                }
+                send_wakes.wake_all();
             }
         }
         void release() noexcept {
@@ -228,20 +336,26 @@ struct channel_state final {
     using lifecycle_type = std::variant<channel_open, channel_closed, channel_worker_stopping>;
     lifecycle_type lifecycle_;
     bool receiver_closed_{false};
-    worker_wait_slot<node*, channel_state<t_type>> wait_slot_;
-
+    intrusive_waiter_fifo<channel_receive_operation<t_type>> receive_waiters_;
     intrusive_waiter_fifo<channel_send_operation<t_type>> send_waiters_;
+    std::shared_ptr<foreign_worker_watcher> foreign_watchers_;
 
     void close(bool retire_receiver) noexcept;
     void worker_stopping() noexcept;
+    void foreign_worker_stopping(foreign_worker_watcher& watcher) noexcept;
 
 private:
+    // Guarded by mutex_; the active publisher may be outside the lock.
+    receive_wake_list queued_receive_wakes_;
+    bool publishing_receive_wakes_{false};
+
     void discard_buffered() noexcept;
 };
 
 template <typename t_type>
 void channel_state<t_type>::close(bool retire_receiver) noexcept {
     bool drain = false;
+    channel_wake_batch<t_type> wakes;
     {
         auto lock = lock_state();
         // The first receiver retirement owns the drain, including when a
@@ -250,11 +364,11 @@ void channel_state<t_type>::close(bool retire_receiver) noexcept {
         if (std::holds_alternative<channel_open>(lifecycle_)) {
             lifecycle_.template emplace<channel_closed>();
             // A close cannot overtake a bound that already ended a pending wait.
-            wait_slot_.complete_ended_wait();
-            wait_slot_.complete(wait_status::closed);
-            complete_send_waiters(channel_send_status::closed);
+            complete_receive_waiters(wait_status::closed, true, wakes.receives_);
+            complete_send_waiters(channel_send_status::closed, wakes.sends_);
         }
     }
+    wake(wakes);
     if (drain) {
         discard_buffered();
     }
@@ -283,10 +397,14 @@ void channel_state<t_type>::discard_buffered() noexcept {
 
 template <typename t_type>
 void channel_state<t_type>::worker_stopping() noexcept {
-    auto lock = lock_state();
-    lifecycle_.template emplace<channel_worker_stopping>();
-    wait_slot_.complete(wait_status::worker_stopping);
-    complete_send_waiters(channel_send_status::worker_stopping);
+    channel_wake_batch<t_type> wakes;
+    {
+        auto lock = lock_state();
+        lifecycle_.template emplace<channel_worker_stopping>();
+        complete_receive_waiters(wait_status::worker_stopping, false, wakes.receives_);
+        complete_send_waiters(channel_send_status::worker_stopping, wakes.sends_);
+    }
+    wake(wakes);
 }
 
 }  // namespace detail
@@ -297,8 +415,8 @@ void channel_state<t_type>::worker_stopping() noexcept {
 // that awaited it.
 // An already-stopped token or expired deadline rejects before reserving a slot;
 // after admission cancellation remains cooperative and does not undo delivery.
-template <typename t_type>
-class channel_send_operation final {
+template <channel_object t_type>
+class channel_send_operation final : private worker_completion_node {
     enum class phase : std::uint8_t {
         cold,
         started,
@@ -309,6 +427,7 @@ public:
     channel_send_operation(const channel_send_operation&) = delete;
     channel_send_operation& operator=(const channel_send_operation&) = delete;
     channel_send_operation(channel_send_operation&& other) noexcept(std::is_nothrow_move_constructible_v<t_type>) :
+        worker_completion_node{nullptr, &run_completion},
         value_([&other]() -> t_type&& {
             if (other.phase_ == phase::started) {
                 std::terminate();
@@ -327,14 +446,18 @@ public:
         stop_registration_.reset();
         // Clean up any pre-suspend waiter attachment or reserved slot under the lock.
         if (state_ && phase_ == phase::started) {
-            auto lock = state_->lock_state();
-            if (completion_.unconsumed_after_suspend()) {
-                std::terminate();
+            typename state_type::send_wake_batch send_wakes;
+            {
+                auto lock = state_->lock_state();
+                if (completion_.unconsumed_after_suspend()) {
+                    std::terminate();
+                }
+                state_->detach_send_waiter(*this, send_wakes);
+                if (auto unconsumed = completion_.take_ready_before_suspend(); unconsumed && unconsumed->slot_ != nullptr) {
+                    state_->release_reserved(unconsumed->slot_, send_wakes);
+                }
             }
-            (void)state_->send_waiters_.remove(*this);
-            if (auto unconsumed = completion_.take_ready_before_suspend(); unconsumed && unconsumed->slot_ != nullptr) {
-                state_->release_reserved(unconsumed->slot_);
-            }
+            send_wakes.wake_all();
         }
     }
 
@@ -350,18 +473,48 @@ public:
         worker_ = worker_ref::current();
         bounds_.start(worker_, "channel send_wait must be awaited on a worker");
         auto& state = *state_;
+        // The candidate is registered and, if unused, destroyed without
+        // the channel lock. It becomes visible only with its first waiter.
+        using watcher_type = typename state_type::foreign_worker_watcher;
+        std::shared_ptr<watcher_type> candidate;
         auto lock = state.lock_state();
-        if (const auto rejection = state.check_open_locked()) {
-            complete_ready({*rejection, nullptr});
-            return true;
+        for (;;) {
+            if (const auto rejection = state.check_open_locked()) {
+                complete_ready({*rejection, nullptr});
+                return true;
+            }
+            if (const auto ended = check_wait_ended()) {
+                complete_ready({*ended, nullptr});
+                return true;
+            }
+            if (auto* slot = state.reserve_node()) {
+                complete_ready({channel_send_status::sent, slot});
+                return true;
+            }
+            if (worker_.id() == state.worker_.id()) {
+                break;
+            }
+            foreign_watcher_ = state.find_foreign_watcher_locked(worker_.id());
+            if (foreign_watcher_ != nullptr) {
+                break;
+            }
+            if (candidate) {
+                foreign_watcher_ = candidate.get();
+                state.link_foreign_watcher_locked(std::move(candidate));
+                break;
+            }
+            lock.unlock();
+            candidate = std::make_shared<watcher_type>(state_, worker_.id());
+            if (!worker_.register_shutdown(candidate, &watcher_type::shutdown_registration_)) {
+                complete_ready({channel_send_status::worker_stopping, nullptr});
+                return true;
+            }
+            lock.lock();
+            // If shutdown already visited the candidate without a waiter,
+            // the next check_wait_ended() sees the worker stop under this lock.
         }
-        if (const auto ended = check_wait_ended()) {
-            complete_ready({*ended, nullptr});
-            return true;
-        }
-        if (auto* slot = state.reserve_node()) {
-            complete_ready({channel_send_status::sent, slot});
-            return true;
+        if (foreign_watcher_ != nullptr) {
+            ++foreign_watcher_->pending_waiters_;
         }
         state.send_waiters_.push_back(*this);
         return false;
@@ -369,31 +522,41 @@ public:
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
         auto& state = *state_;
+        typename state_type::send_wake_batch send_wakes;
+        bool armed = false;
+        try {
+            armed = bounds_.arm_deadline<channel_send_operation, &channel_send_operation::on_end>(*this);
+        } catch (...) {
+            bool detached;
+            {
+                auto lock = state.lock_state();
+                detached = state.detach_send_waiter(*this, send_wakes);
+            }
+            send_wakes.wake_all();
+            if (detached) {
+                throw;
+            }
+            // A reservation or terminal status was already committed.
+            return false;
+        }
         bool suspended = false;
         {
             auto lock = state.lock_state();
-            // A timer is always armed on the awaiting worker, at the deadline or
-            // never, so that worker's timer shutdown also ends the wait.
-            if (queued_) {
-                bool armed = false;
-                try {
-                    armed = bounds_.arm_deadline<channel_send_operation, &channel_send_operation::on_end>(*this, true);
-                } catch (...) {
-                    (void)state.send_waiters_.remove(*this);
-                    throw;
-                }
-                if (!armed) {
-                    (void)state.send_waiters_.remove(*this);
-                    (void)completion_.complete({channel_send_status::worker_stopping, nullptr});
-                }
+            if (queued_ && (!armed || !worker_.accepting())) {
+                state.detach_send_waiter(*this, send_wakes);
+                complete_ready({channel_send_status::worker_stopping, nullptr});
             }
             suspended = completion_.suspend(continuation);
+        }
+        send_wakes.wake_all();
+        if (!suspended) {
+            bounds_.cancel_deadline();
         }
         // Registered only once the wait really suspends; a stop already
         // requested runs the callback inline and completes the wait.
         if (suspended && bounds_.token().stoppable()) {
             // Unregistration keeps the waiter alive through the callback.
-            bounds_.token().register_callback(stop_registration_, [this] {
+            bounds_.token().register_callback(stop_registration_, [this]() noexcept {
                 on_end(wait_status::cancelled);
             });
         }
@@ -411,19 +574,25 @@ public:
         try {
             outcome.slot_->value_.emplace(std::move(value_));
         } catch (...) {
-            auto lock = state.lock_state();
-            state.release_reserved(outcome.slot_);
-            guard.release();
+            typename state_type::send_wake_batch send_wakes;
+            {
+                auto lock = state.lock_state();
+                state.release_reserved(outcome.slot_, send_wakes);
+                guard.release();
+            }
+            send_wakes.wake_all();
             throw;
         }
         std::optional<channel_send_status> rejection;
+        detail::channel_wake_batch<t_type> wakes;
         {
             auto lock = state.lock_state();
-            rejection = state.publish_reserved(outcome.slot_);
+            rejection = state.publish_reserved(outcome.slot_, wakes);
             if (!rejection) {
                 guard.release();
             }
         }
+        state.wake(wakes);
         if (rejection) {
             return detail::delivery_access::reject<result_type>(*rejection, std::move(*outcome.slot_->value_));
         }
@@ -436,6 +605,7 @@ private:
 
     friend class channel_sender<t_type>;
     friend struct detail::channel_state<t_type>;
+    friend struct detail::channel_wake_list<channel_send_operation>;
     friend class intrusive_waiter_fifo<channel_send_operation>;
 
     struct outcome_type final {
@@ -445,16 +615,23 @@ private:
     };
 
     channel_send_operation(std::shared_ptr<state_type> state_value, t_type&& value, operation_options options) noexcept(std::is_nothrow_move_constructible_v<t_type>) :
+        worker_completion_node{nullptr, &run_completion},
         state_(std::move(state_value)),
         value_(std::move(value)),
         bounds_(std::move(options)) {}
 
-    channel_send_operation(std::shared_ptr<state_type> state_value, const t_type& value, operation_options options)
+    channel_send_operation(std::shared_ptr<state_type> state_value, const t_type& value, operation_options options) noexcept(std::is_nothrow_copy_constructible_v<t_type>)
         requires std::copy_constructible<t_type>
         :
+        worker_completion_node{nullptr, &run_completion},
         state_(std::move(state_value)),
         value_(value),
         bounds_(std::move(options)) {}
+
+    static void run_completion(worker_completion_node* node_value) noexcept {
+        const auto continuation = static_cast<channel_send_operation*>(node_value)->completion_.continuation();
+        continuation.resume();
+    }
 
     [[nodiscard]] static channel_send_status send_status(wait_status status) noexcept {
         switch (status) {
@@ -481,26 +658,35 @@ private:
         (void)completion_.complete(std::move(outcome));
     }
 
-    // Under the state lock, once removed from the queue. The wake runs before
-    // the lock is released, so a racing timer expiry cannot resume and destroy
-    // this operation first.
-    void complete_locked(outcome_type outcome) noexcept {
-        if (completion_.complete(std::move(outcome))) {
-            bounds_.cancel_deadline();
-            worker_.defer_resume(completion_.continuation());
-        }
+    // Under the state lock, once removed from the queue. Returns true if the
+    // caller must invoke wake() after releasing the lock.
+    [[nodiscard]] bool complete_locked(outcome_type outcome) noexcept {
+        return completion_.complete(std::move(outcome));
+    }
+
+    void wake() noexcept {
+        bounds_.cancel_deadline();
+        const auto worker = worker_;
+        this->next_ = nullptr;
+        worker.enqueue_completion_or_terminate(*this);
     }
 
     void on_end(wait_status status) noexcept {
-        auto lock = state_->lock_state();
-        if (state_->send_waiters_.remove(*this)) {
-            complete_locked({send_status(status), nullptr});
+        typename state_type::send_wake_batch send_wakes;
+        {
+            auto lock = state_->lock_state();
+            if (state_->detach_send_waiter(*this, send_wakes) && complete_locked({send_status(status), nullptr})) {
+                send_wakes.waiters_.push_back(*this);
+            }
         }
+        send_wakes.wake_all();
     }
 
     std::shared_ptr<state_type> state_;
     channel_send_operation* previous_{nullptr};
     channel_send_operation* next_{nullptr};
+    channel_send_operation* wake_next_{nullptr};
+    typename state_type::foreign_worker_watcher* foreign_watcher_{nullptr};
     t_type value_;
     // The awaiting worker, which may differ from the channel's.
     worker_ref worker_;
@@ -513,10 +699,221 @@ private:
     stop_registration stop_registration_;
 };
 
+template <channel_object t_type>
+class channel_receive_operation final : private worker_completion_node {
+    enum class phase : std::uint8_t {
+        cold,
+        started,
+        moved_from,
+    };
+
+public:
+    channel_receive_operation(channel_receive_operation&& other) noexcept :
+        worker_completion_node{nullptr, &run_completion},
+        state_([&other]() -> std::shared_ptr<state_type> {
+            if (other.phase_ == phase::started) {
+                std::terminate();
+            }
+            return std::move(other.state_);
+        }()),
+        bounds_(std::move(other.bounds_)),
+        phase_(std::exchange(other.phase_, phase::moved_from)) {}
+    channel_receive_operation(const channel_receive_operation&) = delete;
+    channel_receive_operation& operator=(const channel_receive_operation&) = delete;
+    channel_receive_operation& operator=(channel_receive_operation&&) = delete;
+    void operator&() const = delete;
+
+    ~channel_receive_operation() {
+        stop_registration_.reset();
+        if (state_ && phase_ == phase::started) {
+            node* ready_slot = nullptr;
+            {
+                auto lock = state_->lock_state();
+                if (completion_.unconsumed_after_suspend()) {
+                    std::terminate();
+                }
+                (void)state_->receive_waiters_.remove(*this);
+                if (auto unconsumed = completion_.take_ready_before_suspend(); unconsumed && unconsumed->has_value()) {
+                    ready_slot = unconsumed->value();
+                }
+            }
+            if (ready_slot != nullptr) {
+                typename state_type::node_guard guard(*state_, ready_slot);
+            }
+        }
+    }
+
+    [[nodiscard]] bool await_ready() {
+        if (phase_ != phase::cold || !state_) {
+            throw std::logic_error("channel receive cannot be awaited");
+        }
+        phase_ = phase::started;
+        bounds_.start(state_->worker(), "channel receive must run on its bound worker");
+        auto& owner_value = *state_;
+        typename state_type::send_wake_batch send_wakes;
+        bool ready = false;
+        {
+            auto lock = owner_value.lock_state();
+            if (!owner_value.receiver_closed_) {
+                if (auto* item = owner_value.dequeue()) {
+                    owner_value.grant_send_waiters(send_wakes);
+                    (void)completion_.complete(wait_result<node*>::from_value(item));
+                    ready = true;
+                }
+            }
+            if (!ready) {
+                if (std::holds_alternative<detail::channel_worker_stopping>(owner_value.lifecycle_)) {
+                    (void)completion_.complete(wait_result<node*>::from_status(wait_status::worker_stopping));
+                    ready = true;
+                } else if (std::holds_alternative<detail::channel_closed>(owner_value.lifecycle_)) {
+                    (void)completion_.complete(wait_result<node*>::from_status(wait_status::closed));
+                    ready = true;
+                } else if (const auto ended = bounds_.ended()) {
+                    (void)completion_.complete(wait_result<node*>::from_status(*ended));
+                    ready = true;
+                } else {
+                    assert(std::holds_alternative<detail::channel_open>(owner_value.lifecycle_));
+                    owner_value.receive_waiters_.push_back(*this);
+                }
+            }
+        }
+        send_wakes.wake_all();
+        return ready;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
+        auto& owner_value = *state_;
+        bool armed = false;
+        try {
+            armed = bounds_.arm_deadline<channel_receive_operation, &channel_receive_operation::on_end>(*this);
+        } catch (...) {
+            auto lock = owner_value.lock_state();
+            if (owner_value.receive_waiters_.remove(*this)) {
+                throw;
+            }
+            // A value or terminal status was already committed.
+            return false;
+        }
+        bool cancel_timer = false;
+        bool suspended = false;
+        {
+            auto lock = owner_value.lock_state();
+            if (!armed) {
+                if (owner_value.receive_waiters_.remove(*this)) {
+                    (void)completion_.complete(wait_result<node*>::from_status(wait_status::worker_stopping));
+                }
+            } else if (!queued_) {
+                cancel_timer = true;
+            }
+            suspended = completion_.suspend(continuation);
+            if (!suspended) {
+                cancel_timer = true;
+            }
+        }
+        if (cancel_timer) {
+            bounds_.cancel_deadline();
+        }
+        if (suspended && bounds_.token().stoppable()) {
+            bounds_.token().register_callback(stop_registration_, [this]() noexcept {
+                on_end(wait_status::cancelled);
+            });
+        }
+        return suspended;
+    }
+
+    [[nodiscard]] wait_result<t_type> await_resume() {
+        auto result = completion_.take_value();
+        if (!result.has_value()) {
+            return wait_result<t_type>::from_status(result.status());
+        }
+        auto* item = result.value();
+        typename state_type::node_guard guard(*state_, item);
+        return wait_result<t_type>::from_value(std::move(*item->value_));
+    }
+
+private:
+    friend class channel_receiver<t_type>;
+    friend struct detail::channel_state<t_type>;
+    friend struct detail::channel_wake_list<channel_receive_operation>;
+    friend class intrusive_waiter_fifo<channel_receive_operation>;
+
+    using state_type = detail::channel_state<t_type>;
+    using node = typename state_type::node;
+
+    channel_receive_operation(std::shared_ptr<state_type> state_value, operation_options options) noexcept :
+        worker_completion_node{nullptr, &run_completion},
+        state_(std::move(state_value)),
+        bounds_(std::move(options)) {}
+
+    static void run_completion(worker_completion_node* node_value) noexcept {
+        const auto continuation = static_cast<channel_receive_operation*>(node_value)->completion_.continuation();
+        continuation.resume();
+    }
+
+    [[nodiscard]] bool complete_result(wait_result<node*>&& result_value) noexcept {
+        return completion_.complete(std::move(result_value));
+    }
+
+    [[nodiscard]] bool complete_status(wait_status status) noexcept {
+        return completion_.complete(wait_result<node*>::from_status(status));
+    }
+
+    void wake() noexcept {
+        bounds_.cancel_deadline();
+        const auto worker = state_->worker();
+        this->next_ = nullptr;
+        worker.enqueue_completion_or_terminate(*this);
+    }
+
+    void on_end(wait_status status) noexcept {
+        auto& state = *state_;
+        detail::channel_wake_list<channel_receive_operation> wakes;
+        {
+            auto lock = state.lock_state();
+            if (state.receive_waiters_.remove(*this) && complete_status(status)) {
+                wakes.push_back(*this);
+                state.order_receive_wakes_locked(wakes);
+            }
+        }
+        state.wake_receivers(wakes);
+    }
+
+    std::shared_ptr<state_type> state_;
+    channel_receive_operation* previous_{nullptr};
+    channel_receive_operation* next_{nullptr};
+    channel_receive_operation* wake_next_{nullptr};
+    wait_bounds bounds_;
+    bool queued_{false};
+    phase phase_{phase::cold};
+    suspend_race_state<wait_result<node*>> completion_;
+    // Last so callback unregistration completes before anything it touches
+    // begins destruction.
+    stop_registration stop_registration_;
+};
+
 namespace detail {
 
 template <typename t_type>
-void channel_state<t_type>::grant_send_waiters() noexcept {
+bool channel_state<t_type>::detach_send_waiter(channel_send_operation<t_type>& waiter, send_wake_batch& send_wakes) noexcept {
+    if (!send_waiters_.remove(waiter)) {
+        return false;
+    }
+    auto* const watcher = std::exchange(waiter.foreign_watcher_, nullptr);
+    if (watcher != nullptr && --watcher->pending_waiters_ == 0) {
+        auto* const link = std::exchange(watcher->previous_link_, nullptr);
+        auto retired = std::move(*link);
+        *link = std::move(retired->next_);
+        if (*link) {
+            (*link)->previous_link_ = link;
+        }
+        retired->next_ = std::move(send_wakes.retired_watchers_);
+        send_wakes.retired_watchers_ = std::move(retired);
+    }
+    return true;
+}
+
+template <typename t_type>
+void channel_state<t_type>::grant_send_waiters(send_wake_batch& send_wakes) noexcept {
     while (auto* waiter = send_waiters_.front()) {
         if (!std::holds_alternative<channel_open>(lifecycle_)) {
             return;
@@ -524,34 +921,143 @@ void channel_state<t_type>::grant_send_waiters() noexcept {
         // The sender's timer, stop callback, or worker shutdown may still
         // be pending. An ended wait cannot claim newly available capacity.
         if (const auto ended = waiter->check_wait_ended()) {
-            (void)send_waiters_.remove(*waiter);
-            waiter->complete_locked({*ended, nullptr});
+            detach_send_waiter(*waiter, send_wakes);
+            if (waiter->complete_locked({*ended, nullptr})) {
+                send_wakes.waiters_.push_back(*waiter);
+            }
             continue;
         }
         auto* slot = reserve_node();
         if (slot == nullptr) {
             return;
         }
-        (void)send_waiters_.remove(*waiter);
-        waiter->complete_locked({channel_send_status::sent, slot});
+        detach_send_waiter(*waiter, send_wakes);
+        if (waiter->complete_locked({channel_send_status::sent, slot})) {
+            send_wakes.waiters_.push_back(*waiter);
+        }
     }
 }
 
 template <typename t_type>
-void channel_state<t_type>::complete_send_waiters(channel_send_status status) noexcept {
+void channel_state<t_type>::complete_send_waiters(channel_send_status status, send_wake_batch& send_wakes) noexcept {
     while (auto* waiter = send_waiters_.front()) {
-        (void)send_waiters_.remove(*waiter);
+        detach_send_waiter(*waiter, send_wakes);
         const auto ended = status == channel_send_status::closed ? waiter->bounds_.ended() : std::nullopt;
-        waiter->complete_locked({ended ? waiter->send_status(*ended) : status, nullptr});
+        if (waiter->complete_locked({ended ? waiter->send_status(*ended) : status, nullptr})) {
+            send_wakes.waiters_.push_back(*waiter);
+        }
     }
+}
+
+template <typename t_type>
+void channel_state<t_type>::complete_receive_waiters(wait_status status, bool preserve_ended, channel_wake_list<channel_receive_operation<t_type>>& receive_wakes) noexcept {
+    while (auto* waiter = receive_waiters_.front()) {
+        (void)receive_waiters_.remove(*waiter);
+        const auto ended = preserve_ended ? waiter->bounds_.ended() : std::nullopt;
+        if (waiter->complete_status(ended.value_or(status))) {
+            receive_wakes.push_back(*waiter);
+        }
+    }
+    order_receive_wakes_locked(receive_wakes);
+}
+
+template <typename t_type>
+void channel_state<t_type>::order_receive_wakes_locked(receive_wake_list& wakes) noexcept {
+    if (wakes.head_ == nullptr) {
+        return;
+    }
+    if (!publishing_receive_wakes_) {
+        publishing_receive_wakes_ = true;
+        return;
+    }
+    if (queued_receive_wakes_.tail_ == nullptr) {
+        queued_receive_wakes_.head_ = wakes.head_;
+    } else {
+        queued_receive_wakes_.tail_->wake_next_ = wakes.head_;
+    }
+    queued_receive_wakes_.tail_ = wakes.tail_;
+    wakes = {};
+}
+
+template <typename t_type>
+void channel_state<t_type>::wake_receivers(receive_wake_list& wakes) noexcept {
+    if (wakes.head_ == nullptr) {
+        return;
+    }
+    for (;;) {
+        wakes.wake_all();
+        auto lock = lock_state();
+        if (queued_receive_wakes_.head_ == nullptr) {
+            publishing_receive_wakes_ = false;
+            return;
+        }
+        wakes = std::exchange(queued_receive_wakes_, {});
+    }
+}
+
+template <typename t_type>
+void channel_state<t_type>::foreign_worker_stopping(foreign_worker_watcher& watcher) noexcept {
+    send_wake_batch send_wakes;
+    {
+        auto lock = lock_state();
+        // The registry pins this exact watcher through the callback. A
+        // candidate not yet linked or a watcher already retired has no waiters.
+        for (auto* waiter = send_waiters_.front(); watcher.pending_waiters_ != 0;) {
+            auto* const next = waiter->next_;
+            if (waiter->foreign_watcher_ == std::addressof(watcher)) {
+                detach_send_waiter(*waiter, send_wakes);
+                if (waiter->complete_locked({channel_send_status::worker_stopping, nullptr})) {
+                    send_wakes.waiters_.push_back(*waiter);
+                }
+            }
+            waiter = next;
+        }
+    }
+    send_wakes.wake_all();
+}
+
+template <typename t_type>
+std::optional<channel_send_status> channel_state<t_type>::publish_reserved(node* slot, channel_wake_batch<t_type>& wakes) noexcept {
+    --reserved_;
+    auto rejection = check_open_locked();
+    if (!rejection) {
+        while (auto* waiter = receive_waiters_.front()) {
+            (void)receive_waiters_.remove(*waiter);
+            if (const auto ended = waiter->bounds_.ended()) {
+                if (waiter->complete_status(*ended)) {
+                    wakes.receives_.push_back(*waiter);
+                }
+                continue;
+            }
+            if (waiter->complete_result(wait_result<node*>::from_value(slot))) {
+                wakes.receives_.push_back(*waiter);
+            }
+            order_receive_wakes_locked(wakes.receives_);
+            // A direct handoff never occupied the queue.
+            grant_send_waiters(wakes.sends_);
+            return rejection;
+        }
+        enqueue(slot);
+        order_receive_wakes_locked(wakes.receives_);
+    }
+    return rejection;
 }
 
 }  // namespace detail
 
-template <typename t_type>
+template <channel_object t_type>
 class channel_sender final {
 public:
-    channel_sender() noexcept = default;
+    channel_sender() noexcept {
+        static_assert(channel_value<t_type>);
+    }
+    channel_sender(const channel_sender&) noexcept = default;
+    channel_sender& operator=(const channel_sender&) noexcept = default;
+    channel_sender(channel_sender&&) noexcept = default;
+    channel_sender& operator=(channel_sender&&) noexcept = default;
+    ~channel_sender() {
+        static_assert(channel_value<t_type>);
+    }
 
     [[nodiscard]] bool valid() const noexcept {
         return state_ != nullptr;
@@ -580,12 +1086,14 @@ public:
     // options.stop_token_ fired (cancelled) -- returns in the result. Without
     // a timeout or stop token, the wait lasts until a slot frees, the channel
     // closes, or either worker stops.
-    [[nodiscard]] channel_send_operation<t_type> send_wait(t_type&& value, operation_options options = {}) const noexcept(std::is_nothrow_move_constructible_v<t_type>) {
+    template <typename u_type = t_type>
+        requires std::same_as<u_type, t_type> && channel_value<u_type>
+    [[nodiscard]] channel_send_operation<t_type> send_wait(t_type&& value, operation_options options = {}) const noexcept(std::is_nothrow_move_constructible_v<u_type>) {
         return channel_send_operation<t_type>(state_, std::move(value), std::move(options));
     }
-    [[nodiscard]] channel_send_operation<t_type> send_wait(const t_type& value, operation_options options = {}) const
-        requires std::copy_constructible<t_type>
-    {
+    template <typename u_type = t_type>
+        requires std::same_as<u_type, t_type> && channel_value<u_type> && std::copy_constructible<u_type>
+    [[nodiscard]] channel_send_operation<t_type> send_wait(const t_type& value, operation_options options = {}) const noexcept(std::is_nothrow_copy_constructible_v<u_type>) {
         return channel_send_operation<t_type>(state_, value, std::move(options));
     }
 
@@ -625,18 +1133,24 @@ private:
         try {
             slot->value_.emplace(std::forward<arg_type>(value));
         } catch (...) {
-            auto lock = state->lock_state();
-            state->release_reserved(slot);
-            guard.release();
+            typename state_type::send_wake_batch send_wakes;
+            {
+                auto lock = state->lock_state();
+                state->release_reserved(slot, send_wakes);
+                guard.release();
+            }
+            send_wakes.wake_all();
             throw;
         }
+        detail::channel_wake_batch<t_type> wakes;
         {
             auto lock = state->lock_state();
-            rejection = state->publish_reserved(slot);
+            rejection = state->publish_reserved(slot, wakes);
             if (!rejection) {
                 guard.release();
             }
         }
+        state->wake(wakes);
         if (rejection) {
             return detail::delivery_access::reject<channel_send_result<t_type>>(*rejection, std::move(*slot->value_));
         }
@@ -644,11 +1158,11 @@ private:
     }
 
     std::shared_ptr<detail::channel_state<t_type>> state_;
-    template <typename u_type>
+    template <channel_value u_type>
     friend std::pair<channel_sender<u_type>, channel_receiver<u_type>> make_channel(worker_ref, channel_options);
 };
 
-template <typename t_type>
+template <channel_object t_type>
 class channel_receiver final {
 public:
     channel_receiver() = delete;
@@ -658,6 +1172,7 @@ public:
     channel_receiver& operator=(channel_receiver&&) = delete;
 
     ~channel_receiver() {
+        static_assert(channel_value<t_type>);
         close();
     }
 
@@ -666,68 +1181,9 @@ public:
     }
     // The receive operation: single-use, movable only before it is awaited,
     // and started on the receiver's worker by co_await. Dropping a cold one
-    // has no effect on the channel.
-    class receive_operation final {
-    public:
-        receive_operation(receive_operation&&) noexcept = default;
-        receive_operation(const receive_operation&) = delete;
-        receive_operation& operator=(const receive_operation&) = delete;
-        receive_operation& operator=(receive_operation&&) = delete;
-        void operator&() const = delete;
-
-        ~receive_operation() {
-            if (auto unconsumed = wait_.detach_ready_before_suspend(); unconsumed && unconsumed->has_value()) {
-                typename state_type::node_guard guard(wait_.state(), unconsumed->value());
-            }
-        }
-
-        [[nodiscard]] bool await_ready() {
-            wait_.start("channel receive must run on its bound worker");
-            auto& owner_value = wait_.state();
-            auto lock = owner_value.lock_state();
-            if (!owner_value.receiver_closed_) {
-                if (auto* item = owner_value.dequeue()) {
-                    owner_value.grant_send_waiters();
-                    wait_.complete_ready(wait_result<node*>::from_value(item));
-                    return true;
-                }
-            }
-            if (std::holds_alternative<detail::channel_worker_stopping>(owner_value.lifecycle_)) {
-                wait_.complete_ready(wait_status::worker_stopping);
-                return true;
-            }
-            if (std::holds_alternative<detail::channel_closed>(owner_value.lifecycle_)) {
-                wait_.complete_ready(wait_status::closed);
-                return true;
-            }
-            assert(std::holds_alternative<detail::channel_open>(owner_value.lifecycle_));
-            return wait_.complete_or_publish("channel supports one pending receiver");
-        }
-
-        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            return wait_.suspend(continuation);
-        }
-
-        [[nodiscard]] wait_result<t_type> await_resume() {
-            auto result = wait_.take_value();
-            if (!result.has_value()) {
-                return wait_result<t_type>::from_status(result.status());
-            }
-            auto* item = result.value();
-            typename state_type::node_guard guard(wait_.state(), item);
-            return wait_result<t_type>::from_value(std::move(*item->value_));
-        }
-
-    private:
-        friend class channel_receiver;
-        using state_type = detail::channel_state<t_type>;
-        using node = typename state_type::node;
-
-        receive_operation(std::shared_ptr<state_type> state_value, operation_options options) noexcept :
-            wait_(std::move(state_value), std::move(options)) {}
-
-        worker_single_wait_awaiter<node*, state_type> wait_;
-    };
+    // has no effect on the channel. Multiple pending receives are served in
+    // strict FIFO order.
+    using receive_operation = channel_receive_operation<t_type>;
 
     // The receiver owns the receive side: destroying it prevents cold receives
     // from consuming buffered values and closes pending receives. Require a
@@ -735,17 +1191,17 @@ public:
     // receiver into an already-closed operation. A relative options.timeout_
     // bounds the wait from its start; a deadline that has passed reports
     // timed_out once nothing is buffered.
-    [[nodiscard]] receive_operation receive(operation_options options = {}) & noexcept {
+    [[nodiscard]] receive_operation receive(operation_options options = {}) & noexcept RUVIA_LIFETIMEBOUND {
         return receive_operation(state_, std::move(options));
     }
     receive_operation receive(operation_options = {}) && = delete;
 
     // The worker every receive must run on. Makes the receive-side affinity
     // contract queryable instead of only failing at await time. A moved-from
-    // receiver has no bound worker and cannot answer this query.
-    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
+    // receiver has no bound worker and throws std::logic_error.
+    [[nodiscard]] const worker_ref& worker() const& RUVIA_LIFETIMEBOUND {
         if (!state_) {
-            std::terminate();
+            throw std::logic_error("channel receiver has no bound worker");
         }
         return state_->worker_;
     }
@@ -769,11 +1225,11 @@ private:
         state_(std::move(state_value)) {}
 
     std::shared_ptr<detail::channel_state<t_type>> state_;
-    template <typename u_type>
+    template <channel_value u_type>
     friend std::pair<channel_sender<u_type>, channel_receiver<u_type>> make_channel(worker_ref, channel_options);
 };
 
-template <typename t_type>
+template <channel_value t_type>
 // The value parameter accepts both lvalue and rvalue worker refs before
 // transferring the stable dispatcher endpoint into the channel state.
 // NOLINTNEXTLINE(performance-unnecessary-value-param)

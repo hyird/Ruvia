@@ -67,15 +67,15 @@ TEST(RuviaHttpPublicApi, hop_by_hop_fields_and_connection_nomination) {
     EXPECT_TRUE(ruvia::is_http_hop_by_hop_field_name("Proxy-Authorization"));
     EXPECT_TRUE(ruvia::is_http_hop_by_hop_field_name("Transfer-Encoding"));
     EXPECT_TRUE(ruvia::is_http_hop_by_hop_or_nominated_field("X-Custom-Hop", nominated));
-    EXPECT_TRUE(ruvia::is_http_hop_by_hop_or_nominated_field("Upgrade", nominated, false));
-    EXPECT_FALSE(ruvia::is_http_hop_by_hop_or_nominated_field("Upgrade", nominated, true));
+    EXPECT_TRUE(ruvia::is_http_hop_by_hop_or_nominated_field("Upgrade", nominated, ruvia::http_upgrade_field_policy::strip));
+    EXPECT_FALSE(ruvia::is_http_hop_by_hop_or_nominated_field("Upgrade", nominated, ruvia::http_upgrade_field_policy::retain));
     EXPECT_TRUE(ruvia::is_http_hop_by_hop_trailer_field("Upgrade", nominated));
     EXPECT_TRUE(ruvia::is_http_hop_by_hop_trailer_field("x-second-hop", nominated));
     EXPECT_FALSE(ruvia::is_http_hop_by_hop_trailer_field("X-End-To-End", nominated));
 
-    EXPECT_EQ(nominated.rebuild_connection_field(true, true), "Upgrade, x-custom-hop, x-second-hop");
-    EXPECT_EQ(nominated.rebuild_connection_field(true, false), "Upgrade");
-    EXPECT_EQ(nominated.rebuild_connection_field(false, true), "x-custom-hop, x-second-hop");
+    EXPECT_EQ(nominated.rebuild_connection_field({.upgrade_ = ruvia::http_upgrade_field_policy::retain, .include_non_standard_ = true}), "Upgrade, x-custom-hop, x-second-hop");
+    EXPECT_EQ(nominated.rebuild_connection_field({.upgrade_ = ruvia::http_upgrade_field_policy::retain, .include_non_standard_ = false}), "Upgrade");
+    EXPECT_EQ(nominated.rebuild_connection_field({.upgrade_ = ruvia::http_upgrade_field_policy::strip, .include_non_standard_ = true}), "x-custom-hop, x-second-hop");
     EXPECT_EQ(nominated.non_standard_options(), (std::vector<std::string>{"x-custom-hop", "x-second-hop"}));
 }
 
@@ -413,7 +413,7 @@ TEST(RuviaHttpPublicApi, proxy_appends_via_for_the_received_response_protocol) {
         }
     }
     fields.append("Via", "1.0 relay");
-    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = false, .keep_alive_ = false});
     const auto plan = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response), connection);
     ruvia::http_response_head_buffer head;
     ASSERT_TRUE(ruvia::append_http1_response_head(response, head, plan).has_value());

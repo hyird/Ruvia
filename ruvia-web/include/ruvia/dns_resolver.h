@@ -22,6 +22,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/http_authority.h"
+#include "ruvia/ip_address.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
@@ -118,6 +119,43 @@ inline void validate_client_origin_host(std::string_view host, const char* empty
     }
 }
 
+enum class dns_address_family : std::uint8_t {
+    unspec,
+    ipv4,
+    ipv6,
+};
+
+enum class dns_family_preference : std::uint8_t {
+    system,
+    ipv6_first,
+    ipv4_first,
+};
+
+enum class dns_resolve_mode : std::uint8_t {
+    cached,
+    refresh,
+    bypass_cache,
+};
+
+struct dns_cache_config final {
+    bool enabled_{true};
+    std::size_t max_entries_{256};
+    std::chrono::seconds positive_ttl_{std::chrono::seconds(60)};
+    std::chrono::seconds negative_ttl_{std::chrono::seconds(5)};
+};
+
+struct dns_resolver_config final {
+    dns_address_family family_{dns_address_family::unspec};
+    dns_family_preference preference_{dns_family_preference::system};
+    dns_cache_config cache_{};
+};
+
+struct dns_resolve_options final {
+    std::optional<dns_address_family> family_{};
+    std::optional<dns_family_preference> preference_{};
+    dns_resolve_mode mode_{dns_resolve_mode::cached};
+};
+
 struct dns_resolve_result final {
     asio::ip::tcp::resolver::results_type addresses_{};
     // Numeric IP literals resolve inline without allocating a resolver list.
@@ -128,15 +166,14 @@ struct dns_resolve_result final {
 using dns_resolve_operation = std::variant<dns_resolve_result, task<dns_resolve_result>>;
 
 // Offloads blocking system `getaddrinfo` queries onto the worker's bounded
-// blocking pool while resolving numeric IP literals synchronously without pool
-// submission. Cancellation or shutdown wakes the caller immediately and drops
-// the late result safely.
+// blocking pool with worker-local singleflight coalescing and bounded
+// positive/negative TTL caching, while resolving numeric IP literals and fresh
+// cache hits synchronously without pool submission. Cancellation or shutdown
+// wakes the caller immediately and drops the late result safely.
 class dns_resolver final {
 public:
-    explicit dns_resolver(const worker_ref& worker RUVIA_LIFETIMEBOUND) noexcept;
+    explicit dns_resolver(worker_ref worker, dns_resolver_config config = {});
     ~dns_resolver();
-    dns_resolver(worker_ref&&) = delete;
-    dns_resolver(const worker_ref&&) = delete;
     dns_resolver(const dns_resolver&) = delete;
     dns_resolver& operator=(const dns_resolver&) = delete;
     dns_resolver(dns_resolver&& other) noexcept;
@@ -144,29 +181,53 @@ public:
 
     template <typename host_type>
         requires(std::constructible_from<std::string_view, const std::remove_reference_t<host_type>&> && std::constructible_from<std::string, host_type&&>)
-    [[nodiscard]] dns_resolve_operation resolve(host_type&& host, std::uint16_t port, const operation_deadline& timeout, stop_token stop = {}) & {
+    [[nodiscard]] dns_resolve_operation resolve(host_type&& host, port_number port, const operation_deadline& timeout, stop_token stop = {}) & RUVIA_LIFETIMEBOUND {
+        return resolve(std::forward<host_type>(host), port, timeout, dns_resolve_options{}, std::move(stop));
+    }
+    template <typename host_type>
+        requires(std::constructible_from<std::string_view, const std::remove_reference_t<host_type>&> && std::constructible_from<std::string, host_type&&>)
+    [[nodiscard]] dns_resolve_operation resolve(host_type&& host, port_number port, const operation_deadline& timeout, dns_resolve_options resolve_options, stop_token stop = {}) & RUVIA_LIFETIMEBOUND {
+        require_valid_resolve_call(resolve_options);
         if (stop.stop_requested()) {
             return dns_resolve_result{.error_ = asio::error::operation_aborted};
         }
         if (timeout.expired()) {
             return dns_resolve_result{.error_ = asio::error::timed_out};
         }
+        const auto family = resolve_options.family_.value_or(config_.family_);
+        const auto preference = resolve_options.preference_.value_or(config_.preference_);
+        const auto port_val = port.value();
         if (const auto address = try_parse_asio_ip_address(std::string_view(host))) {
-            return dns_resolve_result{.literal_ = asio::ip::tcp::endpoint(*address, port)};
+            if ((family == dns_address_family::ipv4 && !address->is_v4()) || (family == dns_address_family::ipv6 && !address->is_v6())) {
+                return dns_resolve_result{.error_ = asio::error::address_family_not_supported};
+            }
+            return dns_resolve_result{.literal_ = asio::ip::tcp::endpoint(*address, port_val)};
         }
-        return resolve_query(std::string(std::forward<host_type>(host)), port, timeout, std::move(stop));
+        if (resolve_options.mode_ == dns_resolve_mode::cached && config_.cache_.enabled_) {
+            if (auto cached = try_cached_resolve(std::string_view(host), port_val, family, preference)) {
+                return std::move(*cached);
+            }
+        }
+        return resolve_query(std::string(std::forward<host_type>(host)), port_val, family, preference, resolve_options.mode_, timeout, std::move(stop));
     }
     template <typename host_type>
-    dns_resolve_operation resolve(host_type&&, std::uint16_t, const operation_deadline&, stop_token = {}) && = delete;
+    dns_resolve_operation resolve(host_type&&, port_number, const operation_deadline&, stop_token = {}) && = delete;
+    template <typename host_type>
+    dns_resolve_operation resolve(host_type&&, port_number, const operation_deadline&, dns_resolve_options, stop_token = {}) && = delete;
 
+    void invalidate_cache(std::string_view host, std::optional<port_number> port = std::nullopt, std::optional<dns_address_family> family = std::nullopt);
+    void clear_cache();
     void cancel() noexcept;
 
 private:
     struct query;
     struct query_state;
-    [[nodiscard]] task<dns_resolve_result> resolve_query(std::string host, std::uint16_t port, operation_deadline timeout, stop_token stop);
+    void require_valid_resolve_call(const dns_resolve_options& resolve_options) const;
+    [[nodiscard]] std::optional<dns_resolve_result> try_cached_resolve(std::string_view host, std::uint16_t port, dns_address_family family, dns_family_preference preference) const;
+    [[nodiscard]] task<dns_resolve_result> resolve_query(std::string host, std::uint16_t port, dns_address_family family, dns_family_preference preference, dns_resolve_mode mode, operation_deadline timeout, stop_token stop);
 
-    const worker_ref* worker_;
+    worker_ref worker_;
+    dns_resolver_config config_;
     std::unique_ptr<query_state> state_;
 };
 
@@ -252,22 +313,21 @@ public:
     happy_eyeballs_dialer(const happy_eyeballs_dialer&) = delete;
     happy_eyeballs_dialer& operator=(const happy_eyeballs_dialer&) = delete;
 
-    [[nodiscard]] task<happy_eyeballs_result> connect() &;
+    [[nodiscard]] task<happy_eyeballs_result> connect() & RUVIA_LIFETIMEBOUND;
     task<happy_eyeballs_result> connect() && = delete;
     void cancel() noexcept;
 
 private:
     struct attempt final {
-        attempt(const asio::ip::tcp::socket::executor_type& executor, asio::ip::tcp::endpoint endpoint) :
-            socket_(executor),
+        explicit attempt(asio::ip::tcp::endpoint endpoint) noexcept :
             endpoint_(std::move(endpoint)) {}
         attempt(const attempt&) = delete;
         attempt& operator=(const attempt&) = delete;
         attempt(attempt&&) noexcept = default;
         attempt& operator=(attempt&&) noexcept = default;
 
-        asio::ip::tcp::socket socket_;
         asio::ip::tcp::endpoint endpoint_;
+        std::optional<asio::ip::tcp::socket> socket_{};
         bool active_{false};
     };
 
@@ -276,6 +336,7 @@ private:
     void close_active() noexcept;
 
     const worker_ref& worker_;
+    asio::ip::tcp::socket::executor_type executor_;
     worker_signal changed_;
     std::vector<attempt> attempts_;
     std::size_t next_{0};

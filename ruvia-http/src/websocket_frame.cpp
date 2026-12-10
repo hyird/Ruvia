@@ -36,14 +36,14 @@ websocket_encoded_close_payload::websocket_encoded_close_payload(websocket_close
     }
 }
 
-websocket_close_payload_encode_result encode_websocket_close_payload(websocket_close_code code, std::string_view reason) noexcept {
+tl::expected<websocket_encoded_close_payload, websocket_close_payload_encode_error> encode_websocket_close_payload(websocket_close_code code, std::string_view reason) noexcept {
     if (reason.size() > 123) {
-        return websocket_close_payload_encode_result(websocket_close_payload_encode_failure(websocket_close_payload_encode_error::reason_too_large));
+        return tl::unexpected(websocket_close_payload_encode_error::reason_too_large);
     }
     if (!is_valid_utf8(reason)) {
-        return websocket_close_payload_encode_result(websocket_close_payload_encode_failure(websocket_close_payload_encode_error::invalid_reason));
+        return tl::unexpected(websocket_close_payload_encode_error::invalid_reason);
     }
-    return websocket_close_payload_encode_result(websocket_encoded_close_payload(code, reason));
+    return websocket_encoded_close_payload(code, reason);
 }
 
 std::optional<websocket_protocol_failure> websocket_close_payload_failure(byte_view payload_value) noexcept {
@@ -113,17 +113,17 @@ void websocket_inbound_assembler::discard(websocket_receive_storage& storage) no
 websocket_inbound_result websocket_inbound_assembler::accept(const websocket_frame_view& frame, protocol_byte_limit message_limit, websocket_receive_storage& storage) {
     if (is_websocket_control_frame_kind(frame.kind())) {
         const auto opcode = static_cast<websocket_opcode>(frame.kind());
-        return websocket_inbound_result::make_control_frame(opcode, frame.payload());
+        return websocket_inbound_result::make_control_frame(opcode, frame.text());
     }
     if (frame.kind() == websocket_frame_kind::continuation) {
         const auto* fragmented = std::get_if<websocket_inbound_fragmented>(&state_);
         if (fragmented == nullptr) {
             return websocket_inbound_result::make_failure(websocket_protocol_failure::protocol_error);
         }
-        if (message_limit.addition_exceeds(message_.size(), frame.payload().size()) || !storage.reserve(websocket_receive_storage::slot::reassembly, message_, message_.size() + frame.payload().size())) {
+        if (message_limit.addition_exceeds(message_.size(), frame.text().size()) || !storage.reserve(websocket_receive_storage::slot::reassembly, message_, message_.size() + frame.text().size())) {
             return websocket_inbound_result::make_failure(websocket_protocol_failure::message_too_large);
         }
-        message_.append(frame.payload().data(), frame.payload().size());
+        message_.append(frame.text().data(), frame.text().size());
         if (!frame.final()) {
             return websocket_inbound_result::make_continue();
         }
@@ -140,12 +140,12 @@ websocket_inbound_result websocket_inbound_assembler::accept(const websocket_fra
         const auto opcode = static_cast<websocket_opcode>(frame.kind());
         const auto encoding = frame.compressed() ? websocket_inbound_content_encoding::per_message_deflate : websocket_inbound_content_encoding::identity;
         if (frame.final()) {
-            return websocket_inbound_result::make_message(websocket_message::borrow(opcode, frame.payload()), encoding);
+            return websocket_inbound_result::make_message(websocket_message::borrow(opcode, frame.text()), encoding);
         }
-        if (!storage.reserve(websocket_receive_storage::slot::reassembly, message_, frame.payload().size())) {
+        if (!storage.reserve(websocket_receive_storage::slot::reassembly, message_, frame.text().size())) {
             return websocket_inbound_result::make_failure(websocket_protocol_failure::message_too_large);
         }
-        message_.assign(frame.payload().data(), frame.payload().size());
+        message_.assign(frame.text().data(), frame.text().size());
         state_.template emplace<websocket_inbound_fragmented>(opcode, encoding);
     }
     return websocket_inbound_result::make_continue();

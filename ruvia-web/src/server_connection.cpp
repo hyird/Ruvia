@@ -80,7 +80,7 @@ public:
     }
     [[nodiscard]] task<void> end_send(operation_options operation) {
         operation_interrupt interrupt(interrupts_, worker_, operation, this, &abort_thunk, "server connection finish");
-        const auto error = co_await transport_.write_bytes({}, http_stream_end::end);
+        const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
         interrupt.throw_if_interrupted();
         if (error) {
             throw inbound_transport_error(error, "server connection finish");
@@ -93,7 +93,7 @@ private:
     }
     static constexpr const char* lane_in_progress = "server connection operation already in progress on this direction";
     static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, bool& read_active, operation_options operation) {
-        auto lease = claim_operation_lane(read_active, lane_in_progress);
+        auto lease = acquire_operation_lane(read_active, lane_in_progress);
         auto& owner = *static_cast<server_connection_session*>(raw);
         operation_interrupt interrupt(owner.interrupts_, owner.worker_, operation, &owner.read_cancellation_, &wake_read, "server connection read");
         if (owner.receive_ended_) {
@@ -113,7 +113,7 @@ private:
         co_return owner.read_buffer_.bytes();
     }
     static task<void> write_thunk(void* raw, std::string bytes, bool& write_active, const bool& send_ended, operation_options operation) {
-        auto lease = claim_operation_lane(write_active, lane_in_progress);
+        auto lease = acquire_operation_lane(write_active, lane_in_progress);
         if (send_ended) {
             throw std::logic_error("server connection send direction has ended");
         }
@@ -126,7 +126,7 @@ private:
         }
     }
     static task<void> finish_thunk(void* raw, bool& write_active, bool& send_ended, operation_options operation) {
-        auto lease = claim_operation_lane(write_active, lane_in_progress);
+        auto lease = acquire_operation_lane(write_active, lane_in_progress);
         if (!send_ended) {
             co_await static_cast<server_connection_session*>(raw)->end_send(std::move(operation));
             send_ended = true;
@@ -163,9 +163,8 @@ server_connection::server_connection(const detail::server_connection_fields& fie
     abort_(abort_value),
     tls_(fields.tls_),
     stop_token_(stop_token_value),
-    state_(fields.state_) {
-    operations_.bind_worker(worker_);
-}
+    state_(fields.state_),
+    operations_(worker_) {}
 
 void server_connection::require_active() const {
     if (!worker_.is_current()) {
@@ -190,7 +189,7 @@ task<void> server_connection::write(outbound_bytes bytes, operation_options oper
     if (send_ended_) {
         throw std::logic_error("server connection send direction has ended");
     }
-    return operations_.attach(write_(target_, std::move(bytes).take_string(), write_active_, send_ended_, std::move(operation)));
+    return operations_.attach(write_(target_, std::move(bytes).take_text(), write_active_, send_ended_, std::move(operation)));
 }
 
 task<void> server_connection::finish(operation_options operation) & {

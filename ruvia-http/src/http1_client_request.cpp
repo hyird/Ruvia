@@ -246,7 +246,7 @@ struct request_head_write_plan final {
     }
     const bool expect_continue = expectation == http_client_request_expectation::continue_;
     const auto content_indication = explicit_content && (!length || *length != 0) ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
-    if (!is_valid_http_client_expectation(expect_continue, content_indication)) {
+    if (!is_valid_http_client_expectation(expectation, content_indication)) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::expectation_without_content);
     }
     if (content_indication == http_request_content_indication::will_follow) {
@@ -294,7 +294,7 @@ struct request_head_write_plan final {
         !head_budget.add(crlf.size())) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::header_too_large);
     }
-    if (!connect_udp_headers.empty() && validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}) != http_connect_udp_status::valid) {
+    if (!connect_udp_headers.empty() && !validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers})) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_header);
     }
     const auto head_bytes = head_budget.bytes();
@@ -616,7 +616,7 @@ void http1_request_content_writer::commit_chunk() {
     pending_ = 0;
     writing_ = false;
 }
-tl::expected<std::string_view, error_type> http1_request_content_writer::plan_finish(std::span<char> buffer, std::span<const http_header_view> trailers) noexcept {
+tl::expected<std::string_view, error_type> http1_request_content_writer::plan_finish(std::span<char> buffer, argument_list<http_header_view> trailers) noexcept {
     if (stopped_ || finished_) {
         return tl::unexpected(error_type::stopped);
     }
@@ -633,7 +633,8 @@ tl::expected<std::string_view, error_type> http1_request_content_writer::plan_fi
         return tl::unexpected(error_type::trailers_require_chunked);
     }
     auto section = http_trailer_section_budget();
-    for (const auto& field : trailers) {
+    const auto trailer_span = trailers.span();
+    for (const auto& field : trailer_span) {
         if (const auto status = detail::charge_http_request_trailer_field(section, field.name(), field.value()); status != http_request_trailer_status::accepted) {
             return tl::unexpected(status == http_request_trailer_status::section_too_large ? error_type::header_too_large : error_type::invalid_trailer);
         }
@@ -645,8 +646,8 @@ tl::expected<std::string_view, error_type> http1_request_content_writer::plan_fi
     if (!length_) {
         const auto output = buffer.first(required);
         const auto fields_output = output.subspan(http1_last_chunk_prefix.size());
-        detail::write_http_wire(fields_output, detail::http_wire_inputs_overlap(std::string_view(fields_output.data(), fields_output.size()), trailers), [trailers](char* destination) noexcept {
-            return write_request_trailer_section(destination, trailers);
+        detail::write_http_wire(fields_output, detail::http_wire_inputs_overlap(std::string_view(fields_output.data(), fields_output.size()), trailer_span), [trailer_span](char* destination) noexcept {
+            return write_request_trailer_section(destination, trailer_span);
         });
         // Trailer inputs may borrow the last-chunk prefix's output bytes.
         std::ranges::copy(http1_last_chunk_prefix, output.begin());

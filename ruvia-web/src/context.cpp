@@ -34,12 +34,15 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/crypto.h"
+#include "ruvia/http_client.h"
+#include "ruvia/http_codec_memory.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_multipart.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
@@ -82,6 +85,50 @@ void mark_plain_text_defaults(http_response& response) {
     return response;
 }
 
+void validate_error_response_options(const response_options& extra) {
+    if (extra.status_) {
+        throw std::invalid_argument("error() takes its status from the error info");
+    }
+    if (detail::response_options_carry_header(extra, "Content-Type")) {
+        throw std::invalid_argument("error() owns the Content-Type field");
+    }
+}
+
+[[nodiscard]] task<detail::error_handler_outcome> make_error_response_outcome_owned(context& context_value, http_error_value owned_info, http_response extra_headers) {
+    detail::error_handler_outcome outcome;
+    const auto* routes = detail::context_access::services(context_value).routes();
+    const auto handler = routes == nullptr ? detail::http_error_handler_ref{nullptr} : routes->error_handler_for(context_value.request().path());
+    if (handler != nullptr) {
+        outcome = co_await detail::invoke_error_handler_outcome(context_value, owned_info.view(), handler);
+    } else {
+        outcome.response_ = detail::make_default_error_response(owned_info.view());
+    }
+    if (!outcome.handler_failed_) {
+        if (!extra_headers.headers().empty()) {
+            outcome.response_.transfer_headers_from(extra_headers, http_response_header_transfer::apply);
+        }
+        if (!owned_info.accepted_codings().empty() && !outcome.response_.header("Accept-Encoding")) {
+            outcome.response_.header("Accept-Encoding", owned_info.accepted_codings());
+        }
+    }
+    co_return outcome;
+}
+
+[[nodiscard]] task<http_response> make_error_response_owned(context& context_value, http_error_value owned_info, http_response extra_headers) {
+    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info), std::move(extra_headers));
+    co_return std::move(outcome.response_);
+}
+
+[[nodiscard]] task<bool> respond_error_owned_outcome(context& context_value, http_error_value owned_info, http_response extra_headers) {
+    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info), std::move(extra_headers));
+    context_value.respond(std::move(outcome.response_));
+    co_return !outcome.handler_failed_;
+}
+
+[[nodiscard]] task<void> respond_error_owned(context& context_value, http_error_value owned_info, http_response extra_headers) {
+    (void)co_await respond_error_owned_outcome(context_value, std::move(owned_info), std::move(extra_headers));
+}
+
 }  // namespace
 
 http_response& context_response_editor::target() const {
@@ -120,8 +167,8 @@ void context_response_editor::remove_header(std::string_view name) {
     target().remove_header(name);
 }
 
-void context_response_editor::header(std::string_view name, std::string_view value, http_response_header_options options) {
-    target().header(name, value, options);
+void context_response_editor::header(std::string_view name, std::string_view value, http_response_header_mode mode) {
+    target().header(name, value, mode);
 }
 
 void context::store_response(http_response&& response) {
@@ -152,7 +199,7 @@ http_response request_exchange<host_type>::body(response_options options) const 
 template <typename host_type>
 http_response request_exchange<host_type>::body(outbound_bytes body, response_options options) const {
     auto response = detail::make_response(options);
-    response.body(std::move(body).take_string());
+    response.body(std::move(body).take_text());
     return response;
 }
 
@@ -167,7 +214,7 @@ template <typename host_type>
 http_response request_exchange<host_type>::text(outbound_bytes body, response_options options) const {
     auto response = detail::make_response(options);
     mark_plain_text_defaults(response);
-    response.body(std::move(body).take_string());
+    response.body(std::move(body).take_text());
     return response;
 }
 
@@ -180,7 +227,7 @@ http_response request_exchange<host_type>::text(static_text body, response_optio
 }
 
 template <typename host_type>
-context_response_editor request_exchange<host_type>::policy() & noexcept {
+context_response_editor request_exchange<host_type>::response_policy() & noexcept {
     return context_response_editor(exchange(), context_response_editor::target_type::policy);
 }
 
@@ -231,7 +278,7 @@ http_response request_exchange<host_type>::json_serialized(std::string&& body, c
 
 template <typename host_type>
 http_response request_exchange<host_type>::json_raw(outbound_bytes body, response_options options) const {
-    return make_owned_json_response(std::move(body).take_string(), options);
+    return make_owned_json_response(std::move(body).take_text(), options);
 }
 
 template <typename host_type>
@@ -243,7 +290,7 @@ template <typename host_type>
 http_response request_exchange<host_type>::html(outbound_bytes body, response_options options) const {
     auto response = detail::make_response(options);
     set_default_content_type(response, http_content_type::text_html_utf8);
-    response.body(std::move(body).take_string());
+    response.body(std::move(body).take_text());
     return response;
 }
 
@@ -267,21 +314,47 @@ task<http_response> request_exchange<host_type>::static_file(const static_root& 
 }
 
 template <typename host_type>
-http_response request_exchange<host_type>::error(http_error_info_options info, response_options extra) const {
-    return error(http_error_info(info), extra);
-}
-
-template <typename host_type>
-http_response request_exchange<host_type>::error(const http_error_info& info, response_options extra) const {
-    if (extra.status_) {
-        throw std::invalid_argument("error() takes its status from the error info");
-    }
-    if (detail::response_options_carry_header(extra, "Content-Type")) {
-        throw std::invalid_argument("error() owns the Content-Type field");
-    }
+http_response request_exchange<host_type>::error(http_error_view info, response_options extra) const {
+    validate_error_response_options(extra);
     auto response = detail::make_default_error_response(info);
     apply_response_options(response, extra);
     return response;
+}
+
+template <typename host_type>
+http_response request_exchange<host_type>::error(http_status_code status, response_options extra) const {
+    return error(http_error_view{.status_ = status}, extra);
+}
+
+template <typename host_type>
+task<void> request_exchange<host_type>::respond_error(http_error_view info, response_options extra) & {
+    auto& context_value = exchange();
+    validate_error_response_options(extra);
+    if (context_value.committed()) {
+        throw std::logic_error("response is already committed");
+    }
+    return static_cast<host_type&>(*this).operation_scope_.attach(respond_error_owned(context_value, info.to_owned(), detail::make_response(extra)));
+}
+
+template <typename host_type>
+task<void> request_exchange<host_type>::respond_error(http_status_code status, response_options extra) & {
+    return respond_error(http_error_view{.status_ = status}, extra);
+}
+
+task<http_response> detail::context_access::make_error_response(context& context_value, http_error_view info, response_options extra) {
+    validate_error_response_options(extra);
+    return make_error_response_owned(context_value, info.to_owned(), detail::make_response(extra));
+}
+
+task<void> detail::context_access::respond_error(context& context_value, http_error_view info, response_options extra) {
+    return context_value.respond_error(info, extra);
+}
+
+task<bool> detail::context_access::respond_error_outcome(context& context_value, http_error_view info) {
+    if (context_value.committed()) {
+        throw std::logic_error("response is already committed");
+    }
+    return context_value.operation_scope_.attach(respond_error_owned_outcome(context_value, info.to_owned(), http_response{}));
 }
 
 task<http_response> context::invoke_not_found() & {
@@ -420,7 +493,7 @@ void apply_response_options(http_response& response, const response_options& opt
         const bool repeated = std::any_of(fields.begin(), field, [&](const http_header_view& previous) {
             return http_ascii_equals_ignore_case(previous.name(), field->name());
         });
-        response.header(field->name(), field->value(), {.mode_ = repeated ? http_response_header_mode::append : http_response_header_mode::replace});
+        response.header(field->name(), field->value(), repeated ? http_response_header_mode::append : http_response_header_mode::replace);
     }
     for (const auto& cookie : options.cookies_) {
         write_cookie(response, cookie);
@@ -482,12 +555,12 @@ void require_probe_status(const response_options& extra) {
 
 }  // namespace
 
-http_response make_health_response(context&, response_options extra) {
+http_response make_health_response(response_options extra) {
     require_probe_status(extra);
     return detail::context_access::make_static_json_response(static_text{R"({"status":"ok"})"}, extra);
 }
 
-http_response make_readiness_response(context&, readiness_response_options options, response_options extra) {
+http_response make_readiness_response(readiness_response_options options, response_options extra) {
     require_probe_status(extra);
     switch (options.state_) {
         case readiness_state::ready:
@@ -517,28 +590,28 @@ http_response make_readiness_response(context&, readiness_response_options optio
 }
 
 template <typename host_type>
-void request_exchange<host_type>::advertise_origins(argument_list<std::string_view> origins) {
+bool request_exchange<host_type>::advertise_origins(argument_list<std::string_view> origins) {
     auto& services = exchange().runtime_services();
     if (services.connection_advertisements() == nullptr || connection().tls() == nullptr) {
-        throw std::logic_error("ORIGIN requires an HTTPS connection with advertisement output");
+        return false;
     }
-    services.connection_advertisements()->advertise_origins(origins.span());
+    return services.connection_advertisements()->advertise_origins(origins.span());
 }
 
 template <typename host_type>
-void request_exchange<host_type>::advertise_alternative_service(std::string_view value) {
+bool request_exchange<host_type>::advertise_alternative_service(std::string_view value) {
     auto& services = exchange().runtime_services();
     if (services.connection_advertisements() == nullptr) {
-        throw std::logic_error("this dispatch has no connection advertisement output");
+        return false;
     }
-    services.connection_advertisements()->advertise_alternative_service(value);
+    return services.connection_advertisements()->advertise_alternative_service(value);
 }
 
 template <typename host_type>
 bool request_exchange<host_type>::push(http_request_head_view request) {
     auto& services = exchange().runtime_services();
     if (services.push_output() == nullptr) {
-        throw std::logic_error("server push requires an HTTP/2 request");
+        return false;
     }
     return services.push_output()->push(request);
 }
@@ -555,9 +628,9 @@ task<void> request_exchange<host_type>::inform(const http_interim_response_head&
 }  // namespace ruvia
 
 namespace ruvia::detail {
-void http_connection_advertisement_output::advertise_origins(std::span<const std::string_view> origins) {
+bool http_connection_advertisement_output::advertise_origins(std::span<const std::string_view> origins) {
     if (origins_ == nullptr) {
-        throw std::logic_error("this HTTP version does not support ORIGIN frames");
+        return false;
     }
     if (origins.size() > max_http_header_bytes / 2) {
         throw std::length_error("too many advertised origins");
@@ -569,16 +642,16 @@ void http_connection_advertisement_output::advertise_origins(std::span<const std
         }
         bytes_value += origin.size();
     }
-    origins_(target_, origins);
+    return origins_(target_, origins);
 }
-void http_connection_advertisement_output::advertise_alternative_service(std::string_view value) {
+bool http_connection_advertisement_output::advertise_alternative_service(std::string_view value) {
     if (service_ == nullptr) {
-        throw std::logic_error("ALTSVC frames require HTTP/2");
+        return false;
     }
     if (value.size() > max_http_header_bytes) {
         throw std::length_error("alternative service advertisement exceeds its byte bound");
     }
-    service_(target_, value);
+    return service_(target_, value);
 }
 task<void> http_interim_response_output::inform(const http_interim_response_head& response, operation_options operation, context& context_value) {
     if (final_committed_) {
@@ -592,7 +665,7 @@ task<void> http_interim_response_output::inform(const http_interim_response_head
     return scope_.attach(write_owned(response.status(), std::move(owned), std::move(operation), context_value));
 }
 task<void> http_interim_response_output::write_owned(http_status_code status, std::vector<http_header> fields_value, operation_options operation, context& context_value) {
-    auto lease = claim_operation_lane(output_active_, "interim response output is already active");
+    auto lease = acquire_operation_lane(output_active_, "interim response output is already active");
     if (final_committed_) {
         throw std::logic_error("the final response has already started");
     }
@@ -616,7 +689,7 @@ task<void> http_interim_response_output::send_continue() {
     if (try_send_continue_sync() || final_committed_) {
         co_return;
     }
-    auto lease = claim_operation_lane(output_active_, "interim response output is already active");
+    auto lease = acquire_operation_lane(output_active_, "interim response output is already active");
     co_await write_(target_, http_interim_response_head(http_status::continue_));
 }
 }  // namespace ruvia::detail
@@ -671,7 +744,7 @@ task<dispatch_response> context::dispatch(dispatch_options options) & {
     // never round-trips through a wire format.
     std::string method(options.method_);
     std::string target(options.target_);
-    std::string body(std::move(options.body_).take_string());
+    std::string body(std::move(options.body_).take_text());
     std::vector<http_header> headers;
     if (!options.headers_.empty()) {
         headers.reserve(options.headers_.size());
@@ -710,11 +783,11 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
     const auto resolution = routes.resolve(request);
     if (const auto* resolved = resolution.resolved()) {
         const auto& endpoint = resolved->route().endpoint();
-        if (endpoint.buffered() == nullptr || endpoint.request_body_mode() != detail::request_body_mode::buffered) {
+        if (endpoint.buffered() == nullptr) {
             throw std::logic_error("dispatch requires a buffered route");
         }
     }
-    const stop_group stop_owner{runtime_services().get_stop_token(), std::move(stop_token_value)};
+    const stop_group stop_owner{runtime_services().stop_token(), std::move(stop_token_value)};
     const auto stop = stop_owner.token();
     if (stop.stop_requested()) {
         throw std::system_error(asio::error::operation_aborted);
@@ -737,7 +810,7 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
     auto admission = co_await detail::admit_and_dispatch_buffered_request(routes, input, policy, services, response);
     if (detail::http_response_needs_not_acceptable(admission.tail().coding_policy(), request, response) && !response.status().is_error()) {
         // Finish constructing the error arguments before suspension so MSVC LTCG can tail-transfer.
-        auto recovery = routes.respond_error(request, http_error_info(detail::http_not_acceptable_coding_error()), admission.services());
+        auto recovery = routes.respond_error(request, detail::http_not_acceptable_coding_error(), admission.services());
         response = co_await std::move(recovery);
     }
     // The error handler answers the 406 with any response shape, so the file
@@ -770,10 +843,19 @@ context::context(const http_request& request, std::string_view route_path, const
     param_values_(param_values),
     param_count_(param_count < detail::max_route_params ? param_count : detail::max_route_params),
     route_rate_limit_scope_(route_rate_limit_scope),
-    request_storage_(borrowed_storage) {
-    operation_scope_.bind_worker(borrowed_storage.services_.worker());
+    request_storage_(borrowed_storage),
+    operation_scope_(borrowed_storage.services_.worker()) {
+    request_storage_.body_stream_.bind_request(request_);
 }
 context::~context() = default;
+
+ruvia::request_state& context::state() & noexcept {
+    return request_storage_.state_;
+}
+
+const ruvia::request_state& context::state() const& noexcept {
+    return request_storage_.state_;
+}
 
 template <typename host_type>
 const connection_info& request_exchange<host_type>::connection() const& noexcept {
@@ -814,7 +896,7 @@ const worker_ref& request_exchange<host_type>::worker() const& noexcept {
 
 template <typename host_type>
 ruvia::stop_token request_exchange<host_type>::stop_token() const noexcept {
-    return exchange().runtime_services().get_stop_token();
+    return exchange().runtime_services().stop_token();
 }
 
 template <typename host_type>
@@ -824,23 +906,56 @@ ruvia::stop_token request_exchange<host_type>::worker_stop_token() const noexcep
 
 worker_services context::services() const noexcept {
     const auto& runtime = runtime_services();
-    return ::ruvia::worker_services(runtime.worker(), runtime.get_stop_token(), runtime.worker_stop_token(), runtime.worker_states(), runtime.client_registries(), operation_scope_, runtime.io_metrics(), runtime.env());
+    const auto base = ::ruvia::worker_services(runtime.worker(), runtime.stop_token(), runtime.worker_stop_token(), runtime.base_worker_states(), runtime.base_client_registries(), operation_scope_, runtime.io_metrics(), runtime.env());
+    return base.overlay(runtime.router_clients(), runtime.router_states());
 }
 
-std::string& context::decoded_body() const {
-    auto& storage = request_storage();
-    if (!storage.decoded_body_) {
-        storage.decoded_body_.emplace();
-    }
-    return *storage.decoded_body_;
+ruvia::request_state& upgraded_context::state() & noexcept {
+    return context_->state();
+}
+
+const ruvia::request_state& upgraded_context::state() const& noexcept {
+    return context_->state();
+}
+
+const worker_ref& upgraded_context::worker() const& noexcept {
+    return context_->worker();
+}
+
+::ruvia::stop_token upgraded_context::stop_token() const noexcept {
+    return context_->stop_token();
+}
+
+::ruvia::stop_token upgraded_context::worker_stop_token() const noexcept {
+    return context_->worker_stop_token();
+}
+
+ruvia::worker_services upgraded_context::services() const noexcept {
+    return context_->services();
+}
+
+const connection_info& upgraded_context::connection() const& noexcept {
+    return context_->connection();
+}
+
+std::shared_ptr<void> upgraded_context::connection_state() const noexcept {
+    return context_->connection_state();
+}
+
+void upgraded_context::abort_connection() noexcept {
+    context_->abort_connection();
+}
+
+bool upgraded_context::early_data() const noexcept {
+    return context_->early_data();
+}
+
+std::string upgraded_context::url_for(std::string_view pattern, argument_list<std::string_view> values) const {
+    return context_->url_for(pattern, values.span());
 }
 
 detail::context_request_storage& context::request_storage() const noexcept {
     return request_storage_;
-}
-
-const detail::context_request_body_source& context::request_body_source() const noexcept {
-    return runtime_services().request_body_source();
 }
 
 detail::context_response_output& context::response_output() noexcept {
@@ -905,29 +1020,6 @@ connection_info detail::context_services::resolve_connection_info(
 
 namespace detail {
 
-// A media-type mismatch is the client speaking the wrong format at a valid
-// endpoint: RFC 9110 15.5.16 assigns that 415, distinct from the 400 a
-// malformed body of the RIGHT type earns below.
-[[noreturn]] void throw_invalid_json_content_type() {
-    throw http_error({.status_ = http_status::unsupported_media_type, .code_ = "unsupported_media_type", .message_ = "request body must be application/json"});
-}
-
-[[noreturn]] void throw_invalid_json_body() {
-    throw http_error({.status_ = http_status::bad_request, .message_ = "invalid json body"});
-}
-
-[[noreturn]] void throw_invalid_form_content_type() {
-    throw http_error({.status_ = http_status::unsupported_media_type, .code_ = "unsupported_media_type", .message_ = "request body must be application/x-www-form-urlencoded"});
-}
-
-[[noreturn]] void throw_invalid_query() {
-    throw http_error({.status_ = http_status::bad_request, .message_ = "invalid query"});
-}
-
-[[noreturn]] void throw_invalid_param() {
-    throw http_error({.status_ = http_status::bad_request, .message_ = "invalid route parameter"});
-}
-
 std::optional<bool> parse_request_bool(std::string_view decoded) noexcept {
     if (decoded == "true" || decoded == "1") {
         return true;
@@ -983,7 +1075,7 @@ void ensure_request_query(const http_request& request, detail::context_request_s
             return input;
         }
         char* const out = decoded_bytes.data() + cursor;
-        const auto size = *decode_url_bytes(input, out, url_decode_mode::form);
+        const auto size = *decode_url_bytes(input, std::span<char>(out, decoded_bytes.size() - cursor), url_decode_mode::form);
         cursor += size;
         return std::string_view(out, size);
     };
@@ -1038,13 +1130,15 @@ enum class route_param_cache_mode {
 
 // A scalar lookup can borrow directly when no capture needs decoding.
 // Otherwise, record encoded captures while sizing their shared storage.
-[[nodiscard]] const request_name_value_list* ensure_route_params(const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, detail::context_request_storage& request_storage, route_param_cache_mode mode) {
+[[nodiscard]] const request_name_value_list* try_ensure_route_params(const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, detail::context_request_storage& request_storage, route_param_cache_mode mode, bool& invalid_out) {
+    invalid_out = false;
     auto& cache = request_storage.route_params_;
     if (cache) {
         return &*cache;
     }
     if (request_storage.route_params_invalid_) {
-        detail::throw_invalid_param();
+        invalid_out = true;
+        return nullptr;
     }
     if (request_storage.route_params_unencoded_ && mode == route_param_cache_mode::decoded_only) {
         return nullptr;
@@ -1073,11 +1167,12 @@ enum class route_param_cache_mode {
         std::string_view decoded_value = param_values[i];
         if (encoded[i]) {
             char* const out = decoded_bytes.data() + cursor;
-            const auto size = decode_url_bytes(decoded_value, out, param_names[i] == "*" ? url_decode_mode::path : url_decode_mode::percent);
+            const auto size = decode_url_bytes(decoded_value, std::span<char>(out, decoded_bytes.size() - cursor), param_names[i] == "*" ? url_decode_mode::path : url_decode_mode::percent);
             if (!size) {
                 decoded_bytes.clear();
                 request_storage.route_params_invalid_ = true;
-                detail::throw_invalid_param();
+                invalid_out = true;
+                return nullptr;
             }
             decoded_value = std::string_view(out, *size);
             cursor += *size;
@@ -1085,6 +1180,15 @@ enum class route_param_cache_mode {
         detail::request_name_value_list_access::push_back(params, http_header_view{param_names[i], decoded_value});
     }
     return &cache.emplace(std::move(params));
+}
+
+[[nodiscard]] const request_name_value_list* ensure_route_params(const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, detail::context_request_storage& request_storage, route_param_cache_mode mode) {
+    bool invalid = false;
+    const auto* list = try_ensure_route_params(param_names, param_values, param_count, request_storage, mode, invalid);
+    if (invalid) {
+        throw http_protocol_error(http_status::bad_request, static_text{"invalid_param"}, "invalid route parameter");
+    }
+    return list;
 }
 
 [[nodiscard]] std::string_view negotiation_header_name(context_request::negotiable_field field) noexcept {
@@ -1106,159 +1210,575 @@ enum class route_param_cache_mode {
     if (boundary) {
         return *boundary;
     }
-    // Another media type is refused like the other typed body readers do, as
-    // an http_error; its status, code and message come from the one mapping.
-    const auto error = make_http_protocol_error(boundary.error());
-    if (boundary.error() == multipart_boundary_error::not_form_data) {
-        throw http_error({.status_ = error.status(), .code_ = error.code(), .message_ = error.what()});
-    }
-    throw error;
+    throw make_http_protocol_error(boundary.error());
 }
 
-// Decode at most 64 KiB on the event loop before moving larger work to its
-// bounded blocking pool. Without a pool, the route's decoded-size cap applies
-// to inline work; a rejected offload propagates as 503.
 inline constexpr std::size_t inline_request_decode_bytes = 64 * 1024;
 
-// Rejects an invalid or unsupported Content-Encoding; the result owns the codings span.
-[[nodiscard]] http_content_coding_field_result require_decodable_request_coding(const http_request& request, detail::unsupported_request_content_coding::read_type read) {
-    auto parsed_coding = parse_http_request_content_coding(request);
+// Rejects an invalid or unsupported Content-Encoding and strips explicit identity tokens.
+[[nodiscard]] http_content_codings parse_non_identity_codings(const http_request& request, detail::unsupported_request_content_coding::read_type read) {
+    const auto parsed_coding = parse_http_request_content_coding(request);
     if (const auto* invalid = parsed_coding.invalid()) {
         throw http_protocol_error(invalid->status(), static_text{"invalid_content_encoding"}, "invalid request Content-Encoding");
     }
     if (parsed_coding.unsupported() != nullptr) {
         throw detail::unsupported_request_content_coding(read);
     }
-    return parsed_coding;
+    http_content_codings active;
+    for (const auto coding : parsed_coding.codings()) {
+        if (coding != http_content_coding::identity) {
+            active.push_back(coding);
+        }
+    }
+    return active;
 }
 
-void require_request_body_read(const operation_deadline& deadline, const stop_token& stop) {
-    if (stop.stop_requested()) {
+void require_streaming_identity_request_coding(const http_request& request) {
+    if (!parse_non_identity_codings(request, detail::unsupported_request_content_coding::read_type::streaming).empty()) {
+        throw detail::unsupported_request_content_coding(detail::unsupported_request_content_coding::read_type::streaming);
+    }
+}
+
+void require_request_body_read(const operation_steps& steps) {
+    if (steps.interrupted_by(ruvia::operation_interrupt_cause::cancelled)) {
         ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::cancelled, "request body read");
     }
-    if (deadline.expired()) {
+    if (steps.interrupted_by(ruvia::operation_interrupt_cause::timed_out)) {
         ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body read");
     }
 }
 
-using request_decode_result = tl::expected<std::string, http_content_decode_error>;
-
-[[nodiscard]] std::string_view publish_decoded_request_body(const context& context_value, request_decode_result&& decoded) {
-    if (!decoded) {
-        throw make_http_protocol_error(decoded.error(), http_coding_field::content_encoding);
+void* allocate_codec_memory(std::size_t bytes, std::size_t alignment, void* raw_context) {
+    auto& reservation = *static_cast<inbound_buffer_reservation*>(raw_context);
+    const auto previous = reservation.bytes();
+    if (bytes > (std::numeric_limits<std::size_t>::max)() - previous) {
+        throw inbound_buffer_limit_error();
     }
-    return detail::context_access::store_decoded_body(context_value, std::move(*decoded));
+    reservation.resize_to(previous + bytes);
+    try {
+        if (alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+            return ::operator new(bytes, std::align_val_t(alignment));
+        }
+        return ::operator new(bytes);
+    } catch (...) {
+        reservation.shrink_to(previous);
+        throw;
+    }
 }
 
-// Called with the buffered-body lane held. An absent result leaves the
-// validated coding stack in request storage for the blocking-pool path.
-[[nodiscard]] std::optional<std::string_view> try_decode_buffered_request_body(const context& context_value, std::string_view raw, const operation_deadline& deadline, const stop_token& stop) {
-    if (detail::context_access::body_identity(context_value)) {
-        return raw;
+void deallocate_codec_memory(void* pointer, std::size_t bytes, std::size_t alignment, void* raw_context) noexcept {
+    if (pointer == nullptr) {
+        return;
     }
-    auto& offload_coding = detail::context_access::body_offload_coding(context_value);
-    if (offload_coding) {
-        return std::nullopt;
+    if (alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+        ::operator delete(pointer, std::align_val_t(alignment));
+    } else {
+        ::operator delete(pointer);
     }
-    auto parsed_coding = require_decodable_request_coding(detail::context_access::request(context_value), detail::unsupported_request_content_coding::read_type::decoded);
-    const auto codings = parsed_coding.codings();
-    if (codings.empty()) {
-        detail::context_access::mark_body_identity(context_value);
-        return raw;
-    }
-    const auto& services = detail::context_access::services(context_value);
-    const auto limit = services.max_decoded_request_body_bytes();
-    const bool can_offload = services.worker().blocking_pool() != nullptr && limit > inline_request_decode_bytes;
-    if (can_offload && raw.size() > inline_request_decode_bytes) {
-        offload_coding.emplace(std::move(parsed_coding));
-        return std::nullopt;
-    }
-    auto decoded = decode_http_content(codings, raw, {.max_decoded_bytes_ = can_offload ? inline_request_decode_bytes : limit});
-    if (can_offload && !decoded && decoded.error() == http_content_decode_error::decoded_size_exceeded) {
-        offload_coding.emplace(std::move(parsed_coding));
-        return std::nullopt;
-    }
-    require_request_body_read(deadline, stop);
-    return publish_decoded_request_body(context_value, std::move(decoded));
+    auto& reservation = *static_cast<inbound_buffer_reservation*>(raw_context);
+    const auto current = reservation.bytes();
+    reservation.shrink_to(bytes <= current ? current - bytes : 0U);
 }
 
-[[nodiscard]] std::optional<std::string_view> try_read_buffered_request_body_sync(const context& context_value, const operation_deadline& deadline, const stop_token& stop) {
-    require_request_body_read(deadline, stop);
-    if (const auto decoded = detail::context_access::decoded_body(context_value)) {
-        return *decoded;
-    }
-    const auto& body_source = detail::context_access::request_body_source(context_value);
-    const auto* const lazy = body_source.lazy();
-    if (lazy != nullptr && !lazy->loader().can_read_sync()) {
-        return std::nullopt;
-    }
-    const auto lane = detail::context_access::claim_buffered_body(context_value);
-    static_cast<void>(lane);
-    if (body_source.streaming() != nullptr) {
-        throw std::logic_error("streaming request body cannot be buffered");
-    }
-    const auto raw = lazy != nullptr ? lazy->loader().read_sync() : as_chars(detail::context_access::request(context_value).body_bytes());
-    return try_decode_buffered_request_body(context_value, raw, deadline, stop);
+void store_owned_input(std::string& storage, inbound_buffer_reservation& reservation, std::string_view bytes) {
+    storage.clear();
+    reservation.shrink_to(detail::inbound_string_heap_bytes(storage));
+    detail::inbound_append(storage, reservation, bytes);
 }
+
+}  // namespace
+
+namespace detail {
+
+class decoded_request_body_pipeline final {
+public:
+    decoded_request_body_pipeline(const context_services& services, std::span<const http_content_coding> codings, std::size_t decoded_limit) :
+        codec_reservation_(services.inbound_buffers()),
+        codec_memory_(std::make_unique<http_codec_memory>(
+            (std::numeric_limits<std::size_t>::max)(),
+            http_codec_allocation_callbacks{
+                .context_ = &codec_reservation_,
+                .allocate_ = &allocate_codec_memory,
+                .deallocate_ = &deallocate_codec_memory,
+            })),
+        output_reservation_(services.inbound_buffers()) {
+        for (std::size_t i = codings.size(); i > 0; --i) {
+            const auto coding = codings[i - 1];
+            if (coding == http_content_coding::identity) {
+                continue;
+            }
+            stage_type stage(services.inbound_buffers());
+            stage.decoder_ = std::make_unique<http_content_decoder>(coding, http_content_decode_options{
+                                                                                .max_decoded_bytes_ = decoded_limit,
+                                                                                .memory_ = codec_memory_.get(),
+                                                                            });
+            stages_.push_back(std::move(stage));
+        }
+        std::size_t scratch_bytes = 16 * 1024;
+        if (auto* account = services.inbound_buffers()) {
+            scratch_bytes = (std::min)(scratch_bytes, (std::max)(std::size_t{256}, account->available()));
+        }
+        inbound_resize(output_scratch_, output_reservation_, scratch_bytes);
+    }
+
+    struct stage_type final {
+        explicit stage_type(inbound_buffer_account* account) noexcept :
+            input_reservation_(account) {}
+        std::unique_ptr<http_content_decoder> decoder_;
+        std::string owned_input_;
+        inbound_buffer_reservation input_reservation_;
+        std::string_view pending_input_;
+        bool received_input_{false};
+        bool needs_drain_{false};
+        bool finished_{false};  // Both the codec and its upstream reached EOF.
+    };
+
+    // Declaration order guarantees stages_ (holding decoders) destroys before
+    // codec_memory_, which destroys before codec_reservation_.
+    inbound_buffer_reservation codec_reservation_;
+    std::unique_ptr<http_codec_memory> codec_memory_;
+    std::vector<stage_type> stages_;
+    std::string output_scratch_;
+    inbound_buffer_reservation output_reservation_;
+    bool wire_eof_{false};
+};
+
+decoded_request_body_stream::decoded_request_body_stream(context_request_storage& storage) noexcept :
+    storage_(storage),
+    facade_(make_body_reader_facade(storage.services_.worker(), *this)),
+    raw_encoded_reservation_(storage.services_.inbound_buffers()) {}
+
+decoded_request_body_stream::~decoded_request_body_stream() {
+    inbound_discard(raw_encoded_, raw_encoded_reservation_);
+}
+
+void decoded_request_body_stream::ensure_initialized() {
+    if (initialized_) {
+        return;
+    }
+    if (!offload_coding_) {
+        offload_coding_.emplace(parse_non_identity_codings(*request_, unsupported_request_content_coding::read_type::decoded));
+    }
+    if (offload_coding_->empty()) {
+        identity_passthrough_ = true;
+        offload_coding_.reset();
+        initialized_ = true;
+        return;
+    }
+    const auto limit = storage_.services_.max_decoded_request_body_bytes();
+    pipeline_ = std::make_unique<decoded_request_body_pipeline>(storage_.services_, std::span<const http_content_coding>(offload_coding_->data(), offload_coding_->size()), limit);
+    if (!raw_encoded_.empty()) {
+        pipeline_->stages_[0].owned_input_ = std::move(raw_encoded_);
+        std::swap(pipeline_->stages_[0].input_reservation_, raw_encoded_reservation_);
+        pipeline_->stages_[0].pending_input_ = pipeline_->stages_[0].owned_input_;
+        if (raw_encoded_eof_) {
+            pipeline_->wire_eof_ = true;
+        }
+    } else if (storage_.services_.wire_request_body() != nullptr && raw_encoded_eof_) {
+        pipeline_->wire_eof_ = true;
+    } else if (storage_.services_.wire_request_body() == nullptr && raw_encoded_eof_) {
+        in_memory_consumed_ = false;
+    }
+    raw_encoded_eof_ = false;
+    offload_coding_.reset();
+    offload_needed_ = false;
+    initialized_ = true;
+}
+
+void decoded_request_body_stream::commit_decoded_body(std::string decoded_value) {
+    // Retire raw_encoded_ before charging storage_.decoded_body_ to avoid
+    // transient double counting against the worker's inbound buffer budget.
+    inbound_discard(raw_encoded_, raw_encoded_reservation_);
+    offload_coding_.reset();
+    raw_encoded_eof_ = false;
+    offload_needed_ = false;
+    borrowed_body_.reset();
+    const auto needed_bytes = inbound_string_heap_bytes(decoded_value);
+    storage_.decoded_body_reservation_.resize_to(needed_bytes);
+    storage_.decoded_body_ = std::move(decoded_value);
+    storage_.decoded_body_reservation_.shrink_to(inbound_string_heap_bytes(storage_.decoded_body_));
+    total_decoded_bytes_ = storage_.decoded_body_.size();
+    in_memory_consumed_ = true;
+    eof_reached_ = true;
+    phase_ = stream_phase::buffered;
+}
+
+void decoded_request_body_stream::clear_staged_buffers() noexcept {
+    pipeline_.reset();
+    offload_coding_.reset();
+    raw_encoded_eof_ = false;
+    offload_needed_ = false;
+    borrowed_body_.reset();
+    inbound_discard(raw_encoded_, raw_encoded_reservation_);
+    inbound_discard(storage_.decoded_body_, storage_.decoded_body_reservation_);
+}
+
+void decoded_request_body_stream::note_failure(const operation_steps& steps) noexcept {
+    phase_ = stream_phase::failed;
+    try {
+        throw;
+    } catch (const std::system_error& error) {
+        if (steps.interrupted(error)) {
+            phase_ = (total_decoded_bytes_ == 0 && pipeline_ == nullptr) ? stream_phase::fresh : stream_phase::streaming;
+            return;
+        }
+    } catch (...) {
+    }
+    clear_staged_buffers();
+}
+
+namespace {
+
+[[nodiscard]] task<std::optional<std::span<const std::byte>>> read_wire_body_chunk(const context_services& services, const http_request& request, bool& in_memory_consumed, const operation_steps& steps, operation_options op) {
+    if (auto* wire = services.wire_request_body()) {
+        co_return co_await wire->read(std::move(op));
+    }
+    require_request_body_read(steps);
+    if (in_memory_consumed || request.body_bytes().empty()) {
+        in_memory_consumed = true;
+        co_return std::nullopt;
+    }
+    in_memory_consumed = true;
+    co_return request.body_bytes();
+}
+
+}  // namespace
+
+task<std::optional<std::span<const std::byte>>> decoded_request_body_stream::read(operation_options operation) {
+    auto lane = acquire_operation_lane(operation_active_, "request body read is already in progress");
+    if (phase_ == stream_phase::discarded) {
+        throw std::logic_error("request body was discarded");
+    }
+    if (phase_ == stream_phase::failed) {
+        throw std::logic_error("request body consumption previously failed");
+    }
+    if (eof_reached_) {
+        co_return std::nullopt;
+    }
+    const operation_steps steps(operation);
+    try {
+        co_return co_await read_chunk_unlocked(std::move(operation), steps);
+    } catch (...) {
+        note_failure(steps);
+        throw;
+    }
+}
+
+task<std::optional<std::span<const std::byte>>> decoded_request_body_stream::read_chunk_unlocked(operation_options operation, const operation_steps& steps) {
+    static_cast<void>(operation);
+    ensure_initialized();
+    const auto limit = storage_.services_.max_decoded_request_body_bytes();
+    if (identity_passthrough_) {
+        if (phase_ == stream_phase::fresh) {
+            phase_ = stream_phase::streaming;
+        }
+        const auto wire_limit = storage_.services_.route_body_limit();
+        const auto chunk = co_await read_wire_body_chunk(storage_.services_, *request_, in_memory_consumed_, steps, next_step_or_timeout(steps, "request body read"));
+        if (!chunk) {
+            eof_reached_ = true;
+            co_return std::nullopt;
+        }
+        if (wire_limit != 0 && chunk->size() > wire_limit - total_decoded_bytes_) {
+            throw make_http_protocol_error(http_request_body_failure::too_large);
+        }
+        total_decoded_bytes_ += chunk->size();
+        co_return chunk;
+    }
+    if (phase_ == stream_phase::fresh) {
+        phase_ = stream_phase::streaming;
+    }
+    auto& stages = pipeline_->stages_;
+    for (;;) {
+        // Pick the downstream-most stage that needs draining, has pending input, or whose upstream is EOF.
+        std::optional<std::size_t> ready_stage;
+        for (std::size_t i = stages.size(); i > 0; --i) {
+            const std::size_t idx = i - 1;
+            if (stages[idx].finished_) {
+                continue;
+            }
+            const bool upstream_eof = idx == 0 ? pipeline_->wire_eof_ : stages[idx - 1].finished_;
+            if (stages[idx].needs_drain_ || !stages[idx].pending_input_.empty() || upstream_eof) {
+                ready_stage = idx;
+                break;
+            }
+        }
+        if (!ready_stage) {
+            const auto wire_chunk = co_await read_wire_body_chunk(storage_.services_, *request_, in_memory_consumed_, steps, next_step_or_timeout(steps, "request body read"));
+            if (!wire_chunk) {
+                pipeline_->wire_eof_ = true;
+            } else {
+                stages[0].pending_input_ = as_chars(*wire_chunk);
+            }
+            continue;
+        }
+        const std::size_t idx = *ready_stage;
+        auto& stage = stages[idx];
+        const bool is_final = (idx + 1U == stages.size());
+        const bool upstream_eof = idx == 0 ? pipeline_->wire_eof_ : stages[idx - 1].finished_;
+        std::span<char> target_scratch(pipeline_->output_scratch_.data(), pipeline_->output_scratch_.size());
+        stage.received_input_ |= !stage.pending_input_.empty();
+        const auto step = stage.decoder_->decode(stage.pending_input_, target_scratch);
+        stage.pending_input_.remove_prefix(step.consumed_bytes());
+        if (stage.pending_input_.empty() && !stage.owned_input_.empty()) {
+            stage.owned_input_.clear();
+            stage.input_reservation_.shrink_to(inbound_string_heap_bytes(stage.owned_input_));
+        }
+        if (const auto* output = step.get_if<decode_output>()) {
+            stage.needs_drain_ = true;
+            const auto out_bytes = output->bytes();
+            if (is_final) {
+                const auto wire_limit = storage_.services_.route_body_limit();
+                const auto effective_limit = wire_limit != 0 ? (std::min)(limit, wire_limit) : limit;
+                if (out_bytes.size() > effective_limit - total_decoded_bytes_) {
+                    throw make_http_protocol_error(http_request_body_failure::too_large);
+                }
+                total_decoded_bytes_ += out_bytes.size();
+                // Retain any unconsumed borrowed wire bytes in stages[0] before returning across suspension.
+                if (!stages[0].pending_input_.empty() && stages[0].owned_input_.empty()) {
+                    store_owned_input(stages[0].owned_input_, stages[0].input_reservation_, stages[0].pending_input_);
+                    stages[0].pending_input_ = stages[0].owned_input_;
+                }
+                co_return out_bytes;
+            }
+            const auto out_text = output->text();
+            auto& downstream = stages[idx + 1];
+            if (downstream.pending_input_.empty()) {
+                store_owned_input(downstream.owned_input_, downstream.input_reservation_, out_text);
+                downstream.pending_input_ = downstream.owned_input_;
+            } else {
+                const auto consumed_prefix = static_cast<std::size_t>(downstream.pending_input_.data() - downstream.owned_input_.data());
+                downstream.owned_input_.erase(0, consumed_prefix);
+                inbound_append(downstream.owned_input_, downstream.input_reservation_, out_text);
+                downstream.pending_input_ = downstream.owned_input_;
+            }
+            continue;
+        }
+        stage.needs_drain_ = false;
+        if (const auto* failure = step.get_if<http_content_decode_failure>()) {
+            throw make_http_protocol_error(failure->error(), http_coding_field::content_encoding);
+        }
+        if (step.holds<decode_complete>() && !stage.pending_input_.empty()) {
+            // A terminal codec replays completion without consuming later bytes.
+            throw make_http_protocol_error(http_content_decode_error::invalid_content, http_coding_field::content_encoding);
+        }
+        if (!upstream_eof || !stage.pending_input_.empty()) {
+            continue;
+        }
+        if (!stage.received_input_ && stages.front().received_input_) {
+            // Only an empty wire body may omit the frames of a compressed layer.
+            throw make_http_protocol_error(http_content_decode_error::invalid_content, http_coding_field::content_encoding);
+        }
+        if (step.holds<decode_need_input>()) {
+            const auto end = stage.decoder_->finish_input();
+            if (const auto* failure = end.get_if<http_content_decode_failure>()) {
+                throw make_http_protocol_error(failure->error(), http_coding_field::content_encoding);
+            }
+        }
+        stage.finished_ = true;
+        if (is_final) {
+            eof_reached_ = true;
+            co_return std::nullopt;
+        }
+    }
+}
+
+task<std::string_view> decoded_request_body_stream::read_all_buffered(operation_options operation) {
+    auto lane = acquire_operation_lane(operation_active_, "buffered request body operation is already active");
+    if (phase_ == stream_phase::discarded) {
+        throw std::logic_error("request body was discarded");
+    }
+    if (phase_ == stream_phase::failed) {
+        throw std::logic_error("request body consumption previously failed");
+    }
+    const operation_steps steps(operation);
+    require_request_body_read(steps);
+    if (phase_ == stream_phase::buffered) {
+        co_return borrowed_body_ ? *borrowed_body_ : std::string_view(storage_.decoded_body_);
+    }
+    try {
+        const auto limit = storage_.services_.max_decoded_request_body_bytes();
+        const auto wire_limit = storage_.services_.route_body_limit();
+        const auto effective_limit = wire_limit != 0 ? (std::min)(limit, wire_limit) : limit;
+        if (!initialized_ && !offload_coding_) {
+            auto codings = parse_non_identity_codings(*request_, unsupported_request_content_coding::read_type::decoded);
+            if (codings.empty()) {
+                identity_passthrough_ = true;
+                initialized_ = true;
+            } else {
+                offload_coding_.emplace(std::move(codings));
+            }
+        }
+        if (identity_passthrough_) {
+            if (phase_ == stream_phase::fresh && storage_.services_.wire_request_body() == nullptr && storage_.decoded_body_.empty()) {
+                const auto raw = request_->body_bytes();
+                if (raw.size() > effective_limit) {
+                    throw make_http_protocol_error(http_request_body_failure::too_large);
+                }
+                borrowed_body_ = as_chars(raw);
+                total_decoded_bytes_ = raw.size();
+                in_memory_consumed_ = true;
+                eof_reached_ = true;
+                phase_ = stream_phase::buffered;
+                co_return *borrowed_body_;
+            }
+            if (phase_ == stream_phase::fresh && storage_.services_.has_wire_read_all()) {
+                const auto body_view = co_await storage_.services_.read_all_wire_request_body(
+                    storage_.decoded_body_,
+                    storage_.decoded_body_reservation_,
+                    effective_limit,
+                    next_step_or_timeout(steps, "request body read"));
+                if (body_view.size() > effective_limit) {
+                    throw make_http_protocol_error(http_request_body_failure::too_large);
+                }
+                if (storage_.decoded_body_.empty() && !body_view.empty()) {
+                    borrowed_body_ = body_view;
+                } else {
+                    borrowed_body_.reset();
+                }
+                total_decoded_bytes_ = body_view.size();
+                in_memory_consumed_ = true;
+                eof_reached_ = true;
+                phase_ = stream_phase::buffered;
+                co_return borrowed_body_ ? *borrowed_body_ : std::string_view(storage_.decoded_body_);
+            }
+        } else if (phase_ == stream_phase::fresh && !initialized_ && storage_.services_.worker().blocking_pool() != nullptr && effective_limit > inline_request_decode_bytes) {
+            std::string_view raw_encoded_view;
+            if (!raw_encoded_eof_) {
+                if (storage_.services_.wire_request_body() == nullptr) {
+                    raw_encoded_view = as_chars(request_->body_bytes());
+                    raw_encoded_eof_ = true;
+                    in_memory_consumed_ = true;
+                } else if (storage_.services_.has_wire_read_all()) {
+                    const auto max_wire_bytes = wire_limit != 0 ? wire_limit : (std::numeric_limits<std::size_t>::max)();
+                    raw_encoded_view = co_await storage_.services_.read_all_wire_request_body(
+                        raw_encoded_,
+                        raw_encoded_reservation_,
+                        max_wire_bytes,
+                        next_step_or_timeout(steps, "request body read"));
+                    raw_encoded_eof_ = true;
+                    in_memory_consumed_ = true;
+                } else {
+                    for (;;) {
+                        const auto chunk = co_await storage_.services_.wire_request_body()->read(next_step_or_timeout(steps, "request body read"));
+                        if (!chunk) {
+                            raw_encoded_eof_ = true;
+                            in_memory_consumed_ = true;
+                            break;
+                        }
+                        if (wire_limit != 0 && chunk->size() > wire_limit - raw_encoded_.size()) {
+                            throw make_http_protocol_error(http_request_body_failure::too_large);
+                        }
+                        inbound_append(raw_encoded_, raw_encoded_reservation_, as_chars(*chunk));
+                    }
+                    raw_encoded_view = raw_encoded_;
+                }
+            } else {
+                raw_encoded_view = raw_encoded_.empty() && storage_.services_.wire_request_body() == nullptr
+                    ? as_chars(request_->body_bytes())
+                    : std::string_view(raw_encoded_);
+            }
+            const auto& codings = *offload_coding_;
+            const std::span<const http_content_coding> coding_span(codings.data(), codings.size());
+            if (!offload_needed_ && raw_encoded_view.size() <= inline_request_decode_bytes) {
+                auto inline_decoded = decode_http_content(coding_span, raw_encoded_view, http_content_decode_options{.max_decoded_bytes_ = inline_request_decode_bytes});
+                if (inline_decoded.has_value()) {
+                    commit_decoded_body(std::move(*inline_decoded));
+                    co_return std::string_view(storage_.decoded_body_);
+                }
+                if (inline_decoded.error() != http_content_decode_error::decoded_size_exceeded) {
+                    throw make_http_protocol_error(inline_decoded.error(), http_coding_field::content_encoding);
+                }
+                offload_needed_ = true;
+            }
+            // Retain a wire-borrowed preread slice in owned storage across retries.
+            if (storage_.services_.wire_request_body() != nullptr && raw_encoded_.empty() && !raw_encoded_view.empty()) {
+                inbound_append(raw_encoded_, raw_encoded_reservation_, raw_encoded_view);
+                raw_encoded_view = raw_encoded_;
+            }
+            const linked_operation_options offload_options(next_step_or_timeout(steps, "request body read"), storage_.services_.stop_token());
+            auto result = co_await run_blocking(
+                storage_.services_.worker(),
+                [codings, encoded = std::string(raw_encoded_view), effective_limit]() {
+                return decode_http_content(
+                    std::span<const http_content_coding>(codings.data(), codings.size()),
+                    encoded,
+                    http_content_decode_options{.max_decoded_bytes_ = effective_limit});
+            },
+                offload_options.options());
+            if (result.status() == blocking_status::timed_out) {
+                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
+            }
+            if (result.status() == blocking_status::cancelled) {
+                operation_interrupt::throw_cause(operation_interrupt_cause::cancelled, "request body read");
+            }
+            auto decoded = std::move(result).take_value();
+            if (!decoded.has_value()) {
+                throw make_http_protocol_error(decoded.error(), http_coding_field::content_encoding);
+            }
+            commit_decoded_body(std::move(*decoded));
+            co_return std::string_view(storage_.decoded_body_);
+        }
+        ensure_initialized();
+        while (!eof_reached_) {
+            const auto chunk = co_await read_chunk_unlocked(next_step_or_timeout(steps, "request body read"), steps);
+            if (!chunk) {
+                break;
+            }
+            if (chunk->size() > effective_limit - storage_.decoded_body_.size()) {
+                throw make_http_protocol_error(http_request_body_failure::too_large);
+            }
+            inbound_append(storage_.decoded_body_, storage_.decoded_body_reservation_, as_chars(*chunk));
+        }
+        phase_ = stream_phase::buffered;
+        co_return std::string_view(storage_.decoded_body_);
+    } catch (...) {
+        note_failure(steps);
+        throw;
+    }
+}
+
+task<void> decoded_request_body_stream::discard(operation_options operation) {
+    auto lane = acquire_operation_lane(operation_active_, "buffered request body operation is already active");
+    if (phase_ == stream_phase::failed) {
+        throw std::logic_error("request body consumption previously failed");
+    }
+    const operation_steps steps(operation);
+    require_request_body_read(steps);
+    if (phase_ == stream_phase::buffered || phase_ == stream_phase::discarded) {
+        co_return;
+    }
+    try {
+        if (auto* wire = storage_.services_.wire_request_body()) {
+            while (co_await wire->read(next_step_or_timeout(steps, "request body read"))) {
+            }
+        }
+        clear_staged_buffers();
+        in_memory_consumed_ = true;
+        eof_reached_ = true;
+        phase_ = stream_phase::discarded;
+    } catch (...) {
+        note_failure(steps);
+        throw;
+    }
+}
+
+}  // namespace detail
+
+namespace {
 
 template <typename result_type>
 task<result_type> read_request_body(const context& context_value, operation_options operation) {
-    const auto as_result = [](std::string_view text) -> result_type {
-        if constexpr (std::is_same_v<result_type, std::span<const std::byte>>) {
-            return as_bytes(text);
-        } else {
-            return result_type(text);
-        }
-    };
-    const operation_deadline deadline(operation.timeout_);
-    require_request_body_read(deadline, operation.stop_token_);
-    if (const auto decoded = detail::context_access::decoded_body(context_value)) {
-        co_return as_result(*decoded);
-    }
-    const auto lane = detail::context_access::claim_buffered_body(context_value);
-
-    const auto& body_source = detail::context_access::request_body_source(context_value);
-    std::string_view raw;
-    if (const auto* lazy = body_source.lazy()) {
-        auto& loader = lazy->loader();
-        if (loader.can_read_sync()) {
-            raw = loader.read_sync();
-        } else {
-            raw = co_await loader.read_all({.timeout_ = deadline.timeout(), .stop_token_ = operation.stop_token_});
-            require_request_body_read(deadline, operation.stop_token_);
-        }
-    } else if (body_source.streaming() != nullptr) {
-        throw std::logic_error("streaming request body cannot be buffered");
+    const auto view = co_await detail::context_access::request_body_stream(context_value).read_all_buffered(std::move(operation));
+    if constexpr (std::is_same_v<result_type, std::span<const std::byte>>) {
+        co_return as_bytes(view);
     } else {
-        raw = as_chars(detail::context_access::request(context_value).body_bytes());
+        co_return result_type(view);
     }
-    if (const auto body = try_decode_buffered_request_body(context_value, raw, deadline, operation.stop_token_)) {
-        co_return as_result(*body);
-    }
-
-    // The job owns the validated coding stack and the bytes; cancellation may
-    // retire the request while decoding is still running.
-    require_request_body_read(deadline, operation.stop_token_);
-    const linked_operation_options linked({.timeout_ = deadline.timeout(), .stop_token_ = operation.stop_token_}, context_value.stop_token());
-    const auto& services = detail::context_access::services(context_value);
-    std::string owned_raw(raw);
-    auto decoded = co_await run_blocking(services.worker(), [coding = *detail::context_access::body_offload_coding(context_value), owned_raw = std::move(owned_raw), limit = services.max_decoded_request_body_bytes()] {
-        return decode_http_content(coding.codings(), owned_raw, {.max_decoded_bytes_ = limit});
-    }, linked.options());
-    if (decoded.status() == blocking_status::timed_out) {
-        ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body read");
-    }
-    if (decoded.status() == blocking_status::cancelled) {
-        ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::cancelled, "request body read");
-    }
-    require_request_body_read(deadline, linked.options().stop_token_);
-    co_return as_result(publish_decoded_request_body(context_value, std::move(decoded).take_value()));
 }
 
 task<std::vector<multipart_part>> read_request_multipart(const context& context_value, operation_options operation) {
     const auto boundary = get_multipart_boundary(detail::context_access::request(context_value));
-    const auto sync_body = detail::try_buffered_request_body_text(context_value, operation);
-    const auto request_body = sync_body ? *sync_body : co_await read_request_body<std::string_view>(context_value, std::move(operation));
+    const auto request_body = co_await detail::context_access::request_body_stream(context_value).read_all_buffered(std::move(operation));
     auto parsed = parse_multipart_body(request_body, {.boundary_ = boundary});
     if (!parsed) {
         throw make_http_protocol_error(parsed.error());
@@ -1267,24 +1787,7 @@ task<std::vector<multipart_part>> read_request_multipart(const context& context_
 }
 
 task<void> discard_request_body(const context& context_value, operation_options operation) {
-    const operation_deadline deadline(operation.timeout_);
-    require_request_body_read(deadline, operation.stop_token_);
-    operation.timeout_ = deadline.timeout();
-    const auto& body_source = detail::context_access::request_body_source(context_value);
-    if (const auto* lazy = body_source.lazy()) {
-        const auto lane = detail::context_access::claim_buffered_body(context_value);
-        if (lazy->loader().can_discard_sync()) {
-            lazy->loader().discard_sync();
-            co_return;
-        }
-        co_await lazy->loader().discard(std::move(operation));
-        co_return;
-    }
-    if (const auto* streaming = body_source.streaming()) {
-        const ruvia::operation_steps steps(std::move(operation));
-        while (co_await streaming->reader().read(ruvia::detail::next_step_or_timeout(steps, "request body read"))) {
-        }
-    }
+    return detail::context_access::request_body_stream(context_value).discard(std::move(operation));
 }
 
 }  // namespace
@@ -1338,9 +1841,12 @@ std::optional<std::string_view> context_request::header(std::string_view name) c
 }
 
 template <typename host_type>
-std::span<const http_header> request_exchange<host_type>::trailers() const& noexcept {
-    const auto* trailers = exchange().runtime_services().request_trailers();
-    return trailers != nullptr ? trailers->fields() : std::span<const http_header>{};
+const http_field_block& request_exchange<host_type>::trailers() const& noexcept {
+    if (const auto* trailers = exchange().runtime_services().request_trailers()) {
+        return trailers->fields();
+    }
+    static const http_field_block empty;
+    return empty;
 }
 
 template <typename host_type>
@@ -1352,7 +1858,7 @@ std::optional<std::string_view> request_exchange<host_type>::trailer(std::string
 template <typename host_type>
 http_unique_field_lookup request_exchange<host_type>::unique_trailer(std::string_view name) const& noexcept {
     http_unique_field_lookup result;
-    for (const auto& field : trailers()) {
+    for (const auto field : trailers()) {
         if (http_ascii_equals_ignore_case(field.name(), name)) {
             result.add_occurrence(field.value());
             if (result.status_ == unique_lookup_status::repeated) {
@@ -1594,37 +2100,91 @@ std::optional<std::string_view> select_offer(context_request::negotiable_field f
 
 }  // namespace
 
-std::optional<std::string_view> context_request::negotiate(negotiable_field field, std::initializer_list<borrowed_text> offers) const noexcept {
-    return select_offer(field, std::span(offers), context_->request_.headers());
-}
-
-std::optional<std::string_view> context_request::negotiate_views(negotiable_field field, std::span<const std::string_view> offers) const noexcept {
-    return select_offer(field, offers, context_->request_.headers());
+std::optional<std::string_view> context_request::negotiate(negotiable_field field, argument_list<std::string_view> offers) const noexcept {
+    return select_offer(field, offers.span(), context_->request_.headers());
 }
 
 namespace detail {
 
-std::optional<std::string_view> try_buffered_request_body_text(const context& context_value, const operation_options& operation) {
-    const operation_deadline deadline(operation.timeout_);
-    return try_read_buffered_request_body_sync(context_value, deadline, operation.stop_token_);
+tl::expected<std::optional<std::string_view>, request_param_error> try_request_param(const context& context_value, std::string_view name) {
+    if (context_value.param_count_ == 0) {
+        return std::optional<std::string_view>{};
+    }
+    bool invalid = false;
+    if (const auto* fields = try_ensure_route_params(context_value.param_names_, context_value.param_values_, context_value.param_count_, context_value.request_storage(), route_param_cache_mode::decoded_only, invalid)) {
+        return fields->get(name);
+    }
+    if (invalid) {
+        return tl::unexpected(request_param_error(request_param_error_code::invalid_value, std::string(name), "invalid_param", "invalid route parameter"));
+    }
+    for (std::size_t i = context_value.param_count_; i > 0; --i) {
+        if (context_value.param_names_[i - 1] == name) {
+            return std::optional<std::string_view>{context_value.param_values_[i - 1]};
+        }
+    }
+    return std::optional<std::string_view>{};
 }
 
-task<std::string_view> read_unscoped_request_body_text(const context& context_value, operation_options operation) {
+task<tl::expected<std::string_view, request_bind_error>> try_read_unscoped_request_body_text(context& context_value, operation_options operation) {
+    try {
+        co_return co_await read_request_body<std::string_view>(context_value, std::move(operation));
+    } catch (const unsupported_request_content_coding& error) {
+        co_return tl::unexpected(request_bind_error(http_status::unsupported_media_type, request_bind_error_code::unsupported_content_coding, "unsupported_content_coding", error.what(), {}, {}, std::string(error.accepted_codings())));
+    } catch (const http_protocol_error& error) {
+        const auto error_code = error.status() == http_status::content_too_large ? request_bind_error_code::payload_too_large : request_bind_error_code::invalid_format;
+        co_return tl::unexpected(request_bind_error(error.status(), error_code, std::string(error.code()), std::string(error.what())));
+    } catch (const inbound_buffer_limit_error& error) {
+        co_return tl::unexpected(request_bind_error(http_status::service_unavailable, request_bind_error_code::buffer_limit_exceeded, "buffer_limit_exceeded", error.what()));
+    } catch (const http_content_codec_error& error) {
+        co_return tl::unexpected(request_bind_error(http_status::bad_request, request_bind_error_code::read_failed, "content_decoding_failed", error.what()));
+    } catch (const std::system_error& error) {
+        if (error.code() == std::errc::timed_out || error.code() == std::errc::operation_canceled) {
+            throw;
+        }
+        co_return tl::unexpected(request_bind_error(http_status::bad_request, request_bind_error_code::read_failed, "body_read_failed", error.what()));
+    }
+}
+
+task<std::string_view> read_unscoped_request_body_text(context& context_value, operation_options operation) {
     return read_request_body<std::string_view>(context_value, std::move(operation));
+}
+
+upgraded_context& require_route_websocket_context(context& context_value) {
+    return context_access::require_websocket_context(context_value);
+}
+
+websocket& require_route_websocket(context& context_value) {
+    auto* ws = context_access::active_websocket(context_value);
+    if (ws == nullptr) {
+        throw std::logic_error("websocket session is not bound for this route");
+    }
+    return *ws;
+}
+
+upgraded_context& require_route_tunnel_context(context& context_value) {
+    return context_access::require_tunnel_context(context_value);
+}
+
+http_tunnel& require_route_tunnel(context& context_value) {
+    auto* tunnel = context_access::active_tunnel(context_value);
+    if (tunnel == nullptr) {
+        throw std::logic_error("tunnel session is not bound for this route");
+    }
+    return *tunnel;
 }
 
 }  // namespace detail
 
-task<std::string_view> context_request::body_text(operation_options operation) const {
-    return context_->operation_scope_.attach(read_request_body<std::string_view>(*context_, std::move(operation)));
+task<std::string_view> context::read_body_text(operation_options operation) & {
+    return operation_scope_.attach(read_request_body<std::string_view>(*this, std::move(operation)));
 }
 
-task<std::span<const std::byte>> context_request::body_bytes(operation_options operation) const {
-    return context_->operation_scope_.attach(read_request_body<std::span<const std::byte>>(*context_, std::move(operation)));
+task<std::span<const std::byte>> context::read_body_bytes(operation_options operation) & {
+    return operation_scope_.attach(read_request_body<std::span<const std::byte>>(*this, std::move(operation)));
 }
 
-task<std::string> context_request::collect_body(operation_options operation) const {
-    return context_->operation_scope_.attach(read_request_body<std::string>(*context_, std::move(operation)));
+task<std::string> context::read_body(operation_options operation) & {
+    return operation_scope_.attach(read_request_body<std::string>(*this, std::move(operation)));
 }
 
 std::optional<std::string_view> context_request::signed_cookie(signed_cookie_lookup_options options) const {
@@ -1639,35 +2199,24 @@ std::optional<std::string_view> context_request::signed_cookie(signed_cookie_loo
     return verify_signed_cookie_value(secret, name, stored.value_);
 }
 
-task<std::vector<multipart_part>> context_request::multipart(operation_options operation) const {
-    return context_->operation_scope_.attach(read_request_multipart(*context_, std::move(operation)));
+task<std::vector<multipart_part>> context::read_multipart(operation_options operation) & {
+    return operation_scope_.attach(read_request_multipart(*this, std::move(operation)));
 }
 
-task<void> context_request::discard_body(operation_options operation) const {
-    return context_->operation_scope_.attach(discard_request_body(*context_, std::move(operation)));
+task<void> context::discard_body(operation_options operation) & {
+    return operation_scope_.attach(discard_request_body(*this, std::move(operation)));
 }
 
-body_reader& context::request_body() & {
-    const auto* streaming = request_body_source().streaming();
-    if (streaming == nullptr) {
-        throw std::logic_error("request body is not streamable");
-    }
-    return streaming->reader();
+body_reader& context::body_stream() & {
+    return request_storage().body_stream_.facade();
 }
 
 template <typename host_type>
-multipart_reader request_exchange<host_type>::request_multipart() & {
+multipart_reader request_exchange<host_type>::multipart_stream() & {
     const auto& request = exchange().request_;
+    require_streaming_identity_request_coding(request);
     const auto boundary = get_multipart_boundary(request);
-    // The reader parses raw body bytes as they arrive and decodes no content
-    // coding, so only an identity body is accepted.
-    const auto parsed_coding = require_decodable_request_coding(request, detail::unsupported_request_content_coding::read_type::streaming);
-    if (std::ranges::any_of(parsed_coding.codings(), [](http_content_coding coding) {
-        return coding != http_content_coding::identity;
-    })) {
-        throw detail::unsupported_request_content_coding(detail::unsupported_request_content_coding::read_type::streaming);
-    }
-    return multipart_reader(static_cast<host_type&>(*this).request_body(), {.boundary_ = boundary});
+    return multipart_reader(static_cast<host_type&>(*this).body_stream(), {.boundary_ = boundary});
 }
 
 template class request_exchange<context>;

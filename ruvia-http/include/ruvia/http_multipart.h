@@ -274,7 +274,7 @@ using multipart_body_parse_result = tl::expected<std::vector<multipart_part>, mu
 
 class multipart_parser final {
 public:
-    explicit multipart_parser(multipart_parse_options options) noexcept;
+    explicit multipart_parser(multipart_parse_options options);
 
     multipart_parser(const multipart_parser&) = delete;
     multipart_parser& operator=(const multipart_parser&) = delete;
@@ -300,7 +300,7 @@ public:
     [[nodiscard]] multipart_poll_result poll() & RUVIA_LIFETIMEBOUND;
     multipart_poll_result poll() && = delete;
 
-    [[nodiscard]] decoder_state state() const noexcept;
+    [[nodiscard]] codec_state state() const noexcept;
     // Starts a new body with the constructed boundary and limits, keeping
     // only small scratch buffers.
     void reset() noexcept;
@@ -310,7 +310,7 @@ private:
 
     friend multipart_body_parse_result parse_multipart_body(std::string_view body RUVIA_LIFETIMEBOUND, multipart_parse_options options);
 
-    multipart_parser(std::string_view complete_body, multipart_parse_options options, complete_input_tag_type) noexcept;
+    multipart_parser(std::string_view complete_body, multipart_parse_options options, complete_input_tag_type);
 
     enum class progress_state_type : std::uint8_t { boundary,
         headers,

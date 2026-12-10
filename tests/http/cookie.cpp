@@ -68,7 +68,7 @@ TEST(Ruvia, cookie_public_validation_and_prefix_parsing) {
     const ruvia::cookie_options no_attributes{.path_ = ""};
     const ruvia::set_cookie_plan quoted("sid", "\"abc\"", no_attributes);
     std::string quoted_wire(quoted.size(), '\0');
-    quoted.write(quoted_wire.data());
+    (void)quoted.write(quoted_wire);
     EXPECT_EQ(quoted_wire, "sid=\"abc\"");
     EXPECT_TRUE(ruvia::cookie_name_prefix("__secure-id") == ruvia::cookie_prefix::secure);
     EXPECT_TRUE(ruvia::cookie_name_prefix("__HOST-id") == ruvia::cookie_prefix::host);
@@ -94,7 +94,7 @@ TEST(Ruvia, cookie_borrowed_text_accepts_stable_string_owners) {
 
     const ruvia::set_cookie_plan plan(name, value, options);
     std::string wire(plan.size(), '\0');
-    plan.write(wire.data());
+    (void)plan.write(wire);
     name.assign("changed");
     EXPECT_EQ(wire, std::string("sid=value; Path=/account; Domain=example.com"));
     const auto parsed_value = ruvia::parse_set_cookie(wire);
@@ -116,13 +116,13 @@ TEST(Ruvia, cookie_expires_formats_historical_dates_at_second_resolution) {
     EXPECT_TRUE(!rejects(options));
     const ruvia::set_cookie_plan historical("sid", "value", options);
     std::string wire(historical.size(), '\0');
-    historical.write(wire.data());
+    (void)historical.write(wire);
     EXPECT_EQ(wire, std::string("sid=value; Path=/; Expires=Fri, 01 Jan 1960 00:00:00 GMT"));
 
     options.expires_ = system_clock::time_point{} - system_clock::duration{1};
     const ruvia::set_cookie_plan fractional("sid", "value", options);
     wire.resize(fractional.size());
-    fractional.write(wire.data());
+    (void)fractional.write(wire);
     EXPECT_EQ(wire, std::string("sid=value; Path=/; Expires=Wed, 31 Dec 1969 23:59:59 GMT"));
 }
 
@@ -137,7 +137,7 @@ TEST(Ruvia, cookie_expires_rejects_dates_before_the_cookie_calendar_range) {
         EXPECT_TRUE(!rejects(options));
         const ruvia::set_cookie_plan first("sid", "value", options);
         std::string wire(first.size(), '\0');
-        first.write(wire.data());
+        (void)first.write(wire);
         EXPECT_TRUE(wire.find("01 Jan 1601") != std::string::npos);
         options.expires_ = *options.expires_ - system_clock::duration{1};
         EXPECT_TRUE(rejects(options));
@@ -145,7 +145,7 @@ TEST(Ruvia, cookie_expires_rejects_dates_before_the_cookie_calendar_range) {
         options.max_age_ = seconds{0};
         const ruvia::set_cookie_plan deletion("sid", "", options);
         wire.resize(deletion.size());
-        deletion.write(wire.data());
+        (void)deletion.write(wire);
         EXPECT_EQ(wire, "sid=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
     }
 }
@@ -347,8 +347,8 @@ TEST(Ruvia, cookie_writer_leaves_lifetime_caps_to_user_agents) {
 TEST(Ruvia, cookie_request_pair_keeps_equals_for_empty_names) {
     const auto pair = [&](std::string_view name, std::string_view value) {
         std::string wire(ruvia::cookie_request_pair_size(name, value), '\0');
-        const auto* const end = ruvia::write_cookie_request_pair(wire.data(), name, value);
-        EXPECT_TRUE(end == wire.data() + wire.size());
+        const auto written = ruvia::write_cookie_request_pair(wire, name, value);
+        EXPECT_TRUE(written.data() + written.size() == wire.data() + wire.size());
         return wire;
     };
     EXPECT_EQ(pair("sid", "abc"), std::string("sid=abc"));
@@ -365,8 +365,8 @@ TEST(Ruvia, cookie_request_pair_accepts_inputs_inside_the_written_bytes) {
     buffer.resize(16, '#');
     const std::string_view value(buffer.data(), 5);
     const std::string_view name(buffer.data() + 5, 4);
-    const auto* const end = ruvia::write_cookie_request_pair(buffer.data(), name, value);
-    EXPECT_TRUE(end == buffer.data() + 10);
+    const auto written = ruvia::write_cookie_request_pair(buffer, name, value);
+    EXPECT_TRUE(written.data() + written.size() == buffer.data() + 10);
     EXPECT_EQ(std::string_view(buffer.data(), 10), std::string_view("name=value"));
 }
 
@@ -405,7 +405,7 @@ TEST(Ruvia, cookie_request_pair_accepts_one_aliased_input_and_one_independent_in
             output.resize(expected.size());
             const std::string_view borrowed(output.data(), aliased.size());
 
-            (void)ruvia::write_cookie_request_pair(output.data(), alias_name ? borrowed : independent, alias_name ? independent : borrowed);
+            (void)ruvia::write_cookie_request_pair(output, alias_name ? borrowed : independent, alias_name ? independent : borrowed);
 
             EXPECT_EQ(output, expected);
         }
@@ -422,7 +422,7 @@ TEST(Ruvia, cookie_plan_serialization_emits_fields_without_attributes) {
     for (const auto& entry : cases) {
         const ruvia::set_cookie_plan plan("sid", entry.value_, options);
         std::string wire(plan.size(), '\0');
-        plan.write(wire.data());
+        (void)plan.write(wire);
         EXPECT_EQ(wire, entry.wire_);
         const auto parsed_value = ruvia::parse_set_cookie(wire);
         ASSERT_TRUE(parsed_value.has_value());
@@ -440,7 +440,7 @@ TEST(Ruvia, cookie_plan_serialization_formats_exact_max_age_widths_and_prefixed_
         const ruvia::cookie_options options{.path_ = "/", .max_age_ = std::chrono::seconds{age}, .prefix_ = ruvia::cookie_prefix::host, .secure_ = ruvia::cookie_attribute_policy::emit};
         const ruvia::set_cookie_plan plan("sid", "value", options);
         std::string wire(plan.size(), '\0');
-        plan.write(wire.data());
+        (void)plan.write(wire);
         EXPECT_EQ(wire, std::string("__Host-sid=value; Path=/; Max-Age=") + std::to_string(age).c_str() + "; Secure");
         const auto parsed_value = ruvia::parse_set_cookie(wire);
         EXPECT_TRUE(parsed_value.has_value());
@@ -460,7 +460,7 @@ TEST(Ruvia, cookie_plan_serialization_writes_zero_max_age_as_deletion_expires) {
     const ruvia::cookie_options options{.path_ = "/", .expires_ = std::chrono::system_clock::time_point{std::chrono::hours{24 * 365 * 40}}, .max_age_ = std::chrono::seconds{0}};
     const ruvia::set_cookie_plan plan("sid", "", options);
     std::string wire(plan.size(), '\0');
-    plan.write(wire.data());
+    (void)plan.write(wire);
     EXPECT_EQ(wire, "sid=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
 }
 
@@ -587,7 +587,7 @@ TEST(RuviaHttpPublicApi, cookie_wire_round_trip_preserves_empty_and_quoted_value
     response.set_cookie(ruvia::set_cookie_plan("theme", "", shop));
 
     const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
-    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = false, .keep_alive_ = false});
     const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
     ruvia::http_response_head_buffer wire;
     const auto written = ruvia::append_http1_response_head(response, wire, head_plan);
@@ -658,7 +658,7 @@ TEST(RuviaHttpPublicApi, cookie_preference_round_trip_uses_positive_max_age_over
     const ruvia::cookie_options options{.expires_ = past, .max_age_ = max_age};
     response.set_cookie(ruvia::set_cookie_plan("theme", "dark", options));
     const auto write_plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
-    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, false, false);
+    const auto connection = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = false, .keep_alive_ = false});
     const auto head_plan = ruvia::plan_http1_buffered_response_head(write_plan, connection);
     ruvia::http_response_head_buffer wire;
     const auto written = ruvia::append_http1_response_head(response, wire, head_plan);
@@ -1278,4 +1278,38 @@ TEST(RuviaHttpPublicApi, cookie_jar_replaces_host_only_cookie_with_same_named_do
     EXPECT_EQ(jar.format_cookie_header("/domain", true, now), "sid=host");
     EXPECT_TRUE(jar.apply_set_cookie("/domain", "sid=domain; Domain=127.0.0.1; Path=/", now));
     EXPECT_EQ(jar.format_cookie_header("/check", true, now), "sid=domain");
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_rejects_zero_budgets_and_enforces_quotas_on_configured_cookies) {
+    const auto origin = ruvia::http_origin_view::https({.host_ = "example.test"});
+    EXPECT_THROW((void)ruvia::http_cookie_jar(origin, {.max_cookies_ = 0}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_cookie_jar(origin, {.max_cookie_bytes_ = 0}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_cookie_jar(ruvia::http_scheme::https, std::string_view("example.test"), {.max_cookies_ = 0}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_cookie_jar(ruvia::http_scheme::https, std::string("example.test"), {.max_cookie_bytes_ = 0}), std::invalid_argument);
+
+    const auto now = std::chrono::system_clock::from_time_t(1'700'000'000);
+    // Entry storage for configured cookie is name.size() + value.size() + strlen("/").
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "example.test", {.max_cookies_ = 2, .max_cookie_bytes_ = 16});
+    ASSERT_TRUE(jar.apply_set_cookie("/", "r1=1111", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "r2=2222", now + std::chrono::seconds{1}));
+    EXPECT_EQ(jar.size(), std::size_t{2});
+
+    // Configured cookie fits within total budget by evicting oldest received cookie (r1).
+    jar.set_cookie("c1", "aaaa");
+    EXPECT_EQ(jar.size(), std::size_t{2});
+    EXPECT_EQ(jar.format_cookie_header("/", true, now + std::chrono::seconds{2}), "r2=2222; c1=aaaa");
+
+    // Single configured cookie exceeding max_cookie_bytes_ is rejected without mutating jar.
+    EXPECT_THROW(jar.set_cookie("c2", "0123456789abcdef"), std::invalid_argument);
+    EXPECT_EQ(jar.format_cookie_header("/", true, now + std::chrono::seconds{2}), "r2=2222; c1=aaaa");
+
+    // Second configured cookie evicts r2, reaching configured_count == max_cookies_ == 2.
+    jar.set_cookie("c2", "bbbb");
+    EXPECT_EQ(jar.format_cookie_header("/", true, now + std::chrono::seconds{2}), "c1=aaaa; c2=bbbb");
+
+    // Third distinct configured cookie exceeds max_cookies_ and throws without losing existing entries.
+    EXPECT_THROW(jar.set_cookie("c3", "c"), std::invalid_argument);
+    // Replacing an existing configured cookie within byte budget succeeds.
+    jar.set_cookie("c1", "zzzz");
+    EXPECT_EQ(jar.format_cookie_header("/", true, now + std::chrono::seconds{2}), "c1=zzzz; c2=bbbb");
 }

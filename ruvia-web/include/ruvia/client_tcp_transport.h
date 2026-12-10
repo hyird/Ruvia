@@ -92,13 +92,13 @@ enum class client_idle_transport_status : std::uint8_t {
 
 struct client_tcp_endpoint final {
     std::string_view host_;
-    std::uint16_t port_;
+    port_number port_{};
     const client_tls_config_storage* tls_;
     client_tcp_config tcp_;
     std::span<const unsigned char> alpn_{};
     std::string_view identity_host_{};
     void* resolve_context_{};
-    task<dns_resolve_result> (*resolve_)(void*, dns_resolver&, const operation_deadline&, std::string_view, std::uint16_t){};
+    task<dns_resolve_result> (*resolve_)(void*, dns_resolver&, const operation_deadline&, std::string_view, port_number){};
 };
 
 [[nodiscard]] bool is_tls_error(const std::error_code& error) noexcept;
@@ -150,8 +150,8 @@ public:
     task<client_transport_result> write(std::string_view, operation_deadline) && = delete;
     [[nodiscard]] task<client_transport_result> write(std::span<const asio::const_buffer> buffers, operation_deadline timeout) &;
     task<client_transport_result> write(std::span<const asio::const_buffer>, operation_deadline) && = delete;
-    [[nodiscard]] task<client_transport_result> shutdown_send(operation_deadline timeout) &;
-    task<client_transport_result> shutdown_send(operation_deadline) && = delete;
+    [[nodiscard]] task<client_transport_result> finish_send(operation_deadline timeout) &;
+    task<client_transport_result> finish_send(operation_deadline) && = delete;
 
     [[nodiscard]] client_abort_reason abort_reason() const noexcept {
         return abort_reason_;
@@ -162,11 +162,6 @@ public:
     void abort(client_abort_reason reason) noexcept;
     void close() noexcept;
     [[nodiscard]] client_idle_transport_status idle_status() noexcept;
-    [[nodiscard]] auto wait_readable() & {
-        return async_asio(read_wait(*this));
-    }
-    auto wait_readable() && = delete;
-    void cancel_wait() noexcept;
 
 private:
     friend class detail::client_tcp_tunnel;
@@ -201,6 +196,16 @@ private:
         capability_registration<&read_wait::expire> registration_;
     };
 
+public:
+    using readable_wait_awaiter = decltype(async_asio(std::declval<read_wait>()));
+
+    [[nodiscard]] readable_wait_awaiter wait_readable() & {
+        return async_asio(read_wait(*this));
+    }
+    readable_wait_awaiter wait_readable() && = delete;
+    void cancel_wait() noexcept;
+
+private:
     struct lane_deadline final {
         deadline_lifecycle<> deadline_;
         worker_timer_registration timer_;
@@ -209,7 +214,7 @@ private:
     [[nodiscard]] asio::ip::tcp::socket* readiness_socket() noexcept;
     [[nodiscard]] task<client_transport_result> connect_socket(operation_deadline timeout);
     [[nodiscard]] task<client_transport_result> read_bytes(std::span<char> bytes, operation_deadline timeout);
-    [[nodiscard]] task<client_transport_result> finish_send(operation_deadline timeout);
+    [[nodiscard]] task<client_transport_result> finish_send_owned(operation_deadline timeout);
     template <typename buffers_type>
     [[nodiscard]] task<client_transport_result> write_buffers(buffers_type buffers, operation_deadline timeout);
     void send_close_notify() noexcept;

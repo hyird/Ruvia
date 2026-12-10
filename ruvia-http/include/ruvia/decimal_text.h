@@ -191,7 +191,7 @@ inline constexpr std::size_t max_decimal_size = 20;
 // width is widened to 64 bits first. Writers that measured an exact slice with
 // decimal_size() copy the result instead of formatting in place, so no pointer
 // past the slice is ever formed.
-template <std::integral integer_type>
+template <detail::parsed_integer integer_type>
 [[nodiscard]] inline std::string_view format_decimal(std::span<char, max_decimal_size> output RUVIA_LIFETIMEBOUND, integer_type value) noexcept {
     char* end = nullptr;
     if constexpr (std::signed_integral<integer_type>) {
@@ -210,7 +210,7 @@ template <std::integral integer_type>
     return {output.data(), static_cast<std::size_t>(end - output.data())};
 }
 
-template <std::integral integer_type>
+template <detail::parsed_integer integer_type>
 inline void append_decimal(std::string& output, integer_type value) {
     std::array<char, max_decimal_size> digits;
     output.append(format_decimal(digits, value));
@@ -220,8 +220,9 @@ inline void append_decimal(std::string& output, integer_type value) {
 // thrown as std::logic_error if formatting fails. Integers go through
 // append_decimal(), which cannot fail.
 template <typename number_type>
+    requires(detail::parsed_integer<number_type> || std::floating_point<number_type>)
 void append_number(std::string& output, number_type value, [[maybe_unused]] const char* error_message) {
-    if constexpr (std::is_integral_v<number_type>) {
+    if constexpr (detail::parsed_integer<number_type>) {
         append_decimal(output, value);
     } else {
         std::array<char, 64> buffer;
@@ -235,7 +236,7 @@ void append_number(std::string& output, number_type value, [[maybe_unused]] cons
 
 // Floating-point variant that rejects NaN and infinities with
 // std::invalid_argument before touching `output`.
-template <typename number_type>
+template <std::floating_point number_type>
 void append_finite_number(std::string& output, number_type value, const char* finite_error_message, const char* format_error_message) {
     if (!std::isfinite(value)) {
         throw std::invalid_argument(finite_error_message);

@@ -44,14 +44,15 @@
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_cookie_jar.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_range.h"
+#include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/http_transfer_coding.h"
-#include "ruvia/json_value.h"
-#include "ruvia/model_json.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/proxy_protocol.h"
 #include "ruvia/url_encoding.h"
 
@@ -114,13 +115,13 @@ struct allocation_scope final {
     }
 };
 
+#if defined(RUVIA_ENABLE_HTTP2)
 void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
 }
 
-#if defined(RUVIA_ENABLE_HTTP2)
 struct outbound_allocation_observation final {
     std::size_t allocations_{};
     bool failed_{};
@@ -136,28 +137,6 @@ struct outbound_allocation_observation final {
 #endif
 }
 
-template <typename value_type>
-void expect_json_uses_only_result_storage(const value_type& value, std::string_view expected) {
-    constexpr auto count_only = (std::numeric_limits<std::size_t>::max)();
-    const auto encoded = [&] {
-        const allocation_scope scope(count_only);
-        return ruvia::to_json(value);
-    }();
-    const auto allocations = allocation_index;
-    const auto reference = [&] {
-        const allocation_scope scope(count_only);
-        if constexpr (std::same_as<value_type, ruvia::bytes>) {
-            // A spilled buffer is transferred, not copied. MSVC's debug
-            // string move can allocate an iterator proxy even when noexcept.
-            std::string storage(expected);
-            return std::string(std::move(storage));
-        } else {
-            return std::string(expected);
-        }
-    }();
-    EXPECT_EQ(encoded, reference);
-    EXPECT_LE(allocations, allocation_index);
-}
 }  // namespace
 
 void* operator new(std::size_t bytes) {
@@ -367,6 +346,30 @@ TEST(Ruvia, http1_response_head_move_publishes_before_retiring_heap_storage) {
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
+TEST(Ruvia, http2_cookie_completion_allocation_failure_reaches_feed) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies allocate in noexcept moves";
+    }
+    std::optional<allocation_scope> fault;
+    auto server = ruvia::http2_connection::server({
+        .header_observer_ = [](void* context, const ruvia::http2_header_metadata& header) noexcept {
+        if (header.phase_ == ruvia::http2_header_observation_phase::end) {
+            static_cast<std::optional<allocation_scope>*>(context)->emplace(0);
+        }
+    },
+        .observer_context_ = &fault,
+    });
+    auto client = ruvia::http2_connection::client({});
+    const std::string second = "b=" + std::string(1024, 'c');
+    const std::array fields{ruvia::http_header_view{"cookie", "a=1"}, ruvia::http_header_view{"cookie", second}};
+    ASSERT_TRUE(client.submit_request_head({.authority_ = "example.test", .headers_ = fields}).has_value());
+    std::string wire;
+    (void)client.drain_output_batch((std::numeric_limits<std::size_t>::max)(), wire);
+    EXPECT_THROW((void)server.feed(wire), std::bad_alloc);
+    fault.reset();
+    EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::internal_error);
+}
+
 TEST(Ruvia, http2_outbound_hpack_allocation_failures_preserve_state_and_reclaim_memory) {
     const auto baseline = exercise_warmed_outbound_compression((std::numeric_limits<std::size_t>::max)());
     ASSERT_FALSE(baseline.failed_);
@@ -426,6 +429,24 @@ TEST(Ruvia, hpack_bulk_encoding_of_one_field_needs_no_extra_allocation) {
     EXPECT_EQ(received, fields.size());
 }
 #endif
+
+TEST(Ruvia, http_field_block_incremental_append_has_bounded_allocations) {
+    for (const bool lowercase : {false, true}) {
+        ruvia::http_field_block block;
+        {
+            const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
+            for (std::size_t i = 0; i < 1024; ++i) {
+                if (lowercase) {
+                    block.append_lowercase("X-Key", "value");
+                } else {
+                    block.append("X-Key", "value");
+                }
+            }
+        }
+        EXPECT_LT(allocation_index, 32U);
+        EXPECT_EQ(block[1023].name(), lowercase ? "x-key" : "X-Key");
+    }
+}
 
 TEST(Ruvia, http1_response_head_heap_self_append_reuses_reserved_storage) {
     const std::string prefix = "X:" + std::string(ruvia::response_head_stack_bytes, 'a') + "\r\n";
@@ -545,7 +566,7 @@ TEST(Ruvia, cache_control_removed_max_age_does_not_allocate_output_storage) {
     ruvia::http_response response;
     response.header("Cache-Control", age);
     response.header("Age", "30");
-    response.header("cache-control", "Max-Age=1", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("cache-control", "Max-Age=1", ruvia::http_response_header_mode::append);
 
     std::size_t allocation_budget = 0;
     const auto empty = [&] {
@@ -648,7 +669,7 @@ TEST(Ruvia, response_coding_does_not_allocate_for_extensions_after_a_known_refus
     const auto selection = ruvia::http_response_coding_selection_for(request);
     ruvia::http_response response;
     response.header("Content-Encoding", "br, first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth");
-    response.header("Content-Encoding", "eleventh", {.mode_ = ruvia::http_response_header_mode::append});
+    response.header("Content-Encoding", "eleventh", ruvia::http_response_header_mode::append);
 
     const auto status = [&] {
         const allocation_scope scope(0);
@@ -695,7 +716,7 @@ TEST(Ruvia, cookie_request_pair_orders_overlapping_writes_without_allocating) {
         const auto expected = std::string(name) + "=" + std::string(value);
         {
             const allocation_scope scope(0);
-            (void)ruvia::write_cookie_request_pair(output.data(), name, value);
+            (void)ruvia::write_cookie_request_pair(output, name, value);
         }
         EXPECT_EQ(output, expected);
     }
@@ -713,7 +734,7 @@ TEST(Ruvia, cookie_request_pair_with_crossed_inputs_can_save_either_shorter_inpu
         const std::string_view borrowed_value(output.data(), value.size());
         {
             const allocation_scope scope(0);
-            (void)ruvia::write_cookie_request_pair(output.data(), borrowed_name, borrowed_value);
+            (void)ruvia::write_cookie_request_pair(output, borrowed_name, borrowed_value);
         }
         EXPECT_EQ(output, expected);
     }
@@ -729,12 +750,12 @@ TEST(Ruvia, cookie_request_pair_preserves_both_long_aliased_inputs_on_failure_an
     const std::string_view borrowed_value(output.data(), value.size());
     const auto write_with_failure = [&] {
         const allocation_scope scope(0);
-        (void)ruvia::write_cookie_request_pair(output.data(), borrowed_name, borrowed_value);
+        (void)ruvia::write_cookie_request_pair(output, borrowed_name, borrowed_value);
     };
     EXPECT_THROW(write_with_failure(), std::bad_alloc);
     ASSERT_EQ(output, before);
 
-    (void)ruvia::write_cookie_request_pair(output.data(), borrowed_name, borrowed_value);
+    (void)ruvia::write_cookie_request_pair(output, borrowed_name, borrowed_value);
     EXPECT_EQ(output, name + "=" + value);
 }
 
@@ -839,143 +860,6 @@ TEST(Ruvia, sse_append_with_aliased_fields_uses_available_capacity) {
         ruvia::append_sse_message(output, {.data_ = original, .event_ = original.substr(1026), .id_ = original.substr(0, 3)});
     }
     EXPECT_EQ(output, expected);
-}
-
-TEST(Ruvia, json_append_of_borrowed_tokens_reuses_capacity_and_survives_failed_growth) {
-    const auto check = [](auto parse) {
-        constexpr std::string_view prefix = "unrelated prefix: ";
-        for (const bool reserve_spare : {false, true}) {
-            SCOPED_TRACE(reserve_spare);
-            std::string output(prefix);
-            output.append("{\"payload\":\"").append(512, 'x').append("\"}");
-            output.resize(output.capacity(), ' ');
-            const std::string before = output;
-            const auto expected = before + before.substr(prefix.size());
-            if (reserve_spare) {
-                output.reserve(expected.size());
-            }
-            const auto token = parse(std::string_view(output).substr(prefix.size()));
-            ASSERT_TRUE(token.has_value());
-            const auto append_without_allocating = [&] {
-                const allocation_scope scope(0);
-                ruvia::append_json(output, token.value());
-            };
-            if (reserve_spare) {
-                append_without_allocating();
-            } else {
-                EXPECT_THROW(append_without_allocating(), std::bad_alloc);
-                ASSERT_EQ(output, before);
-                ruvia::append_json(output, token.value());
-            }
-            EXPECT_EQ(output, expected);
-        }
-    };
-    check([](std::string_view input) {
-        return ruvia::json_value::parse(input);
-    });
-    check([](std::string_view input) {
-        return ruvia::json_object::parse(input);
-    });
-}
-
-TEST(Ruvia, json_append_of_owned_scalars_reuses_capacity_and_survives_failed_growth) {
-    const auto check = [](const auto& value, std::string_view suffix) {
-        std::string output(128, 'p');
-        output.resize(output.capacity(), 'p');
-        const std::string before = output;
-        const auto append_without_allocating = [&] {
-            const allocation_scope scope(0);
-            ruvia::append_json(output, value);
-        };
-        EXPECT_THROW(append_without_allocating(), std::bad_alloc);
-        ASSERT_EQ(output, before);
-        output.reserve(before.size() + suffix.size());
-        append_without_allocating();
-        EXPECT_TRUE(output.starts_with(before));
-        EXPECT_EQ(std::string_view(output).substr(before.size()), suffix);
-    };
-    check(ruvia::uuid("017F22E2-79B0-7CC3-98C4-DC0C0C07398F"), R"("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")");
-    check(ruvia::decimal("-0.0000000000000000000000000001"), R"("-0.0000000000000000000000000001")");
-    check(ruvia::utc_microseconds(std::chrono::microseconds{-1}), R"("1969-12-31T23:59:59.999999Z")");
-    check(ruvia::civil_date{std::chrono::year{2024}, std::chrono::February, std::chrono::day{29}}, R"("2024-02-29")");
-    std::string binary_suffix(402, 'A');
-    binary_suffix.front() = '"';
-    binary_suffix.back() = '"';
-    check(ruvia::bytes(std::vector<std::byte>(300, std::byte{0})), binary_suffix);
-}
-
-TEST(Ruvia, json_uuid_serialization_only_allocates_for_the_owned_result) {
-    const ruvia::uuid value("017F22E2-79B0-7CC3-98C4-DC0C0C07398F");
-    expect_json_uses_only_result_storage(value, R"("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")");
-}
-
-TEST(Ruvia, json_timestamp_serialization_only_allocates_for_the_owned_result) {
-    using namespace std::chrono;
-    const ruvia::utc_microseconds instant{microseconds{-1}};
-    expect_json_uses_only_result_storage(floor<seconds>(instant), R"("1969-12-31T23:59:59Z")");
-    expect_json_uses_only_result_storage(floor<milliseconds>(instant), R"("1969-12-31T23:59:59.999Z")");
-    expect_json_uses_only_result_storage(instant, R"("1969-12-31T23:59:59.999999Z")");
-}
-
-TEST(Ruvia, json_decimal_serialization_only_allocates_for_the_owned_result) {
-    const ruvia::decimal value("-0.0000000000000000000000000001");
-    expect_json_uses_only_result_storage(value, R"("-0.0000000000000000000000000001")");
-}
-
-TEST(Ruvia, json_binary_serialization_only_allocates_for_the_owned_result) {
-    for (const std::size_t input_size : {std::size_t{510}, std::size_t{765}, std::size_t{768}, std::size_t{1536}}) {
-        SCOPED_TRACE(input_size);
-        const ruvia::bytes value(std::vector<std::byte>(input_size, std::byte{0}));
-        std::string expected(input_size / 3 * 4 + 2, 'A');
-        expected.front() = '"';
-        expected.back() = '"';
-        expect_json_uses_only_result_storage(value, expected);
-    }
-}
-
-TEST(Ruvia, json_escaped_key_scratch_can_retry_after_allocation_failure) {
-    const std::string prefix(512, 'a');
-    const auto source = "{\"" + prefix + R"(\u0062":true,"n\u0065xt":false})";
-    std::string_view remaining = source;
-    std::size_t visited = 0;
-    const auto consume = [&](std::string_view key, std::string_view& value) {
-        if (visited++ == 0) {
-            return key.size() == prefix.size() + 1 && key.starts_with(prefix) && key.back() == 'b' && ruvia::consume_json_literal(value, "true");
-        }
-        return key == "next" && ruvia::consume_json_literal(value, "false");
-    };
-    EXPECT_THROW({
-        const allocation_scope scope(0);
-        (void)ruvia::consume_json_object_fields(remaining, 0, consume);
-    },
-        std::bad_alloc);
-    EXPECT_EQ(remaining, source);
-    EXPECT_EQ(visited, 0u);
-    EXPECT_TRUE(ruvia::consume_json_object_fields(remaining, 0, consume));
-    EXPECT_EQ(visited, 2u);
-    EXPECT_TRUE(remaining.empty());
-}
-
-TEST(Ruvia, json_pointer_compares_long_escaped_segments_without_allocating) {
-    const std::string prefix(512, 'a');
-    const auto source = "{\"" + prefix + "/~2\":0,\"" + prefix + "/~1\":[7]}";
-    const auto root = ruvia::json_value::parse(source).take_value();
-    const auto pointer = "/" + prefix + "~1~01/0";
-    const auto invalid = "/" + prefix + "~1~2";
-    std::string_view selected;
-    bool found = false;
-    bool rejected = false;
-    const auto visit = [&selected](const ruvia::json_value& value) {
-        selected = value.view();
-    };
-    {
-        const allocation_scope scope(0);
-        found = root.visit_pointer(pointer, visit);
-        rejected = !root.visit_pointer(invalid, visit);
-    }
-    EXPECT_TRUE(found);
-    EXPECT_TRUE(rejected);
-    EXPECT_EQ(selected, "7");
 }
 
 TEST(Ruvia, url_decode_form_compacts_borrowed_storage_without_allocating) {
@@ -1087,7 +971,7 @@ TEST(Ruvia, sse_parser_discards_unpublished_event_on_allocation_failure) {
     },
         std::bad_alloc);
     const auto after_failure = live_allocations.load();
-    EXPECT_EQ(parser.state(), ruvia::decoder_state::failed);
+    EXPECT_EQ(parser.state(), ruvia::codec_state::failed);
     EXPECT_EQ(parser.last_event_id(), "previous");
     EXPECT_EQ(after_failure, baseline);
     EXPECT_THROW((void)parser.parse("\n"), std::logic_error);
@@ -1202,27 +1086,37 @@ TEST(Ruvia, chunked_decoder_retries_trailers_from_the_same_input_after_allocatio
     if (has_msvc_debug_container_proxies()) {
         GTEST_SKIP() << "MSVC debug iterator proxies (_ITERATOR_DEBUG_LEVEL > 0) allocate inside noexcept container constructors";
     }
-    constexpr std::string_view ending = "\r\n0;ext\r\nX-Trace: retained\r\n\r\n";
-    ruvia::http1_chunked_body_decoder decoder;
-    const auto body = decoder.decode("1\r\nx\r");
-    ASSERT_TRUE(body.holds<ruvia::decode_output>());
-    ASSERT_EQ(body.consumed_bytes(), 4U);
+    constexpr std::string_view ending = "\r\n0;ext\r\nX-First: retained\r\nX-Fold: a-long-value \t\r\n \t\r\n\tcontinued \t\r\n\r\n";
+    for (std::size_t failure = 0;; ++failure) {
+        ruvia::http1_chunked_body_decoder decoder({.obs_fold_ = ruvia::http1_trailer_obs_fold::accept});
+        const auto body = decoder.decode("1\r\nx\r");
+        ASSERT_TRUE(body.holds<ruvia::decode_output>());
+        ASSERT_EQ(body.consumed_bytes(), 4U);
 
-    EXPECT_THROW(
-        {
-            allocation_scope scope(0);
+        bool failed = false;
+        try {
+            allocation_scope scope(failure);
             (void)decoder.decode(ending);
-        },
-        std::bad_alloc);
-    EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
-
-    const auto retried = decoder.decode(ending);
-    const auto* complete = retried.get_if<ruvia::http1_chunk_decode_complete>();
-    ASSERT_NE(complete, nullptr);
-    EXPECT_EQ(retried.consumed_bytes(), ending.size());
-    ASSERT_EQ(complete->trailers().size(), 1U);
-    EXPECT_EQ(complete->trailers().front().name(), "x-trace");
-    EXPECT_EQ(complete->trailers().front().value(), "retained");
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        if (failed) {
+            ASSERT_EQ(decoder.state(), ruvia::codec_state::active);
+            const auto retried = decoder.decode(ending);
+            ASSERT_TRUE(retried.holds<ruvia::http1_chunk_decode_complete>());
+            EXPECT_EQ(retried.consumed_bytes(), ending.size());
+        }
+        const auto fields = decoder.extract_trailers();
+        decoder.reset();
+        ASSERT_EQ(fields.size(), 2U);
+        EXPECT_EQ(fields[0].name(), "x-first");
+        EXPECT_EQ(fields[0].value(), "retained");
+        EXPECT_EQ(fields[1].name(), "x-fold");
+        EXPECT_EQ(fields[1].value(), "a-long-value  continued");
+        if (!failed) {
+            break;
+        }
+    }
 }
 
 TEST(Ruvia, proxy_parser_reclaims_large_scratch_after_its_views_expire) {
@@ -1271,7 +1165,7 @@ TEST(Ruvia, proxy_parser_reclaims_large_scratch_after_its_views_expire) {
             (void)parser.parse(bytes.last(1));
         },
         std::bad_alloc);
-    EXPECT_EQ(parser.state(), ruvia::decoder_state::failed);
+    EXPECT_EQ(parser.state(), ruvia::codec_state::failed);
     EXPECT_EQ(live_allocations.load(), empty);
 }
 
@@ -1294,7 +1188,7 @@ TEST(Ruvia, chunked_decoder_reclaims_oversized_trailer_storage) {
         EXPECT_EQ(complete->trailers().back().value(), "ok");
         if (reset) {
             decoder.reset();
-            EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
+            EXPECT_EQ(decoder.state(), ruvia::codec_state::active);
         } else {
             const auto replayed = decoder.decode("NEXT");
             ASSERT_TRUE(replayed.holds<ruvia::http1_chunk_decode_complete>());
@@ -1369,7 +1263,7 @@ TEST(Ruvia, http1_body_decoder_preserves_unreported_chunk_progress_on_trailer_al
                     (void)decoder.finish_input(wire, scratch, 1);
                 },
                 std::bad_alloc);
-            ASSERT_EQ(decoder.state(), ruvia::decoder_state::active);
+            ASSERT_EQ(decoder.state(), ruvia::codec_state::active);
         }
 
         const auto retried = decoder.decode(wire, scratch, 1);
@@ -1400,7 +1294,7 @@ TEST(Ruvia, http1_body_decoder_preserves_completed_body_if_codec_recreation_fail
         },
             std::bad_alloc);
         EXPECT_EQ(live_allocations.load(), baseline);
-        ASSERT_EQ(decoder.state(), ruvia::decoder_state::finished);
+        ASSERT_EQ(decoder.state(), ruvia::codec_state::finished);
         const auto replayed = decoder.decode("NEXT", {});
         EXPECT_TRUE(replayed.holds<ruvia::decode_complete>());
         EXPECT_EQ(replayed.consumed_bytes(), 0U);
@@ -1430,7 +1324,7 @@ TEST(Ruvia, http1_body_decoder_stays_failed_after_transfer_codec_allocation_erro
         (void)decoder.decode(wire, std::span(scratch).first(1));
     },
         std::bad_alloc);
-    ASSERT_EQ(decoder.state(), ruvia::decoder_state::failed);
+    ASSERT_EQ(decoder.state(), ruvia::codec_state::failed);
     decoder.discard_content();
     const auto replayed = decoder.finish_input(wire, scratch);
     const auto* failure = replayed.get_if<ruvia::http1_body_decode_failure>();
@@ -1442,7 +1336,7 @@ TEST(Ruvia, http1_body_decoder_stays_failed_after_transfer_codec_allocation_erro
     const auto decoded = decoder.finish_input(wire, scratch);
     const auto* output = decoded.get_if<ruvia::decode_output>();
     ASSERT_NE(output, nullptr);
-    EXPECT_EQ(output->bytes(), "ordinary body");
+    EXPECT_EQ(output->text(), "ordinary body");
     EXPECT_TRUE(decoder.decode(std::string_view(wire).substr(decoded.consumed_bytes()), scratch).holds<ruvia::decode_complete>());
 }
 
@@ -1455,7 +1349,7 @@ TEST(Ruvia, transfer_coding_scratch_storage_scales_with_stack_depth) {
         const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
         const ruvia::http_transfer_coding_stack_decoder decoder(std::span(codings).first(layers), ruvia::protocol_byte_limit::unlimited());
         const auto bytes_value = default_aligned_allocation_bytes;
-        EXPECT_EQ(decoder.state(), ruvia::decoder_state::active);
+        EXPECT_EQ(decoder.state(), ruvia::codec_state::active);
         return bytes_value;
     };
     const auto single = allocated(1);
@@ -1495,7 +1389,7 @@ TEST(Ruvia, identity_content_encoder_enters_failed_state_when_copying_output_thr
         (void)encoder.encode(input, options);
     },
         std::bad_alloc);
-    EXPECT_EQ(encoder.state(), ruvia::decoder_state::failed);
+    EXPECT_EQ(encoder.state(), ruvia::codec_state::failed);
     std::string output;
     EXPECT_THROW(encoder.finish(output), std::logic_error);
 
@@ -1503,7 +1397,7 @@ TEST(Ruvia, identity_content_encoder_enters_failed_state_when_copying_output_thr
     const auto encoded = encoder.encode(input, options);
     ASSERT_TRUE(encoded.has_value());
     EXPECT_EQ(*encoded, input);
-    EXPECT_EQ(encoder.state(), ruvia::decoder_state::finished);
+    EXPECT_EQ(encoder.state(), ruvia::codec_state::finished);
 }
 
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -1629,7 +1523,7 @@ TEST(Ruvia, http3_server_bind_control_streams_propagates_bad_alloc_on_peer_goawa
             }
             const auto byte_count = output.byte_size();
             ASSERT_EQ(client.commit_output(output.stream_id_, byte_count), ruvia::http3_transport_status::accepted);
-            ASSERT_EQ(server.read_stream(output.stream_id_, wire, output.fin_, timestamp++).status_, ruvia::http3_transport_status::accepted);
+            ASSERT_EQ(server.read_stream(output.stream_id_, wire, output.fin_ ? ruvia::http_stream_end::end_stream : ruvia::http_stream_end::keep_open, timestamp++).status_, ruvia::http3_transport_status::accepted);
             while (server.next_event().has_value()) {
             }
         }
@@ -1709,8 +1603,8 @@ TEST(Ruvia, http3_quic_connection_reset_stream_records_nomem_for_next_step) {
             }
             if (client.closed()) {
                 ++allocation_failures;
-                ruvia::http3_quic_datagram egress;
-                EXPECT_THROW((void)client.next_datagram(1350, 1'000'001'000ULL, egress), std::bad_alloc);
+                std::array<std::byte, 1350> egress{};
+                EXPECT_THROW((void)client.next_datagram(egress, 1'000'001'000ULL), std::bad_alloc);
                 continue;
             }
             break;
@@ -1720,4 +1614,225 @@ TEST(Ruvia, http3_quic_connection_reset_stream_records_nomem_for_next_step) {
     EXPECT_GT(allocation_failures, 0U);
     EXPECT_EQ(live_allocations.load(std::memory_order_relaxed), baseline_live);
 }
+
+TEST(Ruvia, http3_quic_connection_enforces_shared_native_memory_budget) {
+    const std::array<std::byte, 8> cid_a{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}, std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8}};
+    const std::array<std::byte, 8> cid_b{std::byte{9}, std::byte{10}, std::byte{11}, std::byte{12}, std::byte{13}, std::byte{14}, std::byte{15}, std::byte{16}};
+    const std::array<std::byte, 8> cid_orig{std::byte{21}, std::byte{22}, std::byte{23}, std::byte{24}, std::byte{25}, std::byte{26}, std::byte{27}, std::byte{28}};
+    const ruvia::http3_quic_path path{
+        .local_ = ruvia::ip_endpoint(ruvia::ip_address::ipv4({127, 0, 0, 1}), ruvia::port_number(12345)),
+        .remote_ = ruvia::ip_endpoint(ruvia::ip_address::ipv4({127, 0, 0, 1}), ruvia::port_number(443)),
+    };
+    const ruvia::http3_quic_path server_path{
+        .local_ = path.remote_,
+        .remote_ = path.local_,
+    };
+    ruvia::http3_quic_stateless_reset_token server_reset_token{};
+    server_reset_token.fill(std::byte{0x77});
+    auto server = ruvia::http3_quic_connection::server({
+        .configure_crypto_callbacks_ = install_stub_server_crypto,
+        .owner_callbacks_ = {.get_new_connection_id_ = stub_get_new_cid},
+        .source_connection_id_ = ruvia::quic_cid(cid_b),
+        .destination_connection_id_ = ruvia::quic_cid(cid_a),
+        .original_destination_connection_id_ = ruvia::quic_cid(cid_orig),
+        .stateless_reset_token_ = server_reset_token,
+        .initial_path_ = server_path,
+        .initial_timestamp_ = 1'000'000'000ULL,
+    });
+    std::array<std::byte, 512> params_storage{};
+    const auto params_size = server.encode_early_transport_parameters(params_storage);
+    ASSERT_TRUE(params_size.has_value());
+    const ruvia::byte_view early_params(params_storage.data(), *params_size);
+
+    auto baseline = ruvia::http3_quic_connection::client({
+        .configure_crypto_callbacks_ = install_stub_client_crypto,
+        .owner_callbacks_ = {.get_new_connection_id_ = stub_get_new_cid},
+        .source_connection_id_ = ruvia::quic_cid(cid_a),
+        .destination_connection_id_ = ruvia::quic_cid(cid_b),
+        .initial_path_ = path,
+        .initial_timestamp_ = 1'000'000'000ULL,
+    });
+    const auto live_before_http3 = baseline.live_native_memory_bytes();
+    EXPECT_GT(live_before_http3, 0U);
+    ASSERT_EQ(baseline.start_early_http3(early_params, {}), ruvia::http3_quic_status::accepted);
+    EXPECT_GT(baseline.live_native_memory_bytes(), live_before_http3);
+
+    EXPECT_THROW((void)ruvia::http3_quic_connection::client({
+                     .configure_crypto_callbacks_ = install_stub_client_crypto,
+                     .owner_callbacks_ = {.get_new_connection_id_ = stub_get_new_cid},
+                     .source_connection_id_ = ruvia::quic_cid(cid_a),
+                     .destination_connection_id_ = ruvia::quic_cid(cid_b),
+                     .initial_path_ = path,
+                     .initial_timestamp_ = 1'000'000'000ULL,
+                     .max_native_memory_bytes_ = 0,
+                 }),
+        std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http3_quic_connection::client({
+                     .configure_crypto_callbacks_ = install_stub_client_crypto,
+                     .owner_callbacks_ = {.get_new_connection_id_ = stub_get_new_cid},
+                     .source_connection_id_ = ruvia::quic_cid(cid_a),
+                     .destination_connection_id_ = ruvia::quic_cid(cid_b),
+                     .initial_path_ = path,
+                     .initial_timestamp_ = 1'000'000'000ULL,
+                     .max_native_memory_bytes_ = 64,
+                 }),
+        std::bad_alloc);
+}
 #endif
+
+#if defined(RUVIA_ENABLE_HTTP2)
+TEST(Ruvia, http_request_header_block_avoids_heap_allocation_within_inline_sbo) {
+    auto client = ruvia::http2_connection::client({});
+    auto server = ruvia::http2_connection::server({});
+    const auto relay_once = [](ruvia::http2_connection& from, ruvia::http2_connection& to) {
+        std::string out;
+        while (from.wants_write()) {
+            out.clear();
+            static_cast<void>(from.drain_output_batch(4096, out));
+            if (!out.empty()) {
+                EXPECT_EQ(to.feed(out), ruvia::http2_feed_status::accepted);
+            }
+        }
+    };
+    relay_once(client, server);
+    relay_once(server, client);
+    relay_once(client, server);
+
+    std::array<ruvia::http_header_view, 15> headers{
+        ruvia::http_header_view{"x-h01", "v"},
+        ruvia::http_header_view{"x-h02", "v"},
+        ruvia::http_header_view{"x-h03", "v"},
+        ruvia::http_header_view{"x-h04", "v"},
+        ruvia::http_header_view{"x-h05", "v"},
+        ruvia::http_header_view{"x-h06", "v"},
+        ruvia::http_header_view{"x-h07", "v"},
+        ruvia::http_header_view{"x-h08", "v"},
+        ruvia::http_header_view{"x-h09", "v"},
+        ruvia::http_header_view{"x-h10", "v"},
+        ruvia::http_header_view{"x-h11", "v"},
+        ruvia::http_header_view{"x-h12", "v"},
+        ruvia::http_header_view{"x-h13", "v"},
+        ruvia::http_header_view{"x-h14", "v"},
+        ruvia::http_header_view{"x-h15", "v"},
+    };
+    ASSERT_TRUE(client.submit_request_head({.authority_ = "example.test", .headers_ = headers}).has_value());
+    relay_once(client, server);
+    std::optional<ruvia::http_stream_request_head_event> head;
+    while (auto ev = server.next_event()) {
+        if (auto* req = ev->request_head()) {
+            head.emplace(std::move(*req));
+        }
+    }
+    ASSERT_TRUE(head.has_value());
+    {
+        // 15 custom headers + 1 synthesized Host == 16 inline slots (0 allocations).
+        allocation_scope scope(0);
+        const auto built = head->build_request();
+        EXPECT_EQ(built.headers().size(), std::size_t{16});
+    }
+}
+
+TEST(Ruvia, http2_shared_codec_memory_reconciles_reallocate_growth_and_budget_failures) {
+    const auto baseline_live = live_allocations.load(std::memory_order_relaxed);
+    struct tracked_memory final {
+        const ruvia::http_codec_memory* memory_{nullptr};
+        std::size_t storage_live_{0};
+        std::size_t peak_budget_{0};
+        static void* alloc(std::size_t bytes, std::size_t alignment, void* ctx) {
+            auto& self = *static_cast<tracked_memory*>(ctx);
+            if (self.memory_ != nullptr) {
+                self.peak_budget_ = (std::max)(self.peak_budget_, self.memory_->live_bytes());
+            }
+            void* ptr = ::operator new(bytes, std::align_val_t{alignment});
+            self.storage_live_ += bytes;
+            return ptr;
+        }
+        static void free(void* ptr, std::size_t bytes, std::size_t alignment, void* ctx) noexcept {
+            auto& self = *static_cast<tracked_memory*>(ctx);
+            self.storage_live_ -= bytes;
+            ::operator delete(ptr, bytes, std::align_val_t{alignment});
+        }
+    };
+
+    std::size_t handshake_peak_bytes = 0;
+    std::size_t peak_client_bytes = 0;
+    {
+        tracked_memory tracker;
+        ruvia::http_codec_memory memory((std::numeric_limits<std::size_t>::max)(), {&tracker, &tracked_memory::alloc, &tracked_memory::free});
+        tracker.memory_ = &memory;
+        {
+            auto client = ruvia::http2_connection::client({.max_concurrent_streams_ = 64, .memory_ = &memory});
+            auto server = ruvia::http2_connection::server({.max_concurrent_streams_ = 64});
+            std::string wire;
+            (void)client.drain_output_batch((std::numeric_limits<std::size_t>::max)(), wire);
+            ASSERT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
+            wire.clear();
+            (void)server.drain_output_batch((std::numeric_limits<std::size_t>::max)(), wire);
+            ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
+            EXPECT_EQ(memory.live_bytes(), client.live_native_memory_bytes());
+            handshake_peak_bytes = (std::max)(tracker.peak_budget_, memory.live_bytes());
+
+            const std::string big_value(4096, 'v');
+            const std::array fields{ruvia::http_header_view{"x-large", big_value}};
+            for (unsigned idx = 0; idx < 40; ++idx) {
+                const auto id = client.submit_request_head({.method_ = "POST", .scheme_ = "https", .authority_ = "example.test", .target_ = "/grow", .headers_ = fields, .content_ = ruvia::http_request_content_plan::streaming()});
+                ASSERT_TRUE(id.has_value());
+                EXPECT_EQ(memory.live_bytes(), client.live_native_memory_bytes());
+            }
+            peak_client_bytes = (std::max)(tracker.peak_budget_, memory.live_bytes());
+        }
+        EXPECT_EQ(memory.live_bytes(), 0U);
+        EXPECT_EQ(tracker.storage_live_, 0U);
+    }
+    ASSERT_GT(peak_client_bytes, handshake_peak_bytes);
+
+    const std::size_t tight_limit = handshake_peak_bytes + (peak_client_bytes - handshake_peak_bytes) / 2;
+    {
+        tracked_memory tracker;
+        ruvia::http_codec_memory memory(tight_limit, {&tracker, &tracked_memory::alloc, &tracked_memory::free});
+        tracker.memory_ = &memory;
+        bool threw_bad_alloc = false;
+        {
+            auto client = ruvia::http2_connection::client({.max_concurrent_streams_ = 64, .memory_ = &memory});
+            auto server = ruvia::http2_connection::server({.max_concurrent_streams_ = 64});
+            std::string wire;
+            (void)client.drain_output_batch((std::numeric_limits<std::size_t>::max)(), wire);
+            ASSERT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
+            wire.clear();
+            (void)server.drain_output_batch((std::numeric_limits<std::size_t>::max)(), wire);
+            ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
+
+            const std::string big_value(4096, 'v');
+            const std::array fields{ruvia::http_header_view{"x-large", big_value}};
+            try {
+                for (unsigned idx = 0; idx < 40; ++idx) {
+                    (void)client.submit_request_head({.method_ = "POST", .scheme_ = "https", .authority_ = "example.test", .target_ = "/grow", .headers_ = fields, .content_ = ruvia::http_request_content_plan::streaming()});
+                }
+            } catch (const std::bad_alloc&) {
+                threw_bad_alloc = true;
+            }
+            EXPECT_LE(memory.live_bytes(), tight_limit);
+            EXPECT_EQ(memory.live_bytes(), client.live_native_memory_bytes());
+        }
+        EXPECT_TRUE(threw_bad_alloc);
+        EXPECT_EQ(memory.live_bytes(), 0U);
+        EXPECT_EQ(tracker.storage_live_, 0U);
+    }
+    EXPECT_EQ(live_allocations.load(std::memory_order_relaxed), baseline_live);
+}
+#endif
+
+TEST(Ruvia, outbound_bytes_from_byte_view_moves_into_string_without_reallocating) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies allocate in noexcept moves";
+    }
+    std::vector<std::byte> source(512, std::byte{'b'});
+    ruvia::outbound_bytes payload(ruvia::byte_view{source});
+    const char* const stored = payload.text().data();
+    const auto taken = [&] {
+        const allocation_scope scope(0);
+        return std::move(payload).take_text();
+    }();
+    EXPECT_EQ(taken.data(), stored);
+    EXPECT_EQ(taken, std::string(512, 'b'));
+}

@@ -68,7 +68,7 @@ struct http3_field_metadata final {
 // Observers must not mutate, re-enter, move or destroy the connection until
 // read_stream() returns. The context is borrowed for the lifetime of the
 // connection. nullptr disables an observer with no extra work or allocation.
-using http3_frame_observer_type = void (*)(void*, const http3_frame_metadata&) noexcept;
-using http3_field_observer_type = void (*)(void*, const http3_field_metadata&) noexcept;
+using http3_frame_observer = void (*)(void*, const http3_frame_metadata&) noexcept;
+using http3_field_observer = void (*)(void*, const http3_field_metadata&) noexcept;
 
 }  // namespace ruvia

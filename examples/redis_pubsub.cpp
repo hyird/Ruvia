@@ -39,7 +39,7 @@ public:
 
 private:
     ruvia::task<ruvia::http_response> publish(ruvia::context& c) {
-        const auto body = co_await c.request().body_text();
+        const auto body = co_await c.read_body_text();
         // PUBLISH is an ordinary command on the pooled connections and reports
         // how many subscriber connections received the message.
         const auto receivers = co_await ruvia::redis(c).publish(channel_name, body);
@@ -89,7 +89,7 @@ int main() {
         auto& app = ruvia::app();
         app.load_dotenv();
         const example::environment env_value(&app.env());
-        ruvia::use_redis(app, example::redis_config(env_value))
+        app.install(ruvia::use_redis(example::redis_config(env_value)))
             .workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .listen({.address_ = "127.0.0.1", .http_ = 8096})
             .run();

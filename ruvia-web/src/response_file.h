@@ -19,6 +19,7 @@
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/http_error.h"
 #include "ruvia/http_response.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -164,7 +165,7 @@ inline constexpr int native_file_open_flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
 
 // The one open of a file by path; every response, index and read handle
 // starts here.
-[[nodiscard]] inline native_file_descriptor open_native_file(const http_native_path_char_type* path, std::error_code& ec) noexcept {
+[[nodiscard]] inline native_file_descriptor open_native_file(const http_native_path_char* path, std::error_code& ec) noexcept {
     native_file_descriptor input(::open(path, native_file_open_flags));
     ec = input ? std::error_code{} : last_native_file_error();
     return input;
@@ -199,7 +200,7 @@ inline constexpr int native_directory_open_flags = O_RDONLY | O_DIRECTORY | O_CL
 
 // A directory handle that later opens resolve entries against, so a request
 // walks only the path below it instead of the whole absolute path.
-[[nodiscard]] inline native_file_descriptor open_native_directory(const http_native_path_char_type* path, std::error_code& ec) noexcept {
+[[nodiscard]] inline native_file_descriptor open_native_directory(const http_native_path_char* path, std::error_code& ec) noexcept {
     native_file_descriptor directory(::open(path, native_directory_open_flags));
     ec = directory ? std::error_code{} : last_native_file_error();
     return directory;
@@ -231,7 +232,7 @@ struct native_directory_identity final {
     return native_directory_identity_of(status, ec);
 }
 
-[[nodiscard]] inline native_directory_identity native_directory_path_identity(const http_native_path_char_type* path, std::error_code& ec) noexcept {
+[[nodiscard]] inline native_directory_identity native_directory_path_identity(const http_native_path_char* path, std::error_code& ec) noexcept {
     struct stat status{};
     if (::stat(path, &status) != 0) {
         ec = last_native_file_error();
@@ -245,7 +246,7 @@ struct native_directory_identity final {
 // symlink, so a path that now resolves through one was swapped after it was
 // indexed and is refused. The handle is not validated here: the caller
 // snapshots it (index) or checks it against the indexed identity (response).
-[[nodiscard]] native_file_descriptor open_native_file_beneath(int directory, const http_native_path_char_type* relative, std::error_code& ec) noexcept;
+[[nodiscard]] native_file_descriptor open_native_file_beneath(int directory, const http_native_path_char* relative, std::error_code& ec) noexcept;
 
 // Reads exactly `size` bytes at `offset` without moving the descriptor's file
 // position, so a handle shared by several ranges needs no seek. A file that
@@ -397,7 +398,7 @@ inline constexpr DWORD native_file_open_flags = FILE_ATTRIBUTE_NORMAL | FILE_FLA
 
 // The one open of a file by path; every response, index and read handle
 // starts here.
-[[nodiscard]] inline native_file_descriptor open_native_file(const http_native_path_char_type* path, std::error_code& ec) noexcept {
+[[nodiscard]] inline native_file_descriptor open_native_file(const http_native_path_char* path, std::error_code& ec) noexcept {
     native_file_descriptor input(::CreateFileW(path, GENERIC_READ, native_file_share_mode, nullptr, OPEN_EXISTING, native_file_open_flags, nullptr));
     ec = input ? std::error_code{} : last_native_file_error();
     return input;
@@ -455,7 +456,7 @@ inline void close_response_file_descriptor(http_response_file_descriptor::native
 #endif
 
 // Opens `path` once and snapshots the handle it opened.
-[[nodiscard]] inline opened_response_file open_response_file(const http_native_path_char_type* path, std::error_code& ec) noexcept {
+[[nodiscard]] inline opened_response_file open_response_file(const http_native_path_char* path, std::error_code& ec) noexcept {
     auto input = open_native_file(path, ec);
     if (ec) {
         return {};
@@ -538,7 +539,7 @@ public:
     // The error a response whose head was not committed is answered with:
     // 503 file_read_unavailable when the read never completed, otherwise 500
     // file_read_failed. Neither names the file or the system error.
-    [[nodiscard]] std::exception_ptr response_error() const;
+    [[nodiscard]] http_error_view response_error() const noexcept;
 
     // The fault for the connection failure channel, or null for an expected
     // outcome: a file removed, replaced or changed since it was framed, a
@@ -655,7 +656,7 @@ private:
     struct read_state final {
         read_state();
 
-        http_native_path_string_type path_;
+        http_native_path_string path_;
         std::uint64_t size_{};
         http_response_file_identity identity_{http_response_file_identity::unchecked()};
         // A duplicate of the response's handle, or empty until the pool opens
@@ -683,7 +684,7 @@ private:
     response_file_io io_;
     read_state state_;
     std::optional<response_file_failure> failure_;
-    const http_native_path_char_type* current_path_{};
+    const http_native_path_char* current_path_{};
     std::uint64_t range_remaining_{};
     std::size_t next_segment_{};
     std::size_t segment_count_{};

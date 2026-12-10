@@ -73,7 +73,7 @@ class peer_reset_routes final {
         co_await wait_for_peer_close(c);
         // The client expected 100 Continue and sent no body: the lazy read
         // writes the interim response first.
-        (void)co_await c.request().body_text();
+        (void)co_await c.read_body_text();
         handlers_finished.fetch_add(1);
         co_return c.text("read");
     }
@@ -106,7 +106,7 @@ class peer_reset_routes final {
     }
 };
 
-ruvia::task<ruvia::http_response> count_error(ruvia::context& c, ruvia::http_error_info error) {
+ruvia::task<ruvia::http_response> count_error(ruvia::context& c, ruvia::http_error_view error) {
     error_handler_calls.fetch_add(1);
     co_return c.text("error", {.status_ = error.status()});
 }
@@ -141,7 +141,7 @@ TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connectio
 
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 1}).server({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}).listen({.address_ = "127.0.0.1", .http_ = endpoint.port()}).on_error(&count_error).on_start([] {
+    app.workers({.worker_count_ = 1}).server({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}).set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}}).on_error(&count_error).on_start([] {
         started.release();
     });
     ruvia::test::app_run runner(app);

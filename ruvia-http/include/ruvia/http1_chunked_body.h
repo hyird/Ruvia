@@ -4,11 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <span>
 #include <string_view>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include <tl/expected.hpp>
 
@@ -63,15 +61,15 @@ public:
     // The received trailer section, empty when there was none. The fields
     // borrow the decoder that produced this result (see
     // http1_chunked_body_decoder).
-    [[nodiscard]] constexpr std::span<const http_header> trailers() const noexcept {
+    [[nodiscard]] constexpr const http_field_block& trailers() const noexcept {
         return trailers_;
     }
 
 private:
     friend class http1_chunked_body_decoder;
-    explicit constexpr http1_chunk_decode_complete(std::span<const http_header> trailers) noexcept :
+    explicit constexpr http1_chunk_decode_complete(const http_field_block& trailers RUVIA_LIFETIMEBOUND) noexcept :
         trailers_(trailers) {}
-    std::span<const http_header> trailers_;
+    const http_field_block& trailers_;
 };
 
 using http1_chunk_decode_failure = decode_failure<http1_chunk_decode_error>;
@@ -127,8 +125,8 @@ struct http1_chunked_body_decoder_options final {
 // The complete alternative publishes the remaining fields in received order,
 // names lowercase and values without surrounding OWS. The decoder owns them:
 // storage is allocated only for a section that keeps a field, and the view
-// stays valid until the next decode() or reset() call, or until the decoder is
-// moved from, assigned to or destroyed.
+// stays valid until extract_trailers(), the next decode() or reset() call, or
+// until the decoder is moved from, assigned to or destroyed.
 // If storing trailers throws, retry decode() with the same input.
 // A finished or failed decoder consumes no further input: decode() repeats
 // the terminal result (a finished one without its trailers) until reset().
@@ -147,11 +145,11 @@ public:
     template <detail::http_temporary_owning_char_string input_type>
     http1_chunk_decode_result decode(input_type&&, std::size_t = 0) & = delete;
 
-    [[nodiscard]] decoder_state state() const noexcept;
+    [[nodiscard]] codec_state state() const noexcept;
     // Extracts owned trailers after decode() reported http1_chunk_decode_complete,
     // without copying them before the next decode() or reset() retires them.
-    [[nodiscard]] std::vector<http_header> take_trailers() & noexcept;
-    std::vector<http_header> take_trailers() && = delete;
+    [[nodiscard]] http_field_block extract_trailers() & noexcept;
+    http_field_block extract_trailers() && = delete;
     // Starts a new body with the constructed configuration, keeping only
     // small trailer storage.
     void reset() noexcept;
@@ -186,7 +184,7 @@ private:
     // max_http_header_bytes.
     std::size_t framing_overhead_bytes_{0};
     http1_trailer_message trailer_message_;
-    std::vector<http_header> trailers_;
+    http_field_block trailers_;
 };
 
 [[nodiscard]] inline http_protocol_error make_http_protocol_error(http1_chunk_decode_error error) noexcept {

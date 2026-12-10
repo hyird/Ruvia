@@ -24,9 +24,11 @@
 #include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/http_tunnel.h"
 #include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
+#include "ruvia/websocket.h"
 namespace lifecycle_test {
 
 using namespace std::chrono_literals;
@@ -98,14 +100,13 @@ public:
         auto& state_value = state();
         state_value.stuck_entered_ = true;
         const auto result = co_await ruvia::sleep_for(context.worker(), 1h, context.stop_token());
-        state_value.stuck_cancelled_ = result == ruvia::sleep_status::stop_requested;
+        state_value.stuck_cancelled_ = result == ruvia::sleep_status::cancelled;
         co_return context.text(std::string_view("stuck-done"));
     }
 
     // Lives until the peer ends the session.
-    ruvia::task<void> held_socket(ruvia::context& context) {
+    ruvia::task<void> held_socket(ruvia::upgraded_context&, ruvia::websocket& websocket_value) {
         state().upgrade_handler_ran_ = true;
-        auto& websocket_value = context.websocket();
         try {
             while (co_await websocket_value.read()) {
             }
@@ -114,8 +115,7 @@ public:
     }
 
     // Reads until the session ends.
-    ruvia::task<void> open_socket(ruvia::context& context) {
-        auto& websocket_value = context.websocket();
+    ruvia::task<void> open_socket(ruvia::upgraded_context&, ruvia::websocket& websocket_value) {
         state().socket_open_ = true;
         try {
             while (co_await websocket_value.read()) {
@@ -125,8 +125,7 @@ public:
     }
 
     // Echoes until the peer ends its send direction.
-    ruvia::task<void> echo_tunnel(ruvia::context& context) {
-        auto& tunnel_value = context.tunnel();
+    ruvia::task<void> echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel_value) {
         state().tunnel_open_ = true;
         while (auto bytes = co_await tunnel_value.read()) {
             co_await tunnel_value.write(*bytes);
@@ -204,7 +203,7 @@ TEST(Ruvia, app_multi_worker_restarts_after_idle_connections_and_pending_accepts
     const auto endpoint = reservation.endpoint();
     for (unsigned cycle = 0; cycle < 3; ++cycle) {
         app.workers({.worker_count_ = 2}).server({.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 64});
-        app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+        app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
         app_run run(app);
         EXPECT_TRUE(state().started_.try_acquire_for(3s));
         EXPECT_EQ(app.worker_refs().size(), std::size_t{2});
@@ -261,7 +260,7 @@ TEST(Ruvia, app_unsigned_max_timeouts_preserve_response_delivery) {
     const auto endpoint = reservation.endpoint();
     const auto huge = std::chrono::duration<std::uint64_t, std::milli>{(std::numeric_limits<std::uint64_t>::max)()};
     app.workers({.worker_count_ = 1}).server({.idle_timeout_ = huge, .connection_scan_interval_ = huge, .request_header_timeout_ = huge, .request_body_timeout_ = huge, .header_completion_timeout_ = huge, .body_completion_timeout_ = huge, .write_timeout_ = huge});
-    app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
     app_run run(app);
     ASSERT_TRUE(state().started_.try_acquire_for(3s));
     asio::ip::tcp::socket client(io);
@@ -292,7 +291,7 @@ TEST(Ruvia, app_stop_closes_every_connection_at_once) {
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms});
-    app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
     const auto stop_hooks = state_value.stop_hooks_.load();
 
     app_run run(app);
@@ -350,7 +349,7 @@ TEST(Ruvia, app_stop_closes_an_upgrade_still_in_its_route_chain) {
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms});
-    app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
 
     app_run run(app);
     EXPECT_TRUE(state_value.started_.try_acquire_for(3s));
@@ -383,7 +382,7 @@ TEST(Ruvia, app_stop_closes_websockets_without_close_handshake) {
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms});
-    app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
 
     app_run run(app);
     EXPECT_TRUE(state_value.started_.try_acquire_for(3s));
@@ -419,7 +418,7 @@ TEST(Ruvia, app_stop_closes_tunnels_at_once) {
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms});
-    app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
 
     app_run run(app);
     EXPECT_TRUE(state_value.started_.try_acquire_for(3s));
@@ -465,7 +464,7 @@ TEST(Ruvia, app_connection_cap_evicts_the_oldest_idle_connection) {
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 2});
-    app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
 
     app_run run(app);
     EXPECT_TRUE(state_value.started_.try_acquire_for(3s));
@@ -527,7 +526,7 @@ TEST(Ruvia, app_connection_timeouts_honor_coarse_scan_clock) {
     const auto endpoint = reservation.endpoint();
     constexpr auto header_timeout = 200ms;
     app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 300ms, .request_header_timeout_ = header_timeout});
-    app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
 
     app_run run(app);
     EXPECT_TRUE(state().started_.try_acquire_for(3s));
@@ -576,8 +575,8 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     app.workers({.worker_count_ = 1});
-    app.listen({.address_ = "127.0.0.1", .http_ = endpoint.port()});
-    ruvia::use_redis(app, {.port_ = silent_redis.local_endpoint().port(), .password_ = "secret", .pool_size_per_worker_ = 1, .connect_timeout_ = std::nullopt});
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
+    app.install(ruvia::use_redis({.port_ = silent_redis.local_endpoint().port(), .password_ = "secret", .pool_size_per_worker_ = 1, .connect_timeout_ = std::nullopt}));
 
     std::optional<app_run> run(std::in_place, app);
     silent_redis.non_blocking(true);
@@ -599,7 +598,7 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     run->join();
     EXPECT_TRUE(run->failure() == nullptr);
     run.reset();
-    ruvia::use_redis(app, nullptr);
+    app.install(ruvia::use_redis(nullptr));
 }
 #endif
 

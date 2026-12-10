@@ -294,7 +294,7 @@ std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_ut
     if (value.size() < 20 || (value[10] != 'T' && value[10] != 't' && value[10] != ' ') || value[13] != ':' || value[16] != ':') {
         return std::nullopt;
     }
-    const auto date = detail::try_parse_civil_date(value.substr(0, detail::civil_date_wire_size));
+    const auto date = try_parse_civil_date(value.substr(0, civil_date_wire_size));
     int hour = 0;
     int minute = 0;
     int second = 0;
@@ -364,8 +364,8 @@ std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<std:
     const auto ss = std::chrono::duration_cast<std::chrono::seconds>(time_of_day - hh - mm);
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(time_of_day - hh - mm - ss);
 
-    detail::write_civil_date(output.first<detail::civil_date_wire_size>(), ymd);
-    auto* out = output.data() + detail::civil_date_wire_size;
+    detail::write_civil_date(output.first<civil_date_wire_size>(), ymd);
+    auto* out = output.data() + civil_date_wire_size;
     const auto put_digits = [&out](unsigned number, std::size_t width) noexcept {
         detail::write_padded_decimal(std::span(out, width), number);
         out += width;

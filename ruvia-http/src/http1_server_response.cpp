@@ -287,7 +287,7 @@ namespace {
 // rather than replaced, so its own options survive.
 void add_http1_connection_option(http_response& response, std::string_view option, bool field_present) {
     if (field_present) {
-        response.header(detail::http_connection_field_name, option, http_response_header_options{.mode_ = http_response_header_mode::append});
+        response.header(detail::http_connection_field_name, option, http_response_header_mode::append);
     } else {
         response.header(detail::http_connection_field_name, option);
     }
@@ -672,7 +672,7 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_c
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto body = plan_http_response_body(http_known_method::connect, response.status());
-    const auto connection = version == http_protocol_version::http10 ? plan_http1_request_connection(http_protocol_version::http10, true, false) : http1_request_connection_plan::http11_close();
+    const auto connection = version == http_protocol_version::http10 ? plan_http1_request_connection(http_protocol_version::http10, {.close_ = true}) : http1_request_connection_plan::http11_close();
     return plan_http1_response_stream_head(body, connection, http1_message_framing::close_delimited());
 }
 

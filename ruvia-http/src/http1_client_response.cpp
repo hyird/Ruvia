@@ -169,7 +169,7 @@ void http1_client_response_parser::reset(http1_client_exchange_state exchange_st
     // The exchange state is move-constructible only; both steps are noexcept.
     std::destroy_at(&exchange_state_);
     std::construct_at(&exchange_state_, std::move(exchange_state));
-    state_ = decoder_state::active;
+    state_ = codec_state::active;
     request_content_phase_ = initial_request_content_phase(exchange_state_);
     interim_faulty_framing_ = false;
     header_scan_offset_ = 0;
@@ -178,11 +178,11 @@ void http1_client_response_parser::reset(http1_client_exchange_state exchange_st
 }
 
 http1_client_response_parse_result http1_client_response_parser::parse(std::string_view buffer) & {
-    if (state_ != decoder_state::active) {
+    if (state_ != codec_state::active) {
         throw std::logic_error("HTTP/1 client response parser is already terminal");
     }
     const auto fail = [this](http1_client_response_parse_error error) noexcept {
-        state_ = decoder_state::failed;
+        state_ = codec_state::failed;
         return http1_client_response_parse_result(0, http1_client_response_parse_failure(error));
     };
 
@@ -262,7 +262,7 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
         auto& headers = detail::http_client_response_head_access::headers(head);
         headers.reserve(parsed_headers.size());
         for (const auto& header_value : parsed_headers) {
-            headers.push_back(detail::http_received_header_access::make(header_value.name(), header_value.value()));
+            headers.append(header_value.name(), header_value.value());
         }
     }
 
@@ -274,19 +274,19 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
         request_content_phase_ = receive_continue(request_content_phase_);
     }
     if (parsed_value.status_code_ == http_status::switching_protocols || parsed_value.status_code_.is_final()) {
-        state_ = decoder_state::finished;
+        state_ = codec_state::finished;
     }
     return result_value;
 }
 
 void http1_client_response_parser::release_request_content() noexcept {
-    if (state_ == decoder_state::active && request_content_phase_ == detail::http1_client_request_content_phase::awaiting_continue) {
+    if (state_ == codec_state::active && request_content_phase_ == detail::http1_client_request_content_phase::awaiting_continue) {
         request_content_phase_ = detail::http1_client_request_content_phase::content_released_awaiting_continue;
     }
 }
 
 http1_client_request_content_completion_status http1_client_response_parser::complete_request_content() noexcept {
-    if (state_ != decoder_state::active) {
+    if (state_ != codec_state::active) {
         return http1_client_request_content_completion_status::exchange_terminal;
     }
     switch (request_content_phase_) {

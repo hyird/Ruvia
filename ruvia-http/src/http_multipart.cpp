@@ -663,22 +663,30 @@ http_protocol_error make_http_protocol_error(multipart_parse_error error) noexce
     return http_protocol_error(http_status::bad_request, static_text{"multipart_invalid_body"}, "invalid multipart body");
 }
 
-multipart_parser::multipart_parser(multipart_parse_options options) noexcept :
+multipart_parser::multipart_parser(multipart_parse_options options) :
     boundary_(std::move(options.boundary_)),
     input_(std::in_place_type<http_io_buffer>),
     max_parts_(options.max_parts_),
     max_metadata_bytes_(options.max_metadata_bytes_),
     remaining_parts_(options.max_parts_),
-    remaining_metadata_bytes_(options.max_metadata_bytes_) {}
+    remaining_metadata_bytes_(options.max_metadata_bytes_) {
+    if (max_parts_ == 0 || max_metadata_bytes_ == 0) {
+        throw std::invalid_argument("multipart parser budgets must be positive");
+    }
+}
 
-multipart_parser::multipart_parser(std::string_view complete_body, multipart_parse_options options, complete_input_tag_type) noexcept :
+multipart_parser::multipart_parser(std::string_view complete_body, multipart_parse_options options, complete_input_tag_type) :
     boundary_(std::move(options.boundary_)),
     input_(complete_body),
     max_parts_(options.max_parts_),
     max_metadata_bytes_(options.max_metadata_bytes_),
     remaining_parts_(options.max_parts_),
     remaining_metadata_bytes_(options.max_metadata_bytes_),
-    input_eof_(true) {}
+    input_eof_(true) {
+    if (max_parts_ == 0 || max_metadata_bytes_ == 0) {
+        throw std::invalid_argument("multipart parser budgets must be positive");
+    }
+}
 
 multipart_body_parse_result parse_multipart_body(std::string_view body, multipart_parse_options options) {
     multipart_parser parser(body, std::move(options), multipart_parser::complete_input_tag_type{});
@@ -732,7 +740,7 @@ void multipart_parser::compact_pending() {
 
 void multipart_parser::feed(std::string_view chunk) {
     auto* owned = std::get_if<http_io_buffer>(&input_);
-    if (owned == nullptr || input_eof_ || state() != decoder_state::active) {
+    if (owned == nullptr || input_eof_ || state() != codec_state::active) {
         throw std::logic_error("multipart parser cannot accept input in a terminal state");
     }
     owned->append(chunk);
@@ -742,11 +750,11 @@ void multipart_parser::finish_input() noexcept {
     input_eof_ = true;
 }
 
-decoder_state multipart_parser::state() const noexcept {
+codec_state multipart_parser::state() const noexcept {
     if (const auto* progress = std::get_if<progress_state_type>(&state_)) {
-        return *progress == progress_state_type::done ? decoder_state::finished : decoder_state::active;
+        return *progress == progress_state_type::done ? codec_state::finished : codec_state::active;
     }
-    return decoder_state::failed;
+    return codec_state::failed;
 }
 
 void multipart_parser::release_body_buffers() noexcept {

@@ -16,6 +16,8 @@
 #include <utility>
 #include <variant>
 
+#include <tl/expected.hpp>
+
 #include "backend_config.h"
 #include "ruvia/app.h"
 #include "ruvia/event_loop.h"
@@ -26,13 +28,29 @@
 #include "ruvia/middleware.h"
 namespace ruvia::examples::http_client_advanced_example {
 
+template <typename t_type>
+[[nodiscard]] t_type unwrap_client(tl::expected<t_type, ruvia::http_client_failure> result) {
+    if (!result) {
+        const auto& err = result.error();
+        throw ruvia::http_client_error(err.code(), err.message(), err.status(), err.connection_info(), err.request_written(), err.redirect_hops());
+    }
+    return std::move(*result);
+}
+
+inline void check_client(tl::expected<void, ruvia::http_client_failure> result) {
+    if (!result) {
+        const auto& err = result.error();
+        throw ruvia::http_client_error(err.code(), err.message(), err.status(), err.connection_info(), err.request_written(), err.redirect_hops());
+    }
+}
+
 ruvia::task<void> follow_redirect(const ruvia::http_client_ref& origin) {
     std::string target("/features/redirect");
     for (unsigned hop = 0; hop != 4; ++hop) {
         // Disable the fluent client's automatic redirects to inspect each hop.
-        auto response = co_await origin.get(target).redirects(0).send();
+        auto response = unwrap_client(co_await origin.get(target).redirects(0).send());
         if (!ruvia::is_http_redirect_status(response.status())) {
-            const auto bytes_value = co_await response.collect_body();
+            const auto bytes_value = unwrap_client(co_await response.bytes());
             auto fields = std::move(response).take_headers();
             std::cout << "redirected bytes=" << bytes_value.size() << " fields=" << fields.size() << '\n';
             co_return;
@@ -51,7 +69,7 @@ ruvia::task<void> follow_redirect(const ruvia::http_client_ref& origin) {
         target = std::move(*destination).take_target();
         // Drain the old response before reusing its HTTP/1 connection. Abandoning
         // a partially consumed HTTP/1 response closes that connection instead.
-        while (co_await response.body().read()) {
+        while (unwrap_client(co_await response.body().read())) {
         }
     }
     throw std::runtime_error("redirect hop limit exceeded");
@@ -74,13 +92,13 @@ ruvia::task<ruvia::http_client_response_bytes> exercise(ruvia::event_loop loop, 
             // HTTP/2 carries the same body and trailers in DATA and HEADERS.
             // A 100-continue expectation lets a peer reject the head first.
             std::cout << "upload\n";
-            auto exchange_value = co_await bounded.post("/features/upload").headers(headers).upload({.expectation_ = ruvia::http_client_request_expectation::continue_, .max_chunk_bytes_ = 1024});
-            co_await exchange_value.body().write("hello ");
-            co_await exchange_value.body().write("world!");
+            auto exchange_value = unwrap_client(co_await bounded.post("/features/upload").append_headers(headers).upload({.expectation_ = ruvia::http_client_request_expectation::continue_, .max_chunk_bytes_ = 1024}));
+            check_client(co_await exchange_value.body().write("hello "));
+            check_client(co_await exchange_value.body().write("world!"));
             const std::array<ruvia::http_header_view, 1> trailers{{{"X-Upload-Complete", "yes"}}};
-            co_await exchange_value.body().finish(trailers);
-            auto response = co_await exchange_value.response();
-            while (const auto text = co_await response.body().read_text()) {
+            check_client(co_await exchange_value.body().finish(trailers));
+            auto response = unwrap_client(co_await exchange_value.response());
+            while (const auto text = unwrap_client(co_await response.body().read_text())) {
                 // Each view expires at the next body operation. Do not retain
                 // it or assume an entire UTF-8 character is in one chunk.
                 std::cout << *text;
@@ -88,17 +106,17 @@ ruvia::task<ruvia::http_client_response_bytes> exercise(ruvia::event_loop loop, 
         }
         {
             std::cout << "informational response and push\n";
-            auto response = co_await bounded.get("/features/info").send();
+            auto response = unwrap_client(co_await bounded.get("/features/info").send());
             std::cout << "interim heads=" << response.informational_responses().size() << '\n';
             if (response.protocol_version() == ruvia::http_protocol_version::http2) {
-                response.reprioritize({.urgency_ = 1, .incremental_ = true});
+                check_client(response.reprioritize({.urgency_ = 1, .incremental_ = true}));
             }
-            while (co_await response.body().read()) {
+            while (unwrap_client(co_await response.body().read())) {
             }
             while (auto push = origin.next_push()) {
                 std::cout << "push=" << push->request().target_ << '\n';
-                auto pushed = co_await push->response();
-                auto content = co_await pushed.collect_body(4096);
+                auto pushed = unwrap_client(co_await push->response());
+                auto content = unwrap_client(co_await pushed.bytes(4096));
                 std::cout << "pushed bytes=" << content.bytes().size() << '\n';
             }
             while (auto advertisement = origin.next_advertisement()) {
@@ -107,16 +125,16 @@ ruvia::task<ruvia::http_client_response_bytes> exercise(ruvia::event_loop loop, 
         }
         co_await follow_redirect(origin);
         {
-            auto response = co_await bounded.get("/features/safe").send();
-            while (co_await response.body().read()) {
+            auto response = unwrap_client(co_await bounded.get("/features/safe").send());
+            while (unwrap_client(co_await response.body().read())) {
             }
         }
         {
-            auto response = co_await bounded.get("/features/download").send();
-            // read(), read_text(), collect_body(), and pipe_to() consume ONE linear body
-            // reader. collect_body() collects only its unread remainder, with both
+            auto response = unwrap_client(co_await bounded.get("/features/download").send());
+            // read(), read_text(), bytes(), json(), and pipe_to() consume ONE linear body
+            // reader. bytes() collects only its unread remainder, with both
             // a per-call limit and a total retained-result budget.
-            retained.emplace(co_await response.collect_body(4096));
+            retained.emplace(unwrap_client(co_await response.bytes(4096)));
             if (response.trailer("X-Example-Complete") != "yes") {
                 throw std::runtime_error("missing response trailer");
             }

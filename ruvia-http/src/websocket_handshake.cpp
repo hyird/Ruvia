@@ -436,7 +436,7 @@ namespace {
     if (key.size() != 24) {
         return std::nullopt;
     }
-    const auto decoded = base64_decode(key, nonce, base64_charset::standard, base64_padding::required);
+    const auto decoded = base64_decode(key, nonce, base64_decode_charset::standard, base64_decode_padding::required);
     if (!decoded || *decoded != nonce.size()) {
         return std::nullopt;
     }

@@ -7,6 +7,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -143,7 +144,7 @@ private:
         ruvia::stop_source stop;
         stop.request_stop();
         const auto result_value = co_await ruvia::sleep_for(c.worker(), std::chrono::hours(1), stop.token());
-        if (result_value != ruvia::sleep_status::stop_requested) {
+        if (result_value != ruvia::sleep_status::cancelled) {
             throw std::logic_error("explicit cancellation did not stop the operation");
         }
         co_return response;
@@ -603,8 +604,8 @@ private:
 // Refuses every request it guards, so a 403 shows the guarded route matched.
 class route_shapes_deny final {
 public:
-    ruvia::task<void> invoke(ruvia::context&, ruvia::next&) {
-        throw ruvia::http_error({.status_ = ruvia::http_status::forbidden});
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) {
+        co_await c.respond_error(ruvia::http_status::forbidden);
         co_return;
     }
 };
@@ -870,7 +871,7 @@ TEST(Ruvia, route_shapes_error_responses_survive_an_unfinished_unmatched_chain) 
     // The 404 runs the unmatched chain, which never finalizes; it must still
     // yield a response rather than an exception escaping the server, and that
     // error response is not renegotiated into a 406 for the refused coding.
-    const auto response = app.dispatch(ruvia::test_request::get("/missing").header("Accept-Encoding", "*;q=0"));
+    const auto response = app.dispatch(ruvia::test_request::get("/missing").set_header("Accept-Encoding", "*;q=0"));
     EXPECT_EQ(response.status(), ruvia::http_status::internal_server_error);
 }
 
@@ -1398,4 +1399,67 @@ TEST(Ruvia, http_server_adopt_accounts_prefix_against_worker_inbound_budget) {
     EXPECT_TRUE(ruvia::test::read_to_end(third_peer).starts_with("HTTP/1.1 200"));
 
     runtime.loop_.submit(server.shutdown()).take_value().take_value();
+}
+
+TEST(Ruvia, cross_host_listener_append_replace_and_clear_share_validation_semantics) {
+    using namespace proxy_listener_test;
+    const auto verify_host_listeners = [](auto& host, ruvia::listener_dispatch dispatch_mode) {
+        const auto make_cfg = [dispatch_mode](std::uint16_t port) {
+            return ruvia::listen_config{
+                .address_ = "127.0.0.1",
+                .http_ = port,
+                .dispatch_ = dispatch_mode,
+            };
+        };
+        host.listen(nullptr);
+        host.listen(make_cfg(18081));
+        // Appending the same endpoint immediately throws without losing existing staged listeners.
+        EXPECT_THROW(host.listen(make_cfg(18081)), std::invalid_argument);
+        host.listen(make_cfg(18082));
+        EXPECT_THROW(host.listen(make_cfg(18081)), std::invalid_argument);
+        EXPECT_THROW(host.listen(make_cfg(18082)), std::invalid_argument);
+
+        // Empty set_listeners is rejected atomically and preserves prior staged listeners.
+        EXPECT_THROW(host.set_listeners(std::initializer_list<ruvia::listen_config>{}), std::invalid_argument);
+        EXPECT_THROW(host.listen(make_cfg(18081)), std::invalid_argument);
+        EXPECT_THROW(host.listen(make_cfg(18082)), std::invalid_argument);
+
+        // Duplicate inside set_listeners is rejected atomically and preserves prior staged listeners.
+        EXPECT_THROW(host.set_listeners({make_cfg(18083), make_cfg(18083)}), std::invalid_argument);
+        EXPECT_THROW(host.listen(make_cfg(18081)), std::invalid_argument);
+        EXPECT_THROW(host.listen(make_cfg(18082)), std::invalid_argument);
+
+        // set_listeners atomically replaces the staged set with {18083, 18084}.
+        host.set_listeners({make_cfg(18083), make_cfg(18084)});
+        EXPECT_THROW(host.listen(make_cfg(18083)), std::invalid_argument);
+        EXPECT_THROW(host.listen(make_cfg(18084)), std::invalid_argument);
+        // Previously staged 18081 is no longer present, so appending it now succeeds.
+        host.listen(make_cfg(18081));
+        EXPECT_THROW(host.listen(make_cfg(18081)), std::invalid_argument);
+
+        // listen(nullptr) clears all unstarted listeners.
+        host.listen(nullptr);
+        host.listen(make_cfg(18081));
+        host.listen(make_cfg(18083));
+        host.listen(nullptr);
+    };
+
+    verify_host_listeners(ruvia::app(), ruvia::listener_dispatch::routes);
+
+    runtime runtime;
+    ruvia::http_server server(runtime.loop_, {.request_stream_ = &identify});
+    const auto check_server = [&]() -> ruvia::task<void> {
+        verify_host_listeners(server, ruvia::listener_dispatch::request_stream);
+        co_await server.start();
+        co_await server.shutdown();
+    };
+    runtime.loop_.submit(check_server()).take_value().take_value();
+
+    const std::array<ruvia::event_loop, 1> group_loops{runtime.loop_};
+    ruvia::http_server_group group(group_loops, [](const ruvia::worker_ref&) {
+        return ruvia::http_server_callbacks{.request_stream_ = &identify};
+    });
+    verify_host_listeners(group, ruvia::listener_dispatch::request_stream);
+    runtime.loop_.submit(group.start(runtime.loop_.worker())).take_value().take_value();
+    runtime.loop_.submit(group.shutdown(runtime.loop_.worker())).take_value().take_value();
 }

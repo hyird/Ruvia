@@ -28,7 +28,7 @@ inline constexpr std::array<ruvia::jwt_claim_view, 1> default_claims{{
 
 ruvia::jwt_sign_options sign_options() {
     ruvia::jwt_sign_options options;
-    options.secret_ = example::signing_key();
+    options.key_ = ruvia::jwt_signing_key::hs256(example::signing_key());
     options.issuer_ = "ruvia-example";
     options.audience_ = "ruvia-api";
     options.expires_in_ = std::chrono::minutes(30);
@@ -39,7 +39,7 @@ ruvia::jwt_sign_options sign_options() {
 ruvia::jwt_verify_options verify_options(std::string_view token) {
     ruvia::jwt_verify_options options;
     options.token_ = token;
-    options.secret_ = example::signing_key();
+    options.key_ = ruvia::jwt_verifier::hs256(example::signing_key());
     options.issuer_ = "ruvia-example";
     options.audience_ = "ruvia-api";
     options.leeway_ = std::chrono::seconds(30);
@@ -60,7 +60,7 @@ public:
         const auto token = authorization.status_ == ruvia::unique_lookup_status::found ? ruvia::extract_bearer_token(authorization.value_) : std::nullopt;
         if (!token) {
             // RFC 9110 15.5.2: a 401 names the scheme that would succeed.
-            c.policy().header("WWW-Authenticate", "Bearer");
+            c.response_policy().header("WWW-Authenticate", "Bearer");
             c.respond(c.error({.status_ = ruvia::http_status::unauthorized, .code_ = "missing_token", .message_ = "missing bearer token"}));
             co_return;
         }
@@ -70,7 +70,7 @@ public:
         auto verified = ruvia::verify_jwt(verify_options(*token));
         if (!verified.has_value()) {
             // RFC 6750 3.1: a presented but unusable token is invalid_token.
-            c.policy().header("WWW-Authenticate", R"(Bearer error="invalid_token")");
+            c.response_policy().header("WWW-Authenticate", R"(Bearer error="invalid_token")");
             c.respond(c.error({.status_ = ruvia::http_status::unauthorized, .code_ = "invalid_token", .message_ = "invalid bearer token"}));
             co_return;
         }
@@ -78,9 +78,9 @@ public:
         // The payload and the value built from it stay owned by this coroutine
         // frame, which outlives the next() below -- that is what makes binding
         // by address safe and allocation-free.
-        const auto payload = std::move(verified).take_value();
+        const auto payload = std::move(*verified);
         const authenticated_user user_value{.subject_ = payload.subject()};
-        const auto binding = c.bind_request_state(user_value);
+        const auto binding = c.state().bind(user_value);
         co_await next_value();
     }
 };
@@ -99,13 +99,16 @@ private:
         auto options = sign_options();
         options.subject_ = c.request().query("sub").value_or("example-user");
         auto jwt = ruvia::sign_jwt(options);
-        co_return c.text(std::move(jwt));
+        if (!jwt.has_value()) {
+            co_return c.error({.status_ = ruvia::http_status::internal_server_error, .code_ = "token_issue_failed", .message_ = "could not issue bearer token"});
+        }
+        co_return c.text(std::move(*jwt));
     }
 
     // The middleware published the verified identity as request state; the
     // handler reads it back by type, with no out-of-band channel.
     ruvia::task<ruvia::http_response> me(ruvia::context& c) {
-        const auto& user_value = c.request_state<authenticated_user>();
+        const auto& user_value = c.state().get<authenticated_user>();
         std::string reply;
         reply.append("authenticated as ");
         reply.append(user_value.subject_);

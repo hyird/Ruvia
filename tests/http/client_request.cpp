@@ -23,7 +23,9 @@
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
+#if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
+#endif
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_header.h"
@@ -142,9 +144,11 @@ TEST(Ruvia, http1_client_request_preparation_emits_one_canonical_scatter_gather_
 TEST(Ruvia, http_client_serializes_extension_method_case_and_origin_target) {
     constexpr std::string_view target = "/Reports/Weekly?format=Full";
     const auto origin = http_origin_view::https({.host_ = "example.test"});
+#if defined(RUVIA_ENABLE_HTTP2)
     auto client = ruvia::http2_connection::client();
     auto server = ruvia::http2_connection::server();
     ruvia::test::output_relay relay;
+#endif
 
     for (const std::string_view method : {"Report-Status", "report-status"}) {
         SCOPED_TRACE(method);
@@ -161,6 +165,7 @@ TEST(Ruvia, http_client_serializes_extension_method_case_and_origin_target) {
         const auto expected_line = std::string(method) + " /Reports/Weekly?format=Full HTTP/1.1";
         EXPECT_EQ(wire.substr(0, wire.find("\r\n")), expected_line);
 
+#if defined(RUVIA_ENABLE_HTTP2)
         const auto submitted = client.submit_request_head(request);
         ASSERT_TRUE(submitted.has_value());
         const auto stream_id = *submitted;
@@ -173,6 +178,7 @@ TEST(Ruvia, http_client_serializes_extension_method_case_and_origin_target) {
         EXPECT_EQ(received.target(), target);
         const auto end = server.next_event();
         ASSERT_TRUE(end && end->message_end());
+#endif
     }
 }
 

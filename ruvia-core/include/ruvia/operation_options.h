@@ -27,11 +27,12 @@ class operation_timeout final {
 public:
     using clock_type = std::chrono::steady_clock;
 
-    // Implicit so `{.timeout_ = 5s}` stays writable. Rounds up to whole
-    // milliseconds and saturates, so a positive input is at least 1 ms.
-    template <std::integral rep_type, typename period_type>
+    // Implicit so `{.timeout_ = 5s}` stays writable. Preserves steady-clock
+    // ticks verbatim, rounding positive finer durations up and saturating, so a
+    // positive input is at least 1 tick.
+    template <duration_rep rep_type, typename period_type>
     operation_timeout(std::chrono::duration<rep_type, period_type> value) :
-        value_(require_positive(saturating_duration_cast<std::chrono::milliseconds>(value), value.count() > 0)) {}
+        value_(require_positive(saturating_duration_cast(value), value.count() > 0)) {}
 
     operation_timeout(timeout_duration value) :
         value_(require_positive(value.value(), value.value().count() > 0)) {}
@@ -39,12 +40,12 @@ public:
     explicit operation_timeout(clock_type::time_point deadline) noexcept :
         value_(deadline) {}
 
-    template <std::integral rep_type, typename period_type>
+    template <duration_rep rep_type, typename period_type>
     [[nodiscard]] static std::optional<operation_timeout> try_from_value(std::chrono::duration<rep_type, period_type> value) noexcept {
-        if (value.count() <= 0) {
+        if (!(value.count() > 0)) {
             return std::nullopt;
         }
-        return operation_timeout(relative_tag{}, saturating_duration_cast<std::chrono::milliseconds>(value));
+        return operation_timeout(relative_tag{}, saturating_duration_cast(value));
     }
 
     [[nodiscard]] static std::optional<operation_timeout> try_from_value(timeout_duration value) noexcept {
@@ -55,8 +56,8 @@ public:
     }
 
     // The relative limit; empty for an absolute deadline.
-    [[nodiscard]] std::optional<std::chrono::milliseconds> duration() const noexcept {
-        if (const auto* relative = std::get_if<std::chrono::milliseconds>(&value_)) {
+    [[nodiscard]] std::optional<clock_type::duration> duration() const noexcept {
+        if (const auto* relative = std::get_if<clock_type::duration>(&value_)) {
             return *relative;
         }
         return std::nullopt;
@@ -72,28 +73,28 @@ public:
 
     // Resolves the bound for an operation that starts at `start`.
     [[nodiscard]] clock_type::time_point deadline_from(clock_type::time_point start) const noexcept {
-        if (const auto* relative = std::get_if<std::chrono::milliseconds>(&value_)) {
+        if (const auto* relative = std::get_if<clock_type::duration>(&value_)) {
             return deadline_after(start, *relative);
         }
         return std::get<clock_type::time_point>(value_);
     }
 
-    friend bool operator==(const operation_timeout&, const operation_timeout&) noexcept = default;
+    [[nodiscard]] friend bool operator==(const operation_timeout&, const operation_timeout&) noexcept = default;
 
 private:
     struct relative_tag final {};
 
-    operation_timeout(relative_tag, std::chrono::milliseconds value) noexcept :
+    operation_timeout(relative_tag, clock_type::duration value) noexcept :
         value_(value) {}
 
-    [[nodiscard]] static std::chrono::milliseconds require_positive(std::chrono::milliseconds value, bool positive) {
+    [[nodiscard]] static clock_type::duration require_positive(clock_type::duration value, bool positive) {
         if (!positive) {
             throw std::invalid_argument("operation timeout must be greater than zero");
         }
         return value;
     }
 
-    std::variant<std::chrono::milliseconds, clock_type::time_point> value_;
+    std::variant<clock_type::duration, clock_type::time_point> value_;
 };
 
 // The single per-operation input of every cold wait and outbound operation.

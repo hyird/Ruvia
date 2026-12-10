@@ -3,7 +3,6 @@
 #include <coroutine>
 #include <cstddef>
 #include <exception>
-#include <memory>
 #include <variant>
 
 #include "ruvia/lifetimebound.h"
@@ -38,11 +37,11 @@ public:
     // created and keep even state/token access on the same explicit owner.
     void spawn(task<void> task) &;
     void spawn(task<void>) && = delete;
-    // Stop control is worker-affine. Construction creates the stop state so
-    // token() only observes it and never allocates or requests cancellation.
+    // Stop control is worker-affine. The stop state is lazily created if
+    // token() is observed.
     void request_stop() & noexcept;
     void request_stop() && = delete;
-    [[nodiscard]] stop_token token() const& noexcept;
+    [[nodiscard]] stop_token token() const&;
     stop_token token() const&& = delete;
     [[nodiscard]] bool stop_requested() const& noexcept;
     bool stop_requested() const&& = delete;
@@ -60,6 +59,7 @@ public:
     // alive until the started operation and all children have completed.
     class join_operation final {
     public:
+        ~join_operation();
         join_operation(const join_operation&) = delete;
         join_operation& operator=(const join_operation&) = delete;
         join_operation(join_operation&& other) noexcept;
@@ -78,6 +78,7 @@ public:
 
         task_scope* scope_;
         bool started_{false};
+        bool suspended_{false};
     };
 
     // Creation and starting the join both require the bound worker. The join
@@ -88,7 +89,6 @@ public:
     join_operation join() && = delete;
 
 private:
-    struct node_type;
     struct retiring_guard;
 
     struct task_scope_open_type final {};
@@ -99,7 +99,8 @@ private:
     struct task_scope_joined_type final {};
 
     static void child_complete(void* raw) noexcept;
-    void finish(std::unique_ptr<node_type> node) noexcept;
+    static void run_child_completion(worker_completion_node* raw) noexcept;
+    void finish(task<void> completed_task) noexcept;
     void resume_join_if_idle() noexcept;
 
     using lifecycle_type = std::variant<task_scope_open_type, task_scope_joining_type, task_scope_joined_type>;

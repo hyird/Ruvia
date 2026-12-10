@@ -13,6 +13,7 @@
 #include "connection_lifecycle.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
@@ -39,7 +40,7 @@ namespace {
 }
 
 [[nodiscard]] bool timeout_expired(const std::optional<timeout_duration>& timeout, std::int64_t inactive_ms) noexcept {
-    return timeout.has_value() && inactive_ms >= timeout->value().count();
+    return timeout.has_value() && inactive_ms >= ceil_milliseconds(timeout->value()).count();
 }
 
 }  // namespace
@@ -401,7 +402,7 @@ void connection_scanner::impl_type::schedule() {
     const auto timer_state = timer_state_;
     // A stopped timer queue arms nothing: scanning ends with the worker, as it
     // does for a scan timer that stop_timers() cancels.
-    (void)timer_.schedule(worker_, ::ruvia::deadline_after(options_.scan_interval_.value()), [timer_state](worker_timer_status outcome) {
+    (void)timer_.schedule(worker_, ::ruvia::deadline_after(options_.scan_interval_.value()), [timer_state](worker_timer_status outcome) noexcept {
         if (outcome == worker_timer_status::cancelled) {
             return;
         }
@@ -431,7 +432,11 @@ void connection_scanner::impl_type::schedule() {
         bool retired = false;
         {
             const round_end_guard round_end{*timer_state};
-            retired = scanner->scan_round();
+            try {
+                retired = scanner->scan_round();
+            } catch (...) {
+                report_unhandled_failure("connection scanner", std::current_exception());
+            }
         }
         // Past the round's end a retire() on another thread may free the
         // scanner; only one its own callback retired is still ours to free.

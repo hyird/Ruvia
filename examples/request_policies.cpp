@@ -30,7 +30,7 @@ public:
         // The binding borrows this local value until next() finishes. Neither
         // the label nor its request-backed string_view may escape the request.
         const request_label label{c.request().header("X-Demo-Name").value_or("guest")};
-        auto binding = c.bind_request_state(label);
+        auto binding = c.state().bind(label);
         co_await next_value();
     }
 };
@@ -50,12 +50,12 @@ private:
     ruvia::task<ruvia::http_response> small(ruvia::context& c) {
         // body_limit is checked before buffering. More than 16 bytes produces
         // 413; a route may tighten, but cannot enlarge, the server-wide limit.
-        const auto body = co_await c.request().body_text();
+        const auto body = co_await c.read_body_text();
         co_return c.text(body);
     }
 
     ruvia::task<ruvia::http_response> label(ruvia::context& c) {
-        const auto& value = c.request_state<request_label>();
+        const auto& value = c.state().get<request_label>();
         std::string text(value.name_);
         text.append(c.is_subrequest() ? " (subrequest)\n" : " (network request)\n");
         co_return c.text(std::move(text));
@@ -67,7 +67,7 @@ private:
         // Only buffered requests/responses are supported; streams, files, SSE,
         // and upgrades belong on their own network routes. Nesting is bounded.
         const std::array<ruvia::http_header_view, 1> headers{{
-            {"X-Demo-Name", c.request_state<request_label>().name_},
+            {"X-Demo-Name", c.state().get<request_label>().name_},
         }};
         auto response = co_await c.dispatch({
             .method_ = "GET",

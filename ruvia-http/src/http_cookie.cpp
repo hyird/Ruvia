@@ -94,9 +94,9 @@ inline constexpr std::size_t max_cookie_attribute_value_bytes = 1024;
 
 namespace ruvia {
 
-set_cookie_plan::set_cookie_plan(std::string_view name, std::string_view value, const cookie_options& options) :
-    name_(name),
-    value_(value),
+set_cookie_plan::set_cookie_plan(borrowed_text name, borrowed_text value, const cookie_options& options) :
+    name_(name.view()),
+    value_(value.view()),
     path_(options.path_),
     domain_(options.domain_),
     prefix_text_(options.prefix_ ? http_cookie_prefix_text(*options.prefix_) : std::string_view{}),
@@ -224,8 +224,13 @@ set_cookie_plan::set_cookie_plan(std::string_view name, std::string_view value, 
     }
 }
 
-char* write_cookie_request_pair(char* out, std::string_view name, std::string_view value) {
-    char* const separator = out + name.size();
+std::string_view write_cookie_request_pair(std::span<char> out, std::string_view name, std::string_view value) {
+    if (out.size() < 1 || name.size() > out.size() - 1 || value.size() > out.size() - 1 - name.size()) {
+        throw std::invalid_argument("cookie request pair buffer is too small");
+    }
+    char* const begin = out.data();
+    const std::size_t pair_size = cookie_request_pair_size(name, value);
+    char* const separator = begin + name.size();
     char* const value_out = separator + 1;
     const auto copy = [](char* destination, std::string_view source) noexcept {
         if (!source.empty() && source.data() != destination) {
@@ -235,16 +240,16 @@ char* write_cookie_request_pair(char* out, std::string_view name, std::string_vi
     const auto write_pair = [&](bool value_first) noexcept {
         if (value_first) {
             copy(value_out, value);
-            copy(out, name);
+            copy(begin, name);
         } else {
-            copy(out, name);
+            copy(begin, name);
             copy(value_out, value);
         }
         *separator = '=';
-        return value_out + value.size();
+        return std::string_view(begin, pair_size);
     };
 
-    const bool value_first = detail::http_text_overlaps(value, {out, name.size()});
+    const bool value_first = detail::http_text_overlaps(value, {begin, name.size()});
     if (!value_first || !detail::http_text_overlaps(name, {value_out, value.size()})) {
         return write_pair(value_first);
     }
@@ -264,8 +269,16 @@ char* write_cookie_request_pair(char* out, std::string_view name, std::string_vi
     return write_pair(save_name);
 }
 
-void set_cookie_plan::write(char* cursor_value) const noexcept {
-    (void)write_fields(cursor_value);
+std::string_view set_cookie_plan::write(std::span<char> output) const {
+    if (output.size() < size_) {
+        throw std::invalid_argument("Set-Cookie output buffer is too small");
+    }
+    const std::string_view target(output.data(), size_);
+    if (detail::http_text_overlaps(target, name_) || detail::http_text_overlaps(target, value_) || detail::http_text_overlaps(target, path_) || detail::http_text_overlaps(target, domain_)) {
+        throw std::invalid_argument("Set-Cookie output buffer overlaps borrowed input");
+    }
+    (void)write_fields(output.data());
+    return target;
 }
 
 set_cookie_plan::written_fields set_cookie_plan::write_fields(char* cursor_value) const noexcept {

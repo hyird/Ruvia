@@ -9,8 +9,8 @@
 #include <string>
 #include <string_view>
 
-#include "http_field_text.h"
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/utf8.h"
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
@@ -80,6 +80,14 @@ json_number_token scan_number(std::string_view text) noexcept {
     }
     token.length_ = index;
     return token;
+}
+
+[[nodiscard]] bool json_text_aliases_string(std::string_view text, const std::string& storage) noexcept {
+    if (text.empty()) {
+        return false;
+    }
+    const std::string_view owned(storage.data(), storage.size() + 1);
+    return address_within_range(text.data(), owned.data(), owned.size()) || address_within_range(owned.data(), text.data(), text.size());
 }
 
 }  // namespace
@@ -244,7 +252,7 @@ std::optional<json_string_token> parse_json_string_impl(std::string_view& input,
         if (c == '\\') {
             if (encoding == json_string_encoding::literal && decoded != nullptr) {
                 // The returned raw token and remaining cursor must still borrow input.
-                if (http_text_aliases_string(input, *decoded)) {
+                if (json_text_aliases_string(input, *decoded)) {
                     throw std::invalid_argument("escaped JSON input overlaps its decoding scratch");
                 }
                 decoded->clear();
@@ -362,19 +370,22 @@ std::optional<std::string_view> try_consume_json_literal_string(std::string_view
     return literal;
 }
 
-bool skip_json_array_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, void* context) noexcept {
-    return consume_json_array_elements(input, depth, [depth, consume_element, context](std::string_view& element) noexcept {
-        return (consume_element == nullptr || consume_element(context)) && skip_json_value_impl(element, depth + 1, consume_element, context);
+bool skip_json_array_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept {
+    return consume_json_array_elements(input, depth, [depth, consume_element, consume_token, context](std::string_view& element) noexcept {
+        return (consume_element == nullptr || consume_element(context)) && skip_json_value_impl(element, depth + 1, consume_element, consume_token, context);
     });
 }
 
-bool skip_json_object_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, void* context) noexcept {
-    return consume_json_object_members(input, depth, nullptr, [depth, consume_element, context](const json_string_token&, std::string_view& value) noexcept {
-        return skip_json_value_impl(value, depth + 1, consume_element, context);
+bool skip_json_object_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept {
+    return consume_json_object_members(input, depth, nullptr, [depth, consume_element, consume_token, context](const json_string_token&, std::string_view& value) noexcept {
+        if (consume_token != nullptr && !consume_token(context)) {
+            return false;
+        }
+        return skip_json_value_impl(value, depth + 1, consume_element, consume_token, context);
     });
 }
 
-bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, void* context) noexcept {
+bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept {
     if (depth > max_json_depth) {
         return false;
     }
@@ -382,14 +393,17 @@ bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*con
     if (input.empty()) {
         return false;
     }
+    if (consume_token != nullptr && !consume_token(context)) {
+        return false;
+    }
 
     switch (input.front()) {
         case '"':
             return parse_json_string_impl(input, nullptr, nullptr, nullptr).has_value();
         case '{':
-            return skip_json_object_impl(input, depth, consume_element, context);
+            return skip_json_object_impl(input, depth, consume_element, consume_token, context);
         case '[':
-            return skip_json_array_impl(input, depth, consume_element, context);
+            return skip_json_array_impl(input, depth, consume_element, consume_token, context);
         case 't':
             return consume_json_literal(input, "true");
         case 'f':
@@ -421,7 +435,7 @@ bool skip_json_number_token(std::string_view& input) noexcept {
 }
 
 bool skip_json_value(std::string_view& input, std::size_t depth) noexcept {
-    return detail::skip_json_value_impl(input, depth, nullptr, nullptr);
+    return detail::skip_json_value_impl(input, depth, nullptr, nullptr, nullptr);
 }
 
 }  // namespace ruvia

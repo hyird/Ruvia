@@ -76,7 +76,7 @@ http2_client_session::http2_client_session(http_client_connection& handler, clie
     state_signal_(worker_value),
     capacity_signal_(worker_value) {}
 
-task<http2_client_session_start_result> http2_client_session::start(http2_connection_options options, const operation_deadline& timeout) {
+task<http2_client_session_start_result> http2_client_session::start(http2_client_options options, const operation_deadline& timeout) {
     if (session_tasks_ != 0) {
         std::terminate();
     }
@@ -758,7 +758,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
             fail_http2_stream(*stream, std::current_exception(), true);
         }
     } else if (auto* chunk = event.data()) {
-        consume_http2_data(chunk->stream_id(), chunk->bytes(), std::move(*chunk).take_credit());
+        consume_http2_data(chunk->stream_id(), chunk->text(), std::move(*chunk).take_credit());
     } else if (const auto* tunnel_end = event.tunnel_end()) {
         if (auto* stream = find_http2_stream(tunnel_end->stream_id()); stream != nullptr && !stream->failed()) {
             auto& state_value = *stream->state_;
@@ -776,7 +776,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
     } else if (const auto* closed = event.stream_closed()) {
         if (auto* stream = find_http2_stream(closed->stream_id()); stream != nullptr && !stream->failed() && !stream->retryable_) {
             auto& state_value = *stream->state_;
-            const auto close_error = closed->error_as<http2_error_code>();
+            const auto close_error = closed->try_http2_error().value_or(http2_error_code::internal_error);
             if (stream->complete_) {
                 // A peer can stop the remaining upload after a complete response,
                 // including RST_STREAM(NO_ERROR); preserve that response.
@@ -1099,7 +1099,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
             arm_http2_write_timer(head_write_timer, stream);
             if (request.has_body() && !request.body().empty()) {
                 stream.request_body_pending_ = true;
-                (void)co_await send_http2_request_data(stream, request.body(), http2_end_stream::end_stream);
+                (void)co_await send_http2_request_data(stream, request.body(), http_stream_end::end_stream);
                 stream.request_body_pending_ = false;
             } else {
                 http2_.wake_writer();
@@ -1165,7 +1165,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
     throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/2 request retry exhausted");
 }
 
-task<bool> http_client_connection::send_http2_request_data(http2_stream& stream, std::string_view bytes, http2_end_stream end_stream, const http_client_output_queue* upload) {
+task<bool> http_client_connection::send_http2_request_data(http2_stream& stream, std::string_view bytes, http_stream_end end_stream, const http_client_output_queue* upload) {
     // Flow-control waits are part of the write, even when no socket write
     // exists yet or the response receive half has already ended.
     worker_timer_registration write_timer;
@@ -1199,7 +1199,7 @@ task<bool> http_client_connection::finish_http2_upload(const http_client_request
     arm_http2_write_timer(write_timer, stream);
     http2_client_data_status finished{};
     if (request.is_tunnel()) {
-        finished = co_await http2_.send_data(stream.stream_id_, {}, http2_end_stream::end_stream, 0, stopped, &stream.tunnel_end_submitted_);
+        finished = co_await http2_.send_data(stream.stream_id_, {}, http_stream_end::end_stream, 0, stopped, &stream.tunnel_end_submitted_);
     } else {
         finished = co_await http2_.finish_request(stream.stream_id_, request.upload()->trailers_, stopped);
     }
@@ -1221,7 +1221,7 @@ task<void> http_client_connection::stream_http2_upload(const http_client_request
     }, [&]() noexcept {
         return request.is_tunnel() || connection.release_request_content(stream.stream_id_) != http_request_content_release_status::closed;
     }, [&](std::string_view chunk) {
-        return send_http2_request_data(stream, chunk, http2_end_stream::keep_open, &upload);
+        return send_http2_request_data(stream, chunk, http_stream_end::keep_open, &upload);
     }, [&]() {
         return finish_http2_upload(request, stream, upload);
     });
@@ -1268,6 +1268,8 @@ void http_client_pool::accept_http2_push(http_client_connection& connection, con
         http_client_response response(*this);
         auto& state_value = *response.state_;
         state_value.buffered_limit_ = config_.max_response_bytes_;
+        state_value.max_decompression_ratio_ = config_.max_decompression_ratio_;
+        state_value.max_decompressed_response_bytes_ = config_.max_decompressed_response_bytes_;
         state_value.transport_ = http_client_response_transport::http2;
         state_value.request_method_ = classify_http_method(promise.request_.method_);
         state_value.connection_index_ = connection.index();
@@ -1283,7 +1285,7 @@ void http_client_pool::accept_http2_push(http_client_connection& connection, con
         request.target_ = promise.request_.target_;
         request.headers_.reserve(promise.request_.headers_.size());
         for (const auto& field : promise.request_.headers_) {
-            request.headers_.emplace_back(field.name(), field.value());
+            request.headers_.append(field.name(), field.value());
         }
         auto driver = std::make_unique<http2_push_driver>(*this, connection, http_client_response(response.state_), state_value);
         driver->stream_.timeout_ = &driver->timeout_;

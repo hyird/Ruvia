@@ -59,7 +59,7 @@ struct test_app::impl_type final {
     detail::controller_store controllers_;
     detail::compiled_route_plan_ptr_type route_plan_;
     std::optional<detail::route_table> routes_;
-    env env_;
+    env env_{env::from_process()};
     detail::worker_codecs codecs_;
     // The defaults a server starts from: no listener-specific policy applies.
     detail::http_server_options options_{};
@@ -131,7 +131,7 @@ struct test_app::impl_type final {
     }
 
     [[nodiscard]] static task<void> start_capabilities_on_worker(impl_type& self, detail::worker_capability_definitions definitions, detail::worker_capability_options capability_options) {
-        self.capabilities_.emplace(asio_context(self.event_loop_), self.worker_, definitions, std::move(capability_options));
+        self.capabilities_.emplace(self.event_loop_, definitions, std::move(capability_options));
         try {
             co_await self.capabilities_->start();
         } catch (...) {
@@ -201,6 +201,7 @@ struct test_app::impl_type final {
                 throw std::logic_error("test_app event loop is not accepting work");
             }
             std::move(started).take_value().take_value();
+            clients_.set_host_extensions(capabilities_->extension_slots());
             lifecycle_ = lifecycle_type::ready;
         } catch (...) {
             startup_failure_ = std::current_exception();
@@ -239,7 +240,7 @@ struct test_app::impl_type final {
         const auto& routes_value = *routes_;
         const auto resolution = routes_value.resolve(parsed_value);
         // A test request has no transport connection, hence connection id zero.
-        auto services = capabilities_->make_context_services(stop_token_).with_plain_transport(0, request.remote_address_, request.remote_port_);
+        auto services = capabilities_->make_context_services(stop_token_).with_plain_transport(0, request.remote_address_, request.remote_port_ ? request.remote_port_->value() : std::uint16_t{0});
         if (!clients_.empty()) {
             services.bind_router_capabilities(&clients_, nullptr);
         }
@@ -371,7 +372,7 @@ test_app& test_app::edit_capability_extensions(function_ref<void(std::vector<wor
     return *this;
 }
 
-test_app& test_app::bind_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & {
+test_app& test_app::bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & {
     impl_->require_configurable();
     impl_->clients_.bind_extension(kind_key, impl_->worker_, client_worker, alias, client);
     return *this;

@@ -109,7 +109,12 @@ void detail::route_table::build_middleware_instances() {
         }
     } catch (...) {
         for (std::size_t i = middleware_instances_.size(); i != 0; --i) {
-            plan.middleware_instances_[i - 1].destroy()(middleware_instances_[i - 1]);
+            const auto& descriptor = plan.middleware_instances_[i - 1];
+            if (auto* const restore = descriptor.restore()) {
+                restore(descriptor.args(), middleware_instances_[i - 1]);
+            } else {
+                descriptor.destroy()(middleware_instances_[i - 1]);
+            }
         }
         middleware_instances_.clear();
         throw;
@@ -753,14 +758,14 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             // co_await expression reserves its own slots for the call's
             // temporaries in the frame, so distinct inline sites would each
             // add a resident http_response-sized block.
-            std::optional<http_error_info> error;
+            std::optional<http_error_view> error;
             std::uint32_t allowed_methods = 0;
             std::span<const std::string_view> extension_methods;
             if (request.known_method() == http_known_method::unknown && !recognizes_method_token(request.method())) {
                 // RFC 9110 15.5.6/15.6.2: 405 says the method is known here but
                 // unsupported by this resource; a token no route registered is
                 // not known here at all, so it stays 501 whatever the path holds.
-                error = http_error_info({.status_ = ruvia::http_status::not_implemented, .message_ = "method not implemented"});
+                error = http_error_view{.status_ = ruvia::http_status::not_implemented, .message_ = "method not implemented"};
             } else if (request.known_method() == http_known_method::options && request.path() == "*") {
                 // RFC 9110 9.3.7: OPTIONS * asks about the server in general.
                 // Methods differ per resource, so a server-wide Allow would
@@ -785,7 +790,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                     allowed_methods = 0;
                     extension_methods = {};
                 } else {
-                    error = http_error_info({.status_ = ruvia::http_status::method_not_allowed, .message_ = "method not allowed"});
+                    error = http_error_view{.status_ = ruvia::http_status::method_not_allowed, .message_ = "method not allowed"};
                 }
             }
 
@@ -804,10 +809,11 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             }
 
             if (error) {
-                response = co_await respond_error(request, *error, services);
-                if (allowed_methods != 0 || !extension_methods.empty()) {
-                    response.allow_methods(allowed_methods, extension_methods);
+                auto outcome = co_await respond_error_outcome(request, *error, services);
+                if (!outcome.handler_failed_ && (allowed_methods != 0 || !extension_methods.empty())) {
+                    outcome.response_.allow_methods(allowed_methods, extension_methods);
                 }
+                response = std::move(outcome.response_);
                 co_return;
             }
 
@@ -871,22 +877,24 @@ task<http_response> detail::route_table::dispatch_bound_buffered(const resolved_
     co_return co_await finalize_failure(context_value, exception);
 }
 
-task<http_response> detail::route_table::respond_error(const http_request& request, http_error_info error, const context_services& services) const {
+task<detail::error_handler_outcome> detail::route_table::respond_error_outcome(const http_request& request, http_error_view error, const context_services& services) const {
     // A request stream request reaches neither the error handler nor the
     // unmatched middleware: its listener serves no application route.
     const bool request_stream = static_cast<bool>(services.request_stream());
     const auto error_handler = request_stream ? nullptr : error_handler_for(request.path());
     // Nothing to wrap and no handler: the original allocation-free path.
     if (error_handler == nullptr && (request_stream || plan_->unmatched_middleware_count_ == 0)) {
-        auto response = make_default_error_response(error);
-        co_return response;
+        co_return detail::error_handler_outcome{.response_ = make_default_error_response(error), .handler_failed_ = false};
     }
 
     detail::scoped_route_context scoped(request, services);
     auto& context_value = scoped.context_;
     detail::context_access::services(context_value).bind_routes(*this);
-    auto terminal = [error, error_handler](context& terminal_context) {
-        return invoke_error_handler(terminal_context, error, error_handler);
+    bool handler_failed = false;
+    auto terminal = [error, error_handler, &handler_failed](context& terminal_context) -> task<http_response> {
+        auto outcome = co_await invoke_error_handler_outcome(terminal_context, error, error_handler);
+        handler_failed = outcome.handler_failed_;
+        co_return std::move(outcome.response_);
     };
     // Drivers call this to answer a rejection or a recovery outcome, so it must
     // always produce a response: a failure escaping the wrapping middleware
@@ -895,11 +903,16 @@ task<http_response> detail::route_table::respond_error(const http_request& reque
     std::exception_ptr exception;
     try {
         auto response = co_await run_unmatched_chain(context_value, route_handler(terminal));
-        co_return response;
+        co_return detail::error_handler_outcome{.response_ = std::move(response), .handler_failed_ = handler_failed};
     } catch (...) {
         exception = std::current_exception();
     }
-    co_return co_await finalize_failure(context_value, exception);
+    co_return detail::error_handler_outcome{.response_ = co_await finalize_failure(context_value, exception), .handler_failed_ = true};
+}
+
+task<http_response> detail::route_table::respond_error(const http_request& request, http_error_view error, const context_services& services) const {
+    auto outcome = co_await respond_error_outcome(request, error, services);
+    co_return std::move(outcome.response_);
 }
 
 task<http_response> detail::route_table::respond_exception(const http_request& request, std::exception_ptr exception, const context_services& services) const {

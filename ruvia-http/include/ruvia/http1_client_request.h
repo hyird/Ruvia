@@ -286,7 +286,7 @@ public:
     // bodies return an empty view and still require a successful commit_finish().
     // The trailer budget covers the field section, excluding the last-chunk line.
     // Trailer names and values may borrow buffer. Failure leaves buffer unchanged.
-    [[nodiscard]] tl::expected<std::string_view, http1_request_content_write_error> plan_finish(std::span<char> buffer RUVIA_LIFETIMEBOUND, std::span<const http_header_view> trailers = {}) noexcept;
+    [[nodiscard]] tl::expected<std::string_view, http1_request_content_write_error> plan_finish(std::span<char> buffer RUVIA_LIFETIMEBOUND, argument_list<http_header_view> trailers = {}) noexcept;
     void commit_finish();
     [[nodiscard]] bool finished() const noexcept {
         return finished_;

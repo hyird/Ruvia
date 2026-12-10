@@ -99,7 +99,7 @@ public:
         alpn_(owned_alpn(config)),
         tls_config_(config.tls_),
         tls_context_(asio::ssl::context::tls_client),
-        transport_(asio_context(loop), tls_context_, worker, {host_, config.port_.value(), tls_config_.mode_ == client_tls_mode::disabled ? nullptr : &tls_config_, config.tcp_, alpn_}, counters_),
+        transport_(asio_context(loop), tls_context_, worker, {host_, config.port_, tls_config_.mode_ == client_tls_mode::disabled ? nullptr : &tls_config_, config.tcp_, alpn_}, counters_),
         cancellation_(make_worker_cancellation_target(*this, worker)),
         worker_(worker),
         connect_timeout_(config.connect_timeout_),
@@ -121,7 +121,8 @@ public:
                 throw_transport_error({.status_ = client_transport_status::aborted, .abort_ = transport_.abort_reason()});
             }
             configure_client_tls_context(*tls_context_.native_handle(), prepared);
-            tls_config_ = std::move(prepared);
+            tls_config_.trust_store_ = std::move(prepared.trust_store_);
+            tls_config_.certificate_ = std::move(prepared.certificate_);
         }
         const auto result = co_await transport_.connect(timeout);
         if (!result.ok()) {
@@ -178,44 +179,45 @@ public:
     tcp_client_state(event_loop loop, const tcp_client_config& config) :
         loop_(client_lifecycle<tcp_client_state>::require_loop(std::move(loop))),
         worker_(loop_.worker()),
-        backend_(loop_, worker_, config),
-        lifecycle_(*this, loop_, worker_) {}
+        backend_(loop_, worker_, config) {}
 
-    void bind_stop() {
-        lifecycle_.bind_stop();
+    void init_lifecycle() {
+        lifecycle_.emplace(*this, loop_);
     }
     [[nodiscard]] task<void> connect(operation_options options) {
-        return lifecycle_.connect(std::move(options));
+        return lifecycle_->connect(std::move(options));
     }
     [[nodiscard]] std::string_view alpn() {
-        lifecycle_.require_ready();
+        lifecycle_->require_ready();
         return backend_.transport_.alpn();
     }
     [[nodiscard]] ip_endpoint local_endpoint() {
-        lifecycle_.require_ready();
+        lifecycle_->require_ready();
         return to_ip_endpoint(backend_.transport_.local_endpoint());
     }
     [[nodiscard]] ip_endpoint peer_endpoint() {
-        lifecycle_.require_ready();
+        lifecycle_->require_ready();
         return to_ip_endpoint(backend_.transport_.peer_endpoint());
     }
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options options) {
-        lifecycle_.require_ready();
-        return lifecycle_.operation_scope().attach(read_owned(shared_from_this(), std::move(options)));
+        lifecycle_->require_ready();
+        return lifecycle_->operation_scope().attach(read_owned(shared_from_this(), std::move(options)));
     }
     [[nodiscard]] task<void> write(std::string bytes, operation_options options) {
-        lifecycle_.require_ready();
-        return lifecycle_.operation_scope().attach(write_owned(shared_from_this(), std::move(bytes), std::move(options)));
+        lifecycle_->require_ready();
+        return lifecycle_->operation_scope().attach(write_owned(shared_from_this(), std::move(bytes), std::move(options)));
     }
     [[nodiscard]] task<void> finish(operation_options options) {
-        lifecycle_.require_ready();
-        return lifecycle_.operation_scope().attach(finish_owned(shared_from_this(), std::move(options)));
+        lifecycle_->require_ready();
+        return lifecycle_->operation_scope().attach(finish_owned(shared_from_this(), std::move(options)));
     }
-    void request_close() noexcept {
-        lifecycle_.request_close();
+    void request_stop() noexcept {
+        if (lifecycle_) {
+            lifecycle_->request_stop();
+        }
     }
     [[nodiscard]] task<void> shutdown() {
-        return lifecycle_.shutdown();
+        return lifecycle_->shutdown();
     }
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
@@ -231,10 +233,10 @@ private:
         return backend_;
     }
     [[nodiscard]] static task<std::optional<std::span<const std::byte>>> read_owned(std::shared_ptr<tcp_client_state> state, operation_options options) {
-        state->lifecycle_.require_ready();
+        state->lifecycle_->require_ready();
         // Lane admission errors are caller errors, not transport failures.
         auto& backend = state->backend_;
-        auto lease = claim_operation_lane(backend.read_active_, "TCP client read already in progress");
+        auto lease = acquire_operation_lane(backend.read_active_, "TCP client read already in progress");
         operation_deadline timeout(override_operation_options({.timeout_ = backend.read_timeout_}, options).timeout_);
         try {
             worker_cancellation_registration cancellation(backend.cancellation_, backend.read_id_);
@@ -256,14 +258,14 @@ private:
             }
             co_return as_bytes(std::string_view(backend.buffer_.data(), result.bytes_));
         } catch (...) {
-            state->request_close();
+            state->request_stop();
             throw;
         }
     }
     [[nodiscard]] static task<void> write_owned(std::shared_ptr<tcp_client_state> state, std::string bytes, operation_options options) {
-        state->lifecycle_.require_ready();
+        state->lifecycle_->require_ready();
         auto& backend = state->backend_;
-        auto lease = claim_operation_lane(backend.write_active_, "TCP client write already in progress");
+        auto lease = acquire_operation_lane(backend.write_active_, "TCP client write already in progress");
         if (backend.send_ended_) {
             throw std::logic_error("TCP client send direction has ended");
         }
@@ -276,14 +278,14 @@ private:
                 throw_transport_error(result);
             }
         } catch (...) {
-            state->request_close();
+            state->request_stop();
             throw;
         }
     }
     [[nodiscard]] static task<void> finish_owned(std::shared_ptr<tcp_client_state> state, operation_options options) {
-        state->lifecycle_.require_ready();
+        state->lifecycle_->require_ready();
         auto& backend = state->backend_;
-        auto lease = claim_operation_lane(backend.write_active_, "TCP client write already in progress");
+        auto lease = acquire_operation_lane(backend.write_active_, "TCP client write already in progress");
         if (backend.send_ended_) {
             co_return;
         }
@@ -291,13 +293,13 @@ private:
         try {
             worker_cancellation_registration cancellation(backend.cancellation_, backend.write_id_);
             cancellation.arm(options.stop_token_);
-            const auto result = co_await backend.transport_.shutdown_send(timeout);
+            const auto result = co_await backend.transport_.finish_send(timeout);
             if (!result.ok()) {
                 throw_transport_error(result);
             }
             backend.send_ended_ = true;
         } catch (...) {
-            state->request_close();
+            state->request_stop();
             throw;
         }
     }
@@ -305,7 +307,7 @@ private:
     event_loop loop_;
     worker_ref worker_;
     tcp_client_backend backend_;
-    client_lifecycle<tcp_client_state> lifecycle_;
+    std::optional<client_lifecycle<tcp_client_state>> lifecycle_;
 };
 
 }  // namespace ruvia::detail
@@ -314,11 +316,11 @@ namespace ruvia {
 
 tcp_client::tcp_client(event_loop loop, const tcp_client_config& config) :
     state_(std::make_shared<detail::tcp_client_state>(std::move(loop), config)) {
-    state_->bind_stop();
+    state_->init_lifecycle();
 }
 
 tcp_client::~tcp_client() {
-    state_->request_close();
+    state_->request_stop();
 }
 
 task<void> tcp_client::connect(operation_options operation) & {
@@ -346,10 +348,10 @@ task<std::optional<std::string_view>> tcp_client::read_text(operation_options op
 }
 
 task<void> tcp_client::write(outbound_bytes bytes, operation_options operation) & {
-    return state_->write(std::move(bytes).take_string(), std::move(operation));
+    return state_->write(std::move(bytes).take_text(), std::move(operation));
 }
 
-task<void> tcp_client::write(std::span<const byte_view> chunks, operation_options operation) & {
+task<void> tcp_client::write(argument_list<byte_view> chunks, operation_options operation) & {
     std::size_t total = 0;
     for (const auto chunk : chunks) {
         if ((std::numeric_limits<std::size_t>::max)() - total < chunk.size()) {
@@ -374,7 +376,7 @@ task<void> tcp_client::finish(operation_options operation) & {
 }
 
 void tcp_client::request_stop() & noexcept {
-    state_->request_close();
+    state_->request_stop();
 }
 
 task<void> tcp_client::shutdown() & {

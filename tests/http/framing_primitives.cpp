@@ -18,8 +18,10 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/fixed_string.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_server_response.h"
+#include "ruvia/http_connect_udp.h"
 #include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_header.h"
@@ -84,6 +86,54 @@ struct field_predicate_result final {
     }
     bool operator!() const = delete;
     friend bool operator&&(bool, field_predicate_result) = delete;
+};
+
+struct outbound_unrelated_take_string final {
+    [[nodiscard]] std::string take_string() &&;
+};
+
+struct outbound_unrelated_take_bytes final {
+    [[nodiscard]] std::vector<std::byte> take_bytes() &&;
+};
+
+struct outbound_view_take_string final {
+    std::string value_;
+
+    operator std::string_view() const& noexcept {
+        return value_;
+    }
+    operator std::string_view() const&& = delete;
+
+    [[nodiscard]] std::string take_string() && noexcept {
+        return std::move(value_);
+    }
+};
+
+struct outbound_throwing_string_source final {
+    operator std::string_view() const& noexcept {
+        return "body";
+    }
+
+    [[nodiscard]] std::string_view take_text() && noexcept {
+        return "body";
+    }
+
+    [[nodiscard]] std::string take_string() && {
+        throw std::runtime_error("body extraction failed");
+    }
+};
+
+struct outbound_view_take_bytes final {
+    std::vector<std::byte> value_;
+
+    operator ruvia::byte_view() const& noexcept {
+        return value_;
+    }
+    operator ruvia::byte_view() const&& = delete;
+
+    [[nodiscard]] std::vector<std::byte> take_bytes() && noexcept {
+        return std::move(value_);
+    }
 };
 
 }  // namespace
@@ -219,17 +269,19 @@ TEST(RuviaHttpPrimitives, websocket_frame_codec_and_accept_key) {
 
     std::size_t pending_consume = 0;
     const auto parsed = ruvia::websocket_try_read_frame(wire, pending_consume, ruvia::protocol_byte_limit::limited(1024), {.permessage_deflate_ = false, .masking_ = ruvia::websocket_frame_masking::masked});
-    ASSERT_NE(parsed.frame(), nullptr);
-    EXPECT_EQ(parsed.frame()->kind(), ruvia::websocket_frame_kind::text);
-    EXPECT_TRUE(parsed.frame()->final());
-    EXPECT_FALSE(parsed.frame()->compressed());
-    EXPECT_EQ(parsed.frame()->payload(), payload_text);
+    const auto* parsed_frame = parsed.get_if<ruvia::websocket_frame_view>();
+    ASSERT_NE(parsed_frame, nullptr);
+    EXPECT_EQ(parsed_frame->kind(), ruvia::websocket_frame_kind::text);
+    EXPECT_TRUE(parsed_frame->final());
+    EXPECT_FALSE(parsed_frame->compressed());
+    EXPECT_EQ(parsed_frame->text(), payload_text);
+    EXPECT_EQ(parsed.consumed_bytes(), wire.size());
     ruvia::consume_websocket_read_frame(wire, pending_consume);
     EXPECT_TRUE(wire.empty());
 
     const auto close_ok = ruvia::encode_websocket_close_payload(ruvia::websocket_close_code{1000}, "normal");
-    ASSERT_NE(close_ok.encoded(), nullptr);
-    EXPECT_FALSE(ruvia::websocket_close_payload_failure(close_ok.encoded()->bytes()).has_value());
+    ASSERT_TRUE(close_ok.has_value());
+    EXPECT_FALSE(ruvia::websocket_close_payload_failure(close_ok->bytes()).has_value());
 }
 
 TEST(RuviaHttpPrimitives, content_length_combined_members_preserve_uint64_boundaries) {
@@ -257,7 +309,7 @@ TEST(RuviaHttpPrimitives, http1_chunk_sse_and_trailer_primitives) {
         const auto step = decoder.decode(cursor);
         cursor.remove_prefix(step.consumed_bytes());
         if (const auto* chunk = step.get_if<ruvia::decode_output>()) {
-            body.append(chunk->bytes());
+            body.append(chunk->text());
         } else if (step.holds<ruvia::http1_chunk_decode_complete>()) {
             done = true;
         } else {
@@ -265,7 +317,7 @@ TEST(RuviaHttpPrimitives, http1_chunk_sse_and_trailer_primitives) {
         }
     }
     EXPECT_EQ(body, "hello world");
-    auto taken = decoder.take_trailers();
+    auto taken = decoder.extract_trailers();
     ASSERT_EQ(taken.size(), std::size_t{1});
     EXPECT_EQ(taken[0].name(), "x-checksum");
     EXPECT_EQ(taken[0].value(), "abc123");
@@ -299,12 +351,17 @@ TEST(RuviaHttpPrimitives, structured_fields_decimals_bytes_unescape_and_visitors
     std::vector<std::pair<std::string, std::int64_t>> params;
     ASSERT_TRUE(parser.item(item));
     ASSERT_TRUE(parser.parameters([&](std::string_view k, const ruvia::http_structured_item& v) {
-        params.emplace_back(std::string(k), v.integer_);
+        EXPECT_TRUE(v.integer().has_value());
+        if (!v.integer().has_value()) {
+            return false;
+        }
+        params.emplace_back(std::string(k), *v.integer());
         return true;
     }));
-    EXPECT_EQ(item.kind_, ruvia::http_structured_item::kind_type::decimal);
-    EXPECT_EQ(item.decimal_.milli_value_, -12345);
-    EXPECT_DOUBLE_EQ(item.decimal_.to_double(), -12.345);
+    EXPECT_EQ(item.kind(), ruvia::http_structured_item::kind_type::decimal);
+    ASSERT_TRUE(item.decimal().has_value());
+    EXPECT_EQ(item.decimal()->milli_value_, -12345);
+    EXPECT_DOUBLE_EQ(item.decimal()->to_double(), -12.345);
     ASSERT_EQ(params.size(), std::size_t{1});
     EXPECT_EQ(params[0].first, "scale");
     EXPECT_EQ(params[0].second, 3);
@@ -312,14 +369,14 @@ TEST(RuviaHttpPrimitives, structured_fields_decimals_bytes_unescape_and_visitors
     ASSERT_TRUE(parser.consume(','));
     parser.ows();
     ASSERT_TRUE(parser.member(item));
-    EXPECT_EQ(item.kind_, ruvia::http_structured_item::kind_type::byte_sequence);
+    EXPECT_EQ(item.kind(), ruvia::http_structured_item::kind_type::byte_sequence);
     EXPECT_EQ(ruvia::as_chars(item.bytes()), "abc");
 
     ASSERT_TRUE(parser.consume(','));
     parser.ows();
     ASSERT_TRUE(parser.member(item));
-    EXPECT_EQ(item.kind_, ruvia::http_structured_item::kind_type::string);
-    EXPECT_TRUE(item.has_escapes_);
+    EXPECT_EQ(item.kind(), ruvia::http_structured_item::kind_type::string);
+    EXPECT_TRUE(item.has_escapes());
     EXPECT_EQ(item.unescaped_string(), "hello\\world\"!");
     std::string scratch;
     EXPECT_EQ(item.unescape(scratch), "hello\\world\"!");
@@ -330,15 +387,15 @@ TEST(RuviaHttpPrimitives, structured_fields_decimals_bytes_unescape_and_visitors
     bool list_param_true = false;
     ASSERT_TRUE(parser.inner_list(
         [&](const ruvia::http_structured_item& elem) {
-        if (elem.kind_ == ruvia::http_structured_item::kind_type::string) {
+        if (elem.kind() == ruvia::http_structured_item::kind_type::string) {
             inner_kinds.emplace_back(elem.unescaped_string());
-        } else if (elem.kind_ == ruvia::http_structured_item::kind_type::integer) {
-            inner_kinds.push_back(std::to_string(elem.integer_));
+        } else if (elem.kind() == ruvia::http_structured_item::kind_type::integer) {
+            inner_kinds.push_back(std::to_string(*elem.integer()));
         }
         return true;
     },
         [&](std::string_view k, const ruvia::http_structured_item& v) {
-        if (k == "listp" && v.kind_ == ruvia::http_structured_item::kind_type::boolean && v.boolean_) {
+        if (k == "listp" && v.boolean() == std::optional<bool>(true)) {
             list_param_true = true;
         }
         return true;
@@ -391,8 +448,14 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_integer_decimal_and_date_bou
         ruvia::http_structured_parser parser{ruvia::http_structured_text_input{wire}};
         ruvia::http_structured_item item;
         ASSERT_TRUE(parser.item(item));
-        EXPECT_EQ(item.kind_, type);
-        EXPECT_EQ(type == kind::decimal ? item.decimal_.milli_value_ : item.integer_, value);
+        EXPECT_EQ(item.kind(), type);
+        if (type == kind::decimal) {
+            EXPECT_EQ(item.decimal()->milli_value_, value);
+        } else if (type == kind::date) {
+            EXPECT_EQ(item.date(), value);
+        } else {
+            EXPECT_EQ(item.integer(), value);
+        }
         EXPECT_TRUE(parser.empty());
     }
 }
@@ -405,16 +468,19 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_dates_in_inner_lists_and_par
     std::vector<std::pair<kind, std::int64_t>> elements;
     std::vector<parameter> item_parameters;
     std::vector<parameter> list_parameters;
+    const auto numeric_value = [](const ruvia::http_structured_item& item) -> std::int64_t {
+        return item.kind() == kind::date ? *item.date() : *item.integer();
+    };
     ASSERT_TRUE(parser.inner_list(
         [&](const ruvia::http_structured_item& element, auto& list) {
-        elements.emplace_back(element.kind_, element.integer_);
+        elements.emplace_back(element.kind(), numeric_value(element));
         return list.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
             EXPECT_EQ(elements.size(), 2u);
-            item_parameters.emplace_back(key, value.kind_, value.integer_);
+            item_parameters.emplace_back(key, value.kind(), numeric_value(value));
         });
     },
         [&](std::string_view key, const ruvia::http_structured_item& value) {
-        list_parameters.emplace_back(key, value.kind_, value.integer_);
+        list_parameters.emplace_back(key, value.kind(), numeric_value(value));
     }));
     EXPECT_EQ(elements, (std::vector<std::pair<kind, std::int64_t>>{
                             {kind::date, 0},
@@ -445,11 +511,11 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_date_and_decimal_parameter_s
     std::vector<parameter> list_params;
     const auto collect = [](auto& params) {
         return [&params](std::string_view key, const ruvia::http_structured_item& value) {
-            params.emplace_back(key, value.kind_, value.kind_ == kind::decimal ? value.decimal_.milli_value_ : value.integer_);
+            params.emplace_back(key, value.kind(), value.kind() == kind::decimal ? value.decimal()->milli_value_ : *value.date());
         };
     };
     const auto visit_date = [&](const ruvia::http_structured_item& element, auto& list) {
-        dates.emplace_back(element.kind_, element.integer_);
+        dates.emplace_back(element.kind(), *element.date());
         return list.parameters(collect(item_params.emplace_back()));
     };
     ASSERT_TRUE(parser.inner_list(visit_date, collect(list_params)));
@@ -470,13 +536,13 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_date_and_decimal_parameter_s
     parser.ows();
     ruvia::http_structured_item item;
     ASSERT_TRUE(parser.member(item));
-    EXPECT_EQ(item.kind_, kind::date);
-    EXPECT_EQ(item.integer_, 1659578234);
+    EXPECT_EQ(item.kind(), kind::date);
+    EXPECT_EQ(item.date(), 1659578234);
     ASSERT_TRUE(parser.consume(','));
     parser.ows();
     ASSERT_TRUE(parser.member(item));
-    EXPECT_EQ(item.kind_, kind::date);
-    EXPECT_EQ(item.integer_, -3);
+    EXPECT_EQ(item.kind(), kind::date);
+    EXPECT_EQ(item.date(), -3);
     EXPECT_TRUE(parser.empty());
 }
 
@@ -498,7 +564,7 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_binary_and_display_strings) 
         ruvia::http_structured_parser parser{ruvia::http_structured_text_input{wire}};
         ruvia::http_structured_item item;
         ASSERT_TRUE(parser.item(item));
-        EXPECT_EQ(item.kind_, kind::byte_sequence);
+        EXPECT_EQ(item.kind(), kind::byte_sequence);
         EXPECT_EQ(ruvia::as_chars(item.bytes()), value);
         EXPECT_TRUE(parser.empty());
     }
@@ -514,7 +580,7 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_binary_and_display_strings) 
         ruvia::http_structured_parser parser{ruvia::http_structured_text_input{wire}};
         ruvia::http_structured_item item;
         ASSERT_TRUE(parser.item(item));
-        EXPECT_EQ(item.kind_, kind::display_string);
+        EXPECT_EQ(item.kind(), kind::display_string);
         EXPECT_EQ(item.text(), value);
         EXPECT_EQ(item.unescaped_string(), value);
         EXPECT_TRUE(parser.empty());
@@ -534,19 +600,19 @@ TEST(RuviaHttpPrimitives, structured_display_string_decodes_combined_field_lines
         ruvia::http_structured_parser parser{ruvia::http_structured_header_input{headers.begin(), headers.end(), "example-list"}};
         ruvia::http_structured_item item;
         ASSERT_TRUE(parser.item(item));
-        EXPECT_EQ(item.kind_, ruvia::http_structured_item::kind_type::display_string);
+        EXPECT_EQ(item.kind(), ruvia::http_structured_item::kind_type::display_string);
         EXPECT_EQ(item.text(), prefix == clean ? " cafe, menu\"" : " caf\xc3\xa9, menu\"");
         std::optional<std::int64_t> timestamp;
         ASSERT_TRUE(parser.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
-            if (key == "at" && value.kind_ == ruvia::http_structured_item::kind_type::date) {
-                timestamp = value.integer_;
+            if (key == "at" && value.kind() == ruvia::http_structured_item::kind_type::date) {
+                timestamp = value.date();
             }
         }));
         EXPECT_EQ(timestamp, -1);
         ASSERT_TRUE(parser.consume(','));
         parser.ows();
         ASSERT_TRUE(parser.item(item));
-        EXPECT_EQ(item.kind_, ruvia::http_structured_item::kind_type::token);
+        EXPECT_EQ(item.kind(), ruvia::http_structured_item::kind_type::token);
         EXPECT_EQ(item.text(), "ready");
         EXPECT_TRUE(parser.empty());
     }
@@ -562,14 +628,14 @@ TEST(RuviaHttpPrimitives, structured_display_strings_keep_inner_list_and_paramet
     std::vector<parameter> item_parameters;
     std::vector<parameter> list_parameters;
     const auto visit_element = [&](const ruvia::http_structured_item& element, auto& list) {
-        elements.emplace_back(element.kind_, element.text());
+        elements.emplace_back(element.kind(), element.text());
         return list.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
             EXPECT_EQ(elements.size(), 1u);
-            item_parameters.emplace_back(key, value.kind_, value.text());
+            item_parameters.emplace_back(key, value.kind(), value.text());
         });
     };
     const auto visit_list_parameter = [&](std::string_view key, const ruvia::http_structured_item& value) {
-        list_parameters.emplace_back(key, value.kind_, value.text());
+        list_parameters.emplace_back(key, value.kind(), value.text());
     };
     ASSERT_TRUE(parser.inner_list(visit_element, visit_list_parameter));
     EXPECT_EQ(elements, (std::vector<std::pair<kind, std::string>>{
@@ -586,7 +652,7 @@ TEST(RuviaHttpPrimitives, structured_display_strings_keep_inner_list_and_paramet
     parser.ows();
     ruvia::http_structured_item item;
     ASSERT_TRUE(parser.item(item));
-    EXPECT_EQ(item.kind_, kind::token);
+    EXPECT_EQ(item.kind(), kind::token);
     EXPECT_EQ(item.text(), "done");
     EXPECT_TRUE(parser.empty());
 }
@@ -597,7 +663,7 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_parameters_keep_first_positi
     ruvia::http_structured_parser parser{ruvia::http_structured_text_input{wire}};
     ruvia::http_structured_item item;
     ASSERT_TRUE(parser.item(item));
-    EXPECT_EQ(item.kind_, kind::token);
+    EXPECT_EQ(item.kind(), kind::token);
     EXPECT_EQ(item.text(), "Token/Part");
     std::vector<std::pair<std::string_view, ruvia::http_structured_item>> params;
     ASSERT_TRUE(parser.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
@@ -605,16 +671,16 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_parameters_keep_first_positi
     }));
     ASSERT_EQ(params.size(), 4u);
     EXPECT_EQ(params[0].first, "flag");
-    EXPECT_EQ(params[0].second.kind_, kind::boolean);
-    EXPECT_FALSE(params[0].second.boolean_);
+    EXPECT_EQ(params[0].second.kind(), kind::boolean);
+    EXPECT_EQ(params[0].second.boolean(), false);
     EXPECT_EQ(params[1].first, "*opt_1.name-v");
-    EXPECT_EQ(params[1].second.kind_, kind::boolean);
-    EXPECT_TRUE(params[1].second.boolean_);
+    EXPECT_EQ(params[1].second.kind(), kind::boolean);
+    EXPECT_EQ(params[1].second.boolean(), true);
     EXPECT_EQ(params[2].first, "expires");
-    EXPECT_EQ(params[2].second.kind_, kind::date);
-    EXPECT_EQ(params[2].second.integer_, 0);
+    EXPECT_EQ(params[2].second.kind(), kind::date);
+    EXPECT_EQ(params[2].second.date(), 0);
     EXPECT_EQ(params[3].first, "title");
-    EXPECT_EQ(params[3].second.kind_, kind::display_string);
+    EXPECT_EQ(params[3].second.kind(), kind::display_string);
     EXPECT_EQ(params[3].second.text(), "caf\xc3\xa9");
     EXPECT_TRUE(parser.empty());
 }
@@ -631,10 +697,10 @@ TEST(RuviaHttpPrimitives, structured_list_parameters_keep_types_and_scope_across
     std::vector<parameter> list_params;
     const auto visit_element = [&](const ruvia::http_structured_item& element, auto& list) {
         if (element_params.empty()) {
-            EXPECT_EQ(element.kind_, kind::boolean);
-            EXPECT_FALSE(element.boolean_);
+            EXPECT_EQ(element.kind(), kind::boolean);
+            EXPECT_EQ(element.boolean(), false);
         } else {
-            EXPECT_EQ(element.kind_, kind::string);
+            EXPECT_EQ(element.kind(), kind::string);
             EXPECT_EQ(element.text(), "a,b");
         }
         auto& params = element_params.emplace_back();
@@ -649,39 +715,39 @@ TEST(RuviaHttpPrimitives, structured_list_parameters_keep_types_and_scope_across
     ASSERT_EQ(element_params.size(), 2u);
     ASSERT_EQ(element_params[0].size(), 2u);
     EXPECT_EQ(element_params[0][0].first, "flag");
-    EXPECT_EQ(element_params[0][0].second.kind_, kind::boolean);
-    EXPECT_TRUE(element_params[0][0].second.boolean_);
+    EXPECT_EQ(element_params[0][0].second.kind(), kind::boolean);
+    EXPECT_EQ(element_params[0][0].second.boolean(), true);
     EXPECT_EQ(element_params[0][1].first, "data");
-    EXPECT_EQ(element_params[0][1].second.kind_, kind::byte_sequence);
+    EXPECT_EQ(element_params[0][1].second.kind(), kind::byte_sequence);
     EXPECT_EQ(ruvia::as_chars(element_params[0][1].second.bytes()), "ab");
     ASSERT_EQ(element_params[1].size(), 1u);
     EXPECT_EQ(element_params[1][0].first, "flag");
-    EXPECT_EQ(element_params[1][0].second.kind_, kind::boolean);
-    EXPECT_FALSE(element_params[1][0].second.boolean_);
+    EXPECT_EQ(element_params[1][0].second.kind(), kind::boolean);
+    EXPECT_EQ(element_params[1][0].second.boolean(), false);
     ASSERT_EQ(list_params.size(), 2u);
     EXPECT_EQ(list_params[0].first, "flag");
-    EXPECT_EQ(list_params[0].second.kind_, kind::boolean);
-    EXPECT_TRUE(list_params[0].second.boolean_);
+    EXPECT_EQ(list_params[0].second.kind(), kind::boolean);
+    EXPECT_EQ(list_params[0].second.boolean(), true);
     EXPECT_EQ(list_params[1].first, "data");
-    EXPECT_EQ(list_params[1].second.kind_, kind::string);
+    EXPECT_EQ(list_params[1].second.kind(), kind::string);
     EXPECT_EQ(list_params[1].second.unescaped_string(), "x\"y");
 
     ASSERT_TRUE(parser.consume(','));
     parser.ows();
     ruvia::http_structured_item item;
     ASSERT_TRUE(parser.item(item));
-    EXPECT_EQ(item.kind_, kind::boolean);
-    EXPECT_TRUE(item.boolean_);
+    EXPECT_EQ(item.kind(), kind::boolean);
+    EXPECT_EQ(item.boolean(), true);
     std::vector<parameter> item_params;
     ASSERT_TRUE(parser.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
         item_params.emplace_back(key, value);
     }));
     ASSERT_EQ(item_params.size(), 2u);
     EXPECT_EQ(item_params[0].first, "flag");
-    EXPECT_EQ(item_params[0].second.kind_, kind::boolean);
-    EXPECT_TRUE(item_params[0].second.boolean_);
+    EXPECT_EQ(item_params[0].second.kind(), kind::boolean);
+    EXPECT_EQ(item_params[0].second.boolean(), true);
     EXPECT_EQ(item_params[1].first, "data");
-    EXPECT_EQ(item_params[1].second.kind_, kind::byte_sequence);
+    EXPECT_EQ(item_params[1].second.kind(), kind::byte_sequence);
     EXPECT_TRUE(item_params[1].second.bytes().empty());
     EXPECT_TRUE(parser.empty());
 }
@@ -707,14 +773,14 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_dictionary_members_across_fi
     EXPECT_EQ(parser.key(), "a");
     ASSERT_TRUE(parser.consume('='));
     ASSERT_TRUE(parser.member(item));
-    EXPECT_EQ(item.kind_, kind::boolean);
-    EXPECT_FALSE(item.boolean_);
+    EXPECT_EQ(item.kind(), kind::boolean);
+    EXPECT_EQ(item.boolean(), false);
     ASSERT_TRUE(next_member());
 
     EXPECT_EQ(parser.key(), "b");
     EXPECT_FALSE(parser.consume('='));
     ASSERT_TRUE(parser.parameters([](std::string_view key, const ruvia::http_structured_item& value) {
-        return key == "valid" && value.kind_ == kind::boolean && value.boolean_;
+        return key == "valid" && value.boolean() == std::optional<bool>(true);
     }));
     ASSERT_TRUE(next_member());
 
@@ -726,14 +792,14 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_dictionary_members_across_fi
     const auto on_element = [&](const ruvia::http_structured_item& element, auto& list) {
         values.emplace_back(element.text());
         return list.parameters([&](std::string_view key, const ruvia::http_structured_item& value) {
-            if (key == "at" && value.kind_ == kind::date) {
-                item_date = value.integer_;
+            if (key == "at" && value.kind() == kind::date) {
+                item_date = value.date();
             }
         });
     };
     const auto on_parameter = [&](std::string_view key, const ruvia::http_structured_item& value) {
-        if (key == "level" && value.kind_ == kind::integer) {
-            list_level = value.integer_;
+        if (key == "level" && value.kind() == kind::integer) {
+            list_level = value.integer();
         }
     };
     ASSERT_TRUE(parser.inner_list(on_element, on_parameter));
@@ -745,8 +811,69 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_dictionary_members_across_fi
     EXPECT_EQ(parser.key(), "empty");
     ASSERT_TRUE(parser.consume('='));
     ASSERT_TRUE(parser.member(item, false));
-    EXPECT_EQ(item.kind_, kind::inner_list);
+    EXPECT_EQ(item.kind(), kind::inner_list);
     EXPECT_TRUE(parser.empty());
+}
+
+TEST(RuviaHttpPrimitives, structured_fields_enforce_member_and_parameter_budgets) {
+    {
+        ruvia::http_structured_parser parser{ruvia::http_structured_text_input{"a=1, b=2, c=3"}, {.max_members_ = 2}};
+        ruvia::http_structured_item item;
+        EXPECT_EQ(parser.key(), "a");
+        ASSERT_TRUE(parser.consume('='));
+        ASSERT_TRUE(parser.member(item));
+        ASSERT_TRUE(parser.consume(','));
+        parser.ows();
+        EXPECT_EQ(parser.key(), "b");
+        ASSERT_TRUE(parser.consume('='));
+        ASSERT_TRUE(parser.member(item));
+        ASSERT_TRUE(parser.consume(','));
+        parser.ows();
+        EXPECT_TRUE(parser.key().empty());
+        EXPECT_TRUE(parser.budget_exceeded());
+        EXPECT_EQ(parser.member_count(), std::size_t{2});
+    }
+    {
+        ruvia::http_structured_parser parser{ruvia::http_structured_text_input{"(1 2 3)"}, {.max_members_ = 3}};
+        EXPECT_FALSE(parser.inner_list([](const ruvia::http_structured_item&) {}));
+        EXPECT_TRUE(parser.budget_exceeded());
+    }
+    {
+        ruvia::http_structured_parser parser{ruvia::http_structured_text_input{"tok;a=1;b=2;c=3"}, {.max_parameters_ = 2}};
+        ruvia::http_structured_item item;
+        ASSERT_TRUE(parser.item(item));
+        std::size_t visited = 0;
+        EXPECT_FALSE(parser.parameters([&](std::string_view, const ruvia::http_structured_item&) {
+            ++visited;
+        }));
+        EXPECT_EQ(visited, std::size_t{0});
+        EXPECT_TRUE(parser.budget_exceeded());
+        EXPECT_EQ(parser.parameter_count(), std::size_t{2});
+    }
+    {
+        ruvia::http_structured_parser skip_parser{ruvia::http_structured_text_input{"tok;a;b;c"}, {.max_parameters_ = 2}};
+        ruvia::http_structured_item item;
+        ASSERT_TRUE(skip_parser.item(item));
+        EXPECT_FALSE(skip_parser.parameters());
+        EXPECT_TRUE(skip_parser.budget_exceeded());
+    }
+}
+
+TEST(RuviaHttpPrimitives, http_connect_udp_validation_returns_expected_errors) {
+    const std::array<ruvia::http_header_view, 3> valid_h1_headers{{
+        {"Host", "example.test"},
+        {"Connection", "Upgrade"},
+        {"Upgrade", "connect-udp"},
+    }};
+    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = valid_h1_headers}).has_value());
+
+    const auto missing_capsule_send = ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = valid_h1_headers});
+    ASSERT_FALSE(missing_capsule_send.has_value());
+    EXPECT_EQ(missing_capsule_send.error(), ruvia::http_connect_udp_error::invalid_capsule_protocol);
+
+    const auto bad_resp = ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::no_content, {});
+    ASSERT_FALSE(bad_resp.has_value());
+    EXPECT_EQ(bad_resp.error(), ruvia::http_connect_udp_error::invalid_response);
 }
 
 TEST(RuviaHttpPrimitives, structured_priority_dictionary_skips_escaped_display_string_extension) {
@@ -776,8 +903,8 @@ TEST(RuviaHpackInterop, rfc7541_fragmented_literal_accepts_rvalue_view_callback)
             decoded.emplace_back(name, value);
             return true;
         };
-        ASSERT_EQ(decoder.decode(block.substr(0, split), false, collect), ruvia::hpack_decode_status::accepted);
-        ASSERT_EQ(decoder.decode(block.substr(split), true, collect), ruvia::hpack_decode_status::accepted);
+        ASSERT_EQ(decoder.decode(block.substr(0, split), ruvia::hpack_header_block_end::more_fragments, collect), ruvia::hpack_decode_status::accepted);
+        ASSERT_EQ(decoder.decode(block.substr(split), ruvia::hpack_header_block_end::end_headers, collect), ruvia::hpack_decode_status::accepted);
         EXPECT_EQ(decoded, expected);
     }
 }
@@ -788,16 +915,16 @@ TEST(RuviaHpackInterop, rfc7541_never_indexed_literal_survives_forwarding) {
     ruvia::hpack_decoder incoming;
     ruvia::hpack_encoder outgoing(4096);
     std::string relayed;
-    const auto forward = [&](std::string_view name, std::string_view value, bool never_index) {
-        outgoing.encode_field(relayed, name, value, never_index);
+    const auto forward = [&](std::string_view name, std::string_view value, ruvia::hpack_indexing_policy policy) {
+        outgoing.encode_field(relayed, name, value, policy);
         return true;
     };
 
     // RFC 7541 C.2.2 and C.2.3: ordinary non-indexed and never-indexed differ.
-    ASSERT_EQ(incoming.decode("\x04\x0c/sample/path"sv, [](std::string_view name, std::string_view value, bool never_index) {
+    ASSERT_EQ(incoming.decode("\x04\x0c/sample/path"sv, [](std::string_view name, std::string_view value, ruvia::hpack_indexing_policy policy) {
         EXPECT_EQ(name, ":path");
         EXPECT_EQ(value, "/sample/path");
-        EXPECT_FALSE(never_index);
+        EXPECT_EQ(policy, ruvia::hpack_indexing_policy::allow_indexing);
         return true;
     }),
         ruvia::hpack_decode_status::accepted);
@@ -807,8 +934,8 @@ TEST(RuviaHpackInterop, rfc7541_never_indexed_literal_survives_forwarding) {
         "password"
         "\x06"
         "secret"sv;
-    ASSERT_EQ(incoming.decode(literal.substr(0, 6), false, forward), ruvia::hpack_decode_status::accepted);
-    ASSERT_EQ(incoming.decode(literal.substr(6), true, forward), ruvia::hpack_decode_status::accepted);
+    ASSERT_EQ(incoming.decode(literal.substr(0, 6), ruvia::hpack_header_block_end::more_fragments, forward), ruvia::hpack_decode_status::accepted);
+    ASSERT_EQ(incoming.decode(literal.substr(6), ruvia::hpack_header_block_end::end_headers, forward), ruvia::hpack_decode_status::accepted);
     ASSERT_FALSE(relayed.empty());
     EXPECT_EQ(static_cast<unsigned char>(relayed.front()) & 0xf0, 0x10);
 
@@ -838,8 +965,8 @@ TEST(RuviaHpackInterop, rfc7541_huffman_blocks_share_table_after_rejection) {
         decoded.emplace_back(name, value);
         return true;
     };
-    ASSERT_EQ(decoder.decode(first.substr(0, 9), false, collect), ruvia::hpack_decode_status::accepted);
-    ASSERT_EQ(decoder.decode(first.substr(9), true, collect), ruvia::hpack_decode_status::accepted);
+    ASSERT_EQ(decoder.decode(first.substr(0, 9), ruvia::hpack_header_block_end::more_fragments, collect), ruvia::hpack_decode_status::accepted);
+    ASSERT_EQ(decoder.decode(first.substr(9), ruvia::hpack_header_block_end::end_headers, collect), ruvia::hpack_decode_status::accepted);
     EXPECT_EQ(decoded, first_request);
 
     unsigned callbacks = 0;
@@ -847,9 +974,9 @@ TEST(RuviaHpackInterop, rfc7541_huffman_blocks_share_table_after_rejection) {
         ++callbacks;
         return false;
     };
-    EXPECT_EQ(decoder.decode(second.substr(0, 1), false, reject), ruvia::hpack_decode_status::callback_rejected);
-    EXPECT_EQ(decoder.decode(second.substr(1), false, reject), ruvia::hpack_decode_status::callback_rejected);
-    EXPECT_EQ(decoder.decode(""sv, true, reject), ruvia::hpack_decode_status::callback_rejected);
+    EXPECT_EQ(decoder.decode(second.substr(0, 1), ruvia::hpack_header_block_end::more_fragments, reject), ruvia::hpack_decode_status::callback_rejected);
+    EXPECT_EQ(decoder.decode(second.substr(1), ruvia::hpack_header_block_end::more_fragments, reject), ruvia::hpack_decode_status::callback_rejected);
+    EXPECT_EQ(decoder.decode(""sv, ruvia::hpack_header_block_end::end_headers, reject), ruvia::hpack_decode_status::callback_rejected);
     EXPECT_EQ(callbacks, 1U);
 
     decoded.clear();
@@ -959,8 +1086,8 @@ TEST(RuviaHpackInterop, rfc7541_table_shrinks_to_zero_then_regrows_across_header
         };
         const auto split = update.size() + 1;
         // The first fragment's storage is gone before the continuation arrives.
-        ASSERT_EQ(decoder.decode(block.substr(0, split), false, collect), ruvia::hpack_decode_status::accepted);
-        ASSERT_EQ(decoder.decode(std::string_view(block).substr(split), true, collect), ruvia::hpack_decode_status::accepted);
+        ASSERT_EQ(decoder.decode(block.substr(0, split), ruvia::hpack_header_block_end::more_fragments, collect), ruvia::hpack_decode_status::accepted);
+        ASSERT_EQ(decoder.decode(std::string_view(block).substr(split), ruvia::hpack_header_block_end::end_headers, collect), ruvia::hpack_decode_status::accepted);
     };
 
     ASSERT_NO_FATAL_FAILURE(roundtrip(0, "\x3f\x61"sv));  // 128
@@ -994,12 +1121,12 @@ TEST(RuviaHttpPrimitives, stateful_hpack_fragment_decode_and_custom_http2_settin
     decoder.set_max_dynamic_table_size(4096);
     std::vector<std::pair<std::string, std::string>> decoded;
     const auto split = block.size() / 2;
-    EXPECT_EQ(decoder.decode(ruvia::as_bytes(block).first(split), false, [&](std::string_view n, std::string_view v) {
+    EXPECT_EQ(decoder.decode(ruvia::as_bytes(block).first(split), ruvia::hpack_header_block_end::more_fragments, [&](std::string_view n, std::string_view v) {
         decoded.emplace_back(std::string(n), std::string(v));
         return true;
     }),
         ruvia::hpack_decode_status::accepted);
-    EXPECT_EQ(decoder.decode(ruvia::as_bytes(block).subspan(split), true, [&](std::string_view n, std::string_view v) {
+    EXPECT_EQ(decoder.decode(ruvia::as_bytes(block).subspan(split), ruvia::hpack_header_block_end::end_headers, [&](std::string_view n, std::string_view v) {
         decoded.emplace_back(std::string(n), std::string(v));
         return true;
     }),
@@ -1185,4 +1312,114 @@ TEST(RuviaHttpPrimitives, scan_utf8_sequence_accepts_ascii_and_classifies_multib
     ruvia::http_structured_item sf_item;
     ASSERT_TRUE(sf_parser.item(sf_item));
     EXPECT_EQ(sf_item.unescape(sf_buffer), "escaped\"value\\ok");
+}
+
+TEST(RuviaHttpPrimitives, outbound_bytes_constrains_take_sources_and_stores_borrowed_bytes_for_zero_copy_take_string) {
+    static_assert(!std::is_convertible_v<ruvia::http_structured_item&&, ruvia::outbound_bytes>);
+    static_assert(!std::is_constructible_v<ruvia::outbound_bytes, ruvia::http_structured_item&&>);
+    static_assert(!std::is_convertible_v<outbound_unrelated_take_string&&, ruvia::outbound_bytes>);
+    static_assert(!std::is_constructible_v<ruvia::outbound_bytes, outbound_unrelated_take_string&&>);
+    static_assert(!std::is_convertible_v<outbound_unrelated_take_bytes&&, ruvia::outbound_bytes>);
+    static_assert(!std::is_constructible_v<ruvia::outbound_bytes, outbound_unrelated_take_bytes&&>);
+    static_assert(std::is_convertible_v<outbound_view_take_string&&, ruvia::outbound_bytes>);
+    static_assert(std::is_convertible_v<outbound_view_take_bytes&&, ruvia::outbound_bytes>);
+    static_assert(std::is_nothrow_constructible_v<ruvia::outbound_bytes, outbound_view_take_string&&>);
+    static_assert(std::is_nothrow_constructible_v<ruvia::outbound_bytes, outbound_view_take_bytes&&>);
+
+    std::string owned_text(512, 's');
+    const char* const owned_text_ptr = owned_text.data();
+    ruvia::outbound_bytes adopted_text(outbound_view_take_string{std::move(owned_text)});
+    EXPECT_EQ(adopted_text.text().data(), owned_text_ptr);
+    const auto taken_text = std::move(adopted_text).take_text();
+    EXPECT_EQ(taken_text.data(), owned_text_ptr);
+    EXPECT_EQ(taken_text, std::string(512, 's'));
+
+    std::vector<std::byte> owned_bytes(512, std::byte{'b'});
+    const std::byte* const owned_bytes_ptr = owned_bytes.data();
+    ruvia::outbound_bytes adopted_bytes(outbound_view_take_bytes{std::move(owned_bytes)});
+    EXPECT_EQ(adopted_bytes.bytes().data(), owned_bytes_ptr);
+    const auto taken_vector = std::move(adopted_bytes).take_bytes();
+    EXPECT_EQ(taken_vector.data(), owned_bytes_ptr);
+    EXPECT_EQ(taken_vector.size(), std::size_t{512});
+
+    const outbound_view_take_string lvalue_text{std::string(64, 'l')};
+    ruvia::outbound_bytes copied_lvalue_text(lvalue_text);
+    EXPECT_EQ(copied_lvalue_text.text(), lvalue_text.value_);
+    EXPECT_NE(copied_lvalue_text.text().data(), lvalue_text.value_.data());
+
+    const outbound_view_take_bytes lvalue_bytes{std::vector<std::byte>(64, std::byte{'m'})};
+    ruvia::outbound_bytes copied_lvalue_bytes(lvalue_bytes);
+    const char* const copied_lvalue_ptr = copied_lvalue_bytes.text().data();
+    const auto taken_lvalue_bytes = std::move(copied_lvalue_bytes).take_text();
+    EXPECT_EQ(taken_lvalue_bytes.data(), copied_lvalue_ptr);
+    EXPECT_EQ(taken_lvalue_bytes, std::string(64, 'm'));
+
+    // Borrowed byte_view copies once directly into std::string so take_text()
+    // moves out in O(1) without a second allocation or copy.
+    std::vector<std::byte> borrowed_source(512, std::byte{'k'});
+    ruvia::outbound_bytes from_byte_view(ruvia::byte_view{borrowed_source});
+    borrowed_source.assign(512, std::byte{'x'});
+    const char* const stored_ptr = from_byte_view.text().data();
+    const auto taken = std::move(from_byte_view).take_text();
+    EXPECT_EQ(taken.data(), stored_ptr);
+    EXPECT_EQ(taken, std::string(512, 'k'));
+
+    const char* null_text = nullptr;
+    ruvia::outbound_bytes null_payload(null_text);
+    EXPECT_TRUE(null_payload.empty());
+    EXPECT_TRUE(null_payload.text().empty());
+    EXPECT_TRUE(null_payload.bytes().empty());
+}
+
+TEST(RuviaHttpPrimitives, outbound_bytes_propagates_an_exception_from_the_selected_extractor) {
+    EXPECT_THROW((void)ruvia::outbound_bytes(outbound_throwing_string_source{}), std::runtime_error);
+}
+
+namespace {
+
+static_assert(std::is_constructible_v<ruvia::borrowed_span<const int>, std::vector<int>&>);
+static_assert(std::is_constructible_v<ruvia::borrowed_span<const int>, const std::vector<int>&>);
+static_assert(std::is_constructible_v<ruvia::borrowed_span<const int>, std::span<const int>>);
+static_assert(std::is_constructible_v<ruvia::borrowed_span<const int>, std::span<int>>);
+static_assert(!std::is_constructible_v<ruvia::borrowed_span<const int>, std::vector<int>>);
+static_assert(!std::is_constructible_v<ruvia::borrowed_span<const int>, const std::vector<int>>);
+static_assert(!std::is_constructible_v<ruvia::borrowed_span<const int>, std::initializer_list<int>>);
+
+constexpr ruvia::fixed_string empty_fixed{""};
+constexpr ruvia::fixed_string alpha_fixed{"alpha"};
+constexpr ruvia::fixed_string alpha_same{"alpha"};
+constexpr ruvia::fixed_string beta_fixed{"beta"};
+static_assert(empty_fixed.empty());
+static_assert(empty_fixed.size() == 0);
+static_assert(!alpha_fixed.empty());
+static_assert(alpha_fixed.size() == 5);
+static_assert(alpha_fixed == alpha_same);
+static_assert(alpha_fixed != beta_fixed);
+static_assert(![]<typename str_type = ruvia::fixed_string<6>> {
+    return requires(str_type value) { std::move(value).view(); };
+}());
+static_assert(![]<typename str_type = ruvia::fixed_string<6>> {
+    return requires(str_type value) { std::move(value).data(); };
+}());
+static_assert(![]<typename str_type = ruvia::fixed_string<6>> {
+    return requires(str_type value) { static_cast<std::string_view>(std::move(value)); };
+}());
+
+}  // namespace
+
+TEST(RuviaHttpPrimitives, borrowed_span_const_element_and_structured_parser_zero_budgets) {
+    std::vector<int> values{10, 20, 30};
+    const std::array<int, 2> fixed_values{40, 50};
+    ruvia::borrowed_span<const int> span_ref(values);
+    EXPECT_EQ(span_ref.size(), std::size_t{3});
+    EXPECT_EQ(span_ref.view()[1], 20);
+    span_ref = std::span<int>(values);
+    EXPECT_EQ(span_ref.data(), values.data());
+    span_ref = fixed_values;
+    EXPECT_EQ(span_ref.size(), std::size_t{2});
+    EXPECT_EQ(span_ref[0], 40);
+
+    const std::string_view sf_input = "a=1";
+    EXPECT_THROW((void)ruvia::http_structured_parser(ruvia::http_structured_text_input{sf_input}, {.max_members_ = 0}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_structured_parser(ruvia::http_structured_text_input{sf_input}, {.max_parameters_ = 0}), std::invalid_argument);
 }

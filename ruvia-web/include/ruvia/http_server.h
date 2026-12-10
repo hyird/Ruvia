@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -326,11 +327,12 @@ struct listen_config final {
     // and passed across exec. Each must already serve its service on address_
     // and the configured port -- http_ and https_ sockets listening TCP,
     // http3_ sockets bound UDP; a wildcard address_ matches a wildcard bind --
-    // and a non-empty vector requires its service. listen() and
-    // application::add_listener() own every handle from the call on and mark
-    // it close-on-exec (non-inheritable on Windows); a handle given twice or
-    // failing a check throws std::invalid_argument, and any failure of that
-    // call closes every handle it was given. An empty vector binds as usual.
+    // and a non-empty vector requires its service. Listener configuration
+    // calls take custody and mark new handles close-on-exec (non-inheritable
+    // on Windows). A duplicate handle or failed check throws
+    // std::invalid_argument. Failure closes only the new handles from that
+    // call, never a handle the host already holds for a staged listener.
+    // An empty vector binds as usual.
     // The next run() consumes them, whatever its outcome, and later runs
     // bind; handles listen() replaces unconsumed close. On POSIX a vector
     // holds one socket per worker, else run() (or add_listener()) throws
@@ -343,7 +345,7 @@ struct listen_config final {
     // process associated with an I/O completion port cannot be adopted, which
     // fails startup.
     // A shared HTTP/HTTPS port accepts TCP handles only in https_; a non-empty
-    // http_ vector is rejected, and all supplied handles close on failure.
+    // http_ vector is rejected.
     std::optional<listener_sockets> inherited_sockets_{};
 };
 
@@ -480,8 +482,8 @@ public:
     // adopt the sockets. Returns once every worker prepared the whole batch;
     // nothing accepts before activate(). Any failure rolls the whole batch
     // back. One configuration is a one-element span.
-    [[nodiscard]] task<prepared_listener> prepare_listeners(worker_ref caller, std::span<const listen_config> configs) &;
-    task<prepared_listener> prepare_listeners(worker_ref, std::span<const listen_config>) && = delete;
+    [[nodiscard]] task<prepared_listener> prepare_listeners(worker_ref caller, argument_list<listen_config> configs) &;
+    task<prepared_listener> prepare_listeners(worker_ref, argument_list<listen_config>) && = delete;
     // prepare_listeners() of one configuration, then activate(). The host
     // keeps the listener for later runs.
     [[nodiscard]] task<void> add_listener(worker_ref caller, listen_config config) &;
@@ -593,13 +595,23 @@ public:
 
     // Owner loop, before start only: stages owned configuration without
     // loading credentials; start() loads and checks it, dispatch_ included.
+    // listen(config) appends one listener; set_listeners() replaces staged
+    // listeners; listen(nullptr) clears staged listeners.
     // Runtime additions use add_listener().
     http_server& listen(listen_config config) & RUVIA_LIFETIMEBOUND;
     http_server& listen(listen_config) && = delete;
-    // 整批准备并共享一次提交/回滚；所有配置均就绪后才返回。单个配置用单元素 span。
+    http_server& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
+    http_server& set_listeners(argument_list<listen_config>) && = delete;
+    template <std::same_as<std::nullptr_t> null_type>
+    http_server& listen(null_type) & RUVIA_LIFETIMEBOUND {
+        return clear_listeners();
+    }
+    template <std::same_as<std::nullptr_t> null_type>
+    http_server& listen(null_type) && = delete;
+    // 整批准备并共享一次提交/回滚；所有配置均就绪后才返回。单个配置用单元素列表。
     // 地址/TLS 配置在调用时复制，继承 socket 的所有权同时转入，包括冷任务。
-    [[nodiscard]] task<prepared_listener> prepare_listeners(std::span<const listen_config> configs) &;
-    task<prepared_listener> prepare_listeners(std::span<const listen_config>) && = delete;
+    [[nodiscard]] task<prepared_listener> prepare_listeners(argument_list<listen_config> configs) &;
+    task<prepared_listener> prepare_listeners(argument_list<listen_config>) && = delete;
     [[nodiscard]] task<void> add_listener(listen_config config) &;
     task<void> add_listener(listen_config) && = delete;
     // Stages or adds a TCP/TLS service without binding a listening socket.
@@ -617,9 +629,11 @@ public:
     void adopt(const listener_endpoint&, native_socket, adopt_options = {}) && = delete;
 
     // Before start only. Replaces the complete trusted set atomically; invalid
-    // CIDRs leave it unchanged. An empty config trusts no forwarded headers.
+    // CIDRs leave it unchanged. An empty config or nullptr trusts no forwarded headers.
     http_server& trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     http_server& trusted_proxies(trusted_proxy_config) && = delete;
+    http_server& trusted_proxies(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
+    http_server& trusted_proxies(std::nullptr_t) && = delete;
     // Owner loop only. Starts every staged service once; a failure closes and
     // joins all prepared resources before propagating. An empty host may start
     // and have services added later.
@@ -668,6 +682,7 @@ public:
     const worker_ref& worker() const&& = delete;
 
 private:
+    http_server& clear_listeners() &;
     // A one-member http_server_group_state: one implementation serves both hosts.
     std::shared_ptr<detail::http_server_group_state> state_;
 };
@@ -692,7 +707,7 @@ using http_server_callbacks_factory = move_only_function<http_server_callbacks(c
 // already built retire on their own loops after their sessions, as at shutdown.
 class http_server_group final : public listener_controls {
 public:
-    http_server_group(std::span<const event_loop> loops, http_server_callbacks_factory callbacks, server_config config = {});
+    http_server_group(argument_list<event_loop> loops, http_server_callbacks_factory callbacks, server_config config = {});
     ~http_server_group();
     http_server_group(const http_server_group&) = delete;
     http_server_group& operator=(const http_server_group&) = delete;
@@ -703,13 +718,23 @@ public:
     // configuration, dispatch_ included.
     http_server_group& listen(listen_config config) & RUVIA_LIFETIMEBOUND;
     http_server_group& listen(listen_config) && = delete;
+    http_server_group& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
+    http_server_group& set_listeners(argument_list<listen_config>) && = delete;
+    template <std::same_as<std::nullptr_t> null_type>
+    http_server_group& listen(null_type) & RUVIA_LIFETIMEBOUND {
+        return clear_listeners();
+    }
+    template <std::same_as<std::nullptr_t> null_type>
+    http_server_group& listen(null_type) && = delete;
     [[nodiscard]] task<void> add_connection_service(worker_ref caller, listen_config config) &;
     task<void> add_connection_service(worker_ref, listen_config) && = delete;
     // Before start only; replaces the complete set on every worker. Parsing
     // and allocation finish before publication; invalid input changes nothing.
-    // An empty config trusts no forwarded headers.
+    // An empty config or nullptr trusts no forwarded headers.
     http_server_group& trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     http_server_group& trusted_proxies(trusted_proxy_config) && = delete;
+    http_server_group& trusted_proxies(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
+    http_server_group& trusted_proxies(std::nullptr_t) && = delete;
     // Ensures every member's callbacks are built, then prepares every worker
     // before opening any listener; failure rolls back the whole host without
     // cancelling unrelated caller work.
@@ -730,6 +755,7 @@ public:
 
 private:
     explicit http_server_group(std::shared_ptr<detail::http_server_group_state> state);
+    http_server_group& clear_listeners() &;
     std::shared_ptr<detail::http_server_group_state> state_;
 };
 

@@ -41,14 +41,6 @@ enum class http_connect_udp_error : std::uint8_t {
     invalid_response,
     invalid_capsule_protocol,
 };
-enum class http_connect_udp_status : std::uint8_t {
-    valid,
-    invalid_target,
-    invalid_path,
-    invalid_request,
-    invalid_response,
-    invalid_capsule_protocol,
-};
 // RFC 9298's default URI template. IPv6 hosts have no brackets or zone ID;
 // all reserved bytes are percent-encoded during template expansion.
 [[nodiscard]] tl::expected<std::string, http_connect_udp_error> format_http_connect_udp_path(http_connect_udp_target_view target);
@@ -61,15 +53,15 @@ enum class http_connect_udp_status : std::uint8_t {
 // target_ are required. The connect-udp token selects the Capsule Protocol, so
 // Capsule-Protocol is optional; a non-Boolean, ?0 or repeated field is treated as
 // absent (RFC 9297 section 3.4). Responses with 204/205/206 are malformed (RFC 9297 section 3.2).
-[[nodiscard]] http_connect_udp_status validate_http_connect_udp_request(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
+[[nodiscard]] tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
 // Sender check for a CONNECT-UDP request this endpoint emits: the recipient
 // rules plus exactly one Capsule-Protocol: ?1 field (RFC 9297 section 3.4
 // SHOULD, kept mandatory for Ruvia senders on HTTP/1.1 and HTTP/2).
-[[nodiscard]] http_connect_udp_status validate_http_connect_udp_request_to_send(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
-[[nodiscard]] http_connect_udp_status validate_http_connect_udp_response(http_protocol_version version, http_status_code status, const http_header_range_view& headers) noexcept;
+[[nodiscard]] tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request_to_send(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
+[[nodiscard]] tl::expected<void, http_connect_udp_error> validate_http_connect_udp_response(http_protocol_version version, http_status_code status, const http_header_range_view& headers) noexcept;
 // Classifies the HTTP/1 Upgrade token; full validation remains mandatory.
 [[nodiscard]] bool is_http_connect_udp_upgrade_request(const http_request& request) noexcept;
-[[nodiscard]] http_connect_udp_status validate_http_connect_udp_request(const http_request& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
+[[nodiscard]] tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(const http_request& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
 // Takes application response metadata, validates it (2xx other than 204/205/206;
 // an application Capsule-Protocol field must be a single ?1), and supplies the
 // Capsule-Protocol and version-specific status/Upgrade fields. HTTP/1 status 101

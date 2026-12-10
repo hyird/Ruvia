@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -68,22 +69,6 @@ struct application_worker_config final {
     std::size_t worker_queue_capacity_{1024};
 };
 
-// Runtime behavior belongs to the server's document-root binding, not to the
-// immutable static_root index. application document roots are always refreshed:
-// one refresher per application rebuilds the index each interval and every
-// worker adopts the shared snapshot. A standalone static_root remains immutable
-// because it has no server runtime.
-struct document_root_config final {
-    std::filesystem::path root_{};
-    static_root_options static_options_{};
-    timeout_duration refresh_interval_{std::chrono::seconds(1)};
-    bool precompress_gzip_{false};
-    bool precompress_brotli_{false};
-    bool precompress_zstd_{false};
-    std::size_t precompress_min_bytes_{1024};
-    std::size_t precompress_max_bytes_{std::size_t{256} * 1024};
-};
-
 // A self-contained startup/shutdown callback, invoked on the application::run() caller.
 // on_start runs after worker initialization, before TCP admission. on_stop
 // runs after admission closes, before runtime join (including start-hook failure
@@ -115,14 +100,19 @@ public:
     application& server(server_config config) && = delete;
     // Owns configuration without reading credential files. run() loads and
     // validates TLS credentials before starting workers; loading failure
-    // propagates there. Replacing staged configuration cleanses its secrets
-    // and closes every inherited socket no run consumed.
+    // propagates there. listen(config) appends one listener; set_listeners()
+    // atomically replaces all staged/loaded listeners; listen(nullptr) clears
+    // them (cleansing secrets and closing unconsumed inherited sockets).
     application& listen(listen_config config) & RUVIA_LIFETIMEBOUND;
     application& listen(listen_config config) && = delete;
-    application& listen(std::span<const listen_config> configs) & RUVIA_LIFETIMEBOUND;
-    application& listen(std::span<const listen_config> configs) && = delete;
-    application& listen(std::initializer_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
-    application& listen(std::initializer_list<listen_config> configs) && = delete;
+    application& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
+    application& set_listeners(argument_list<listen_config> configs) && = delete;
+    template <std::same_as<std::nullptr_t> null_type>
+    application& listen(null_type) & RUVIA_LIFETIMEBOUND {
+        return clear_listeners();
+    }
+    template <std::same_as<std::nullptr_t> null_type>
+    application& listen(null_type) && = delete;
     application& document_root(document_root_config config) & RUVIA_LIFETIMEBOUND;
     application& document_root(document_root_config config) && = delete;
     application& document_root(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
@@ -243,6 +233,7 @@ private:
     // The dispatch_configuration guard: the app lock, and a stopped app.
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
     application& edit_capability_extensions(function_ref<void(std::vector<worker_capability_extension>&)> edit, const char* running_message) &;
+    application& clear_listeners() &;
 
     application();
     explicit application(std::shared_ptr<detail::app_state> state);

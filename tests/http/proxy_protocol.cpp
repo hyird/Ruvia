@@ -15,9 +15,9 @@
 
 namespace {
 
+using ruvia::codec_state;
 using ruvia::decode_complete;
 using ruvia::decode_need_input;
-using ruvia::decoder_state;
 using ruvia::proxy_protocol_command;
 using ruvia::proxy_protocol_header;
 using ruvia::proxy_protocol_parse_error;
@@ -115,7 +115,7 @@ const proxy_protocol_header& parse_whole(proxy_protocol_parser& parser, std::str
     EXPECT_TRUE(result.holds<decode_complete>());
     EXPECT_FALSE(result.holds<proxy_protocol_parse_failure>());
     EXPECT_EQ(result.consumed_bytes(), input.size());
-    EXPECT_EQ(parser.state(), decoder_state::finished);
+    EXPECT_EQ(parser.state(), codec_state::finished);
     return parser.header();
 }
 
@@ -136,7 +136,7 @@ void expect_chunks_rejected(std::initializer_list<std::string_view> chunks, prox
         EXPECT_EQ(failure->error(), error);
         EXPECT_EQ(result.consumed_bytes(), 0U);
     }
-    EXPECT_EQ(parser.state(), decoder_state::failed);
+    EXPECT_EQ(parser.state(), codec_state::failed);
 }
 
 void expect_rejected(std::string_view input, proxy_protocol_parse_error error, proxy_protocol_parser_options options = {}) {
@@ -163,7 +163,7 @@ void expect_every_split_point(std::string_view input, check_type check) {
         } else {
             EXPECT_TRUE(first.holds<decode_complete>());
         }
-        ASSERT_EQ(parser.state(), decoder_state::finished);
+        ASSERT_EQ(parser.state(), codec_state::finished);
         check(parser.header());
     }
 }
@@ -176,7 +176,7 @@ void expect_byte_by_byte(std::string_view input, check_type check) {
         EXPECT_EQ(result.consumed_bytes(), 1U);
         EXPECT_EQ(result.holds<decode_complete>(), index + 1 == input.size());
     }
-    ASSERT_EQ(parser.state(), decoder_state::finished);
+    ASSERT_EQ(parser.state(), codec_state::finished);
     check(parser.header());
 }
 
@@ -351,7 +351,7 @@ TEST(Ruvia, proxy_protocol_rejects_invalid_signature_immediately) {
         const auto result = parser.parse(wire(prefix));
         EXPECT_TRUE(result.holds<decode_need_input>());
         EXPECT_EQ(result.consumed_bytes(), prefix.size());
-        EXPECT_EQ(parser.state(), decoder_state::active);
+        EXPECT_EQ(parser.state(), codec_state::active);
     }
 }
 
@@ -487,7 +487,7 @@ TEST(Ruvia, proxy_protocol_v2_rejects_tlv_overrun) {
 TEST(Ruvia, proxy_protocol_options_reject_small_v2_limit) {
     EXPECT_THROW((void)proxy_protocol_parser(proxy_protocol_parser_options{.max_v2_header_bytes_ = 51}), std::invalid_argument);
     const proxy_protocol_parser parser(proxy_protocol_parser_options{.max_v2_header_bytes_ = 52});
-    EXPECT_EQ(parser.state(), decoder_state::active);
+    EXPECT_EQ(parser.state(), codec_state::active);
 }
 
 TEST(Ruvia, proxy_protocol_parse_after_finished_or_failed_throws_logic_error) {
@@ -496,7 +496,7 @@ TEST(Ruvia, proxy_protocol_parse_after_finished_or_failed_throws_logic_error) {
     (void)parse_whole(parser, v1_tcp4);
     EXPECT_THROW((void)parser.parse(wire(http_request_line)), std::logic_error);
     EXPECT_THROW((void)parser.parse({}), std::logic_error);
-    EXPECT_EQ(parser.state(), decoder_state::finished);
+    EXPECT_EQ(parser.state(), codec_state::finished);
 
     proxy_protocol_parser failed;
     const auto rejected = failed.parse(wire("X"));
@@ -504,7 +504,7 @@ TEST(Ruvia, proxy_protocol_parse_after_finished_or_failed_throws_logic_error) {
     EXPECT_EQ(rejected.get_if<proxy_protocol_parse_failure>()->error(), proxy_protocol_parse_error::invalid_signature);
     EXPECT_THROW((void)failed.parse(wire(v1_tcp4)), std::logic_error);
     EXPECT_THROW((void)failed.header(), std::logic_error);
-    EXPECT_EQ(failed.state(), decoder_state::failed);
+    EXPECT_EQ(failed.state(), codec_state::failed);
 }
 
 TEST(Ruvia, proxy_protocol_reset_reuses_parser) {
@@ -512,7 +512,7 @@ TEST(Ruvia, proxy_protocol_reset_reuses_parser) {
     const auto v2 = v2_inet_with_tlvs();
     expect_v2_inet_with_tlvs(parse_whole(parser, v2));
     parser.reset();
-    EXPECT_EQ(parser.state(), decoder_state::active);
+    EXPECT_EQ(parser.state(), codec_state::active);
     expect_v1_tcp4(parse_whole(parser, v1_tcp4));
 
     parser.reset();
@@ -535,11 +535,11 @@ TEST(Ruvia, proxy_protocol_moved_parser_keeps_header_views) {
     (void)parse_whole(parser, input);
     const auto tlvs = parser.header().tlvs();
     const proxy_protocol_parser moved(std::move(parser));
-    EXPECT_EQ(moved.state(), decoder_state::finished);
+    EXPECT_EQ(moved.state(), codec_state::finished);
     expect_v2_inet_with_tlvs(moved.header());
     EXPECT_EQ(moved.header().tlvs().data(), tlvs.data());
     EXPECT_THROW((void)parser.header(), std::logic_error);
-    EXPECT_EQ(parser.state(), decoder_state::failed);
+    EXPECT_EQ(parser.state(), codec_state::failed);
     parser.reset();
     expect_v2_inet_with_tlvs(moved.header());
     expect_v1_tcp4(parse_whole(parser, v1_tcp4));
@@ -558,7 +558,7 @@ TEST(Ruvia, proxy_protocol_move_transfers_partial_header_and_requires_source_res
     ASSERT_TRUE(complete.holds<decode_complete>());
     expect_v2_inet_with_tlvs(moved.header());
 
-    ASSERT_EQ(parser.state(), decoder_state::failed);
+    ASSERT_EQ(parser.state(), codec_state::failed);
     EXPECT_THROW((void)parser.parse(wire(v1_tcp4)), std::logic_error);
     parser.reset();
     const auto restarted = parser.parse(wire(v1_tcp4));

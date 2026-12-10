@@ -32,13 +32,13 @@ struct http_server_options;
 class document_root_publisher final {
 public:
     // Builds the initial snapshot; a failure here fails application startup.
-    document_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, timeout_duration interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count);
+    document_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count);
     ~document_root_publisher();
 
     document_root_publisher(const document_root_publisher&) = delete;
     document_root_publisher& operator=(const document_root_publisher&) = delete;
 
-    [[nodiscard]] timeout_duration interval() const noexcept {
+    [[nodiscard]] std::optional<timeout_duration> interval() const noexcept {
         return interval_;
     }
 
@@ -81,7 +81,7 @@ private:
     // The configured path, not the snapshot's canonical one: a refresh must
     // re-resolve symlinks so a retargeted root (atomic deploy) is followed.
     std::filesystem::path root_;
-    timeout_duration interval_;
+    std::optional<timeout_duration> interval_;
     static_root_precompression_options precompression_;
     static_root_resident_options resident_;
     // Only the first registered worker reads or replaces current_ after startup.
@@ -135,7 +135,7 @@ private:
 // standalone router mounting.
 class standalone_document_root_publisher_state final {
 public:
-    standalone_document_root_publisher_state(const std::filesystem::path& root, const document_root_publisher_options& options);
+    explicit standalone_document_root_publisher_state(const document_root_config& config);
 
     standalone_document_root_publisher_state(const standalone_document_root_publisher_state&) = delete;
     standalone_document_root_publisher_state& operator=(const standalone_document_root_publisher_state&) = delete;
@@ -144,7 +144,7 @@ public:
         return root_;
     }
 
-    [[nodiscard]] timeout_duration interval() const noexcept {
+    [[nodiscard]] std::optional<timeout_duration> interval() const noexcept {
         return interval_;
     }
 
@@ -169,7 +169,7 @@ private:
     [[nodiscard]] bool try_publish(const document_root_snapshot& previous, document_root_snapshot next) noexcept;
 
     std::filesystem::path root_;
-    timeout_duration interval_;
+    std::optional<timeout_duration> interval_;
     static_root_precompression_options precompression_;
     static_root_resident_options resident_;
     mutable std::mutex snapshot_mutex_;

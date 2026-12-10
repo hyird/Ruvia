@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <asio/buffer.hpp>
+#include <asio/error.hpp>
 #include <asio/ip/udp.hpp>
 #include <openssl/ssl.h>
 
@@ -232,7 +233,8 @@ public:
         receive_buffers_{std::vector<std::byte>(), std::vector<std::byte>()},
         socket_{},
         old_socket_{},
-        packet_() {
+        packet_bytes_(pool.config().http3_.max_datagram_bytes_),
+        close_packet_bytes_(pool.config().http3_.max_datagram_bytes_) {
         if (!shared_tls_.ticket_cb_installed_) {
             SSL_CTX_sess_set_new_cb(shared_tls_.context_.native_handle(), save_ticket);
             shared_tls_.ticket_cb_installed_ = true;
@@ -605,7 +607,7 @@ public:
         auto& response = item.response_;
         // Credit not retained below returns when this scope ends.
         auto credit = std::move(value).take_credit();
-        const auto bytes = value.bytes();
+        const auto bytes = value.text();
         pool_.wire_counters().received_ += bytes.size();
         if (item.retry_425_) {
             return;
@@ -627,26 +629,30 @@ public:
                 break;
         }
     }
-    void consume_stream_event(stream& item, const http_stream_message_end_event& value) {
+    void consume_stream_event(stream& item, http_stream_message_end_event& value) {
         auto& response = item.response_;
         if (item.retry_425_) {
             item.retry_ = true;
             item.done_ = true;
-        } else if (response.tunnel_ && response.tunnel_->accepted_) {
-            if (!value.trailers().empty()) {
-                retain_http_client_trailers(response, value.trailers());
-            }
-            response.tunnel_->receive_ended_ = true;
-            if (item.websocket_ && item.write_stopped_ && item.stop_sending_error_ == http3_error_code::no_error) {
-                complete_websocket_tunnel(item);
-            } else if (response.tunnel_->output_.ended_ || response.tunnel_->output_.stopped_) {
-                item.done_ = true;
-            }
         } else {
             finish_multiplexed_client_body(response, value, item.timeout_, pool_.config().max_response_bytes_);
             if (response.upload_ && !response.upload_->output_.ended_ && !item.request_end_submitted_) {
                 response.upload_->output_.stop();
             }
+            item.done_ = true;
+        }
+        item.timer_.read_deadline_.reset();
+        response.body_signal_.notify();
+    }
+    void consume_stream_event(stream& item, const http_stream_tunnel_end_event&) {
+        auto& response = item.response_;
+        if (!response.tunnel_ || !response.tunnel_->accepted_) {
+            throw http_client_error(make_error_code(http_client_errc::protocol_error), "unexpected HTTP/3 tunnel end");
+        }
+        response.tunnel_->receive_ended_ = true;
+        if (item.websocket_ && item.write_stopped_ && item.stop_sending_error_ == http3_error_code::no_error) {
+            complete_websocket_tunnel(item);
+        } else if (response.tunnel_->output_.ended_ || response.tunnel_->output_.stopped_ || item.request_end_flushed_) {
             item.done_ = true;
         }
         item.timer_.read_deadline_.reset();
@@ -690,7 +696,7 @@ public:
     }
     void consume_stream_event(stream& item, const http_stream_closed_event& value) {
         auto& response = item.response_;
-        const auto code = value.error_as<http3_error_code>();
+        const auto code = value.try_http3_error().value_or(http3_error_code::no_error);
         const std::optional<http3_error_code> error = code == http3_error_code::no_error ? std::nullopt : std::optional<http3_error_code>(code);
         if (!error && item.request_end_submitted_) {
             // An H3_NO_ERROR close after request FIN confirms the stream's
@@ -717,7 +723,7 @@ public:
         }
         const auto bound = pool_.config().max_response_bytes_;
         const auto available = bound - (std::min)(bound, response.http3_datagram_bytes_);
-        const auto payload_bytes = value.payload().size();
+        const auto payload_bytes = value.bytes().size();
         if (response.http3_datagrams_->size() >= 64 || payload_bytes > available) {
             return;
         }
@@ -725,7 +731,7 @@ public:
             return;
         }
         try {
-            response.http3_datagrams_->push_back(std::move(value).take_payload());
+            response.http3_datagrams_->push_back(std::move(value).take_text());
         } catch (...) {
             response.datagram_reservation_.shrink_to(response.http3_datagram_bytes_);
             throw;
@@ -753,8 +759,10 @@ public:
                 consume_event(*final_head);
             } else if (auto* data = event->data()) {
                 consume_event(*data);
-            } else if (const auto* end = event->message_end()) {
+            } else if (auto* end = event->message_end()) {
                 consume_event(*end);
+            } else if (const auto* tunnel_end = event->tunnel_end()) {
+                consume_event(*tunnel_end);
             } else if (const auto* action = event->transport_action()) {
                 consume_event(*action);
             } else if (const auto* closed = event->stream_closed()) {
@@ -808,14 +816,15 @@ public:
             return;
         }
         try {
-            const auto close_result = quic_->next_datagram(pool_.config().http3_.max_datagram_bytes_, http3_quic_now(), packet_);
-            if (close_result.status_ == http3_quic_status::accepted && !packet_.bytes_.empty()) {
-                if (packet_.path_.remote_.port().value() != 0) {
-                    const auto remote = to_asio_udp_endpoint(packet_.path_.remote_);
+            const auto close_result = quic_->next_datagram(std::span(close_packet_bytes_), http3_quic_now());
+            if (close_result.status_ == http3_quic_status::accepted && close_result.written_bytes_ != 0) {
+                if (close_result.path_.remote_.port().value() != 0) {
+                    const auto remote = to_asio_udp_endpoint(close_result.path_.remote_);
+                    const auto payload = std::span(close_packet_bytes_.data(), close_result.written_bytes_);
                     std::error_code error;
-                    (void)socket_->send_to(asio::buffer(packet_.bytes_), remote, 0, error);
+                    (void)socket_->send_to(asio::buffer(payload), remote, 0, error);
                     if (error) {
-                        (void)socket_->send(asio::buffer(packet_.bytes_), 0, error);
+                        (void)socket_->send(asio::buffer(payload), 0, error);
                     }
                 }
             }
@@ -880,18 +889,18 @@ public:
                 }
                 std::size_t burst = 0;
                 for (; open_ && burst != 32; ++burst) {
-                    const auto result = quic_->next_datagram(pool_.config().http3_.max_datagram_bytes_, http3_quic_now(), packet_);
+                    const auto result = quic_->next_datagram(std::span(packet_bytes_), http3_quic_now());
                     packet_pending_ = result.status_ == http3_quic_status::accepted;
                     step_quic(result.status_);
                     if (result.status_ == http3_quic_status::would_block) {
                         break;
                     }
-                    if (packet_.path_.remote_.port().value() == 0) {
+                    if (result.path_.remote_.port().value() == 0) {
                         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid QUIC output path");
                     }
-                    const auto remote = to_asio_udp_endpoint(packet_.path_.remote_);
+                    const auto remote = to_asio_udp_endpoint(result.path_.remote_);
                     auto* output = socket_.get();
-                    if (old_local_.port() != 0 && to_asio_udp_endpoint(packet_.path_.local_) == old_local_) {
+                    if (old_local_.port() != 0 && to_asio_udp_endpoint(result.path_.local_) == old_local_) {
                         if (!old_socket_ || !old_socket_->is_open()) {
                             packet_pending_ = false;
                             continue;
@@ -899,8 +908,9 @@ public:
                         output = old_socket_.get();
                     }
                     sending_socket_ = output;
+                    const auto payload = std::span(packet_bytes_.data(), result.written_bytes_);
                     const auto sent = co_await async_asio<std::size_t>([&](auto handler) {
-                        output->async_send_to(asio::buffer(packet_.bytes_), remote, std::move(handler));
+                        output->async_send_to(asio::buffer(payload), remote, std::move(handler));
                     });
                     sending_socket_ = nullptr;
                     packet_pending_ = false;
@@ -1027,7 +1037,7 @@ public:
             throw std::logic_error("HTTP/3 connect requires a selected resolver endpoint");
         }
         const auto resolved_peer_ip = to_ip_address(connect_endpoint_->address()).normalized_ipv4();
-        if (pool_.config().address_validator_ && !(*pool_.config().address_validator_)(resolved_peer_ip, connect_endpoint_->port())) {
+        if (pool_.config().address_validator_ && !(*pool_.config().address_validator_)(resolved_peer_ip, port_number(connect_endpoint_->port()))) {
             throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP/3 dial address rejected");
         }
         remote_ = *connect_endpoint_;
@@ -1081,7 +1091,8 @@ public:
         };
         const auto receive_window = (std::max)(std::uint64_t{64 * 1024}, (std::min)(std::uint64_t{16 * 1024 * 1024}, static_cast<std::uint64_t>(config.max_response_bytes_)));
         const auto remaining = bound.remaining();
-        const http3_quic_connection_options options{.configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks, .owner_callbacks_ = owner_callbacks, .source_connection_id_ = random_cid(), .destination_connection_id_ = random_cid(), .initial_path_ = path(local_, remote_), .initial_timestamp_ = http3_quic_now(), .handshake_timeout_ = remaining ? http3_quic_duration(timeout_duration(*remaining)) : (std::chrono::nanoseconds::max)(), .idle_timeout_ = std::chrono::nanoseconds{0}, .initial_max_data_ = receive_window, .initial_max_stream_data_ = 64 * 1024, .max_udp_payload_size_ = config.http3_.max_datagram_bytes_, .callback_context_ = this, .http3_ = {.max_concurrent_streams_ = config.http3_.max_concurrent_streams_, .max_stream_output_bytes_ = config.http3_.max_stream_output_bytes_, .enable_h3_datagram_ = true, .request_target_policy_ = config.request_target_policy_}};
+        const auto handshake_timeout = remaining ? std::optional{(std::max)(http3_quic_duration(timeout_duration(*remaining)), std::chrono::nanoseconds{1})} : std::nullopt;
+        const http3_quic_client_options options{.configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks, .owner_callbacks_ = owner_callbacks, .source_connection_id_ = random_cid(), .destination_connection_id_ = random_cid(), .initial_path_ = path(local_, remote_), .initial_timestamp_ = http3_quic_now(), .handshake_timeout_ = handshake_timeout, .idle_timeout_ = std::nullopt, .initial_max_data_ = receive_window, .initial_max_stream_data_ = 64 * 1024, .max_udp_payload_size_ = config.http3_.max_datagram_bytes_, .callback_context_ = this, .http3_ = {.max_concurrent_streams_ = config.http3_.max_concurrent_streams_, .max_stream_output_bytes_ = config.http3_.max_stream_output_bytes_, .enable_h3_datagram_ = true, .request_target_policy_ = config.request_target_policy_}};
         quic_.emplace(http3_quic_connection::client(options));
         tls_->bind(*quic_);
         if (allow_early && config.http3_.enable_early_data_ && ticket != nullptr && ticket->session_ && ticket->params_size_ && ticket->settings_valid_ && SSL_SESSION_get_max_early_data(ticket->session_.get()) != 0) {
@@ -1243,7 +1254,8 @@ public:
     asio::ip::udp::endpoint local_, old_local_, remote_;
     std::optional<asio::ip::udp::endpoint> connect_endpoint_;
     worker_signal* race_signal_{};
-    http3_quic_datagram packet_;
+    std::vector<std::byte> packet_bytes_;
+    std::vector<std::byte> close_packet_bytes_;
     std::exception_ptr failure_;
     std::uint64_t generation_{};
     std::uint64_t connection_id_{};
@@ -1441,11 +1453,20 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, const oper
         if (race.reason_) {
             throw http_client_error(*race.reason_, "HTTP/3 endpoint selection stopped");
         }
-        auto resolved = co_await race.pool_.resolve_addresses(host, port, race.resolver_, bound);
+        auto resolved = co_await race.pool_.resolve_addresses(host, port_number(port), race.resolver_, bound);
         if (race.reason_) {
             throw http_client_error(*race.reason_, "HTTP/3 resolution stopped");
         }
         if (resolved.error_ || (!resolved.literal_ && resolved.addresses_.empty())) {
+            if (bound.expired() || resolved.error_ == asio::error::timed_out) {
+                throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 DNS resolution timed out");
+            }
+            if (!race.pool_.worker().accepting() && resolved.error_ == asio::error::operation_aborted) {
+                throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client is closing");
+            }
+            if (resolved.error_ == asio::error::no_buffer_space) {
+                throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP/3 DNS resolution queue full");
+            }
             throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP/3 DNS resolution failed");
         }
 
@@ -1583,6 +1604,8 @@ bool http3_client_connection::active() const noexcept {
 http3_client_connection::http3_client_connection(http_client_pool& pool, http3_client_tls& tls, std::size_t index, std::uint64_t serial, std::string_view host, std::uint16_t port, std::string_view server_name) :
     tls_(tls),
     route_{.host_ = std::string(host), .port_ = port, .server_name_ = std::string(server_name)},
+    origin_key_(make_http_origin_pool_key(http_scheme::https, origin_pool_key_host(server_name, host), port, pool.config().tls_profile_id())),
+    index_(index),
     serial_(serial),
     session_(std::make_unique<session>(pool, tls_, route_, index)),
     race_(std::make_unique<address_race>(pool, tls_, route_, index)) {}
@@ -1948,7 +1971,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
     throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 request attempts exhausted");
 }
 
-task<void> http3_client_connection::migrate(std::string_view local_address, std::uint16_t port, const operation_deadline& timeout, stop_token stop) {
+task<void> http3_client_connection::migrate(ip_address local_address, std::uint16_t port, const operation_deadline& timeout, stop_token stop) {
     if (stop.stop_requested()) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 migration cancelled");
     }
@@ -1989,14 +2012,10 @@ task<void> http3_client_connection::migrate(std::string_view local_address, std:
         }
     };
     check();
-    const auto parsed_address = try_parse_asio_ip_address(local_address);
-    if (!parsed_address) {
-        throw http_client_error(make_error_code(http_client_errc::connect_failed), "invalid HTTP/3 migration local IP address");
-    }
     auto replacement = std::make_unique<asio::ip::udp::socket>(self.pool_.io_context());
     asio::ip::udp::endpoint local;
     try {
-        const asio::ip::udp::endpoint requested(*parsed_address, port);
+        const asio::ip::udp::endpoint requested(to_asio_address(local_address), port);
         if (requested.protocol() != self.remote_.protocol()) {
             throw http_client_error(make_error_code(http_client_errc::connect_failed), "HTTP/3 migration address family mismatch");
         }

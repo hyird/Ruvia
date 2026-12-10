@@ -38,7 +38,6 @@ struct websocket_eof_observation final {
     std::atomic<bool> read_overlap_rejected_{};
     std::atomic<bool> write_overlap_rejected_{};
     std::atomic<bool> failed_{};
-    std::atomic<bool> inform_rejected_{};
     std::atomic<bool> send_read_rejected_{};
     std::atomic<bool> send_close_rejected_{};
     std::atomic<bool> send_during_read_rejected_{};
@@ -84,8 +83,7 @@ class http1_websocket_routes final {
     RUVIA_GET_WS("/http1-websocket-small-message", echo_all, small_message);
     RUVIA_ROUTES_END
 
-    ruvia::task<void> echo_all(ruvia::context& context_value) {
-        auto& websocket_value = context_value.websocket();
+    ruvia::task<void> echo_all(ruvia::upgraded_context&, ruvia::websocket& websocket_value) {
         for (;;) {
             auto message = co_await websocket_value.read();
             if (!message.has_value()) {
@@ -95,25 +93,24 @@ class http1_websocket_routes final {
         }
     }
 
-    ruvia::task<void> accept_only(ruvia::context&) {
+    ruvia::task<void> accept_only(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
 
     // Fails the way an awaited upstream request whose connection was reset
     // does; the inbound websocket itself is healthy.
-    ruvia::task<void> fail_on_upstream_reset(ruvia::context& context_value) {
-        const auto message = co_await context_value.websocket().read();
+    ruvia::task<void> fail_on_upstream_reset(ruvia::upgraded_context&, ruvia::websocket& websocket_value) {
+        const auto message = co_await websocket_value.read();
         if (message.has_value()) {
             throw std::system_error(asio::error::make_error_code(asio::error::connection_reset), "upstream request");
         }
     }
 
-    ruvia::task<void> write_stalled(ruvia::context& context_value) {
-        co_await context_value.websocket().binary(std::string(stalled_payload_size, 'w'));
+    ruvia::task<void> write_stalled(ruvia::upgraded_context&, ruvia::websocket& websocket_value) {
+        co_await websocket_value.binary(std::string(stalled_payload_size, 'w'));
     }
 
-    ruvia::task<void> write_with_pending_read(ruvia::context& context_value) {
-        auto& websocket_value = context_value.websocket();
+    ruvia::task<void> write_with_pending_read(ruvia::upgraded_context& context_value, ruvia::websocket& websocket_value) {
         ruvia::task_scope writes(context_value.worker());
         const auto send = [&]() -> ruvia::task<void> {
             co_await websocket_value.binary(std::string(stalled_payload_size, 'w'));
@@ -141,8 +138,7 @@ class http1_websocket_routes final {
     // Never reads, so no Pong is ever polled. Idle long enough for a Ping to
     // go out and its Pong window to lapse unobserved, then keep writing; the
     // peer answers every Ping.
-    ruvia::task<void> write_without_reading(ruvia::context& context_value) {
-        auto& websocket_value = context_value.websocket();
+    ruvia::task<void> write_without_reading(ruvia::upgraded_context& context_value, ruvia::websocket& websocket_value) {
         if (co_await ruvia::sleep_for(context_value.worker(), std::chrono::milliseconds(300)) != ruvia::sleep_status::elapsed) {
             co_return;
         }
@@ -157,9 +153,8 @@ class http1_websocket_routes final {
 
     // send(websocket_message&&) borrows the read buffer, so it claims the read
     // lane at the call and holds it until the frame is written or dropped.
-    ruvia::task<void> echo_send(ruvia::context& context_value) {
+    ruvia::task<void> echo_send(ruvia::upgraded_context& context_value, ruvia::websocket& websocket_value) {
         auto& observed_value = *context_value.worker_state<std::shared_ptr<websocket_eof_observation>>();
-        auto& websocket_value = context_value.websocket();
         try {
             auto first = co_await websocket_value.read();
             if (!first.has_value()) {
@@ -206,9 +201,8 @@ class http1_websocket_routes final {
         }
     }
 
-    ruvia::task<void> close_exclusively(ruvia::context& context_value) {
+    ruvia::task<void> close_exclusively(ruvia::upgraded_context& context_value, ruvia::websocket& websocket_value) {
         auto& observed_value = *context_value.worker_state<std::shared_ptr<websocket_eof_observation>>();
-        auto& websocket_value = context_value.websocket();
         ruvia::task_scope closing(context_value.worker());
         closing.spawn(websocket_value.close());
         unsigned rejected = 0;
@@ -232,16 +226,14 @@ class http1_websocket_routes final {
         observed_value.close_completed_ = true;
     }
 
-    ruvia::task<void> read_until_eof(ruvia::context& context_value) {
+    ruvia::task<void> read_until_eof(ruvia::upgraded_context& context_value, ruvia::websocket& websocket_value) {
         auto& observed_value = *context_value.worker_state<std::shared_ptr<websocket_eof_observation>>();
-        auto& websocket_value = context_value.websocket();
-        // The 101 head is committed: a 1xx head written now would land inside
-        // the frame stream.
-        try {
-            co_await context_value.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
-        } catch (const std::logic_error&) {
-            observed_value.inform_rejected_ = true;
-        }
+        // The 101 head is committed: upgraded_context omits inform() at compile time.
+        static_assert([]<typename ctx_type>(ctx_type*) {
+            return !requires(ctx_type& c) {
+                c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
+            };
+        }(static_cast<ruvia::upgraded_context*>(nullptr)));
         try {
             auto first_read = websocket_value.read();
             auto last_read = websocket_value.read();
@@ -256,7 +248,7 @@ class http1_websocket_routes final {
             ruvia::task_scope reads(context_value.worker());
             const auto receive = [&]() -> ruvia::task<void> {
                 const auto first = co_await std::move(first_read);
-                observed_value.first_message_ = first.has_value() && first->payload() == std::string_view("hi");
+                observed_value.first_message_ = first.has_value() && first->text() == std::string_view("hi");
             };
             reads.spawn(receive());
             try {
@@ -287,7 +279,7 @@ class http1_websocket_routes final {
     }
 };
 
-bool zero_mask(void*, ruvia::websocket_mask_key_type& key) noexcept {
+bool zero_mask(void*, ruvia::websocket_mask_key& key) noexcept {
     key = {};
     return true;
 }
@@ -477,7 +469,6 @@ TEST(Ruvia, http1_websocket_read_reports_orderly_peer_eof_as_end) {
     websocket_eof_observed->read_overlap_rejected_ = false;
     websocket_eof_observed->write_overlap_rejected_ = false;
     websocket_eof_observed->failed_ = false;
-    websocket_eof_observed->inform_rejected_ = false;
     ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
@@ -558,7 +549,6 @@ TEST(Ruvia, http1_websocket_read_reports_orderly_peer_eof_as_end) {
     EXPECT_TRUE(websocket_eof_observed->read_overlap_rejected_);
     EXPECT_TRUE(websocket_eof_observed->write_overlap_rejected_);
     EXPECT_TRUE(!websocket_eof_observed->failed_);
-    EXPECT_TRUE(websocket_eof_observed->inform_rejected_);
 }
 
 TEST(Ruvia, http1_websocket_close_excludes_reads_writes_and_another_close) {
@@ -817,7 +807,7 @@ TEST(Ruvia, http1_websocket_heartbeat_does_not_abort_an_unread_responsive_peer) 
     ruvia::http_io_buffer peer_input;
     ruvia::websocket_connection peer(peer_input, {.role_ = ruvia::websocket_connection_role::client, .mask_key_generator_ = &http1_websocket_test::zero_mask});
     const auto flush = [&] {
-        const std::string bytes_value(peer.output_plan().bytes());
+        const std::string bytes_value(peer.output_plan().frame_text());
         if (!bytes_value.empty()) {
             asio::write(client, asio::buffer(bytes_value));
         }
@@ -837,7 +827,7 @@ TEST(Ruvia, http1_websocket_heartbeat_does_not_abort_an_unread_responsive_peer) 
                 ++pings;
                 flush();
             } else if (const auto* close = event->close()) {
-                close_code = close->close_code();
+                close_code = close->close_code() ? std::optional<std::uint16_t>(close->close_code()->value()) : std::nullopt;
                 flush();
             } else {
                 break;
@@ -1069,7 +1059,7 @@ TEST(Ruvia, http1_websocket_deflate_echoes_with_shared_and_takeover_codecs) {
         ruvia::http_io_buffer peer_input;
         ruvia::websocket_connection peer(peer_input, {.message_limit_ = ruvia::protocol_byte_limit::unlimited(), .compression_ = {.enabled_ = true, .server_no_context_takeover_ = !takeover, .client_no_context_takeover_ = !takeover}, .role_ = ruvia::websocket_connection_role::client, .mask_key_generator_ = &http1_websocket_test::zero_mask});
         const auto flush = [&] {
-            const std::string bytes_value(peer.output_plan().bytes());
+            const std::string bytes_value(peer.output_plan().frame_text());
             asio::write(client, asio::buffer(bytes_value));
             EXPECT_TRUE(peer.consume_output(bytes_value.size()) == ruvia::websocket_output_consume_status::drained);
         };
@@ -1082,7 +1072,7 @@ TEST(Ruvia, http1_websocket_deflate_echoes_with_shared_and_takeover_codecs) {
             for (;;) {
                 if (const auto event = peer.next_event()) {
                     if (const auto* message = event->message()) {
-                        EXPECT_TRUE(message->payload() == payload);
+                        EXPECT_TRUE(message->text() == payload);
                         return wire_bytes;
                     }
                     // A heartbeat Ping queues its Pong.
@@ -1161,9 +1151,8 @@ class http1_tunnel_routes final {
     RUVIA_CONNECT("http1-target.test:443", tunnel);
     RUVIA_ROUTES_END
 
-    ruvia::task<void> tunnel(ruvia::context& context_value) {
+    ruvia::task<void> tunnel(ruvia::upgraded_context& context_value, ruvia::http_tunnel& tunnel_value) {
         auto& observed_value = *context_value.worker_state<std::shared_ptr<observation>>();
-        auto& tunnel_value = context_value.tunnel();
         if (observed_value.finish_first_) {
             co_await tunnel_value.finish();
         }

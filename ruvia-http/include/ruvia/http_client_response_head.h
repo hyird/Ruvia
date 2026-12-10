@@ -2,10 +2,8 @@
 
 #include <cstdint>
 #include <optional>
-#include <span>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_header.h"
@@ -59,10 +57,10 @@ public:
     // or selected for the application, even when their media-type syntax is invalid.
     // Content-Encoding is also retained without interpreting coding-list syntax;
     // content-decoding APIs validate it independently of message framing.
-    [[nodiscard]] std::span<const http_header> headers() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const http_field_block& headers() const& noexcept RUVIA_LIFETIMEBOUND {
         return headers_;
     }
-    [[nodiscard]] std::span<const http_header> headers() const&& = delete;
+    const http_field_block& headers() const&& = delete;
 
     // Case-insensitive lookup; the first field line wins.
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
@@ -78,7 +76,7 @@ public:
 
     // Transfers the owned parsed fields to a consumer that retains the head's
     // metadata but needs to extend the fields' lifetime independently.
-    [[nodiscard]] std::vector<http_header> take_headers() && noexcept {
+    [[nodiscard]] http_field_block take_headers() && noexcept {
         return std::move(headers_);
     }
 
@@ -91,7 +89,7 @@ private:
 
     http_received_status status_;
     http_protocol_version protocol_version_;
-    std::vector<http_header> headers_;
+    http_field_block headers_;
     std::optional<std::uint64_t> content_length_;
 };
 

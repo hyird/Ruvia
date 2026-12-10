@@ -4,13 +4,21 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 #include <gtest/gtest.h>
+#include <openssl/bio.h>
+#include <openssl/ec.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
 
+#include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/session.h"
 
 TEST(Ruvia, crypto_sha256_matches_known_vectors_and_streams_beyond_inline_storage) {
@@ -120,13 +128,13 @@ TEST(Ruvia, session_store_cookie_signing) {
     tampered.back() = tampered.back() == 'A' ? 'B' : 'A';
     EXPECT_FALSE(signed_store.verify_cookie_id(tampered).has_value());
 
-    const auto attrs = signed_store.cookie_attributes(true);
+    const auto attrs = signed_store.cookie_attributes(ruvia::http_scheme::https);
     EXPECT_EQ(attrs.http_only_, ruvia::cookie_attribute_policy::emit);
     EXPECT_EQ(attrs.secure_, ruvia::cookie_attribute_policy::emit);
     EXPECT_EQ(attrs.path_.view(), "/app");
     EXPECT_EQ(attrs.domain_.view(), "example.com");
 
-    const auto del_attrs = signed_store.deletion_cookie_attributes(false);
+    const auto del_attrs = signed_store.deletion_cookie_attributes(ruvia::http_scheme::http);
     EXPECT_TRUE(del_attrs.max_age_ == std::chrono::seconds{0} || del_attrs.expires_ == ruvia::cookie_deletion_expires);
     EXPECT_EQ(del_attrs.secure_, ruvia::cookie_attribute_policy::omit);
 
@@ -148,4 +156,170 @@ TEST(Ruvia, session_store_cookie_signing) {
     ASSERT_TRUE(long_verified.has_value());
     EXPECT_EQ(*long_verified, valid_id);
     EXPECT_FALSE(signed_store.verify_cookie_id(long_wire).has_value());
+}
+
+namespace {
+
+struct pem_keypair final {
+    std::string private_pem_;
+    std::string public_pem_;
+};
+
+[[nodiscard]] std::string bio_to_string(BIO* bio) {
+    char* data = nullptr;
+    const long len = BIO_get_mem_data(bio, &data);
+    if (len <= 0 || data == nullptr) {
+        throw std::runtime_error("OpenSSL BIO_get_mem_data failed");
+    }
+    return std::string(data, static_cast<std::size_t>(len));
+}
+
+[[nodiscard]] pem_keypair export_pem_keypair(EVP_PKEY* raw_key) {
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(raw_key, &EVP_PKEY_free);
+    if (!key) {
+        throw std::runtime_error("OpenSSL EVP key generation failed");
+    }
+    std::unique_ptr<BIO, decltype(&BIO_free)> priv_bio(BIO_new(BIO_s_mem()), &BIO_free);
+    std::unique_ptr<BIO, decltype(&BIO_free)> pub_bio(BIO_new(BIO_s_mem()), &BIO_free);
+    if (!priv_bio || !pub_bio) {
+        throw std::runtime_error("OpenSSL BIO_new failed");
+    }
+    if (PEM_write_bio_PrivateKey(priv_bio.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) != 1) {
+        throw std::runtime_error("PEM_write_bio_PrivateKey failed");
+    }
+    if (PEM_write_bio_PUBKEY(pub_bio.get(), key.get()) != 1) {
+        throw std::runtime_error("PEM_write_bio_PUBKEY failed");
+    }
+    return {
+        .private_pem_ = bio_to_string(priv_bio.get()),
+        .public_pem_ = bio_to_string(pub_bio.get()),
+    };
+}
+
+[[nodiscard]] pem_keypair generate_rsa_keypair(unsigned int bits) {
+    return export_pem_keypair(EVP_RSA_gen(bits));
+}
+
+[[nodiscard]] pem_keypair generate_ec_keypair(const char* curve) {
+    return export_pem_keypair(EVP_EC_gen(curve));
+}
+
+[[nodiscard]] pem_keypair generate_ed25519_keypair() {
+    return export_pem_keypair(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"));
+}
+
+}  // namespace
+
+TEST(Ruvia, crypto_asymmetric_sign_and_verify_roundtrip_and_tamper_resistance) {
+    using ruvia::as_bytes;
+    using ruvia::asymmetric_crypto_error;
+    using ruvia::asymmetric_signature_algorithm;
+
+    const auto rsa_1 = generate_rsa_keypair(2048);
+    const auto rsa_2 = generate_rsa_keypair(2048);
+    const auto ec_1 = generate_ec_keypair("P-256");
+    const auto ec_2 = generate_ec_keypair("P-256");
+    const auto ed_1 = generate_ed25519_keypair();
+    const auto ed_2 = generate_ed25519_keypair();
+
+    struct algorithm_case final {
+        asymmetric_signature_algorithm algorithm_;
+        const pem_keypair* primary_;
+        const pem_keypair* secondary_;
+        std::size_t expected_sig_bytes_;
+    };
+
+    const std::array<algorithm_case, 3> cases{{
+        {asymmetric_signature_algorithm::rs256, &rsa_1, &rsa_2, 256},
+        {asymmetric_signature_algorithm::es256, &ec_1, &ec_2, 64},
+        {asymmetric_signature_algorithm::eddsa, &ed_1, &ed_2, 64},
+    }};
+
+    const std::string_view message("asymmetric\0payload-bytes", 24);
+    for (const auto& entry : cases) {
+        const auto sig = ruvia::sign_asymmetric(entry.algorithm_, entry.primary_->private_pem_, as_bytes(message));
+        ASSERT_TRUE(sig.has_value());
+        EXPECT_EQ(sig->size(), entry.expected_sig_bytes_);
+
+        const auto verified = ruvia::verify_asymmetric(entry.algorithm_, entry.primary_->public_pem_, as_bytes(message), as_bytes(*sig));
+        EXPECT_TRUE(verified.has_value());
+
+        // Empty message roundtrip also succeeds.
+        const auto empty_sig = ruvia::sign_asymmetric(entry.algorithm_, entry.primary_->private_pem_, ruvia::byte_view{});
+        ASSERT_TRUE(empty_sig.has_value());
+        EXPECT_TRUE(ruvia::verify_asymmetric(entry.algorithm_, entry.primary_->public_pem_, ruvia::byte_view{}, as_bytes(*empty_sig)).has_value());
+
+        // Tamper message byte.
+        std::string tampered_message(message);
+        tampered_message[0] ^= 0x01;
+        const auto bad_msg = ruvia::verify_asymmetric(entry.algorithm_, entry.primary_->public_pem_, as_bytes(tampered_message), as_bytes(*sig));
+        ASSERT_FALSE(bad_msg.has_value());
+        EXPECT_EQ(bad_msg.error(), asymmetric_crypto_error::verification_failed);
+
+        // Tamper last signature byte.
+        std::string tampered_sig(*sig);
+        tampered_sig.back() = static_cast<char>(static_cast<unsigned char>(tampered_sig.back()) ^ 0x01U);
+        const auto bad_sig = ruvia::verify_asymmetric(entry.algorithm_, entry.primary_->public_pem_, as_bytes(message), as_bytes(tampered_sig));
+        ASSERT_FALSE(bad_sig.has_value());
+        EXPECT_EQ(bad_sig.error(), asymmetric_crypto_error::verification_failed);
+
+        // Cross-keypair verification with another valid key of the same algorithm.
+        const auto wrong_key = ruvia::verify_asymmetric(entry.algorithm_, entry.secondary_->public_pem_, as_bytes(message), as_bytes(*sig));
+        ASSERT_FALSE(wrong_key.has_value());
+        EXPECT_EQ(wrong_key.error(), asymmetric_crypto_error::verification_failed);
+
+        // Empty signature is rejected as invalid_signature.
+        const auto empty_signature = ruvia::verify_asymmetric(entry.algorithm_, entry.primary_->public_pem_, as_bytes(message), ruvia::byte_view{});
+        ASSERT_FALSE(empty_signature.has_value());
+        EXPECT_EQ(empty_signature.error(), asymmetric_crypto_error::invalid_signature);
+    }
+
+    // Cross-algorithm / wrong key-type confusion must be rejected with invalid_key.
+    const std::string dummy_sig_64(64, '\x42');
+    const std::string dummy_sig_256(256, '\x42');
+    EXPECT_EQ(ruvia::sign_asymmetric(asymmetric_signature_algorithm::rs256, ec_1.private_pem_, as_bytes("msg")).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::sign_asymmetric(asymmetric_signature_algorithm::rs256, ed_1.private_pem_, as_bytes("msg")).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::sign_asymmetric(asymmetric_signature_algorithm::es256, rsa_1.private_pem_, as_bytes("msg")).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::sign_asymmetric(asymmetric_signature_algorithm::es256, ed_1.private_pem_, as_bytes("msg")).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::sign_asymmetric(asymmetric_signature_algorithm::eddsa, rsa_1.private_pem_, as_bytes("msg")).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::sign_asymmetric(asymmetric_signature_algorithm::eddsa, ec_1.private_pem_, as_bytes("msg")).error(), asymmetric_crypto_error::invalid_key);
+
+    EXPECT_EQ(ruvia::verify_asymmetric(asymmetric_signature_algorithm::rs256, ec_1.public_pem_, as_bytes("msg"), as_bytes(dummy_sig_256)).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::verify_asymmetric(asymmetric_signature_algorithm::rs256, ed_1.public_pem_, as_bytes("msg"), as_bytes(dummy_sig_256)).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::verify_asymmetric(asymmetric_signature_algorithm::es256, rsa_1.public_pem_, as_bytes("msg"), as_bytes(dummy_sig_64)).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::verify_asymmetric(asymmetric_signature_algorithm::es256, ed_1.public_pem_, as_bytes("msg"), as_bytes(dummy_sig_64)).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::verify_asymmetric(asymmetric_signature_algorithm::eddsa, rsa_1.public_pem_, as_bytes("msg"), as_bytes(dummy_sig_64)).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::verify_asymmetric(asymmetric_signature_algorithm::eddsa, ec_1.public_pem_, as_bytes("msg"), as_bytes(dummy_sig_64)).error(), asymmetric_crypto_error::invalid_key);
+
+    // Wrong EC curve (P-384 passed to ES256), weak 1024-bit RSA, empty PEM, and corrupted PEM all return invalid_key.
+    const auto p384 = generate_ec_keypair("P-384");
+    EXPECT_EQ(ruvia::sign_asymmetric(asymmetric_signature_algorithm::es256, p384.private_pem_, as_bytes("msg")).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::verify_asymmetric(asymmetric_signature_algorithm::es256, p384.public_pem_, as_bytes("msg"), as_bytes(dummy_sig_64)).error(), asymmetric_crypto_error::invalid_key);
+
+    const auto weak_rsa = generate_rsa_keypair(1024);
+    EXPECT_EQ(ruvia::sign_asymmetric(asymmetric_signature_algorithm::rs256, weak_rsa.private_pem_, as_bytes("msg")).error(), asymmetric_crypto_error::invalid_key);
+    EXPECT_EQ(ruvia::verify_asymmetric(asymmetric_signature_algorithm::rs256, weak_rsa.public_pem_, as_bytes("msg"), as_bytes(dummy_sig_256)).error(), asymmetric_crypto_error::invalid_key);
+
+    for (const auto alg : {asymmetric_signature_algorithm::rs256, asymmetric_signature_algorithm::es256, asymmetric_signature_algorithm::eddsa}) {
+        const auto& dummy_sig = alg == asymmetric_signature_algorithm::rs256 ? dummy_sig_256 : dummy_sig_64;
+        for (const std::string_view bad_pem : {std::string_view{}, std::string_view("not-a-pem"), std::string_view("-----BEGIN PUBLIC KEY-----\ncorrupted\n-----END PUBLIC KEY-----\n")}) {
+            EXPECT_EQ(ruvia::sign_asymmetric(alg, bad_pem, as_bytes("msg")).error(), asymmetric_crypto_error::invalid_key);
+            EXPECT_EQ(ruvia::verify_asymmetric(alg, bad_pem, as_bytes("msg"), as_bytes(dummy_sig)).error(), asymmetric_crypto_error::invalid_key);
+        }
+    }
+}
+
+TEST(Ruvia, crypto_verify_signed_cookie_value_handles_oversized_wire_and_validates_inputs) {
+    const std::string oversized_signed(ruvia::max_http_header_bytes + 1, 'x');
+    EXPECT_FALSE(ruvia::verify_signed_cookie_value("cookie-secret-key", "sid", oversized_signed).has_value());
+
+    const std::string valid_signed = ruvia::sign_cookie_value("cookie-secret-key", "sid", "val");
+    EXPECT_THROW((void)ruvia::verify_signed_cookie_value("", "sid", valid_signed), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::sign_cookie_value("", "sid", "val"), std::invalid_argument);
+
+    const std::string oversized_name(ruvia::max_http_header_bytes + 1, 'n');
+    for (const std::string_view bad_name : {std::string_view{}, std::string_view("bad;name"), std::string_view("bad name"), std::string_view("bad=name"), std::string_view(oversized_name)}) {
+        EXPECT_THROW((void)ruvia::verify_signed_cookie_value("cookie-secret-key", bad_name, valid_signed), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::sign_cookie_value("cookie-secret-key", bad_name, "val"), std::invalid_argument);
+    }
 }

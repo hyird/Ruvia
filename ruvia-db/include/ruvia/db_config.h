@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_DATABASE
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +11,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_transport_config.h"
+#include "ruvia/entity_storage.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/timeout_duration.h"
 
@@ -36,21 +39,29 @@ enum class db_transaction_access_mode : std::uint8_t {
     read_only,
 };
 
+enum class db_statement_policy : std::uint8_t {
+    cached,
+    unnamed_one_shot,
+};
+
 struct db_transaction_options final {
     db_transaction_isolation isolation_{db_transaction_isolation::default_};
     db_transaction_access_mode access_mode_{db_transaction_access_mode::default_};
+    std::uint32_t max_retries_{0};
+    timeout_duration retry_base_delay_{std::chrono::milliseconds(5)};
+    timeout_duration retry_max_delay_{std::chrono::milliseconds(200)};
 };
 
 // Each worker owns a fixed pool per database alias. Standalone db_client uses
 // one pool on its bound event loop; db_migrator uses a dedicated connection.
-// PostgreSQL query() and execute() keep a bounded set of named server-side
-// prepared statements per connection, so the server may reuse a generic plan
-// (see its plan_cache_mode); a pooler between client and server must support
-// protocol-level prepared statements. Streams run as unnamed statements.
-// Outside a transaction, concurrent PostgreSQL query() and execute() calls on
-// one worker share its connections in pipeline mode, several statements in
-// flight on one connection, each ending its own implicit transaction; session
-// state one of them changes (SET, an explicit BEGIN) is seen by the others.
+// By default query() and execute() keep a bounded set of named server-side
+// prepared statements per connection (db_statement_policy::cached), while
+// dynamic/high-cardinality SQL can select db_statement_policy::unnamed_one_shot;
+// streams run as unnamed statements. Outside a transaction, concurrent query()
+// and execute() calls on one worker share pooled connections via automatic
+// concurrent pipelining (each statement in its own implicit transaction, so
+// session state changes like SET or explicit BEGIN are visible to others);
+// explicit batches run via db.pipeline() or tx.pipeline().
 struct db_config final {
     db_driver driver_{db_driver::unspecified};
     // Host name or unbracketed address only; keep the port in port.
@@ -66,7 +77,7 @@ struct db_config final {
     // Opened at startup; must be positive. Total application connections per
     // alias are worker_count * pool_size_per_worker. A transaction or streaming
     // result holds its connection until completed or released.
-    std::size_t pool_size_per_worker_{1};
+    positive_size pool_size_per_worker_{1};
     // Absence disables the corresponding timeout. Integer chrono inputs are
     // rounded up to milliseconds and saturated before any signed narrowing.
     std::optional<timeout_duration> connect_timeout_{std::chrono::seconds(5)};
@@ -77,7 +88,7 @@ struct db_config final {
     std::optional<timeout_duration> command_timeout_{std::chrono::seconds(30)};
     std::optional<timeout_duration> acquire_timeout_{std::chrono::seconds(5)};
     // Overall deadline of one connection lease: a transaction from the moment
-    // begin_transaction() holds its connection (before BEGIN) through commit()
+    // in_transaction() acquires its connection (before BEGIN) through commit()
     // or rollback(), and a streaming result from query_stream() until it is
     // exhausted or closed. Every statement inside runs under the earlier of its
     // own deadline (operation timeout and command_timeout_) and the remaining
@@ -89,6 +100,7 @@ struct db_config final {
     // with timeout. The connection is never returned to the pool after expiry.
     // db_migrator applies the same value to transactional migrations.
     std::optional<timeout_duration> transaction_timeout_{std::chrono::seconds(60)};
+    db_statement_policy statement_policy_{db_statement_policy::cached};
 };
 
 // Query-result caching stores rows in Redis or a caller-supplied
@@ -98,8 +110,7 @@ struct db_config final {
 // misses of one key on one worker run one database query; the other callers
 // wait for it within their own timeout and stop token.
 struct db_cache_config final {
-    std::chrono::milliseconds duration_{1000};
-    bool always_enabled_{false};
+    timeout_duration duration_{std::chrono::seconds(1)};
     bool ignore_errors_{false};
     // Use a distinct namespace for databases sharing one backing store.
     std::string key_prefix_{"ruvia:query-result-cache"};
@@ -119,9 +130,10 @@ struct db_cache_options final {
     // Empty: the key is derived from the SQL and its parameters.
     borrowed_text id_{};
     // Empty: db_cache_config::duration_. Must be positive.
-    std::optional<std::chrono::milliseconds> duration_{};
-    // false: opt this query out even under db_cache_config::always_enabled_.
+    std::optional<timeout_duration> duration_{};
     bool enabled_{true};
+    // Optional invalidation tags (combined with tables inferred from SQL).
+    borrowed_span<std::string_view> tags_{};
 };
 
 struct db_registration_config final {
@@ -133,3 +145,5 @@ struct db_registration_config final {
 };
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_DATABASE

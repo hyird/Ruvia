@@ -27,6 +27,7 @@
 #include "redis_codec.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_tls.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_io_buffer.h"
@@ -147,11 +148,12 @@ struct redis_pool::shared_member final {
         }
     };
 
-    shared_member(redis_pool& pool, redis_request_wire wire, const operation_deadline& operation_timeout_value, const stop_token& stop_token_value) :
+    shared_member(redis_pool& pool, redis_request_wire wire, const operation_deadline& operation_timeout_value, const stop_token& stop_token_value, redis_direct_sink* direct_sink = nullptr) :
         pool_(pool),
         wire_(std::move(wire)),
         operation_timeout_(operation_timeout_value),
         stop_token_(stop_token_value),
+        direct_sink_(direct_sink),
         cancellation_(pool.shared_cancellation_target_, cancellation_id_, pool.shared_cancellation_target_->next_operation_id()) {
         next_ = pool_.shared_members_;
         if (next_ != nullptr) {
@@ -197,6 +199,7 @@ struct redis_pool::shared_member final {
     operation_deadline admission_deadline_;
     const stop_token& stop_token_;
     redis_value reply_{};
+    redis_direct_sink* direct_sink_{nullptr};
     std::exception_ptr failure_{};
     std::coroutine_handle<> continuation_{};
     std::uint64_t arrival_{0};
@@ -238,10 +241,6 @@ public:
         }
     }
 
-    static void on_leave(void* context) noexcept {
-        static_cast<exclusive_wait*>(context)->leave();
-    }
-
     redis_pool& pool_;
     const stop_token& stop_;
     std::uint64_t arrival_;
@@ -264,7 +263,7 @@ public:
     }
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
         waiting_.enter();
-        acquire_.set_on_leave(&exclusive_wait::on_leave, &waiting_);
+        acquire_.set_on_leave<&exclusive_wait::leave>(waiting_);
         try {
             if (!acquire_.await_suspend(continuation)) {
                 waiting_.leave();
@@ -473,6 +472,55 @@ task<redis_value> redis_pool::execute_exclusive_wire(redis_request_wire wire, op
         cancellation.finish();
         connection.close();
         throw;
+    }
+}
+
+task<void> redis_pool::execute_exclusive_direct(redis_request_wire wire, redis_direct_sink& sink, operation_deadline operation_timeout_value, stop_token stop_token_value) {
+    const auto slot = allow_sharing_
+        ? co_await exclusive_acquire(*this, operation_timeout_value, stop_token_value)
+        : co_await slots_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value);
+    struct slot_release_guard final {
+        redis_pool& pool_;
+        std::size_t slot_;
+        ~slot_release_guard() {
+            pool_.release_slot(slot_);
+        }
+    } const lease{*this, slot};
+    slot_pool_type::cancellation_guard cancellation(slots_, slot, stop_token_value);
+    auto& connection = *connections_[slot];
+    std::exception_ptr sink_failure;
+    try {
+        slots_.throw_if_aborted(slot);
+        if (!connection.reusable_idle()) {
+            co_await connection.connect(&operation_timeout_value, command_timeout_);
+        }
+        slots_.throw_if_aborted(slot);
+
+        auto& write_buffer = connection.write_buffer();
+        if (auto* owned = std::get_if<std::string>(&wire); owned != nullptr && owned->capacity() > write_buffer.capacity()) {
+            write_buffer = std::move(*owned);
+        } else {
+            write_buffer.assign(command_wire_view(wire));
+        }
+        wire.emplace<borrowed_text>();
+
+        const auto deadline_value = operation_timeout_value.constrained_by(command_timeout_);
+        {
+            const redis_connection::request_buffer_guard release(write_buffer, redis_request_content::ordinary);
+            const auto written = co_await connection.start_transport_write(deadline_value);
+            connection.finish_transport_write(written);
+        }
+        if (!connection.try_read_buffered_reply_direct(&sink, sink_failure)) {
+            co_await connection.read_reply_direct(&sink, deadline_value, sink_failure);
+        }
+        slots_.throw_if_aborted(slot);
+    } catch (...) {
+        cancellation.finish();
+        connection.close();
+        throw;
+    }
+    if (sink_failure != nullptr) {
+        std::rethrow_exception(sink_failure);
     }
 }
 
@@ -719,6 +767,10 @@ void redis_pool::abandon_shared_member(shared_member& member, client_abort_reaso
     auto& group = *shared_groups_[member.slot_];
     if (group.records_[member.record_index_] == &member) {
         group.records_[member.record_index_] = nullptr;
+        if (member.record_index_ == group.head_ && connections_[member.slot_]->reply_in_progress()) {
+            connections_[member.slot_]->detach_direct_sink();
+        }
+        member.direct_sink_ = nullptr;
         if (group.live_members_ != 0 && --group.live_members_ == 0) {
             group.closing_ = true;
             connections_[member.slot_]->abort(abort_if_empty);
@@ -774,6 +826,7 @@ void redis_pool::fail_shared_group(std::size_t slot, const std::exception_ptr& f
         const auto idx = (group.head_ + offset) % pipeline_depth;
         if (auto* member = std::exchange(group.records_[idx], nullptr)) {
             member->timer_.cancel();
+            member->direct_sink_ = nullptr;
             member->phase_ = shared_phase::settled;
             member->failure_ = group.failure_;
             settle_shared_member(*member, shared_event::failed);
@@ -863,11 +916,22 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
                 continue;
             }
 
+            auto* const pending_head = group.records_[group.head_];
+            redis_direct_sink* const sink = pending_head != nullptr ? pending_head->direct_sink_ : nullptr;
+            const bool use_direct = (pending_head == nullptr) || (sink != nullptr);
+
             redis_value reply;
-            if (auto buffered = connection.try_read_buffered_reply()) {
-                reply = std::move(*buffered);
+            std::exception_ptr sink_failure;
+            if (use_direct) {
+                if (!connection.try_read_buffered_reply_direct(sink, sink_failure)) {
+                    co_await connection.read_reply_direct(sink, operation_deadline(command_timeout_), sink_failure);
+                }
             } else {
-                reply = co_await connection.read_reply(operation_deadline(command_timeout_));
+                if (auto buffered = connection.try_read_buffered_reply()) {
+                    reply = std::move(*buffered);
+                } else {
+                    reply = co_await connection.read_reply(operation_deadline(command_timeout_));
+                }
             }
             if (group.closing_ || slots_.closing()) {
                 break;
@@ -880,9 +944,15 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
             if (member != nullptr) {
                 --group.live_members_;
                 member->timer_.cancel();
+                member->direct_sink_ = nullptr;
                 member->phase_ = shared_phase::settled;
-                member->reply_ = std::move(reply);
-                settle_shared_member(*member, shared_event::completed);
+                if (sink_failure != nullptr) {
+                    member->failure_ = std::move(sink_failure);
+                    settle_shared_member(*member, shared_event::failed);
+                } else {
+                    member->reply_ = std::move(reply);
+                    settle_shared_member(*member, shared_event::completed);
+                }
             }
             dispatch_shareable();
         }
@@ -957,6 +1027,355 @@ task<redis_value> redis_pool::execute_shared_wire(redis_request_wire wire, opera
     std::terminate();
 }
 
+task<void> redis_pool::execute_shared_direct(redis_request_wire wire, redis_direct_sink& sink, operation_deadline operation_timeout_value, stop_token stop_token_value) {
+    if (slots_.closing()) {
+        throw redis_error(backend_error_code::closing, "redis pool is closing");
+    }
+    if (stop_token_value.stop_requested()) {
+        throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
+    }
+    const auto admission_deadline = operation_timeout_value.constrained_by(config_.acquire_timeout_);
+    if (admission_deadline.expired()) {
+        slot_policy::throw_acquire_failure(*this, wait_status::timed_out);
+    }
+
+    shared_member member(*this, std::move(wire), operation_timeout_value, stop_token_value, &sink);
+    if (member.stopped()) {
+        throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
+    }
+    member.arrival_ = next_arrival();
+    if (parked_head_ != nullptr || !admit_shared_member(member)) {
+        park_shared_member(member, admission_deadline);
+    }
+
+    const auto outcome = co_await shared_member::wait{member};
+    switch (outcome) {
+        case shared_event::completed:
+            co_return;
+        case shared_event::failed:
+            std::rethrow_exception(member.failure_);
+        case shared_event::acquire_timed_out:
+            slot_policy::throw_acquire_failure(*this, wait_status::timed_out);
+        case shared_event::command_timed_out:
+            throw redis_error(backend_error_code::timeout, "redis command timed out");
+        case shared_event::cancelled:
+            throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
+        case shared_event::closing:
+            throw redis_error(backend_error_code::closing, "redis pool is closing");
+        case shared_event::none:
+        case shared_event::admitted:
+            break;
+    }
+    std::terminate();
+}
+
+task<void> redis_pool::execute_direct(redis_owned_command command, redis_direct_sink& sink, operation_options options, request_io_metrics* io_metrics) {
+    scoped_request_io_timer timer(io_metrics, "redis");
+    const operation_deadline deadline(options.timeout_);
+    auto wire = wire_for_send(command);
+    if (command_wire_view(wire).empty()) {
+        throw std::invalid_argument("redis command must not be empty");
+    }
+    if (allow_sharing_) {
+        co_await execute_shared_direct(std::move(wire), sink, deadline, std::move(options.stop_token_));
+    } else {
+        co_await execute_exclusive_direct(std::move(wire), sink, deadline, std::move(options.stop_token_));
+    }
+}
+
+class redis_watched_session final {
+public:
+    redis_watched_session(std::size_t slot, redis_connection& connection, const operation_deadline& deadline, redis_pool::slot_pool_type& slots) :
+        slot_(slot),
+        connection_(connection),
+        deadline_(deadline),
+        slots_(slots),
+        scope_(slots.worker()) {}
+
+    [[nodiscard]] operation_scope& scope() noexcept {
+        return scope_;
+    }
+
+    [[nodiscard]] task<redis_value> execute_raw(redis_owned_command command) {
+        auto lane = acquire_operation_lane(command_active_, "redis watched transaction already has a command in flight");
+        if (connection_tainted_) {
+            throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
+        }
+        try {
+            slots_.throw_if_aborted(slot_);
+            redis_pool::prepare_write_buffer(connection_.write_buffer(), command);
+            co_await connection_.write_request(deadline_);
+            redis_value reply;
+            if (auto buffered = connection_.try_read_buffered_reply()) {
+                reply = std::move(*buffered);
+            } else {
+                reply = co_await connection_.read_reply(deadline_);
+            }
+            slots_.throw_if_aborted(slot_);
+            co_return reply;
+        } catch (...) {
+            connection_tainted_ = true;
+            connection_.close();
+            throw;
+        }
+    }
+
+    [[nodiscard]] task<void> execute_direct(redis_owned_command command, redis_direct_sink& sink) {
+        auto lane = acquire_operation_lane(command_active_, "redis watched transaction already has a command in flight");
+        if (connection_tainted_) {
+            throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
+        }
+        std::exception_ptr sink_failure;
+        try {
+            slots_.throw_if_aborted(slot_);
+            redis_pool::prepare_write_buffer(connection_.write_buffer(), command);
+            co_await connection_.write_request(deadline_);
+            if (!connection_.try_read_buffered_reply_direct(&sink, sink_failure)) {
+                co_await connection_.read_reply_direct(&sink, deadline_, sink_failure);
+            }
+            slots_.throw_if_aborted(slot_);
+        } catch (...) {
+            connection_tainted_ = true;
+            connection_.close();
+            throw;
+        }
+        if (sink_failure != nullptr) {
+            std::rethrow_exception(sink_failure);
+        }
+    }
+
+    bool connection_tainted_{false};
+
+private:
+    std::size_t slot_;
+    redis_connection& connection_;
+    operation_deadline deadline_;
+    redis_pool::slot_pool_type& slots_;
+    bool command_active_{false};
+    operation_scope scope_;
+};
+
+operation_scope& watched_session_scope(redis_watched_session& session) noexcept {
+    return session.scope();
+}
+
+task<redis_value> run_redis_watched_session_raw(redis_watched_session& session, redis_owned_command command) {
+    return session.execute_raw(std::move(command));
+}
+
+task<void> run_redis_watched_session_direct(redis_watched_session& session, redis_owned_command command, redis_direct_sink& sink) {
+    return session.execute_direct(std::move(command), sink);
+}
+
+task<bool> redis_pool::execute_watched_transaction(
+    redis_owned_command watch_command,
+    function_ref<task<void>(redis_watched_transaction&)> callback,
+    operation_options options,
+    request_io_metrics* io_metrics) {
+    scoped_request_io_timer timer(io_metrics, "redis");
+    const operation_deadline operation_timeout_value(options.timeout_);
+    const auto slot = allow_sharing_
+        ? co_await exclusive_acquire(*this, operation_timeout_value, options.stop_token_)
+        : co_await slots_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
+    struct watched_slot_guard final {
+        redis_pool& pool_;
+        std::size_t slot_;
+        bool clean_{false};
+        ~watched_slot_guard() {
+            if (!clean_) {
+                pool_.connections_[slot_]->close();
+            }
+            pool_.release_slot(slot_);
+        }
+    } lease{*this, slot};
+    slot_pool_type::cancellation_guard cancellation(slots_, slot, options.stop_token_);
+    auto& connection = *connections_[slot];
+
+    std::exception_ptr failure;
+    bool committed = false;
+    bool watch_active = false;
+    bool connection_tainted = false;
+    try {
+        slots_.throw_if_aborted(slot);
+        if (!connection.reusable_idle()) {
+            co_await connection.connect(&operation_timeout_value, command_timeout_);
+        }
+        slots_.throw_if_aborted(slot);
+        const auto deadline_value = operation_timeout_value.constrained_by(command_timeout_);
+
+        {
+            connection_tainted = true;
+            prepare_write_buffer(connection.write_buffer(), watch_command);
+            co_await connection.write_request(deadline_value);
+            auto watch_reply = connection.try_read_buffered_reply();
+            if (!watch_reply) {
+                watch_reply.emplace(co_await connection.read_reply(deadline_value));
+            }
+            slots_.throw_if_aborted(slot);
+            connection_tainted = false;
+            if (watch_reply->is_error()) {
+                throw redis_error(backend_error_code::command_failed, watch_reply->error());
+            }
+            if (!watch_reply->is_string() || !http_ascii_equals_ignore_case(watch_reply->string(), "OK")) {
+                connection_tainted = true;
+                throw redis_error(backend_error_code::protocol_error, "unexpected redis WATCH reply");
+            }
+            watch_active = true;
+        }
+
+        std::vector<redis_owned_command> queued;
+        {
+            redis_watched_session session(slot, connection, deadline_value, slots_);
+            redis_watched_transaction tx(session);
+            std::exception_ptr callback_failure;
+            try {
+                co_await callback(tx);
+                if (session.connection_tainted_) {
+                    connection_tainted = true;
+                    throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
+                }
+                queued = tx.queue_.take_commands();
+            } catch (...) {
+                callback_failure = std::current_exception();
+            }
+            tx.invalidate();
+            co_await session.scope().close_and_join();
+            connection_tainted = connection_tainted || session.connection_tainted_;
+            if (callback_failure != nullptr) {
+                std::rethrow_exception(callback_failure);
+            }
+        }
+
+        if (queued.empty()) {
+            connection_tainted = true;
+            connection.write_buffer().assign("*1\r\n$7\r\nUNWATCH\r\n");
+            co_await connection.write_request(deadline_value);
+            auto unwatch_reply = connection.try_read_buffered_reply();
+            if (!unwatch_reply) {
+                unwatch_reply.emplace(co_await connection.read_reply(deadline_value));
+            }
+            slots_.throw_if_aborted(slot);
+            if (unwatch_reply->is_error()) {
+                throw redis_error(backend_error_code::command_failed, unwatch_reply->error());
+            }
+            if (!unwatch_reply->is_string() || !http_ascii_equals_ignore_case(unwatch_reply->string(), "OK")) {
+                throw redis_error(backend_error_code::protocol_error, "unexpected redis UNWATCH reply");
+            }
+            watch_active = false;
+            connection_tainted = false;
+            committed = true;
+        } else {
+            {
+                connection_tainted = true;
+                connection.write_buffer().assign("*1\r\n$5\r\nMULTI\r\n");
+                co_await connection.write_request(deadline_value);
+                auto multi_reply = connection.try_read_buffered_reply();
+                if (!multi_reply) {
+                    multi_reply.emplace(co_await connection.read_reply(deadline_value));
+                }
+                slots_.throw_if_aborted(slot);
+                connection_tainted = false;
+                if (multi_reply->is_error()) {
+                    throw redis_error(backend_error_code::command_failed, multi_reply->error());
+                }
+                if (!multi_reply->is_string() || !http_ascii_equals_ignore_case(multi_reply->string(), "OK")) {
+                    connection_tainted = true;
+                    throw redis_error(backend_error_code::protocol_error, "unexpected redis MULTI reply");
+                }
+            }
+
+            const std::size_t queued_count = queued.size();
+            gather_redis_pipeline(connection.write_buffer(), queued, redis_batch_mode::transaction);
+            std::optional<std::size_t> queued_error_idx;
+            std::string queued_error_msg;
+            std::optional<redis_value> exec_reply;
+            {
+                connection_tainted = true;
+                co_await connection.write_request(deadline_value);
+                for (std::size_t idx = 0; idx < queued_count; ++idx) {
+                    auto queued_reply = connection.try_read_buffered_reply();
+                    if (!queued_reply) {
+                        queued_reply.emplace(co_await connection.read_reply(deadline_value));
+                    }
+                    slots_.throw_if_aborted(slot);
+                    if (queued_reply->is_error() && !queued_error_idx.has_value()) {
+                        queued_error_idx = idx;
+                        queued_error_msg.assign(queued_reply->error());
+                    }
+                }
+                exec_reply = connection.try_read_buffered_reply();
+                if (!exec_reply) {
+                    exec_reply.emplace(co_await connection.read_reply(deadline_value));
+                }
+                slots_.throw_if_aborted(slot);
+                connection_tainted = false;
+                watch_active = false;
+            }
+
+            if (queued_error_idx.has_value()) {
+                std::array<char, max_decimal_size> index_digits;
+                const auto index_text = format_decimal(index_digits, *queued_error_idx);
+                std::string message;
+                message.reserve(26 + index_text.size() + queued_error_msg.size());
+                message.append("redis transaction reply ");
+                message.append(index_text);
+                message.append(": ");
+                message.append(queued_error_msg);
+                throw redis_error(backend_error_code::command_failed, message);
+            }
+
+            if (exec_reply->is_null()) {
+                committed = false;
+            } else if (exec_reply->is_error()) {
+                throw redis_error(backend_error_code::command_failed, exec_reply->error());
+            } else if (!exec_reply->is_array()) {
+                connection_tainted = true;
+                throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction EXEC reply");
+            } else {
+                const auto exec_items = exec_reply->array();
+                for (std::size_t idx = 0; idx < exec_items.size(); ++idx) {
+                    throw_if_redis_transaction_reply_error(exec_items[idx], idx);
+                }
+                committed = true;
+            }
+        }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+
+    if (failure != nullptr) {
+        if (watch_active && !connection_tainted && connection.reusable_idle()) {
+            try {
+                slots_.throw_if_aborted(slot);
+                const auto cleanup_deadline = operation_timeout_value.constrained_by(command_timeout_);
+                connection.write_buffer().assign("*1\r\n$7\r\nUNWATCH\r\n");
+                co_await connection.write_request(cleanup_deadline);
+                auto unwatch_reply = connection.try_read_buffered_reply();
+                if (!unwatch_reply) {
+                    unwatch_reply.emplace(co_await connection.read_reply(cleanup_deadline));
+                }
+                slots_.throw_if_aborted(slot);
+                if (!unwatch_reply->is_error() && unwatch_reply->is_string() && http_ascii_equals_ignore_case(unwatch_reply->string(), "OK")) {
+                    watch_active = false;
+                } else {
+                    connection_tainted = true;
+                }
+            } catch (...) {
+                connection_tainted = true;
+            }
+        }
+        lease.clean_ = (!watch_active && !connection_tainted && connection.reusable_idle());
+        if (!lease.clean_) {
+            cancellation.finish();
+            connection.close();
+        }
+        std::rethrow_exception(failure);
+    }
+
+    lease.clean_ = true;
+    co_return committed;
+}
+
 task<redis_value> redis_pool::execute(redis_owned_command command, operation_options options, std::optional<timeout_duration> reply_timeout, request_io_metrics* io_metrics) {
     return execute_decoded<redis_value>(std::move(command), std::identity{}, std::move(options), reply_timeout, io_metrics);
 }
@@ -1013,8 +1432,8 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_ow
             co_await connection.write_request(deadline_value);
             auto reply = co_await connection.read_reply(deadline_value);
             slots_.throw_if_aborted(slot);
-            const bool rejected = reply.kind() == redis_value::kind_type::error;
-            if (!rejected && (reply.kind() != redis_value::kind_type::string || reply.string() != "OK")) {
+            const bool rejected = reply.is_error();
+            if (!rejected && (!reply.is_string() || !http_ascii_equals_ignore_case(reply.string(), "OK"))) {
                 throw redis_error(backend_error_code::protocol_error, "unexpected redis MULTI reply");
             }
             result.emplace_back(std::move(reply));
@@ -1046,7 +1465,7 @@ namespace {
 
 // Redis has no ALPN identifier, so the TLS handshake offers none.
 [[nodiscard]] client_tcp_endpoint redis_endpoint(const redis_config_storage& config) noexcept {
-    return {.host_ = config.host_, .port_ = config.port_, .tls_ = config.tls_.mode_ == client_tls_mode::disabled ? nullptr : &config.tls_, .tcp_ = config.tcp_, .alpn_ = {}};
+    return {.host_ = config.host_, .port_ = port_number(config.port_), .tls_ = config.tls_.mode_ == client_tls_mode::disabled ? nullptr : &config.tls_, .tcp_ = config.tcp_, .alpn_ = {}};
 }
 
 [[noreturn]] void throw_redis_abort(client_abort_reason reason, std::string_view timeout_message) {
@@ -1164,13 +1583,17 @@ task<void> redis_connection::write_request(const operation_deadline& timeout) {
     finish_transport_write(written);
 }
 
-std::optional<redis_value> redis_connection::try_read_buffered_reply() {
+bool redis_connection::step_buffered_reply(bool direct_mode, redis_direct_sink* sink, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure) {
     if (!connected_) {
         throw redis_error(backend_error_code::io_error, "redis connection is closed");
     }
     ensure_reader();
     if (!reply_in_progress_) {
-        reply_builder_->begin();
+        if (direct_mode) {
+            reply_builder_->begin_direct(sink);
+        } else {
+            reply_builder_->begin();
+        }
         reply_bytes_ = 0;
         reply_in_progress_ = true;
     }
@@ -1184,9 +1607,9 @@ std::optional<redis_value> redis_connection::try_read_buffered_reply() {
         }
         throw redis_error(backend_error_code::protocol_error, hiredis_reader_error(*reader_));
     }
-    std::optional<redis_value> reply;
-    if (raw_reply != nullptr) {
-        reply.emplace(redis_reply_builder::take(raw_reply));
+    const bool finished = raw_reply != nullptr;
+    if (finished && !direct_mode && value_out != nullptr) {
+        value_out->emplace(redis_reply_builder::take(raw_reply));
     }
     const auto unread_after = reader_->len - reader_->pos;
     const auto consumed = unread_before - unread_after;
@@ -1195,13 +1618,13 @@ std::optional<redis_value> redis_connection::try_read_buffered_reply() {
     // still belong to it and must also stay within the limit.
     if (config_.max_reply_bytes_.has_value()) {
         const auto limit = *config_.max_reply_bytes_;
-        if (consumed > limit || reply_bytes_ > limit - consumed || (!reply && unread_after >= limit - (reply_bytes_ + consumed))) {
+        if (consumed > limit || reply_bytes_ > limit - consumed || (!finished && unread_after >= limit - (reply_bytes_ + consumed))) {
             reply_in_progress_ = false;
             throw redis_error(backend_error_code::protocol_error, "redis reply exceeds configured limit");
         }
     }
     reply_bytes_ += consumed;
-    if (reply) {
+    if (finished) {
         // hiredis normally frees an oversized empty buffer only on the
         // next feed. Release it now, without touching pipelined bytes or
         // changing the successful reply if the shrink allocation fails.
@@ -1214,14 +1637,36 @@ std::optional<redis_value> redis_connection::try_read_buffered_reply() {
         }
         reply_bytes_ = 0;
         reply_in_progress_ = false;
+        if (direct_mode) {
+            try {
+                reply_builder_->throw_if_direct_failure();
+            } catch (...) {
+                if (sink_failure != nullptr) {
+                    *sink_failure = std::current_exception();
+                } else {
+                    throw;
+                }
+            }
+        }
     }
+    return finished;
+}
+
+std::optional<redis_value> redis_connection::try_read_buffered_reply() {
+    std::optional<redis_value> reply;
+    (void)step_buffered_reply(false, nullptr, &reply, nullptr);
     return reply;
 }
 
-task<redis_value> redis_connection::read_reply(const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time) {
+bool redis_connection::try_read_buffered_reply_direct(redis_direct_sink* sink, std::exception_ptr& sink_failure) {
+    sink_failure = nullptr;
+    return step_buffered_reply(true, sink, nullptr, &sink_failure);
+}
+
+task<void> redis_connection::read_reply_until_complete(bool direct_mode, redis_direct_sink* sink, const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure) {
     for (;;) {
-        if (auto reply = try_read_buffered_reply()) {
-            co_return std::move(*reply);
+        if (step_buffered_reply(direct_mode, sink, value_out, sink_failure)) {
+            co_return;
         }
 
         auto read_capacity = read_buffer_.size();
@@ -1251,6 +1696,17 @@ task<redis_value> redis_connection::read_reply(const operation_deadline& timeout
             throw redis_error(backend_error_code::protocol_error, hiredis_reader_error(*reader_));
         }
     }
+}
+
+task<redis_value> redis_connection::read_reply(const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time) {
+    std::optional<redis_value> reply;
+    co_await read_reply_until_complete(false, nullptr, timeout, input_time, &reply, nullptr);
+    co_return std::move(*reply);
+}
+
+task<void> redis_connection::read_reply_direct(redis_direct_sink* sink, const operation_deadline& timeout, std::exception_ptr& sink_failure) {
+    sink_failure = nullptr;
+    co_await read_reply_until_complete(true, sink, timeout, nullptr, nullptr, &sink_failure);
 }
 
 task<void> redis_connection::connect(const operation_deadline* operation_timeout_value, std::optional<timeout_duration> command_timeout) {
@@ -1283,6 +1739,9 @@ task<void> redis_connection::connect(const operation_deadline* operation_timeout
             const auto auth_args = config_.username_.empty() ? std::span<const std::string_view>(password_args) : std::span<const std::string_view>(user_args);
             co_await exchange_control_command(auth_args, control_deadline, redis_request_content::credential);
         }
+        if (config_.protocol_version_.has_value()) {
+            co_await exchange_hello_command(*config_.protocol_version_, control_deadline);
+        }
         if (config_.database_ != 0) {
             std::array<char, max_decimal_size> database_digits;
             const std::array<std::string_view, 2> args{"SELECT", format_decimal(database_digits, config_.database_)};
@@ -1309,11 +1768,30 @@ task<void> redis_connection::exchange_control_command(std::span<const std::strin
         finish_transport_write(written);
     }
     const auto reply = co_await read_reply(deadline);
-    if (reply.kind() == redis_value::kind_type::error) {
+    if (reply.is_error()) {
         throw redis_error(backend_error_code::connect_failed, "Redis connection setup command was rejected");
     }
-    if (reply.kind() != redis_value::kind_type::string || reply.string() != "OK") {
+    if (!reply.is_string() || !http_ascii_equals_ignore_case(reply.string(), "OK")) {
         throw redis_error(backend_error_code::protocol_error, "unexpected Redis connection setup reply");
+    }
+}
+
+task<void> redis_connection::exchange_hello_command(redis_protocol_version version, operation_deadline deadline) {
+    const std::string_view version_arg = version == redis_protocol_version::resp3 ? "3" : "2";
+    const std::array<std::string_view, 2> args{"HELLO", version_arg};
+    {
+        const request_buffer_guard release(write_buffer_, redis_request_content::ordinary);
+        write_buffer_.clear();
+        append_resp_command(write_buffer_, args);
+        const auto written = co_await start_transport_write(deadline);
+        finish_transport_write(written);
+    }
+    const auto reply = co_await read_reply(deadline);
+    if (reply.is_error()) {
+        throw redis_error(backend_error_code::connect_failed, "Redis connection setup command was rejected");
+    }
+    if (!reply.is_map() && !reply.is_array()) {
+        throw redis_error(backend_error_code::protocol_error, "unexpected Redis HELLO reply");
     }
 }
 

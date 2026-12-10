@@ -1,20 +1,19 @@
 #pragma once
 
-#include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/jwt.h"
 #include "ruvia/model_json.h"
 
 namespace ruvia {
 
-template <typename claims_type>
+template <ruvia_model claims_type>
 class jwt_claims_value final {
 public:
     jwt_claims_value(jwt_payload payload, claims_type claims) noexcept(std::is_nothrow_move_constructible_v<claims_type>) :
@@ -23,7 +22,7 @@ public:
     jwt_claims_value(const jwt_claims_value&) = delete;
     jwt_claims_value& operator=(const jwt_claims_value&) = delete;
     jwt_claims_value(jwt_claims_value&&) noexcept(std::is_nothrow_move_constructible_v<claims_type>) = default;
-    jwt_claims_value& operator=(jwt_claims_value&&) = delete;
+    jwt_claims_value& operator=(jwt_claims_value&&) noexcept(std::is_nothrow_move_assignable_v<claims_type>) = default;
 
     [[nodiscard]] const jwt_payload& payload() const& noexcept RUVIA_LIFETIMEBOUND {
         return payload_;
@@ -46,56 +45,11 @@ private:
     claims_type claims_;
 };
 
-template <typename claims_type>
-class jwt_claims_result final {
-public:
-    using value_type = jwt_claims_value<claims_type>;
-
-    explicit jwt_claims_result(value_type value) noexcept(std::is_nothrow_move_constructible_v<claims_type>) :
-        state_(std::in_place_type<value_type>, std::move(value)) {}
-    explicit jwt_claims_result(jwt_error_code code) noexcept :
-        state_(std::in_place_type<jwt_error_code>, code) {}
-    jwt_claims_result(const jwt_claims_result&) = delete;
-    jwt_claims_result& operator=(const jwt_claims_result&) = delete;
-    jwt_claims_result(jwt_claims_result&&) noexcept(std::is_nothrow_move_constructible_v<claims_type>) = default;
-    jwt_claims_result& operator=(jwt_claims_result&&) = delete;
-
-    [[nodiscard]] bool has_value() const noexcept {
-        return std::holds_alternative<value_type>(state_);
-    }
-    [[nodiscard]] std::optional<jwt_error_code> error() const noexcept {
-        if (const auto* code = std::get_if<jwt_error_code>(&state_)) {
-            return *code;
-        }
-        return std::nullopt;
-    }
-    [[nodiscard]] const value_type& value() const& RUVIA_LIFETIMEBOUND {
-        const auto* stored = std::get_if<value_type>(&state_);
-        if (stored == nullptr) {
-            throw std::logic_error("JWT claims result holds an error, not a value");
-        }
-        return *stored;
-    }
-    const value_type& value() const&& = delete;
-    [[nodiscard]] value_type take_value() && {
-        auto* stored = std::get_if<value_type>(&state_);
-        if (stored == nullptr) {
-            throw std::logic_error("JWT claims result holds an error, not a value");
-        }
-        return std::move(*stored);
-    }
-
-private:
-    std::variant<value_type, jwt_error_code> state_;
-};
-
 // Signs a JWT embedding all present fields of `custom_claims` (a RUVIA_MODEL,
 // supporting numbers, booleans, arrays, nested objects, enums, UUIDs, etc.)
-// alongside standard registered claims in `options`. Throws std::invalid_argument
-// if any field in `custom_claims` uses a reserved JWT claim name or duplicates `options.claims_`.
-template <typename claims_type>
-    requires detail::is_model<claims_type>
-[[nodiscard]] std::string sign_jwt_claims(const claims_type& custom_claims, const jwt_sign_options& options) {
+// alongside standard registered claims in `options`.
+template <ruvia_model claims_type>
+[[nodiscard]] tl::expected<std::string, jwt_error> sign_jwt_claims(const claims_type& custom_claims, const jwt_sign_options& options) {
     detail::json_wire_sink custom_members;
     std::vector<std::string_view> custom_names;
     detail::model::visit_serialized_fields(custom_claims, [&](const auto& slot, auto kind, bool comma) {
@@ -112,26 +66,37 @@ template <typename claims_type>
 }
 
 // Authenticates and verifies `options`, then parses and validates custom claims
-// into `claims_type` (`RUVIA_MODEL`). Structural or validation failure on custom
-// claims reports `jwt_error_code::invalid_payload` or `missing_claim`.
-template <typename claims_type>
-    requires detail::is_model<claims_type>
-[[nodiscard]] jwt_claims_result<claims_type> verify_jwt_claims(const jwt_verify_options& options) {
+// into `claims_type` (`RUVIA_MODEL`) under `parse_options` (exempting RFC 7519
+// registered claims `iss`/`sub`/`aud`/`exp`/`nbf`/`iat`/`jti` at top-level when
+// `reject_unknown_fields_` is enabled). Structural or validation failure on
+// custom claims reports `jwt_error_code::invalid_payload` or `missing_claim`
+// carrying structured `validation_issue` details in `jwt_error::issues()`.
+template <ruvia_model claims_type>
+[[nodiscard]] tl::expected<jwt_claims_value<claims_type>, jwt_error> verify_jwt_claims(const jwt_verify_options& options, model_parse_options parse_options = {}) {
+    detail::validate_model_parse_options(parse_options);
     auto verified = detail::verify_jwt_with_raw_payload(options);
     if (!verified) {
-        return jwt_claims_result<claims_type>(verified.error());
+        return tl::unexpected(std::move(verified).error());
     }
     auto& [payload, raw_json] = *verified;
-    auto parsed = parse_json<claims_type>(raw_json);
+    auto parsed = detail::parse_jwt_claims_json<claims_type>(raw_json, parse_options);
     if (!parsed.has_value()) {
-        for (const auto& issue : parsed.error().issues()) {
+        auto error = std::move(parsed).error();
+        std::string required_field;
+        for (const auto& issue : error.issues()) {
             if (issue.code() == "required") {
-                return jwt_claims_result<claims_type>(jwt_error_code::missing_claim);
+                required_field.assign(issue.field());
+                break;
             }
         }
-        return jwt_claims_result<claims_type>(jwt_error_code::invalid_payload);
+        auto message = std::move(error).take_message();
+        auto issues = std::move(error).take_issues();
+        if (!required_field.empty()) {
+            return tl::unexpected(jwt_error(jwt_error_code::missing_claim, std::string("missing required custom claim: ").append(required_field), std::move(issues)));
+        }
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_payload, std::move(message), std::move(issues)));
     }
-    return jwt_claims_result<claims_type>(jwt_claims_value<claims_type>(std::move(payload), std::move(parsed).take_value()));
+    return jwt_claims_value<claims_type>(std::move(payload), std::move(*parsed));
 }
 
 }  // namespace ruvia

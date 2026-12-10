@@ -54,8 +54,8 @@ const auto observation = std::make_shared<connect_observation>();
 
 // Sleep before consuming so peer input (DATA filling the receive window, or a
 // request half-close) is fully delivered before the server continues.
-ruvia::task<void> hold_off(ruvia::context& context_value) {
-    if (co_await ruvia::sleep_for(context_value.worker(), std::chrono::milliseconds(200)) != ruvia::sleep_status::elapsed) {
+ruvia::task<void> hold_off(const ruvia::worker_ref& worker) {
+    if (co_await ruvia::sleep_for(worker, std::chrono::milliseconds(200)) != ruvia::sleep_status::elapsed) {
         throw std::runtime_error("test hold-off sleep interrupted");
     }
 }
@@ -63,7 +63,7 @@ ruvia::task<void> hold_off(ruvia::context& context_value) {
 class hold_off_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& context_value, ruvia::next& next_value) {
-        co_await hold_off(context_value);
+        co_await hold_off(context_value.worker());
         co_await next_value();
     }
 };
@@ -71,9 +71,9 @@ public:
 // A rejected expectation is answered before the request content is read. The
 // scoped error handler suspends while the peer keeps sending DATA, then reads
 // the request body it was handed.
-ruvia::task<ruvia::http_response> answer_rejected_expectation(ruvia::context& context_value, ruvia::http_error_info error) {
-    co_await hold_off(context_value);
-    const auto body = co_await context_value.request().body_text();
+ruvia::task<ruvia::http_response> answer_rejected_expectation(ruvia::context& context_value, ruvia::http_error_view error) {
+    co_await hold_off(context_value.worker());
+    const auto body = co_await context_value.read_body_text();
     std::string text;
     text.append("body=");
     text.append(std::to_string(body.size()));
@@ -93,7 +93,7 @@ public:
     RUVIA_CONNECT_PROTOCOL("slow-tunnel", "/slow-tunnel", slow_tunnel);
     const ruvia::http_tunnel_route_config capsule_options{.datagrams_ = true};
     RUVIA_CONNECT_PROTOCOL("capsule-tunnel", "/capsules", capsules, capsule_options);
-    RUVIA_POST("/slow-upload", slow_upload, ruvia::stream_body);
+    RUVIA_POST("/slow-upload", slow_upload);
     RUVIA_GET("/after", after);
     RUVIA_POST("/expect-rejected", expect_rejected);
     RUVIA_GET_WS("/late-fin-websocket", late_fin_websocket, hold_off_middleware);
@@ -101,9 +101,9 @@ public:
     RUVIA_GET("/push-parent-cancel", push_parent_cancel);
     RUVIA_GET("/pushed-buffered-cancel", pushed_buffered_cancel);
     RUVIA_ROUTES_END
-    ruvia::task<void> echo(ruvia::context& context_value);
-    ruvia::task<void> slow_tunnel(ruvia::context& context_value);
-    ruvia::task<void> capsules(ruvia::context& context_value);
+    ruvia::task<void> echo(ruvia::upgraded_context& context_value, ruvia::http_tunnel& tunnel);
+    ruvia::task<void> slow_tunnel(ruvia::upgraded_context& context_value, ruvia::http_tunnel& tunnel);
+    ruvia::task<void> capsules(ruvia::upgraded_context& context_value, ruvia::http_tunnel& tunnel);
     ruvia::task<ruvia::http_response> slow_upload(ruvia::context& context_value);
     ruvia::task<ruvia::http_response> after(ruvia::context& context_value) {
         co_return context_value.text("sibling");
@@ -111,7 +111,7 @@ public:
     ruvia::task<ruvia::http_response> expect_rejected(ruvia::context& context_value) {
         co_return context_value.text("unreachable");
     }
-    ruvia::task<void> late_fin_websocket(ruvia::context&) {
+    ruvia::task<void> late_fin_websocket(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
     ruvia::task<ruvia::http_response> prio_idle(ruvia::context& context_value) {
@@ -130,13 +130,12 @@ public:
         co_return context_value.text("pushed-body");
     }
 };
-ruvia::task<void> connect_routes::echo(ruvia::context& context_value) {
+ruvia::task<void> connect_routes::echo(ruvia::upgraded_context& context_value, ruvia::http_tunnel& tunnel) {
     auto& observation_value = *context_value.worker_state<std::shared_ptr<connect_observation>>();
     if (observation_value.return_early_) {
         co_return;
     }
     std::optional<std::string> retained;
-    auto& tunnel = context_value.tunnel();
     {
         auto cold = tunnel.read();
     }
@@ -155,9 +154,8 @@ ruvia::task<void> connect_routes::echo(ruvia::context& context_value) {
     observation_value.saw_eof_ = true;
     co_await tunnel.finish();
 }
-ruvia::task<void> connect_routes::slow_tunnel(ruvia::context& context_value) {
-    co_await hold_off(context_value);
-    auto& tunnel = context_value.tunnel();
+ruvia::task<void> connect_routes::slow_tunnel(ruvia::upgraded_context& context_value, ruvia::http_tunnel& tunnel) {
+    co_await hold_off(context_value.worker());
     std::size_t total = 0;
     while (auto chunk = co_await tunnel.read()) {
         total += chunk->size();
@@ -167,9 +165,9 @@ ruvia::task<void> connect_routes::slow_tunnel(ruvia::context& context_value) {
     co_await tunnel.finish();
 }
 // Reads capsules until the malformed input aborts the stream.
-ruvia::task<void> connect_routes::capsules(ruvia::context& context_value) {
+ruvia::task<void> connect_routes::capsules(ruvia::upgraded_context& context_value, ruvia::http_tunnel& tunnel) {
     auto& obs = *context_value.worker_state<std::shared_ptr<connect_observation>>();
-    auto stream = context_value.tunnel().capsules();
+    auto stream = tunnel.capsules();
     if (obs.halfclose_capsules_) {
         co_await stream.finish();
     }
@@ -180,9 +178,9 @@ ruvia::task<void> connect_routes::capsules(ruvia::context& context_value) {
     }
 }
 ruvia::task<ruvia::http_response> connect_routes::slow_upload(ruvia::context& context_value) {
-    co_await hold_off(context_value);
+    co_await hold_off(context_value.worker());
     std::size_t total = 0;
-    auto& reader = context_value.request_body();
+    auto& reader = context_value.body_stream();
     while (auto chunk = co_await reader.read_text()) {
         total += chunk->size();
     }
@@ -302,7 +300,7 @@ TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_req
                     EXPECT_TRUE(sent_fin);
                     continue;
                 }
-                const auto submitted = peer.submit_data(id, payload_value, ruvia::http2_end_stream::end_stream, payload_value.size());
+                const auto submitted = peer.submit_data(id, payload_value, ruvia::http_stream_end::end_stream, payload_value.size());
                 EXPECT_TRUE(submitted.status_ == ruvia::http_data_submit_status::complete || submitted.status_ == ruvia::http_data_submit_status::backpressured);
                 auto consumed = submitted.consumed_bytes_;
                 co_await flush_peer(socket, peer);
@@ -313,7 +311,7 @@ TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_req
                     while (auto event = peer.next_event()) {
                         if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
                             EXPECT_TRUE(data->stream_id() == id);
-                            echoed.append(data->bytes());
+                            echoed.append(data->text());
                             (void)std::move(*data).take_credit();
                         }
                         if (const auto* end = event->tunnel_end()) {
@@ -326,7 +324,7 @@ TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_req
                     }
                     if (consumed != payload_value.size()) {
                         const auto suffix = std::string_view(payload_value).substr(consumed);
-                        const auto retried = peer.submit_data(id, suffix, ruvia::http2_end_stream::end_stream, suffix.size());
+                        const auto retried = peer.submit_data(id, suffix, ruvia::http_stream_end::end_stream, suffix.size());
                         EXPECT_TRUE(retried.status_ == ruvia::http_data_submit_status::complete || retried.status_ == ruvia::http_data_submit_status::backpressured);
                         consumed += retried.consumed_bytes_;
                     }
@@ -353,7 +351,7 @@ TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_req
                 co_await pump();
                 while (auto event = peer.next_event()) {
                     if (auto* bytes = event->data()) {
-                        body.append(bytes->bytes());
+                        body.append(bytes->text());
                     }
                     if (event->message_end()) {
                         ended = true;
@@ -456,7 +454,7 @@ TEST(Ruvia, http2_connect_route_receives_data_sent_before_the_response) {
                         established = true;
                     }
                     if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
-                        echoed.append(data->bytes());
+                        echoed.append(data->text());
                         (void)std::move(*data).take_credit();
                     }
                     if (event->tunnel_end()) {
@@ -468,7 +466,7 @@ TEST(Ruvia, http2_connect_route_receives_data_sent_before_the_response) {
                 }
                 if (established && !finished && echoed.size() == early.size()) {
                     finished = true;
-                    const auto submitted = peer.submit_data(id, {}, ruvia::http2_end_stream::end_stream, 0);
+                    const auto submitted = peer.submit_data(id, {}, ruvia::http_stream_end::end_stream, 0);
                     EXPECT_TRUE(submitted.status_ == ruvia::http_data_submit_status::complete);
                     EXPECT_EQ(submitted.consumed_bytes_, std::size_t{0});
                 }
@@ -567,7 +565,7 @@ TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_p
                 }
                 co_await flush_peer(socket, peer);
             }
-            const auto tunnel_submitted = peer.submit_data(tunnel_id, payload_value, ruvia::http2_end_stream::end_stream, payload_value.size());
+            const auto tunnel_submitted = peer.submit_data(tunnel_id, payload_value, ruvia::http_stream_end::end_stream, payload_value.size());
             EXPECT_TRUE(tunnel_submitted.status_ == ruvia::http_data_submit_status::complete || tunnel_submitted.status_ == ruvia::http_data_submit_status::backpressured);
             auto tunnel_consumed = tunnel_submitted.consumed_bytes_;
             co_await flush_peer(socket, peer);
@@ -577,7 +575,7 @@ TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_p
                 co_await pump();
                 while (auto event = peer.next_event()) {
                     if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
-                        tunnel_reply.append(data->bytes());
+                        tunnel_reply.append(data->text());
                         (void)std::move(*data).take_credit();
                     }
                     if (event->tunnel_end()) {
@@ -589,7 +587,7 @@ TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_p
                 }
                 if (tunnel_consumed != payload_value.size()) {
                     const auto suffix = std::string_view(payload_value).substr(tunnel_consumed);
-                    const auto retried = peer.submit_data(tunnel_id, suffix, ruvia::http2_end_stream::end_stream, suffix.size());
+                    const auto retried = peer.submit_data(tunnel_id, suffix, ruvia::http_stream_end::end_stream, suffix.size());
                     EXPECT_TRUE(retried.status_ == ruvia::http_data_submit_status::complete || retried.status_ == ruvia::http_data_submit_status::backpressured);
                     tunnel_consumed += retried.consumed_bytes_;
                 }
@@ -603,7 +601,7 @@ TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_p
                 throw std::runtime_error("slow upload request submission rejected");
             }
             const auto upload_id = *upload;
-            const auto upload_submitted = peer.submit_data(upload_id, payload_value, ruvia::http2_end_stream::end_stream, payload_value.size());
+            const auto upload_submitted = peer.submit_data(upload_id, payload_value, ruvia::http_stream_end::end_stream, payload_value.size());
             EXPECT_TRUE(upload_submitted.status_ == ruvia::http_data_submit_status::complete || upload_submitted.status_ == ruvia::http_data_submit_status::backpressured);
             auto upload_consumed = upload_submitted.consumed_bytes_;
             co_await flush_peer(socket, peer);
@@ -616,7 +614,7 @@ TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_p
                         EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
                     }
                     if (auto* bytes = event->data()) {
-                        upload_reply.append(bytes->bytes());
+                        upload_reply.append(bytes->text());
                         (void)std::move(*bytes).take_credit();
                     }
                     if (event->message_end()) {
@@ -628,7 +626,7 @@ TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_p
                 }
                 if (upload_consumed != payload_value.size()) {
                     const auto suffix = std::string_view(payload_value).substr(upload_consumed);
-                    const auto retried = peer.submit_data(upload_id, suffix, ruvia::http2_end_stream::end_stream, suffix.size());
+                    const auto retried = peer.submit_data(upload_id, suffix, ruvia::http_stream_end::end_stream, suffix.size());
                     EXPECT_TRUE(retried.status_ == ruvia::http_data_submit_status::complete || retried.status_ == ruvia::http_data_submit_status::backpressured);
                     upload_consumed += retried.consumed_bytes_;
                 }
@@ -909,14 +907,14 @@ TEST(Ruvia, http2_capsule_route_resets_truncated_capsule_with_protocol_error) {
                             std::string_view("\x00\x0a"
                                              "ab",
                                 4),
-                            ruvia::http2_end_stream::end_stream, 65535);
+                            ruvia::http_stream_end::end_stream, 65535);
                         EXPECT_TRUE(submitted.status_ == ruvia::http_data_submit_status::complete);
                         EXPECT_EQ(submitted.consumed_bytes_, std::size_t{4});
                         sent = true;
                     }
                     if (const auto* closed = event->stream_closed()) {
                         EXPECT_TRUE(closed->stream_id() == id);
-                        reset_error = closed->error_as<ruvia::http2_error_code>();
+                        reset_error = closed->try_http2_error();
                     }
                     EXPECT_TRUE(!peer.connection_error());
                 }
@@ -990,7 +988,11 @@ TEST(Ruvia, http2_capsule_route_closed_stream_rejects_truncated_capsule_without_
         };
         co_await flush_peer(socket, peer);
         while (!peer.peer_settings().has_value()) {
-            co_await pump();
+            const bool pumped = co_await pump();
+            EXPECT_TRUE(pumped);
+            if (!pumped) {
+                break;
+            }
             while (peer.next_event()) {
             }
             co_await flush_peer(socket, peer);
@@ -1000,7 +1002,11 @@ TEST(Ruvia, http2_capsule_route_closed_stream_rejects_truncated_capsule_without_
         co_await flush_peer(socket, peer);
         bool saw_server_end = false;
         while (!saw_server_end) {
-            co_await pump();
+            const bool pumped = co_await pump();
+            EXPECT_TRUE(pumped);
+            if (!pumped) {
+                break;
+            }
             while (auto ev = peer.next_event()) {
                 if (ev->tunnel_end()) {
                     saw_server_end = true;
@@ -1012,7 +1018,7 @@ TEST(Ruvia, http2_capsule_route_closed_stream_rejects_truncated_capsule_without_
             std::string_view("\x00\x0a"
                              "ab",
                 4),
-            ruvia::http2_end_stream::end_stream, 65535);
+            ruvia::http_stream_end::end_stream, 65535);
         co_await flush_peer(socket, peer);
         const auto loop_for_worker_value = attachment.loop();
         const auto& worker_value = loop_for_worker_value.worker();

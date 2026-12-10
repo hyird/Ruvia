@@ -118,28 +118,30 @@ struct db_query_node final {
     std::vector<db_stored_named_argument> named_;
     std::vector<db_stored_order> orders_;
     db_stored_type type_;
-    db_binary_operator binary_{db_binary_operator::equal};
+    db_binary_op binary_{db_binary_op::equal};
     db_unary_operator unary_{db_unary_operator::not_};
-    db_date_part date_part_{db_date_part::epoch};
+    db_extract_part date_part_{db_extract_part::year};
     std::size_t left_{no_db_node};
     std::size_t right_{no_db_node};
     std::size_t query_{no_db_node};
     bool flag_{false};
     bool explicit_alias_{false};
-    std::optional<db_window_frame_options> frame_{};
+    std::optional<db_window_frame_spec> frame_{};
 };
 // AND and OR are associative, so a left-deep chain of one of them (as built
 // by and_where/or_where or `p = std::move(p) && q`) is a single nesting level
 // for import and compilation. True when `child` continues `parent`'s chain.
 [[nodiscard]] inline bool continues_logical_chain(const std::vector<db_query_node>& nodes, const db_query_node& parent, std::size_t child) noexcept {
-    if (parent.kind_ != db_node_kind::binary || child == no_db_node || (parent.binary_ != db_binary_operator::and_ && parent.binary_ != db_binary_operator::or_)) {
+    if (parent.kind_ != db_node_kind::binary || child == no_db_node || (parent.binary_ != db_binary_op::and_ && parent.binary_ != db_binary_op::or_)) {
         return false;
     }
     const auto& node = nodes[child];
     return node.kind_ == db_node_kind::binary && node.binary_ == parent.binary_;
 }
 struct db_stored_source_column final {
-    db_stored_source_column(const db_source_column& source_value) :
+    explicit db_stored_source_column(std::string_view name) :
+        name_(name) {}
+    explicit db_stored_source_column(const db_source_column_spec& source_value) :
         name_(source_value.name_),
         type_(source_value.type_) {}
     std::string name_;
@@ -165,11 +167,11 @@ struct db_query_source final {
     return table == name || (table.size() > name.size() && table.ends_with(name) && table[table.size() - name.size() - 1] == '.');
 }
 struct db_stored_join final {
-    db_stored_join(db_join_type type, db_query_source source_value, std::size_t on) :
+    db_stored_join(db_join_kind type, db_query_source source_value, std::size_t on) :
         type_(type),
         source_(std::move(source_value)),
         on_(on) {}
-    db_join_type type_;
+    db_join_kind type_;
     db_query_source source_;
     std::size_t on_{no_db_node};
     std::vector<std::string> using_columns_;
@@ -183,7 +185,7 @@ struct db_stored_assignment final {
 };
 struct db_stored_cte final {
     template <class column_range>
-    db_stored_cte(std::string_view name, std::size_t query, bool recursive, db_materialization materialization, const column_range& columns) :
+    db_stored_cte(std::string_view name, std::size_t query, bool recursive, db_cte_materialization materialization, const column_range& columns) :
         name_(name),
         query_(query),
         recursive_(recursive),
@@ -196,11 +198,11 @@ struct db_stored_cte final {
     std::string name_;
     std::size_t query_;
     bool recursive_{false};
-    db_materialization materialization_{db_materialization::default_};
+    db_cte_materialization materialization_{db_cte_materialization::default_};
     std::vector<std::string> columns_;
 };
 struct db_stored_set_operation final {
-    db_set_operation operation_;
+    db_set_op operation_;
     std::size_t query_;
 };
 struct db_stored_conflict final {
@@ -213,7 +215,7 @@ struct db_stored_conflict final {
     bool any_unique_key_{false};
 };
 struct db_stored_lock final {
-    db_stored_lock(const db_lock_options& source_value) :
+    explicit db_stored_lock(const db_lock_spec& source_value) :
         mode_(source_value.mode_),
         nowait_(source_value.nowait_),
         skip_locked_(source_value.skip_locked_) {
@@ -222,7 +224,7 @@ struct db_stored_lock final {
             tables_.emplace_back(table);
         }
     }
-    db_row_lock mode_;
+    db_row_lock_mode mode_;
     bool nowait_{false};
     bool skip_locked_{false};
     std::vector<std::string> tables_;
@@ -262,6 +264,7 @@ public:
     std::optional<bool> cache_enabled_{};
     std::optional<std::chrono::milliseconds> cache_duration_{};
     std::string cache_id_;
+    std::vector<std::string> cache_tags_;
     // The result shape a repository builder derived this query as; with
     // cache_id_ it names the id-keyed entry.
     db_cache_shape cache_shape_{db_cache_shape::rows};

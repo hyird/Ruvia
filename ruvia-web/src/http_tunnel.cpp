@@ -35,9 +35,9 @@ public:
         config_(config),
         inbound_(tunnel.inbound_),
         input_reservation_(inbound_),
-        payload_reservation_(inbound_) {
-        read_scope_.bind_worker(worker_);
-        output_scope_.bind_worker(worker_);
+        payload_reservation_(inbound_),
+        read_scope_(worker_),
+        output_scope_(worker_) {
         if (tunnel.client_ != nullptr) {
             memory_pin_.emplace(http_client_response(tunnel.client_));
         }
@@ -58,7 +58,7 @@ public:
     }
     [[nodiscard]] operation_lane_lease claim_lane(bool output) {
         require();
-        return claim_operation_lane(output ? output_active_ : read_active_, "capsule stream operation is already active");
+        return acquire_operation_lane(output ? output_active_ : read_active_, "capsule stream operation is already active");
     }
     void retain() noexcept {
         ++references_;
@@ -129,13 +129,13 @@ public:
             }
         };
         const auto bytes_value = as_bytes(input_.substr(offset_));
-        const auto result_value = decoder_.feed_one(bytes_value, fin, collect, this, retention);
+        const auto result_value = decoder_.feed_one(bytes_value, fin ? http_stream_end::end_stream : http_stream_end::keep_open, collect, this, retention);
         offset_ += result_value.consumed_bytes();
         if (result_value.holds<http_capsule_decode_failure>()) {
             abort_malformed();
             throw std::runtime_error("invalid or oversized capsule stream");
         }
-        if (decoder_.state() == decoder_state::finished) {
+        if (decoder_.state() == codec_state::finished) {
             receive_ended_ = true;
         }
         return result_value.holds<http_capsule_boundary>();
@@ -302,7 +302,7 @@ task<std::optional<std::string_view>> http_tunnel::read_text(operation_options o
 }
 task<void> http_tunnel::write(outbound_bytes bytes_value, operation_options operation) & {
     require_unadapted();
-    return write_(target_, std::move(bytes_value).take_string(), std::move(operation));
+    return write_(target_, std::move(bytes_value).take_text(), std::move(operation));
 }
 task<void> http_tunnel::finish(operation_options operation) & {
     return finish_(target_, std::move(operation));
@@ -498,7 +498,7 @@ namespace {
 }  // namespace
 
 task<void> http_capsule_stream::write_frame(std::string_view prefix, outbound_bytes payload_value, bool datagram, operation_options operation) {
-    auto bytes_value = std::move(payload_value).take_string();
+    auto bytes_value = std::move(payload_value).take_text();
     if (!prefix.empty()) {
         bytes_value.insert(0, prefix);
     }
@@ -607,7 +607,7 @@ task<void> http_datagram_stream::write(outbound_bytes payload_value, operation_o
     if (context_bytes > state_value.config_.max_capsule_bytes_ || payload_value.size() > state_value.config_.max_capsule_bytes_ - context_bytes) {
         throw std::length_error("HTTP Datagram exceeds capsule bound");
     }
-    const auto payload_view = as_bytes(payload_value.view());
+    const auto payload_view = payload_value.bytes();
     http_datagram_session session_value;
     const auto plan = session_value.prepare_datagram(mode_, payload_view);
     if (!plan) {

@@ -155,6 +155,10 @@ struct tls_certificate_store_access final {
     [[nodiscard]] static std::shared_ptr<const tls_certificate_snapshot> snapshot(const tls_certificate_store& store) noexcept;
 };
 
+struct tls_trust_store_access final {
+    [[nodiscard]] static x509_store_st* native_handle(const tls_trust_store& store) noexcept;
+};
+
 [[nodiscard]] tls_certificate load_server_tls_certificate(const tls_identity_config& identity);
 
 }  // namespace ruvia::detail

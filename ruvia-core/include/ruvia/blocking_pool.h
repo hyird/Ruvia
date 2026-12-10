@@ -27,6 +27,7 @@
 // and none can. Submitting without waiting is fine; waiting is not.
 
 #include <concepts>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -53,7 +54,10 @@
 
 namespace ruvia {
 
-template <typename>
+template <typename t_type>
+concept blocking_result_value = std::is_void_v<t_type> || (std::is_object_v<t_type> && !std::is_const_v<t_type> && !std::is_volatile_v<t_type> && std::move_constructible<t_type>);
+
+template <blocking_result_value t_type>
 class blocking_result;
 
 namespace detail {
@@ -62,7 +66,7 @@ struct blocking_pool_access;
 template <typename t_type>
 struct blocking_payload;
 
-template <typename t_type>
+template <blocking_result_value t_type>
 [[nodiscard]] blocking_result<t_type> completed_blocking_result(blocking_payload<t_type>&& payload_value);
 }  // namespace detail
 
@@ -83,10 +87,10 @@ struct blocking_pool_stats final {
 };
 
 // Fixed threads, bounded queue. Construction starts the threads. Destruction
-// stops accepting work, discards queued tasks, joins the idle threads, and
-// detaches threads that are already running a callable; those callables may
-// finish after the pool object is gone. Call join() explicitly when the owner
-// must wait for every thread.
+// and join() stop accepting work, discard queued tasks, and wait for every
+// thread to finish. Self-locking join() throws std::logic_error when called on
+// a pool thread, during a reserved post, or on a worker currently bound to
+// this pool; destroying the pool from those contexts terminates.
 // Copy and move are deleted: posters hold a reference.
 class blocking_pool final {
 public:
@@ -108,7 +112,7 @@ public:
     // result, so the caller decides where it is destroyed. Callable moves and
     // destruction may query stats(), post(), or request_stop(). Admission
     // includes posts whose callable move has not finished.
-    [[nodiscard]] post_result<> post(move_only_function<void()> task);
+    [[nodiscard]] post_result<> post(move_only_function<void()> work);
 
     // Stops accepting, discards tasks that have not started, and wakes the
     // threads. Tasks already running are not interrupted -- a blocking call
@@ -116,9 +120,9 @@ public:
     // and safe from any thread.
     void request_stop() noexcept;
     // Stops the pool and waits for its threads to leave their loops. Throws
-    // logic_error before changing the pool's state if the caller runs on one
-    // of its threads or owns an unfinished post reservation for this pool.
-    // The destructor deliberately does not join already-running callables.
+    // std::logic_error before changing the pool's state if called on a pool
+    // thread, during a reserved post, or on a worker currently bound to this
+    // pool.
     void join();
 
 private:
@@ -164,7 +168,7 @@ public:
     }
 
 private:
-    template <typename>
+    template <blocking_result_value>
     friend class blocking_result;
 
     explicit blocking_operation_rejected(blocking_status status);
@@ -192,7 +196,50 @@ struct blocking_payload final {
 };
 
 template <typename t_type>
-struct blocking_offload_state final : one_shot_state<blocking_payload<t_type>> {
+struct blocking_offload_state final : one_shot_state<blocking_payload<t_type>>, std::enable_shared_from_this<blocking_offload_state<t_type>> {
+    struct done_waiter_node final : worker_completion_node {
+        blocking_offload_state* state_{nullptr};
+    };
+
+    class job_done_awaiter final {
+    public:
+        explicit job_done_awaiter(blocking_offload_state& state RUVIA_LIFETIMEBOUND) noexcept :
+            state_(state) {}
+        ~job_done_awaiter() {
+            if (suspended_) {
+                std::terminate();
+            }
+        }
+        job_done_awaiter(const job_done_awaiter&) = delete;
+        job_done_awaiter& operator=(const job_done_awaiter&) = delete;
+        job_done_awaiter(job_done_awaiter&&) = delete;
+        job_done_awaiter& operator=(job_done_awaiter&&) = delete;
+        void operator&() const = delete;
+
+        [[nodiscard]] bool await_ready() noexcept {
+            auto lock = state_.lock_state();
+            return state_.job_done_;
+        }
+
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) noexcept {
+            auto lock = state_.lock_state();
+            if (state_.job_done_) {
+                return false;
+            }
+            suspended_ = true;
+            state_.done_waiter_ = continuation;
+            return true;
+        }
+
+        void await_resume() noexcept {
+            suspended_ = false;
+        }
+
+    private:
+        blocking_offload_state& state_;
+        bool suspended_{false};
+    };
+
     blocking_offload_state(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, bool join_started) :
         one_shot_state<blocking_payload<t_type>>(std::move(worker_value)),
         deadline_(deadline),
@@ -200,22 +247,27 @@ struct blocking_offload_state final : one_shot_state<blocking_payload<t_type>> {
         join_started_(join_started) {}
 
     [[nodiscard]] bool try_start() noexcept {
-        auto lock = this->lock_state();
-        if (!std::holds_alternative<one_shot_pending>(this->lifecycle_)) {
-            return false;
+        typename worker_wait_slot<std::monostate, one_shot_state<blocking_payload<t_type>>>::deferred_wake wake_waiter;
+        {
+            auto lock = this->lock_state();
+            if (!std::holds_alternative<one_shot_pending>(this->lifecycle_)) {
+                return false;
+            }
+            if (!this->worker_.accepting()) {
+                this->lifecycle_.template emplace<one_shot_worker_stopping>();
+                wake_waiter = this->complete_wait_terminal(wait_status::worker_stopping);
+            } else {
+                // Check the same bounds as the wait, even if the worker has not
+                // dispatched the timer or resumed the caller yet.
+                if (wait_ended()) {
+                    return false;
+                }
+                started_ = true;
+                return true;
+            }
         }
-        if (!this->worker_.accepting()) {
-            this->lifecycle_.template emplace<one_shot_worker_stopping>();
-            this->wait_slot_.complete(wait_status::worker_stopping);
-            return false;
-        }
-        // Check the same bounds as the wait, even if the worker has not
-        // dispatched the timer or resumed the caller yet.
-        if (wait_ended()) {
-            return false;
-        }
-        started_ = true;
-        return true;
+        wake_waiter.wake();
+        return false;
     }
 
     [[nodiscard]] bool started() noexcept {
@@ -247,7 +299,66 @@ struct blocking_offload_state final : one_shot_state<blocking_payload<t_type>> {
         return join_started_ || !wait_ended();
     }
 
+    [[nodiscard]] bool join_started() const noexcept {
+        return join_started_;
+    }
+
+    void store_joined_fallback(blocking_payload<t_type>&& value) noexcept(std::is_nothrow_move_constructible_v<blocking_payload<t_type>>) {
+        auto lock = this->lock_state();
+        joined_fallback_.emplace(std::move(value));
+    }
+
+    [[nodiscard]] std::optional<blocking_payload<t_type>> take_joined_fallback() noexcept(std::is_nothrow_move_constructible_v<blocking_payload<t_type>>) {
+        auto lock = this->lock_state();
+        auto result = std::move(joined_fallback_);
+        joined_fallback_.reset();
+        return result;
+    }
+
+    [[nodiscard]] job_done_awaiter wait_job_done() & noexcept RUVIA_LIFETIMEBOUND {
+        return job_done_awaiter(*this);
+    }
+
+    void finish_job() noexcept {
+        std::coroutine_handle<> waiter;
+        {
+            auto lock = this->lock_state();
+            job_done_ = true;
+            waiter = done_waiter_;
+            if (waiter) {
+                pending_wake_owner_ = this->shared_from_this();
+            }
+        }
+        if (!waiter) {
+            return;
+        }
+        done_node_.state_ = this;
+        done_node_.run_ = &resume_done_waiter;
+        if (!this->worker().enqueue_completion(done_node_)) {
+            auto dropped = [this] {
+                auto lock = this->lock_state();
+                done_waiter_ = {};
+                return std::exchange(pending_wake_owner_, {});
+            }();
+            (void)dropped;
+        }
+    }
+
 private:
+    static void resume_done_waiter(worker_completion_node* node) noexcept {
+        auto* const self = static_cast<done_waiter_node*>(node)->state_;
+        std::shared_ptr<blocking_offload_state> owner;
+        std::coroutine_handle<> waiter;
+        {
+            auto lock = self->lock_state();
+            owner = std::exchange(self->pending_wake_owner_, {});
+            waiter = std::exchange(self->done_waiter_, {});
+        }
+        if (waiter) {
+            waiter.resume();
+        }
+    }
+
     [[nodiscard]] bool wait_ended() const noexcept {
         return stop_token_.stop_requested() || deadline_.expired();
     }
@@ -256,6 +367,11 @@ private:
     const stop_token stop_token_;
     const bool join_started_;
     bool started_{false};
+    bool job_done_{false};
+    std::coroutine_handle<> done_waiter_{};
+    done_waiter_node done_node_{};
+    std::shared_ptr<blocking_offload_state> pending_wake_owner_;
+    std::optional<blocking_payload<t_type>> joined_fallback_;
 };
 
 // If the pool discards the queued task, answer the waiter. A rejected claim
@@ -273,44 +389,110 @@ public:
     blocking_completion_guard& operator=(blocking_completion_guard&&) = delete;
 
     ~blocking_completion_guard() {
-        if (state_ == nullptr) {
+        auto state_value = std::exchange(state_, nullptr);
+        if (state_value == nullptr) {
             return;
         }
-        publish(blocking_payload<t_type>(std::in_place_index<2>, blocking_status::pool_stopped));
+        publish_to(state_value, blocking_payload<t_type>(std::in_place_index<2>, blocking_status::pool_stopped));
+        state_value->finish_job();
     }
 
     [[nodiscard]] bool try_start() noexcept {
-        if (!state_->try_start()) {
-            state_.reset();
-            return false;
+        return state_->try_start();
+    }
+
+    void retire_unstarted() noexcept {
+        if (auto state_value = std::exchange(state_, nullptr)) {
+            state_value->finish_job();
         }
-        return true;
     }
 
     void answer(blocking_payload<t_type>&& payload_value) {
+        auto state_value = std::exchange(state_, nullptr);
+        if (state_value == nullptr) {
+            return;
+        }
         // The worker might not have dispatched its deadline yet. Leave an
         // expired or cancelled wait to report its own reason; only a joined
         // offload still needs the result after its callable was claimed.
-        if (!state_->should_publish_result()) {
-            state_.reset();
-            return;
+        if (state_value->should_publish_result()) {
+            publish_to(state_value, std::move(payload_value));
         }
-        publish(std::move(payload_value));
+        // Destroy any rejected/unconsumed payload before finish_job() so the
+        // joined waiter cannot outlive or race result destruction.
+        payload_value.outcome_.template emplace<2>(blocking_status::pool_stopped);
+        state_value->finish_job();
     }
 
 private:
-    void publish(blocking_payload<t_type>&& payload_value) {
-        const auto completion = one_shot_access::completion<blocking_payload<t_type>>(std::move(state_));
+    static void publish_to(const std::shared_ptr<blocking_offload_state<t_type>>& state_value, blocking_payload<t_type>&& payload_value) {
+        const auto completion = one_shot_access::completion<blocking_payload<t_type>>(state_value);
         try {
-            (void)completion.complete(std::move(payload_value));
+            auto delivered = completion.complete(std::move(payload_value));
+            if (!delivered.accepted() && state_value->join_started()) {
+                state_value->store_joined_fallback(std::move(delivered).take_rejected());
+            }
         } catch (...) {
             // An error-only payload has no result value to move, so it remains transportable
             // even when moving the callable's result was what failed above.
-            (void)completion.complete(blocking_payload<t_type>(std::in_place_index<1>, std::current_exception()));
+            auto delivered = completion.complete(blocking_payload<t_type>(std::in_place_index<1>, std::current_exception()));
+            if (!delivered.accepted() && state_value->join_started()) {
+                state_value->store_joined_fallback(std::move(delivered).take_rejected());
+            }
         }
     }
 
     std::shared_ptr<blocking_offload_state<t_type>> state_;
+};
+
+template <typename fn_type>
+class blocking_job final {
+public:
+    using result_type = std::invoke_result_t<fn_type&>;
+
+    blocking_job(std::shared_ptr<blocking_offload_state<result_type>> state, fn_type fn) noexcept(std::is_nothrow_move_constructible_v<fn_type>) :
+        guard_(std::move(state)),
+        call_(std::move(fn)) {}
+
+    blocking_job(const blocking_job&) = delete;
+    blocking_job& operator=(const blocking_job&) = delete;
+    blocking_job(blocking_job&& other) noexcept(std::is_nothrow_move_constructible_v<fn_type>) :
+        guard_(std::move(other.guard_)),
+        call_(std::move(other.call_)) {
+        other.call_.reset();
+    }
+    blocking_job& operator=(blocking_job&&) = delete;
+
+    ~blocking_job() {
+        // Destroy captured state before guard_ answers or retires the wait so
+        // callers never outrace ~fn().
+        call_.reset();
+    }
+
+    void operator()() {
+        if (!guard_.try_start()) {
+            call_.reset();
+            guard_.retire_unstarted();
+            return;
+        }
+        blocking_payload<result_type> payload_value;
+        try {
+            if constexpr (std::is_void_v<result_type>) {
+                (*call_)();
+                payload_value.outcome_.template emplace<0>();
+            } else {
+                payload_value.outcome_.template emplace<0>((*call_)());
+            }
+        } catch (...) {
+            payload_value.outcome_.template emplace<1>(std::current_exception());
+        }
+        call_.reset();
+        guard_.answer(std::move(payload_value));
+    }
+
+private:
+    blocking_completion_guard<result_type> guard_;
+    std::optional<fn_type> call_;
 };
 
 }  // namespace detail
@@ -321,14 +503,12 @@ private:
 // result without a value. Replace an owning optional by emplacing a new result.
 // from_value(), from_error() and from_status() build the same outcomes for a
 // composed offload.
-template <typename t_type>
+template <blocking_result_value t_type>
 class blocking_result final {
 public:
     blocking_result(const blocking_result&) = delete;
     blocking_result& operator=(const blocking_result&) = delete;
-    blocking_result(blocking_result&& other) noexcept(std::is_nothrow_move_constructible_v<detail::blocking_payload<t_type>>)
-        requires std::is_move_constructible_v<detail::blocking_payload<t_type>>
-        :
+    blocking_result(blocking_result&& other) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) :
         payload_(std::move(other.payload_)) {
         if (const auto* const err = std::get_if<1>(&payload_.outcome_)) {
             if (auto* const other_err = std::get_if<1>(&other.payload_.outcome_)) {
@@ -359,14 +539,12 @@ public:
         return payload_.outcome_.index() == 1;
     }
 
-    [[nodiscard]] const std::exception_ptr& error() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] std::exception_ptr error() const noexcept {
         if (const auto* const err = std::get_if<1>(&payload_.outcome_)) {
             return *err;
         }
-        static const std::exception_ptr no_error;
-        return no_error;
+        return {};
     }
-    const std::exception_ptr& error() const&& = delete;
 
     // Rethrows the stored error, or throws blocking_operation_rejected if the
     // operation was rejected.
@@ -463,25 +641,20 @@ struct blocking_pool_access final {
 
 // A delivered payload already holds its value, its non-null error, or its
 // rejection status.
-template <typename t_type>
+template <blocking_result_value t_type>
 [[nodiscard]] blocking_result<t_type> completed_blocking_result(blocking_payload<t_type>&& payload_value) {
     return blocking_result<t_type>(std::move(payload_value));
 }
 
-template <typename t_type>
-inline constexpr bool is_reference_wrapper_v = false;
-template <typename u_type>
-inline constexpr bool is_reference_wrapper_v<std::reference_wrapper<u_type>> = true;
-
 }  // namespace detail
 
 template <typename fn_type>
-concept blocking_callable = (!std::is_reference_v<fn_type>) && (!detail::is_reference_wrapper_v<std::remove_cv_t<fn_type>>) && std::move_constructible<fn_type> && std::invocable<fn_type&> && (!std::is_reference_v<std::invoke_result_t<fn_type&>>) && (std::is_void_v<std::invoke_result_t<fn_type&>> || std::move_constructible<std::invoke_result_t<fn_type&>>);
+concept blocking_callable = (!std::is_reference_v<fn_type>) && (!detail::is_reference_wrapper_v<std::remove_cv_t<fn_type>>) && std::move_constructible<fn_type> && std::invocable<fn_type&> && blocking_result_value<std::invoke_result_t<fn_type&>>;
 
 namespace detail {
 
 template <blocking_callable fn_type>
-[[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, bool join_started) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+[[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, bool join_started, blocking_pool* explicit_pool = nullptr) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
     using result_type = std::invoke_result_t<fn_type&>;
     using payload = blocking_payload<result_type>;
     using outcome_type = blocking_result<result_type>;
@@ -494,7 +667,7 @@ template <blocking_callable fn_type>
     if (!worker_value.is_current()) {
         throw std::logic_error("blocking work must be awaited on its bound worker");
     }
-    auto* const pool = worker_value.blocking_pool();
+    auto* const pool = explicit_pool != nullptr ? explicit_pool : worker_value.blocking_pool();
     if (pool == nullptr) {
         co_return outcome_type::from_status(blocking_status::unavailable);
     }
@@ -521,23 +694,7 @@ template <blocking_callable fn_type>
     auto& execution = *state;
     auto receiver = one_shot_access::receiver<payload>(state);
     const auto posted = blocking_pool_access::post_factory(*pool, [&] {
-        return move_only_function<void()>([guard = blocking_completion_guard<result_type>(std::move(state)), call = std::move(fn)]() mutable {
-            if (!guard.try_start()) {
-                return;
-            }
-            payload payload_value;
-            try {
-                if constexpr (std::is_void_v<result_type>) {
-                    call();
-                    payload_value.outcome_.template emplace<0>();
-                } else {
-                    payload_value.outcome_.template emplace<0>(call());
-                }
-            } catch (...) {
-                payload_value.outcome_.template emplace<1>(std::current_exception());
-            }
-            guard.answer(std::move(payload_value));
-        });
+        return move_only_function<void()>(blocking_job<fn_type>(std::move(state), std::move(fn)));
     });
     if (posted != post_status::accepted) {
         co_return outcome_type::from_status(posted == post_status::queue_full ? blocking_status::queue_full : blocking_status::pool_stopped);
@@ -566,17 +723,35 @@ template <blocking_callable fn_type>
                     report_unhandled_failure("blocking offload drain", std::move(second));
                 }
             }
+            co_await execution.wait_job_done();
         }
         std::rethrow_exception(wait_failure);
     }
-    if (join_started && (waited->status() == wait_status::timed_out || waited->status() == wait_status::cancelled) && execution.started()) {
-        try {
-            waited.emplace(co_await receiver.wait());
-        } catch (...) {
-            if (execution.consumed()) {
-                co_return outcome_type::from_error(std::current_exception());
+    if (join_started && !waited->has_value() && !execution.cancel_if_unstarted()) {
+        if (waited->status() == wait_status::timed_out || waited->status() == wait_status::cancelled) {
+            std::exception_ptr pending_error;
+            try {
+                waited.emplace(co_await receiver.wait());
+            } catch (...) {
+                pending_error = std::current_exception();
             }
-            throw;
+            if (pending_error) {
+                if (execution.consumed()) {
+                    co_return outcome_type::from_error(std::move(pending_error));
+                }
+                co_await execution.wait_job_done();
+                std::rethrow_exception(std::move(pending_error));
+            }
+        }
+        if (!waited->has_value()) {
+            co_await execution.wait_job_done();
+            if (auto fallback = execution.take_joined_fallback()) {
+                try {
+                    co_return completed_blocking_result(std::move(*fallback));
+                } catch (...) {
+                    co_return outcome_type::from_error(std::current_exception());
+                }
+            }
         }
     }
     if (waited->has_value()) {
@@ -624,17 +799,41 @@ template <blocking_callable fn_type>
 // exception.
 template <blocking_callable fn_type>
 [[nodiscard]] auto run_blocking(worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+    if (detail::is_null_callable(fn)) {
+        throw std::invalid_argument("blocking operation requires a callable");
+    }
     return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), false);
 }
 
-// Like run_blocking(), except options.timeout_ and options.stop_token_ only
-// cancel or time out `fn` before a pool thread starts executing it. Once a
-// pool thread has claimed `fn`, the caller stays suspended until `fn` finishes
-// (unless `worker_value` itself stops), so exclusive files, buffers or leases
-// touched by `fn` are not accessed concurrently by the caller's cleanup path.
+template <blocking_callable fn_type>
+[[nodiscard]] auto run_blocking(blocking_pool& pool RUVIA_LIFETIMEBOUND, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+    if (detail::is_null_callable(fn)) {
+        throw std::invalid_argument("blocking operation requires a callable");
+    }
+    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), false, &pool);
+}
+
+// Like run_blocking(), except options.timeout_, options.stop_token_, and
+// `worker_value` stopping only end the call before a pool thread starts
+// executing `fn`. Once a pool thread has claimed `fn`, the caller stays
+// suspended until `fn` finishes executing and its captures are destroyed
+// (even if `worker_value` stops in the meantime), so exclusive files,
+// buffers, or leases touched by `fn` are not accessed concurrently by the
+// caller's cleanup path.
 template <blocking_callable fn_type>
 [[nodiscard]] auto run_blocking_joined(worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+    if (detail::is_null_callable(fn)) {
+        throw std::invalid_argument("blocking operation requires a callable");
+    }
     return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), true);
+}
+
+template <blocking_callable fn_type>
+[[nodiscard]] auto run_blocking_joined(blocking_pool& pool RUVIA_LIFETIMEBOUND, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+    if (detail::is_null_callable(fn)) {
+        throw std::invalid_argument("blocking operation requires a callable");
+    }
+    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), true, &pool);
 }
 
 }  // namespace ruvia

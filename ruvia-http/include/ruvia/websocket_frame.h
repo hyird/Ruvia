@@ -7,18 +7,66 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
-#include <variant>
 
 #include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/checked_integer.h"
+#include "ruvia/decode_step.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_protocol.h"
-#include "ruvia/websocket_connection.h"
 
 namespace ruvia {
+
+// Each WebSocket connection buffer: transport input, pending output,
+// compressed outbound payload and decompressed inbound message.
+inline constexpr std::size_t websocket_retained_buffer_bytes = std::size_t{16} * 1024;
+
+namespace detail {
+struct websocket_close_code_policy final {
+    static constexpr bool implicit_conversion = false;
+    static constexpr const char* invalid_value_message = "invalid WebSocket Close status code";
+
+    template <standard_integer integer_type>
+    [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
+        return (std::cmp_greater_equal(value, 1000) && std::cmp_less_equal(value, 1003)) || (std::cmp_greater_equal(value, 1007) && std::cmp_less_equal(value, 1014)) || (std::cmp_greater_equal(value, 3000) && std::cmp_less_equal(value, 4999));
+    }
+};
+}  // namespace detail
+
+// The supported Close status space from RFC 6455 section 7.4 and the IANA
+// WebSocket Close Code registry. Role-specific restrictions remain with the
+// connection. Local-only sentinel codes such as 1005/1006 are not wire values.
+class websocket_close_code final : public checked_integer<websocket_close_code, std::uint16_t, detail::websocket_close_code_policy> {
+public:
+    using checked_integer::checked_integer;
+};
+
+static_assert(std::is_trivially_copyable_v<websocket_close_code>);
+static_assert(sizeof(websocket_close_code) == sizeof(std::uint16_t));
+
+namespace websocket_close_status {
+inline constexpr auto normal_closure = websocket_close_code(1000);
+inline constexpr auto going_away = websocket_close_code(1001);
+inline constexpr auto internal_error = websocket_close_code(1011);
+}  // namespace websocket_close_status
+
+enum class websocket_opcode : std::uint8_t {
+    text = 0x1,
+    binary = 0x2,
+    close = 0x8,
+    ping = 0x9,
+    pong = 0xA,
+};
+
+using websocket_mask_key = std::array<std::byte, 4>;
+// Client transports must supply a fresh cryptographically random key per call.
+// The context is borrowed and must outlive the connection. Failure is fatal to
+// the transport: operations may throw and the caller must abort the connection.
+using websocket_mask_key_generator = bool (*)(void*, websocket_mask_key&) noexcept;
 
 // Maximum encoded size of an unmasked WebSocket frame header (2 bytes plus up
 // to an 8-byte extended payload length; RFC 6455 §5.2).
@@ -202,8 +250,6 @@ enum class websocket_close_payload_encode_error : std::uint8_t {
     reason_too_large,
 };
 
-class websocket_close_payload_encode_result;
-
 class websocket_encoded_close_payload final {
 public:
     [[nodiscard]] constexpr byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -211,14 +257,13 @@ public:
     }
     byte_view bytes() const&& = delete;
 
-    [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND {
         return as_chars(bytes());
     }
-    std::string_view view() const&& = delete;
+    std::string_view text() const&& = delete;
 
 private:
-    friend class websocket_close_payload_encode_result;
-    friend websocket_close_payload_encode_result encode_websocket_close_payload(websocket_close_code, std::string_view) noexcept;
+    friend tl::expected<websocket_encoded_close_payload, websocket_close_payload_encode_error> encode_websocket_close_payload(websocket_close_code, std::string_view) noexcept;
 
     websocket_encoded_close_payload(websocket_close_code code, std::string_view reason) noexcept;
 
@@ -226,53 +271,7 @@ private:
     std::uint8_t size_{0};
 };
 
-class websocket_close_payload_encode_failure final {
-public:
-    [[nodiscard]] constexpr websocket_close_payload_encode_error error() const noexcept {
-        return error_;
-    }
-
-private:
-    friend class websocket_close_payload_encode_result;
-    friend websocket_close_payload_encode_result encode_websocket_close_payload(websocket_close_code, std::string_view) noexcept;
-
-    explicit constexpr websocket_close_payload_encode_failure(websocket_close_payload_encode_error error) noexcept :
-        error_(error) {}
-
-    websocket_close_payload_encode_error error_;
-};
-
-class websocket_close_payload_encode_result final {
-public:
-    websocket_close_payload_encode_result(const websocket_close_payload_encode_result&) = default;
-    websocket_close_payload_encode_result& operator=(const websocket_close_payload_encode_result&) = delete;
-    websocket_close_payload_encode_result(websocket_close_payload_encode_result&&) noexcept = default;
-    websocket_close_payload_encode_result& operator=(websocket_close_payload_encode_result&&) = delete;
-
-    [[nodiscard]] constexpr const websocket_encoded_close_payload* encoded() const& noexcept RUVIA_LIFETIMEBOUND {
-        return (value_.index() == 0) ? &std::get<0>(value_) : nullptr;
-    }
-    const websocket_encoded_close_payload* encoded() const&& = delete;
-
-    [[nodiscard]] constexpr const websocket_close_payload_encode_failure* failure() const& noexcept RUVIA_LIFETIMEBOUND {
-        return (value_.index() == 0) ? nullptr : &std::get<1>(value_);
-    }
-    const websocket_close_payload_encode_failure* failure() const&& = delete;
-
-private:
-    friend websocket_close_payload_encode_result encode_websocket_close_payload(websocket_close_code, std::string_view) noexcept;
-
-    explicit websocket_close_payload_encode_result(websocket_encoded_close_payload encoded) noexcept :
-        value_(encoded) {}
-
-    explicit constexpr websocket_close_payload_encode_result(websocket_close_payload_encode_failure failure) noexcept :
-        value_(failure) {}
-
-    using value_type = std::variant<websocket_encoded_close_payload, websocket_close_payload_encode_failure>;
-    value_type value_;
-};
-
-[[nodiscard]] websocket_close_payload_encode_result encode_websocket_close_payload(websocket_close_code code, std::string_view reason = {}) noexcept;
+[[nodiscard]] tl::expected<websocket_encoded_close_payload, websocket_close_payload_encode_error> encode_websocket_close_payload(websocket_close_code code, std::string_view reason = {}) noexcept;
 
 // The protocol failure a received Close payload commits, or nullopt when it is legal.
 [[nodiscard]] std::optional<websocket_protocol_failure> websocket_close_payload_failure(byte_view payload_value) noexcept;
@@ -280,7 +279,14 @@ private:
     return websocket_close_payload_failure(as_bytes(payload_value));
 }
 
-class websocket_frame_read_result;
+class websocket_frame_need_input;
+class websocket_frame_view;
+using websocket_frame_read_failure = decode_failure<websocket_protocol_failure>;
+// Parsing either needs more input, exposes one complete borrowed frame, or reports
+// one typed protocol failure.
+using websocket_frame_read_result = decode_step<websocket_frame_need_input, websocket_frame_view, websocket_frame_read_failure>;
+
+[[nodiscard]] inline websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept;
 
 // One borrowed frame published by the wire reader, which owns masking, length,
 // opcode/compression combinations, and Close payload validation. Payload
@@ -291,11 +297,11 @@ public:
         return kind_;
     }
 
-    [[nodiscard]] constexpr std::string_view payload() const noexcept {
+    [[nodiscard]] constexpr std::string_view text() const noexcept {
         return payload_;
     }
 
-    [[nodiscard]] byte_view payload_bytes() const noexcept {
+    [[nodiscard]] byte_view bytes() const noexcept {
         return as_bytes(payload_);
     }
 
@@ -308,7 +314,7 @@ public:
     }
 
 private:
-    friend class websocket_frame_read_result;
+    friend websocket_frame_read_result websocket_try_read_frame(http_io_buffer&, std::size_t&, protocol_byte_limit, websocket_frame_read_options) noexcept;
 
     constexpr websocket_frame_view(const websocket_frame_start& start, std::string_view payload_value) noexcept :
         kind_(start.kind()),
@@ -346,132 +352,72 @@ public:
     }
 
 private:
-    friend class websocket_frame_read_result;
-    explicit constexpr websocket_frame_need_input(std::size_t missing_bytes) noexcept :
+    friend websocket_frame_read_result websocket_try_read_frame(http_io_buffer&, std::size_t&, protocol_byte_limit, websocket_frame_read_options) noexcept;
+
+    explicit constexpr websocket_frame_need_input(std::size_t missing_bytes = 0) noexcept :
         missing_bytes_(missing_bytes) {}
 
     std::size_t missing_bytes_;
-};
-
-class websocket_frame_read_failure final {
-public:
-    [[nodiscard]] constexpr websocket_protocol_failure error() const noexcept {
-        return error_;
-    }
-
-private:
-    friend class websocket_frame_read_result;
-
-    explicit constexpr websocket_frame_read_failure(websocket_protocol_failure error) noexcept :
-        error_(error) {}
-
-    websocket_protocol_failure error_;
-};
-
-// Parsing either needs more input, exposes one complete borrowed frame, or reports
-// one typed protocol failure.
-class websocket_frame_read_result final {
-public:
-    websocket_frame_read_result(const websocket_frame_read_result&) = default;
-    websocket_frame_read_result& operator=(const websocket_frame_read_result&) = delete;
-    websocket_frame_read_result(websocket_frame_read_result&&) noexcept = default;
-    websocket_frame_read_result& operator=(websocket_frame_read_result&&) = delete;
-
-    [[nodiscard]] constexpr const websocket_frame_need_input* need_input() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<websocket_frame_need_input>(&value_);
-    }
-    const websocket_frame_need_input* need_input() const&& = delete;
-
-    [[nodiscard]] constexpr const websocket_frame_view* frame() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<websocket_frame_view>(&value_);
-    }
-    const websocket_frame_view* frame() const&& = delete;
-
-    [[nodiscard]] constexpr const websocket_frame_read_failure* failure() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<websocket_frame_read_failure>(&value_);
-    }
-    const websocket_frame_read_failure* failure() const&& = delete;
-
-private:
-    friend websocket_frame_read_result websocket_try_read_frame(http_io_buffer&, std::size_t&, protocol_byte_limit, websocket_frame_read_options) noexcept;
-
-    using value_type = std::variant<websocket_frame_need_input, websocket_frame_view, websocket_frame_read_failure>;
-
-    template <typename alternative_type>
-    explicit constexpr websocket_frame_read_result(alternative_type alternative) noexcept :
-        value_(alternative) {}
-
-    [[nodiscard]] static constexpr websocket_frame_read_result make_need_input(std::size_t missing_bytes = 0) noexcept {
-        return websocket_frame_read_result(websocket_frame_need_input(missing_bytes));
-    }
-
-    [[nodiscard]] static constexpr websocket_frame_read_result make_frame(const websocket_frame_start& start, std::string_view payload_value) noexcept {
-        return websocket_frame_read_result(websocket_frame_view(start, payload_value));
-    }
-
-    [[nodiscard]] static constexpr websocket_frame_read_result make_failure(websocket_protocol_failure error) noexcept {
-        return websocket_frame_read_result(websocket_frame_read_failure(error));
-    }
-
-    value_type value_;
 };
 
 // Single owner of websocket frame decode (RFC 6455 §5.2): FIN/opcode/length
 // parsing, role-correct masking validation, control-frame and length-limit
 // validation, and in-place unmasking when the peer is a client.
 // It never performs I/O and never throws for peer bytes; callers append transport
-// input after need_input(), while failure() carries the Close reason. A returned
-// frame stays in the buffer, counted by `pending_consume`, until the next call.
+// input after websocket_frame_need_input, while websocket_frame_read_failure
+// carries the Close reason. A returned frame stays in the buffer, counted by
+// `pending_consume` (and reported in consumed_bytes()), until the next call or
+// consume_websocket_read_frame().
 [[nodiscard]] inline websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept {
     consume_websocket_read_frame(buffer, pending_consume);
     const auto raw = buffer.mutable_bytes();
     const auto available = raw.size();
     if (available < 2) {
-        return websocket_frame_read_result::make_need_input();
+        return {0, websocket_frame_need_input{}};
     }
     std::uint64_t length = std::to_integer<unsigned int>(raw[1]) & 0x7FU;
     std::size_t header_size = 2;
 
     const auto frame_start = decode_websocket_frame_start(raw[0], raw[1], options);
     if (!frame_start.has_value()) {
-        return websocket_frame_read_result::make_failure(websocket_protocol_failure::protocol_error);
+        return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
     }
     // RFC 6455 section 5.2 obliges the sender to use the minimal length form;
     // the frame stays unambiguous either way, so a receiver does not reject a
     // longer form (sender MUST, not recipient rule).
     if (length == 126) {
         if (available < header_size + 2) {
-            return websocket_frame_read_result::make_need_input();
+            return {0, websocket_frame_need_input{}};
         }
         length = detail::read_websocket_uint16(raw.subspan(header_size, 2));
         header_size += 2;
     } else if (length == 127) {
         if (available < header_size + 8) {
-            return websocket_frame_read_result::make_need_input();
+            return {0, websocket_frame_need_input{}};
         }
         const auto decoded_length = detail::read_websocket_uint64(std::span<const std::byte, 8>(raw.data() + header_size, 8));
         if (!decoded_length) {
-            return websocket_frame_read_result::make_failure(decoded_length.error());
+            return {0, websocket_frame_read_failure(decoded_length.error())};
         }
         length = *decoded_length;
         header_size += 8;
     }
 
     if (detail::is_invalid_websocket_control_frame(*frame_start, length)) {
-        return websocket_frame_read_result::make_failure(websocket_protocol_failure::protocol_error);
+        return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
     }
     if (detail::websocket_frame_exceeds_message_limit(frame_start->kind(), length, message_limit)) {
-        return websocket_frame_read_result::make_failure(websocket_protocol_failure::message_too_large);
+        return {0, websocket_frame_read_failure(websocket_protocol_failure::message_too_large)};
     }
     const bool masked = options.masking_ == websocket_frame_masking::masked;
     const auto mask_bytes = masked ? std::size_t{4} : std::size_t{0};
     // header_size is at most 10, so only the payload length can overflow.
     if (length > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)() - header_size - mask_bytes)) {
-        return websocket_frame_read_result::make_failure(websocket_protocol_failure::protocol_error);
+        return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
     }
     const auto total_frame_bytes = header_size + mask_bytes + static_cast<std::size_t>(length);
     if (available < total_frame_bytes) {
-        return websocket_frame_read_result::make_need_input(total_frame_bytes - available);
+        return {0, websocket_frame_need_input(total_frame_bytes - available)};
     }
 
     const auto mask_offset = header_size;
@@ -483,11 +429,11 @@ private:
     }
     if (frame_start->kind() == websocket_frame_kind::close) {
         if (const auto failure = websocket_close_payload_failure(byte_view(payload_slice))) {
-            return websocket_frame_read_result::make_failure(*failure);
+            return {0, websocket_frame_read_failure(*failure)};
         }
     }
     pending_consume = total_frame_bytes;
-    return websocket_frame_read_result::make_frame(*frame_start, std::string_view(buffer.data() + payload_offset, payload_size));
+    return {total_frame_bytes, websocket_frame_view(*frame_start, std::string_view(buffer.data() + payload_offset, payload_size))};
 }
 
 }  // namespace ruvia

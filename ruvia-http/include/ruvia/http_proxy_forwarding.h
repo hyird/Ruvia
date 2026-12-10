@@ -114,6 +114,16 @@ enum class http_connection_fields_status : std::uint8_t { valid,
     invalid,
     budget_exceeded };
 
+enum class http_upgrade_field_policy : std::uint8_t {
+    strip,
+    retain,
+};
+
+struct http_connection_rebuild_options final {
+    http_upgrade_field_policy upgrade_{http_upgrade_field_policy::strip};
+    bool include_non_standard_{true};
+};
+
 // Zero-allocation, case-insensitive set borrowing Connection field bytes.
 // Inputs must remain unchanged and alive while the set is used. Failure is
 // sticky; forwarding callers must reject any non-valid status.
@@ -162,7 +172,7 @@ public:
 
     [[nodiscard]] std::vector<std::string> non_standard_options() const;
 
-    [[nodiscard]] std::string rebuild_connection_field(bool retain_upgrade = false, bool include_non_standard = true) const;
+    [[nodiscard]] std::string rebuild_connection_field(http_connection_rebuild_options options = {}) const;
 
 private:
     std::array<std::string_view, capacity> tokens_{};
@@ -177,8 +187,20 @@ private:
 
 [[nodiscard]] http_connection_nominated_fields parse_http_connection_nominated_fields(borrowed_text connection_field_value RUVIA_LIFETIMEBOUND) noexcept;
 [[nodiscard]] http_connection_nominated_fields parse_http_connection_nominated_fields(const http_header_range_view& headers) noexcept;
+template <http_borrowed_header_source source_type>
+    requires(!std::same_as<std::remove_cvref_t<source_type>, http_header_range_view> && std::is_lvalue_reference_v<source_type&&>)
+[[nodiscard]] inline http_connection_nominated_fields parse_http_connection_nominated_fields(source_type&& headers RUVIA_LIFETIMEBOUND) noexcept {
+    const http_header_range_view view(headers);
+    return parse_http_connection_nominated_fields(view);
+}
+template <http_borrowed_header_source source_type>
+    requires(!std::same_as<std::remove_cvref_t<source_type>, http_header_range_view> && !std::is_lvalue_reference_v<source_type&&>)
+[[nodiscard]] inline http_connection_nominated_fields parse_http_connection_nominated_fields(source_type&& headers) noexcept {
+    const http_header_range_view view(headers);
+    return parse_http_connection_nominated_fields(view);
+}
 template <typename source_type>
-    requires http_header_field_source<source_type> && (!std::is_lvalue_reference_v<source_type&&>) && (!std::ranges::borrowed_range<source_type>)
+    requires(http_header_field_source<source_type> && !http_borrowed_header_source<source_type>)
 http_connection_nominated_fields parse_http_connection_nominated_fields(source_type&&) = delete;
 http_connection_nominated_fields parse_http_connection_nominated_fields(std::initializer_list<http_header_view>) = delete;
 
@@ -191,7 +213,7 @@ http_connection_nominated_fields parse_http_connection_nominated_fields(std::ini
 // protocol hop-by-hop field names).
 [[nodiscard]] bool is_http_standard_connection_option(std::string_view option) noexcept;
 
-[[nodiscard]] bool is_http_hop_by_hop_or_nominated_field(std::string_view field_name, const http_connection_nominated_fields& nominated, bool retain_upgrade = false) noexcept;
+[[nodiscard]] bool is_http_hop_by_hop_or_nominated_field(std::string_view field_name, const http_connection_nominated_fields& nominated, http_upgrade_field_policy upgrade = http_upgrade_field_policy::strip) noexcept;
 
 [[nodiscard]] bool is_http_hop_by_hop_trailer_field(std::string_view field_name, const http_connection_nominated_fields& nominated = http_connection_nominated_fields{}) noexcept;
 

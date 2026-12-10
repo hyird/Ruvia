@@ -77,9 +77,8 @@ enum class http_response_compression_status : std::uint8_t {
 };
 
 // The 406 every coding-policy path answers when the client accepts none of the
-// codings a response can be sent with. Options rather than http_error_info so
-// a throw site can build an http_error from the same value.
-[[nodiscard]] constexpr http_error_info_options http_not_acceptable_coding_error() noexcept {
+// codings a response can be sent with.
+[[nodiscard]] constexpr http_error_view http_not_acceptable_coding_error() noexcept {
     return {.status_ = http_status::not_acceptable, .code_ = "not_acceptable", .message_ = "no acceptable response content coding"};
 }
 
@@ -207,18 +206,18 @@ private:
     return http_response_coding_fallback_forbidden(*selection, request.known_method(), response, &request);
 }
 
-[[nodiscard]] inline std::optional<http_error_info> http_buffered_response_preparation_error(const http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression) {
+[[nodiscard]] inline std::optional<http_error_view> http_buffered_response_preparation_error(const http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression) {
     const auto* selection = policy.selection();
     if (selection != nullptr && selection->coding() != http_content_coding::identity && !selection->identity_accepted() && plan_http_response_body(request.known_method(), response.status()).status_allows_body()) {
         if (compression == http_response_compression_status::failed) {
-            return http_error_info({.status_ = http_status::internal_server_error, .code_ = "response_compression_failed", .message_ = "response compression failed"});
+            return http_error_view{.status_ = http_status::internal_server_error, .code_ = "response_compression_failed", .message_ = "response compression failed"};
         }
         if (compression == http_response_compression_status::unavailable) {
-            return http_error_info({.status_ = http_status::service_unavailable, .code_ = "blocking_pool_unavailable", .message_ = "blocking pool cannot accept the operation"});
+            return http_error_view{.status_ = http_status::service_unavailable, .code_ = "blocking_pool_unavailable", .message_ = "blocking pool cannot accept the operation"};
         }
     }
     if (http_response_needs_not_acceptable(policy, request, response)) {
-        return http_error_info(http_not_acceptable_coding_error());
+        return http_not_acceptable_coding_error();
     }
     return std::nullopt;
 }
@@ -229,7 +228,7 @@ enum class buffered_response_recovery_action : std::uint8_t { ready,
 
 struct buffered_response_recovery_step final {
     buffered_response_recovery_action action_{buffered_response_recovery_action::ready};
-    std::optional<http_error_info> error_;
+    std::optional<http_error_view> error_;
 };
 
 // A secondary failure preserves the error handler's representation and
