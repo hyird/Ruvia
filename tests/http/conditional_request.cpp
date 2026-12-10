@@ -201,7 +201,7 @@ TEST(RuviaHttpPublicApi, conditional_dates_distinguish_leap_second_from_midnight
     EXPECT_EQ(ruvia::plan_http_representation_response(put, last_second_before_leap).status(), ruvia::http_status::ok);
 
     constexpr ruvia::http_representation_response_options options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
-    for (const auto [date, status] : {std::pair{leap_second, ruvia::http_status::ok}, std::pair{midnight, ruvia::http_status::partial_content}}) {
+    for (const auto& [date, status] : {std::pair{leap_second, ruvia::http_status::ok}, std::pair{midnight, ruvia::http_status::partial_content}}) {
         const std::array headers{http_header_view{"Range", "bytes=1-2"}, http_header_view{"If-Range", date}};
         const auto request = ruvia::make_http_request("GET", "/", headers, {}).value();
         const auto plan = ruvia::plan_http_representation_response(request, representation, options);
