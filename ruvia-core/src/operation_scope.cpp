@@ -1,5 +1,6 @@
 #include "ruvia/operation_scope.h"
 
+#include <atomic>
 #include <coroutine>
 #include <exception>
 #include <new>
@@ -20,7 +21,7 @@ operation_scope::operation_scope(const worker_ref& worker) :
 struct operation_scope::drain_guard final {
     explicit drain_guard(operation_scope& scope) noexcept {
         scope.link(sentinel_);
-        sentinel_.phase_ = detail::scoped_task_node::scope_phase::retiring;
+        sentinel_.phase_.store(detail::scoped_task_node::scope_phase::retiring, std::memory_order_relaxed);
     }
 
     ~drain_guard() {
@@ -30,7 +31,7 @@ struct operation_scope::drain_guard final {
         if (scope->head_ == &sentinel_ && sentinel_.next_ == nullptr) {
             scope->expire_capabilities();
         }
-        sentinel_.phase_ = detail::scoped_task_node::scope_phase::expired;
+        sentinel_.phase_.store(detail::scoped_task_node::scope_phase::expired, std::memory_order_relaxed);
         scope->unlink(sentinel_);
         // The joiner may retire this scope's owner once resumed. No further scope access.
         scope->finish_retirement_if_idle();
@@ -100,7 +101,8 @@ void operation_scope::close_scope(bool destroying) noexcept {
         std::terminate();
     }
     for (auto* operation = head_; operation != nullptr; operation = operation->next_) {
-        if (operation->phase_ == detail::scoped_task_node::scope_phase::running || operation->phase_ == detail::scoped_task_node::scope_phase::completing || (destroying && operation->phase_ == detail::scoped_task_node::scope_phase::retiring)) {
+        const auto phase = operation->phase_.load(std::memory_order_relaxed);
+        if (phase == detail::scoped_task_node::scope_phase::running || phase == detail::scoped_task_node::scope_phase::completing || (destroying && phase == detail::scoped_task_node::scope_phase::retiring)) {
             std::terminate();
         }
     }
@@ -132,7 +134,7 @@ void operation_scope::expire_for_join() noexcept {
     auto& cursor = drain.sentinel_;
     for (;;) {
         auto* operation = cursor.next_;
-        while (operation != nullptr && operation->phase_ != detail::scoped_task_node::scope_phase::cold) {
+        while (operation != nullptr && operation->phase_.load(std::memory_order_relaxed) != detail::scoped_task_node::scope_phase::cold) {
             operation = operation->next_;
         }
         if (operation == nullptr) {
@@ -188,7 +190,7 @@ detail::scoped_task_node* operation_scope::attach_cold_frame(void* coroutine_add
         return nullptr;
     }
     void* block = detail::allocate_task_storage(sizeof(detail::scoped_task_node), alignof(detail::scoped_task_node));
-    auto* node = ::new (block) detail::scoped_task_node(coroutine_address);
+    auto* node = ::new (block) detail::scoped_task_node(coroutine_address, worker_);
     link(*node);
     return node;
 }
@@ -325,13 +327,14 @@ void operation_scope::unlink(detail::scoped_task_node& operation) noexcept {
 namespace detail {
 
 void scoped_task_node::prepare_start() const {
-    if (phase_ == scope_phase::expired) {
+    check_start_worker();
+    const auto phase = phase_.load(std::memory_order_relaxed);
+    if (phase == scope_phase::expired) {
         throw std::logic_error("capability operation scope has expired");
     }
-    if (phase_ != scope_phase::cold) {
+    if (phase != scope_phase::cold) {
         throw std::logic_error("capability operation can only be awaited once");
     }
-    scope_->check_worker();
     if (coroutine_address_ == nullptr || started_) {
         throw std::logic_error("cannot start an empty ruvia::task");
     }
@@ -342,43 +345,41 @@ const worker_ref& scoped_task_node::bound_worker() const noexcept {
 }
 
 void scoped_task_node::prepare_completion() noexcept {
-    if (phase_ != scope_phase::running || !scope_->on_bound_worker()) [[unlikely]] {
+    if (phase_.load(std::memory_order_relaxed) != scope_phase::running || !scope_->on_bound_worker()) [[unlikely]] {
         std::terminate();
     }
-    phase_ = scope_phase::completing;
+    phase_.store(scope_phase::completing, std::memory_order_relaxed);
 }
 
 void scoped_task_node::finish_completion() noexcept {
-    if (phase_ != scope_phase::completing) [[unlikely]] {
+    if (phase_.load(std::memory_order_relaxed) != scope_phase::completing) [[unlikely]] {
         std::terminate();
     }
     destroy_coroutine_frame();
-    phase_ = scope_phase::complete;
-    leave_scope();
+    leave_scope(scope_phase::complete);
     dec_ref();
 }
 
 void scoped_task_node::retire_from_scope() noexcept {
-    if (phase_ != scope_phase::cold || !scope_->on_bound_worker()) [[unlikely]] {
+    if (phase_.load(std::memory_order_relaxed) != scope_phase::cold || !scope_->on_bound_worker()) [[unlikely]] {
         std::terminate();
     }
     // Pin the node across frame destruction in case a cold coroutine local's
     // destructor reentrantly destroys the owning task<T> handle.
     inc_ref();
-    phase_ = scope_phase::retiring;
+    phase_.store(scope_phase::retiring, std::memory_order_relaxed);
     destroy_coroutine_frame();
-    phase_ = scope_phase::expired;
-    leave_scope();
+    leave_scope(scope_phase::expired);
     dec_ref();
 }
 
-void scoped_task_node::leave_scope() noexcept {
-    if (scope_ != nullptr) {
-        auto* scope = scope_;
-        scope->unlink(*this);
-        // Resuming the joiner may retire the scope owner; the caller's dec_ref stays independent.
-        scope->finish_retirement_if_idle();
-    }
+void scoped_task_node::leave_scope(scope_phase retired_phase) noexcept {
+    auto* scope = scope_;
+    scope->unlink(*this);
+    // A foreign starter may now accept the expired handle, but not access
+    // the scope. The pin held by the retiring call protects the node itself.
+    phase_.store(retired_phase, std::memory_order_release);
+    scope->finish_retirement_if_idle();
 }
 
 }  // namespace detail

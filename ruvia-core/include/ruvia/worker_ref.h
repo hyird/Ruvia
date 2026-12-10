@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <concepts>
 #include <coroutine>
 #include <cstdint>
@@ -94,7 +95,9 @@ private:
     std::weak_ptr<void> owner_;
     worker_shutdown_registration* previous_{nullptr};
     worker_shutdown_registration* next_{nullptr};
-    bool linked_{false};
+    // Only the claim spans dispatchers. The winning registry's mutex
+    // publishes the link; a losing dispatcher never inspects its fields.
+    std::atomic_flag claimed_{};
 };
 
 // 16-byte intrusive completion item posted onto a worker without heap
@@ -128,13 +131,15 @@ public:
     // holds only a weak reference: an owner already being destroyed is skipped,
     // and destroying the registration unlinks it. Returns false, linking
     // nothing, once the worker no longer accepts work (or on an empty
-    // worker_ref). Linking an already registered member throws std::logic_error;
-    // a null owner or member throws std::invalid_argument.
+    // worker_ref). An already registered member throws std::logic_error on
+    // any nonempty endpoint, including a different worker. A null owner or
+    // member throws std::invalid_argument.
     template <worker_shutdown_observer owner_type>
     [[nodiscard]] bool register_shutdown(const std::shared_ptr<owner_type>& owner, worker_shutdown_registration std::type_identity_t<owner_type>::* registration) const {
         if (owner == nullptr || registration == nullptr) {
             throw std::invalid_argument("worker shutdown registration requires an owner member");
         }
+        // The caller's shared reference keeps the member alive through linking.
         return link_shutdown((*owner).*registration, std::weak_ptr<void>(owner), detail::worker_shutdown_operations<owner_type>);
     }
 

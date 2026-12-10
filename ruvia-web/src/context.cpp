@@ -341,9 +341,8 @@ task<void> request_exchange<host_type>::respond_error(http_status_code status, r
     return respond_error(http_error_view{.status_ = status}, extra);
 }
 
-task<http_response> detail::context_access::make_error_response(context& context_value, http_error_view info, response_options extra) {
-    validate_error_response_options(extra);
-    return make_error_response_owned(context_value, info.to_owned(), detail::make_response(extra));
+task<http_response> detail::context_access::make_error_response(context& context_value, http_error_view info) {
+    return make_error_response_owned(context_value, info.to_owned(), http_response{});
 }
 
 task<void> detail::context_access::respond_error(context& context_value, http_error_view info, response_options extra) {

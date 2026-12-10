@@ -364,8 +364,8 @@ flowchart LR
 | `~task_scope();` | 有活动子任务或 `join` 已启动未完成时 `std::terminate()`；全部子任务已完成但未 join 时，首个失败以上下文 `"task scope child"` 交给 `report_unhandled_failure` |
 | `task_scope(const task_scope&) = delete;`、`task_scope& operator=(const task_scope&) = delete;` | 子任务节点与 join 借用作用域地址 |
 | `task_scope(task_scope&&) = delete;`、`task_scope& operator=(task_scope&&) = delete;` | 同上 |
-| `void spawn(task<void> task) &;` | 须在绑定 Worker 调用；在调用栈内立即启动子任务直到其首次挂起（完成节点内嵌于帧控制块，不额外堆分配）；`join` 已启动、任务为空或作用域已失效、不在 Worker 上均抛 `std::logic_error` |
-| `void spawn(task<void>) && = delete;` | 拒绝临时作用域 |
+| `void spawn(task<void>&& task) &;` | 须在绑定 Worker 调用；在调用栈内立即启动子任务直到其首次挂起。接管前校验作用域、任务状态和 Worker 亲和；失败抛 `std::logic_error` 且不移走任务。 |
+| `void spawn(task<void>&&) && = delete;` | 拒绝临时作用域 |
 | `void request_stop() & noexcept;` | 请求作用域停止令牌 |
 | `[[nodiscard]] stop_token token() const&;` | 观察作用域令牌（不请求停止）；首次调用惰性创建共享停止状态 |
 | `[[nodiscard]] bool stop_requested() const& noexcept;` | 令牌是否已请求停止 |
@@ -428,11 +428,11 @@ flowchart LR
 | `[[nodiscard]] asio::io_context::executor_type asio_executor(const worker_ref& worker);`<br>`[[nodiscard]] asio::io_context::executor_type asio_executor(const event_loop& loop);` | 取得绑定 Worker 或事件循环的原生 `io_context` 执行器；空/已分离 `worker_ref` 或空/已退役 `event_loop` 抛 `std::logic_error`，停机排空期间仍可取得以完成已准入操作 |
 | `[[nodiscard]] asio::io_context& asio_context(const event_loop& loop RUVIA_LIFETIMEBOUND);`<br>`[[nodiscard]] asio::io_context& asio_context(worker_runtime& runtime RUVIA_LIFETIMEBOUND) noexcept;`<br>`asio::io_context& asio_context(event_loop&&) = delete;`、`asio::io_context& asio_context(const event_loop&&) = delete;`、`asio::io_context& asio_context(worker_runtime&&) = delete;` | 取得循环或 `worker_runtime` 底层 `asio::io_context` 引用供原生 Asio 互操作；借用宿主底层存储（宿主须活过其上全部 I/O），空或已退役循环抛 `std::logic_error` |
 | `template <typename T> using task_completion_result = std::conditional_t<std::is_void_v<T>, std::exception_ptr, std::variant<T, std::exception_ptr>>;` | 值在前、失败在后；`void` 任务直接以 `std::exception_ptr` 满足 Asio disposition |
-| `template <typename T, typename completion_token_type> auto async_start(task<T> task_value, completion_token_type&& token);` | 完成签名：`void` 为 `void(std::exception_ptr)`，否则为 `void(task_completion_result<T>&&)` |
-| `template <typename T> [[nodiscard]] asio::awaitable<T> as_awaitable(task<T> task_value);` | 供 `co_spawn` 等 Asio 协程所有者使用；失败时从 awaitable 重抛；`void` 任务不增加包装帧 |
+| `template <typename T, typename completion_token_type> auto async_start(task<T>&& task_value, completion_token_type&& token);` | 完成签名：`void` 为 `void(std::exception_ptr)`，否则为 `void(task_completion_result<T>&&)` |
+| `template <typename T> [[nodiscard]] asio::awaitable<T> as_awaitable(task<T>&& task_value);` | 供 `co_spawn` 等 Asio 协程所有者使用；失败时从 awaitable 重抛；`void` 任务不增加包装帧 |
 
 - **结果移动异常**：`async_start` 把交付给处理器之前的移动异常放入 `task_completion_result<T>`；`as_awaitable` 从 `co_await` 重抛。对可能抛出移动异常的 `T`，使用 `as_awaitable` 而不是直接把 `asio::use_awaitable` 传给 `async_start`，避免在 Asio 的完成处理器内移动结果。
-- **启动线程与 Worker 保活**：`async_start` 在实际发起的线程内联启动任务；`deferred` 等延迟令牌构造时不启动。发起空任务或作用域已失效的任务时抛 `std::logic_error`，不调用完成处理器。在 Worker 上启动的任务（或挂接 `operation_scope` 的任务）会保活启动 Worker 至结果提取与协程帧回收完成（跨线程结束时先切回启动 Worker 回收帧）。
+- **启动线程与 Worker 保活**：`async_start` 在实际发起的线程内联启动任务；`deferred` 等延迟令牌构造时不启动。仍绑定 `operation_scope` 的冷任务须在所属 Worker 创建 Asio 操作并发起，接管前的亲和错误抛 `std::logic_error` 且不移走任务。发起空任务或作用域已失效的任务时抛 `std::logic_error`，不调用完成处理器。在 Worker 启动的任务会保活该 Worker 至结果提取与帧回收完成。
 - **交付**：`async_start` 保持处理器关联执行器的工作守卫，并总是经该执行器 `asio::post` 交付，即使任务同步完成；操作状态使用处理器关联分配器。
 - **回收顺序**：交付前先提取结果并回收协程帧与操作状态，再调用处理器；拥有型处理器可在析构中安全发布外部就绪。
 
@@ -594,10 +594,11 @@ flowchart LR
 | `const worker_ref& worker() const&& = delete;` | 禁止从右值循环借用 Worker 端点 |
 | `void report_failure(std::exception_ptr failure) const noexcept;` | 上报终止性运行时失败，不在调用线程抛出；空指针忽略；无效句柄转 `report_unhandled_failure` |
 | `template <typename fn_type> requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && move_only_function_target<void(), fn_type> [[nodiscard]] bool defer_cleanup(fn_type&& fn) const;` | 循环级冷路径资源清理，`fn` 须为 `void()` 可调用 |
-| `template <typename T> [[nodiscard]] event_loop_submit_result<T> submit(task<T> task_value) const;` | 有界提交；支持 `void` 与任意可移动结果类型 `T` |
+| `template <typename T> [[nodiscard]] event_loop_submit_result<T> submit(task<T>&& task_value) const;` | 有界提交；支持 `void` 与任意可移动结果类型 `T` |
 | `template <typename fn_type> requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && ... [[nodiscard]] event_loop_stop_registration on_stop(fn_type&& fn) const;` | `std::decay_t<fn_type>` 可从 `fn_type&&` 构造且可移动构造，`fn&` 可调用并返回 `task<void>` |
 
 - **提交准入**：`submit` 先取有界槽位，再分配完成状态并移动任务；`queue_full` 或 `stopping`（含无效循环）时不分配，原样退回冷任务。
+- **亲和拒绝**：仍绑定 `operation_scope` 的冷任务须在所属 Worker 上提交；如果准入，目标必须是同一 Worker。接管前的亲和错误同步抛 `std::logic_error`，不移走任务。
 - **启动执行**：准入后根任务在循环线程的后续轮次启动；循环拥有已启动协程直到完成。
 - **清理通道**：`defer_cleanup` 先对全部可空可调用对象（含 `move_only_function` 各限定签名、`function_ref`、`std::function`、函数指针与成员指针）同步判空，空回调一律同步抛 `std::invalid_argument`（即使循环已退役或为空句柄也先校验参数）；随后绕过有界准入先取得退役保护再构造回调，未取得保护时返回 `false` 且不移动或复制 `fn`。已准入回调及其输入在循环释放执行上下文前退役。与 [`worker_ref::defer_completion`](#api-worker-ref-h) 的区别是后者服务已准入操作且不取退役保护。
 - **停机回调**：`on_stop` 在循环线程的后续轮次调用 `fn` 并运行返回的任务，不在请求停机的调用栈内执行；退役等待其完成。无效循环抛 `std::logic_error`，空 `fn` 抛 `std::invalid_argument`，循环已停止接收抛 `std::runtime_error`。

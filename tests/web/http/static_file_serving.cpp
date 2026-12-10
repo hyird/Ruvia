@@ -834,10 +834,40 @@ TEST(Ruvia, context_file_serves_borrowed_utf8_text_paths) {
     });
 }
 
+TEST(Ruvia, file_errors_do_not_use_the_success_head) {
+    const ruvia::test::scoped_temp_directory directory("ruvia_file_error_head");
+    const auto& dir = directory.path();
+    const auto present = dir / "present.txt";
+    const auto missing = dir / "missing.txt";
+    std::ofstream(present) << "present";
+    const ruvia::static_root root(dir);
+    const std::array headers{ruvia::http_header_view{"Content-Type", "application/octet-stream"}};
+    const ruvia::response_options head{.status_ = ruvia::http_status::created, .headers_ = headers};
+
+    with_static_context({}, [&](ruvia::context& ctx) -> ruvia::task<void> {
+        EXPECT_EQ((co_await ctx.file({.path_ = present}, head)).status(), ruvia::http_status::created);
+        const auto indexed = co_await ctx.static_file(root, {.relative_path_ = "present.txt"}, head);
+        EXPECT_EQ(indexed.status(), ruvia::http_status::created);
+        EXPECT_EQ(indexed.header("Content-Type"), "application/octet-stream");
+
+        const auto invalid_file = co_await ctx.file({.path_ = ""}, head);
+        EXPECT_EQ(invalid_file.status(), ruvia::http_status::not_found);
+        EXPECT_NE(invalid_file.header("Content-Type"), "application/octet-stream");
+        EXPECT_EQ((co_await ctx.file({.path_ = missing}, head)).status(), ruvia::http_status::not_found);
+        const auto invalid_static = co_await ctx.static_file(root, {.relative_path_ = "./present.txt"}, head);
+        EXPECT_EQ(invalid_static.status(), ruvia::http_status::forbidden);
+        EXPECT_NE(invalid_static.header("Content-Type"), "application/octet-stream");
+        EXPECT_EQ((co_await ctx.static_file(root, {.relative_path_ = "missing.txt"}, head)).status(), ruvia::http_status::not_found);
+
+        const ruvia::response_options invalid_head{.status_ = ruvia::http_status::continue_};
+        EXPECT_THROW((void)ctx.file({.path_ = ""}, invalid_head), std::invalid_argument);
+        EXPECT_THROW((void)ctx.static_file(root, {.relative_path_ = "missing.txt"}, invalid_head), std::invalid_argument);
+    });
+}
+
 namespace {
 
-// static_file() borrows its root until the returned task completes, so a
-// temporary root is rejected at compile time.
+// The public static_file() overload requires an lvalue root and pins its index.
 template <typename root_type>
 concept static_file_accepts_root = requires(ruvia::context& context_value, root_type&& root) { context_value.static_file(std::forward<root_type>(root), ruvia::static_file_response_options{}); };
 static_assert(static_file_accepts_root<const ruvia::static_root&>);

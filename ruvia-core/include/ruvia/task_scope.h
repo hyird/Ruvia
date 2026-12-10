@@ -35,8 +35,9 @@ public:
     // completion nodes point back to it, and lazy join tasks borrow it.
     // Reject temporary scopes before either lifetime can be
     // created and keep even state/token access on the same explicit owner.
-    void spawn(task<void> task) &;
-    void spawn(task<void>) && = delete;
+    // Rejection leaves ownership with the caller.
+    void spawn(task<void>&& task_value) &;
+    void spawn(task<void>&&) && = delete;
     // Stop control is worker-affine. The stop state is lazily created if
     // token() is observed.
     void request_stop() & noexcept;
@@ -52,11 +53,11 @@ public:
         return size() == 0;
     }
     bool empty() const&& = delete;
-    // One join: single-use, movable only before it is awaited. A cold join
-    // does not close spawn admission; starting it claims the scope exactly
-    // once and prevents further spawning. It waits for in-progress spawn
-    // admission and child node retirement. The scope and worker must remain
-    // alive until the started operation and all children have completed.
+    // One join: single-use, movable only before its first await attempt.
+    // A cold join does not close spawn admission; a successful start claims
+    // the scope exactly once and prevents further spawning. It waits for
+    // in-progress spawn admission and child node retirement. The scope and
+    // worker must remain alive until the started operation and all children complete.
     class join_operation final {
     public:
         ~join_operation();

@@ -745,6 +745,86 @@ TEST(Ruvia, task_scope_and_operation_scope_join_mixed_siblings) {
     ruvia::test::run_worker_tasks(attachment, ruvia::test::task_scope_tests::verify_task_and_operation_joins_with_mixed_siblings(loop.worker()));
 }
 
+TEST(Ruvia, task_scope_spawn_rejects_live_scoped_task_before_cross_worker_handoff) {
+    asio::io_context owner_io;
+    asio::io_context other_io;
+    ruvia::event_loop_attachment owner(owner_io, {.blocking_pool_ = nullptr});
+    ruvia::event_loop_attachment other(other_io, {.blocking_pool_ = nullptr});
+    const auto owner_loop = owner.loop();
+    const auto other_loop = other.loop();
+    ruvia::operation_scope operations(owner_loop.worker());
+    ruvia::task_scope owner_children(owner_loop.worker());
+    ruvia::task_scope other_children(other_loop.worker());
+    std::optional<ruvia::task<void>> child;
+    auto payload = std::make_shared<int>(27);
+    const std::weak_ptr<int> observed = payload;
+    int result = 0;
+    const auto run_child = [](std::shared_ptr<int> owned, int& consumed) -> ruvia::task<void> {
+        consumed = *owned;
+        co_return;
+    };
+    {
+        const ruvia::event_loop_runner_guard runner(owner);
+        child.emplace(operations.attach(run_child(std::move(payload), result)));
+        EXPECT_THROW(other_children.spawn(std::move(*child)), std::logic_error);
+        EXPECT_TRUE(child->valid());
+    }
+    {
+        const ruvia::event_loop_runner_guard runner(other);
+        EXPECT_THROW(other_children.spawn(std::move(*child)), std::logic_error);
+        EXPECT_TRUE(other_children.empty());
+        EXPECT_TRUE(child->valid());
+        EXPECT_FALSE(observed.expired());
+        EXPECT_EQ(result, 0);
+    }
+    {
+        const ruvia::event_loop_runner_guard runner(owner);
+        owner_children.spawn(std::move(*child));
+    }
+    const auto join_owned = [](ruvia::task_scope& children, ruvia::operation_scope& scope) -> ruvia::task<void> {
+        co_await children.join();
+        EXPECT_FALSE(scope.has_pending_operations());
+    };
+    ruvia::test::run_worker_tasks(owner, join_owned(owner_children, operations));
+    EXPECT_EQ(result, 27);
+    EXPECT_TRUE(observed.expired());
+    other.request_stop();
+    other.run();
+}
+
+TEST(Ruvia, task_scope_wrong_worker_await_consumes_only_that_join_operation) {
+    using namespace ruvia::test::task_scope_tests;
+    asio::io_context owner_io;
+    asio::io_context other_io;
+    ruvia::event_loop_attachment owner(owner_io, {.blocking_pool_ = nullptr});
+    ruvia::event_loop_attachment other(other_io, {.blocking_pool_ = nullptr});
+    const auto owner_loop = owner.loop();
+    ruvia::task_scope children(owner_loop.worker());
+    std::optional<ruvia::task_scope::join_operation> failed_join;
+    std::optional<ruvia::task_scope::join_operation> independent_join;
+    {
+        const ruvia::event_loop_runner_guard runner(owner);
+        failed_join.emplace(children.join());
+        independent_join.emplace(children.join());
+    }
+    {
+        const ruvia::event_loop_runner_guard runner(other);
+        EXPECT_THROW((void)failed_join->await_ready(), std::logic_error);
+    }
+    {
+        const ruvia::event_loop_runner_guard runner(owner);
+        children.spawn(no_op());
+        ASSERT_EQ(children.size(), 1U);
+        EXPECT_THROW((void)failed_join->await_ready(), std::logic_error);
+    }
+    bool joined = false;
+    ruvia::test::run_worker_tasks(owner, observe_join(std::move(*independent_join), joined));
+    EXPECT_TRUE(joined);
+    EXPECT_TRUE(children.empty());
+    other.request_stop();
+    other.run();
+}
+
 TEST(Ruvia, task_scope_stop_callback_can_start_an_immediately_failing_child) {
     decltype(auto) context = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8});

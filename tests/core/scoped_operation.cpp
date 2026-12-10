@@ -1525,6 +1525,103 @@ TEST(Ruvia, scoped_operation_expired_by_scope_close_rejects_start) {
     EXPECT_EQ(resource.live_bytes(), 0U);
 }
 
+TEST(Ruvia, event_loop_submit_rejects_live_scoped_task_before_cross_worker_handoff) {
+    using namespace ruvia::test::scoped_operation_tests;
+    asio::io_context owner_io;
+    asio::io_context other_io;
+    ruvia::event_loop_attachment owner(owner_io, {.queue_capacity_ = 1, .blocking_pool_ = nullptr});
+    ruvia::event_loop_attachment other(other_io, {.blocking_pool_ = nullptr});
+    const auto owner_loop = owner.loop();
+    const auto other_loop = other.loop();
+    ruvia::operation_scope scope(owner_loop.worker());
+    payload_counter resource;
+    std::optional<ruvia::task<int>> operation;
+    const auto value_on_owner = [](tracked_payload input, const ruvia::worker_ref& bound_worker) -> ruvia::task<int> {
+        EXPECT_TRUE(bound_worker.is_current());
+        co_return static_cast<int>(input.size());
+    };
+
+    {
+        const ruvia::event_loop_runner_guard runner(owner);
+        operation.emplace(scope.attach(value_on_owner(tracked_payload(1024, 'p', &resource), owner_loop.worker())));
+        EXPECT_THROW((void)other_loop.submit(std::move(*operation)), std::logic_error);
+        EXPECT_TRUE(operation->valid());
+        EXPECT_EQ(resource.live_allocations(), 1U);
+
+        ASSERT_TRUE(owner_loop.worker().post([] {}).accepted());
+        auto rejected = owner_loop.submit(std::move(*operation));
+        ASSERT_EQ(rejected.status(), ruvia::post_status::queue_full);
+        operation.emplace(std::move(rejected).take_rejected());
+
+        auto stopping = ruvia::event_loop{}.submit(std::move(*operation));
+        ASSERT_EQ(stopping.status(), ruvia::post_status::stopping);
+        operation.emplace(std::move(stopping).take_rejected());
+    }
+    {
+        const ruvia::event_loop_runner_guard runner(other);
+        EXPECT_THROW((void)owner_loop.submit(std::move(*operation)), std::logic_error);
+        EXPECT_THROW((void)other_loop.submit(std::move(*operation)), std::logic_error);
+        EXPECT_TRUE(operation->valid());
+    }
+
+    owner_io.poll();
+    std::optional<ruvia::root_task<int>> root;
+    {
+        const ruvia::event_loop_runner_guard runner(owner);
+        root.emplace(owner_loop.submit(std::move(*operation)).take_value());
+    }
+    owner_io.poll();
+    ASSERT_TRUE(root->ready());
+    EXPECT_EQ(std::move(*root).take_value(), 1024);
+    EXPECT_EQ(resource.live_allocations(), 0U);
+    EXPECT_FALSE(scope.has_pending_operations());
+
+    owner.request_stop();
+    other.request_stop();
+    owner.run();
+    other.run();
+}
+
+TEST(Ruvia, event_loop_submit_admits_empty_and_expired_scoped_tasks_before_reporting_failure) {
+    using namespace ruvia::test::scoped_operation_tests;
+    asio::io_context owner_io;
+    asio::io_context other_io;
+    ruvia::event_loop_attachment owner(owner_io, {.blocking_pool_ = nullptr});
+    ruvia::event_loop_attachment other(other_io, {.blocking_pool_ = nullptr});
+    const auto owner_loop = owner.loop();
+    const auto other_loop = other.loop();
+    ruvia::operation_scope scope(owner_loop.worker());
+    const auto must_not_run = []() -> ruvia::task<void> {
+        ADD_FAILURE() << "expired scoped task ran";
+        co_return;
+    };
+    std::optional<ruvia::task<void>> empty;
+    std::optional<ruvia::task<void>> expired;
+    {
+        const ruvia::event_loop_runner_guard runner(owner);
+        empty.emplace(scope.attach(must_not_run()));
+        expired.emplace(std::move(*empty));
+        scope.close();
+    }
+    auto empty_result = other_loop.submit(std::move(*empty));
+    auto expired_result = other_loop.submit(std::move(*expired));
+    ASSERT_TRUE(empty_result.accepted());
+    ASSERT_TRUE(expired_result.accepted());
+    auto empty_root = std::move(empty_result).take_value();
+    auto expired_root = std::move(expired_result).take_value();
+
+    other_io.poll();
+    ASSERT_TRUE(empty_root.ready());
+    ASSERT_TRUE(expired_root.ready());
+    EXPECT_THROW(std::move(empty_root).take_value(), std::logic_error);
+    EXPECT_THROW(std::move(expired_root).take_value(), std::logic_error);
+
+    owner.request_stop();
+    other.request_stop();
+    owner.run();
+    other.run();
+}
+
 TEST(Ruvia, asio_scoped_start_retires_foreign_completion_on_start_worker_before_delivery) {
     using namespace ruvia::test::scoped_operation_tests;
     asio::io_context owner_io;
@@ -1598,6 +1695,60 @@ TEST(Ruvia, asio_deferred_start_rejects_task_expired_before_initiation) {
         attachment.request_stop();
     });
     attachment.run();
+}
+
+TEST(Ruvia, asio_start_rejects_live_scoped_task_before_cross_worker_handoff) {
+    using namespace ruvia::test::scoped_operation_tests;
+    asio::io_context owner_io;
+    asio::io_context other_io;
+    ruvia::event_loop_attachment owner(owner_io, {.blocking_pool_ = nullptr});
+    ruvia::event_loop_attachment other(other_io, {.blocking_pool_ = nullptr});
+    const auto owner_loop = owner.loop();
+    ruvia::operation_scope scope(owner_loop.worker());
+    payload_counter resource;
+    std::size_t runs = 0;
+    const auto work = [](tracked_payload input, const ruvia::worker_ref& bound_worker, std::size_t& started_count) -> ruvia::task<int> {
+        EXPECT_TRUE(bound_worker.is_current());
+        ++started_count;
+        co_return static_cast<int>(input.size());
+    };
+    std::optional<ruvia::task<int>> immediate;
+    auto deferred = [&] {
+        const ruvia::event_loop_runner_guard runner(owner);
+        immediate.emplace(scope.attach(work(tracked_payload(1024, 'i', &resource), owner_loop.worker(), runs)));
+        return ruvia::async_start(scope.attach(work(tracked_payload(2048, 'd', &resource), owner_loop.worker(), runs)), asio::deferred);
+    }();
+
+    int delivered = 0;
+    const auto completion = [&] {
+        return asio::bind_executor(owner_io.get_executor(), [&](ruvia::task_completion_result<int>&& result) {
+            ASSERT_EQ(result.index(), 0U);
+            delivered += std::get<0>(result);
+        });
+    };
+    {
+        const ruvia::event_loop_runner_guard runner(other);
+        EXPECT_THROW(ruvia::async_start(std::move(*immediate), completion()), std::logic_error);
+        EXPECT_THROW((void)ruvia::as_awaitable(std::move(*immediate)), std::logic_error);
+        EXPECT_THROW(std::move(deferred)(completion()), std::logic_error);
+        EXPECT_TRUE(immediate->valid());
+        EXPECT_EQ(resource.live_allocations(), 2U);
+        EXPECT_EQ(runs, 0U);
+    }
+    {
+        const ruvia::event_loop_runner_guard runner(owner);
+        ruvia::async_start(std::move(*immediate), completion());
+        std::move(deferred)(completion());
+        EXPECT_EQ(runs, 2U);
+        EXPECT_EQ(resource.live_allocations(), 0U);
+        EXPECT_FALSE(scope.has_pending_operations());
+    }
+    owner_io.poll();
+    EXPECT_EQ(delivered, 3072);
+    owner.request_stop();
+    other.request_stop();
+    owner.run();
+    other.run();
 }
 
 TEST(Ruvia, asio_start_rolls_back_when_allocator_expires_task) {

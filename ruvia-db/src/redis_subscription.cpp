@@ -89,7 +89,7 @@ void redis_subscription_connection::abort(client_abort_reason reason) noexcept {
     connection_.abort(reason);
 }
 
-task<void> redis_subscription_connection::send(redis_owned_command command) {
+task<void> redis_subscription_connection::send(redis_owned_command command, bool subscribes) {
     struct closing_notify_guard final {
         redis_subscription_set& owner_;
         ~closing_notify_guard() {
@@ -112,13 +112,13 @@ task<void> redis_subscription_connection::send(redis_owned_command command) {
         // idle probe cannot judge it: connect only while still closed.
         if (!connection_.connected()) {
             co_await connection_.connect(&operation_timeout_value, owner_.config_.command_timeout_);
-            ready_ = true;
         }
         redis_pool::prepare_write_buffer(connection_.write_buffer(), command);
         // Stamped before the write: the reply may arrive before this
         // coroutine resumes and must still count as newer than the request.
         last_request_ = clock_type::now();
         co_await connection_.write_request(operation_timeout_value.constrained_by(owner_.config_.command_timeout_));
+        subscription_written_ |= subscribes;
     } catch (...) {
         fail();
         throw;
@@ -147,8 +147,8 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
     if (closed_) {
         co_return std::nullopt;
     }
-    if (!ready_) {
-        throw std::logic_error("redis subscription has no connection: subscribe first");
+    if (!subscription_written_) {
+        throw std::logic_error("redis subscription must finish writing a subscribe command before reading");
     }
     std::optional<operation_interrupt> read_stop;
     try {
@@ -460,15 +460,15 @@ void redis_subscription::expire_capability() noexcept {
     }
 }
 
-task<void> redis_subscription::send(std::string_view command, std::span<const std::string_view> names, bool require_names) {
+task<void> redis_subscription::send(std::string_view command, std::span<const std::string_view> names, bool subscribes) {
     registration_.require_active();
     if (!connection_) {
         throw std::logic_error("redis subscription has expired");
     }
-    if (require_names && names.empty()) {
+    if (subscribes && names.empty()) {
         throw std::invalid_argument("redis subscription requires at least one channel or pattern");
     }
-    return connection_->scope().attach(connection_->send(detail::make_owned_redis_command(command, names)));
+    return connection_->scope().attach(connection_->send(detail::make_owned_redis_command(command, names), subscribes));
 }
 
 task<void> redis_subscription::subscribe(std::span<const std::string_view> channels) & {

@@ -629,11 +629,13 @@ void apply_file_response_state(const http_response& head, const file_response_so
 // Not a coroutine: the options are owned before the task is returned, so a
 // stored task never reads the caller's path, content type or head.
 task<http_response> detail::context_access::file(context& context_value, file_response_options options, response_options head) {
+    // Validate the file head even when the path is rejected, but do not
+    // apply file representation metadata to an error response.
+    auto head_response = detail::make_response(head);
     http_native_path_string native_path;
     if (!assign_native_file_path(options.path_, native_path)) {
-        return make_error_response(context_value, file_not_found_error(), head);
+        return make_error_response(context_value, file_not_found_error());
     }
-    auto head_response = detail::make_response(head);
     return serve_file(context_value, std::move(native_path), std::string(options.content_type_.view()), std::move(head_response));
 }
 
@@ -643,6 +645,7 @@ task<http_response> detail::context_access::static_file(context& context_value, 
     if (!root.valid()) {
         throw std::logic_error("static_root is empty");
     }
+    auto head_response = detail::make_response(head);
     // relative_path_ is a decoded file path -- a wildcard capture from
     // req().param("*") is passed as is -- so it is never percent-decoded here:
     // a second decode would turn "%252E%252E" into a ".." no route or path
@@ -653,14 +656,14 @@ task<http_response> detail::context_access::static_file(context& context_value, 
     auto relative = options.relative_path_.view();
     const auto resolved = detail::static_root_access::resolve(root, relative, relative_storage);
     if (resolved.status_ == detail::static_root_lookup_status::invalid_path || resolved.status_ == detail::static_root_lookup_status::no_directory_index) {
-        return make_error_response(context_value, invalid_static_file_path_error(), head);
+        return make_error_response(context_value, invalid_static_file_path_error());
     }
     if (!resolved.entry_.has_value()) {
-        return make_error_response(context_value, file_not_found_error(), head);
+        return make_error_response(context_value, file_not_found_error());
     }
     const bool allow_precompressed = options.negotiate_precompressed_.value_or(context_value.runtime_services().precompressed_static_files());
     const auto mode = allow_precompressed ? detail::static_file_selection_mode::precompressed : detail::static_file_selection_mode::identity_only;
-    return static_file_resolved(context_value, root, relative, options.content_type_.view(), *resolved.entry_, mode, detail::make_response(head));
+    return static_file_resolved(context_value, root, relative, options.content_type_.view(), *resolved.entry_, mode, std::move(head_response));
 }
 
 task<http_response> detail::context_access::static_file_resolved(context& context_value, const static_root& root, std::string_view relative, std::string_view content_type_value, detail::static_root_entry_view base_entry, detail::static_file_selection_mode mode, http_response head) {

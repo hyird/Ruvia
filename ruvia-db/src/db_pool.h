@@ -315,7 +315,7 @@ public:
     task<db_transaction> begin_transaction(operation_options operation_options_value, db_transaction_options transaction_options, db_query_cache_state* cache = nullptr, db_statement_policy statement_policy = db_statement_policy::cached);
     task<void> commit_transaction(std::size_t slot, const operation_options& options);
     task<void> rollback_transaction(std::size_t slot, const operation_options& options);
-    void schedule_transaction_rollback(std::size_t slot) noexcept;
+    void schedule_transaction_rollback(std::size_t slot, db_query_cache_state* cache, db_write_set committed_writes) noexcept;
     void abort_transaction(std::size_t slot) noexcept;
 
     // Services for driver hooks.
@@ -495,7 +495,7 @@ private:
     }
     task<void> ensure_tls_prepared(std::size_t index, const operation_deadline& deadline);
     void wake_tls_waiters() noexcept;
-    task<void> rollback_cleanup_task(std::size_t index);
+    task<void> rollback_cleanup_task(std::size_t index, db_query_cache_state* cache, db_write_set& pending_invalidation);
 
     template <typename result_type, bool exec_statement>
     task<result_type> run_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, db_statement_policy policy);

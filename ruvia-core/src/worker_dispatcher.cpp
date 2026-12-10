@@ -447,18 +447,21 @@ bool worker_dispatcher::register_shutdown(worker_shutdown_registration& hook, st
     // registration that still observes accepting here is linked before the
     // stopping batch walks the list.
     std::lock_guard lock(hooks_mutex_);
-    if (hook.registry_) {
+    // Prepare the owning registry before claiming so that the commit cannot
+    // throw. A stopped registry checks for a duplicate without taking the claim.
+    const bool accepting = accepting_;
+    auto registry = accepting ? shared_from_this() : std::shared_ptr<worker_dispatcher>{};
+    const bool claimed = accepting ? hook.claimed_.test_and_set(std::memory_order_acq_rel) : hook.claimed_.test(std::memory_order_acquire);
+    if (claimed) {
         throw std::logic_error("worker shutdown registration is already linked");
     }
-    if (!accepting_) {
+    if (!accepting) {
         return false;
     }
     hook.operations_ = &operations;
-    hook.registry_ = shared_from_this();
+    hook.registry_ = std::move(registry);
     hook.owner_ = std::move(owner);
     hook.previous_ = hooks_tail_;
-    hook.next_ = nullptr;
-    hook.linked_ = true;
     if (hooks_tail_ != nullptr) {
         hooks_tail_->next_ = &hook;
     } else {
@@ -470,22 +473,18 @@ bool worker_dispatcher::register_shutdown(worker_shutdown_registration& hook, st
 
 void worker_dispatcher::unlink_shutdown(worker_shutdown_registration& hook) noexcept {
     std::lock_guard lock(hooks_mutex_);
-    if (!hook.linked_) {
-        return;
-    }
     if (hook.previous_ != nullptr) {
         hook.previous_->next_ = hook.next_;
-    } else {
+    } else if (hooks_head_ == &hook) {
         hooks_head_ = hook.next_;
+    } else {
+        return;  // Detachment already unlinked it.
     }
     if (hook.next_ != nullptr) {
         hook.next_->previous_ = hook.previous_;
     } else {
         hooks_tail_ = hook.previous_;
     }
-    hook.previous_ = nullptr;
-    hook.next_ = nullptr;
-    hook.linked_ = false;
 }
 
 template <typename probe_type>
@@ -716,7 +715,6 @@ void worker_dispatcher::finish_detaching_context() noexcept {
             auto* next = hook->next_;
             hook->previous_ = nullptr;
             hook->next_ = nullptr;
-            hook->linked_ = false;
             hook = next;
         }
     }

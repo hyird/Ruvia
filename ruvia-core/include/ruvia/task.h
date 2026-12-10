@@ -1,11 +1,13 @@
 #pragma once
 
+#include <atomic>
 #include <cassert>
 #include <concepts>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -31,6 +33,8 @@ class task_awaiter;
 class task_scope;
 
 namespace detail {
+struct task_start_access;
+
 template <typename t_type>
 class root_task_state;
 
@@ -54,11 +58,11 @@ public:
     };
 
     scoped_task_node() noexcept = default;
-    explicit scoped_task_node(void* coroutine_address) noexcept :
-        coroutine_address_(coroutine_address) {}
+    scoped_task_node(void* coroutine_address, const worker_ref& worker) noexcept;
 
     ~scoped_task_node() {
-        if (scope_ != nullptr || phase_ == scope_phase::running || phase_ == scope_phase::retiring) [[unlikely]] {
+        const auto phase = phase_.load(std::memory_order_relaxed);
+        if (scope_ != nullptr || phase == scope_phase::running || phase == scope_phase::retiring) [[unlikely]] {
             terminate_contract_violation();
         }
     }
@@ -77,18 +81,20 @@ public:
     }
 
     [[nodiscard]] bool forbids_owner_move() const noexcept {
-        return phase_ == scope_phase::running || phase_ == scope_phase::retiring;
+        const auto phase = phase_.load(std::memory_order_relaxed);
+        return phase == scope_phase::running || phase == scope_phase::retiring;
     }
 
     void mark_started() noexcept {
-        if (started_ || phase_ != scope_phase::cold) [[unlikely]] {
+        if (started_ || phase_.load(std::memory_order_relaxed) != scope_phase::cold) [[unlikely]] {
             terminate_contract_violation();
         }
-        phase_ = scope_phase::running;
+        phase_.store(scope_phase::running, std::memory_order_relaxed);
         started_ = true;
     }
 
     [[noreturn]] static RUVIA_TASK_NOINLINE void terminate_contract_violation() noexcept;
+    void check_start_worker(const worker_ref* destination = nullptr) const;
     void prepare_start() const;
     [[nodiscard]] const worker_ref& bound_worker() const noexcept;
     void prepare_completion() noexcept;
@@ -100,20 +106,23 @@ private:
     friend class ::ruvia::operation_scope;
 
     void inc_ref() noexcept {
-        ++refs_;
+        refs_.fetch_add(1, std::memory_order_relaxed);
     }
     void dec_ref() noexcept;
     void destroy_coroutine_frame() noexcept;
-    // Unlinks from the bound scope, if any, and lets it finish retirement.
-    void leave_scope() noexcept;
+    // Publish detachment before scope cleanup can reenter or retire the owner.
+    void leave_scope(scope_phase retired_phase) noexcept;
 
     void* coroutine_address_{nullptr};
+    // Snapshot the endpoint without extending its lifetime past scope retirement.
+    const std::weak_ptr<worker_dispatcher> dispatcher_;
     operation_scope* scope_{nullptr};
     scoped_task_node* previous_{nullptr};
     scoped_task_node* next_{nullptr};
-    scope_phase phase_{scope_phase::cold};
+    // Foreign takeover checks may only observe the phase and weak endpoint.
+    std::atomic<scope_phase> phase_{scope_phase::cold};
     bool started_{false};
-    std::uint8_t refs_{1};
+    std::atomic<std::uint8_t> refs_{1};
 };
 static_assert(alignof(scoped_task_node) >= 2);
 
@@ -342,9 +351,6 @@ private:
 
 }  // namespace detail
 
-template <typename t_type, typename completion_token_type>
-auto async_start(task<t_type> task_value, completion_token_type&& token);
-
 // task is a pointer-sized, structured, lazy coroutine owner. A cold task may be
 // discarded (and optionally attached to an operation_scope) and a completed
 // task may be destroyed, but a started task must run to completion.
@@ -394,6 +400,7 @@ public:
 
 private:
     friend class operation_scope;
+    friend struct detail::task_start_access;
     template <typename>
     friend class detail::task_promise;
     template <typename>
@@ -402,8 +409,6 @@ private:
     friend class detail::task_completion_state;
     template <typename>
     friend class detail::root_task_state;
-    template <typename u_type, typename completion_token_type>
-    friend auto async_start(task<u_type>, completion_token_type&&);
     friend class task_scope;
 
     static constexpr std::uintptr_t scoped_tag_bit = 1;
@@ -530,6 +535,17 @@ private:
 }  // namespace ruvia
 
 namespace ruvia::detail {
+
+// Check only whether taking ownership is safe. Empty and expired tasks are
+// still diagnosed by the eventual starter, not by a submission or adapter.
+struct task_start_access final {
+    template <typename t_type>
+    static void check_worker(const task<t_type>& task_value, const worker_ref* destination = nullptr) {
+        if (task_value.raw_ != task<t_type>::expired_raw && task_value.is_scoped()) [[unlikely]] {
+            task_value.scoped_node()->check_start_worker(destination);
+        }
+    }
+};
 
 template <typename t_type>
 [[nodiscard]] task<t_type> task_promise<t_type>::get_return_object() {

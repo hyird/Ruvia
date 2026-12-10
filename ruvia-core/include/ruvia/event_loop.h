@@ -268,7 +268,8 @@ public:
 
     template <typename callback_type>
         requires std::is_void_v<t_type>
-    static void launch_worker_task(worker_ref worker_value, task<void> task_value, callback_type on_complete) {
+    static void launch_worker_task(worker_ref worker_value, task<void>&& task_value, callback_type on_complete) {
+        task_start_access::check_worker(task_value, &worker_value);
         struct runner final : worker_completion_node {
             runner(worker_ref worker_in, task<void> task_in, callback_type on_complete_in) :
                 worker_(std::move(worker_in)),
@@ -643,18 +644,22 @@ public:
     // frame, and an abandoned failure is routed to the loop failure sink.
     // Rejected: a full admission queue (queue_full) or a stopping or retired
     // loop (stopping) returns the unconsumed cold task without allocating.
+    // A live scoped task requires its bound worker at submission and as
+    // the admitted destination; an affinity error throws without moving it.
     // Allocation for an admitted task may throw.
     template <typename t_type>
-    [[nodiscard]] event_loop_submit_result<t_type> submit(task<t_type> task_value) const {
+    [[nodiscard]] event_loop_submit_result<t_type> submit(task<t_type>&& task_value) const {
         using result_type = event_loop_submit_result<t_type>;
         detail::root_task_retirement retirement_lease(state_);
         if (!retirement_lease) {
+            detail::task_start_access::check_worker(task_value);
             return detail::delivery_access::reject<result_type>(post_status::stopping, std::move(task_value));
         }
         const auto bound_worker = worker();
         const std::weak_ptr<detail::event_loop_state> loop = state_;
         std::shared_ptr<detail::root_task_state<t_type>> completion;
         auto launch_root = [&]() -> move_only_function<void()> {
+            detail::task_start_access::check_worker(task_value, &bound_worker);
             completion = std::make_shared<detail::root_task_state<t_type>>(bound_worker, loop, std::move(task_value), std::move(retirement_lease));
             return [launch = detail::root_task_launch_guard<t_type>(completion)]() mutable {
                 auto state_value = launch.take();
@@ -665,6 +670,7 @@ public:
         // post_factory calls this synchronously; borrow it to fit inline.
         const auto status = bound_worker.post_factory(std::ref(launch_root));
         if (status != post_status::accepted) {
+            detail::task_start_access::check_worker(task_value);
             return detail::delivery_access::reject<result_type>(status, std::move(task_value));
         }
         return detail::delivery_access::accept<result_type>(detail::root_task_access::make(std::move(completion)));

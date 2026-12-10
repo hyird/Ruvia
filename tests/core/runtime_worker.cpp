@@ -3867,6 +3867,34 @@ TEST(Ruvia, event_loop_attachment_pre_run_destruction_reclaims_cold_work_without
     EXPECT_FALSE(stop_reg->registered());
 }
 
+TEST(Ruvia, event_loop_on_stop_distinguishes_draining_from_retired_before_checking_callback) {
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
+    const auto loop = attachment.loop();
+    using stop_callback_type = ruvia::task<void> (*)();
+    const stop_callback_type empty_callback = nullptr;
+    const auto callback = []() -> ruvia::task<void> {
+        ADD_FAILURE() << "stop callback registered too late";
+        co_return;
+    };
+
+    attachment.request_stop();
+    ASSERT_TRUE(loop.valid());
+    EXPECT_THROW((void)loop.on_stop(empty_callback), std::invalid_argument);
+    EXPECT_THROW((void)loop.on_stop(callback), std::runtime_error);
+
+    attachment.run();
+    ASSERT_FALSE(loop.valid());
+    EXPECT_THROW((void)loop.on_stop(callback), std::logic_error);
+    try {
+        (void)loop.on_stop(empty_callback);
+        ADD_FAILURE() << "retired loop accepted a stop callback";
+    } catch (const std::invalid_argument&) {
+        ADD_FAILURE() << "retired loop checked callback validity before loop validity";
+    } catch (const std::logic_error&) {
+    }
+}
+
 TEST(Ruvia, root_task_await_resumes_on_caller_worker_and_rejects_sync_wait_on_workers) {
     ruvia::event_loop_pool loops({.loop_count_ = 2, .queue_capacity_ = 8});
     loops.start();

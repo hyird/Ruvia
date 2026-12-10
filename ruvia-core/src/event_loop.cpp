@@ -796,7 +796,7 @@ bool event_loop::defer_cleanup_task(move_only_function<move_only_function<void()
 }
 
 event_loop_stop_registration event_loop::register_stop_callback(move_only_function<task<void>()> callback_value) const {
-    if (!state_) {
+    if (!valid()) {
         throw std::logic_error("cannot register a stop callback on an invalid event loop");
     }
     if (!callback_value) {

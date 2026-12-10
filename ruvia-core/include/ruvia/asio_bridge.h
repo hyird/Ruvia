@@ -601,7 +601,7 @@ template <typename t_type>
     requires(!std::is_void_v<t_type>)
 [[nodiscard]] asio::awaitable<t_type> await_non_void_task(task<t_type> task_value) {
     std::optional<t_type> value;
-    co_await asio::async_initiate<decltype(asio::use_awaitable), void(std::exception_ptr)>([](auto&& handler, task<t_type> started_task, std::optional<t_type>* destination) {
+    co_await asio::async_initiate<decltype(asio::use_awaitable), void(std::exception_ptr)>([](auto&& handler, task<t_type>&& started_task, std::optional<t_type>* destination) {
         auto executor = asio::get_associated_executor(handler);
         auto allocator = asio::get_associated_allocator(handler);
         // Asio's handler must not move T into its frame. Store it in this
@@ -633,10 +633,13 @@ namespace ruvia {
 // stays live through result extraction and frame reclamation, regardless of
 // where the task last resumed. The handler receives the extracted result on
 // its own associated executor.
+// A live scoped task must be handed off and initiated on its bound worker.
+// An affinity rejection before handoff leaves the task with the caller.
 template <typename t_type, typename completion_token_type>
-auto async_start(task<t_type> task_value, completion_token_type&& token) {
+auto async_start(task<t_type>&& task_value, completion_token_type&& token) {
+    detail::task_start_access::check_worker(task_value);
     using completion_signature_type = std::conditional_t<std::is_void_v<t_type>, void(std::exception_ptr), void(task_completion_result<t_type>&&)>;
-    return asio::async_initiate<completion_token_type, completion_signature_type>([](auto&& handler, task<t_type> started_task) {
+    return asio::async_initiate<completion_token_type, completion_signature_type>([](auto&& handler, task<t_type>&& started_task) {
         using handler_type = std::decay_t<decltype(handler)>;
         auto* state_value = detail::task_completion_state<t_type, handler_type>::create(std::move(started_task), std::forward<decltype(handler)>(handler));
         state_value->start();
@@ -647,11 +650,13 @@ auto async_start(task<t_type> task_value, completion_token_type&& token) {
 // task rethrows its exception from the awaitable. Void tasks use Asio's
 // std::exception_ptr disposition, so use_awaitable produces the awaitable<void>
 // directly without a wrapper coroutine frame.
+// Adapt and await a live scoped task on its bound worker.
 template <typename t_type>
-[[nodiscard]] asio::awaitable<t_type> as_awaitable(task<t_type> task_value) {
+[[nodiscard]] asio::awaitable<t_type> as_awaitable(task<t_type>&& task_value) {
     if constexpr (std::is_void_v<t_type>) {
         return async_start(std::move(task_value), asio::use_awaitable);
     } else {
+        detail::task_start_access::check_worker(task_value);
         return detail::await_non_void_task(std::move(task_value));
     }
 }

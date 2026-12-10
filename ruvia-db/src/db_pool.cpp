@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "config_validation.h"
+#include "db_query_cache.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
@@ -1077,43 +1078,49 @@ task<void> db_pool<driver_type>::rollback_transaction(std::size_t slot_index, co
 }
 
 template <typename driver_type>
-task<void> db_pool<driver_type>::rollback_cleanup_task(std::size_t index) {
+task<void> db_pool<driver_type>::rollback_cleanup_task(std::size_t index, db_query_cache_state* cache, db_write_set& pending_invalidation) {
+    auto committed_writes = std::move(pending_invalidation);
     bool handed_off = false;
     try {
-        if (leases_.closing() || shutdown_stop_.stop_requested() || maintenance_scope_.stop_requested() || !slot(index).connected_ || slot(index).close_requested_) {
-            close_slot(index);
-            release_slot(index);
-            co_return;
+        if (!leases_.closing() && !shutdown_stop_.stop_requested() && !maintenance_scope_.stop_requested() && slot(index).connected_ && !slot(index).close_requested_) {
+            operation_options cleanup_options;
+            cleanup_options.stop_token_ = shutdown_stop_.token();
+            auto cleanup = finish_transaction<false>(index, cleanup_options);
+            handed_off = true;
+            co_await std::move(cleanup);
         }
-        operation_options cleanup_options;
-        cleanup_options.stop_token_ = shutdown_stop_.token();
-        auto cleanup = finish_transaction<false>(index, cleanup_options);
-        handed_off = true;
-        co_await std::move(cleanup);
     } catch (...) {
-        if (!handed_off) {
-            close_slot(index);
-            release_slot(index);
-        }
+        // Once started, finish_transaction returns the slot even on failure.
+    }
+    if (!handed_off) {
+        abort_transaction(index);
+    }
+    if (cache != nullptr) {
+        cache->schedule_invalidate_writes(std::move(committed_writes));
     }
 }
 
 template <typename driver_type>
-void db_pool<driver_type>::schedule_transaction_rollback(std::size_t slot_index) noexcept {
+void db_pool<driver_type>::schedule_transaction_rollback(std::size_t slot_index, db_query_cache_state* cache, db_write_set committed_writes) noexcept {
     require_slot_index(slot_index);
     auto& slot_ref = slot(slot_index);
-    if (leases_.closing() || joined_ || shutdown_stop_.stop_requested() || maintenance_scope_.stop_requested() ||
-        !slot_ref.connected_ || slot_ref.close_requested_ || slot_ref.lease_busy_ || slot_ref.lease_timeout_.expired() ||
-        leases_.aborted(slot_index) || !driver_type::can_rollback_on_drop(*slot_ref.connection_)) {
-        abort_transaction(slot_index);
-        return;
+    if (!leases_.closing() && !joined_ && !shutdown_stop_.stop_requested() && !maintenance_scope_.stop_requested() &&
+        slot_ref.connected_ && !slot_ref.close_requested_ && !slot_ref.lease_busy_ && !slot_ref.lease_timeout_.expired() &&
+        !leases_.aborted(slot_index) && driver_type::can_rollback_on_drop(*slot_ref.connection_)) {
+        slot_ref.lease_timer_.cancel();
+        slot_ref.lease_busy_ = true;
+        try {
+            // spawn starts the coroutine inline. Transfer the writes at entry
+            // so they are still available here if frame allocation or spawn fails.
+            maintenance_scope_.spawn(rollback_cleanup_task(slot_index, cache, committed_writes));
+            return;
+        } catch (...) {
+            // Close the connection instead if no cleanup coroutine took it.
+        }
     }
-    slot_ref.lease_timer_.cancel();
-    slot_ref.lease_busy_ = true;
-    try {
-        maintenance_scope_.spawn(rollback_cleanup_task(slot_index));
-    } catch (...) {
-        abort_transaction(slot_index);
+    abort_transaction(slot_index);
+    if (cache != nullptr) {
+        cache->schedule_invalidate_writes(std::move(committed_writes));
     }
 }
 

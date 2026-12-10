@@ -1,6 +1,8 @@
 #include "ruvia/worker_wait.h"
 
 #include <algorithm>
+#include <array>
+#include <barrier>
 #include <chrono>
 #include <concepts>
 #include <coroutine>
@@ -306,11 +308,13 @@ struct counting_observer final {
         ++stopping_;
     }
     void worker_stopping_complete() noexcept {
+        ++completed_;
         complete_after_stopping_ = stopping_ == 1;
     }
 
     worker_shutdown_registration registration_;
     int stopping_{0};
+    int completed_{0};
     bool complete_after_stopping_{false};
 };
 
@@ -329,11 +333,97 @@ TEST(Ruvia, worker_shutdown_registration_runs_both_phases_once) {
         dropped.reset();
         attachment.request_stop();
         io_context.run();
-        EXPECT_FALSE(worker_value.register_shutdown(std::make_shared<counting_observer>(), &counting_observer::registration_));
     }
     EXPECT_EQ(observer->stopping_, 1);
+    EXPECT_EQ(observer->completed_, 1);
     EXPECT_TRUE(observer->complete_after_stopping_);
     EXPECT_FALSE(worker_ref{}.register_shutdown(observer, &counting_observer::registration_));
+}
+
+TEST(Ruvia, worker_shutdown_registration_has_one_winner_across_workers) {
+    decltype(auto) first_io = new_test_io_context();
+    decltype(auto) second_io = new_test_io_context();
+    auto first_attachment = event_loop_attachment(first_io, {.queue_capacity_ = 8});
+    auto second_attachment = event_loop_attachment(second_io, {.queue_capacity_ = 8});
+    const auto first_loop = first_attachment.loop();
+    const auto second_loop = second_attachment.loop();
+    const auto first_worker = first_loop.worker();
+    const auto second_worker = second_loop.worker();
+
+    // Race fresh members rather than retrying a member that already has a winner.
+    constexpr std::size_t attempts = 64;
+    std::array<std::shared_ptr<counting_observer>, attempts> observers;
+    for (auto& observer : observers) {
+        observer = std::make_shared<counting_observer>();
+    }
+    enum class registration_result { refused,
+        accepted,
+        duplicate };
+    std::array<registration_result, attempts> first_results{};
+    std::array<registration_result, attempts> second_results{};
+    std::barrier start{2};
+    const auto register_all = [&observers, &start](const worker_ref& worker, std::array<registration_result, attempts>& results) {
+        for (std::size_t index = 0; index != observers.size(); ++index) {
+            start.arrive_and_wait();
+            try {
+                results[index] = worker.register_shutdown(observers[index], &counting_observer::registration_) ? registration_result::accepted : registration_result::refused;
+            } catch (const std::logic_error&) {
+                results[index] = registration_result::duplicate;
+            }
+        }
+    };
+    std::jthread contender([&register_all, &first_worker, &first_results] {
+        register_all(first_worker, first_results);
+    });
+    register_all(second_worker, second_results);
+    contender.join();
+
+    first_attachment.request_stop();
+    first_io.run();
+    for (std::size_t index = 0; index != observers.size(); ++index) {
+        SCOPED_TRACE(index);
+        const bool first_won = first_results[index] == registration_result::accepted;
+        EXPECT_EQ(first_results[index], first_won ? registration_result::accepted : registration_result::duplicate);
+        EXPECT_EQ(second_results[index], first_won ? registration_result::duplicate : registration_result::accepted);
+        EXPECT_EQ(observers[index]->stopping_, first_won ? 1 : 0);
+        EXPECT_EQ(observers[index]->completed_, first_won ? 1 : 0);
+        EXPECT_EQ(observers[index]->complete_after_stopping_, first_won);
+    }
+
+    second_attachment.request_stop();
+    second_io.run();
+    for (std::size_t index = 0; index != observers.size(); ++index) {
+        SCOPED_TRACE(index);
+        EXPECT_EQ(observers[index]->stopping_, 1);
+        EXPECT_EQ(observers[index]->completed_, 1);
+        EXPECT_TRUE(observers[index]->complete_after_stopping_);
+    }
+}
+
+TEST(Ruvia, worker_shutdown_registration_can_retry_after_stopping_refusal) {
+    decltype(auto) stopped_io = new_test_io_context();
+    decltype(auto) live_io = new_test_io_context();
+    auto stopped_attachment = event_loop_attachment(stopped_io, {.queue_capacity_ = 8});
+    auto live_attachment = event_loop_attachment(live_io, {.queue_capacity_ = 8});
+    const auto stopped_loop = stopped_attachment.loop();
+    const auto live_loop = live_attachment.loop();
+    const auto stopped_worker = stopped_loop.worker();
+    const auto live_worker = live_loop.worker();
+    const auto observer = std::make_shared<counting_observer>();
+
+    stopped_attachment.request_stop();
+    stopped_io.run();
+    EXPECT_FALSE(stopped_worker.register_shutdown(observer, &counting_observer::registration_));
+    ASSERT_TRUE(live_worker.register_shutdown(observer, &counting_observer::registration_));
+    EXPECT_THROW(static_cast<void>(stopped_worker.register_shutdown(observer, &counting_observer::registration_)), std::logic_error);
+    EXPECT_EQ(observer->stopping_, 0);
+    EXPECT_EQ(observer->completed_, 0);
+
+    live_attachment.request_stop();
+    live_io.run();
+    EXPECT_EQ(observer->stopping_, 1);
+    EXPECT_EQ(observer->completed_, 1);
+    EXPECT_TRUE(observer->complete_after_stopping_);
 }
 
 TEST(Ruvia, worker_completion_lane_bypasses_full_queue) {

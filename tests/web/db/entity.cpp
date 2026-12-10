@@ -2560,3 +2560,68 @@ TEST(Ruvia, db_savepoint_sync_validation_and_local_cancel_preserves_outer_transa
         });
     });
 }
+
+TEST(Ruvia, db_nested_savepoint_recovers_after_parent_local_cancellation) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    const peer_type::postgres_reply savepoint{.column_ = "", .command_ = "SAVEPOINT", .status_ = 'T'};
+    const peer_type::postgres_reply rollback{.column_ = "", .command_ = "ROLLBACK", .status_ = 'T'};
+    const peer_type::postgres_reply release{.column_ = "", .command_ = "RELEASE", .status_ = 'T'};
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
+        {{.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, savepoint, savepoint, rollback, release, rollback, release,
+            {.rows_ = {"kept"}, .status_ = 'T'}, {.column_ = "", .command_ = "COMMIT"}});
+    const auto config = peer.config();
+#else
+    const peer_type::maria_reply open{.column_ = "", .status_ = 3};
+    peer_type peer({open, open, open, open, open, open, open, {.rows_ = {"kept"}, .status_ = 3}, {.column_ = ""}}, peer_type::after_startup::idle);
+    auto config = peer.config();
+    config.driver_ = db_driver::mariadb;
+    config.username_ = "test";
+#endif
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    db_client client(attachment.loop(), config);
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        co_await connected.executor().in_transaction([](db_transaction& tx) -> task<void> {
+            stop_source parent_stop;
+            const auto parent = [&]() -> task<void> {
+                try {
+                    co_await tx.in_savepoint("child", [&]() -> task<void> {
+                        parent_stop.request_stop();
+                        (void)co_await tx.execute("UPDATE records SET v = 'cancelled'");
+                    });
+                } catch (const db_error& error) {
+                    EXPECT_EQ(error.code(), backend_error_code::cancelled);
+                    EXPECT_TRUE(tx.active());
+                    throw;
+                }
+                ADD_FAILURE() << "the child did not report the parent savepoint cancellation";
+            };
+            try {
+                co_await tx.in_savepoint("parent", parent, {.stop_token_ = parent_stop.token()});
+                ADD_FAILURE() << "the parent did not propagate the cancellation";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::cancelled);
+            }
+            EXPECT_TRUE(tx.active());
+            if (tx.active()) {
+                const auto rows = co_await tx.query("SELECT v FROM records");
+                EXPECT_EQ(rows.size(), 1U);
+                if (!rows.empty()) {
+                    EXPECT_EQ(rows.front().at("v").raw_text(), "kept");
+                }
+                co_await tx.commit();
+            }
+        });
+    });
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    std::vector<std::string> commands;
+    for (const auto& parse : peer.postgres_parses()) {
+        commands.push_back(parse.sql_);
+    }
+    EXPECT_EQ(commands, (std::vector<std::string>{"BEGIN", "SAVEPOINT \"parent\"", "SAVEPOINT \"child\"", "ROLLBACK TO SAVEPOINT \"child\"", "RELEASE SAVEPOINT \"child\"", "ROLLBACK TO SAVEPOINT \"parent\"", "RELEASE SAVEPOINT \"parent\"", "SELECT v FROM records", "COMMIT"}));
+#else
+    EXPECT_EQ(peer.maria_queries(), (std::vector<std::string>{"START TRANSACTION", "SAVEPOINT `parent`", "SAVEPOINT `child`", "ROLLBACK TO SAVEPOINT `child`", "RELEASE SAVEPOINT `child`", "ROLLBACK TO SAVEPOINT `parent`", "RELEASE SAVEPOINT `parent`", "SELECT v FROM records", "COMMIT"}));
+#endif
+}

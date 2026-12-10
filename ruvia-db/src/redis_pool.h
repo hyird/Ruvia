@@ -404,7 +404,7 @@ public:
     // Writes one subscription command, connecting first when needed. The
     // write is bound by the operation timeout and command_timeout, and waits
     // for a PING write of the idle probe that holds the transport's write lane.
-    task<void> send(redis_owned_command command);
+    task<void> send(redis_owned_command command, bool subscribes);
     // Reads the next pushed reply, consuming PING replies. Views of the
     // returned event borrow current_reply_ until the next read() releases it.
     // `operation` tightens the read deadline; its stop request closes the
@@ -450,8 +450,8 @@ private:
     std::uint64_t cancellation_id_{0};
     bool read_active_{false};
     bool write_active_{false};
-    // The first subscribe() has authenticated the connection.
-    bool ready_{false};
+    // A SUBSCRIBE or PSUBSCRIBE command has finished writing.
+    bool subscription_written_{false};
     bool closed_{false};
     // A PING write holds the transport's write lane; send() waits on
     // ping_written_ until it ends.

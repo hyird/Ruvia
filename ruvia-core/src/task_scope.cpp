@@ -52,7 +52,7 @@ task_scope::~task_scope() {
     }
 }
 
-void task_scope::spawn(task<void> task_value) & {
+void task_scope::spawn(task<void>&& task_value) & {
     if (!worker_.is_current()) {
         throw std::logic_error("task scope spawn must run on its bound worker");
     }
@@ -114,13 +114,13 @@ bool task_scope::join_operation::await_ready() {
     if (scope_ == nullptr || started_) {
         throw std::logic_error("task scope join cannot be awaited");
     }
+    started_ = true;
     if (!scope_->worker_.is_current()) {
         throw std::logic_error("task scope join must run on its bound worker");
     }
     if (!std::holds_alternative<task_scope_open_type>(scope_->lifecycle_)) {
         throw std::logic_error("task scope can only be joined once");
     }
-    started_ = true;
     if (scope_->active_ == 0 && scope_->retiring_ == nullptr) {
         scope_->lifecycle_.template emplace<task_scope_joining_type>();
         return true;

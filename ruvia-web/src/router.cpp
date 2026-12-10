@@ -302,9 +302,10 @@ public:
             throw std::logic_error("dispatch requires a frozen router on the request's worker");
         }
         auto& context_value = stream.context_;
-        if (stream.routed_ || stream.response_.committed() || context_access::output_committed(context_value) || context_access::has_response(context_value)) {
-            throw std::logic_error("request routing or response selection has already begun");
+        if (stream.routed_) {
+            throw std::logic_error("request routing has already begun");
         }
+        stream.require_unselected_response();
         stream.routed_ = true;
         const auto& table = *self->table_;
         const auto& request = stream.request();

@@ -1,15 +1,18 @@
 #include "ruvia/task.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <coroutine>
 #include <cstddef>
 #include <exception>
+#include <stdexcept>
 #include <utility>
 
 #include "ruvia/operation_scope.h"
 #include "ruvia/worker_runtime.h"
 #include "task_allocator.h"
+#include "worker_dispatcher.h"
 
 namespace ruvia {
 
@@ -25,9 +28,24 @@ void task_frame_deallocate(void* pointer) noexcept {
     }
 }
 
+scoped_task_node::scoped_task_node(void* coroutine_address, const worker_ref& worker) noexcept :
+    coroutine_address_(coroutine_address),
+    dispatcher_(worker_dispatcher::of(worker)->weak_from_this()) {}
+
+void scoped_task_node::check_start_worker(const worker_ref* destination) const {
+    if (phase_.load(std::memory_order_acquire) == scope_phase::expired) {
+        return;
+    }
+    const auto dispatcher = dispatcher_.lock();
+    if (dispatcher == nullptr || !dispatcher->is_current() || (destination != nullptr && worker_dispatcher::of(*destination) != dispatcher.get())) {
+        throw std::logic_error("operation scope operation must run on its bound worker");
+    }
+}
+
 void scoped_task_node::dec_ref() noexcept {
-    assert(refs_ > 0);
-    if (--refs_ == 0) {
+    const auto refs = refs_.fetch_sub(1, std::memory_order_acq_rel);
+    assert(refs > 0);
+    if (refs == 1) {
         this->~scoped_task_node();
         free_task_storage(this);
     }
@@ -48,8 +66,10 @@ void scoped_task_node::destroy_coroutine_frame() noexcept {
 }
 
 void scoped_task_node::retire_owner() noexcept {
-    if (phase_ == scope_phase::running || phase_ == scope_phase::completing || phase_ == scope_phase::retiring) [[unlikely]] {
-        if (phase_ != scope_phase::retiring || scope_ == nullptr || !scope_->on_bound_worker()) {
+    const auto phase = phase_.load(std::memory_order_acquire);
+    if (phase == scope_phase::running || phase == scope_phase::completing || phase == scope_phase::retiring) [[unlikely]] {
+        const auto dispatcher = dispatcher_.lock();
+        if (phase != scope_phase::retiring || dispatcher == nullptr || !dispatcher->is_current()) {
             terminate_contract_violation();
         }
         // Scope-driven retirement pins the node and owns unlinking. Frame
@@ -57,15 +77,15 @@ void scoped_task_node::retire_owner() noexcept {
         dec_ref();
         return;
     }
-    if (phase_ == scope_phase::cold) {
-        if (scope_ == nullptr || !scope_->on_bound_worker()) [[unlikely]] {
+    if (phase == scope_phase::cold) {
+        const auto dispatcher = dispatcher_.lock();
+        if (dispatcher == nullptr || !dispatcher->is_current()) [[unlikely]] {
             terminate_contract_violation();
         }
-        phase_ = scope_phase::retiring;
+        phase_.store(scope_phase::retiring, std::memory_order_relaxed);
         destroy_coroutine_frame();
-        phase_ = scope_phase::expired;
+        leave_scope(scope_phase::expired);
     }
-    leave_scope();
     dec_ref();
 }
 

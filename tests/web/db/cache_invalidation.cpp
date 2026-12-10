@@ -2374,6 +2374,141 @@ TEST(Ruvia, db_query_result_cache_mariadb_implicit_commit_survives_rollback) {
         }
     }
 }
+
+// Forward the live session on the client's event loop. No reply to ROLLBACK
+// can reach the client in the same worker turn in which it sends the command.
+class mariadb_cache_relay final {
+public:
+    mariadb_cache_relay(asio::io_context& io, ruvia::port_number backend_port) :
+        listener_(io, {asio::ip::address_v4::loopback(), 0}),
+        client_(io),
+        database_(io),
+        backend_(asio::ip::address_v4::loopback(), backend_port.value()) {
+        asio::co_spawn(io, serve(), [this](std::exception_ptr) {
+            close();
+        });
+    }
+
+    [[nodiscard]] std::uint16_t port() const {
+        return listener_.local_endpoint().port();
+    }
+
+    [[nodiscard]] std::size_t reply_chunks() const noexcept {
+        return reply_chunks_;
+    }
+
+    void close() noexcept {
+        std::error_code ignored;
+        listener_.close(ignored);
+        client_.close(ignored);
+        database_.close(ignored);
+    }
+
+private:
+    static asio::awaitable<void> forward(asio::ip::tcp::socket& from, asio::ip::tcp::socket& to, std::size_t* reply_chunks = nullptr) {
+        std::array<char, 4096> buffer;
+        for (;;) {
+            const auto received = co_await from.async_read_some(asio::buffer(buffer), asio::use_awaitable);
+            if (reply_chunks != nullptr) {
+                ++*reply_chunks;
+            }
+            co_await asio::async_write(to, asio::buffer(buffer.data(), received), asio::use_awaitable);
+        }
+    }
+
+    asio::awaitable<void> serve() {
+        co_await listener_.async_accept(client_, asio::use_awaitable);
+        co_await database_.async_connect(backend_, asio::use_awaitable);
+        asio::co_spawn(client_.get_executor(), forward(client_, database_), [this](std::exception_ptr) {
+            close();
+        });
+        co_await forward(database_, client_, &reply_chunks_);
+    }
+
+    asio::ip::tcp::acceptor listener_;
+    asio::ip::tcp::socket client_;
+    asio::ip::tcp::socket database_;
+    asio::ip::tcp::endpoint backend_;
+    std::size_t reply_chunks_{0};
+};
+
+TEST(Ruvia, db_query_result_cache_mariadb_live_reset_invalidates_after_background_rollback) {
+    using namespace ruvia;
+    auto config = real_cache_test_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
+    if (!config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
+    }
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    mariadb_cache_relay relay(io, config->port_.value());
+    config->port_ = port_number(relay.port());
+    config->statement_policy_ = db_statement_policy::unnamed_one_shot;
+    auto store = std::make_shared<memory_query_cache_store>();
+    db_client client(attachment.loop(), *config, store, db_cache_config{});
+    auto scenario = [&relay, &store](db_client& connected) -> task<void> {
+        const auto db = connected.executor();
+        const auto table = test::isolated_name("ruvia_cache_drop_tx");
+        const auto boundary = table + "_ddl";
+        (void)co_await db.execute("CREATE TABLE " + table + " (v VARCHAR(32)) ENGINE=InnoDB");
+        std::exception_ptr failure;
+        try {
+            (void)co_await db.execute("INSERT INTO " + table + " VALUES ('old')");
+            db_query cached;
+            cached.select(db_selection::star()).from(table).cache({.duration_ = cache_lifetime});
+            const auto read_value = [](const db_rows& rows) {
+                return rows.front().at("v").as<std::string>().value();
+            };
+            EXPECT_EQ(read_value(co_await db.query(cached)), "old");
+
+            std::optional<bool> advanced_after_rollback_reply;
+            stop_source stop;
+            try {
+                co_await db.with_options({.stop_token_ = stop.token()}).in_transaction([&](db_transaction& tx) -> task<void> {
+                    (void)co_await tx.execute("UPDATE " + table + " SET v = 'committed'");
+                    (void)co_await tx.execute("CREATE TABLE " + boundary + " (id INT) ENGINE=InnoDB");
+                    (void)co_await tx.execute("START TRANSACTION");
+                    (void)co_await tx.execute("UPDATE " + table + " SET v = 'rolled back'");
+
+                    const auto before_rollback = relay.reply_chunks();
+                    store->before_next_advance_ = [&relay, before_rollback, &advanced_after_rollback_reply](const operation_options& options) {
+                        advanced_after_rollback_reply = relay.reply_chunks() > before_rollback;
+                        EXPECT_FALSE(options.stop_token_.stop_requested());
+                    };
+                    // The stopped outer operation cannot explicitly roll back.
+                    // Its reset must return the slot via background ROLLBACK.
+                    stop.request_stop();
+                    throw std::logic_error("abandon reopened transaction");
+                });
+                ADD_FAILURE() << "the transaction did not propagate its callback failure";
+            } catch (const std::logic_error& error) {
+                EXPECT_STREQ(error.what(), "abandon reopened transaction");
+            }
+
+            // An uncached read waits for the one-slot pool to return the lease
+            // before checking whether the cache would serve the stale entry.
+            EXPECT_EQ(read_value(co_await db.query("SELECT v FROM " + table)), "committed");
+            EXPECT_EQ(advanced_after_rollback_reply, true);
+            EXPECT_EQ(read_value(co_await db.query(cached)), "committed");
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        store->before_next_advance_ = {};
+        (void)co_await db.execute("DROP TABLE IF EXISTS " + boundary);
+        (void)co_await db.execute("DROP TABLE " + table);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    try {
+        test::drive_backend_task(attachment, test::exercise_backend_client(client, scenario));
+    } catch (...) {
+        relay.close();
+        test::retire_backend_attachment(attachment);
+        throw;
+    }
+    relay.close();
+    test::retire_backend_attachment(attachment);
+}
 #endif
 
 TEST(Ruvia, db_query_result_cache_sql_lexer_and_write_table_invalidation_coverage) {

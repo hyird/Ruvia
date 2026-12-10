@@ -2159,9 +2159,9 @@ public:
     task<void> release_savepoint(std::string_view, operation_options = {}) && = delete;
 
     // Runs `fn()` inside a named savepoint under a single deadline resolved at
-    // entry: releases the savepoint on normal completion, or rolls back to and
-    // releases the savepoint using clean recovery options before rethrowing if
-    // `fn()` fails or is cancelled locally while the connection remains active.
+    // entry. On failure, if the connection remains active, rollback and release
+    // use the outer transaction's remaining budget and stop token, not any
+    // enclosing savepoint's local options. The original failure is rethrown.
     template <db_savepoint_callback fn_type>
     [[nodiscard]] task<db_savepoint_result_t<fn_type>> in_savepoint(std::string_view name, fn_type fn, operation_options options = {}) & RUVIA_LIFETIMEBOUND {
         validate_savepoint_entry(name);
@@ -2244,25 +2244,31 @@ private:
         release,
     };
 
+    enum class statement_context : std::uint8_t {
+        attached,
+        scoped,
+        savepoint_recovery,
+    };
+
     db_transaction(detail::db_pool_ref_type client, std::size_t slot, operation_options options, detail::db_query_cache_state* cache, db_statement_policy default_policy = db_statement_policy::cached);
     [[nodiscard]] task<void> commit_in_scope(operation_options options = {});
     [[nodiscard]] task<void> rollback_in_scope(operation_options options = {});
     [[nodiscard]] task<void> savepoint_in_scope(std::string_view name, operation_options options = {});
-    [[nodiscard]] task<void> rollback_to_savepoint_in_scope(std::string_view name, operation_options options = {});
-    [[nodiscard]] task<void> release_savepoint_in_scope(std::string_view name, operation_options options = {});
+    [[nodiscard]] task<void> release_savepoint_in_scope(std::string_view name);
+    [[nodiscard]] static task<void> recover_savepoint(state_type& state, std::string_view name);
     void validate_savepoint_entry(std::string_view name) const;
     template <bool commit_lease>
     [[nodiscard]] task<void> start_finish(operation_options options, bool attach_to_scope);
     template <typename result_type, bool exec_statement>
-    task<result_type> run_statement(std::string sql, std::vector<db_value> params, db_statement_policy policy, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {}, bool attach_to_scope = true);
+    task<result_type> run_statement(std::string sql, std::vector<db_value> params, db_statement_policy policy, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {}, statement_context context = statement_context::attached);
     // `io_metrics` is the request's counter block, or null outside a request.
     template <typename result_type, bool exec_statement>
-    static task<result_type> statement_task(state_type& state, std::string sql, std::vector<db_value> params, db_statement_policy policy, request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop, savepoint_op sp_op, std::string savepoint_name);
+    static task<result_type> statement_task(state_type& state, std::string sql, std::vector<db_value> params, db_statement_policy policy, request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop, savepoint_op sp_op, std::string savepoint_name, statement_context context);
     template <bool commit_lease>
     static task<void> finish_task(state_type& state, request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop);
     static task<std::vector<db_pipeline_result>> pipeline_task(std::weak_ptr<state_type> transaction, std::vector<detail::db_pipeline_command> commands, operation_options options);
     // A command naming one identifier: SAVEPOINT, RELEASE, CLOSE and the like.
-    task<void> run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op = savepoint_op::none, bool attach_to_scope = true);
+    task<void> run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op = savepoint_op::none, statement_context context = statement_context::attached);
     template <typename fn_type, typename result_type>
     static task<result_type> run_in_savepoint(state_type& state, operation_guard_type pending, std::string name, fn_type fn, operation_options options) {
         // Keep the state borrowed across the callback without taking its
@@ -2278,13 +2284,13 @@ private:
                 if constexpr (std::is_void_v<result_type>) {
                     co_await std::invoke(fn);
                     if (state.operation_.active()) {
-                        co_await state.owner_->release_savepoint_in_scope(name, {});
+                        co_await state.owner_->release_savepoint_in_scope(name);
                     }
                     co_return;
                 } else {
                     auto result = co_await std::invoke(fn);
                     if (state.operation_.active()) {
-                        co_await state.owner_->release_savepoint_in_scope(name, {});
+                        co_await state.owner_->release_savepoint_in_scope(name);
                     }
                     co_return result;
                 }
@@ -2294,10 +2300,7 @@ private:
         }
         if (state.operation_.active()) {
             try {
-                co_await state.owner_->rollback_to_savepoint_in_scope(name, {});
-                if (state.operation_.active()) {
-                    co_await state.owner_->release_savepoint_in_scope(name, {});
-                }
+                co_await recover_savepoint(state, name);
             } catch (...) {
                 // Failed savepoint recovery leaves uncommitted partial work on
                 // the connection; retire the transaction lease immediately.

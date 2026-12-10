@@ -30,8 +30,11 @@
 #include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/post.hpp>
 #include <asio/read.hpp>
 #include <asio/read_until.hpp>
+#include <asio/redirect_error.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/streambuf.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
@@ -2611,6 +2614,7 @@ public:
             for (auto& session : sessions_) {
                 session->socket_.close(ignored);
             }
+            unsubscribe_read_gate_.cancel();
             work_.reset();
         });
         thread_.join();
@@ -2626,6 +2630,20 @@ public:
 
     [[nodiscard]] std::size_t pings() const noexcept {
         return pings_.load();
+    }
+
+    // Gate the next command's read on a connection that has just unsubscribed.
+    // Updating the expiry also handles release before the peer enters the wait.
+    void hold_reads_after_unsubscribe() {
+        asio::post(io_, [this] {
+            unsubscribe_read_gate_.expires_at(asio::steady_timer::time_point::max());
+        });
+    }
+
+    void release_reads_after_unsubscribe() {
+        asio::post(io_, [this] {
+            unsubscribe_read_gate_.expires_at(asio::steady_timer::time_point::min());
+        });
     }
 
 private:
@@ -2768,6 +2786,11 @@ private:
                     reply = "-ERR unknown command\r\n";
                 }
                 co_await asio::async_write(current->socket_, asio::buffer(reply), asio::use_awaitable);
+                if ((args.front() == "UNSUBSCRIBE" || args.front() == "PUNSUBSCRIBE") &&
+                    unsubscribe_read_gate_.expiry() == asio::steady_timer::time_point::max()) {
+                    std::error_code gate_error;
+                    co_await unsubscribe_read_gate_.async_wait(asio::redirect_error(asio::use_awaitable, gate_error));
+                }
                 if (close_after_reply) {
                     std::error_code ignored;
                     current->socket_.close(ignored);
@@ -2783,6 +2806,7 @@ private:
     const ping_policy ping_;
     std::atomic<std::size_t> pings_{0};
     asio::io_context io_;
+    asio::steady_timer unsubscribe_read_gate_{io_};
     asio::ip::tcp::acceptor acceptor_;
     std::uint16_t port_;
     std::vector<std::shared_ptr<session>> sessions_{};
@@ -3263,6 +3287,61 @@ ruvia::task<void> expect_subscription_message(ruvia::redis_subscription& subscri
         EXPECT_EQ(message->channel(), channel);
         EXPECT_EQ(message->pattern(), pattern);
         EXPECT_EQ(message->payload(), payload);
+    }
+}
+
+TEST(Ruvia, redis_subscription_read_requires_a_completed_subscribe_write) {
+    using namespace std::chrono_literals;
+    using enum ruvia::redis_pubsub_confirmation_kind;
+    for (const bool pattern : {false, true}) {
+        SCOPED_TRACE(pattern ? "pattern" : "channel");
+        pubsub_peer peer;
+        peer.hold_reads_after_unsubscribe();
+        decltype(auto) io = ruvia::test::new_test_io_context();
+        auto worker = ruvia::event_loop_attachment(io);
+        auto config = peer.config();
+        config.command_timeout_ = 5s;
+        ruvia::redis_client client(worker.loop(), config);
+        ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
+            auto subscription = connected.executor().with_options({.timeout_ = 5s}).subscription();
+            if (pattern) {
+                co_await subscription.punsubscribe();
+            } else {
+                co_await subscription.unsubscribe();
+            }
+
+            // A stopped token bounds erroneous reads without consuming a
+            // pending confirmation. Read eligibility precedes cancellation.
+            ruvia::stop_source stopped;
+            stopped.request_stop();
+            const auto expect_early_read_rejected = [&]() -> ruvia::task<void> {
+                try {
+                    (void)co_await subscription.read({.stop_token_ = stopped.token()});
+                    ADD_FAILURE() << "read was allowed before the initial subscribe write completed";
+                } catch (const std::logic_error&) {
+                } catch (const ruvia::redis_error& error) {
+                    ADD_FAILURE() << "expected an early-read logic error, got " << error.what();
+                }
+            };
+            co_await expect_early_read_rejected();
+
+            // The peer isn't reading the socket yet. Saturate the send buffer
+            // so the write is suspended when spawn() returns on this worker.
+            const std::string name(8 * 1024 * 1024, 'x');
+            bool written = false;
+            ruvia::task_scope writer(connected.worker());
+            writer.spawn([](ruvia::task<void> write, bool& finished) -> ruvia::task<void> {
+                co_await std::move(write);
+                finished = true;
+            }(pattern ? subscription.psubscribe(name) : subscription.subscribe(name), written));
+            EXPECT_FALSE(written);
+            co_await expect_early_read_rejected();
+            peer.release_reads_after_unsubscribe();
+            co_await writer.join();
+
+            co_await expect_subscription_confirmation(subscription, pattern ? pattern_unsubscribed : unsubscribed, std::nullopt, 0);
+            co_await expect_subscription_confirmation(subscription, pattern ? pattern_subscribed : subscribed, name, 1);
+        });
     }
 }
 
@@ -4533,6 +4612,64 @@ TEST(Ruvia, redis_resp3_double_overflow_to_float_rejected) {
             ADD_FAILURE() << "expected out_of_range for direct -1e40 as optional<float>";
         } catch (const ruvia::conversion_error& error) {
             EXPECT_EQ(error.code(), ruvia::conversion_error::code_type::out_of_range);
+        }
+    });
+}
+
+TEST(Ruvia, redis_direct_floating_text_reports_conversion_errors_not_protocol_errors) {
+    using ruvia::conversion_error;
+    using enum conversion_error::code_type;
+
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto worker = ruvia::event_loop_attachment(io);
+    redis_client_test::scripted_redis_peer peer({
+        "%0\r\n",
+        "+abc\r\n",
+        "$4\r\n1e40\r\n",
+        "=10\r\ntxt:1e-100\r\n",
+        "$5\r\n1e40x\r\n",
+        "*5\r\n$3\r\ninf\r\n+-inf\r\n=7\r\ntxt:nan\r\n+2.5\r\n,inf\r\n",
+        ",not-a-double\r\n",
+    });
+    ruvia::redis_client client(worker.loop(), {
+                                                  .host_ = "127.0.0.1",
+                                                  .port_ = peer.port(),
+                                                  .tls_ = {.mode_ = ruvia::client_tls_mode::disabled},
+                                                  .pool_size_per_worker_ = 1,
+                                                  .protocol_version_ = ruvia::redis_protocol_version::resp3,
+                                              });
+    ruvia::test::drive_backend_client(worker, client, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.executor();
+        const auto expect_conversion = [](ruvia::task<float> reply, conversion_error::code_type expected) -> ruvia::task<void> {
+            try {
+                (void)co_await std::move(reply);
+                ADD_FAILURE() << "expected a floating-point conversion error";
+            } catch (const conversion_error& error) {
+                EXPECT_EQ(error.code(), expected);
+            }
+        };
+        co_await expect_conversion(redis.command<float>("GET", "malformed"), invalid_format);
+        co_await expect_conversion(redis.command<float>("GET", "overflow"), out_of_range);
+        co_await expect_conversion(redis.command<float>("GET", "underflow"), out_of_range);
+        co_await expect_conversion(redis.command<float>("GET", "trailing"), invalid_format);
+
+        const auto values = co_await redis.command<std::vector<double>>("LRANGE", "values", "0", "-1");
+        if (values.size() == 5) {
+            const double infinity = std::numeric_limits<double>::infinity();
+            EXPECT_EQ(values[0], infinity);
+            EXPECT_EQ(values[1], -infinity);
+            EXPECT_TRUE(std::isnan(values[2]));
+            EXPECT_EQ(values[3], 2.5);
+            EXPECT_EQ(values[4], infinity);
+        } else {
+            ADD_FAILURE() << "expected five decoded doubles";
+        }
+
+        try {
+            (void)co_await redis.command<double>("GET", "malformed-wire");
+            ADD_FAILURE() << "expected a RESP protocol error";
+        } catch (const ruvia::redis_error& error) {
+            EXPECT_EQ(error.code(), ruvia::backend_error_code::protocol_error);
         }
     });
 }

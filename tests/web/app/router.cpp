@@ -777,6 +777,8 @@ TEST(Ruvia, public_router_buffered_body_reads_honour_their_operation) {
         unsigned rejected = 0;
         unsigned prestopped = 0;
         unsigned interruptions = 0;
+        std::size_t terminated_dispatches = 0;
+        unsigned unexpected_route_calls = 0;
         const auto code_of = [](auto operation) -> ruvia::task<std::error_code> {
             try {
                 (void)co_await std::move(operation);
@@ -820,9 +822,20 @@ TEST(Ruvia, public_router_buffered_body_reads_honour_their_operation) {
             phase = 2;
             co_return context.text(co_await context.read_body_text());
         });
+        routes.stream("POST", "/reset-before-route", [&](ruvia::context&) -> ruvia::task<void> {
+            ++unexpected_route_calls;
+            co_return;
+        });
         routes.freeze();
-        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
-            return routes.dispatch(stream);
+        ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            auto pending = routes.dispatch(stream);
+            if (stream.request().path() == "/reset-before-route") {
+                stream.reset_stream();  // HTTP/1 aborts the connection; H2/H3 reset only the request.
+                EXPECT_THROW(co_await std::move(pending), std::logic_error);
+                ++terminated_dispatches;
+                co_return;
+            }
+            co_await std::move(pending);
         }});
         server.listen({.address_ = "127.0.0.1", .http_ = plain.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         ruvia::listen_config tls{.address_ = "127.0.0.1", .https_ = secure.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .dispatch_ = ruvia::listener_dispatch::request_stream};
@@ -879,6 +892,7 @@ TEST(Ruvia, public_router_buffered_body_reads_honour_their_operation) {
                             }
                         }
                     }
+                    EXPECT_FALSE((co_await client.ref().post("/reset-before-route").send()).has_value()) << entry.label_;
                 } catch (...) {
                     exchange_failure = std::current_exception();
                 }
@@ -896,6 +910,8 @@ TEST(Ruvia, public_router_buffered_body_reads_honour_their_operation) {
         EXPECT_EQ(rejected, 3 * targets.size());
         EXPECT_EQ(prestopped, targets.size());
         EXPECT_EQ(interruptions, 2 * targets.size());
+        EXPECT_EQ(terminated_dispatches, targets.size());
+        EXPECT_EQ(unexpected_route_calls, 0);
     };
     auto root = attachment.loop().submit(run()).take_value();
     attachment.run();

@@ -30,7 +30,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/checked_integer.h"
 #include "ruvia/client_transport_config.h"
-#include "ruvia/decimal_text.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/function_ref.h"
@@ -1096,7 +1095,7 @@ concept redis_direct_unpackable =
     (is_redis_optional_v<t_type> && redis_direct_result_inner<unwrap_redis_optional_t<t_type>>);
 
 template <typename t_type>
-[[nodiscard]] t_type decode_direct_floating(std::string_view raw, std::string_view context_value) {
+[[nodiscard]] tl::expected<t_type, text_scalar_parse_error> parse_direct_floating(std::string_view raw) {
     if (raw == "inf" || raw == "+inf") {
         return std::numeric_limits<t_type>::infinity();
     }
@@ -1106,11 +1105,7 @@ template <typename t_type>
     if (raw == "nan") {
         return std::numeric_limits<t_type>::quiet_NaN();
     }
-    const auto parsed = parse_finite_float<t_type>(raw);
-    if (!parsed) {
-        throw redis_error(backend_error_code::protocol_error, context_value);
-    }
-    return *parsed;
+    return parse_text_scalar<t_type>(raw);
 }
 
 [[nodiscard]] inline bool is_direct_string_kind(redis_wire_token_kind kind) noexcept {
@@ -1164,7 +1159,11 @@ template <typename element_type>
     using scalar_type = unwrap_redis_optional_t<element_type>;
     if constexpr (std::is_floating_point_v<scalar_type>) {
         if (!raw.empty() && !std::isfinite(value)) {
-            return element_type(decode_direct_floating<scalar_type>(raw, "invalid redis floating-point reply"));
+            const auto parsed = parse_direct_floating<scalar_type>(raw);
+            if (!parsed) {
+                throw redis_error(backend_error_code::protocol_error, "invalid redis floating-point reply");
+            }
+            return element_type(*parsed);
         }
         if constexpr (std::is_same_v<scalar_type, float>) {
             if (std::isfinite(value) && (value < static_cast<double>(std::numeric_limits<float>::lowest()) || value > static_cast<double>((std::numeric_limits<float>::max)()))) {
@@ -1190,7 +1189,11 @@ template <typename element_type>
         throw redis_error(backend_error_code::protocol_error, "redis reply is not a string");
     } else if constexpr (std::is_floating_point_v<scalar_type>) {
         if (is_direct_string_kind(kind) || kind == redis_wire_token_kind::big_number) {
-            return element_type(decode_direct_floating<scalar_type>(text, "invalid redis floating-point reply"));
+            const auto parsed = parse_direct_floating<scalar_type>(text);
+            if (!parsed) {
+                throw make_text_scalar_conversion_error<scalar_type>(parsed.error());
+            }
+            return element_type(*parsed);
         }
         throw redis_error(backend_error_code::protocol_error, "redis reply is not numeric");
     } else {
@@ -2504,7 +2507,7 @@ private:
 
 // One dedicated Pub/Sub connection, created by redis_executor::subscription().
 // Channels and patterns are multiplexed on it; ordinary commands stay on the
-// handle's pools. The connection is opened by the first subscribe() and lives
+// handle's pools. The connection is opened by the first control command and lives
 // until abort(), the handle's stop token, worker shutdown, a failed operation
 // or destruction. There is no reconnect: Pub/Sub delivers at most once, and a
 // closed subscription has lost whatever was published meanwhile, so the
@@ -2586,7 +2589,8 @@ public:
     // a denied channel) throws redis_error(command_failed) and leaves the
     // connection open; a malformed push closes it with protocol_error; an
     // unanswered idle probe closes it with timeout.
-    // Requires a completed subscribe() first: std::logic_error otherwise.
+    // Requires a completed subscribe() or psubscribe() write first:
+    // std::logic_error otherwise. The confirmation itself arrives through read().
     // `operation` bounds this read only: its timeout may only tighten the
     // subscription's, and its token cancels the read while the subscription's
     // own token still ends the stream with std::nullopt. A non-positive
@@ -2607,7 +2611,7 @@ private:
     redis_subscription(detail::redis_subscription_set& subscriptions, ::ruvia::operation_scope& scope, const operation_options& options, const stop_token& request_stop);
 
     void expire_capability() noexcept;
-    task<void> send(std::string_view command, std::span<const std::string_view> names, bool require_names);
+    task<void> send(std::string_view command, std::span<const std::string_view> names, bool subscribes);
 
     // The user/request cancellation link the connection observes; declared
     // first so it outlives the connection's registration on its token.

@@ -602,7 +602,7 @@ struct context_access final {
         return *active;
     }
 
-    [[nodiscard]] static task<http_response> make_error_response(context& context_value, http_error_view info, response_options extra = {});
+    [[nodiscard]] static task<http_response> make_error_response(context& context_value, http_error_view info);
     [[nodiscard]] static task<void> respond_error(context& context_value, http_error_view info, response_options extra = {});
     [[nodiscard]] static task<bool> respond_error_outcome(context& context_value, http_error_view info);
 
