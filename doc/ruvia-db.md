@@ -223,7 +223,7 @@ int main() {
 - **严禁等外部远程 I/O 或同别名重入**：持有 `db_transaction` 独占槽位期间，严禁在事务内 `co_await` 外部远程网络 I/O（HTTP、Redis、外部 RPC）或重入同一数据库别名的外层池化 `db_executor`（同 Worker 池满时重入外层 `db_executor` 将造成确定性自死锁）。
 - **事务全路径禁缓存与流**：事务内调用任何带查询缓存的入口（`tx.query(q)`、`tx.query_and_count(q, count)`、`tx.pipeline().query(q)`、绑定事务的 `db_repository` 传入 `db_find_options::cache_`、绑定事务的 `db_query_builder` / `pg_query_builder` 调用 `.cache(...)`）或流式读取，一律显式抛 `std::logic_error`。
 - **先释放槽位再远程失效缓存**：普通池化写、池化 `db_pipeline::flush()`、`tx.commit()`、MariaDB 事务内发生隐式 DDL 提交后的失败/回滚/析构，以及 `tx.commit()` 因非 `command_failed` 异常导致提交结果未知（`commit_outcome_ambiguous`）时，一律**先释放或关闭数据库池槽位**，再以独立 `5s` 超时预算（忽略调用方取消令牌）远程递增缓存表代际。
-- **独立客户端关闭**：`db_client::shutdown()` 停止普通缓存操作，等待数据库池收回连接，再等待后台回滚交付的隐式提交缓存失效完成。缓存存储仍须可用。
+- **停机顺序**：先停止普通缓存操作，再收回数据库池连接并汇合已交付的隐式提交缓存失效。宿主正常停机时，托管 Redis 保持可用至借用它的 SQL 能力汇合。独立 `db_client` 的外部缓存存储由调用方保活至 `shutdown()` 完成。
 
 #### 2.3.7 集合与切片入参三分规则
 

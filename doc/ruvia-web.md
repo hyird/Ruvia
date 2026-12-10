@@ -593,7 +593,7 @@ else if (!result.ok()) { /* 按状态处理未交付结果 */ }
 
 源码：[../ruvia-web/include/ruvia/worker_capability.h](../ruvia-web/include/ruvia/worker_capability.h)
 
-供可选组件（如 `ruvia::db` 的 SQL/Redis 注册表或第三方 Worker 客户端）零侵入挂载到 `application` 与 `test_app` 的每 Worker 生命周期引擎，按升序 `start_order_` 异步建连，并在停机时逆序关闭、异步 `join` 与销毁。
+供可选组件（如 `ruvia::db` 的 SQL/Redis 注册表或第三方 Worker 客户端）挂载到 `application` 与 `test_app` 的每 Worker 生命周期。能力按升序 `start_order_` 建连，按逆序汇合和销毁。正常停机时立即关闭独立能力；在 `create_` 中被已安装能力成功查找的上游能力，等依赖方汇合后再关闭。`lookup_peer` 只可在 `create_` 内调用，借用的能力可用至依赖方 `join()` 完成。启动失败或中断时立即关闭全部能力，取消仍在进行的建连。
 
 | 符号 / 声明 | 说明 |
 | --- | --- |

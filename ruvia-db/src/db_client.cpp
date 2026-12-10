@@ -190,8 +190,12 @@ detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref&
                 if (redis == nullptr) {
                     throw std::invalid_argument("database query cache requires an existing Redis registry");
                 }
-                const auto store_value = redis->get(definition.query_cache_->redis_alias_, cache_scope_, nullptr);
-                attach_cache(entries_.size() - 1, worker_value, store_value, definition.query_cache_->policy_, definition.config_, definition.alias_);
+                const auto& cache = *definition.query_cache_;
+                entries_.back().pending_cache_.emplace(pending_redis_cache{
+                    .runtime_ = redis->runtime_for(cache.redis_alias_),
+                    .policy_ = cache.policy_,
+                    .prefix_ = db_cache_prefix(cache.policy_.key_prefix_, definition.alias_, definition.config_),
+                });
 #else
                 (void)redis;
                 throw std::invalid_argument("database query cache requires Redis support or a custom cache store");
@@ -261,6 +265,19 @@ void detail::db_registry::add(asio::io_context& io_context, const worker_ref& wo
 task<void> detail::db_registry::connect(operation_options options) {
     const operation_deadline deadline(options.timeout_);
     options.timeout_ = deadline.timeout();
+#ifdef RUVIA_ENABLE_REDIS
+    // Hosts can construct registries before the worker starts. Register the
+    // borrowed Redis executor only once its cache scope is on that worker.
+    for (auto& entry : entries_) {
+        if (entry.pending_cache_) {
+            auto& pending = *entry.pending_cache_;
+            const auto executor = pending.runtime_.executor(cache_scope_, nullptr);
+            entry.cache_ = std::make_unique<db_query_cache_state>(pending.runtime_.worker(),
+                make_redis_query_cache_store(executor), pending.policy_, std::move(pending.prefix_), true);
+            entry.pending_cache_.reset();
+        }
+    }
+#endif
     for (auto& entry : entries_) {
         co_await visit_db_pool(pool_ref(entry.pool_), [&](auto& pool) {
             return pool.connect(options);

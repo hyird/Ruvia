@@ -17,6 +17,7 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
+#include "worker_io_timer.h"
 
 namespace ruvia::detail {
 
@@ -91,7 +92,7 @@ struct happy_eyeballs_race_state final {
         }
         delay_.cancel();
         try {
-            if (delay_.schedule(worker_, deadline, [this, on_cancel](worker_timer_status outcome) noexcept {
+            if (schedule_io_timer(delay_, worker_, deadline, [this, on_cancel](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::cancelled) {
                     on_cancel();
                     return;

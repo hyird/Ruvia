@@ -617,6 +617,7 @@ public:
     // `io_metrics` is the request's counter block, or null outside a request.
     [[nodiscard]] redis_executor get(operation_scope& operation_scope, request_io_metrics* io_metrics) const;
     [[nodiscard]] redis_executor get(std::string_view alias, operation_scope& operation_scope, request_io_metrics* io_metrics) const;
+    [[nodiscard]] redis_client_runtime& runtime_for(std::string_view alias) const;
 
 private:
     using entry_type = std::unique_ptr<redis_client_runtime>;

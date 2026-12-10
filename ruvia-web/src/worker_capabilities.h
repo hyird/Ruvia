@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -36,8 +37,20 @@ namespace ruvia::detail {
 struct connection_failure_sink;
 
 struct worker_capability_slot final {
+    enum class peer_use : std::uint8_t { none,
+        probed,
+        retained };
+
     const void* key_{nullptr};
     erased_capability_registry registry_{};
+    peer_use peer_use_{peer_use::none};
+    bool closed_{false};
+
+    void close() noexcept {
+        if (!std::exchange(closed_, true)) {
+            registry_.close_now();
+        }
+    }
 };
 
 // Destroys registered extensions in reverse registration order on teardown or
@@ -132,10 +145,12 @@ public:
     // Creates the per-worker state, then connects remote capabilities. A
     // failure retires everything this call started before rethrowing.
     [[nodiscard]] task<void> start();
-    // Interrupts capability I/O; idempotent. Retirement completes in stop().
+    [[nodiscard]] bool has_live_peer_dependencies() const noexcept;
+    // Interrupts independent capabilities immediately. A successfully started
+    // provider stays usable until its dependants are joined in stop().
     void close_now() noexcept;
-    // Closes capability I/O, joins in-flight client work, then destroys the
-    // per-worker state. Safe after a failed or skipped start().
+    // Joins in reverse startup order, closing each provider before its own
+    // join. Safe after a failed or skipped start().
     [[nodiscard]] task<void> stop();
 
     [[nodiscard]] context_services make_context_services(const stop_token& stop_token);
@@ -163,6 +178,7 @@ private:
     std::optional<worker_state_registry> worker_states_;
     rate_limiter rate_limiter_;
     context_worker_services worker_services_;
+    bool ready_{false};
     bool stopped_{false};
 };
 

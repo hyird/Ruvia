@@ -2,7 +2,9 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -26,6 +28,7 @@ class redis_executor;
 
 namespace ruvia::detail {
 
+class redis_client_runtime;
 class redis_registry;
 
 class db_registry final {
@@ -62,10 +65,21 @@ public:
 private:
     void add(asio::io_context& io_context, const worker_ref& worker, db_config_storage config);
 
+#ifdef RUVIA_ENABLE_REDIS
+    struct pending_redis_cache final {
+        redis_client_runtime& runtime_;
+        db_cache_config_storage policy_;
+        std::string prefix_;
+    };
+#endif
+
     struct entry_type final {
         explicit entry_type(pool_owner_type pool) noexcept;
         pool_owner_type pool_;
         std::unique_ptr<db_query_cache_state> cache_;
+#ifdef RUVIA_ENABLE_REDIS
+        std::optional<pending_redis_cache> pending_cache_{};
+#endif
     };
 
     void attach_cache(std::size_t index, const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& policy, const db_config_storage& config, std::string_view alias, bool tracks_redis_io_metrics = false);

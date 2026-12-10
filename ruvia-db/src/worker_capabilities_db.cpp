@@ -1,5 +1,6 @@
 #ifdef RUVIA_ENABLE_DATABASE
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <span>
@@ -46,7 +47,10 @@ void* create_db_registry(const event_loop& loop, const void* app_config, worker_
     if (definitions == nullptr || definitions->empty()) {
         return nullptr;
     }
-    void* const redis_raw = lookup_peer != nullptr ? lookup_peer(lookup_context, type_key<redis_registry>()) : nullptr;
+    const bool needs_redis = std::ranges::any_of(*definitions, [](const db_definition& definition) {
+        return definition.query_cache_ && !definition.query_cache_->store_;
+    });
+    void* const redis_raw = needs_redis && lookup_peer != nullptr ? lookup_peer(lookup_context, type_key<redis_registry>()) : nullptr;
     return std::make_unique<db_registry>(asio_context(loop), loop.worker(), std::span<const db_definition>(*definitions), static_cast<redis_registry*>(redis_raw)).release();
 }
 

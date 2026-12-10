@@ -41,8 +41,15 @@ namespace {
 }
 
 [[nodiscard]] void* lookup_extension_slot(void* lookup_context, const void* key) noexcept {
-    const auto* const slots = static_cast<const worker_capability_slot_list*>(lookup_context);
-    return find_slot_by_key(std::span<const worker_capability_slot>(slots->data(), slots->size()), key);
+    auto& slots = *static_cast<worker_capability_slot_list*>(lookup_context);
+    const auto provider = std::ranges::find(slots, key, &worker_capability_slot::key_);
+    if (provider == slots.end()) {
+        return nullptr;
+    }
+    if (provider->peer_use_ == worker_capability_slot::peer_use::none) {
+        provider->peer_use_ = worker_capability_slot::peer_use::probed;
+    }
+    return provider->registry_.raw();
 }
 
 void destroy_http_client_registry(void* instance) noexcept {
@@ -90,6 +97,12 @@ inline constexpr erased_capability_ops http_client_capability_ops{
     });
     for (const auto* def : ordered) {
         void* const instance = def->create_(loop, def->app_config_.get(), &lookup_extension_slot, &slots);
+        // Only an installed dependant can retain a provider during shutdown.
+        for (auto& slot : slots) {
+            if (slot.peer_use_ == worker_capability_slot::peer_use::probed) {
+                slot.peer_use_ = instance == nullptr ? worker_capability_slot::peer_use::none : worker_capability_slot::peer_use::retained;
+            }
+        }
         if (instance != nullptr) {
             slots.push_back(worker_capability_slot{
                 .key_ = def->key_,
@@ -163,22 +176,31 @@ task<void> worker_capabilities::start() {
         }
         std::rethrow_exception(failure);
     }
-    co_return;
+    ready_ = true;
+}
+
+bool worker_capabilities::has_live_peer_dependencies() const noexcept {
+    return ready_ && std::ranges::any_of(extension_slots(), [](const worker_capability_slot& slot) {
+        return slot.peer_use_ == worker_capability_slot::peer_use::retained;
+    });
 }
 
 void worker_capabilities::close_now() noexcept {
     for (auto it = extensions_.rbegin(); it != extensions_.rend(); ++it) {
-        it->registry_.close_now();
+        if (!ready_ || it->peer_use_ != worker_capability_slot::peer_use::retained) {
+            it->close();
+        }
     }
 }
 
 task<void> worker_capabilities::stop() {
-    close_now();
     if (std::exchange(stopped_, true)) {
         co_return;
     }
+    close_now();
     std::exception_ptr failure;
     for (auto it = extensions_.rbegin(); it != extensions_.rend(); ++it) {
+        it->close();
         if (it->registry_.has_join()) {
             try {
                 co_await it->registry_.join();

@@ -141,7 +141,9 @@ private:
 // Type-erased lifecycle operations for an optional worker-local capability
 // registry (such as SQL databases or Redis from ruvia-db, or custom downstream
 // worker services). Capabilities are started in ascending start_order_ and
-// closed/joined/destroyed in reverse order.
+// joined/destroyed in reverse order. On normal shutdown a peer provider is
+// closed only after its dependants have joined; startup interruption closes
+// every capability immediately.
 struct erased_capability_ops final {
     void (*destroy_)(void*) noexcept {nullptr};
     bool (*empty_)(const void*) noexcept {nullptr};
@@ -214,6 +216,8 @@ private:
 };
 
 struct worker_capability_extension final {
+    // Only valid during create_. A successful lookup by an installed
+    // extension borrows an earlier provider through the extension's join.
     using peer_lookup_type = void* (*)(void* lookup_context, const void* key) noexcept;
     using create_type = void* (*)(const event_loop& loop, const void* app_config, peer_lookup_type lookup_peer, void* lookup_context);
 

@@ -242,7 +242,7 @@ sleep_operation sleep_until(const worker_ref& worker_value, std::chrono::steady_
 
 namespace ruvia::detail {
 
-bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline_value, move_only_function<void(worker_timer_status) noexcept> completion) {
+bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline_value, move_only_function<void(worker_timer_status) noexcept> completion, timer_kind kind) {
     if (!is_current()) {
         throw std::logic_error("worker timers must be scheduled on their worker");
     }
@@ -266,8 +266,10 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
         }
         registration.release();
     }
-    // Detachment also stops the timer queue, so one check covers both.
-    if (timers_stopping_.load(std::memory_order_acquire)) {
+    const auto stopped = [this, kind] {
+        return timers_stopping_.load(std::memory_order_acquire) || (regular_timers_stopping_ && kind == timer_kind::regular);
+    };
+    if (stopped()) {
         return false;
     }
 
@@ -288,6 +290,7 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
             generation = ++next_timer_sequence_;
         }
         slot.generation_ = generation;
+        slot.kind_ = kind;
         slot.next_free_ = no_timer_slot;
         ++timer_slots_in_use_;
     }
@@ -306,7 +309,7 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     // unpublished until the move completes so stop_timers() cannot retire it
     // while its callback is still being constructed.
     timer_slots_[slot_index].completion_ = std::move(completion);
-    if (timers_stopping_.load(std::memory_order_acquire)) {
+    if (stopped()) {
         return false;
     }
     const auto heap_index = timers_.size();
@@ -498,6 +501,23 @@ move_only_function<void(worker_timer_status) noexcept> worker_dispatcher::take_t
         return {};
     }
     return release_timer_slot(slot_index);
+}
+
+void worker_dispatcher::stop_admission_timers() noexcept {
+    if (!keep_io_timers_) {
+        stop_timers();
+        return;
+    }
+    regular_timers_stopping_ = true;
+    for (std::size_t index = 0; index < timer_slots_.size(); ++index) {
+        const auto& slot = timer_slots_[index];
+        if (slot.occupied_ && slot.kind_ == timer_kind::regular) {
+            auto completion = release_timer_slot(index);
+            if (completion) {
+                completion(worker_timer_status::cancelled);
+            }
+        }
+    }
 }
 
 void worker_dispatcher::stop_timers(timer_cancel_delivery delivery) noexcept {

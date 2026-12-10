@@ -71,9 +71,12 @@ redis_executor redis_registry::get(operation_scope& operation_scope, request_io_
 }
 
 redis_executor redis_registry::get(std::string_view alias, operation_scope& operation_scope, request_io_metrics* io_metrics) const {
-    const auto match = alias_index_.find(alias);
-    if (match.has_value()) {
-        return runtimes_[*match]->executor(operation_scope, io_metrics);
+    return runtime_for(alias).executor(operation_scope, io_metrics);
+}
+
+redis_client_runtime& redis_registry::runtime_for(std::string_view alias) const {
+    if (const auto match = alias_index_.find(alias)) {
+        return *runtimes_[*match];
     }
     throw redis_error(backend_error_code::not_configured, "redis is not configured");
 }

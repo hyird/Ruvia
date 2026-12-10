@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <semaphore>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -48,6 +50,12 @@
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
+#if defined(RUVIA_ENABLE_MARIADB) && defined(RUVIA_ENABLE_REDIS)
+#include "http_server_fixture.h"
+#include "ruvia/app.h"
+#include "ruvia/failure_report.h"
+#include "ruvia/worker_timer.h"
+#endif
 
 // Removing a query-result cache id must drop every result a repository builder
 // cached under that id, so the next get_first/get_exists/get_count reads the
@@ -2375,14 +2383,12 @@ TEST(Ruvia, db_query_result_cache_mariadb_implicit_commit_survives_rollback) {
     }
 }
 
-// Forward the live session on the client's event loop. No reply to ROLLBACK
-// can reach the client in the same worker turn in which it sends the command.
+// Forward live MariaDB sessions. When driven on the client's event loop, no
+// reply can arrive in the same worker turn in which it sent the command.
 class mariadb_cache_relay final {
 public:
     mariadb_cache_relay(asio::io_context& io, ruvia::port_number backend_port) :
         listener_(io, {asio::ip::address_v4::loopback(), 0}),
-        client_(io),
-        database_(io),
         backend_(asio::ip::address_v4::loopback(), backend_port.value()) {
         asio::co_spawn(io, serve(), [this](std::exception_ptr) {
             close();
@@ -2397,39 +2403,84 @@ public:
         return reply_chunks_;
     }
 
+    void hold_next_reply(bool hold) noexcept {
+        hold_next_reply_.store(hold);
+    }
+
+    [[nodiscard]] bool wait_for_held_reply(std::chrono::seconds timeout) {
+        return held_reply_.try_acquire_for(timeout);
+    }
+
     void close() noexcept {
         std::error_code ignored;
         listener_.close(ignored);
-        client_.close(ignored);
-        database_.close(ignored);
+        for (const auto& session : sessions_) {
+            session->close();
+        }
     }
 
 private:
-    static asio::awaitable<void> forward(asio::ip::tcp::socket& from, asio::ip::tcp::socket& to, std::size_t* reply_chunks = nullptr) {
+    struct session final {
+        explicit session(const asio::any_io_executor& executor) :
+            client_(executor),
+            database_(executor) {}
+
+        void close() noexcept {
+            std::error_code ignored;
+            client_.close(ignored);
+            database_.close(ignored);
+        }
+
+        asio::ip::tcp::socket client_;
+        asio::ip::tcp::socket database_;
+    };
+
+    asio::awaitable<void> forward(asio::ip::tcp::socket& from, asio::ip::tcp::socket& to, bool reply) {
         std::array<char, 4096> buffer;
+        bool holding_replies = false;
         for (;;) {
             const auto received = co_await from.async_read_some(asio::buffer(buffer), asio::use_awaitable);
-            if (reply_chunks != nullptr) {
-                ++*reply_chunks;
+            if (reply) {
+                ++reply_chunks_;
+                if (!holding_replies && hold_next_reply_.exchange(false)) {
+                    holding_replies = true;
+                    held_reply_.release();
+                }
+                if (holding_replies) {
+                    // Keep this connection open without delivering any more
+                    // reply bytes until the host closes it.
+                    continue;
+                }
             }
             co_await asio::async_write(to, asio::buffer(buffer.data(), received), asio::use_awaitable);
         }
     }
 
-    asio::awaitable<void> serve() {
-        co_await listener_.async_accept(client_, asio::use_awaitable);
-        co_await database_.async_connect(backend_, asio::use_awaitable);
-        asio::co_spawn(client_.get_executor(), forward(client_, database_), [this](std::exception_ptr) {
-            close();
+    asio::awaitable<void> proxy(std::shared_ptr<session> connection) {
+        co_await connection->database_.async_connect(backend_, asio::use_awaitable);
+        asio::co_spawn(listener_.get_executor(), forward(connection->client_, connection->database_, false), [connection](std::exception_ptr) {
+            connection->close();
         });
-        co_await forward(database_, client_, &reply_chunks_);
+        co_await forward(connection->database_, connection->client_, true);
+    }
+
+    asio::awaitable<void> serve() {
+        for (;;) {
+            auto connection = std::make_shared<session>(listener_.get_executor());
+            co_await listener_.async_accept(connection->client_, asio::use_awaitable);
+            sessions_.push_back(connection);
+            asio::co_spawn(listener_.get_executor(), proxy(connection), [connection](std::exception_ptr) {
+                connection->close();
+            });
+        }
     }
 
     asio::ip::tcp::acceptor listener_;
-    asio::ip::tcp::socket client_;
-    asio::ip::tcp::socket database_;
+    std::vector<std::shared_ptr<session>> sessions_;
     asio::ip::tcp::endpoint backend_;
     std::size_t reply_chunks_{0};
+    std::atomic<bool> hold_next_reply_{false};
+    std::binary_semaphore held_reply_{0};
 };
 
 enum class mariadb_cache_retirement { background_rollback,
@@ -2576,6 +2627,202 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_shutdown_drains_implicit_commit_i
 TEST(Ruvia, db_query_result_cache_mariadb_live_savepoint_recovery_rejection_invalidates_implicit_commit) {
     exercise_mariadb_implicit_commit_retirement(mariadb_cache_retirement::savepoint_recovery);
 }
+
+#ifdef RUVIA_ENABLE_REDIS
+TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_drains_implicit_commit_to_redis) {
+    using namespace ruvia;
+    using namespace std::chrono_literals;
+    auto sql_config = real_cache_test_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
+    const auto* redis_port_text = std::getenv("RUVIA_REDIS_COMMANDS_PORT");
+    if (!sql_config || !redis_port_text) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT (database/user/password: ruvia) and RUVIA_REDIS_COMMANDS_PORT (no credentials) to isolated instances";
+    }
+    const std::string_view redis_port_string(redis_port_text);
+    std::uint16_t redis_port = 0;
+    const auto [end, error] = std::from_chars(redis_port_string.data(), redis_port_string.data() + redis_port_string.size(), redis_port);
+    ASSERT_EQ(error, std::errc{});
+    ASSERT_EQ(end, redis_port_string.data() + redis_port_string.size());
+    ASSERT_NE(redis_port, 0);
+
+    asio::io_context relay_io;
+    mariadb_cache_relay relay(relay_io, *sql_config->port_);
+    sql_config->port_ = port_number(relay.port());
+    sql_config->statement_policy_ = db_statement_policy::unnamed_one_shot;
+    std::jthread relay_thread([&](std::stop_token stop) {
+        std::stop_callback stop_io(stop, [&] {
+            relay_io.stop();
+        });
+        relay_io.run();
+    });
+    const auto table = test::isolated_name("ruvia_hosted_cache");
+    const auto boundary = table + "_ddl";
+    constexpr std::string_view redis_alias = "hosted-cache";
+    db_query cached;
+    cached.select(db_selection::star()).from(table).cache({.id_ = table});
+    const auto expect_value = [](const db_rows& rows, std::string_view value) {
+        ASSERT_EQ(rows.size(), 1U);
+        EXPECT_EQ(rows.front().at("v").as<std::string_view>(), value);
+    };
+
+    struct restore_failure_sink final {
+        unhandled_failure_sink previous_;
+        ~restore_failure_sink() {
+            set_unhandled_failure_sink(previous_);
+        }
+    } const restore_sink{set_unhandled_failure_sink([](std::string_view context, std::string_view detail) noexcept {
+        if (context == "invalidating cache after dropped transaction implicit commit") {
+            ADD_FAILURE() << context << ": " << detail;
+        }
+    })};
+
+    asio::io_context http_io;
+    test::tcp_port_reservation reservation(http_io);
+    const auto endpoint = reservation.endpoint();
+    auto& host = app();
+    host.workers({.worker_count_ = 1})
+        .set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port(), .dispatch_ = listener_dispatch::connection}})
+        .install(use_db(db_registration_config{.config_ = *sql_config, .query_cache_ = db_query_cache_registration{.redis_alias_ = std::string(redis_alias), .policy_ = {.duration_ = 10min, .key_prefix_ = table}}}))
+        .install(use_redis(redis_registration_config{.alias_ = redis_alias, .config_ = {.port_ = redis_port, .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1}}));
+
+    auto run_job = [&](auto job, bool retiring_transaction) {
+        std::binary_semaphore prepared(0);
+        std::binary_semaphore serving(0);
+        host.on_start(nullptr).on_start([&] {
+            prepared.release();
+        }).callbacks({.connection_ = [&](server_connection&) -> task<void> {
+            serving.release();
+            co_return;
+        }});
+        test::app_run running(host);
+        if (!prepared.try_acquire_for(5s)) {
+            if (const auto failure = running.failure()) {
+                std::rethrow_exception(failure);
+            }
+            throw std::runtime_error("host did not prepare its listener and backend capabilities");
+        }
+        {
+            // Admission, not just completion of the startup hook, must have
+            // begun before exercising the serving host's shutdown path.
+            asio::ip::tcp::socket connection(http_io);
+            connection.connect(endpoint);
+            if (!serving.try_acquire_for(5s)) {
+                throw std::runtime_error("host did not admit its loopback connection");
+            }
+        }
+        auto submitted = host.worker_for(std::uint64_t{0}).submit(std::move(job));
+        if (!submitted.accepted() || !submitted.value().wait_for(10s)) {
+            throw std::runtime_error("host did not complete its cache test job");
+        }
+        std::move(submitted).take_value().take_value();
+        if (retiring_transaction && !relay.wait_for_held_reply(5s)) {
+            throw std::runtime_error("MariaDB did not answer the background rollback");
+        }
+        if (retiring_transaction) {
+            std::binary_semaphore sleeping(0);
+            stop_source cancel_sleep;
+            auto sleeper = host.worker_for(std::uint64_t{0}).submit([&](web_worker_context& worker) -> task<void> {
+                sleeping.release();
+                const auto status = co_await sleep_for(worker.worker(), 30s, cancel_sleep.token());
+                EXPECT_EQ(status, sleep_status::worker_stopping);
+            });
+            if (!sleeper.accepted() || !sleeping.try_acquire_for(5s)) {
+                cancel_sleep.request_stop();
+                host.request_stop();
+                running.join();
+                throw std::runtime_error("host did not start the ordinary timer");
+            }
+            host.request_stop();
+            if (!sleeper.value().wait_for(5s)) {
+                cancel_sleep.request_stop();
+                running.join();
+                throw std::runtime_error("host did not cancel the ordinary timer during shutdown");
+            }
+            std::move(sleeper).take_value().take_value();
+        } else {
+            host.request_stop();
+        }
+        running.join();
+    };
+
+    std::exception_ptr write_failure;
+    try {
+        run_job([&](web_worker_context& worker) -> task<void> {
+            const auto sql = db(worker).with_options({.timeout_ = 5s});
+            (void)co_await sql.execute("CREATE TABLE " + table + " (v VARCHAR(32)) ENGINE=InnoDB");
+            (void)co_await sql.execute("INSERT INTO " + table + " VALUES ('old')");
+            expect_value(co_await sql.query(cached), "old");
+            // This predicate cannot return 'old' from SQL: the identical
+            // explicit cache id proves the initial read warmed Redis.
+            db_query probe;
+            probe.select(db_selection::star()).from(table).where(db_expr::column("v") == "missing").cache({.id_ = table});
+            expect_value(co_await sql.query(probe), "old");
+
+            struct abandon_transaction {};
+            stop_source stop;
+            try {
+                co_await sql.with_options({.timeout_ = 5s, .stop_token_ = stop.token()}).in_transaction([&](db_transaction& tx) -> task<void> {
+                    (void)co_await tx.execute("UPDATE " + table + " SET v = 'committed'");
+                    (void)co_await tx.execute("CREATE TABLE " + boundary + " (id INT) ENGINE=InnoDB");
+                    (void)co_await tx.execute("START TRANSACTION");
+                    (void)co_await tx.execute("UPDATE " + table + " SET v = 'rolled back'");
+                    // The update's reply was consumed. Withhold only the
+                    // following rollback reply, forcing cleanup into shutdown.
+                    relay.hold_next_reply(true);
+                    stop.request_stop();
+                    throw abandon_transaction{};
+                });
+                ADD_FAILURE() << "the transaction did not propagate its callback failure";
+            } catch (const abandon_transaction&) {
+            }
+        }, true);
+    } catch (...) {
+        write_failure = std::current_exception();
+    }
+    relay.hold_next_reply(false);
+
+    std::exception_ptr restart_failure;
+    try {
+        run_job([&](web_worker_context& worker) -> task<void> {
+            const auto sql = db(worker).with_options({.timeout_ = 5s});
+            std::exception_ptr read_failure;
+            if (!write_failure) {
+                try {
+                    expect_value(co_await sql.query("SELECT v FROM " + table), "committed");
+                    expect_value(co_await sql.query(cached), "committed");
+                } catch (...) {
+                    read_failure = std::current_exception();
+                }
+            }
+            (void)co_await sql.execute("DROP TABLE IF EXISTS " + boundary + ", " + table);
+            co_await sql.query_result_cache().remove(table);
+            const auto store = redis(worker, redis_alias).with_options({.timeout_ = 5s});
+            for (const auto* name : {&table, &boundary}) {
+                const auto match = "ruvia:qc:*:gen:" + *name;
+                std::optional<redis_scan_cursor> cursor;
+                do {
+                    const auto page = co_await store.scan({.cursor_ = cursor, .match_ = match, .count_ = 128});
+                    cursor = page.next_cursor();
+                    for (const auto& key : page.entries()) {
+                        (void)co_await store.del(key);
+                    }
+                } while (cursor);
+            }
+            if (read_failure) {
+                std::rethrow_exception(read_failure);
+            }
+        }, false);
+    } catch (...) {
+        restart_failure = std::current_exception();
+    }
+    host.on_start(nullptr).callbacks({}).listen(nullptr).install(use_db(nullptr)).install(use_redis(nullptr));
+    if (write_failure) {
+        std::rethrow_exception(write_failure);
+    }
+    if (restart_failure) {
+        std::rethrow_exception(restart_failure);
+    }
+}
+#endif
 #endif
 
 TEST(Ruvia, db_query_result_cache_sql_lexer_and_write_table_invalidation_coverage) {

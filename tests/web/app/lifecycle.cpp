@@ -29,6 +29,12 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/websocket.h"
+#ifdef RUVIA_ENABLE_DATABASE
+#include "ruvia/db_executor.h"
+#endif
+#ifdef RUVIA_ENABLE_REDIS
+#include "ruvia/redis_executor.h"
+#endif
 namespace lifecycle_test {
 
 using namespace std::chrono_literals;
@@ -562,7 +568,6 @@ TEST(Ruvia, app_connection_timeouts_honor_coarse_scan_clock) {
 }
 
 #ifdef RUVIA_ENABLE_REDIS
-#include "ruvia/redis_executor.h"
 
 // A stop while a worker capability is still connecting cancels startup: run()
 // returns normally, and no worker handle was published before readiness.
@@ -577,6 +582,18 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     app.workers({.worker_count_ = 1});
     app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
     app.install(ruvia::use_redis({.port_ = silent_redis.local_endpoint().port(), .password_ = "secret", .pool_size_per_worker_ = 1, .connect_timeout_ = std::nullopt}));
+#ifdef RUVIA_ENABLE_DATABASE
+#ifdef RUVIA_ENABLE_MARIADB
+    constexpr auto driver = ruvia::db_driver::mariadb;
+#else
+    constexpr auto driver = ruvia::db_driver::postgresql;
+#endif
+    // Even a provider retained by SQL must be cancelled during startup.
+    app.install(ruvia::use_db(ruvia::db_registration_config{
+        .config_ = {.driver_ = driver},
+        .query_cache_ = ruvia::db_query_cache_registration{},
+    }));
+#endif
 
     std::optional<app_run> run(std::in_place, app);
     silent_redis.non_blocking(true);
@@ -598,6 +615,9 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     run->join();
     EXPECT_TRUE(run->failure() == nullptr);
     run.reset();
+#ifdef RUVIA_ENABLE_DATABASE
+    app.install(ruvia::use_db(nullptr));
+#endif
     app.install(ruvia::use_redis(nullptr));
 }
 #endif

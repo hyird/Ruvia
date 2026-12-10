@@ -898,7 +898,7 @@ void worker_stop_chain::apply_stop() noexcept {
         } else {
             finalize();
         }
-        dispatcher_.stop_timers();
+        dispatcher_.stop_admission_timers();
     }
     // Declared before the hook so the work guard is released after it.
     std::optional<work_guard_type> work;
@@ -911,6 +911,7 @@ void worker_stop_chain::apply_stop() noexcept {
         }
         release_work_locked(lock, work);
     }
+    dispatcher_.stop_timers();
     // Only this finalizer owns the hook after work_released_ is published.
     // Its target's move/destructor may reenter finalize(), so move it unlocked.
     finalize_hook = std::move(hooks_.finalize_);

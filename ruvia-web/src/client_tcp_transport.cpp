@@ -44,6 +44,7 @@
 #include "ruvia/worker_timer.h"
 #include "tls.h"
 #include "transport_stream_end.h"
+#include "worker_io_timer.h"
 
 namespace ruvia {
 
@@ -432,7 +433,7 @@ bool client_tcp_transport::arm(lane_deadline& lane, const operation_deadline& ti
     }
     const auto deadline_value = *timeout.deadline();
     lane.deadline_.arm(deadline_value);
-    const bool scheduled = lane.timer_.schedule(worker_, deadline_value, [this, &lane](worker_timer_status outcome) noexcept {
+    const bool scheduled = detail::schedule_io_timer(lane.timer_, worker_, deadline_value, [this, &lane](worker_timer_status outcome) noexcept {
         if (outcome == worker_timer_status::expired && lane.deadline_.expire(std::chrono::steady_clock::now())) {
             abort(client_abort_reason::timeout);
         } else if (outcome == worker_timer_status::cancelled && lane.deadline_.kind() != nullptr) {

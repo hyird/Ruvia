@@ -28,6 +28,7 @@
 #include "server_listener.h"
 #include "server_options.h"
 #include "worker_capabilities.h"
+#include "worker_io_timer.h"
 
 namespace ruvia {
 
@@ -292,7 +293,7 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
     ) :
     runtime_({.queue_capacity_ = validated_options.worker_queue_capacity_, .io_policy_ = ruvia::worker_io_policy::single_owner, .blocking_pool_ = pool}),
     io_context_(asio_context(runtime_)),
-    finalize_signal_(runtime_.worker()),
+    stop_signal_(runtime_.worker()),
     routes_(routes_value),
     inbound_budget_(validated_options.server_.max_inbound_buffer_bytes_per_worker_),
     background_tasks_(runtime_.worker()),
@@ -354,10 +355,6 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
             [this]() noexcept {
         stop_admission_on_context();
     },
-        .finalize_ =
-            [this]() noexcept {
-        finalize_on_context();
-    },
         .failure_ =
             [this](std::exception_ptr failure) noexcept {
         stop_source_.request_stop();
@@ -404,12 +401,11 @@ void web_worker_runtime::stop_service_on_context() noexcept {
 
 void web_worker_runtime::stop_admission_on_context() noexcept {
     stop_service_on_context();
-    runtime_.finalize();
-}
-
-void web_worker_runtime::finalize_on_context() noexcept {
     capabilities_.close_now();
-    finalize_signal_.notify();
+    stop_signal_.notify();
+    if (!capabilities_.has_live_peer_dependencies()) {
+        runtime_.finalize();
+    }
 }
 
 task<void> web_worker_runtime::run_worker() {
@@ -419,6 +415,9 @@ task<void> web_worker_runtime::run_worker() {
         if (!stop_token_.stop_requested()) {
             connections_.prepare();
             co_await capabilities_.start();
+            if (capabilities_.has_live_peer_dependencies()) {
+                keep_io_timers_until_finalize(runtime_.worker());
+            }
             // Ignored once stopping: core has already aborted the barrier.
             runtime_.mark_ready();
         }
@@ -429,9 +428,8 @@ task<void> web_worker_runtime::run_worker() {
             (void)runtime_.fail(std::current_exception());
         }
     }
-    // Retain worker-local state until finalization joins sessions and pending
-    // listener operations on this same owner.
-    co_await finalize_signal_.wait();
+    // Keep worker-local state until sessions and capabilities have joined.
+    co_await stop_signal_.wait();
     try {
         co_await background_tasks_.join();
     } catch (...) {
@@ -442,6 +440,7 @@ task<void> web_worker_runtime::run_worker() {
     } catch (...) {
         (void)runtime_.fail(std::current_exception());
     }
+    runtime_.finalize();
 }
 
 }  // namespace ruvia::detail

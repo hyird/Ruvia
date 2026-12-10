@@ -45,11 +45,14 @@ struct timer_entry final {
     std::size_t slot_{no_timer_slot};
 };
 
-// A registration slot, reused through a free list; `generation` invalidates every
-// external handle that referred to a previous occupant. Slots never move or die
-// before the dispatcher, so a bound registration may read `active_generation_`
-// from any thread: it holds the occupant's generation while the timer is
-// pending and 0 otherwise, and is released before any completion runs.
+enum class timer_kind : std::uint8_t {
+    regular,
+    io,
+};
+
+// The generation invalidates every previous binding of a reused slot.
+// A bound registration may read active_generation_ from any thread. It is the
+// occupant's generation while the timer is pending and zero otherwise.
 struct timer_slot final {
     std::uint64_t generation_{0};
     std::atomic<std::uint64_t> active_generation_{0};
@@ -57,6 +60,7 @@ struct timer_slot final {
     std::size_t heap_index_{no_timer_slot};
     bool occupied_{false};
     bool cancel_requested_{false};
+    timer_kind kind_{timer_kind::regular};
     move_only_function<void(worker_timer_status) noexcept> completion_;
 };
 
@@ -219,7 +223,11 @@ public:
     // Runs `callback` once the worker is idle, inline if it already is; false,
     // without running it, once the execution context is detached.
     [[nodiscard]] bool when_idle(move_only_function<void()> callback);
-    [[nodiscard]] bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion);
+    [[nodiscard]] bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion, timer_kind kind);
+    void keep_io_timers_until_finalize() noexcept {
+        keep_io_timers_ = true;
+    }
+    void stop_admission_timers() noexcept;
     enum class timer_cancel_delivery : std::uint8_t {
         notify_cancelled,
         discard,
@@ -411,6 +419,8 @@ private:
     bool dispatching_timers_{false};
     std::chrono::steady_clock::time_point timer_round_deadline_{};
     std::uint64_t timer_round_sequence_limit_{0};
+    bool keep_io_timers_{false};
+    bool regular_timers_stopping_{false};
     std::atomic_bool timers_stopping_{false};
 };
 #ifdef _MSC_VER

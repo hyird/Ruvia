@@ -191,11 +191,10 @@ private:
     void serve_on_context();
     void stop_service_on_context() noexcept;
     void stop_admission_on_context() noexcept;
-    void finalize_on_context() noexcept;
     task<void> run_worker();
     ruvia::worker_runtime runtime_;
     asio::io_context& io_context_;
-    worker_signal finalize_signal_;
+    worker_signal stop_signal_;
     stop_source stop_source_;
     stop_token stop_token_{stop_source_.token()};
     const route_table& routes_;

@@ -32,6 +32,8 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/stop_token.h"
+#include "worker_io_timer.h"
+
 namespace ruvia::detail {
 namespace {
 
@@ -184,7 +186,7 @@ struct redis_pool::shared_member final {
                 pool_.settle_shared_member(*this, shared_event::command_timed_out);
                 return;
             }
-            (void)timer_.schedule(pool_.slots_.worker(), *deadline_point, [this](worker_timer_status status) noexcept {
+            (void)schedule_io_timer(timer_, pool_.slots_.worker(), *deadline_point, [this](worker_timer_status status) noexcept {
                 if (status == worker_timer_status::expired && phase_ == shared_phase::in_flight && event_ == shared_event::none) {
                     pool_.abandon_shared_member(*this, client_abort_reason::timeout);
                     pool_.settle_shared_member(*this, shared_event::command_timed_out);
@@ -650,7 +652,7 @@ void redis_pool::park_shared_member(shared_member& member, const operation_deadl
         if (*deadline_point <= std::chrono::steady_clock::now()) {
             slot_policy::throw_acquire_failure(*this, wait_status::timed_out);
         }
-        (void)member.timer_.schedule(slots_.worker(), *deadline_point, [this, &member](worker_timer_status status) noexcept {
+        (void)schedule_io_timer(member.timer_, slots_.worker(), *deadline_point, [this, &member](worker_timer_status status) noexcept {
             if (status == worker_timer_status::expired && member.phase_ == shared_phase::parked) {
                 unpark_shared_member(member);
                 member.phase_ = shared_phase::settled;
