@@ -407,7 +407,7 @@ public:
         response.tunnel_->output_.space_.notify();
         response.body_signal_.notify();
     }
-    static void fail_closed_stream(stream& item, std::optional<http3_error_code> error) noexcept {
+    static void fail_closed_stream(stream& item, http3_error_code error) noexcept {
         item.error_ = error == http3_error_code::message_error ? make_error_code(http_client_errc::protocol_error) : make_error_code(http_client_errc::io_error);
         if (auto* output = item.response_.output()) {
             output->stop();
@@ -697,8 +697,8 @@ public:
     void consume_stream_event(stream& item, const http_stream_closed_event& value) {
         auto& response = item.response_;
         const auto code = value.try_http3_error().value_or(http3_error_code::no_error);
-        const std::optional<http3_error_code> error = code == http3_error_code::no_error ? std::nullopt : std::optional<http3_error_code>(code);
-        if (!error && item.request_end_submitted_) {
+        const bool failed = code != http3_error_code::no_error;
+        if (!failed && item.request_end_submitted_) {
             // An H3_NO_ERROR close after request FIN confirms the stream's
             // wire retirement while the upload driver may still be queued.
             item.request_end_flushed_ = true;
@@ -706,13 +706,13 @@ public:
                 item.done_ = true;
             }
         }
-        if (error && item.request_end_submitted_ && !item.request_end_flushed_) {
-            fail_closed_stream(item, error);
-        } else if (item.websocket_ && response.tunnel_ && response.tunnel_->accepted_ && response.tunnel_->receive_ended_ && !error) {
+        if (failed && item.request_end_submitted_ && !item.request_end_flushed_) {
+            fail_closed_stream(item, code);
+        } else if (item.websocket_ && response.tunnel_ && response.tunnel_->accepted_ && response.tunnel_->receive_ended_ && !failed) {
             complete_websocket_tunnel(item);
         } else if (!item.done_ && !item.retry_) {
-            fail_closed_stream(item, error);
-        } else if (auto* output = response.output(); output && item.done_ && (!item.request_end_flushed_ || error)) {
+            fail_closed_stream(item, code);
+        } else if (auto* output = response.output(); output && item.done_ && (!item.request_end_flushed_ || failed)) {
             output->stop();
         }
     }
