@@ -33,17 +33,15 @@ concept outbound_take_string_source =
     });
 
 template <outbound_take_string_source source_type>
-[[nodiscard]] std::string take_outbound_text(source_type&& value) noexcept(
-    outbound_takes_text<source_type> ? requires {
-        { std::move(value).take_text() } noexcept;
-    } : requires {
-        { std::move(value).take_string() } noexcept;
-    }) {
-    if constexpr (outbound_takes_text<source_type>) {
-        return std::move(value).take_text();
-    } else {
-        return std::move(value).take_string();
-    }
+    requires outbound_takes_text<source_type>
+[[nodiscard]] std::string take_outbound_text(source_type&& value) noexcept(noexcept(std::move(value).take_text())) {
+    return std::move(value).take_text();
+}
+
+template <outbound_take_string_source source_type>
+    requires(!outbound_takes_text<source_type>)
+[[nodiscard]] std::string take_outbound_text(source_type&& value) noexcept(noexcept(std::move(value).take_string())) {
+    return std::move(value).take_string();
 }
 
 template <typename source_type>
