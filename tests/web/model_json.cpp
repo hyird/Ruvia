@@ -522,6 +522,18 @@ TEST(Ruvia, models_convert_directly_to_owned_dynamic_tokens_and_back_with_schema
     EXPECT_EQ(structure.error().issues()[0].field(), "primary.id");
 }
 
+TEST(Ruvia, dynamic_json_indexes_the_active_tagged_model_alternative) {
+    using tagged = ruvia::tagged_variant<"type", ruvia::tagged_case<"empty", codec_empty>, ruvia::tagged_case<"leaf", codec_leaf>>;
+    codec_leaf leaf;
+    leaf.set<"id">(std::uint64_t{42});
+    const auto token = static_cast<ruvia::json_object>(tagged(std::move(leaf)));
+
+    const auto tag = token.get<ruvia::string>("type").take_value();
+    ASSERT_TRUE(tag.has_value());
+    EXPECT_EQ(tag->view(), "leaf");
+    EXPECT_EQ(token.get<std::uint64_t>("wire\"id").take_value(), std::uint64_t{42});
+}
+
 TEST(Ruvia, model_json_codec_validates_on_parse_and_serializes_without_running_validation_rules) {
     predicate_evaluations = 0;
     const auto rejected = ruvia::parse_json<codec_rules>(R"({"value":"invalid"})");

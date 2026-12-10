@@ -117,10 +117,6 @@ inline constexpr bool is_model_field = model_field_value<std::remove_cvref_t<t_t
 template <typename t_type>
 inline constexpr bool is_model_json_value = is_model_field<t_type>;
 
-// Internal wire serialization customization point for declarative schema types (in model_json.h).
-template <typename t_type>
-struct json_wire_codec;
-
 template <typename t_type>
 inline constexpr bool is_schema_json_leaf = is_model<t_type> || is_ruvia_enum<t_type> || is_tagged_variant<t_type>;
 
@@ -145,10 +141,6 @@ struct json_schema_field_codec;
 template <typename t_type>
 struct json_schema_validation_codec;
 
-template <typename model_type>
-inline constexpr bool is_json_object_model = (is_model<model_type> || is_tagged_variant<model_type>) &&
-    requires(class json_wire_sink& sink_value, const model_type& v) { json_wire_codec<model_type>::append_wire(sink_value, v); };
-
 }  // namespace detail
 
 template <typename t_type>
@@ -158,7 +150,7 @@ template <typename t_type>
 concept model_field_type = detail::is_model_field<t_type>;
 
 template <typename t_type>
-concept json_object_model = detail::is_json_object_model<t_type>;
+concept json_object_model = ruvia_tagged_variant<t_type> || ruvia_model<t_type>;
 
 namespace detail {
 
@@ -747,7 +739,7 @@ protected:
     template <json_object_model model_type>
     explicit json_token_base(const model_type& value) {
         detail::json_wire_sink sink;
-        detail::json_wire_codec<model_type>::append_wire(sink, value);
+        detail::append_json_value(sink, value);
         doc_ = detail::build_serialized_json_document(std::move(sink).finish(), slice_);
     }
 

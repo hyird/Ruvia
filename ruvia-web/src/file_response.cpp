@@ -537,16 +537,18 @@ void apply_file_response_state(const http_response& head, const file_response_so
     // Open once, on the blocking pool: the response is framed from this
     // handle's metadata, and the body comes from the same handle, so no path
     // is resolved twice.
-    auto opened = take_file_open(context_value, co_await run_file_open(context_value, [path = std::move(native_path)]() mutable {
+    // Finish constructing the cold task before suspension for MSVC LTCG's
+    // coroutine tail transfer; no open callable is live in the await expression.
+    auto opening = run_file_open(context_value, [path = std::move(native_path)]() mutable {
         opened_file_path result{.path_ = std::move(path)};
         result.file_ = detail::open_response_file(result.path_.c_str(), result.error_);
         return result;
-    }));
-    if (!opened) {
-        co_return co_await detail::context_access::make_error_response(context_value, opened.error());
-    }
-    if (opened->error_) {
-        co_return co_await detail::context_access::make_error_response(context_value, file_not_found_error());
+    });
+    auto open_result = co_await std::move(opening);
+    auto opened = take_file_open(context_value, std::move(open_result));
+    if (!opened || opened->error_) {
+        auto recovery = detail::context_access::make_error_response(context_value, opened ? file_not_found_error() : opened.error());
+        co_return co_await std::move(recovery);
     }
     const auto& snapshot = opened->file_.snapshot_;
     const file_response_source source_value{
@@ -567,7 +569,8 @@ void apply_file_response_state(const http_response& head, const file_response_so
     auto body = file_response_body_source::file(file_response_path(std::move(opened->path_), snapshot.identity_, std::move(opened->file_.descriptor_)));
     auto built = make_file_response(head, source_value, body, planned);
     if (!built) {
-        co_return co_await detail::context_access::make_error_response(context_value, built.error());
+        auto recovery = detail::context_access::make_error_response(context_value, built.error());
+        co_return co_await std::move(recovery);
     }
     co_return std::move(*built);
 }
@@ -605,21 +608,22 @@ void apply_file_response_state(const http_response& head, const file_response_so
     // of its bytes checks the opened handle against the index there too.
     http_response_file_descriptor opened;
     if (file_backed) {
-        auto open_result = take_file_open(context_value, co_await run_file_open(context_value, detail::static_root_access::entry_open(*state_owner, served_entry, !planned.sends_file_bytes())));
-        if (!open_result) {
-            co_return co_await detail::context_access::make_error_response(context_value, open_result.error());
+        auto opening = run_file_open(context_value, detail::static_root_access::entry_open(*state_owner, served_entry, !planned.sends_file_bytes()));
+        auto opened_file = co_await std::move(opening);
+        auto open_result = take_file_open(context_value, std::move(opened_file));
+        if (!open_result || !*open_result) {
+            auto recovery = detail::context_access::make_error_response(context_value, open_result ? static_file_changed_error() : open_result.error());
+            co_return co_await std::move(recovery);
         }
         opened = std::move(*open_result);
-        if (!opened) {
-            co_return co_await detail::context_access::make_error_response(context_value, static_file_changed_error());
-        }
     }
     auto body = resident_bytes != nullptr
         ? file_response_body_source::bytes_value(*resident_bytes)
         : file_response_body_source::file(file_response_path(http_native_path_view(served_entry.file_path()), served_entry.identity(), std::move(opened)));
     auto built = make_file_response(head, source_value, body, planned);
     if (!built) {
-        co_return co_await detail::context_access::make_error_response(context_value, built.error());
+        auto recovery = detail::context_access::make_error_response(context_value, built.error());
+        co_return co_await std::move(recovery);
     }
     co_return std::move(*built);
 }

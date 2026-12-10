@@ -4628,6 +4628,8 @@ TEST(Ruvia, redis_direct_floating_text_reports_conversion_errors_not_protocol_er
         "$4\r\n1e40\r\n",
         "=10\r\ntxt:1e-100\r\n",
         "$5\r\n1e40x\r\n",
+        "*2\r\n#t\r\n,1\r\n",
+        "*2\r\n_\r\n,2\r\n",
         "*5\r\n$3\r\ninf\r\n+-inf\r\n=7\r\ntxt:nan\r\n+2.5\r\n,inf\r\n",
         ",not-a-double\r\n",
     });
@@ -4652,6 +4654,19 @@ TEST(Ruvia, redis_direct_floating_text_reports_conversion_errors_not_protocol_er
         co_await expect_conversion(redis.command<float>("GET", "overflow"), out_of_range);
         co_await expect_conversion(redis.command<float>("GET", "underflow"), out_of_range);
         co_await expect_conversion(redis.command<float>("GET", "trailing"), invalid_format);
+
+        try {
+            (void)co_await redis.command<std::vector<double>>("LRANGE", "boolean", "0", "-1");
+            ADD_FAILURE() << "expected a conversion error for a boolean in a floating-point vector";
+        } catch (const conversion_error& error) {
+            EXPECT_EQ(error.code(), invalid_format);
+        }
+        try {
+            (void)co_await redis.command<std::vector<double>>("LRANGE", "nil", "0", "-1");
+            ADD_FAILURE() << "expected a protocol error for nil in a non-optional vector element";
+        } catch (const ruvia::redis_error& error) {
+            EXPECT_EQ(error.code(), ruvia::backend_error_code::protocol_error);
+        }
 
         const auto values = co_await redis.command<std::vector<double>>("LRANGE", "values", "0", "-1");
         if (values.size() == 5) {

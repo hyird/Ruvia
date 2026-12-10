@@ -990,18 +990,6 @@ template <typename model_type, typename token_type>
     return detail::parse_json_from_remaining_budget<model_type>(value.view(), detail::json_token_options_access::tighten(options, detail::json_token_options_access::effective_options(value)));
 }
 
-namespace detail {
-
-template <typename t_type>
-    requires(is_model_json_value<t_type> && !is_ruvia_json_value<t_type> && !is_ruvia_json_object<t_type>)
-struct json_wire_codec<t_type> final {
-    static void append_wire(json_wire_sink& sink, const t_type& value) {
-        append_json_value(sink, value);
-    }
-};
-
-}  // namespace detail
-
 template <typename t_type>
     requires(model_field_type<t_type> && !std::same_as<t_type, json_value> && !std::same_as<t_type, json_object>)
 struct json_model_codec<t_type> final {

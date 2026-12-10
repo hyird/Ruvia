@@ -1113,16 +1113,16 @@ template <typename t_type>
 }
 
 template <typename element_type>
-[[nodiscard]] element_type decode_direct_nil_element() {
+auto decode_direct_nil_element() {
     if constexpr (is_redis_optional_v<element_type>) {
-        return std::nullopt;
+        return element_type(std::nullopt);
     } else {
         throw redis_error(backend_error_code::protocol_error, "unexpected nil redis reply");
     }
 }
 
 template <typename element_type>
-[[nodiscard]] element_type decode_direct_boolean_element(bool value) {
+auto decode_direct_boolean_element(bool value) {
     using scalar_type = unwrap_redis_optional_t<element_type>;
     if constexpr (std::is_same_v<scalar_type, bool>) {
         return element_type(value);
@@ -1132,7 +1132,7 @@ template <typename element_type>
 }
 
 template <typename element_type>
-[[nodiscard]] element_type decode_direct_integer_element(std::int64_t value) {
+auto decode_direct_integer_element(std::int64_t value) {
     using scalar_type = unwrap_redis_optional_t<element_type>;
     if constexpr (std::is_same_v<scalar_type, bool>) {
         if (value == 0) {
@@ -1155,7 +1155,7 @@ template <typename element_type>
 }
 
 template <typename element_type>
-[[nodiscard]] element_type decode_direct_double_element(double value, std::string_view raw) {
+auto decode_direct_double_element(double value, std::string_view raw) {
     using scalar_type = unwrap_redis_optional_t<element_type>;
     if constexpr (std::is_floating_point_v<scalar_type>) {
         if (!raw.empty() && !std::isfinite(value)) {
@@ -1236,7 +1236,7 @@ public:
         }
     }
 
-    void on_nil(std::size_t depth, std::size_t index, redis_direct_token_parent parent) override {
+    void on_nil(std::size_t depth, std::size_t index, redis_direct_token_parent) override {
         if (depth == 0) {
             received_root_ = true;
             if constexpr (is_optional_result) {
@@ -1251,86 +1251,96 @@ public:
             }
         }
         if constexpr (!std::is_void_v<result_type>) {
-            handle_item_nil(depth, index, parent);
+            accept_vector_element_or_pair(depth, index, []<typename element_type> {
+                return decode_direct_nil_element<element_type>();
+            });
         }
     }
 
-    void on_boolean(bool value, std::size_t depth, std::size_t index, redis_direct_token_parent parent) override {
+    void on_boolean(bool value, std::size_t depth, std::size_t index, redis_direct_token_parent) override {
+        const auto decode = [value]<typename element_type> {
+            return decode_direct_boolean_element<element_type>(value);
+        };
         if (depth == 0) {
             received_root_ = true;
             if constexpr (std::is_void_v<result_type>) {
                 completed_ = true;
                 return;
             } else if constexpr (redis_direct_scalar<unwrapped_type>) {
-                value_.emplace(decode_direct_boolean_element<unwrapped_type>(value));
-                completed_ = true;
+                accept_root_element(decode);
                 return;
             } else {
                 throw redis_error(backend_error_code::protocol_error, "unexpected boolean redis reply");
             }
         }
         if constexpr (!std::is_void_v<result_type>) {
-            handle_item_boolean(value, depth, index, parent);
+            accept_vector_element_or_pair(depth, index, decode);
         }
     }
 
-    void on_integer(std::int64_t value, std::size_t depth, std::size_t index, redis_direct_token_parent parent) override {
+    void on_integer(std::int64_t value, std::size_t depth, std::size_t index, redis_direct_token_parent) override {
+        const auto decode = [value]<typename element_type> {
+            return decode_direct_integer_element<element_type>(value);
+        };
         if (depth == 0) {
             received_root_ = true;
             if constexpr (std::is_void_v<result_type>) {
                 completed_ = true;
                 return;
             } else if constexpr (redis_direct_scalar<unwrapped_type>) {
-                value_.emplace(decode_direct_integer_element<unwrapped_type>(value));
-                completed_ = true;
+                accept_root_element(decode);
                 return;
             } else {
                 throw redis_error(backend_error_code::protocol_error, "unexpected integer redis reply");
             }
         }
         if constexpr (!std::is_void_v<result_type>) {
-            handle_item_integer(value, depth, index, parent);
+            accept_vector_element_or_pair(depth, index, decode);
         }
     }
 
-    void on_double(double value, std::string_view raw, std::size_t depth, std::size_t index, redis_direct_token_parent parent) override {
+    void on_double(double value, std::string_view raw, std::size_t depth, std::size_t index, redis_direct_token_parent) override {
+        const auto decode = [value, raw]<typename element_type> {
+            return decode_direct_double_element<element_type>(value, raw);
+        };
         if (depth == 0) {
             received_root_ = true;
             if constexpr (std::is_void_v<result_type>) {
                 completed_ = true;
                 return;
             } else if constexpr (redis_direct_scalar<unwrapped_type>) {
-                value_.emplace(decode_direct_double_element<unwrapped_type>(value, raw));
-                completed_ = true;
+                accept_root_element(decode);
                 return;
             } else {
                 throw redis_error(backend_error_code::protocol_error, "unexpected double redis reply");
             }
         }
         if constexpr (!std::is_void_v<result_type>) {
-            handle_item_double(value, raw, depth, index, parent);
+            accept_vector_element_or_pair(depth, index, decode);
         }
     }
 
-    void on_string(redis_wire_token_kind kind, std::string_view text, std::size_t depth, std::size_t index, redis_direct_token_parent parent) override {
+    void on_string(redis_wire_token_kind kind, std::string_view text, std::size_t depth, std::size_t index, redis_direct_token_parent) override {
         if (kind == redis_wire_token_kind::error_reply) {
             throw redis_error(backend_error_code::command_failed, text);
         }
+        const auto decode = [kind, text]<typename element_type> {
+            return decode_direct_string_element<element_type>(kind, text);
+        };
         if (depth == 0) {
             received_root_ = true;
             if constexpr (std::is_void_v<result_type>) {
                 completed_ = true;
                 return;
             } else if constexpr (redis_direct_scalar<unwrapped_type>) {
-                value_.emplace(decode_direct_string_element<unwrapped_type>(kind, text));
-                completed_ = true;
+                accept_root_element(decode);
                 return;
             } else {
                 throw redis_error(backend_error_code::protocol_error, "unexpected string redis reply");
             }
         }
         if constexpr (!std::is_void_v<result_type>) {
-            handle_item_string(kind, text, depth, index, parent);
+            accept_vector_element_or_pair(depth, index, decode);
         }
     }
 
@@ -1445,18 +1455,41 @@ private:
         }
     }
 
-    void accept_vector_element_or_pair(std::size_t depth, std::size_t index, auto&& decode_fn) {
+    template <typename element_type>
+    static void accept_decoded_element(const auto& decode, auto&& accept) {
+        // Unsupported token/type combinations only throw and deduce void.
+        if constexpr (std::is_void_v<decltype(decode.template operator()<element_type>())>) {
+            decode.template operator()<element_type>();
+        } else {
+            accept(decode.template operator()<element_type>());
+        }
+    }
+
+    void accept_root_element(const auto& decode) {
+        accept_decoded_element<unwrapped_type>(decode, [this](auto&& element) {
+            value_.emplace(std::move(element));
+            completed_ = true;
+        });
+    }
+
+    void advance_top_element() noexcept {
+        ++seen_top_count_;
+        if (seen_top_count_ == expected_top_count_) {
+            completed_ = true;
+        }
+    }
+
+    void accept_vector_element_or_pair(std::size_t depth, std::size_t index, const auto& decode) {
         if constexpr (is_redis_vector_v<unwrapped_type>) {
             using item_type = typename unwrapped_type::value_type;
             if constexpr (redis_direct_element<item_type>) {
                 if (depth != 1) {
                     throw redis_error(backend_error_code::protocol_error, "unexpected nesting in redis vector reply");
                 }
-                unwrap_storage().push_back(decode_fn.template operator()<item_type>());
-                ++seen_top_count_;
-                if (seen_top_count_ == expected_top_count_) {
-                    completed_ = true;
-                }
+                accept_decoded_element<item_type>(decode, [this](item_type&& element) {
+                    unwrap_storage().push_back(std::move(element));
+                    advance_top_element();
+                });
                 return;
             } else if constexpr (std::same_as<item_type, redis_scored_value>) {
                 if (depth == 1) {
@@ -1467,26 +1500,30 @@ private:
                         throw redis_error(backend_error_code::protocol_error, "unexpected odd element count in redis scored reply");
                     }
                     if ((index % 2) == 0) {
-                        pending_key_.emplace(decode_fn.template operator()<std::string>());
+                        accept_decoded_element<std::string>(decode, [this](std::string&& key) {
+                            pending_key_.emplace(std::move(key));
+                            advance_top_element();
+                        });
                     } else {
-                        auto score = decode_fn.template operator()<double>();
-                        unwrap_storage().push_back(make_scored_value(std::move(*pending_key_), score));
-                        pending_key_.reset();
-                    }
-                    ++seen_top_count_;
-                    if (seen_top_count_ == expected_top_count_) {
-                        completed_ = true;
+                        accept_decoded_element<double>(decode, [this](double score) {
+                            unwrap_storage().push_back(make_scored_value(std::move(*pending_key_), score));
+                            pending_key_.reset();
+                            advance_top_element();
+                        });
                     }
                 } else if (depth == 2 && nested_pair_mode_) {
                     if (index == 0) {
-                        pending_key_.emplace(decode_fn.template operator()<std::string>());
+                        accept_decoded_element<std::string>(decode, [this](std::string&& key) {
+                            pending_key_.emplace(std::move(key));
+                        });
                     } else if (index == 1) {
-                        auto score = decode_fn.template operator()<double>();
-                        unwrap_storage().push_back(make_scored_value(std::move(*pending_key_), score));
-                        pending_key_.reset();
-                        if (seen_top_count_ == expected_top_count_) {
-                            completed_ = true;
-                        }
+                        accept_decoded_element<double>(decode, [this](double score) {
+                            unwrap_storage().push_back(make_scored_value(std::move(*pending_key_), score));
+                            pending_key_.reset();
+                            if (seen_top_count_ == expected_top_count_) {
+                                completed_ = true;
+                            }
+                        });
                     } else {
                         throw redis_error(backend_error_code::protocol_error, "unexpected extra field in scored pair");
                     }
@@ -1505,26 +1542,30 @@ private:
                         throw redis_error(backend_error_code::protocol_error, "unexpected odd element count in redis key-value reply");
                     }
                     if ((index % 2) == 0) {
-                        pending_key_.emplace(decode_fn.template operator()<key_t>());
+                        accept_decoded_element<key_t>(decode, [this](key_t&& key) {
+                            pending_key_.emplace(std::move(key));
+                            advance_top_element();
+                        });
                     } else {
-                        auto val = decode_fn.template operator()<val_t>();
-                        unwrap_storage().push_back(redis_pair_traits<item_type>::make(std::move(*pending_key_), std::move(val)));
-                        pending_key_.reset();
-                    }
-                    ++seen_top_count_;
-                    if (seen_top_count_ == expected_top_count_) {
-                        completed_ = true;
+                        accept_decoded_element<val_t>(decode, [this](val_t&& val) {
+                            unwrap_storage().push_back(redis_pair_traits<item_type>::make(std::move(*pending_key_), std::move(val)));
+                            pending_key_.reset();
+                            advance_top_element();
+                        });
                     }
                 } else if (depth == 2 && nested_pair_mode_) {
                     if (index == 0) {
-                        pending_key_.emplace(decode_fn.template operator()<key_t>());
+                        accept_decoded_element<key_t>(decode, [this](key_t&& key) {
+                            pending_key_.emplace(std::move(key));
+                        });
                     } else if (index == 1) {
-                        auto val = decode_fn.template operator()<val_t>();
-                        unwrap_storage().push_back(redis_pair_traits<item_type>::make(std::move(*pending_key_), std::move(val)));
-                        pending_key_.reset();
-                        if (seen_top_count_ == expected_top_count_) {
-                            completed_ = true;
-                        }
+                        accept_decoded_element<val_t>(decode, [this](val_t&& val) {
+                            unwrap_storage().push_back(redis_pair_traits<item_type>::make(std::move(*pending_key_), std::move(val)));
+                            pending_key_.reset();
+                            if (seen_top_count_ == expected_top_count_) {
+                                completed_ = true;
+                            }
+                        });
                     } else {
                         throw redis_error(backend_error_code::protocol_error, "unexpected extra field in pair");
                     }
@@ -1538,14 +1579,17 @@ private:
                 throw redis_error(backend_error_code::protocol_error, "unexpected scored reply layout");
             }
             if (index == 0) {
-                pending_key_.emplace(decode_fn.template operator()<std::string>());
-                ++seen_top_count_;
+                accept_decoded_element<std::string>(decode, [this](std::string&& key) {
+                    pending_key_.emplace(std::move(key));
+                    ++seen_top_count_;
+                });
             } else {
-                auto score = decode_fn.template operator()<double>();
-                value_.emplace(make_scored_value(std::move(*pending_key_), score));
-                pending_key_.reset();
-                ++seen_top_count_;
-                completed_ = true;
+                accept_decoded_element<double>(decode, [this](double score) {
+                    value_.emplace(make_scored_value(std::move(*pending_key_), score));
+                    pending_key_.reset();
+                    ++seen_top_count_;
+                    completed_ = true;
+                });
             }
         } else if constexpr (redis_direct_pair_or_scored<unwrapped_type>) {
             using key_t = typename redis_pair_traits<unwrapped_type>::first_t;
@@ -1554,14 +1598,17 @@ private:
                 throw redis_error(backend_error_code::protocol_error, "unexpected pair reply layout");
             }
             if (index == 0) {
-                pending_key_.emplace(decode_fn.template operator()<key_t>());
-                ++seen_top_count_;
+                accept_decoded_element<key_t>(decode, [this](key_t&& key) {
+                    pending_key_.emplace(std::move(key));
+                    ++seen_top_count_;
+                });
             } else {
-                auto val = decode_fn.template operator()<val_t>();
-                value_.emplace(redis_pair_traits<unwrapped_type>::make(std::move(*pending_key_), std::move(val)));
-                pending_key_.reset();
-                ++seen_top_count_;
-                completed_ = true;
+                accept_decoded_element<val_t>(decode, [this](val_t&& val) {
+                    value_.emplace(redis_pair_traits<unwrapped_type>::make(std::move(*pending_key_), std::move(val)));
+                    pending_key_.reset();
+                    ++seen_top_count_;
+                    completed_ = true;
+                });
             }
         } else if constexpr (redis_direct_associative_map<unwrapped_type>) {
             using key_t = typename unwrapped_type::key_type;
@@ -1570,49 +1617,20 @@ private:
                 throw redis_error(backend_error_code::protocol_error, "unexpected nesting in redis map reply");
             }
             if ((index % 2) == 0) {
-                pending_key_.emplace(decode_fn.template operator()<key_t>());
+                accept_decoded_element<key_t>(decode, [this](key_t&& key) {
+                    pending_key_.emplace(std::move(key));
+                    advance_top_element();
+                });
             } else {
-                auto val = decode_fn.template operator()<val_t>();
-                unwrap_storage().emplace(std::move(*pending_key_), std::move(val));
-                pending_key_.reset();
-            }
-            ++seen_top_count_;
-            if (seen_top_count_ == expected_top_count_) {
-                completed_ = true;
+                accept_decoded_element<val_t>(decode, [this](val_t&& val) {
+                    unwrap_storage().emplace(std::move(*pending_key_), std::move(val));
+                    pending_key_.reset();
+                    advance_top_element();
+                });
             }
         } else {
             throw redis_error(backend_error_code::protocol_error, "unexpected item in redis reply");
         }
-    }
-
-    void handle_item_nil(std::size_t depth, std::size_t index, redis_direct_token_parent) {
-        accept_vector_element_or_pair(depth, index, []<typename elem_type>() -> elem_type {
-            return decode_direct_nil_element<elem_type>();
-        });
-    }
-
-    void handle_item_boolean(bool value, std::size_t depth, std::size_t index, redis_direct_token_parent) {
-        accept_vector_element_or_pair(depth, index, [value]<typename elem_type>() -> elem_type {
-            return decode_direct_boolean_element<elem_type>(value);
-        });
-    }
-
-    void handle_item_integer(std::int64_t value, std::size_t depth, std::size_t index, redis_direct_token_parent) {
-        accept_vector_element_or_pair(depth, index, [value]<typename elem_type>() -> elem_type {
-            return decode_direct_integer_element<elem_type>(value);
-        });
-    }
-
-    void handle_item_double(double value, std::string_view raw, std::size_t depth, std::size_t index, redis_direct_token_parent) {
-        accept_vector_element_or_pair(depth, index, [value, raw]<typename elem_type>() -> elem_type {
-            return decode_direct_double_element<elem_type>(value, raw);
-        });
-    }
-
-    void handle_item_string(redis_wire_token_kind kind, std::string_view text, std::size_t depth, std::size_t index, redis_direct_token_parent) {
-        accept_vector_element_or_pair(depth, index, [kind, text]<typename elem_type>() -> elem_type {
-            return decode_direct_string_element<elem_type>(kind, text);
-        });
     }
 
     using slot_storage_type = std::conditional_t<std::is_void_v<result_type>, empty_slot, std::optional<result_type>>;
