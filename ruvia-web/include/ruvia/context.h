@@ -796,23 +796,20 @@ public:
     // dates are weak and do not authorize a partial response. Conditional
     // requests, HEAD and single or multipart ranges keep their settled status.
     //
-    // file() and static_file() open the file on this worker's blocking pool,
-    // never on the worker, and complete with the settled response: status,
-    // validators, Content-Length or Content-Range, and the opened handle the
-    // response owns. The pool wait is bounded by server_config::write_timeout_
-    // and stop_token(); a wait that cannot complete (no blocking pool, a full
-    // queues, or times out reports 503 file_read_unavailable via the settled
-    // response or connection failure channel depending on the failure stage, and
-    // a missing pool or a timed-out open is reported to the connection
-    // failure channel.
+    // file() opens the file on the worker's blocking pool, not on the worker.
+    // static_file() can serve resident bytes from its index; otherwise it
+    // opens the indexed file on the same pool. A file-backed response owns the
+    // opened handle. The wait observes the file I/O timeout and request stop
+    // token. A wait that cannot complete returns 503 file_read_unavailable;
+    // missing pool and timed-out opens are also reported to connection_failure_.
     //
-    // Both own their options before they return: the path, relative path and
-    // content type are copied (and a static path resolved, its representation
-    // selected) by the call, so a stored task never reads the caller's
-    // storage. A path that cannot name a file (404), a rejected relative path
-    // (403), an unindexed name (404) or an unacceptable coding (406) throws at
-    // the call. Only static_file()'s `root` stays borrowed: it must outlive
-    // the returned task. The cold task belongs to the host's request scope.
+    // Both copy their options before returning and static_file() pins the
+    // root's immutable index. A cold task remains bound to the host's request
+    // scope, but never uses the caller's options or static_root object again.
+    // An empty static_root throws std::logic_error and invalid response_options
+    // throw std::invalid_argument at the call. Path, lookup, representation,
+    // precondition and file-open failures return the corresponding error
+    // response through on_error (or the default renderer).
     //
     // file() opens the file once and the response owns that handle; plain-TCP
     // transfers send from it without resolving the path again. The handle is
@@ -820,21 +817,21 @@ public:
     // fails a single plain-TCP body before its head leaves and aborts any
     // other transfer before its bytes.
     //
-    // head.status_ is the status of a full-body answer (200 when unset);
-    // conditional and range answers keep their own status. head is copied
-    // before the task is returned.
+    // head.status_ applies to the full file response (200 when absent).
+    // Conditional and range responses keep their settled status. File
+    // metadata in head does not apply to an error response.
     [[nodiscard]] task<http_response> file(file_response_options options, response_options head = {}) &;
     task<http_response> file(file_response_options, response_options = {}) && = delete;
 
     // relative_path_ is a decoded file path below the root, such as
     // request().param("*") of a wildcard route; it is never percent-decoded again.
-    // '/' and '\\' separate segments. A "." or ".." segment, an empty interior
-    // segment, an absolute path, or a NUL is 403 -- rejected, never resolved,
-    // whichever parameter it came from -- and an unindexed name 404. A file
-    // that is no longer the indexed one is 500 static_file_changed.
+    // '/' and '\\' separate segments. An invalid path (e.g. a dot segment,
+    // interior empty segment, absolute path or embedded NUL), or a request
+    // for the root without a directory index, returns 403. An unindexed name
+    // returns 404; a file no longer matching the index returns 500.
     [[nodiscard]] task<http_response> static_file(const static_root& root, static_file_response_options options, response_options head = {}) &;
     task<http_response> static_file(const static_root&, static_file_response_options, response_options = {}) && = delete;
-    // A temporary root would be destroyed before the returned task reads it.
+    // The public overload requires an lvalue even though the task pins the index.
     task<http_response> static_file(const static_root&&, static_file_response_options, response_options = {}) = delete;
 
 private:

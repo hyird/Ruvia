@@ -82,9 +82,7 @@ void http3_connection::impl::reject_received_message(std::int64_t stream_id, str
     }
     abandon_header_block(stream);
     stream.read_aborted_ = true;
-    stream.write_aborted_ = true;
-    stream.body_.clear();
-    stream.pending_bytes_ = 0;
+    abort_stream_write(stream_id, stream);
     if (!stream.abort_source_) {
         stream.abort_source_ = http_stream_close_source::local;
     }
@@ -101,9 +99,7 @@ void http3_connection::impl::report_unprocessed(std::int64_t stream_id, stream_s
         publish_action(stream_id, http3_transport_action::stop_sending, http3_error_code::request_cancelled, http3_transport_action_origin::local);
     }
     if (open_halves.write_) {
-        stream.write_aborted_ = true;
-        stream.body_.clear();
-        stream.pending_bytes_ = 0;
+        abort_stream_write(stream_id, stream);
         publish_action(stream_id, http3_transport_action::reset_stream, http3_error_code::request_cancelled, http3_transport_action_origin::local);
     }
 }
@@ -127,6 +123,7 @@ bool http3_connection::impl::publish_received_response_head(std::int64_t stream_
     if (informational) {
         const auto signal = request_continue_gate.on_informational(response_status);
         publish(detail::http_stream_event_access::make<http_stream_informational_head_event>(static_cast<http_stream_id>(stream_id), std::move(head), signal));
+        stream.received_informational_head_ = true;
         stream.request_continue_gate_ = request_continue_gate;
         return true;
     }
@@ -204,7 +201,10 @@ int http3_connection::impl::recv_data_callback(nghttp3_conn*, std::int64_t strea
         }
         const auto data_kind = stream->tunnel_active_ ? http_stream_data_kind::tunnel : http_stream_data_kind::message;
         auto credit = detail::http_received_data_credit_access::make(&self.credit_ledger_.ledger_, public_stream_id, size);
-        self.publish(detail::http_stream_event_access::make<http_stream_data_event>(public_stream_id, data_kind, byte_view(reinterpret_cast<const std::byte*>(data), size), self.own_data_events_, std::move(credit)));
+        // DATA delivered while reading the QPACK encoder stream comes from
+        // nghttp3's buffered request input, which it frees before returning.
+        const bool own_payload = self.own_data_events_ || self.input_stream_id_ != stream_id;
+        self.publish(detail::http_stream_event_access::make<http_stream_data_event>(public_stream_id, data_kind, byte_view(reinterpret_cast<const std::byte*>(data), size), own_payload, std::move(credit)));
     });
 }
 
@@ -428,9 +428,7 @@ int http3_connection::impl::reset_stream_callback(nghttp3_conn*, std::int64_t st
     }
     return callback_guard(self, [&] {
         if (auto* stream = self.find_stream(stream_id); stream != nullptr) {
-            stream->write_aborted_ = true;
-            stream->body_.clear();
-            stream->pending_bytes_ = 0;
+            self.abort_stream_write(stream_id, *stream);
             if (!stream->abort_source_) {
                 stream->abort_source_ = http_stream_close_source::local;
             }
@@ -450,6 +448,7 @@ int http3_connection::impl::end_stream_callback(nghttp3_conn*, std::int64_t stre
             self.reject_received_message(stream_id, *stream);
             return;
         }
+        stream->read_finished_ = true;
         ++self.received_stream_progress_;
         if (self.role_ == http_connection_role::server && stream->is_connect_request() && !stream->tunnel_active_) {
             return;
@@ -472,7 +471,7 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
     std::size_t inline_count = 0;
     std::vector<candidate> overflow;
     streams_.for_each([&](std::int64_t stream_id, stream_state& stream) {
-        if ((stream_id & 3) != 0 || stream_id < goaway_id || !stream.head_submitted() || stream.unprocessed_) {
+        if ((stream_id & 3) != 0 || stream_id < goaway_id || !stream.head_submitted() || stream.unprocessed_ || stream.received_any_response_head()) {
             return;
         }
         const candidate entry{stream_id, &stream};
@@ -491,7 +490,7 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
     // Reporting queues events without erasing any stream.
     for (const auto& entry : candidates) {
         auto& stream = *entry.state_;
-        report_unprocessed(entry.id_, stream, {.read_ = !stream.read_aborted_, .write_ = !stream.write_aborted_});
+        report_unprocessed(entry.id_, stream, {.read_ = stream.read_open_on_transport(), .write_ = stream.write_open_on_transport()});
     }
 }
 
@@ -579,7 +578,7 @@ http3_transport_status http3_connection::impl::publish_peer_termination(std::int
         if (stream != nullptr && stream->unprocessed_) {
             return http3_transport_status::accepted;
         }
-        if (role_ == http_connection_role::client && stream != nullptr && *peer_error == http3_error_code::request_rejected && stream->head_submitted() && !stream->received_head_) {
+        if (role_ == http_connection_role::client && stream != nullptr && *peer_error == http3_error_code::request_rejected && stream->head_submitted() && !stream->received_any_response_head()) {
             report_unprocessed(stream_id, *stream, remaining_open);
             return http3_transport_status::accepted;
         }

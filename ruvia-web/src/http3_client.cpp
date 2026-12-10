@@ -331,10 +331,6 @@ public:
                 if (!item->id_.has_value() && connecting_stream_ != item) {
                     continue;
                 }
-                if (draining_ && code == make_error_code(http_client_errc::io_error) && !item->response_.head_ready_ && item->response_.output() == nullptr) {
-                    item->retry_ = true;
-                    continue;
-                }
             }
             if (!item->error_) {
                 item->error_ = code;

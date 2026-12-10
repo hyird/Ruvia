@@ -574,6 +574,58 @@ TEST(Ruvia, http2_public_reports_available_client_request_streams_without_reserv
     EXPECT_TRUE(client.drained());
 }
 
+TEST(Ruvia, http2_public_request_capacity_accounts_for_closed_streams_with_held_credit) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client({.max_concurrent_streams_ = 1});
+    auto server = ruvia::http2_connection::server();
+    relay.transfer(client, server);
+    relay.transfer(server, client);
+    relay.transfer(client, server);
+
+    const ruvia::http_request_head_view request{.authority_ = "example.test"};
+    std::array<std::optional<ruvia::http_received_data_credit>, 4> credits;
+    for (auto& credit : credits) {
+        ASSERT_EQ(client.available_request_streams(1), 1U);
+        const auto submitted = client.submit_request_head(request);
+        ASSERT_TRUE(submitted.has_value());
+        relay.transfer(client, server);
+        const auto request_head = server.next_event();
+        ASSERT_TRUE(request_head && request_head->request_head());
+        const auto request_end = server.next_event();
+        ASSERT_TRUE(request_end && request_end->message_end());
+
+        ruvia::http_response response;
+        response.body("x");
+        ASSERT_EQ(submit_buffered_response(server, *submitted, response), ruvia::http_submit_status::accepted);
+        relay.transfer(server, client);
+        const auto response_head = client.next_event();
+        ASSERT_TRUE(response_head && response_head->response_head());
+        auto body = client.next_event();
+        ASSERT_TRUE(body && body->data());
+        credit.emplace(std::move(*body->data()).take_credit());
+        const auto end = client.next_event();
+        ASSERT_TRUE(end && end->message_end());
+        EXPECT_EQ(end->message_end()->stream_id(), *submitted);
+    }
+
+    EXPECT_EQ(client.available_request_streams(1), 0U);
+    const auto blocked = client.submit_request_head(request);
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(blocked.error(), ruvia::http_submit_status::local_stream_capacity_reached);
+
+    credits.front().reset();
+    EXPECT_EQ(client.available_request_streams(1), 1U);
+    const auto resumed = client.submit_request_head(request);
+    ASSERT_TRUE(resumed.has_value());
+    EXPECT_EQ(client.submit_reset(*resumed, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(client.begin_drain(), ruvia::http_submit_status::accepted);
+    EXPECT_FALSE(client.drained());
+    for (auto& credit : credits) {
+        credit.reset();
+    }
+    EXPECT_TRUE(client.drained());
+}
+
 TEST(Ruvia, http2_public_lowered_peer_stream_limit_preserves_open_and_half_closed_requests) {
     ruvia::test::output_relay relay;
     auto client = ruvia::http2_connection::client();
@@ -1645,6 +1697,57 @@ TEST(Ruvia, http2_public_expectation_gate_does_not_consume_or_retain_data) {
         EXPECT_TRUE(frame && frame->length_ == 4 && (frame->flags_ & 1U) != 0);
         EXPECT_TRUE(std::string_view(output).substr(ruvia::http2_frame_header_bytes) == "next");
     }
+}
+
+TEST(Ruvia, http2_public_final_response_abandons_expected_upload_without_throwing) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server();
+    relay.transfer(client, server);
+    relay.transfer(server, client);
+    relay.transfer(client, server);
+
+    const auto request = client.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length(4), .expectation_ = ruvia::http_client_request_expectation::continue_});
+    ASSERT_TRUE(request.has_value());
+    const auto id = *request;
+    relay.transfer(client, server);
+    const auto upload = server.next_event();
+    ASSERT_TRUE(upload && upload->request_head());
+    EXPECT_EQ(client.submit_data(id, "body", ruvia::http_stream_end::end_stream).status_, ruvia::http_data_submit_status::expectation_pending);
+
+    ruvia::http_response reply;
+    reply.status(ruvia::http_status::expectation_failed);
+    reply.body("rejected");
+    ASSERT_EQ(submit_buffered_response(server, id, reply), ruvia::http_submit_status::accepted);
+    relay.transfer(server, client);
+
+    const auto rejected = client.submit_data(id, "body", ruvia::http_stream_end::end_stream);
+    EXPECT_EQ(rejected.status_, ruvia::http_data_submit_status::closed);
+    EXPECT_EQ(rejected.consumed_bytes_, 0U);
+    EXPECT_EQ(client.finish_request(id), ruvia::http_finish_status::closed);
+    EXPECT_EQ(client.finish_stream(id), ruvia::http_finish_status::closed);
+    EXPECT_FALSE(client.wants_write());
+    EXPECT_EQ(client.available_request_streams(1), 0U);
+
+    ASSERT_EQ(client.submit_reset(id, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
+    EXPECT_EQ(client.available_request_streams(1), 1U);
+    const auto head = client.next_event();
+    ASSERT_TRUE(head && head->response_head());
+    EXPECT_EQ(head->response_head()->request_content_signal(), ruvia::http_client_request_content_signal::exchange_complete);
+    const auto data = client.next_event();
+    ASSERT_TRUE(data && data->data());
+    EXPECT_EQ(data->data()->text(), "rejected");
+    const auto end = client.next_event();
+    ASSERT_TRUE(end && end->message_end());
+    EXPECT_EQ(end->message_end()->stream_id(), id);
+    EXPECT_FALSE(client.next_event());
+
+    relay.transfer(client, server);
+    const auto closed = server.next_event();
+    ASSERT_TRUE(closed && closed->stream_closed());
+    EXPECT_EQ(closed->stream_closed()->stream_id(), id);
+    EXPECT_EQ(closed->stream_closed()->try_http2_error(), ruvia::http2_error_code::cancel);
+    EXPECT_EQ(closed->stream_closed()->source(), ruvia::http_stream_close_source::peer);
 }
 
 TEST(Ruvia, http2_public_reset_and_goaway_discard_no_caller_owned_suffix) {

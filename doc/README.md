@@ -1,8 +1,10 @@
 # Ruvia 文档索引
 
-每个 CMake target 对应一份公开 API 手册。无论通过安装包还是 `add_subdirectory` 接入，下游都只应使用目标公开的头文件和非 `detail` 符号。
+每个 CMake target 对应一份公开 API 手册，跨四库共享的公开契约规范统一定义于 [api-contract.md](api-contract.md)。无论通过安装包还是 `add_subdirectory` 接入，下游都只应使用目标公开的头文件和非 `detail` 符号。
 
-## 1. Target 手册
+## 1. API 契约规范与 Target 手册
+
+- **全局公开契约规范**：[api-contract.md](api-contract.md) —— 公开边界与单向分层、契约明界与边界单检、所有权/借用/集合传参与移动后状态、协程与等待物生命期、Worker 亲和/单车道并发/回调三要素、四级错误分流与声明式宏契约。
 
 | CMake Target | 完整公开 API 与使用指南 | 公开头目录 |
 | --- | --- | --- |
@@ -11,7 +13,7 @@
 | `ruvia::web` | [ruvia-web.md](ruvia-web.md) | [`ruvia-web/include/ruvia/`](../ruvia-web/include/ruvia) |
 | `ruvia::db` | [ruvia-db.md](ruvia-db.md) | [`ruvia-db/include/ruvia/`](../ruvia-db/include/ruvia) |
 
-手册按公开头组织，包含类型、函数与重载、公开成员、枚举、常量和宏；条件功能在所属 target 中说明，不另设平行手册。核心生命周期、协议状态机与 Web 驱动的契约分别在其定义 target 中维护，跨层只链接引用。
+手册按公开头组织，包含类型、函数与重载、公开成员、枚举、常量、概念和宏及其前置条件、借用期、移动后状态、并发车道与错误/终止分支；条件功能在所属 target 中说明，不另设平行手册。核心生命周期、协议状态机与 Web 驱动的契约分别在其定义 target 中维护，跨层只链接引用。
 
 ---
 
@@ -50,7 +52,7 @@
 
 - **协议裁剪单一来源**：HTTP/2、HTTP/3 的源码与安装头共用同一套协议路径选择规则。
 
-依赖使用当前 vcpkg 端口；Core 要求 mimalloc 3.5+，HTTP 公开依赖 `tl-expected`（`tl::expected`），HTTP/3 要求 ngtcp2 1.26.0+ 与 nghttp3 1.17+。非 Windows 静态 mimalloc 必须启用 `override`，不得叠加其他全局分配器替换。
+依赖使用当前 vcpkg 端口；Core 要求 mimalloc 3.5+，HTTP 公开依赖 `tl-expected`（`tl::expected`），HTTP/3 要求 ngtcp2 1.26.0+ 与 nghttp3 1.18.0+。非 Windows 静态 mimalloc 必须启用 `override`，不得叠加其他全局分配器替换。
 
 ### 2.2 在下游 CMake 项目中使用
 
@@ -102,9 +104,12 @@ set_property(TARGET my_web_service PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
 
 #### 从 1.3.x 升级到 2.0 Beta
 
-- **Core**：按[迁移指南](ruvia-core.md#15-从旧版-core-迁移)调整停止钩子、外部 Asio 循环和 Windows 异步汇合。
-- **HTTP / Web**：Model、JSON、Form、Schema 与校验头的 `ruvia/` 包含路径不变，但改由 `ruvia::web` 提供。`http3_request_head.h` 与 `http3_request_head` 已移除；改从 `ruvia/http_multiplexed_stream.h` 使用 `http_stream_request_head_event`，移动事件后重新获取视图。
-- **DB**：自定义 `db_query_cache_store` 须更新[插件接口](ruvia-db.md#api-db-query-cache-store-h)，实现原子代际读取、校验写入与推进。相关部署还须提前核对 [SQL 迁移锁](ruvia-db.md#api-db-migration-h)及 [Redis ORM 键和索引迁移](ruvia-db.md#api-redis-orm-h)，不能仅替换二进制。
+- **Core**：按[迁移指南](ruvia-core.md#15-从旧版-core-迁移)调整停止钩子、`timeout_duration`（移除裸整数毫秒构造）、`deferred_wake`、`request_stop()`、`acquire_operation_lane`、`one_shot<void>`、外部 Asio 循环和 Windows 异步汇合。`submit`、`spawn`、`async_start`、`as_awaitable` 以 `task&&` 接管，普通临时值或 `std::move(task)` 调用不变；显式声明的函数指针类型须更新。
+- **HTTP**：按 [api-contract.md](api-contract.md) 统一 `bytes()`/`text()`/`take_bytes()`/`take_text()` 命名、`codec_state`、`take_parsed_request() &&`、`extract_trailers() &`、H2/H3/QUIC 服务端/客户端拆分选项、`editable_http_headers::transact()` 全容器回滚及 `try_http2_error()`/`try_http3_error()`；`http3_request_head.h` 已移除，改用 `ruvia/http_multiplexed_stream.h` 的 `http_stream_request_head_event`。
+- **Web**：Model、JSON、Form、Schema 与校验头改由 `ruvia::web` 提供（`RUVIA_MIN_BYTES`/`MAX_BYTES` 与 `RUVIA_MIN_CHARS`/`MAX_CHARS` 拆分，`RUVIA_ENUM(...);` 统一带末尾 `;`）；请求体读取迁至可变 `context&`（`c.read_body*`/`read_json*`/`read_form*`/`read_multipart`/`body_stream`/`multipart_stream`），`c.request()` 回归纯只读；升级路由统一为 `upgraded_context&`；应用错误改为 `http_error_view`/`http_error_value`；跨宿主 `.listen(cfg)` 统一为追加、`.set_listeners(...)` 替换；会话句柄正名 `request_session` 且彻底剥离 Redis 依赖；`http_client` 与 `resolve_dns` 全面迁移至 `tl::expected<..., http_client_failure>`；JWT 改为 `std::variant` 封闭凭据并支持 RS256/ES256/EdDSA 与多密钥 `kid` 轮换。
+- **DB**：宿主挂载移除自由函数双轨，统一为 `host.install(use_db/use_redis/bind_db/bind_redis)`，`redis_session_middleware` 位于 `"ruvia/redis_session.h"`；执行器入口正名 `client.executor()`、`db_repository::truncate()`、`redis_executor::multi()`、`db_expr::column(col)` + `table_column(table, col)`；PostgreSQL 专属算子/子句/锁/游标全量收口至 `"ruvia/db_pg.h"`；DDL 与查询选项全面移除裸 `bool`；实体宏 `RUVIA_DB_ENTITY(...);` / `RUVIA_DB_PROJECTION(...);` / `RUVIA_REDIS_ENTITY(...);` 统一要求末尾 `;`；自定义 `db_query_cache_store` 须更新[插件接口](ruvia-db.md#api-db-query-cache-store-h)，相关部署还须核对 [SQL 迁移锁](ruvia-db.md#api-db-migration-h)及 [Redis ORM 键和索引迁移](ruvia-db.md#api-redis-orm-h)。
+
+安装消费回归 `ruvia_package_lookup` 用已安装的 `ruvia::web` 运行从 `v1.3.0` 示例移植的路由。它覆盖了 `c.request().body_text()` → `c.read_body_text()`（验证实际 PUT 正文和路由参数），以及中间件、JSON 模型和错误响应。Beta 走无版本查找；稳定版走精确版本查找。
 
 #### 静态库中的控制器链接（`ruvia_link_controllers`）
 

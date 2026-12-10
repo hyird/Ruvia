@@ -857,6 +857,15 @@ private:
     void respond(ruvia::http_stream_id stream_id, served_stream& stream) {
         const auto method = stream.head_->method();
         const auto target = stream.head_->path();
+        if (method == "POST" && target == "/drain-interrupted") {
+            // Admit the request and leave its response pending when the
+            // draining connection reaches its close deadline.
+            stream.responding_ = true;
+            stream.finished_ = true;
+            drain_requested_ = true;
+            close_after_goaway_ = true;
+            return;
+        }
         ruvia::http_response response;
         response.header("x-request-method", method);
         if (method == "GET" && target == "/hello") {
@@ -917,7 +926,7 @@ private:
             if (codec.finish_drain() != ruvia::http_submit_status::accepted) {
                 throw std::runtime_error("server cannot finish draining");
             }
-        } else if (codec.drain_final() && codec.drained()) {
+        } else if (codec.drain_final() && (codec.drained() || close_after_goaway_)) {
             connection.close(ruvia::http3_error_code::no_error);
         }
     }
@@ -934,6 +943,7 @@ private:
     bool drain_begun_{false};
     bool drain_notice_pending_flush_{false};
     bool drain_notice_sent_{false};
+    bool close_after_goaway_{false};
     std::atomic<bool> stop_{false};
     std::string failure_{};
     // Started last: every member above is ready before the thread runs.
@@ -1001,6 +1011,32 @@ TEST(Ruvia, http3_test_client_exchanges_requests_with_a_udp_loopback_server) {
         EXPECT_EQ(client.application_error(), std::optional(ruvia::http3_error_code::no_error));
         EXPECT_FALSE(client.transport_error().has_value());
     }
+    EXPECT_TRUE(server.join().empty());
+}
+
+TEST(Ruvia, http3_client_does_not_replay_an_admitted_post_when_drain_ends) {
+    asio::io_context io;
+    ruvia::test::udp_port_reservation reservation(io);
+    ruvia::test::tls_identity identity("localhost");
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
+    udp_h3_test_server server(identity.context_.native_handle(), reservation.endpoint());
+    ruvia::event_loop_attachment attachment(io);
+    const std::string origin = "https://localhost:" + std::to_string(reservation.endpoint().port());
+    ruvia::http_client_config config{.base_url_ = origin, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};
+    config.tls_.ca_file_ = identity.ca_file_;
+    config.request_timeout_ = 5s;
+
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::http_client client(attachment.loop(), config);
+        const auto result = co_await client.ref().post("/drain-interrupted").body("work").send();
+        EXPECT_FALSE(result.has_value());
+        if (!result) {
+            EXPECT_TRUE(result.error().request_written());
+            EXPECT_EQ(result.error().code(), ruvia::make_error_code(ruvia::http_client_errc::io_error));
+        }
+        co_await client.shutdown();
+    };
+    ruvia::test::run_worker_tasks(attachment, run());
     EXPECT_TRUE(server.join().empty());
 }
 

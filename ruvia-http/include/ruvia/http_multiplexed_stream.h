@@ -707,11 +707,11 @@ private:
 
 // Client only: a request stream this endpoint opened that the server did not
 // process, so the request may be retried (RFC 9113 §8.7, RFC 9114 §4.1.1 and
-// §5.2). Published, after the GOAWAY event, for every open request stream the
-// GOAWAY excludes, and for a stream the server refused before its final
-// response head (RST_STREAM(REFUSED_STREAM), H3_REQUEST_REJECTED); the latter
-// leaves the connection usable. No message event or stream close names the
-// stream after it.
+// §5.2). Published only before any response head (including an informational
+// head): after GOAWAY for an open request it excludes, or when the peer
+// refuses the request (RST_STREAM(REFUSED_STREAM), H3_REQUEST_REJECTED).
+// Refusing a stream does not close the connection. No further message or
+// close event names a stream reported as unprocessed.
 class http_stream_request_unprocessed_event final {
 public:
     http_stream_request_unprocessed_event(const http_stream_request_unprocessed_event&) noexcept = default;

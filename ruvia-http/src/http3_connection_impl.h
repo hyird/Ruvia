@@ -156,10 +156,10 @@ public:
             }
         }
 
-        void clear() noexcept {
-            head_.reset();
-            if (tail_.has_value()) {
-                tail_->clear();
+        void discard_unprovided(std::size_t& pending_bytes) noexcept {
+            while (!empty() && !back().provided_) {
+                pending_bytes -= back().bytes_.size();
+                pop_back();
             }
         }
 
@@ -190,6 +190,11 @@ public:
         trailers_ended,
     };
 
+    struct send_progress final {
+        std::uint64_t committed_unacked_{0};
+        bool fin_committed_{false};
+    };
+
     struct stream_state final {
         stream_state() noexcept :
             building_header_size_(0) {}
@@ -210,12 +215,17 @@ public:
         detail::binary_field_section_size building_header_size_;
         // Submitted DATA payload not yet acknowledged by the peer.
         std::size_t pending_bytes_{0};
+        send_progress progress_;
+        bool body_unprovided_{false};
+        bool bare_fin_offered_{false};
         detail::http_local_content_state local_content_;
         detail::http_local_content_state remote_content_;
         http_known_method request_method_{http_known_method::unknown};
         send_phase send_phase_{send_phase::head_pending};
         bool building_trailers_{false};
         bool received_head_{false};
+        bool received_informational_head_{false};
+        bool read_finished_{false};
         detail::http_request_continue_gate request_continue_gate_;
         bool tunnel_active_{false};
         bool websocket_requested_{false};
@@ -247,6 +257,15 @@ public:
         }
         [[nodiscard]] bool body_finished() const noexcept {
             return send_phase_ == send_phase::body_ended || send_phase_ == send_phase::trailers_ended;
+        }
+        [[nodiscard]] bool write_open_on_transport() const noexcept {
+            return !write_aborted_ && !progress_.fin_committed_;
+        }
+        [[nodiscard]] bool read_open_on_transport() const noexcept {
+            return !read_aborted_ && !read_finished_;
+        }
+        [[nodiscard]] bool received_any_response_head() const noexcept {
+            return received_head_ || received_informational_head_;
         }
     };
 
@@ -394,6 +413,37 @@ public:
         }
         return *native_id;
     }
+    [[nodiscard]] send_progress* find_send_progress(std::int64_t stream_id) noexcept {
+        if ((stream_id & 2) != 0) {
+            for (auto& stream : local_unidirectional_output_) {
+                if (stream.id_ == stream_id) {
+                    return &stream.progress_;
+                }
+            }
+        } else if (auto* stream = find_stream(stream_id)) {
+            return &stream->progress_;
+        }
+        return nullptr;
+    }
+    void discard_output_offer(std::int64_t stream_id) noexcept {
+        if (output_offer_ && output_offer_->id_ == stream_id) {
+            output_offer_.reset();
+        }
+    }
+    void forget_bare_fin(stream_state& stream) noexcept {
+        if (std::exchange(stream.bare_fin_offered_, false)) {
+            --pending_bare_fins_;
+        }
+    }
+    void abort_stream_write(std::int64_t stream_id, stream_state& stream) noexcept {
+        discard_output_offer(stream_id);
+        forget_bare_fin(stream);
+        stream.write_aborted_ = true;
+        // QUIC can still own buffers published before the reset request.
+        // Only discard DATA that has never been handed to nghttp3.
+        stream.body_.discard_unprovided(stream.pending_bytes_);
+        nghttp3_conn_shutdown_stream_write(connection_.get(), stream_id);
+    }
     [[nodiscard]] http_submit_status submit_status_from(int result) noexcept;
     void throw_if_no_memory(int result);
     void rethrow_callback_error();
@@ -533,6 +583,19 @@ public:
     std::vector<char> initial_origin_payload_;
     nghttp3_vec initial_origin_vec_{};
     std::optional<std::int64_t> control_stream_id_;
+    struct local_unidirectional_output final {
+        std::int64_t id_{-1};
+        send_progress progress_;
+    };
+    std::array<local_unidirectional_output, 3> local_unidirectional_output_{};
+    struct output_offer final {
+        std::int64_t id_;
+        std::size_t bytes_;
+        bool fin_;
+    };
+    std::optional<output_offer> output_offer_;
+    std::size_t pending_bare_fins_{0};
+    std::optional<std::int64_t> input_stream_id_;
     detail::http3_control_extension_output control_output_;
     std::optional<http_origin_advertisement> building_origins_;
     std::uint64_t building_origin_bytes_{0};

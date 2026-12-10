@@ -76,10 +76,10 @@ struct http3_transport_result final {
 };
 
 // Stream events shared with http2_connection (http_multiplexed_stream.h):
-// - http_stream_data_event owns its bytes with own_data_events_ and otherwise
-//   borrows the read_stream() input. A CONNECT tunnel's bytes carry
-//   http_stream_data_kind::tunnel and the end of its receive direction is a
-//   http_stream_tunnel_end_event.
+// - http_stream_data_event owns its bytes with own_data_events_ or when
+//   QPACK releases buffered DATA, and otherwise borrows the read_stream() input.
+//   A CONNECT tunnel's bytes carry http_stream_data_kind::tunnel and its
+//   receive direction ends with http_stream_tunnel_end_event.
 // - A server receives decoded regular trailer fields in
 //   http_stream_message_end_event (nghttp3 rejects pseudo-header fields in a
 //   trailer section, RFC 9114 §4.3).
@@ -446,7 +446,9 @@ public:
     // Borrows at most max_bytes of one HTTP/3 stream without advancing
     // nghttp3. The buffers remain valid through commit_output() and QUIC keeps
     // the underlying bytes alive until acknowledge_output().
-    // QUIC reports exactly the accepted prefix through commit_output().
+    // QUIC reports exactly the accepted prefix of the latest successful
+    // peek_output() through commit_output(). A mismatched commit or an ACK of
+    // bytes not yet committed returns invalid_state without advancing offsets.
     // commit_output() and acknowledge_output() rethrow a callback failure or
     // std::bad_alloc after poisoning the connection with internal_error.
     [[nodiscard]] http3_transport_result peek_output(std::size_t max_bytes, http3_stream_output& output);
@@ -464,14 +466,14 @@ public:
     // Report termination of the local receive/send half, respectively.
     // With the peer's error code, publish a RESET_STREAM/STOP_SENDING
     // notification (http3_transport_action_origin::peer); a client turns
-    // H3_REQUEST_REJECTED before the final response head into
+    // H3_REQUEST_REJECTED before any response head into
     // http_stream_request_unprocessed_event instead. nullopt applies a local
     // termination without publishing a notification.
     // These calls do not send QUIC frames or close the opposite half;
     // the driver still reports final retirement through close_stream().
-    // Both return closed after a connection error. A critical receive stream
-    // termination can return protocol_error; connection_error() carries its
-    // HTTP/3 error code. Both rethrow a callback failure or std::bad_alloc
+    // Both return closed after a connection error and protocol_error on
+    // termination of a critical stream; connection_error() carries its HTTP/3
+    // code. Both rethrow a callback failure or std::bad_alloc
     // after poisoning the connection with internal_error.
     [[nodiscard]] http3_transport_status shutdown_stream_read(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt);
     [[nodiscard]] http3_transport_status shutdown_stream_write(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt);
@@ -505,8 +507,11 @@ public:
     // Copies the prefix that fits the stream's output budget; empty input is
     // complete without effect. A stream whose head declared a content length
     // returns invalid_message for DATA beyond it before copying anything.
-    // Submitting to a stream whose content is not open (no head, a head that
-    // ended the stream, or content already finished) throws std::logic_error.
+    // Submitting to a tracked stream whose content is not open (no head, a
+    // head that ended the stream, or content already finished) throws
+    // std::logic_error. A stream that is gone or reset returns closed.
+    // A final response that cancels an upload waiting for 100 Continue
+    // makes its DATA and finishing calls return closed.
     [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, std::string_view bytes, http_stream_end end_stream = http_stream_end::keep_open);
     template <std::same_as<std::string> string_type>
     [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, string_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
@@ -623,6 +628,7 @@ public:
     // GOAWAY) moves directly to the final GOAWAY on begin_drain(). Both return
     // closed after a connection error, and rethrow a callback failure or
     // std::bad_alloc after poisoning the connection with internal_error.
+    // Local drain requires bound control streams.
     [[nodiscard]] http_submit_status begin_drain();
     [[nodiscard]] http_submit_status finish_drain();
     // True once this endpoint began its own drain (begin_drain() / finish_drain()).

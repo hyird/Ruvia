@@ -16,9 +16,6 @@
 namespace ruvia::detail {
 
 http_submit_status http3_control_extension_output::queue(std::span<const std::string_view> origins, std::size_t limit) {
-    if (shutdown_) {
-        return http_submit_status::invalid_state;
-    }
     const auto payload_size = http_origin_payload_size(origins, 16384);
     if (!payload_size) {
         return http_submit_status::invalid_message;
@@ -44,7 +41,7 @@ http_submit_status http3_control_extension_output::queue(std::span<const std::st
 
 std::optional<http3_transport_result> http3_control_extension_output::peek(nghttp3_conn* connection, std::int64_t control_id, std::size_t max_bytes, http3_stream_output& output) noexcept {
     peeked_ = false;
-    if (blocked_ || shutdown_ || unwritten_bytes_ == 0 || (!frame_in_progress_ && nghttp3_conn_is_stream_flushed(connection, control_id) == 0)) {
+    if (blocked_ || unwritten_bytes_ == 0 || (!frame_in_progress_ && nghttp3_conn_is_stream_flushed(connection, control_id) == 0)) {
         return std::nullopt;
     }
     if (max_bytes == 0) {
@@ -130,13 +127,6 @@ int http3_control_extension_output::acknowledge(nghttp3_conn* connection, std::i
         }
     }
     return nghttp3_conn_add_ack_offset(connection, id, bytes);
-}
-
-void http3_control_extension_output::shutdown() noexcept {
-    shutdown_ = true;
-    reset();
-    // Outstanding extension segments still consume their wire ACK ranges;
-    // later nghttp3 segments must retain their original relative offsets.
 }
 
 void http3_control_extension_output::acknowledge_frames(std::size_t bytes) noexcept {

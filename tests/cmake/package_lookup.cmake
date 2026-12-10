@@ -39,15 +39,30 @@ endforeach()
 
 file(READ "${CMAKE_CURRENT_LIST_DIR}/../../vcpkg.json" manifest)
 string(JSON expected_version GET "${manifest}" version-semver)
-if(expected_version MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+)-")
-    set(stable_version "${CMAKE_MATCH_1}")
-    # Use an optional unknown component so no dependency failure can mask
-    # accidentally accepting the stable version request.
-    find_package(ruvia "${stable_version}" CONFIG QUIET OPTIONAL_COMPONENTS unknown
+string(REGEX MATCH "^([0-9]+\\.[0-9]+)\\.([0-9]+)" stable_version "${expected_version}")
+set(stable_major_minor "${CMAKE_MATCH_1}")
+math(EXPR next_patch "${CMAKE_MATCH_2} + 1")
+
+function(expect_package_version_rejection requested_version)
+    # An optional unknown component makes the config load without looking up
+    # dependencies, so a dependency failure cannot masquerade as rejection.
+    find_package(ruvia "${requested_version}" ${ARGN} CONFIG QUIET OPTIONAL_COMPONENTS unknown
         PATHS "${package_dir}" NO_DEFAULT_PATH)
-    if(ruvia_FOUND OR NOT ruvia_CONSIDERED_CONFIGS)
-        message(FATAL_ERROR "Expected the installed ${expected_version} to be considered and rejected for stable ${stable_version}")
+    if(ruvia_FOUND OR NOT ruvia_CONSIDERED_CONFIGS OR NOT expected_version IN_LIST ruvia_CONSIDERED_VERSIONS)
+        message(FATAL_ERROR
+            "Expected the installed ${expected_version} to be considered and rejected for '${requested_version} ${ARGN}'")
     endif()
+endfunction()
+
+if(expected_version STREQUAL stable_version)
+    # A minimum version request, not EXACT: this catches AnyNewerVersion
+    # accidentally making 2.x satisfy consumers that requested the 1.x API.
+    expect_package_version_rejection("1.3.0")
+    # Same-major compatibility must not accept a version newer than the install.
+    expect_package_version_rejection("${stable_major_minor}.${next_patch}")
+else()
+    expect_package_version_rejection("${stable_version}")
+    expect_package_version_rejection("${stable_version}" EXACT)
 endif()
 
 # A consumer's stale result cannot satisfy an unknown required component.

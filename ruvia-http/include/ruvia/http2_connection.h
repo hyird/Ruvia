@@ -457,8 +457,9 @@ public:
     // not that its frames reached the socket. Frame headers are additional overhead.
     // Validate the complete input's length/terminal intent before consuming
     // anything: input beyond the declared Content-Length, or a terminal input
-    // short of it, returns {0, invalid_message}. A stream whose content is not
-    // open throws std::logic_error.
+    // short of it, returns {0, invalid_message}. A missing or reset stream, or
+    // an upload abandoned by a final response before 100 (Continue), returns
+    // {0, closed}. Other attempts without open content throw std::logic_error.
     // END_STREAM is emitted only after consuming this entire input. An empty
     // terminal input is still a DATA frame. The nghttp2 backend defers it until
     // both connection and stream send windows are positive; otherwise
@@ -476,8 +477,9 @@ public:
     // submit_data(). Content short of the declared Content-Length, or a trailer
     // field that is invalid, not permitted in request trailers (RFC 9110
     // section 6.5.1) or over the header list limit, returns invalid_message and
-    // changes nothing; a stream whose request content is not open throws
-    // std::logic_error.
+    // changes nothing. An upload abandoned by a final response before 100
+    // (Continue) returns closed, as does a missing or reset stream. Other
+    // attempts without open request content throw std::logic_error.
     [[nodiscard]] http_finish_status finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers = {});
     [[nodiscard]] http_request_content_release_status release_request_content(http_stream_id stream_id) noexcept;
     // Server push (RFC 9113 section 8.4): `request` is a regular GET or HEAD
@@ -530,8 +532,8 @@ public:
     [[nodiscard]] http_finish_status finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers);
     // Ends the open send half of either role without trailers: request
     // content, response content or an established tunnel. Same outcomes as
-    // finish_request() without trailers; a stream with no open send half
-    // throws std::logic_error.
+    // finish_request() without trailers, including closed for an abandoned
+    // upload. Other attempts without an open send half throw std::logic_error.
     [[nodiscard]] http_finish_status finish_stream(http_stream_id stream_id);
     // ORIGIN and ALTSVC payloads are limited to the smaller of the peer's
     // SETTINGS_MAX_FRAME_SIZE and 16384 bytes (nghttp2's extension frame buffer);

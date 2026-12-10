@@ -76,7 +76,7 @@ int main() {
 - 出站 HTTP、WebSocket 与隧道：见 [客户端手册](doc/ruvia-web.md#api-http-client-h)、[http_client.cpp](examples/http_client.cpp)、[http_client_advanced.cpp](examples/http_client_advanced.cpp) 与 [websocket_client.cpp](examples/websocket_client.cpp)。
 - 数据库、ORM 与 Redis（需启用对应 CMake 选项）：见 [database.cpp](examples/database.cpp)、[sql_queries.cpp](examples/sql_queries.cpp)、[orm.cpp](examples/orm.cpp)、[orm_columns.cpp](examples/orm_columns.cpp)、[orm_relations.cpp](examples/orm_relations.cpp)、[redis.cpp](examples/redis.cpp)、[redis_orm.cpp](examples/redis_orm.cpp)、[redis_streams.cpp](examples/redis_streams.cpp)、[redis_pubsub.cpp](examples/redis_pubsub.cpp)、[sessions.cpp](examples/sessions.cpp) 与 [event_loop_backends.cpp](examples/event_loop_backends.cpp)。
 - 浏览 [examples](examples) 查看全部示例源码，构建 target 列表见 [examples/CMakeLists.txt](examples/CMakeLists.txt)。
-- 完整公开 API 按 target 查阅：[ruvia-core](doc/ruvia-core.md)、[ruvia-http](doc/ruvia-http.md)、[ruvia-web](doc/ruvia-web.md)、[ruvia-db](doc/ruvia-db.md)；构建接入与示例索引见 [doc/README.md](doc/README.md)。
+- 跨库公开契约总纲见 [公开 API 契约规范](doc/api-contract.md)；完整公开 API 按 target 查阅：[ruvia-core](doc/ruvia-core.md)、[ruvia-http](doc/ruvia-http.md)、[ruvia-web](doc/ruvia-web.md)、[ruvia-db](doc/ruvia-db.md)；构建接入与示例索引见 [doc/README.md](doc/README.md)。
 
 ## 许可证
 

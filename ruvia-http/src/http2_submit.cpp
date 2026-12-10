@@ -95,7 +95,15 @@ void http2_engine::send_data(std::uint32_t stream_id, std::string_view bytes, ht
     }
 }
 
-void http2_engine::commit_connect_response_head(http2_stream_state& stream, bool terminal_remote_half) {
+void http2_engine::commit_connect_response_head(http2_stream_state& stream, const http_response_headers* headers) {
+    const bool terminal_remote_half = http2_remote_peer_half_closed(stream);
+    if (terminal_remote_half) {
+        // Acceptance must not commit without being able to publish the peer's already received FIN.
+        reserve_geometric(events_, events_.size() + 1);
+    }
+    if (headers != nullptr) {
+        apply_response_priority(stream, *headers);
+    }
     submit_header_frames(stream, http_stream_end::keep_open);
     (void)stream.accept_connect();
     stream.begin_local_content_unbounded();
@@ -218,7 +226,7 @@ http_data_submit_result http2_engine::submit_data(std::uint32_t stream_id, std::
             return {0, http_data_submit_status::expectation_pending};
         }
         if (stream->request_continue_gate().canceled()) {
-            throw std::logic_error("HTTP/2 request content was canceled");
+            return {0, http_data_submit_status::closed};
         }
     }
     // Check the whole offered input before consuming a prefix. A terminal input
@@ -281,8 +289,7 @@ http_submit_status http2_engine::submit_connect_response_head(std::uint32_t stre
     if (!head_plan_result || !append_http_binary_response_fields(fields_, response, *head_plan_result, max_http_header_bytes, generated_date)) {
         return http_submit_status::invalid_message;
     }
-    apply_response_priority(*stream, response.headers());
-    commit_connect_response_head(*stream, http2_remote_peer_half_closed(*stream));
+    commit_connect_response_head(*stream, &response.headers());
     return http_submit_status::accepted;
 }
 
@@ -299,13 +306,16 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     std::string owned_subprotocol(preparation.subprotocol());
-    commit_connect_response_head(*stream, http2_remote_peer_half_closed(*stream));
+    commit_connect_response_head(*stream, nullptr);
     return websocket_extended_connect_negotiation(std::move(owned_subprotocol), preparation.compression());
 }
 
 http_finish_status http2_engine::finish_request(std::uint32_t stream_id, std::span<const http_header_view> trailers) {
     auto* stream = find_outbound_stream(stream_id);
     if (stream == nullptr) {
+        return http_finish_status::closed;
+    }
+    if (stream->request_continue_gate().canceled()) {
         return http_finish_status::closed;
     }
     if (role_ != http_connection_role::client || stream->local_send().request_content_open() == nullptr || !stream->request_continue_gate().open()) {
@@ -354,6 +364,9 @@ http_finish_status http2_engine::finish_stream(std::uint32_t stream_id) {
     }
     const auto& local_send = stream->local_send();
     const bool request_content = local_send.request_content_open() != nullptr;
+    if (request_content && stream->request_continue_gate().canceled()) {
+        return http_finish_status::closed;
+    }
     if ((!request_content && local_send.response_content_open() == nullptr && local_send.tunnel_open() == nullptr) || (request_content && !stream->request_continue_gate().open())) {
         throw std::logic_error("HTTP/2 stream is not open for finishing");
     }

@@ -1343,7 +1343,9 @@ std::size_t http2_engine::available_local_request_streams(std::size_t local_limi
     }
     auto limit = (std::min)(local_limit, static_cast<std::size_t>(local_settings_.max_concurrent_streams_));
     limit = (std::min)(limit, static_cast<std::size_t>(peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)));
-    return limit > active_local_request_streams_ ? limit - active_local_request_streams_ : 0;
+    const auto active_capacity = limit > active_local_request_streams_ ? limit - active_local_request_streams_ : 0;
+    // Closed streams with outstanding DATA credit still occupy stream records.
+    return (std::min)(active_capacity, streams_.max_streams() - streams_.size());
 }
 
 void http2_engine::release_local_request_stream(http2_stream_state& stream) noexcept {

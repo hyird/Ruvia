@@ -1083,7 +1083,7 @@ private:
     void submit_header_frames(http2_stream_state& stream, http_stream_end end_stream);
     [[nodiscard]] std::optional<http_response_head_error> response_head_admission_error(const http2_stream_state* stream, http_status_code status) const noexcept;
     [[nodiscard]] bool commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_framed_response_head_plan& head_plan, http_stream_end end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date);
-    void commit_connect_response_head(http2_stream_state& stream, bool terminal_remote_half);
+    void commit_connect_response_head(http2_stream_state& stream, const http_response_headers* headers);
     void apply_response_priority(http2_stream_state& stream, const http_response_headers& headers);
     // Sends `bytes` (already clamped to both send windows) as DATA within this
     // call; the session drain copies them into output_ before it returns.

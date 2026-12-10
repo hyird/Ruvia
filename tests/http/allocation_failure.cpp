@@ -370,6 +370,67 @@ TEST(Ruvia, http2_cookie_completion_allocation_failure_reaches_feed) {
     EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::internal_error);
 }
 
+TEST(Ruvia, http2_connect_acceptance_allocation_failure_preserves_tunnel_end_contract) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies allocate in noexcept moves";
+    }
+    const auto exercise = [](std::size_t failure) {
+        ruvia::test::output_relay relay;
+        auto client = ruvia::http2_connection::client();
+        auto server = ruvia::http2_connection::server();
+        relay.transfer(client, server);
+        relay.transfer(server, client);
+        relay.transfer(client, server);
+
+        // The peer closes its sending half on the CONNECT request head.
+        constexpr auto stream_id = 1U;
+        constexpr auto end_headers_and_stream = 0x5;
+        std::string block;
+        ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
+        ruvia::hpack_encoder::encode_header(block, ":authority", "example.test:443");
+        std::string wire(ruvia::http2_frame_header_bytes, '\0');
+        require(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(wire)), static_cast<std::uint32_t>(block.size()), ruvia::http2_frame_type::headers, end_headers_and_stream, stream_id), "could not encode CONNECT head");
+        wire.append(block);
+        require(server.feed(wire) == ruvia::http2_feed_status::accepted, "CONNECT was not received");
+        const auto request = server.next_event();
+        require(request && request->request_head() && request->request_head()->stream_ended(), "missing half-closed CONNECT request");
+        ruvia::http_response response;
+        response.header("Date", "Wed, 21 Oct 2015 07:28:00 GMT");
+
+        std::optional<ruvia::http_submit_status> submitted;
+        std::size_t allocations = 0;
+        {
+            allocation_scope fault(failure);
+            try {
+                submitted = server.submit_connect_response_head(stream_id, response);
+            } catch (const std::bad_alloc&) {
+            }
+            allocations = allocation_index;
+        }
+        if (!submitted) {
+            if (server.connection_error()) {
+                EXPECT_EQ(server.submit_connect_response_head(stream_id, response), ruvia::http_submit_status::closed);
+                return allocations;
+            }
+            EXPECT_FALSE(server.wants_write());
+            EXPECT_FALSE(server.next_event());
+            submitted = server.submit_connect_response_head(stream_id, response);
+        }
+        require(submitted == ruvia::http_submit_status::accepted, "live connection lost its retryable CONNECT acceptance");
+        const auto end = server.next_event();
+        require(end && end->tunnel_end() && end->tunnel_end()->stream_id() == stream_id, "accepted CONNECT lost its receive end");
+        EXPECT_FALSE(server.next_event());
+        EXPECT_EQ(server.finish_stream(stream_id), ruvia::http_finish_status::accepted);
+        EXPECT_EQ(server.stream_receive_status(stream_id), ruvia::http2_stream_receive_status::closed);
+        return allocations;
+    };
+    const auto allocations = exercise((std::numeric_limits<std::size_t>::max)());
+    for (std::size_t index = 0; index < allocations; ++index) {
+        SCOPED_TRACE(index);
+        (void)exercise(index);
+    }
+}
+
 TEST(Ruvia, http2_outbound_hpack_allocation_failures_preserve_state_and_reclaim_memory) {
     const auto baseline = exercise_warmed_outbound_compression((std::numeric_limits<std::size_t>::max)());
     ASSERT_FALSE(baseline.failed_);

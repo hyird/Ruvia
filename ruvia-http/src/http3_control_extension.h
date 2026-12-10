@@ -56,12 +56,6 @@ public:
         blocked_ = false;
     }
 
-    void shutdown() noexcept;
-
-    [[nodiscard]] bool shutdown_requested() const noexcept {
-        return shutdown_;
-    }
-
     [[nodiscard]] bool flushed() const noexcept {
         return unwritten_bytes_ == 0;
     }
@@ -76,7 +70,6 @@ private:
     std::size_t unwritten_bytes_{0};
     std::size_t write_frame_{0};
     bool blocked_{false};
-    bool shutdown_{false};
     bool peeked_{false};
     bool frame_in_progress_{false};
 };

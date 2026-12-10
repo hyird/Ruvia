@@ -1,6 +1,6 @@
 # `ruvia-http` 协议层 API 手册
 
-`ruvia-http`（CMake target `ruvia::http`）是 Ruvia 的纯 Sans-I/O HTTP 协议引擎：HTTP/1.0、HTTP/1.1、HTTP/2（HPACK）、HTTP/3（QPACK、QUIC）、内容与传输编码、Multipart、SSE、Range、Cookie、缓存与条件请求、CORS、WebSocket、RFC 9297 Capsule / HTTP Datagram、RFC 9298 `CONNECT-UDP`、PROXY protocol 与编译期 `fixed_string` 原语。它只在调用期间借用输入视图，产出纯值状态、事件与写出计划；不执行 socket I/O，不持有定时器或线程，也不依赖 `ruvia::core`、Asio、OpenSSL 或 mimalloc。异步驱动、TLS、声明式 `RUVIA_MODEL`/JSON/Form 编解码校验与应用框架由 [`ruvia-web`](ruvia-web.md) 提供，运行时原语见 [`ruvia-core`](ruvia-core.md)，构建总入口见 [README](README.md)。
+`ruvia-http`（CMake target `ruvia::http`）是 Ruvia 的纯 Sans-I/O HTTP 协议引擎：HTTP/1.0、HTTP/1.1、HTTP/2（HPACK）、HTTP/3（QPACK、QUIC）、内容与传输编码、Multipart、SSE、Range、Cookie、缓存与条件请求、CORS、WebSocket、RFC 9297 Capsule / HTTP Datagram、RFC 9298 `CONNECT-UDP`、PROXY protocol 与编译期 `fixed_string` 原语。它只在调用期间借用输入视图，产出纯值状态、事件与写出计划；不执行 socket I/O，不持有定时器或线程，也不依赖 `ruvia::core`、Asio、OpenSSL 或 mimalloc。异步驱动、TLS、声明式 `RUVIA_MODEL`/JSON/Form 编解码校验与应用框架由 [`ruvia-web`](ruvia-web.md) 提供，运行时原语见 [`ruvia-core`](ruvia-core.md)，跨四库共享的公开契约见[全局公开 API 契约规范](api-contract.md)，构建总入口见 [README](README.md)。
 
 本手册以 `ruvia-http/CMakeLists.txt` 中 `ruvia_install_public_headers(http ...)` 安装的头文件为唯一公开范围：每个安装头在[第 4–14 章](#3-公开头索引)有一个带稳定锚点 `api-<文件名>-h` 的小节，列出其全部非 `detail` 公开声明与契约。`namespace detail` 符号、`RUVIA_DETAIL_*` 宏、`src/` 内部头、private/protected 成员与编译器隐式生成成员不属于公开契约。
 
@@ -112,7 +112,7 @@
 | --- | --- |
 | CMake target | `ruvia::http`（静态库 `ruvia-http`，导出名 `http`，`find_package(ruvia REQUIRED COMPONENTS http)`）；PUBLIC 编译定义与选项见 [公开编译定义与选项](README.md#21-cmake-选项与条件编译宏) |
 | 构建开关 | `RUVIA_BUILD_HTTP`（默认 `ON`）。`RUVIA_BUILD_WEB` 要求它开启 |
-| 私有依赖 | zlib（gzip / deflate）、Brotli 编码与解码库、Zstandard；启用 HTTP/2 时另有 nghttp2，启用 HTTP/3 时另有 nghttp3 1.17+ 与 ngtcp2 core。所有第三方 C 库均以 `PRIVATE` 链接并隐藏在实现层后（`http3_quic_connection.h` 以 PIMPL 隔离 ngtcp2，仅前置声明不透明 `ngtcp2_conn` 与 `ngtcp2_callbacks`） |
+| 私有依赖 | zlib（gzip / deflate）、Brotli 编码与解码库、Zstandard；启用 HTTP/2 时另有 nghttp2，启用 HTTP/3 时另有 nghttp3 1.18.0+ 与 ngtcp2 core。第三方 C 库在实现层链接；`http3_quic_connection.h` 只前置声明不透明 `ngtcp2_conn` 与 `ngtcp2_callbacks`。 |
 | `RUVIA_ENABLE_HTTP2`（默认 `ON`） | 编译 nghttp2 会话实现，安装 [`"ruvia/http2_connection.h"`](#api-http2-connection-h)、[`"ruvia/http2_hpack.h"`](#api-http2-hpack-h) 与 [`"ruvia/http2_observation.h"`](#api-http2-observation-h) |
 | `RUVIA_ENABLE_HTTP3`（默认 `ON`） | 编译 nghttp3 / ngtcp2 实现，安装 [`"ruvia/http3_connection.h"`](#api-http3-connection-h)、[`"ruvia/http3_observation.h"`](#api-http3-observation-h)、[`"ruvia/http3_quic_connection.h"`](#api-http3-quic-connection-h)（下游无需安装或包含 `<ngtcp2/ngtcp2.h>`）；与 `RUVIA_ENABLE_HTTP2` 相互独立 |
 | 无条件安装 | 其余 69 个公开头，包括 [`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/http2_push.h"`](#api-http2-push-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/quic_varint.h"`](#api-quic-varint-h) 与 [`"ruvia/fixed_string.h"`](#api-fixed-string-h)（声明式模型、JSON/Form 与校验头已迁至 [`ruvia-web`](ruvia-web.md#web-headers)） |
@@ -151,15 +151,19 @@ if (step.holds<ruvia::decode_need_input>()) {
 
 ## 2. 通用契约
 
-本章只总述跨头共享的规则；每个 API 的具体前置条件、借用区间与错误值写在其定义头的小节中。
+本章只总述跨头共享的规则（跨四库总契约见[全局公开 API 契约规范](api-contract.md)）；每个 API 的具体前置条件、借用区间与错误值写在其定义头的小节中。
 
 ### 2.1 借用与生命周期
 
 - **调用期借用**：协议对象在调用期间读取 `std::string_view`、`std::span`、[`http_io_buffer`](#api-http-io-buffer-h) 等输入；结果中的视图借用的对象（输入、调用方提供的 scratch / `storage`、解析器内部存储或事件自身存储）由各 API 明确说明，视图在该对象被修改、移动、重置或销毁后失效。显式构造 `std::string_view` / `std::span` 不会延长 owner 寿命。
-- **编译期借用防线**：跨表达式留存视图的入口使用 [`borrowed_text`](#api-borrowed-text-h) 或 `borrowed_span<T>`，以 `= delete` 重载拒绝绑定右值临时 `std::string`、临时拥有型连续容器与 `std::initializer_list`；返回借用的访问器标注 [`RUVIA_LIFETIMEBOUND`](#api-borrowed-text-h)。借用宿主内部存储的访问器及 HTTP/1 正文解码入口限定为左值（`&` / `const&`），对应右值重载为 `= delete`；拥有型内容只经右值 `take_*() &&` 提取，提取后源对象只可 `reset()` 或析构。
-- **借用范围不拥有存储**：`std::span`、`borrowed_span<T>` 与 `http_header_range_view` 满足 `std::ranges::borrowed_range`，其迭代器不依赖视图对象本身存活，但底层字段、文本与容器仍须存活且不发生使视图失效的修改。返回借用的首部查找接受拥有型容器 / 消息左值、临时借用范围，以及 `headers()` 返回借用范围的临时消息；拒绝临时拥有型容器 / 消息。同步只读参数 `const http_header_range_view&` 可以在一次调用内读取临时 owner，不代表从该调用返回的视图可继续借用它。
+- **编译期借用防线与序列传参分工**：
+  - **跨表达式留存借用**：保存在选项聚合或消息视图中的入口使用 [`borrowed_text`](#api-borrowed-text-h) 或 [`borrowed_span<T>`](#api-borrowed-text-h)，以 `= delete` 重载拒绝绑定右值临时拥有型连续容器与 `std::initializer_list`；返回借用的访问器标注 [`RUVIA_LIFETIMEBOUND`](#api-byte-view-h)。
+  - **当前调用同步消费序列**：仅在当前完整调用表达式内同步读取完毕的只读列表形参使用按值传递、不可拷贝/不可移动的 [`argument_list<T>`](#api-borrowed-text-h)，同时接受 `{...}` 花括号列表、具名/临时连续容器与 `std::span`；但若元素本身携带借用视图（如 [`http_header_view`](#api-http-header-h)），其指向的底层字符存储是仅在调用期内消费还是被返回值继续借用，由具体 API 契约规定。
+  - **空 C 字符串指针规整**：`borrowed_text(const char*)`、`http_header_view(const char*, const char*)`、`http_forwarded_header_spec(const char*, ...)` 对带类型的空 `const char*` 均安全规整为空视图（不调用 `strlen(nullptr)`）；拥有型出站负载 [`outbound_bytes`](#api-outbound-bytes-h) 显式 `outbound_bytes(std::nullptr_t) = delete` 拒绝无类型 `nullptr` 字面量，并在运行期将带类型的空 `const char*` / `char*` 安全规整为空文本。
+  - **左值借用与右值 `take_*() &&` 提取后状态**：借用宿主内部存储的访问器及 HTTP/1 正文解码入口限定为左值（`&` / `const&`），对应右值重载为 `= delete`。右值 `take_*() &&` 提取按宿主职责分为两类：① **单次提取解析器状态机**（[`http1_server_request_parser::take_parsed_request() &&`](#api-http1-server-request-h)）一次性移出 `request_`、`body_plan_` 与 `connection_plan_` 并在原处留下默认值，解析器仍保持 `finished` 终态（再次 `parse()` 抛 `std::logic_error`），此后只应 `reset()` 或析构；② **值对象、事件载体与聚合计划对象**（`outbound_bytes::take_text()/take_bytes()`、`http_response::take_headers()/take_body()`、`multipart_part::take_name()/take_filename()/take_content_type()`、`prepared_http1_client_request::take_exchange_state()`、`http_client_resolved_redirect::take_target()/take_host()`、`http1_websocket_handshake_plan::take_subprotocol()`、`http_stream_data_event::take_bytes()/take_text()/take_credit()` 等）仅移出并腾空对应子字段，其余状态仍有效可观察，但须遵守依赖该子字段的前置条件或调用顺序（如 [`http_client_resolved_redirect::take_host()`](#api-http-client-redirect-h) 后调用 `origin()` 抛 `std::invalid_argument`，[`http1_websocket_handshake_plan::take_subprotocol()`](#api-websocket-handshake-h) 后 `for_each_response_part()` 不再输出 `Sec-WebSocket-Protocol`）。
+- **借用范围不拥有存储**：`std::span`、`borrowed_span<T>` 与 `http_header_range_view` 满足 `std::ranges::borrowed_range`，其迭代器不依赖视图对象本身存活，但底层字段、文本与容器仍须存活且不发生使视图失效的修改。返回借用的首部查找接受拥有型容器 / 消息左值、临时借用范围，以及 [`http_borrowed_header_source`](#api-http-header-h) 允许的借用型临时消息；拒绝临时拥有型容器 / 消息。同步只读参数 `const http_header_range_view&` 可以在一次调用内读取临时 owner，不代表从该调用返回的视图可继续借用它。
 - **线性凭证**：流控信用（[`http_received_data_credit`](#api-http-multiplexed-stream-h)）只可移动；析构时把精确字节数归还签发连接。
-- **回调重入**：观察器与回调只在对应的 `feed()` / `read_stream()` / `next_event()` 等调用内同步执行，记录仅在回调期间有效；回调返回前不得修改、重入、移动或销毁宿主对象。
+- **回调三要素与异常置毒**：① **持有者与生存期**：连接状态机长期持有的函数指针 + `void* context`（`context` 借用至连接销毁或解绑；[`http3_received_data_credit_sink`](#api-http3-connection-h) 由内部引用计数账本持有并在连接析构时自动解绑）vs 仅单次同步调用期借用的模板 visitor、[`hpack_field_callback`](#api-http2-hpack-h) 或函数指针（不跨调用留存）；② **执行上下文与调用次数**：全部在调用方当前线程的触发入口（`feed()` / `read_stream()` / `drain_output_batch()` / `next_event()` / `decode()` / `receive_datagram()` / `next_datagram()` / `expire_timers()` 或信用凭证析构）内同步内联执行，无后台异步投递，按具体入口区分每帧/每字段持续观察与单次事务/构造期回调；③ **重入禁令与异常后果**：标 `noexcept` 的观察器、信用回调与 QUIC 宿主回调严禁抛异常，且除明确声明的例外（[`http2_data_output_observer`](#api-http2-connection-h) 允许在游标提交后继续 `submit_*` 或 `drain_output_batch`）外，回调返回前严禁修改、重入、移动或销毁宿主；允许抛异常的 [`hpack_decoder::decode`](#api-http2-hpack-h) 回调与 [`http_capsule_decoder::feed`](#api-http-capsule-h) 回调一旦抛错，解码器分别进入中毒态或 `codec_state::failed`（`truncated`），直至显式 `reset()`。
 
 ### 2.2 增量解析与消费字节
 
@@ -189,7 +193,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 ### 2.4 失败原子性
 
 - **两阶段提交**：多步变更先在候选副本或预留容量上完成校验与分配，全部成功后再以不抛异常的步骤提交；失败（含 `std::bad_alloc`）保留原值，恢复资源后可用同一输入重试。各头的“失败保留原内容 / 原窗口”说明即此契约的具体范围。
-- **不可回滚的例外**：基于 nghttp2 / nghttp3 / HPACK 动态表的状态无法事务回滚；分配失败或回调异常使对应连接或解码器进入致命状态，具体后果在 [11.4](#api-http2-connection-h)、[11.5](#api-http2-hpack-h)、[12.1](#api-http3-connection-h) 写明。
+- **不可回滚的例外与置毒恢复**：底层动态表或原生流无法事务回滚的状态机按生命周期分为两类：① **无 `reset()`、中毒或致命失败后必须淘汰销毁的单生命周期连接状态机**——[`http2_connection`](#api-http2-connection-h)、[`http3_connection`](#api-http3-connection-h) 与 [`http3_quic_connection`](#api-http3-quic-connection-h)；② **有 `reset()`、中毒或异常失败后必须显式调用 `reset()` 重建/重置方可复用的流式编解码器**——[`hpack_decoder`](#api-http2-hpack-h) 与 [`hpack_encoder`](#api-http2-hpack-h)、[`http_content_decoder`](#api-http-content-codec-h) 与 [`http_content_encoder`](#api-http-content-codec-h)（抛出 `std::bad_alloc` 或 `http_content_codec_error` 后进入 `codec_state::failed`）、[`http_transfer_coding_stack_decoder`](#api-http-transfer-coding-h)、[`http_capsule_decoder`](#api-http-capsule-h)（回调抛异常置 `codec_state::failed` + `truncated`）。具体后果在各头小节写明。
 - **退役顺序**：拥有资源的对象在赋值、清空或重分配时先提交新状态，再释放旧存储，释放过程（含运行时提供的 `release` 回调）观察到的总是已提交的新状态；适用的类型在其头小节注明。
 
 ## 3. 公开头索引
@@ -256,8 +260,8 @@ if (step.holds<ruvia::decode_need_input>()) {
 | [10.5](#api-http1-server-response-h) | `ruvia/http1_server_response.h` | 无条件 | 服务端响应头计划与写出 |
 | [10.6](#api-http1-client-request-h) | `ruvia/http1_client_request.h` | 无条件 | 客户端请求写出 |
 | [10.7](#api-http1-client-response-h) | `ruvia/http1_client_response.h` | 无条件 | 客户端响应头解析 |
-| [11.1](#api-http-multiplexed-stream-h) | `ruvia/http_multiplexed_stream.h` | 无条件 | HTTP/2 与 HTTP/3 共享事件、状态与流控凭证 |
-| [11.2](#api-http2-frame-h) | `ruvia/http2_frame.h` | 无条件 | HTTP/2 帧与字段观察记录 |
+| [11.1](#api-http-multiplexed-stream-h) | `ruvia/http_multiplexed_stream.h` | 无条件 | HTTP/2 与 HTTP/3 共享事件、状态、H3 错误码与流控凭证 |
+| [11.2](#api-http2-frame-h) | `ruvia/http2_frame.h` | 无条件 | HTTP/2 连接前言、帧头编解码与明文前言探测 |
 | [11.3](#api-http2-push-h) | `ruvia/http2_push.h` | 无条件 | Server Push 承诺请求与事件 |
 | [11.4](#api-http2-connection-h) | `ruvia/http2_connection.h` | `RUVIA_ENABLE_HTTP2` | HTTP/2 连接状态机（包含 `http2_observation.h`） |
 | [11.5](#api-http2-hpack-h) | `ruvia/http2_hpack.h` | `RUVIA_ENABLE_HTTP2` | 独立 HPACK 编解码 |
@@ -294,14 +298,14 @@ public:
     constexpr borrowed_text(const char* value) noexcept;
     template <typename traits_type, typename allocator_type>
     constexpr borrowed_text(const std::basic_string<char, traits_type, allocator_type>& value) noexcept;
-    template </* 临时拥有型 std::basic_string<char, ...> 右值 */ string>
+    template </* 临时拥有型 char 连续容器右值 */ string>
     borrowed_text(string&&) = delete;
 
     constexpr borrowed_text& operator=(std::string_view value) noexcept;
     constexpr borrowed_text& operator=(const char* value) noexcept;
     template <typename traits_type, typename allocator_type>
     constexpr borrowed_text& operator=(const std::basic_string<char, traits_type, allocator_type>& value) noexcept;
-    template </* 临时拥有型 std::basic_string<char, ...> 右值 */ string>
+    template </* 临时拥有型 char 连续容器右值 */ string>
     borrowed_text& operator=(string&&) = delete;
 
     [[nodiscard]] constexpr std::string_view view() const noexcept;
@@ -328,12 +332,12 @@ static_assert(sizeof(borrowed_text) == sizeof(std::string_view));
 | `borrowed_text(std::string_view)` / `operator=(std::string_view)` | 原样借用该视图。显式构造的 `string_view` 不会延长其 owner 寿命，调用方自行负责。 |
 | `borrowed_text(const char*)` / `operator=(const char*)` | 借用以 NUL 结尾的 C 字符串（通常是字符串字面量）；`nullptr` 规范化为与默认构造相同的空视图，而不是未定义行为。空文本是否合法由消费入口决定。 |
 | `borrowed_text(const std::basic_string<char, ...>&)` / 对应 `operator=` | 借用命名的（左值）拥有型字符串；任意 traits/allocator 均可。该字符串被修改或销毁后视图失效。 |
-| `borrowed_text(string&&) = delete` / `operator=(string&&) = delete` | 拒绝任何 `std::basic_string<char, ...>` 右值（含 `const` 右值，例如函数返回的 `std::string` 或 `std::move(s)`）。这样的绑定会让被保存的视图在使用点悬垂，因此在编译期报错。需要传入生成的字符串时先保存为命名 owner。 |
+| `borrowed_text(string&&) = delete` / `operator=(string&&) = delete` | 拒绝任何元素为 `char` 的临时拥有型连续容器右值（含 `const` 右值，例如函数返回的 `std::string`、`std::vector<char>`、`std::array<char, N>` 或 `std::move(s)`）。这样的绑定会让被保存的视图在使用点悬垂，因此在编译期报错。需要传入生成的字符串时先保存为命名 owner。 |
 | `view()` / `operator std::string_view()` | 返回被借用的视图，借用区间同源存储。 |
 | `data()` / `size()` / `empty()` | 同 `std::string_view` 对应成员。 |
 | `operator==`（4 个 friend 重载） | 按字节比较文本内容，可与 `borrowed_text`、`std::string_view`、`const char*`（`nullptr` 视为空）及任意 `std::basic_string<char, ...>` 比较。 |
 
-#### 4.1.3 `template <typename element_type> class borrowed_span`
+#### 4.1.2 `template <typename element_type> class borrowed_span`
 
 ```cpp
 namespace ruvia {
@@ -402,7 +406,7 @@ options.columns_ = columns;                    // 具名 owner：接受
 // options.columns_ = std::vector<...>{...};    // 临时容器：编译期拒绝
 ```
 
-#### 4.1.4 `template <typename element_type> class argument_list`
+#### 4.1.3 `template <typename element_type> class argument_list`
 
 ```cpp
 namespace ruvia {
@@ -422,19 +426,58 @@ public:
 
     [[nodiscard]] constexpr std::span<const element_type> span() const& noexcept RUVIA_LIFETIMEBOUND;
     std::span<const element_type> span() const&& = delete;
+
+    [[nodiscard]] constexpr std::size_t size() const noexcept;
+    [[nodiscard]] constexpr bool empty() const noexcept;
+
+    [[nodiscard]] constexpr auto begin() const& noexcept RUVIA_LIFETIMEBOUND;
+    auto begin() const&& = delete;
+
+    [[nodiscard]] constexpr auto end() const& noexcept RUVIA_LIFETIMEBOUND;
+    auto end() const&& = delete;
+
+    [[nodiscard]] constexpr const element_type& operator[](std::size_t index) const& noexcept RUVIA_LIFETIMEBOUND;
+    const element_type& operator[](std::size_t) const&& = delete;
 };
 }
 ```
 
-按值接收、并在函数返回前同步消费完毕的只读参数列表。与 `borrowed_span` 不同，它接受花括号列表和临时容器：这些存储至少存活到整个调用表达式结束，足够同步消费者使用。`argument_list` 不可复制或移动；这不会延长源存储的寿命。不得保存参数或从中取得的视图供调用结束后使用。`span()` 只能在左值上调用。
+按值接收、并在函数返回前同步消费完毕的只读参数列表。与 `borrowed_span` 不同，它接受花括号列表和临时容器：这些存储至少存活到整个调用表达式结束，足够同步消费者使用。`argument_list` 不可复制或移动；这不会延长源存储的寿命。不得保存参数或从中取得的视图供调用结束后使用。`span()`、`begin()`、`end()`、`operator[]`（前置条件 `index < size()`，越界为未定义行为）均限定在左值 `argument_list` 上调用，右值重载 `= delete`。
 
-#### 4.1.5 `class static_text`、`class static_bytes` 与 `borrowed_bytes`
+#### 4.1.4 `class static_text`、`class static_bytes` 与 `borrowed_bytes`
 
-- **`static_text`**：编译期校验静态存储字符数组或 `std::string_view`，拒绝栈局部或运行期存储；数组构造仅移除末尾 NUL，保留内嵌 NUL；提供 `view() -> std::string_view` 与 `bytes() -> byte_view`。
-- **`static_bytes`**：编译期校验静态存储 `const std::byte (&)[n]` 或 `byte_view`；提供 `view() -> byte_view`。
+```cpp
+namespace ruvia {
+class static_text final {
+public:
+    constexpr static_text() noexcept = default;
+    template <std::size_t n>
+    consteval explicit static_text(const char (&literal)[n]) noexcept;
+    consteval explicit static_text(std::string_view value) noexcept;
+
+    [[nodiscard]] constexpr std::string_view view() const noexcept;
+    [[nodiscard]] byte_view bytes() const noexcept;
+};
+
+class static_bytes final {
+public:
+    constexpr static_bytes() noexcept = default;
+    template <std::size_t n>
+    consteval explicit static_bytes(const std::byte (&literal)[n]) noexcept;
+    consteval explicit static_bytes(byte_view value) noexcept;
+
+    [[nodiscard]] constexpr byte_view view() const noexcept;
+};
+
+using borrowed_bytes = borrowed_span<std::byte>;
+}
+```
+
+- **`static_text`**：`consteval` 构造函数在编译期校验静态存储字符数组或 `std::string_view`，拒绝栈局部或运行期存储；数组构造仅剥离末尾单个 NUL 终结符（若 `literal[n - 1] == '\0'`），保留内嵌 NUL；提供 `view() -> std::string_view` 与 `bytes() -> byte_view`。
+- **`static_bytes`**：`consteval` 构造函数在编译期校验静态存储 `const std::byte (&)[n]` 或 `byte_view`；提供 `view() -> byte_view`。
 - **`using borrowed_bytes = borrowed_span<std::byte>;`**：防悬垂只读二进制字节切片，拒绝右值 `std::vector<std::byte>` / `std::array<std::byte, N>` 与 `std::initializer_list<std::byte>`。
 
-#### 4.1.6 ASCII 比较与唯一查找 `unique_lookup`
+#### 4.1.5 ASCII 比较与唯一查找 `unique_lookup`
 
 ```cpp
 namespace ruvia {
@@ -544,7 +587,7 @@ ruvia-web 另有基于同一机制的强类型，见 [ruvia-web](ruvia-web.md)�
 ### 4.3 `"ruvia/decimal_text.h"`
 <a id="api-decimal-text-h"></a>
 
-通用十进制文本原语（不限于 HTTP）：严格整数与有限浮点解析、饱和解析与加法、整数与浮点格式化。全部为头内模板或 `constexpr`/`inline` 函数。源码：[`ruvia-http/include/ruvia/decimal_text.h`](../ruvia-http/include/ruvia/decimal_text.h)
+通用十进制文本原语（不限于 HTTP）：严格整数与有限浮点解析、饱和解析与加法、整数与浮点格式化。全部为头内模板或 `constexpr`/`inline` 函数。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/decimal_text.h`](../ruvia-http/include/ruvia/decimal_text.h)
 
 #### 4.3.1 自由函数与常量
 
@@ -667,7 +710,7 @@ inline void append_upper_hex(std::string& output, std::string_view bytes);
 | --- | --- |
 | `decode_hex_nibble(c)` | 解码一位十六进制数字（大小写均可），非十六进制字符返回 `-1` |
 | `lower_hex_digit(value)` / `upper_hex_digit(value)` | 把 `value` 低 4 位编码为小写 / 大写十六进制字符 |
-| `decode_hex(input, output)` | 大小写兼容的零分配批量解码；奇数长度、非法数字、容量不足或会覆盖未读输入的重叠返回 `std::nullopt`；支持从输入起点就地解码 |
+| `decode_hex(input, output)` | 大小写兼容的零分配批量解码；奇数长度、`output` 容量不足或 `output` 起点严格落在未读 `input` 内部时在写入前即返回 `std::nullopt`；支持从输入起点就地解码。若输入中途遇到非法十六进制字符则返回 `std::nullopt`，此时 `output` 前缀可能已被写入已解码字节（不回滚 `output` 原内容） |
 | `is_lower_hex(input, required_length)` | 恰好指定十六进制位数且仅含 `0-9a-f` |
 | `encode_lower_hex(output, bytes)` / `encode_upper_hex(output, bytes)` | 向 `output` 开头写 `2 * bytes.size()` 个字符并返回借用切片；`output` 过小时在写入前抛 `std::invalid_argument`；支持任意重叠与就地编码 |
 | `append_lower_hex(output, bytes)` / `append_upper_hex(output, bytes)` | 追加编码结果，支持 `bytes` 别名 `output`；长度溢出抛 `std::length_error` 且保留 `output` |
@@ -698,9 +741,9 @@ enum class base64_decode_padding : std::uint8_t { required, forbidden, optional 
 }
 ```
 
-- **编码与解码枚举分离**：编码端使用 `base64_charset`（`standard` `+/`、`url_safe` `-_`）与 `base64_padding`（`required` `=` 补齐 4 的倍数、`forbidden` 无 `=`），在类型层排除 `both`/`optional`；解码端使用 `base64_decode_charset`（增 `both`）与 `base64_decode_padding`（增 `optional`）。缓冲不足或非法枚举值在写入前抛 `std::invalid_argument`。
+- **编码与解码枚举分离**：编码端使用 `base64_charset`（`standard` `+/`、`url_safe` `-_`）与 `base64_padding`（`required` `=` 补齐 4 的倍数、`forbidden` 无 `=`），在类型层排除 `both`/`optional`；解码端使用 `base64_decode_charset`（增 `both`）与 `base64_decode_padding`（增 `optional`）。缓冲不足或非法枚举值在写入前抛 `std::invalid_argument`；`base64_encoded_size`（及内部调用它的 `base64_encode`）在编码长度超出 `std::size_t` 时抛 `std::length_error`。
 - **`base64_encode`**：写入 `output` 开头并返回切片（支持任意重叠与就地编码），或单参直接返回拥有型 `std::string`。
-- **`base64_decode`**：零分配规范解码（RFC 4648 §3.5 拒绝单字符末量子与非零未用位，拒绝覆盖未读输入的重叠），返回解码字节数或 `std::nullopt`。
+- **`base64_decode`**：零分配规范解码（RFC 4648 §3.5 拒绝单字符末量子与非零未用位），返回解码字节数或 `std::nullopt`。`output` 容量不足、非法枚举选项或 `output` 起点严格落在未读 `input` 内部时在写入前返回 `std::nullopt`；输入中途遇到非法 Base64 字符或非法末量子返回 `std::nullopt` 时，`output` 前缀可能已被写入已解码字节（不回滚 `output` 原内容）。
 
 ---
 
@@ -882,6 +925,7 @@ static_assert(std::is_trivially_copyable_v<ip_address>);
 | 默认构造 | `0.0.0.0`（IPv4）。 |
 | `ipv4(bytes)` / `ipv6(bytes, scope_id)` | 由网络序字节构造。 |
 | `try_parse(text)` | 解析完整地址字面量：不带前导零的点分十进制 IPv4，或 RFC 4291 §2.2 IPv6 文本并可带数字 `%zone`。方括号、端口、首尾空白与内嵌 NUL 均返回 `std::nullopt`。 |
+| `ip_address(text)` | 本地严格解析构造（`explicit`）：语法与 `try_parse(text)` 完全一致，非法文本抛 `std::invalid_argument`。 |
 | `family()` / `scope_id()` | 地址族与 zone（IPv4 恒为 0）。 |
 | `bytes() const&` | IPv4 返回 4 字节、IPv6 返回 16 字节的网络序视图，借用 `*this`；右值重载 `= delete`，拒绝从临时地址取借用。 |
 | `is_ipv4_mapped()` | 是否为无 zone 的 `::ffff:a.b.c.d`。 |
@@ -1024,12 +1068,12 @@ enum class codec_state : std::uint8_t {
 | `finished` | 1 | 已完整处理一条消息/一个编码体。 |
 | `failed` | 2 | 遇到数据错误（或资源错误）后停止。 |
 
-有状态处理器统一暴露 `codec_state state()` 与显式 `reset()`。只有 `reset()` 能让 `finished` 或 `failed` 的处理器回到 `active`；在此之前处理器不再接收输入，按两类之一处理后续调用：
+有状态处理器统一暴露 `codec_state state()` 与显式 `reset()`。只有 `reset()` 能让 `finished` 或 `failed` 的处理器回到 `active`；在此之前处理器不再接收输入，按下表处理后续调用（无状态单步读帧函数如 [`websocket_try_read_frame`](#api-websocket-frame-h) 也复用 `decode_step` 返回形状）：
 
 | 类别 | 成员 | 终态后再次调用 |
 | --- | --- | --- |
-| 终态结果供提取的解析器 | [`http1_server_request_parser`](#api-http1-server-request-h) 与 [`http1_client_response_parser`](#api-http1-client-response-h) 的 `parse()`、[`proxy_protocol_parser`](#api-proxy-protocol-h) 与 [`sse_parser`](#api-http-server-sent-events-h) 的 `parse()`、[`multipart_parser::feed()`](#api-http-multipart-h) | 抛 `std::logic_error`。 |
-| 流式解码器 | [`http_content_decoder`](#api-http-content-codec-h)、[`http1_chunked_body_decoder`](#api-http1-chunked-body-h)、[传输编码栈](#api-http-transfer-coding-h)、[`http1_body_decoder`](#api-http1-message-body-h)、[Capsule 解码器](#api-http-capsule-h) 的 `decode()` / `feed()` / `poll()`，以及 `multipart_parser::poll()` | 重放同一终态结果，`consumed_bytes()` 为 0，状态不变。 |
+| 终态结果供提取的解析器与有状态编码器 | [`http1_server_request_parser`](#api-http1-server-request-h) 与 [`http1_client_response_parser`](#api-http1-client-response-h) 的 `parse()`、[`proxy_protocol_parser`](#api-proxy-protocol-h) 与 [`sse_parser`](#api-http-server-sent-events-h) 的 `parse()`、[`multipart_parser::feed()`](#api-http-multipart-h)、[`http_content_encoder`](#api-http-content-codec-h) 的 `write()` / `finish()` / `encode()` | 抛 `std::logic_error`（`http_content_encoder` 在非初始已写入态调用 `encode()` 亦抛 `std::logic_error`；异常失败进入 `codec_state::failed` 后须 `reset()`）。 |
+| 流式解码器 | [`http_content_decoder`](#api-http-content-codec-h)、[`http1_chunked_body_decoder`](#api-http1-chunked-body-h)、[`http_transfer_coding_stack_decoder`](#api-http-transfer-coding-h)、[`http1_body_decoder`](#api-http1-message-body-h)、[`http_capsule_decoder`](#api-http-capsule-h) 的 `decode()` / `feed()` / `poll()`，以及 `multipart_parser::poll()` | 重放同一终态结果，`consumed_bytes()` 为 0，状态不变。 |
 
 #### 4.8.2 备选项类型
 
@@ -1041,6 +1085,12 @@ struct decode_complete final {};
 class decode_output final {
 public:
     explicit constexpr decode_output(std::string_view text) noexcept;
+    template </* 临时拥有型 char 连续容器右值 */ text_type>
+    decode_output(text_type&&) = delete;
+    template <typename element_type>
+        requires std::same_as<std::remove_cv_t<element_type>, char>
+    decode_output(std::initializer_list<element_type>) = delete;
+
     [[nodiscard]] constexpr std::string_view text() const noexcept;
     [[nodiscard]] byte_view bytes() const noexcept;
 };
@@ -1189,19 +1239,19 @@ public:
 }
 ```
 
-一次读操作填充 `prepare()` 或 `prepare_spare()` 返回的 span，再以 `commit()` 发布实际写入的字节。未初始化字节永远不属于可读窗口。所有存储借用（`data()`、`view()`、`prepare()`、`prepare_spare()`）只接受左值宿主，右值重载 `= delete`；存储必须存活到可读视图或可写 span 被消费为止，包括挂起中的异步 I/O。
+一次读操作填充 `prepare()` / `prepare_bytes()` 或 `prepare_spare()` / `prepare_spare_bytes()` 返回的 span，再以 `commit()` 发布实际写入的字节。未初始化字节永远不属于可读窗口。所有存储借用（`data()`、`view()`、`bytes()`、`mutable_bytes()`、`prepare()`、`prepare_bytes()`、`prepare_spare()`、`prepare_spare_bytes()`）只接受左值宿主，右值重载 `= delete`；存储必须存活到可读视图或可写 span 被消费为止，包括挂起中的异步 I/O。
 
 | 成员 | 语义 |
 | --- | --- |
 | 默认构造 | 空，无存储。 |
 | 移动构造 / 移动赋值 | 接管存储与窗口，源对象变为无存储的空缓冲；不分配。移动赋值释放目标原有存储并使其借用失效；自移动无操作。不可复制。 |
-| `data()` / `view()` / `size()` / `empty()` | 可读字节。 |
+| `data()` / `view()` / `bytes()` / `mutable_bytes()` / `size()` / `empty()` | 当前可读窗口的字符指针、只读字符视图（`std::string_view`）、只读字节视图（`byte_view`）、可写字节视图（`mutable_byte_view`）及长度；借用访问器右值重载均为 `= delete`。 |
 | `capacity()` | 不重分配可容纳的字节数，含可读字节。 |
 | `capacity_after_write(bytes)` | 预测 `prepare(bytes)` 或追加同样字节数后的容量；不移动数据、不分配、不使借用失效。超出可寻址范围时抛 `std::length_error`。 |
-| `prepare(bytes)` | 返回恰好 `bytes` 个未初始化的可写字节，位于可读字节之后。已消费前缀覆盖存活字节且能腾出空间时先压缩，否则按几何级数增长以摊销小块读写。大小超出可寻址范围时抛 `std::length_error`；分配失败抛 `std::bad_alloc`，原窗口与已借用字节保留，可在恢复资源后重试。 |
-| `prepare_spare()` | 返回当前可写尾部而不增长；仅当尾部为空且已消费前缀覆盖存活字节时回收前缀。即使 `capacity() > size()` 也可能返回空 span：需要空间的读取方须先 `prepare(n)`，并按实际 span 长度读取。 |
+| `prepare(bytes)` / `prepare_bytes(bytes)` | 返回恰好 `bytes` 个未初始化的可写字符（`std::span<char>`）或字节（`mutable_byte_view`），位于可读字节之后。已消费前缀覆盖存活字节且能腾出空间时先压缩，否则按几何级数增长以摊销小块读写。大小超出可寻址范围时抛 `std::length_error`；分配失败抛 `std::bad_alloc`，原窗口与已借用字节保留，可在恢复资源后重试。 |
+| `prepare_spare()` / `prepare_spare_bytes()` | 返回当前可写尾部（`std::span<char>` 或 `mutable_byte_view`）而不增长；仅当尾部为空且已消费前缀覆盖存活字节时回收前缀。即使 `capacity() > size()` 也可能返回空 span：需要空间的读取方须先 `prepare(n)` / `prepare_bytes(n)`，并按实际 span 长度读取。 |
 | `commit(bytes)` | 把可写空间的前 `bytes` 字节（调用方已写入）并入可读窗口；超过已准备空间时抛 `std::length_error` 且不改变状态。 |
-| `append(bytes)` | 追加 `bytes` 的副本；`bytes` 可以别名本缓冲。若源完全位于可读窗口内且压缩后空间足够，直接复用存储，不分配。 |
+| `append(std::string_view)` / `append(byte_view)` | 追加字节副本；输入可以别名本缓冲。若源完全位于可读窗口内且压缩后空间足够，直接复用存储，不分配。 |
 | `consume(bytes)` | 丢弃前 `min(bytes, size())` 个可读字节，不移动数据。 |
 | `reserve(bytes)` | 存储增长到至少 `bytes`（增长时恰为 `bytes`）；超出可寻址范围抛 `std::length_error`。 |
 | `shrink_to(bytes)` | 释放超过 `max(size(), bytes)` 的存储。 |
@@ -1224,7 +1274,7 @@ buffer.consume(step.consumed_bytes());
 ### 4.10 `"ruvia/http_protocol.h"`
 <a id="api-http-protocol-h"></a>
 
-跨协议共享的上限常量、显式有限/无限字节预算 `protocol_byte_limit`、协议错误异常 `http_protocol_error`，以及 HTTP/1 请求头解析错误 `http_parse_error` 及其到响应状态的映射。公开 include [`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http_protocol.h`](../ruvia-http/include/ruvia/http_protocol.h)
+跨协议共享的上限常量、显式有限/无限字节预算 `protocol_byte_limit`、协议错误异常 `http_protocol_error`、流结束标志 `http_stream_end` / `http_stream_ends`，以及 HTTP/1 请求头解析错误 `http_parse_error` 及其到响应状态的映射。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h) 与 [`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http_protocol.h`](../ruvia-http/include/ruvia/http_protocol.h)
 
 #### 4.10.1 常量
 
@@ -1256,7 +1306,7 @@ class protocol_byte_limit final {
 public:
     protocol_byte_limit() noexcept = default;
     [[nodiscard]] static protocol_byte_limit unlimited() noexcept;
-    template <std::integral integer_type>
+    template <standard_integer integer_type>
     [[nodiscard]] static protocol_byte_limit limited(integer_type bytes_value);
     [[nodiscard]] bool is_limited() const noexcept;
     [[nodiscard]] std::optional<std::size_t> maximum() const noexcept;
@@ -1272,7 +1322,7 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | 默认构造 / `unlimited()` | 不限量。 |
-| `limited(bytes_value)` | 有限上限。接受原始整数并在窄化前检查：必须严格为正且可表示为 `std::size_t`，否则抛 `std::invalid_argument`（负数不会变成实际无界的正上限）。浮点与枚举不参与；不要预先窄化。`SIZE_MAX` 仍是有限上限，不是无限哨兵。 |
+| `limited(bytes_value)` | 有限上限。仅接受标准整数（[`standard_integer`](#api-checked-integer-h)，编译期拒绝 `bool`、字符类型、浮点与枚举）并在窄化前检查：`bytes_value <= 0` 或超出 `std::size_t` 可表示范围时抛 `std::invalid_argument`（负数不会回绕成实际无界的正上限）；不要预先窄化。`SIZE_MAX` 仍是有限上限，不是无限哨兵。 |
 | `is_limited()` / `maximum()` | 是否有限；有限时 `maximum()` 返回上限，否则 `std::nullopt`。 |
 | `exceeds(bytes_value)` | 有限且 `bytes_value > maximum` 时为 `true`。 |
 | `addition_exceeds(current, added)` | `current + added` 会溢出 `std::size_t` 时总为 `true`；否则在有限时判断和是否超过上限（`current` 已超限也为 `true`）。 |
@@ -1304,7 +1354,22 @@ public:
 | `status()` / `code()` | 应答状态与机器码。 |
 | `what()` | 返回借用异常对象内部存储的可读消息。 |
 
-#### 4.10.4 `enum class http_parse_error` 与 `make_http_protocol_error`
+#### 4.10.4 `enum class http_stream_end` 与 `http_stream_ends`
+
+```cpp
+namespace ruvia {
+enum class http_stream_end : std::uint8_t {
+    keep_open,
+    end_stream,
+};
+
+[[nodiscard]] constexpr bool http_stream_ends(http_stream_end value) noexcept;
+}
+```
+
+跨协议流半关闭/帧尾结束标志（供 HTTP/2、HTTP/3、Capsule 解码与 WebSocket 握手复用）：`keep_open`（0）表示后续仍有帧或字节，`end_stream`（1）表示本方向流在此结束；`http_stream_ends(value)` 等价于 `value == http_stream_end::end_stream`。
+
+#### 4.10.5 `enum class http_parse_error` 与 `make_http_protocol_error`
 
 ```cpp
 namespace ruvia {
@@ -1462,10 +1527,15 @@ inline constexpr auto continue_ = http_status_code(100);
 namespace ruvia {
 class http_received_status final {
 public:
-    template <std::integral integer_type>
+    template <standard_integer integer_type>
     [[nodiscard]] static constexpr std::optional<http_received_status> try_from_value(integer_type value) noexcept;
     [[nodiscard]] static constexpr std::optional<http_received_status> try_parse(std::string_view digits) noexcept;
+
+    template <standard_integer integer_type>
+    explicit constexpr http_received_status(integer_type value);
+    explicit constexpr http_received_status(std::string_view digits);
     constexpr http_received_status(http_status_code status) noexcept;
+
     [[nodiscard]] constexpr http_status_code status() const noexcept;
     [[nodiscard]] constexpr std::uint16_t value() const noexcept;
     friend constexpr bool operator==(http_received_status, http_received_status) = default;
@@ -1478,8 +1548,10 @@ static_assert(std::is_trivially_copyable_v<http_received_status>);
 
 | 成员 | 语义 |
 | --- | --- |
-| `try_from_value(value)` | 在原始整数域检查 `0..999`（负数或更大返回 `std::nullopt`），再按上述规则构造。 |
+| `try_from_value(value)` | 仅接受标准整数（[`standard_integer`](#api-checked-integer-h)，编译期拒绝 `bool` 与字符类型），在原始整数域检查 `0..999`（负数或更大返回 `std::nullopt`），再按上述规则构造。 |
 | `try_parse(digits)` | 解析 HTTP/1 状态行的 `status-code = 3DIGIT` 或 HTTP/2 `:status` 值：恰好三个 ASCII 数字，不允许符号或空格；否则 `std::nullopt`。 |
+| `http_received_status(integer_type)` | 本地严格整数构造（`explicit`）：约束同 `try_from_value(value)`，不在 `0..999` 时抛 `std::invalid_argument`。 |
+| `http_received_status(std::string_view)` | 本地严格文本构造（`explicit`）：语法同 `try_parse(digits)`，非恰好三个 ASCII 数字时抛 `std::invalid_argument`。 |
 | `http_received_status(http_status_code)` | 隐式构造，`status()` 与 `value()` 一致。 |
 | `status()` | 处理该响应时采用的状态。 |
 | `value()` | 收到的三位数码。 |
@@ -1651,7 +1723,7 @@ public:
 ### 4.15 `"ruvia/http_date.h"`
 <a id="api-http-date-h"></a>
 
-HTTP-date 的格式化与解析，用于 `Date`、`Expires`、`Last-Modified`、`If-Modified-Since` 等字段。源码：[`ruvia-http/include/ruvia/http_date.h`](../ruvia-http/include/ruvia/http_date.h)
+HTTP-date 的格式化与解析，用于 `Date`、`Expires`、`Last-Modified`、`If-Modified-Since` 等字段。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/http_date.h`](../ruvia-http/include/ruvia/http_date.h)
 
 #### 4.15.1 常量与自由函数
 
@@ -1670,6 +1742,14 @@ inline constexpr std::size_t rfc3339_utc_max_size = 27;
 [[nodiscard]] std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_utc(std::string_view value) noexcept;
 [[nodiscard]] std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<std::chrono::microseconds> value, std::span<char, rfc3339_utc_max_size> output RUVIA_LIFETIMEBOUND, rfc3339_subsecond_precision precision = rfc3339_subsecond_precision::seconds) noexcept;
 [[nodiscard]] std::optional<std::string> format_rfc3339_utc(std::chrono::sys_time<std::chrono::microseconds> value, rfc3339_subsecond_precision precision = rfc3339_subsecond_precision::seconds);
+
+template <typename duration_type>
+    requires(!std::same_as<duration_type, std::chrono::microseconds> && std::convertible_to<std::chrono::sys_time<duration_type>, std::chrono::sys_time<std::chrono::microseconds>>)
+[[nodiscard]] inline std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<duration_type> value, std::span<char, rfc3339_utc_max_size> output RUVIA_LIFETIMEBOUND, rfc3339_subsecond_precision precision = rfc3339_subsecond_precision::seconds) noexcept;
+
+template <typename duration_type>
+    requires(!std::same_as<duration_type, std::chrono::microseconds> && std::convertible_to<std::chrono::sys_time<duration_type>, std::chrono::sys_time<std::chrono::microseconds>>)
+[[nodiscard]] inline std::optional<std::string> format_rfc3339_utc(std::chrono::sys_time<duration_type> value, rfc3339_subsecond_precision precision = rfc3339_subsecond_precision::seconds);
 
 inline constexpr std::size_t civil_date_wire_size = 10;
 [[nodiscard]] constexpr std::optional<std::chrono::year_month_day> try_parse_civil_date(std::string_view text) noexcept;
@@ -1710,18 +1790,59 @@ inline constexpr std::size_t civil_date_wire_size = 10;
 #define RUVIA_LIFETIMEBOUND
 #endif
 #endif
+
+namespace ruvia {
+using byte_view = std::span<const std::byte>;
+using mutable_byte_view = std::span<std::byte>;
+
+[[nodiscard]] inline byte_view as_bytes(std::string_view text RUVIA_LIFETIMEBOUND) noexcept;
+template <typename range_type>
+    requires /* 元素为 char 的临时拥有型连续范围 */
+byte_view as_bytes(range_type&&) = delete;
+template <typename element_type>
+    requires std::same_as<std::remove_cv_t<element_type>, char>
+byte_view as_bytes(std::initializer_list<element_type>) = delete;
+
+[[nodiscard]] inline byte_view as_bytes(std::span<const std::uint8_t> octets RUVIA_LIFETIMEBOUND) noexcept;
+template <typename range_type>
+    requires /* 元素为 std::uint8_t 的临时拥有型连续范围 */
+byte_view as_bytes(range_type&&) = delete;
+template <typename element_type>
+    requires std::same_as<std::remove_cv_t<element_type>, std::uint8_t> && (!std::same_as<std::uint8_t, unsigned char>)
+byte_view as_bytes(std::initializer_list<element_type>) = delete;
+
+template <typename byte_type>
+    requires(std::same_as<std::remove_cv_t<byte_type>, unsigned char> && !std::same_as<std::uint8_t, unsigned char>)
+[[nodiscard]] inline byte_view as_bytes(std::span<byte_type> octets RUVIA_LIFETIMEBOUND) noexcept;
+template <typename range_type>
+    requires /* std::uint8_t != unsigned char 时元素为 unsigned char 的临时拥有型连续范围 */
+byte_view as_bytes(range_type&&) = delete;
+template <typename element_type>
+    requires std::same_as<std::remove_cv_t<element_type>, unsigned char>
+byte_view as_bytes(std::initializer_list<element_type>) = delete;
+
+[[nodiscard]] inline mutable_byte_view as_mutable_bytes(std::span<char> buffer RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] inline mutable_byte_view as_mutable_bytes(std::span<std::uint8_t> buffer RUVIA_LIFETIMEBOUND) noexcept;
+
+[[nodiscard]] inline std::string_view as_chars(byte_view bytes_value RUVIA_LIFETIMEBOUND) noexcept;
+template <typename range_type>
+    requires /* 元素为 std::byte 的临时拥有型连续范围 */
+std::string_view as_chars(range_type&&) = delete;
+template <typename element_type>
+    requires std::same_as<std::remove_cv_t<element_type>, std::byte>
+std::string_view as_chars(std::initializer_list<element_type>) = delete;
+}
 ```
 
 - **寿命边界属性 `RUVIA_LIFETIMEBOUND`**：标注于返回借用视图/指针/引用的访问器及其右值删除配套重载，约束借用期不超出宿主存活期；若用户预定义了该宏则保留用户定义。
 
 | 声明 | 契约 |
 | --- | --- |
-| `using byte_view = std::span<const std::byte>;` | 全栈只读二进制字节视图 |
-| `using mutable_byte_view = std::span<std::byte>;` | 全栈可写二进制字节视图 |
-| `[[nodiscard]] inline byte_view as_bytes(std::string_view text RUVIA_LIFETIMEBOUND) noexcept;` | 字符视图转 `byte_view`；临时拥有型 `char` 容器与 `std::initializer_list<char>` 重载 `= delete` |
-| `[[nodiscard]] inline byte_view as_bytes(std::span<const std::uint8_t> octets RUVIA_LIFETIMEBOUND) noexcept;` | `std::uint8_t`（及独立 `unsigned char`）只读切片转 `byte_view`；临时拥有型容器与 `initializer_list` 重载 `= delete` |
-| `[[nodiscard]] inline mutable_byte_view as_mutable_bytes(std::span<char> buffer RUVIA_LIFETIMEBOUND) noexcept;` / `std::span<std::uint8_t>` | 可写缓冲转 `mutable_byte_view` |
-| `[[nodiscard]] inline std::string_view as_chars(byte_view bytes_value RUVIA_LIFETIMEBOUND) noexcept;` | 字节视图转字符视图；临时拥有型 `std::byte` 容器与 `std::initializer_list<std::byte>` 重载 `= delete` |
+| `byte_view` / `mutable_byte_view` | 全栈统一的只读（`std::span<const std::byte>`）与可写（`std::span<std::byte>`）二进制字节视图 |
+| `as_bytes(std::string_view)` | 字符视图零拷贝转 `byte_view`；临时拥有型 `char` 连续容器与 `std::initializer_list<char>` 重载 `= delete` |
+| `as_bytes(std::span<const std::uint8_t>)` / `as_bytes(std::span<byte_type>)` | `std::uint8_t`（以及当 `std::uint8_t` 与 `unsigned char` 为不同类型时的 `unsigned char` / `const unsigned char`）切片零拷贝转 `byte_view`；对应临时拥有型容器与 `std::initializer_list` 重载 `= delete` |
+| `as_mutable_bytes(std::span<char>)` / `as_mutable_bytes(std::span<std::uint8_t>)` | 可写 `char` 或 `std::uint8_t` 切片零拷贝转 `mutable_byte_view` |
+| `as_chars(byte_view)` | 字节视图零拷贝转 `std::string_view`；临时拥有型 `std::byte` 连续容器与 `std::initializer_list<std::byte>` 重载 `= delete` |
 
 ---
 
@@ -1730,13 +1851,63 @@ inline constexpr std::size_t civil_date_wire_size = 10;
 
 出站写操作（响应构建器、流式写出、WebSocket 发送、测试请求等）的统一字节拥有者：借用输入在构造期复制一次，精确右值容器零拷贝 O(1) 接管，空输入零堆分配。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h) 与 [`"ruvia/byte_view.h"`](#api-byte-view-h)。源码：[`ruvia-http/include/ruvia/outbound_bytes.h`](../ruvia-http/include/ruvia/outbound_bytes.h)
 
+```cpp
+namespace ruvia {
+class outbound_bytes final {
+public:
+    outbound_bytes() noexcept = default;
+    outbound_bytes(std::nullptr_t) = delete;
+
+    template <std::same_as<std::string> string_type>
+    outbound_bytes(string_type&& owned) noexcept;
+    template <std::same_as<std::vector<std::byte>> vector_type>
+    outbound_bytes(vector_type&& owned) noexcept;
+
+    template <typename source_type>
+        requires /* 非 outbound_bytes、可转 std::string_view 且暴露非 const 右值 take_text() -> std::string（或 take_string() -> std::string） */
+    outbound_bytes(source_type&& owned) noexcept(/* 同所选提取器 */);
+    template <typename source_type>
+        requires /* 非 outbound_bytes、未命中文本提取重载、可转 byte_view 且暴露非 const 右值 take_bytes() -> std::vector<std::byte> */
+    outbound_bytes(source_type&& owned) noexcept(noexcept(std::move(owned).take_bytes()));
+
+    template <typename source_type>
+        requires /* 其余可转 std::string_view 的来源 */
+    outbound_bytes(source_type&& text);
+    template <typename source_type>
+        requires /* 其余不可转 std::string_view 但可转 byte_view 的来源 */
+    outbound_bytes(source_type&& raw_bytes);
+
+    outbound_bytes(const outbound_bytes&) = delete;
+    outbound_bytes(outbound_bytes&&) noexcept = default;
+    outbound_bytes& operator=(const outbound_bytes&) = delete;
+    outbound_bytes& operator=(outbound_bytes&&) noexcept = default;
+    ~outbound_bytes() = default;
+
+    [[nodiscard]] std::size_t size() const noexcept;
+    [[nodiscard]] bool empty() const noexcept;
+
+    [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND;
+    std::string_view text() const&& = delete;
+
+    [[nodiscard]] byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND;
+    byte_view bytes() const&& = delete;
+
+    [[nodiscard]] std::string take_text() &&;
+    std::string take_text() & = delete;
+
+    [[nodiscard]] std::vector<std::byte> take_bytes() &&;
+    std::vector<std::byte> take_bytes() & = delete;
+};
+}
+```
+
 | 声明 | 契约 |
 | --- | --- |
-| `outbound_bytes() noexcept = default;`、`outbound_bytes(std::nullptr_t) = delete;` | 空字节（零堆分配），仅移动（不可复制），编译期拒绝无类型 `nullptr` 字面量 |
-| `outbound_bytes(std::string&&)`、`outbound_bytes(std::vector<std::byte>&&)` 与概念约束右值接管构造 | 精确右值 `std::string&&`、`std::vector<std::byte>&&`，以及同时可转 `std::string_view` 并暴露非 `const` 右值 `take_text() -> std::string`（或兼容 `take_string() -> std::string`）、或可转 `byte_view` 并暴露非 `const` 右值 `take_bytes() -> std::vector<std::byte>` 的右值来源均以 O(1) 零拷贝接管底层缓冲（`ruvia-http` 不耦合上层具体富值类型）。两个文本提取器都符合时优先调用 `take_text()`；构造的异常规格取决于实际选用的提取器。 |
-| `outbound_bytes(source_type&&)`（可转 `std::string_view` 或 `byte_view`，且不命中上述零拷贝接管重载） | 构造期复制一次为自有 `std::string` 存储，调用方缓冲可在构造后立即释放；带类型空 `const char*` / `char*` 安全归一化为空负载（零分配，无未定义行为） |
-| `size()`、`empty()`、`text() const&`、`bytes() const&` | 左值只读文本视图（`std::string_view`）与二进制字节视图（`byte_view`）（`const&& = delete`） |
-| `take_text() &&`、`take_bytes() &&` | 右值提取 `std::string` 或 `std::vector<std::byte>`（`& = delete`） |
+| 默认构造、拷贝/移动与 `nullptr` | 默认构造为空 `std::string`（零堆分配）；禁拷贝（拷贝构造/赋值 `= delete`），移动构造与移动赋值均为 `noexcept`；`outbound_bytes(std::nullptr_t) = delete` 编译期拒绝无类型 `nullptr` 字面量。 |
+| 零拷贝右值接管构造 | 精确右值 `std::string&&`、`std::vector<std::byte>&&`，以及同时可转 `std::string_view` 并暴露非 `const` 右值 `take_text() -> std::string`（或兼容 `take_string() -> std::string`，两者皆有时优先 `take_text()`）、或可转 `byte_view` 并暴露非 `const` 右值 `take_bytes() -> std::vector<std::byte>` 的右值来源均以 O(1) 零拷贝接管底层缓冲；异常规格继承实际选用的提取器。 |
+| 借用复制构造 | 其余可转 `std::string_view` 或 `byte_view` 的来源在构造期复制一次为自有 `std::string` 存储（可能抛 `std::bad_alloc`），调用方缓冲可在构造返回后立即释放；带类型的空 `const char*` / `char*` 安全规整为空负载（零分配，不触发 `strlen(nullptr)`）。 |
+| `size()` / `empty()` / `text() const&` / `bytes() const&` | 左值只读查询与视图借用（右值 `text() const&&` 与 `bytes() const&&` 均为 `= delete`）。 |
+| `take_text() &&` / `take_bytes() &&` | 右值提取拥有型 `std::string` 或 `std::vector<std::byte>`（左值重载 `= delete`）。**非 `noexcept`**：当前底层恰持有请求表示时 O(1) 零拷贝移出；跨表示提取（从 `std::vector<std::byte>` 调 `take_text()` 或从 `std::string` 调 `take_bytes()`）在非空时需分配并复制字节（抛 `std::bad_alloc` 时具强异常安全保证，原负载保持不变）。提取成功或对象被移动后，源 `outbound_bytes` 重置为空 `std::string`（`empty() == true`、`size() == 0`），仍可安全观察、重赋值或析构。 |
 
 ## 5. 首部与请求模型
 
@@ -1970,6 +2141,15 @@ template <typename source_type>
 concept http_header_field_source = std::same_as<std::remove_cvref_t<source_type>, http_header_range_view>
     || http_header_field_range<source_type> || http_header_field_message<source_type>;
 
+template <typename source_type>
+concept http_borrowed_header_source = http_header_field_source<source_type> &&
+    (std::is_lvalue_reference_v<source_type&&> ||
+        (http_header_field_range<source_type> && std::ranges::borrowed_range<source_type>) ||
+        (http_header_field_message<source_type> && requires(source_type&& source) {
+            { std::forward<source_type>(source).headers() } -> http_header_field_range;
+            requires std::ranges::borrowed_range<decltype(std::forward<source_type>(source).headers())>;
+        }));
+
 }  // namespace ruvia
 ```
 
@@ -1980,6 +2160,7 @@ concept http_header_field_source = std::same_as<std::remove_cvref_t<source_type>
 | `http_header_field_range` | 元素满足 `http_header_field` 的有大小前向范围。迭代器按值产出字段时，`name()` 和 `value()` 必须能在右值上调用，且返回不依赖临时字段对象寿命的文本。 |
 | `http_header_field_message` | 本身不是字段范围、但通过 `headers()` 返回字段范围左值引用或借用范围的消息（如 `http_request`、`http_response`、`http_client_response_head`）。拒绝按值返回拥有型容器的消息，即使消息本身是左值。 |
 | `http_header_field_source` | 可读取字段的一切来源：字段范围、上述消息，或已绑定的 `http_header_range_view`。 |
+| `http_borrowed_header_source` | 允许返回借用字段视图逃逸出当前调用的首部来源概念：要求满足 `http_header_field_source`，且为左值（拥有型容器或消息）、本身满足 `std::ranges::borrowed_range` 的字段范围（含临时 `std::span`、`borrowed_http_headers`、`http_header_range_view`），或按原值类别调用 `headers()` 返回 `borrowed_range` 的消息；编译期拒绝临时拥有型字段容器与消息（供 `find_unique_http_header`、`find_first_http_header`、[`parse_http_connection_nominated_fields`](#api-http-proxy-forwarding-h)、[`select_http_representation_headers`](#api-http-representation-h) 共用）。 |
 | `http_unique_field_lookup` | HTTP 字段查找所用实例 `unique_lookup<std::string_view>`；模板与 `unique_lookup_status` 定义见 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。 |
 
 自定义字段适配器用于 `http_header_range_view` 时，其范围访问、迭代和字段文本访问不得抛异常；视图不会捕获用户回调的异常。
@@ -2018,6 +2199,10 @@ public:
 
         constexpr iterator() noexcept = default;
         constexpr iterator(const void* data, accessor_type at, std::size_t index) noexcept;
+        iterator(const void* data, accessor_type at, std::size_t index,
+            void (*begin_cursor)(const void*, std::byte*) noexcept,
+            http_header_view (*read_cursor)(const std::byte*) noexcept,
+            void (*next_cursor)(std::byte*) noexcept) noexcept;
         [[nodiscard]] constexpr http_header_view operator*() const noexcept;
         constexpr iterator& operator++() noexcept;
         constexpr iterator operator++(int) noexcept;
@@ -2052,26 +2237,16 @@ inline constexpr bool enable_borrowed_range<ruvia::http_header_range_view> = tru
 ```cpp
 namespace ruvia {
 
-template <http_header_field_source source_type>
-    requires (std::is_lvalue_reference_v<source_type&&>
-              || std::ranges::borrowed_range<source_type>
-              || requires(source_type&& source) {
-                     { std::forward<source_type>(source).headers() } -> std::ranges::borrowed_range;
-                 })
+template <http_borrowed_header_source source_type>
 [[nodiscard]] constexpr http_unique_field_lookup find_unique_http_header(source_type&& fields, std::string_view name) noexcept;
 
-template <http_header_field_source source_type>
-    requires (std::is_lvalue_reference_v<source_type&&>
-              || std::ranges::borrowed_range<source_type>
-              || requires(source_type&& source) {
-                     { std::forward<source_type>(source).headers() } -> std::ranges::borrowed_range;
-                 })
+template <http_borrowed_header_source source_type>
 [[nodiscard]] constexpr std::optional<std::string_view> find_first_http_header(source_type&& fields, std::string_view name) noexcept;
 
 }  // namespace ruvia
 ```
 
-上面将实现中的内部约束展开为等价的公开条件；内部约束的名称本身不是用户契约。两者都按 `http_ascii_equals_ignore_case` 匹配字段名，接受满足所示借用条件的 `http_header_field_source`（消息自动经 `headers()` 转发），不复制值；返回的视图借用来源的字段存储，而非 `fields` 包装对象。
+两者都以公开概念 [`http_borrowed_header_source`](#api-http-header-h) 约束首部来源，按 `http_ascii_equals_ignore_case` 匹配字段名（消息自动经 `headers()` 转发），不复制值；返回的视图借用来源的字段存储，而非 `fields` 包装对象。
 
 - `find_unique_http_header`：三态查找，在第二次出现处停止扫描并返回 `repeated`。
 - `find_first_http_header`：返回第一条匹配字段行的值，无匹配时为 `std::nullopt`。
@@ -2161,7 +2336,37 @@ public:
     using value_type = http_header_view;
     using size_type = std::size_t;
     using difference_type = std::ptrdiff_t;
-    class const_iterator final;  // 随机访问迭代器概念，解引用按值返回 http_header_view
+
+    class const_iterator final {
+    public:
+        using iterator_concept = std::random_access_iterator_tag;
+        using iterator_category = std::input_iterator_tag;
+        using value_type = http_header_view;
+        using difference_type = std::ptrdiff_t;
+
+        struct arrow_proxy final {
+            http_header_view value_;
+            [[nodiscard]] constexpr const http_header_view* operator->() const noexcept;
+        };
+
+        constexpr const_iterator() noexcept = default;
+        [[nodiscard]] http_header_view operator*() const noexcept;
+        [[nodiscard]] arrow_proxy operator->() const noexcept;
+        [[nodiscard]] http_header_view operator[](difference_type offset) const noexcept;
+
+        constexpr const_iterator& operator++() noexcept;
+        constexpr const_iterator operator++(int) noexcept;
+        constexpr const_iterator& operator--() noexcept;
+        constexpr const_iterator operator--(int) noexcept;
+        constexpr const_iterator& operator+=(difference_type offset) noexcept;
+        constexpr const_iterator& operator-=(difference_type offset) noexcept;
+        [[nodiscard]] friend constexpr const_iterator operator+(const_iterator cursor, difference_type offset) noexcept;
+        [[nodiscard]] friend constexpr const_iterator operator+(difference_type offset, const_iterator cursor) noexcept;
+        [[nodiscard]] friend constexpr const_iterator operator-(const_iterator cursor, difference_type offset) noexcept;
+        [[nodiscard]] friend constexpr difference_type operator-(const const_iterator& left, const const_iterator& right) noexcept;
+        [[nodiscard]] constexpr bool operator==(const const_iterator&) const noexcept = default;
+        [[nodiscard]] constexpr auto operator<=>(const const_iterator&) const noexcept = default;
+    };
 
     http_field_block() noexcept = default;
     [[nodiscard]] std::size_t size() const noexcept;
@@ -2206,22 +2411,17 @@ public:
 }  // namespace ruvia
 ```
 
-已解码字段行的连续单块 arena 拥有者（用于响应头、`http_request_trailers`、流消息结束 trailer 与推送请求，避免逐行堆分配），满足 `http_header_field_range`：迭代器解引用按值返回借用内部 arena 的 `http_header_view`，所有借用访问器与迭代器均删除右值重载。`heap_bytes()` 计量索引与非内联字节存储的已分配容量；`erase_if` 原地紧凑保留未删除的行，顺序不变，既有视图失效，容量不变。`append` / `append_lowercase` 在单块存储内紧凑追加字段（先增长索引和存储再提交偏移），`find` / `find_unique` 复用 5.1.6 首行/三态唯一查找语义。
+已解码字段行的连续单块 arena 拥有者（用于响应头、`http_request_trailers`、流消息结束 trailer 与推送请求，避免逐行堆分配），满足 `http_header_field_range`：`const_iterator` 满足随机访问迭代器概念，解引用按值返回借用内部 arena 的 `http_header_view`（`operator->()` 返回内联 `arrow_proxy`），所有借用访问器与迭代器均删除右值重载。前置条件：`operator[](index)` 要求 `index < size()`，`front()` 与 `back()` 要求 `!empty()`（越界为未定义行为）。`heap_bytes()` 计量索引与非内联字节存储的已分配容量；`erase_if` 原地紧凑保留未删除的行，顺序不变，既有视图失效，容量不变。`append` / `append_lowercase` 在单块存储内紧凑追加字段（先增长索引和存储再提交偏移，累计文本或容量超出可寻址上限抛 `std::length_error`，分配失败抛 `std::bad_alloc` 且保持原块不变），`find` / `find_unique` 复用 5.1.6 首行/三态唯一查找语义。
 
 ### 5.2 `"ruvia/http_request_head_view.h"`
 <a id="api-http-request-head-view-h"></a>
 
-待发送请求头的唯一借用描述 `http_request_head_view`，以及请求期望、字段来源与请求头种类枚举；HTTP/1、HTTP/2、HTTP/3 的请求写出 / 提交入口与 CONNECT-UDP 校验器都消费它。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)。源码：[`ruvia-http/include/ruvia/http_request_head_view.h`](../ruvia-http/include/ruvia/http_request_head_view.h)
+待发送请求头的唯一借用描述 `http_request_head_view`，以及字段来源与请求头种类枚举；HTTP/1、HTTP/2、HTTP/3 的请求写出 / 提交入口与 CONNECT-UDP 校验器都消费它。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)。源码：[`ruvia-http/include/ruvia/http_request_head_view.h`](../ruvia-http/include/ruvia/http_request_head_view.h)
 
 #### 5.2.1 枚举
 
 ```cpp
 namespace ruvia {
-
-enum class http_client_request_expectation : std::uint8_t {
-    none,
-    continue_,
-};
 
 enum class http_request_field_source : std::uint8_t { generated, forwarded };
 
@@ -2235,12 +2435,7 @@ enum class http_request_head_kind : std::uint8_t {
 }  // namespace ruvia
 ```
 
-`http_client_request_expectation`：与传输无关的发送方策略，覆盖 RFC 9110 唯一标准化的请求期望。所有 writer 自行生成 `Expect` 字段，调用方无法造成线格式与状态机不一致。
-
-| 成员 | 含义 |
-| --- | --- |
-| `none` (0) | 不发送 `Expect`。 |
-| `continue_` (1) | 发送 `Expect: 100-continue` 并在收到 `100 (Continue)` 或最终响应前暂缓内容；仅在请求有内容时有效（见 [`is_valid_http_client_expectation`](#api-http-request-expectation-h)）。 |
+出站请求期望枚举 [`http_client_request_expectation`](#api-http-request-expectation-h)（`none` / `continue_`）由本头公开包含的 [`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h) 定义（见 5.4.1）。
 
 `http_request_field_source`：区分转发收到的字段与新生成字段（RFC 9110 §2.2）。
 
@@ -2357,9 +2552,9 @@ struct http_request_target_view final {
 | `is_http_protocol_managed_request_field(name)` | HTTP 协议层在为请求分帧和传输时自行生成或解释的字段：`Host`（RFC 9110 §7.2）、消息分帧 `Content-Length`、`Transfer-Encoding`、`Trailer`（§6.5、§8.6）、`Expect`（§10.1.1）、连接管理 `Connection` 及连接专属 `Keep-Alive`、`Proxy-Connection`、`TE`、`Upgrade`（§7.6.1）。代替应用构造请求的组件拥有这些字段，不得从应用接受。名称不区分大小写。 |
 | `is_valid_http_request_application_field(name, value)` | 在应用配置或请求构造边界校验单个出站请求首部，`noexcept`、不分配。检查名称 token、规范化值（RFC 9110 §5.5，拒绝首尾 SP / HTAB 与非法控制字节），拒绝上述协议托管字段（不区分大小写），并复用请求 writer 对已知字段的发送方语义校验（如 `Content-Type`、`Content-Encoding`、`Origin` 与 CORS 请求字段）；合法未知扩展及其空值允许。HTTP/1 与 HTTP/2 的 `TE` 差异已被托管字段边界排除，因此无版本参数。不保留输入或跨调用状态；字段间重复与完整消息约束由调用方及最终 writer 负责；返回 `true` 不表示整个请求可发送。不得用于响应首部（用 [`is_valid_http_response_field`](#api-http-header-h)）或接收方校验。 |
 | `http_canonical_extended_connect_protocol(protocol)` | RFC 9110 §7.8 对协议名不区分大小写，而 RFC 8441 §4 与 RFC 9220 §3 注册的 `:protocol` token 为小写 `websocket`：任何大小写的 `websocket` 映射为 `"websocket"`（静态存储），其他协议原样返回并借用 `protocol`。 |
-| `make_http_request(method, target, headers, body = {})` | 不经线格式解析直接构造语义请求，见 5.3.4。 |
+| `http_request_options` / `make_http_request(...)` | 不经线格式解析直接构造语义请求（4 参数快捷重载与完整选项聚合重载），见 5.3.4。 |
 | `is_valid_http_connect_authority(authority)` | RFC 9110 CONNECT authority-form：须有非空 host 与显式端口。 |
-| `is_valid_http_origin_form_target(target)` | 无分配校验 origin-form 请求目标；服务端路由与出站 HTTP / WebSocket 客户端共用同一规则。 |
+| `is_valid_http_origin_form_target(target, policy = strict_rfc3986)` | 无分配校验 origin-form 请求目标（`strict_rfc3986` 仅允许 RFC 3986 ASCII 路径/查询字节，`proxy_preserve_utf8` 额外允许良构非 ASCII UTF-8 字节；非法枚举值返回 `false`）；服务端路由与出站 HTTP / WebSocket 客户端共用同一规则。 |
 | `parse_http_request_target(method, target, policy)` | 按给定目标策略拆解 RFC 9112 §3.2 请求目标，产出借用 `target` 的 `http_request_target_view`。 |
 
 #### 5.3.2 `class http_request_trailers`
@@ -2510,7 +2705,8 @@ public:
 
 `make_http_request(method, target, headers, body = {})` 与 `make_http_request(const http_request_options& options)` 不解析线格式请求头，直接构造语义请求（后者还可显式指定 `protocol_version_`、`scheme_`、`authority_`、`protocol_` 与 `request_target_policy_`）：
 
-- 首部名称 / 值与正文字节借用调用方；按 `headers` 的精确数量分配描述符。调用方必须在返回的请求使用期间保持所有文本与正文存储存活。`method` / `target` 为 `borrowed_text`，`body` 为 `borrowed_span<std::byte>`，二者都拒绝临时拥有型容器。
+- 首部名称 / 值与正文字节借用调用方；按首部条数精确分配描述符。调用方必须在返回的请求使用期间保持所有文本与正文存储存活。`method` / `target`（及 `options` 中所有文本字段）为 `borrowed_text`，`body` / `options.body_` 为 `borrowed_span<std::byte>`（`borrowed_bytes`），二者都拒绝临时拥有型容器。
+- **两重载的 `headers` 借用防线差异**：4 参数重载的 `headers` 为同步消费的 [`argument_list<http_header_view>`](#api-borrowed-text-h)，在函数返回前即拷入 `http_request` 内部描述符块，因此接受 `{{"host", "example.test"}}` 花括号列表或临时 `std::vector<http_header_view>`，**但各 `http_header_view` 指向的字段名与字段值字符存储仍被返回的 `http_request` 借用，必须活过 `http_request`**；`http_request_options::headers_` 是可跨表达式留存的结构体字段 [`borrowed_http_headers`](#api-http-header-h)（`borrowed_span<http_header_view>`），在编译期直接拒绝花括号列表与临时拥有型容器。
 - 方法、目标或首部字段非法时返回对应的 `http_parse_error`（需要 HTTP 状态时用 `make_http_protocol_error` 映射）。首部字段经过与 HTTP/1、HTTP/2 解析器相同的接收方字段规则，因此重复的 singleton 字段（如 `Range`、`If-Range`）被拒绝，而不是解析为其中一行。
 - 首部节超出 `http_field_section_budget` 规则（`max_http_header_bytes`、`max_http_header_fields`）时返回 `header_too_large`。
 - 不解释正文分帧字段，因为此 API 表示已经解析完毕的请求。
@@ -2550,6 +2746,12 @@ enum class http_server_expectation_plan : std::uint8_t {
     reject_unsupported,
 };
 
+enum class http_request_content_release_status : std::uint8_t {
+    released,
+    not_pending,
+    closed,
+};
+
 [[nodiscard]] inline http_protocol_error make_http_unsupported_expectation_error() noexcept;
 
 class http_request_expectations final {
@@ -2565,6 +2767,8 @@ public:
 
 }  // namespace ruvia
 ```
+
+`http_client_request_expectation`：与传输无关的发送方策略，覆盖 RFC 9110 唯一标准化的请求期望；所有请求 writer 自行生成 `Expect` 字段。`none`（0）表示不发送 `Expect`；`continue_`（1）表示发送 `Expect: 100-continue` 并在收到 `100 (Continue)`、最终响应或本地超时手动放行前暂缓请求内容（仅在请求携带内容时合法）。
 
 `http_request_content_indication`：分帧 / 生命周期所有者是否已确认请求内容将跟随初始头。保持强类型：HTTP/1 从请求体计划推导；HTTP/2 结合接收半流与剩余内容状态，使仅含元数据或已知为空的开放流不会冒充待接收内容。
 
@@ -2587,6 +2791,14 @@ public:
 | `no_action` (0) | 无需动作。 |
 | `send_continue` (1) | 应发送 `100 (Continue)`。 |
 | `reject_unsupported` (2) | 应以 `make_http_unsupported_expectation_error()` 拒绝。 |
+
+`http_request_content_release_status`：客户端在 `100-continue` 等待定时器到期后手动解除请求内容门控（RFC 9110 §10.1.1，如 [`http1_client_exchange_state::release_request_content`](#api-http1-client-request-h)、[`http2_connection::release_request_content`](#api-http2-connection-h)、[`http3_connection::release_request_content`](#api-http3-connection-h)）的结果。
+
+| 成员 | 含义 |
+| --- | --- |
+| `released` (0) | 已从等待 `100 (Continue)` 门控态切换为允许发送请求内容。 |
+| `not_pending` (1) | 当前流或交换未处于等待 `100 (Continue)` 的门控态（未启用 `Expect: 100-continue` 或此前已收到 `100` / 已放行）。 |
+| `closed` (2) | 流或交换已结束、已收到取消内容的最终响应或连接已关闭，不得再发送请求内容。 |
 
 | 符号 | 语义 |
 | --- | --- |
@@ -2653,8 +2865,8 @@ class http_request_content_plan final {
 public:
     [[nodiscard]] static constexpr http_request_content_plan none() noexcept;
     [[nodiscard]] static constexpr http_request_content_plan known_length(http_content_length length) noexcept;
-    [[nodiscard]] static constexpr http_request_content_plan bytes(borrowed_text value) noexcept;
-    [[nodiscard]] static http_request_content_plan bytes(std::span<const std::byte> value) noexcept;
+    [[nodiscard]] static constexpr http_request_content_plan bytes(borrowed_text value RUVIA_LIFETIMEBOUND) noexcept;
+    [[nodiscard]] static http_request_content_plan bytes(std::span<const std::byte> value RUVIA_LIFETIMEBOUND) noexcept;
     template </* 临时拥有型 std::byte 范围 */ range_type>
     static http_request_content_plan bytes(range_type&&) = delete;
     template </* std::byte */ element_type>
@@ -2829,13 +3041,14 @@ public:
 ### 6.1 `"ruvia/http_response.h"`
 <a id="api-http-response-h"></a>
 
-定义缓冲型最终响应 `http_response`（`200..599`，状态 + 首部块 + 一个正文表示）与 `1xx` 临时响应头视图 `http_interim_response_head`。首部规则全部归属 [`"ruvia/http_response_headers.h"`](#api-http-response-headers-h)，正文表示类型与写计划归属 [`"ruvia/http_response_body.h"`](#api-http-response-body-h)；本头只把二者组合发布。另公开 include [`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_status.h"`](#api-http-status-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_content_length.h"`](#api-http-content-length-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/http_response.h`](../ruvia-http/include/ruvia/http_response.h)
+定义缓冲型最终响应 `http_response`（`200..599`，状态 + 首部块 + 一个正文表示）与 `1xx` 临时响应头视图 `http_interim_response_head`。首部规则全部归属 [`"ruvia/http_response_headers.h"`](#api-http-response-headers-h)，正文表示类型与写计划归属 [`"ruvia/http_response_body.h"`](#api-http-response-body-h)；本头只把二者组合发布。另公开 include [`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_status.h"`](#api-http-status-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_content_length.h"`](#api-http-content-length-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/outbound_bytes.h"`](#api-outbound-bytes-h)。源码：[`ruvia-http/include/ruvia/http_response.h`](../ruvia-http/include/ruvia/http_response.h)
 
 #### 6.1.1 `class http_response`
 
 ```cpp
 namespace ruvia {
 enum class http_connect_udp_error : std::uint8_t;   // 前置声明，定义见 http_connect_udp.h
+enum class http_response_head_error : std::uint8_t; // 前置声明，定义见 http_multiplexed_stream.h
 class http1_response_head_plan;                     // 前置声明，定义见 http1_server_response.h
 class http_request;                                 // 前置声明，定义见 http_request.h
 
@@ -2944,7 +3157,7 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | `body(std::string_view)` / `body(bytes_type&&)` | 复制文本或任意可转 `byte_view` 的字节切片（含 `std::vector<std::byte>`、`byte_view`）；空输入得到空正文（无 segment）。分配失败抛分配异常且正文不变。 |
-| `body(std::string&&) noexcept` / `body(outbound_bytes&&)` | 精确的非 `const` `std::string` 右值直接零拷贝接管存储；`outbound_bytes` 右值通过 `take_text()` 移交缓冲；空输入得到空正文。 |
+| `body(std::string&&) noexcept` / `body(outbound_bytes&&)` | 精确的非 `const` `std::string` 右值直接零拷贝接管存储；`outbound_bytes` 右值通过 `std::move(value).take_text()` 移交缓冲（`outbound_bytes` 持有 `std::string` 时零拷贝移出，持有非空 `std::vector<std::byte>` 时需分配复制故非 `noexcept`，抛 `std::bad_alloc` 时原响应与 `value` 均保持不变）；空输入得到空正文。 |
 | `static_body(static_text) noexcept` / `static_body(static_bytes) noexcept` | 零拷贝借用经编译期检查的[静态文本或字节](#api-borrowed-text-h)；空输入得到空正文。 |
 | `file_representation_body(std::string&&) noexcept` | 接管从文件读取的字节（整个文件、一个字节范围或 multipart byteranges 负载）。与 `body()` 的设置重载不同，即使为空也保持文件表示（`has_file_representation() == true`）。 |
 | `file_representation_body(std::shared_ptr<const std::string> value)` | 保活完整的不可变缓冲，不复制字节；空字符串仍保留文件表示。指针为空或不持有所有权时抛 `std::invalid_argument`，响应不变。 |
@@ -3304,15 +3517,16 @@ public:
 ### 6.4 `"ruvia/http_response_stream.h"`
 <a id="api-http-response-stream-h"></a>
 
-流式响应（先提交响应头、再逐段写正文、最后可选 Trailer）在协议无关层面的规划：响应 Trailer 校验、分帧选择、Trailer 意图、头提交计划与规范化后的响应头。公开 include [`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_response_body.h"`](#api-http-response-body-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)（`http1_framing_kind`）、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。HTTP/1 写出见 [`"ruvia/http1_server_response.h"`](#api-http1-server-response-h)；Web 层流式写入器见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_response_stream.h`](../ruvia-http/include/ruvia/http_response_stream.h)
+流式响应（先提交响应头、再逐段写正文、最后可选 Trailer）在协议无关层面的规划：响应 Trailer 校验、分帧选择、Trailer 意图、头提交计划与规范化后的响应头。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)（`http1_framing_kind`）、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_response_body.h"`](#api-http-response-body-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。HTTP/1 写出见 [`"ruvia/http1_server_response.h"`](#api-http1-server-response-h)；Web 层流式写入器见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_response_stream.h`](../ruvia-http/include/ruvia/http_response_stream.h)
 
 #### 6.4.1 响应 Trailer
 
 ```cpp
 class http_response_trailer_section final {
 public:
-    [[nodiscard]] std::span<const http_header_view> fields() const noexcept;
-    [[nodiscard]] bool empty() const noexcept;
+    constexpr http_response_trailer_section() noexcept = default;
+    [[nodiscard]] constexpr std::span<const http_header_view> fields() const noexcept;
+    [[nodiscard]] constexpr bool empty() const noexcept;
 };
 
 [[nodiscard]] http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND);
@@ -3321,7 +3535,7 @@ http_response_trailer_section validate_http_response_trailers(headers_type&&) = 
 http_response_trailer_section validate_http_response_trailers(std::initializer_list<http_header_view>) = delete;
 ```
 
-`validate_http_response_trailers` 按共享的响应 Trailer 规则校验一个完整的终止字段段，成功时返回借用凭证 `http_response_trailer_section`（不能直接构造非空凭证），不合法时抛 `std::invalid_argument`。字段描述符及其引用的名字和值须保持有效且不变，直到协议消费完毕。两个 `= delete` 重载在编译期拒绝拥有元素的右值临时容器（如临时 `std::vector<http_header_view>`）与 `initializer_list`，因为它们会在凭证使用前销毁。`fields()` 返回校验过的字段，`empty()` 表示零字段。
+`http_response_trailer_section` 默认构造表示已校验的空 Trailer 段（`empty() == true`）；非空凭证只能由 `validate_http_response_trailers` 按共享的响应 Trailer 规则校验整个终止字段段后返回，不合法时抛 `std::invalid_argument`。字段描述符及其引用的名字和值须保持有效且不变，直到协议消费完毕。两个 `= delete` 重载在编译期拒绝拥有元素的右值临时容器（如临时 `std::vector<http_header_view>`）与 `initializer_list`，因为它们会在凭证使用前销毁。`fields()` 返回校验过的字段，`empty()` 表示零字段。
 
 #### 6.4.2 分帧、Trailer 意图与头后阶段
 
@@ -3540,7 +3754,7 @@ public:
 ### 7.2 `"ruvia/http_content_codec.h"`
 <a id="api-http-content-codec-h"></a>
 
-整段缓冲编解码门面、唯一的内容编码器（整段与增量）、唯一的流式内容解码器、编解码器内部故障异常，以及每 worker 的编码器池与 RAII 租约。公开 include [`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_codec_memory.h"`](#api-http-codec-memory-h)、[`"ruvia/http_content_coding.h"`](#api-http-content-coding-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。Web 层缓冲响应的压缩预算策略见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_content_codec.h`](../ruvia-http/include/ruvia/http_content_codec.h)
+整段缓冲编解码门面、唯一的内容编码器（整段与增量）、唯一的流式内容解码器、编解码器内部故障异常，以及每 worker 的编码器池与 RAII 租约。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_codec_memory.h"`](#api-http-codec-memory-h)、[`"ruvia/http_content_coding.h"`](#api-http-content-coding-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)。Web 层缓冲响应的压缩预算策略见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_content_codec.h`](../ruvia-http/include/ruvia/http_content_codec.h)
 
 #### 7.2.1 异常、选项与整段门面
 
@@ -3596,8 +3810,8 @@ encode_http_content(http_content_coding coding, std::string_view input, http_con
 
 | 函数 | 语义 |
 | --- | --- |
-| `decode_http_content(coding, input, options = {})` | 解码一个完整表示。gzip 多成员与 zstd 多帧一直消费到输入末尾；Brotli 尾随字节被拒绝（`invalid_content`）。精确解码上限 `max_decoded_bytes_` 适用于整个表示；超过上限的 identity 表示在分配前即被拒绝（`decoded_size_exceeded`）。空表示对任何 coding 都解码为空内容。 |
-| `decode_http_content(codings, input, options = {})` | 按 `codings`（应用顺序，即 `Content-Encoding` 顺序）逆序逐层解码。`codings.size() > max_content_codings`（8）时立即返回 `unsupported_coding`。仅原始输入为空时允许省略编码帧；否则任何压缩层未收到编码字节都返回 `invalid_content`。精确上限约束每个中间表示，每个中间表示在下一级完成前释放。 |
+| `decode_http_content(coding, input, options = {})` | 解码一个完整表示。未知/非法 `coding` 枚举值返回 `tl::unexpected(http_content_decode_error::unsupported_coding)`（不同于 `http_content_decoder` / `http_content_encoder` 构造时抛 `std::invalid_argument`）；`options.max_memory_bytes_ == 0` 仍抛 `std::invalid_argument`。gzip 多成员与 zstd 多帧一直消费到输入末尾；Brotli 尾随字节被拒绝（`invalid_content`）。精确解码上限 `max_decoded_bytes_` 适用于整个表示；超过上限的 identity 表示在分配前即被拒绝（`decoded_size_exceeded`）。空表示对任何已知 coding 都解码为空内容。 |
+| `decode_http_content(codings, input, options = {})` | 按 `codings`（应用顺序，即 `Content-Encoding` 顺序）逆序逐层解码。`codings` 为空时按 `identity` 处理（仍校验 `options.max_memory_bytes_ != 0` 与 `max_decoded_bytes_` 上限）；`codings.size() > max_content_codings`（8）或含未知 `http_content_coding` 枚举值时返回 `tl::unexpected(http_content_decode_error::unsupported_coding)`。仅原始输入为空时允许省略编码帧；否则任何压缩层未收到编码字节都返回 `invalid_content`。精确上限约束每个中间表示，每个中间表示在下一级完成前释放。 |
 | `encode_http_content(coding, input, options = {}, encoder_options = {})` | 等价于新建 `http_content_encoder(coding, encoder_options)` 并调用一次 `encode(input, options)`；构造与编码异常同 `http_content_encoder`。 |
 
 解码器工作内存同样受解码上限约束：`br` 声明的环形缓冲超过该上限可容纳的大小时（约为上限的三倍加 3 MiB 固定表空间）直接返回 `decoded_size_exceeded`，不按对端声明的窗口分配；若显式 `max_memory_bytes_` 比该推导上限更紧，则按上表抛 `std::bad_alloc`。`zstd` 解码器按 RFC 9659 接受最大 8 MiB 窗口（协议要求的下限）。编码侧 Brotli 一律使用 19 位窗口并在构造原生实例前按配置窗口与质量预留峰值工作集（`BrotliEncoderEstimatePeakMemoryUsage`，不低于 4096 字节），预算不足在进入 Brotli 内部前即抛 `std::bad_alloc`；zstd 编码窗口不超过 RFC 9659 的 8 MiB。
@@ -3634,7 +3848,7 @@ public:
 | `reset()` | 让任意阶段的编码器回到全新活动流。zlib 与 zstd 复用工作内存；Brotli 无原生重置，重建状态可能分配。重置失败（抛异常）使编码器保持 `failed`。 |
 | `state()` | `active`：可 `write()`，新流还可 `encode()`；`finished`：成功 `finish()` 或 `encode()`（含返回 `encoded_size_exceeded`）之后；`failed`：编码或重置过程中抛出异常后。只有成功的 `reset()` 回到初始状态。 |
 
-状态规则：编码过程中抛出的异常使流进入终态，因为输入/输出可能已部分推进。`finished` 时 `write()` / `encode()` 抛 `std::logic_error` 且不改变 `output`，`finish()` 为无操作；`failed` 时 `write()` / `finish()` / `encode()` 抛 `std::logic_error`。`coding()` 与 `state()` 在任何状态可用。`output` 可以在调用之间清空，并在编码器销毁后仍有效。分配异常在编解码器经其 C API 返回时保留原类型；Brotli 编码器在创建时预留峰值工作集，避免在压缩中途因预算耗尽触发不可恢复的内部 OOM。
+状态规则：`write()` / `finish()` / `encode()` 执行期间若抛出 `std::bad_alloc` 或 `http_content_codec_error`，原生流状态不回滚，编码器立即进入置毒终态 `codec_state::failed`（输入/输出可能已部分推进）；此后在调用 `reset()` 成功恢复到 `codec_state::active` 前，再次调用 `write()` / `finish()` / `encode()` 一律抛 `std::logic_error`（若 `reset()` 自身因分配或原生重置失败抛异常，编码器保持 `codec_state::failed`）。`finished` 时 `write()` / `encode()` 抛 `std::logic_error` 且不改变 `output`，`finish()` 为无操作。`coding()` 与 `state()` 在任何状态可用。`output` 可以在调用之间清空，并在编码器销毁后仍有效。分配异常在编解码器经其 C API 返回时保留原类型；Brotli 编码器在创建时预留峰值工作集，避免在压缩中途因预算耗尽触发不可恢复的内部 OOM。
 
 #### 7.2.3 `class http_content_codecs` 与 `class http_content_encoder_lease`
 
@@ -3704,6 +3918,10 @@ public:
     http_content_decoder& operator=(http_content_decoder&&) = delete;
     [[nodiscard]] http_content_decode_result decode(std::string_view input RUVIA_LIFETIMEBOUND, std::span<char> output RUVIA_LIFETIMEBOUND) &;
     http_content_decode_result decode(std::string_view, std::span<char>) && = delete;
+    template </* 临时拥有型 char 连续容器右值 */ input_type>
+    http_content_decode_result decode(input_type&&, std::span<char>) & = delete;
+    template <std::same_as<char> element_type>
+    http_content_decode_result decode(std::initializer_list<element_type>, std::span<char>) & = delete;
     [[nodiscard]] http_content_decode_result finish_input() & noexcept;
     http_content_decode_result finish_input() && = delete;
     [[nodiscard]] codec_state state() const noexcept;
@@ -3718,20 +3936,79 @@ public:
 | 构造 | identity、gzip、deflate、Brotli、zstd 的唯一流式主链；整段解码与传输解码复用，不缓存完整输入。`coding` 不是已知枚举值抛 `std::invalid_argument`；原生状态无法创建抛 `http_content_codec_error`；内存上限或分配失败抛 `std::bad_alloc`。选项见 [7.2.1](#api-http-content-codec-h)，`options.memory_` 须活过解码器。不可复制或移动。 |
 | `decode(input, output)` | 不保留 `input`。identity 输出直接借用 `input`（每步至多 `output.size()` 字节），压缩输出借用 `output`。`output` 为空，或压缩 coding 的非空 `input` 与 `output` 重叠，抛 `std::invalid_argument`。累计输出超过 `max_decoded_bytes_` 返回 `decoded_size_exceeded`；deflate、Brotli 流结束后同一输入仍有字节返回 `invalid_content`，gzip、zstd 继续下一成员 / 帧。原生库在同一步既产出有效字节又报告数据错误时，本步先交付这些字节（`state()` 已为 `failed`），下一次 `decode()` / `finish_input()` 返回类型化失败。 |
 | `finish_input() noexcept` | 显式 EOF：identity、已到达编码结束边界或从未收到编码字节（空表示）时完成；否则即截断，返回 `invalid_content`。gzip 多成员与 zstd 多帧只在 EOF 确认最终边界。 |
-| `state()` | `active` / `finished` / `failed`。终态下 `decode()` / `finish_input()` 消费 0 字节并重放终态结果。任何异常（含上述参数错误）都把解码器置为 `failed` 并保留原异常类型，之后返回失败结果。 |
-| `reset()` | 以构造时的 coding 与选项开始新表示：zlib、zstd 复用原生状态，Brotli 重建（可能分配）。无法重启抛 `http_content_codec_error` 或分配异常，解码器保持 `failed`。 |
+| `state()` | `active` / `finished` / `failed`。终态下 `decode()` / `finish_input()` 消费 0 字节并重放终态结果。`decode()` 抛出任何异常（含 `std::bad_alloc`、`http_content_codec_error` 及参数 `std::invalid_argument`）均不回滚原生流，立即把解码器置为 `codec_state::failed` 并保留原异常类型；在调用 `reset()` 成功恢复到 `codec_state::active` 前，后续调用重放失败结果。 |
+| `reset()` | 以构造时的 coding 与选项开始新表示：zlib、zstd 复用原生状态，Brotli 重建（可能分配）。无法重启抛 `http_content_codec_error` 或 `std::bad_alloc`，解码器保持 `codec_state::failed`。 |
 
-- **输入借用**：`decode()` 在编译期拒绝右值 `std::basic_string` 和字符初始化列表。传入左值字符串或显式视图时，调用方须保证 identity 输出仍在使用期间输入存储有效。
+- **输入借用**：`decode()` 在编译期通过 `= delete` 重载拒绝所有元素为 `char` 的右值临时拥有型连续容器（`std::string`、`std::vector<char>`、`std::array<char, N>`）以及 `std::initializer_list<char>`（因 `identity` 模式下返回的 `decode_output` 直接借用 `input`）。传入左值字符串或显式视图时，调用方须保证 identity 输出仍在使用期间输入存储有效。
 - **排空顺序**：输出须在复用 `output` 前消费；交付更多输入或 EOF 前，先以 `decode({}, output)` 排空剩余输出。按 `consumed_bytes()` 丢弃输入前缀。
 
 ### 7.3 `"ruvia/http_transfer_coding.h"`
 <a id="api-http-transfer-coding-h"></a>
 
-`Transfer-Encoding` 压缩传输编码（`gzip`、`deflate`）的唯一增量解码入口，结果采用 [`decode_step`](#api-decode-step-h) 三态契约。公开 include [`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_content_coding.h"`](#api-http-content-coding-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)（`protocol_byte_limit`）、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)；`http_codec_memory` 仅前置声明，传入非空预算时须包含 [`"ruvia/http_codec_memory.h"`](#api-http-codec-memory-h)。HTTP/1 正文解码器如何组合它见 [`"ruvia/http1_message_body.h"`](#api-http1-message-body-h)。源码：[`ruvia-http/include/ruvia/http_transfer_coding.h`](../ruvia-http/include/ruvia/http_transfer_coding.h)
+`Transfer-Encoding` 语法解析、跨字段行接收方列表累积状态机，以及压缩传输编码（`gzip`、`deflate`）的唯一增量解码入口（结果采用 [`decode_step`](#api-decode-step-h) 三态契约）。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_content_coding.h"`](#api-http-content-coding-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)（`protocol_byte_limit`）；`http_codec_memory` 仅前置声明，传入非空预算时须包含 [`"ruvia/http_codec_memory.h"`](#api-http-codec-memory-h)。HTTP/1 正文解码器如何组合它见 [`"ruvia/http1_message_body.h"`](#api-http1-message-body-h)。源码：[`ruvia-http/include/ruvia/http_transfer_coding.h`](../ruvia-http/include/ruvia/http_transfer_coding.h)
 
-#### 7.3.1 语法解析与 `class http_transfer_coding_stack_decoder`
+#### 7.3.1 `Transfer-Encoding` 语法解析与累积状态
 
-- **传输编码解析原语**：`is_valid_http_transfer_parameter`、`http_parse_transfer_coding_syntax`、`enum class http_transfer_encoding_parse_status`（`ok` / `malformed` / `unsupported`）、`http_non_chunked_transfer_encoding`、`http_final_chunked_transfer_encoding`、`http_transfer_encoding_value`（`non_chunked()` / `final_chunked()` 左值借用并删除右值重载）与 `http_transfer_encoding_state`（增量 `parse_field()` 与 `value()` / `unsupported()`）。
+```cpp
+namespace ruvia {
+
+[[nodiscard]] inline bool is_valid_http_transfer_parameter(std::string_view part) noexcept;
+[[nodiscard]] inline bool http_parse_transfer_coding_syntax(borrowed_text item, std::string_view& coding, bool& has_parameters) noexcept;
+
+enum class http_transfer_encoding_parse_status : std::uint8_t {
+    ok,
+    malformed,
+    unsupported,
+};
+
+class http_non_chunked_transfer_encoding final {
+public:
+    [[nodiscard]] const http_content_codings& transfer_codings() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http_content_codings& transfer_codings() const&& = delete;
+};
+
+class http_final_chunked_transfer_encoding final {
+public:
+    [[nodiscard]] const http_content_codings& transfer_codings() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http_content_codings& transfer_codings() const&& = delete;
+};
+
+class http_transfer_encoding_value final {
+public:
+    http_transfer_encoding_value(const http_transfer_encoding_value&) = default;
+    http_transfer_encoding_value(http_transfer_encoding_value&&) noexcept = default;
+    http_transfer_encoding_value& operator=(const http_transfer_encoding_value&) = delete;
+    http_transfer_encoding_value& operator=(http_transfer_encoding_value&&) = delete;
+
+    [[nodiscard]] const http_non_chunked_transfer_encoding* non_chunked() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http_non_chunked_transfer_encoding* non_chunked() const&& = delete;
+
+    [[nodiscard]] const http_final_chunked_transfer_encoding* final_chunked() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http_final_chunked_transfer_encoding* final_chunked() const&& = delete;
+};
+
+class http_transfer_encoding_state final {
+public:
+    [[nodiscard]] http_transfer_encoding_parse_status parse_field(std::string_view field_value);
+
+    [[nodiscard]] const std::optional<http_transfer_encoding_value>& value() const& noexcept RUVIA_LIFETIMEBOUND;
+    const std::optional<http_transfer_encoding_value>& value() const&& = delete;
+    [[nodiscard]] bool unsupported() const noexcept;
+};
+
+}  // namespace ruvia
+```
+
+| 符号 | 语义 |
+| --- | --- |
+| `is_valid_http_transfer_parameter(part)` | 校验单个已修剪 OWS 的 RFC 9112 §7 `transfer-parameter`（`token BWS "=" BWS ( token / quoted-string )`）。 |
+| `http_parse_transfer_coding_syntax(item, coding, has_parameters)` | 解析单个 `Transfer-Encoding` 列表项：校验首段 coding token 及其后全部 `;` 参数语法。成功返回 `true`，此时 `coding` 借用 `item` 且 `has_parameters` 指示是否携带参数；失败返回 `false`（出参未指定）。`item` 为 `borrowed_text`，拒绝临时拥有型字符串。 |
+| `http_transfer_encoding_parse_status` | `ok`（0，语法合法且全部为受支持的传输编码）、`malformed`（1，语法畸形、出现带参数的已知编码、`chunked` 后仍有成员或重复 `chunked`）、`unsupported`（2，语法合法但含未知/非传输编码或压缩层数超过 `max_content_codings`）。 |
+| `http_non_chunked_transfer_encoding` / `http_final_chunked_transfer_encoding` | 已解析 `Transfer-Encoding` 列表的两种封闭形态（无公开构造，仅由 `http_transfer_encoding_state` 产生）：分别表示尚未以 `chunked` 结尾的压缩栈，与以单个最终 `chunked` 结尾的压缩栈；`transfer_codings() const&` 借用对象内联栈，右值重载删除。 |
+| `http_transfer_encoding_value` | 持有上述二选一形态的值对象（可拷贝/无异常移动构造，禁止拷贝/移动赋值）；`non_chunked() const&` 与 `final_chunked() const&` 返回指向当前分支的指针或 `nullptr`，右值重载删除。 |
+| `http_transfer_encoding_state` | 跨多条 `Transfer-Encoding` 字段行的接收方有序累积器（RFC 9110 §5.6.1.2 忽略空成员）。每次 `parse_field(field_value)` 先在候选状态上继续检验后续成员语法（即使已遇 `unsupported` 仍会捕获后续 `malformed`）；返回 `malformed` 时不提交本行变更，返回 `ok` 或 `unsupported` 时更新 `value()` 与 `unsupported()`。`value() const&` 尚未调用成功前为 `std::nullopt`，右值重载删除。 |
+
+#### 7.3.2 `class http_transfer_coding_stack_decoder`
 
 ```cpp
 class http_codec_memory;
@@ -3761,7 +4038,7 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| 构造 | 复制协议顺序的 `codings` 并逆序解码。`codings` 为空或多于 `max_content_codings`（8），或任一 coding 不满足 `is_http_transfer_coding()`（只允许 `gzip`、`deflate`），抛 `std::invalid_argument`。`decoded_limit` 由每一层独立执行（取 `read_ceiling()`）。`memory` 为所有层共享的 [`http_codec_memory`](#api-http-codec-memory-h) 请求预算，不另设单 codec 上限；`nullptr` 使用标准分配器且无共享预算；非空时须活过解码器。编解码器无法创建抛 `http_content_codec_error`，预算不足或分配失败抛 `std::bad_alloc`。 |
+| 构造 | `codings` 为同步消费的 [`argument_list<http_content_coding>`](#api-borrowed-text-h)（接受 `{...}` 花括号列表、临时容器与 `span`），构造期复制协议顺序列表并逆序解码。`codings` 为空或多于 `max_content_codings`（8），或任一 coding 不满足 `is_http_transfer_coding()`（只允许 `gzip`、`deflate`），抛 `std::invalid_argument`。`decoded_limit` 由每一层独立执行（取 `read_ceiling()`）。`memory` 为所有层共享的 [`http_codec_memory`](#api-http-codec-memory-h) 请求预算，不另设单 codec 上限；`nullptr` 使用标准分配器且无共享预算；非空时须活过解码器。编解码器无法创建抛 `http_content_codec_error`，预算不足或分配失败抛 `std::bad_alloc`。 |
 | `decode(input, output)` | 消费输入并把解码字节写入 `output`；解码器处于 `active` 时，`output` 为空或与 `input` 重叠会抛 `std::invalid_argument`，不消费输入也不改变状态。输出视图借用调用方暂存区，复用前须消费；请求更多输入前须先用 `decode({}, scratch)` 排空输出。不保留 `input`。 |
 | `finish_input() noexcept` | 提交分帧 EOF；层间仍有待解码字节时返回 `decode_need_input`。线上从未收到字节时各层按空内容完成；线上已收到字节而某内层未收到任何字节时返回 `invalid_content`；未到结束边界的截断层同样返回 `invalid_content`。 |
 | `state()` | `active` / `finished` / `failed`。 |
@@ -3774,7 +4051,7 @@ public:
 ### 7.4 `"ruvia/http_multipart.h"`
 <a id="api-http-multipart-h"></a>
 
-`multipart/form-data`（RFC 7578，边界语法 RFC 2046）的边界提取、一次性缓冲解析与流式增量解析。畸形或超限的对端字节以值报告，不抛异常。依赖 [`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_io_buffer.h"`](#api-http-io-buffer-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_status.h"`](#api-http-status-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。Web 层 `c.request().multipart()` / `multipart_reader` 见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_multipart.h`](../ruvia-http/include/ruvia/http_multipart.h)
+`multipart/form-data`（RFC 7578，边界语法 RFC 2046）的边界提取、一次性缓冲解析与流式增量解析。畸形或超限的对端字节以值报告。Web 的请求体入口为 `c.read_multipart()` 与 `c.multipart_stream()`，见 [Web 手册](ruvia-web.md#api-context-h)。源码：[`http_multipart.h`](../ruvia-http/include/ruvia/http_multipart.h)。
 
 #### 7.4.1 `class multipart_boundary` 与边界提取
 
@@ -3876,7 +4153,7 @@ using multipart_body_parse_result = tl::expected<std::vector<multipart_part>, mu
 
 `multipart_parse_options`：`boundary_` 无默认值（必须提供）；`max_parts_` 默认 `1024`；`max_metadata_bytes_` 默认 `1024 * 1024`（1 MiB），按累计线上 part 首部字节限制解码后的名称、文件名与元数据。`max_parts_ == 0` 或 `max_metadata_bytes_ == 0` 在 `multipart_parser` 构造与 `parse_multipart_body` 入口均抛 `std::invalid_argument`。
 
-`multipart_part`（一次性解析结果，不能由用户构造）：`name()` 为 `Content-Disposition` 的 `name`，`filename()` 为 `filename`（`has_filename()` 区分“无 filename 参数”与空 filename），`content_type()` 为 part 的 `Content-Type`（未给出时为空），`body()` / `body_bytes()` 为 part 正文的文本或二进制视图。借用规则：未改写的名称、文件名、`Content-Type` 与正文借用调用方拥有的请求体；折叠续行的首部块与转义名称由对象自身拥有字符串存储。`name` / `filename` / `content_type` 的右值重载删除（可能指向对象内部存储）；右值可通过 `take_name() &&` / `take_filename() &&` / `take_content_type() &&` 提取为 `std::string`（内部已拥有存储时零复制移出，且 `take_filename()` 复位 `has_filename()`）。`body()` / `body_bytes()` 始终借用原始输入，因此无右值限制。复制赋值先准备全部元数据再提交，失败时两端保持原值；移动不分配。
+`multipart_part`（一次性解析结果，不能由用户构造）：`name()` 为 `Content-Disposition` 的 `name`，`filename()` 为 `filename`（`has_filename()` 区分“无 filename 参数”与空 filename），`content_type()` 为 part 的 `Content-Type`（未给出时为空），`body()` / `body_bytes()` 为 part 正文的文本或二进制视图。借用规则：未改写的名称、文件名、`Content-Type` 与正文借用调用方拥有的请求体；折叠续行的首部块与转义名称由对象自身拥有字符串存储。`name` / `filename` / `content_type` 的右值重载删除（可能指向对象内部存储）；右值可通过 `take_name() &&` / `take_filename() &&` / `take_content_type() &&` 提取为 `std::string`：内部已拥有独立字符串存储时零拷贝移出，当前仍借用请求体切片时需分配 `std::string` 复制（非 `noexcept`，抛 `std::bad_alloc` 时具强异常安全保证，原对象不变）；提取成功后仅被提取的对应元数据视图变空（`take_filename() &&` 同时将 `has_filename()` 置为 `false`），`body()` / `body_bytes()` 与其余未提取字段保持有效。`body()` / `body_bytes()` 始终借用原始输入，因此无右值限制。复制赋值先准备全部元数据再提交，失败时两端保持原值；移动不分配。
 
 `multipart_stream_part`（流式 `poll()` 产出，不能由用户构造）：同名访问器语义同上，但所有视图仅在下一次 `feed()`、`finish_input()`、`poll()` 或 `reset()` 之前有效。`phase()`：
 
@@ -3944,7 +4221,7 @@ multipart_body_parse_result parse_multipart_body(body_type&&, multipart_parse_op
 
 - **缓冲回收**：part 元数据复制完成后即释放超过 4 KiB 的首部展开缓冲。`poll()` 返回正文结束或失败时，以及 `reset()` 时，释放其他超过 4 KiB 的暂存缓冲。最后一个 part 的视图在返回时仍有效。
 
-`parse_multipart_body(body, options)` 无 I/O 地解析完整 `multipart/form-data` 正文，结果中 part 正文借用 `body`；来自折叠首部块的名称、文件名与 `Content-Type` 拥有存储，未改写的首部块继续借用 `body`。`= delete` 模板重载拒绝拥有字符的右值临时字符串（如临时 `std::string`），因为返回的 part 会借用它。
+`parse_multipart_body(body, options)` 提供 `std::string_view` 与 `byte_view` 两个无 I/O 一次性解析重载，结果中 part 正文借用 `body`；来自折叠首部块或转义参数的名称、文件名与 `Content-Type` 拥有独立存储，未改写的首部切片继续借用 `body`。对应的两个 `= delete` 模板重载分别在编译期拒绝元素为 `char`（如临时 `std::string`）和元素为 `std::byte`（如临时 `std::vector<std::byte>`）的右值临时拥有型连续容器，防止返回结果中的借用视图悬垂。
 
 ```cpp
 const auto boundary = ruvia::parse_multipart_boundary(content_type);
@@ -3977,7 +4254,7 @@ void append_sse_message(std::string& output, const sse_message& message);
 
 `sse_message` 可在格式化前保存，字段以 [`borrowed_text`](#api-borrowed-text-h) 零拷贝借用文本，同时拒绝临时拥有型字符串，避免保存的消息带着已经悬垂的视图。字段默认均为空/缺失。`data_` 缺失时不输出 `data` 字段（只有 event/id/retry 的块不会派发 MessageEvent）；`data_` 存在但为空时输出 `data:`，派发一个数据为空的事件。
 
-`format_sse_message(message)` 生成一个完整的 UTF-8 事件块，按顺序输出：非空 `event_` 为 `event: <type>`；`id_` 存在时为 `id: <id>`（空 id 输出 `id:`）；`retry_` 存在时为 `retry: <毫秒>`；`data_` 存在时按 CR/LF 换行拆分为多行 `data: <line>`；最后一个空行结束。以下情形抛 `std::invalid_argument`：`event_` 或 `id_` 含 CR/LF、`id_` 含 NUL、`retry_` 为负、任一文本字段不是合法 UTF-8。结果超出字符串容量抛 `std::length_error`。
+`format_sse_message(message)` 生成并返回拥有型完整 UTF-8 事件块；`append_sse_message(output, message)` 按同一语法将格式化字节追加到可复用的 `output` 末尾（允许 `message` 中的视图别名 `output`，校验失败或抛 `std::bad_alloc` / `std::length_error` 时完整保留 `output` 原有字节不变）。两者均按固定顺序输出：非空 `event_` 为 `event: <type>`；`id_` 存在时为 `id: <id>`（空 id 输出 `id:`）；`retry_` 存在时为 `retry: <毫秒>`；`data_` 存在时按 CR/LF 换行拆分为多行 `data: <line>`；最后一个空行结束。以下情形抛 `std::invalid_argument`：`event_` 或 `id_` 含 CR/LF、`id_` 含 NUL、`retry_` 为负、任一文本字段不是合法 UTF-8。结果超出字符串容量抛 `std::length_error`。
 
 - **单遍扫描**：`event` 和 `id` 在校验 UTF-8 时同时检查禁用字符；`data` 在校验 UTF-8 时拆分 CR、LF、CRLF，末尾换行保留为空 `data` 行。
 
@@ -4098,7 +4375,7 @@ public:
 | 公开入口 | 契约 |
 | --- | --- |
 | `http_codec_allocation_callbacks` | `context_` 原样传给两个回调。`allocate_` 返回至少 `bytes` 字节、按 `alignment` 对齐的块，可抛任意异常，返回 `nullptr` 视为 `std::bad_alloc`；`deallocate_` 收到与分配时相同的 `pointer` / `bytes` / `alignment`，不得抛异常。回调收到的 `bytes` 含库内部记录块大小的前缀，因而大于计入预算的负载字节。 |
-| `http_codec_memory(max_bytes, callbacks)` | 原生编解码与协议引擎工作内存预算，默认无上限、使用 `operator new` / `delete`。`allocate_` 与 `deallocate_` 必须同时为空或同时非空，否则抛 `std::invalid_argument`。不引入池、Arena 或 pmr 层。不可复制或移动。 |
+| `http_codec_memory(max_bytes, callbacks)` | 原生编解码与协议引擎工作内存预算，默认无上限、使用 `operator new` / `delete`。`allocate_` 与 `deallocate_` 必须同时为空或同时非空，否则抛 `std::invalid_argument`。注意：**`max_bytes == 0` 在构造时合法、不抛 `std::invalid_argument`**（与 `http_content_*_options::max_memory_bytes_ == 0` 及 H2/H3/QUIC `max_native_memory_bytes_ == 0` 在构造/入口抛 `std::invalid_argument` 不同），而是在后续任何非零字节预留时直接抛 `std::bad_alloc` 且不调用底层 `allocate_`。不引入池、Arena 或 pmr 层。不可复制或移动。 |
 | `live_bytes()` / `max_bytes()` | 当前活跃原生负载字节（含活动峰值工作集预留，不含分配器元数据）与构造时上限；全部绑定的 codec 与连接释放后 `live_bytes()` 归零。 |
 
 - **寿命与并发**：非线程安全；其地址及回调上下文必须活到所有绑定的 encoder、decoder、transfer decoder 及 HTTP/2 / HTTP/3 / QUIC 连接销毁。
@@ -4316,6 +4593,11 @@ enum class http_max_forwards_status : std::uint8_t {
 
 class http_max_forwards_result final {
 public:
+    http_max_forwards_result(const http_max_forwards_result&) = default;
+    http_max_forwards_result& operator=(const http_max_forwards_result&) = delete;
+    http_max_forwards_result(http_max_forwards_result&&) noexcept = default;
+    http_max_forwards_result& operator=(http_max_forwards_result&&) = delete;
+
     [[nodiscard]] static constexpr http_max_forwards_result absent() noexcept;
     [[nodiscard]] static constexpr http_max_forwards_result invalid() noexcept;
     [[nodiscard]] static constexpr http_max_forwards_result valid(std::uint64_t current) noexcept;
@@ -4403,9 +4685,11 @@ public:
 
 [[nodiscard]] http_connection_nominated_fields parse_http_connection_nominated_fields(borrowed_text connection_field_value RUVIA_LIFETIMEBOUND) noexcept;
 [[nodiscard]] http_connection_nominated_fields parse_http_connection_nominated_fields(const http_header_range_view& headers) noexcept;
-template </* 满足借用条件的首部来源左值 */ source_type>
+template <http_borrowed_header_source source_type>
+    requires(!std::same_as<std::remove_cvref_t<source_type>, http_header_range_view> && std::is_lvalue_reference_v<source_type&&>)
 [[nodiscard]] inline http_connection_nominated_fields parse_http_connection_nominated_fields(source_type&& headers RUVIA_LIFETIMEBOUND) noexcept;
-template </* 满足借用条件的首部来源右值（如借用范围） */ source_type>
+template <http_borrowed_header_source source_type>
+    requires(!std::same_as<std::remove_cvref_t<source_type>, http_header_range_view> && !std::is_lvalue_reference_v<source_type&&>)
 [[nodiscard]] inline http_connection_nominated_fields parse_http_connection_nominated_fields(source_type&& headers) noexcept;
 template <typename source_type>
     requires(http_header_field_source<source_type> && !http_borrowed_header_source<source_type>)
@@ -4463,7 +4747,7 @@ http_connection_nominated_fields parse_http_connection_nominated_fields(std::ini
 ### 8.4 `"ruvia/http_client_ip.h"`
 <a id="api-http-client-ip-h"></a>
 
-无状态客户端 IP 提取器：当直连对端属于受信代理集合时，按优先级从 `Forwarded`（RFC 7239）、逗号列表型（`X-Forwarded-For`）或单 IP 型转发头解析真实客户端地址，并可选提取 `X-Forwarded-Proto` / `Forwarded` 的 `proto`。依赖 [`"ruvia/ip_address.h"`](#api-ip-address-h)（`ip_address`、`ip_cidr`）与 [`"ruvia/http_header.h"`](#api-http-header-h)。Web 层 `trusted_proxy_config` 如何构造该提取器见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_client_ip.h`](../ruvia-http/include/ruvia/http_client_ip.h)
+无状态客户端 IP 提取器：当直连对端属于受信代理集合时，按优先级从 `Forwarded`（RFC 7239）、逗号列表型（`X-Forwarded-For`）或单 IP 型转发头解析真实客户端地址，并可选提取 `X-Forwarded-Proto` / `Forwarded` 的 `proto`。公开 include [`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)（`ip_address`、`ip_cidr`）。Web 层 `trusted_proxy_config` 如何构造该提取器见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_client_ip.h`](../ruvia-http/include/ruvia/http_client_ip.h)
 
 #### 8.4.1 选项与结果
 
@@ -4517,7 +4801,7 @@ struct http_client_ip_result final {
 | `http_forwarded_header_kind::rfc7239_forwarded` | RFC 7239 元素列表，解码引号中的 quoted-pair 后读取 `for=` 与 `proto=`（同一元素内重复参数使该参数失效）。 |
 | `http_forwarded_header_kind::comma_separated_list` | 逗号分隔的节点地址列表（`X-Forwarded-For` 形态）。 |
 | `http_forwarded_header_kind::single_ip` | 必须恰好一行、不含逗号的单个地址；地址属于受信代理时不采用。 |
-| `http_forwarded_header_spec` | 一个转发头名称与种类；接受视图、`const char*`、`const std::string&`（复制名称）或右值 `std::string&&`（零复制移入）。 |
+| `http_forwarded_header_spec` | 一个转发头名称与种类；接受视图、`const char*`（`nullptr` 安全规整为空名称，随后在构造提取器时以 `std::invalid_argument` 拒绝）、`const std::string&`（复制名称）或右值 `std::string&&`（零复制移入）。 |
 | `http_client_ip_options::enabled_` | 关闭时 `resolve` 始终返回对端地址。 |
 | `trusted_proxies_` | 按 [`ip_cidr::try_parse`](#api-ip-address-h) 解析受信代理地址或 CIDR。要求主机位为零，不接受 IPv6 zone；不自动扩大受信网段。 |
 | `forwarding_headers_` | 按优先级排列的转发头；为空时默认 `{"X-Forwarded-For", "Forwarded"}`。 |
@@ -4535,6 +4819,7 @@ class http_client_ip_extractor final {
 public:
     http_client_ip_extractor() noexcept;
     explicit http_client_ip_extractor(const http_client_ip_options& config);
+    explicit http_client_ip_extractor(http_client_ip_options&& config);
 
     [[nodiscard]] constexpr bool enabled() const noexcept;
     [[nodiscard]] bool empty() const noexcept;
@@ -4551,7 +4836,7 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | 默认构造 | 禁用的提取器（`enabled() == false`）。 |
-| `http_client_ip_extractor(config)` | 编译选项。受信代理项不是合法 IP/CIDR，或转发头名称不是合法 HTTP 字段名时抛 `std::invalid_argument`。 |
+| `http_client_ip_extractor(config)` | 编译选项（提供 `const&` 复制与 `&&` 移动两个重载）。受信代理项不是合法 IP/CIDR、转发头名称不是合法 HTTP 字段名，或 `http_forwarded_header_kind` 非法枚举值时抛 `std::invalid_argument`。 |
 | `enabled()` / `trust_x_forwarded_proto()` | 对应选项。 |
 | `empty()` | 禁用或没有受信代理时为 `true`（此时 `resolve` 不会读取转发头）。 |
 | `is_trusted_proxy(address)` | 地址是否落入任一受信 CIDR（IPv4 块也匹配 `::ffff:a.b.c.d`）；文本重载解析失败返回 `false`。 |
@@ -4710,7 +4995,7 @@ if (step.holds<ruvia::decode_complete>()) {
 ### 8.6 `"ruvia/http_client_redirect.h"`
 <a id="api-http-client-redirect-h"></a>
 
-出站 HTTP 重定向协议辅助：按 RFC 9110 §15.4 改写方法与正文处置、分类 authority 是否同源、把 `Location` URI-reference 解析为拥有型 `http`/`https` 目标。不含传输策略：重定向次数、跨源授权、连接选择与重试由外部 I/O 运行时负责（Web 客户端策略见 [ruvia-web](ruvia-web.md)）。依赖 [`"ruvia/http_authority.h"`](#api-http-authority-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http_client_redirect.h`](../ruvia-http/include/ruvia/http_client_redirect.h)
+出站 HTTP 重定向协议辅助：按 RFC 9110 §15.4 改写方法与正文处置、分类 authority 是否同源、把 `Location` URI-reference 解析为拥有型 `http`/`https` 目标。不含传输策略：重定向次数、跨源授权、连接选择与重试由外部 I/O 运行时负责（Web 客户端策略见 [ruvia-web](ruvia-web.md)）。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_authority.h"`](#api-http-authority-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_status.h"`](#api-http-status-h)、[`"ruvia/http_uri.h"`](#api-http-uri-h)。源码：[`ruvia-http/include/ruvia/http_client_redirect.h`](../ruvia-http/include/ruvia/http_client_redirect.h)
 
 #### 8.6.1 请求改写规划
 
@@ -4803,9 +5088,9 @@ public:
 | `current_target_` / `location_` | 当前请求的 origin-form 目标与 `Location` 字段值（借用）。 |
 | `target()` | 目标源站上的 origin-form 目标（拥有，借用视图）。 |
 | `take_target() && noexcept` | 移交目标字符串，不复制堆上字节；源目标为空，源站与跨源判定不变。 |
-| `scheme()` / `host()` / `port()` | 目标源站；`host()` 为 `uri-host`，IP-literal 保留方括号，与 `http_origin_view` 工厂契约一致；`take_host() && noexcept` 移出主机字符串，不复制。 |
+| `scheme()` / `host()` / `port()` | 目标源站；`host()` 为 `uri-host`，IP-literal 保留方括号，与 `http_origin_view` 工厂契约一致；`take_host() && noexcept` 移出主机字符串并把内部 `host_` 置空。 |
 | `cross_origin()` | scheme/host/port 三元组任一与请求源站不同即为 `true`；按 RFC 9110 §15.4 与 Fetch 规范，I/O 所有者跟随前须丢弃凭据（`Authorization`、`Proxy-Authorization`、不属于新源站的 Cookie）。 |
-| `origin()` | 由 `host()` 构造的 `http_origin_view`，借用本对象存储，仅在本对象存活期间有效；右值重载删除。 |
+| `origin()` | 由 `host()` 构造的 `http_origin_view`，借用本对象存储，仅在本对象存活且尚未调用 `take_host() &&` 期间有效；若先前已通过 `std::move(r).take_host()` 移走主机，再调用 `r.origin()` 会因空主机在构造 `http_origin_view` 时抛 `std::invalid_argument`（故非 `noexcept`）。右值重载删除。 |
 | `resolve_http_client_redirect_target(origin, options)` | 去除 `Location` 首尾 OWS 并剥离片段后，按 RFC 3986 相对 `origin` 与 `current_target_` 解析；不同 http/https 源站是成功分支，由 `cross_origin()` 分类，I/O 所有者在其上实施跨源策略（剥离凭据、拒绝 TLS 降级）。可因分配抛出。 |
 
 示例：[`examples/http_client_advanced.cpp`](../examples/http_client_advanced.cpp) 解析并接管下一跳的请求目标。
@@ -4813,7 +5098,7 @@ public:
 ### 8.7 `"ruvia/http_connection_advertisement.h"`
 <a id="api-http-connection-advertisement-h"></a>
 
-HTTP/2、HTTP/3 共用的连接通告值：RFC 8336 / RFC 9412 `ORIGIN` 与 RFC 7838 `ALTSVC` 的拥有型结果与 Sans-I/O 编解码。编码器先校验限制再分配，直接写入最终拥有结果。源站权威性与连接合并需要运行时的 TLS 身份，不在此判定；连接如何发送/接收这些帧见 [`"ruvia/http2_connection.h"`](#api-http2-connection-h) 与 [`"ruvia/http3_connection.h"`](#api-http3-connection-h)。源码：[`ruvia-http/include/ruvia/http_connection_advertisement.h`](../ruvia-http/include/ruvia/http_connection_advertisement.h)
+HTTP/2、HTTP/3 共用的连接通告值：RFC 8336 / RFC 9412 `ORIGIN` 与 RFC 7838 `ALTSVC` 的拥有型结果与 Sans-I/O 编解码。编码器先校验限制再分配，直接写入最终拥有结果。源站权威性与连接合并需要运行时的 TLS 身份，不在此判定；连接如何发送/接收这些帧见 [`"ruvia/http2_connection.h"`](#api-http2-connection-h) 与 [`"ruvia/http3_connection.h"`](#api-http3-connection-h)。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h) 与 [`"ruvia/byte_view.h"`](#api-byte-view-h)。源码：[`ruvia-http/include/ruvia/http_connection_advertisement.h`](../ruvia-http/include/ruvia/http_connection_advertisement.h)
 
 #### 8.7.1 类型与编解码
 
@@ -4869,17 +5154,22 @@ enum class http_connection_advertisement_error : std::uint8_t {
 | `invalid_field` | ALTSVC 字段值不是合法字段值。 |
 | `invalid_stream` | ALTSVC 流号与源站不匹配（流 0 必须带 origin，非 0 流必须不带）或超过 31 位。 |
 | `limit` | 编码结果超过帧载荷上限。 |
+| `output_too_small` | 有界编码输出缓冲 `output` 容量小于编码后的载荷字节数（不修改缓冲剩余部分，调用方可先用 `*_payload_size` 测量）。 |
 | `decode_http_origin_advertisement(payload)` | 解码 ORIGIN 载荷（2 字节长度前缀的条目序列）；非法序列化源站被忽略，截断条目使整个载荷被拒绝（`malformed_payload`）。 |
-| `encode_http2_origin_frame(origins, max_frame_size)` | 编码完整 HTTP/2 `ORIGIN` 帧（9 字节帧头，类型 0xc，流 0）；任一源站非法返回 `invalid_origin`，载荷超过 `min(max_frame_size, 2^24-1)` 返回 `limit`。 |
+| `http_origin_payload_size(origins, max_payload_bytes = 16384) noexcept` | 零分配测量 `ORIGIN` 载荷字节数；`origins` 为同步消费的 [`argument_list<std::string_view>`](#api-borrowed-text-h)（接受 `{...}` 花括号列表与临时容器）。任一源站非法返回 `invalid_origin`，总长超过 `max_payload_bytes` 返回 `limit`。 |
+| `encode_http_origin_payload(output, origins, max_payload_bytes = SIZE_MAX) noexcept` | 零分配向 `output` 写入 `ORIGIN` 载荷并返回写入字节数；校验与 `origins` 借用同上，`output` 容量不足返回 `output_too_small`。 |
+| `encode_http2_origin_frame(origins, max_frame_size = 16384)` | 编码完整 HTTP/2 `ORIGIN` 帧（9 字节帧头，类型 0xc，流 0）；任一源站非法返回 `invalid_origin`，载荷超过 `min(max_frame_size, 2^24-1)` 返回 `limit`。 |
 | `decode_http2_alternative_service(stream_id, payload)` | 解码 HTTP/2 `ALTSVC` 载荷，错误见上表。 |
-| `encode_http2_alternative_service_frame(stream_id, origin, field_value, max_frame_size)` | 编码完整 HTTP/2 `ALTSVC` 帧；校验顺序为流号、源站、字段值、长度上限。 |
+| `http2_alternative_service_payload_size(stream_id, origin, field_value, max_frame_size = 16384) noexcept` | 零分配测量 HTTP/2 `ALTSVC` 载荷字节数；按流号、源站、字段值、长度上限顺序校验。 |
+| `encode_http2_alternative_service_payload(output, stream_id, origin, field_value, max_frame_size = 16384) noexcept` | 零分配向 `output` 写入 HTTP/2 `ALTSVC` 载荷并返回写入字节数；`output` 容量不足返回 `output_too_small`。 |
+| `encode_http2_alternative_service_frame(stream_id, origin, field_value, max_frame_size = 16384)` | 编码完整 HTTP/2 `ALTSVC` 帧；校验顺序为流号、源站、字段值、长度上限。 |
 
-所有函数可因分配抛出 `std::bad_alloc`。
+4 个 `*_payload_size` / `encode_*_payload` 测量与有界缓冲编码函数均为零分配 `noexcept`；其余 4 个返回拥有型容器的编解码函数不抛协议异常，仅可能因分配抛出 `std::bad_alloc`。
 
 ### 8.8 `"ruvia/http_priority.h"`
 <a id="api-http-priority-h"></a>
 
-RFC 9218 可扩展优先级：`Priority` 字段（RFC 8941 Dictionary）解析与编码、HTTP/2 `PRIORITY_UPDATE` 帧编解码，以及受检的 `http_priority_urgency`。受检整数机制见 [`"ruvia/checked_integer.h"`](#api-checked-integer-h)；字段块类型来自 [`"ruvia/http_header.h"`](#api-http-header-h)。源码：[`ruvia-http/include/ruvia/http_priority.h`](../ruvia-http/include/ruvia/http_priority.h)
+RFC 9218 可扩展优先级：`Priority` 字段（RFC 8941 Dictionary）解析与编码、HTTP/2 `PRIORITY_UPDATE` 帧编解码，以及受检的 `http_priority_urgency`。公开 include [`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h) 与 [`"ruvia/http_header.h"`](#api-http-header-h)。源码：[`ruvia-http/include/ruvia/http_priority.h`](../ruvia-http/include/ruvia/http_priority.h)
 
 #### 8.8.1 类型
 
@@ -4949,6 +5239,7 @@ namespace ruvia {
 | `parse_http_priority(value)` | 解析一个 Dictionary：未知成员、参数类型不符与越界值被忽略；结构化语法错误返回 `invalid_syntax`。 |
 | `parse_http_priority(headers)` | 按线上顺序读取全部 `Priority` 字段行，不分配；后出现的成员覆盖先前成员（包括非法值）。 |
 | `encode_http_priority(output, fields)` | 写入 `u=N`、`i`（`true`）或 `i=?0`（`false`），缺省参数省略；返回写入字节数，缓冲不足返回 `output_too_small`（不写入）。 |
+| `format_http_priority(fields)` | 返回与 `encode_http_priority` 相同文本的拥有型 `std::string`（全缺省时为空串）；仅可能因分配抛出 `std::bad_alloc`。 |
 | `decode_http2_priority_update(payload)` | 解码 HTTP/2 `PRIORITY_UPDATE` 载荷（4 字节被优先流号 + Priority 字段值）；错误见上表，字段值错误透传。 |
 | `encode_http2_priority_update(output, stream_id, fields)` | 写入完整帧（9 字节帧头 + 4 字节流号 + 字段值），返回总字节数；流号非法返回 `invalid_value`，缓冲不足返回 `output_too_small`。 |
 
@@ -5006,7 +5297,8 @@ struct http_url_parse_options final {
 | `is_valid_dns_domain_name(name)` | ASCII LDH 域名，标签 1–63 字节、总长至多 253；拒绝根点、空标签、首尾连字符、Unicode 与百分号转义；IDNA 与公共后缀策略由调用方负责。 |
 | `is_dns_subdomain_of(host, domain)` | 前置条件：两者均为已校验域名（本函数不校验）。按标签边界、ASCII 大小写不敏感匹配严格子域；相同名称不是子域。 |
 | `split_uri_host_port(value, host, port, has_port)` | 借用拆分 RFC 3986 `host [":" port]`，保留 IP-literal 方括号；只校验分隔符，不校验 host / port 语法，不替代 authority 校验。拒绝不配对或不在开头的方括号、`]` 后除 `:` 外的字节、port 中的 `:` / `[` / `]`；空 host / port 可表示。成功时输出借用 `value`，失败返回 `false` 且输出未指定。`borrowed_text` 拒绝拥有字符的临时字符串。 |
-| `parse_http_url(value, policy = rfc)` | 零分配拆解完整 URL：scheme 须为 `http` / `https` / `ws` / `wss`（ASCII 大小写不敏感）且后接 `//`；authority 按 `policy` 经 [`parse_http_authority`](#api-http-authority-h) 解析（拒绝 userinfo 与 IPv6 zone，`endpoint` 严格策略见 8.1）；path、query、fragment 只接受 RFC 3986 字符（pchar 与 `/`，query / fragment 另含 `?`）及良构百分号转义，因而拒绝裸空白、反斜线与非 ASCII，path 另拒绝编码 NUL（`%00`）。不做解码或点段归一化。任一不满足返回 `std::nullopt`。 |
+| `http_url_parse_options` | URL 解析双策略组合：`authority_policy_`（默认 `http_authority_policy::rfc`）与 `request_target_policy_`（默认 `http_request_target_policy::strict_rfc3986`）。 |
+| `parse_http_url(value, policy = rfc)` / `parse_http_url(value, options)` | 零分配拆解完整 URL：scheme 须为 `http` / `https` / `ws` / `wss`（ASCII 大小写不敏感）且后接 `//`；authority 按 `policy` / `options.authority_policy_` 经 [`parse_http_authority`](#api-http-authority-h) 解析（拒绝 userinfo 与 IPv6 zone，`endpoint` 严格策略见 8.1）；path、query、fragment 在 `strict_rfc3986` 下只接受 RFC 3986 ASCII 字符（pchar 与 `/`，query / fragment 另含 `?`）及良构百分号转义，在 `proxy_preserve_utf8` 下额外允许良构非 ASCII UTF-8 字节（两种策略均拒绝控制字节、裸空白、`\`、畸形转义与 path 中的 `%00`）。不做解码或点段归一化。语法违规或任一策略枚举值非法均返回 `std::nullopt`。 |
 | `http_url_view` | 只能由 `parse_http_url` 产生。`scheme()` / `authority_text()` 为原始拼写（保留大小写与端口数字），`authority()` 为已解析 authority（右值重载删除），无重复解析。 |
 | `path()` / `has_path()` | 路径切片；缺省路径读取为静态 `"/"`，`has_path()` 区分是否实际存在。 |
 | `query()` / `fragment()` | `std::nullopt` 表示缺省，空视图表示显式的 `?` / `#`；fragment 被校验但不进入请求目标。 |
@@ -5263,9 +5555,9 @@ struct http_cache_age_input final {
 void sanitize_http_304_response_headers(editable_http_headers headers) noexcept;
 
 enum class http_cache_validator_match : std::uint8_t { none, unvalidated, weak, strong };
-[[nodiscard]] http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers) noexcept;
-bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers);
-bool weaken_http_cache_etag(editable_http_headers headers);
+[[nodiscard]] http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
+[[nodiscard]] bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers);
+[[nodiscard]] bool weaken_http_cache_etag(editable_http_headers headers);
 ```
 
 | 函数 | 语义 |
@@ -5273,7 +5565,7 @@ bool weaken_http_cache_etag(editable_http_headers headers);
 | `is_http_304_forbidden_header(name)` | 大小写不敏感地判断本库发送 `304` 时排除的字段：`Content-Type`、`Content-Length`、`Content-Range`、`Content-Encoding`、`Content-Language`、`Content-Disposition`、`Content-MD5`、`Content-Digest`、`Repr-Digest`、`Digest`、`Transfer-Encoding`、`Trailer`。该列表是本库发送策略，不是 RFC 对所有 `304` 的通用字段禁令。 |
 | `sanitize_http_304_response_headers(headers)` | 删除上述全部字段；不会失败 |
 | `merge_http_304_response_headers(cached, not_modified)` | RFC 9111 §3.2、§4.3.4 刷新：只采用名称与值合法、非逐跳、未被 `Connection` 提名（见 [`"ruvia/http_proxy_forwarding.h"`](#api-http-proxy-forwarding-h)）的字段。缓存合并继续保护上表中除 `Content-Language` 外的字段；`Content-Language` 可更新而不改动正文。出现的字段名替换存储块的全部同名行；列表按 `304` 的原顺序写回，未出现的字段保留（`Age` 除外）。重复 `Expires` 只取首行（§4.2.1）；`Date`、`ETag`、`Content-Location`、`Last-Modified` 仍只保留末行。输入可整体或部分借用存储块。经 `editable_http_headers::transact()` 执行，所有支持的目标均保证全部成功或原子回滚至原样；可能抛出 `std::bad_alloc`。 |
-| `match_http_cache_validators(cached, validating)` | 双方有 ETag 时，新强标签须与存储强标签精确匹配，新弱标签按弱比较。存储响应无 ETag 时，若 `304` 新增合法 ETag（强或弱），双方相同且均以 `Date` 证实为强校验器的 `Last-Modified` 可识别该表示（RFC 9111 §4.3.4）。无新 ETag 时仍按 `Last-Modified` 匹配；闰秒与下一秒不相等，库以 60 秒为时钟安全余量并计入闰秒（RFC 9110 §8.8.2.2）。显式 Content-Encoding 须按存储编码栈的顺序匹配；`x-gzip` / `gzip`、`x-compress` / `compress` 各自等价，缺省则保留存储编码。返回 `none` 表示不匹配，`unvalidated` 表示双方均无校验器。 |
+| `match_http_cache_validators(cached, validating, rfc850_reference = std::nullopt)` | 双方有 ETag 时，新强标签须与存储强标签精确匹配，新弱标签按弱比较。存储响应无 ETag 时，若 `304` 新增合法 ETag（强或弱），双方相同且均以 `Date` 证实为强校验器的 `Last-Modified` 可识别该表示（RFC 9111 §4.3.4）。无新 ETag 时仍按 `Last-Modified` 匹配；`rfc850_reference` 为回退解析 `Last-Modified` / `Date` HTTP-date 时传给 [`parse_http_date`](#api-http-date-h) 的 RFC 850 两位年份 50 年滚动窗口基准（默认 `std::nullopt` 拒绝 RFC 850 日期）；闰秒与下一秒不相等，库以 60 秒为时钟安全余量并计入闰秒（RFC 9110 §8.8.2.2）。显式 Content-Encoding 须按存储编码栈的顺序匹配；`x-gzip` / `gzip`、`x-compress` / `compress` 各自等价，缺省则保留存储编码。返回 `none` 表示不匹配，`unvalidated` 表示双方均无校验器。 |
 | `weaken_http_cache_etag(headers)` | 编码转换后复用实体标签规则弱化 ETag；重复或非法标签拒绝且不修改，缺省或已经弱化成功。 |
 
 - **304 准入**：`merge_http_304_response_headers` 先检查校验器、编码与 Connection 语法/预算；拒绝返回 `false` 且不修改缓存，成功才执行上述合并并返回 `true`。
@@ -5282,7 +5574,7 @@ bool weaken_http_cache_etag(editable_http_headers headers);
 ### 9.2 `"ruvia/http_representation.h"`
 <a id="api-http-representation-h"></a>
 
-源站对“已选中、已存在的表示”求值条件请求（RFC 9110 §13）与 `Range` 的原语：方法资格表、条件首部提取、实体标签校验与强/弱比较、日期前提条件、`If-Range` 判定，以及把这些结果合成为唯一响应选择的 `plan_http_representation_response()`。不负责缓存未命中或表示选择。无条件编译；公开依赖 [`"ruvia/http_range.h"`](#api-http-range-h)（`http_byte_range`、`http_byte_range_set`）、[`"ruvia/http_content_length.h"`](#api-http-content-length-h)、[`"ruvia/http_status.h"`](#api-http-status-h)、[`"ruvia/http_message.h"`](#api-http-message-h)（`http_known_method`）与 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)；以 `const http_request&` 为参数的函数需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_representation.h`](../ruvia-http/include/ruvia/http_representation.h)
+源站对“已选中、已存在的表示”求值条件请求（RFC 9110 §13）与 `Range` 的原语：方法资格表、条件首部提取、实体标签校验与强/弱比较、日期前提条件、`If-Range` 判定，以及把这些结果合成为唯一响应选择的 `plan_http_representation_response()`。不负责缓存未命中或表示选择。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_content_length.h"`](#api-http-content-length-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)（`http_known_method`）、[`"ruvia/http_range.h"`](#api-http-range-h)（`http_byte_range`、`http_byte_range_set`）与 [`"ruvia/http_status.h"`](#api-http-status-h)；以 `const http_request&` 为参数的函数需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_representation.h`](../ruvia-http/include/ruvia/http_representation.h)
 
 #### 9.2.1 方法资格与条件首部
 
@@ -5305,9 +5597,11 @@ struct http_conditional_headers final {
 };
 
 [[nodiscard]] http_conditional_headers get_http_conditional_headers(const http_header_range_view& headers) noexcept;
-template </* 满足借用条件的首部来源左值 */ source_type>
+template <http_borrowed_header_source source_type>
+    requires(!std::same_as<std::remove_cvref_t<source_type>, http_header_range_view> && std::is_lvalue_reference_v<source_type&&>)
 [[nodiscard]] inline http_conditional_headers get_http_conditional_headers(source_type&& headers RUVIA_LIFETIMEBOUND) noexcept;
-template </* 满足借用条件的首部来源右值（如借用范围） */ source_type>
+template <http_borrowed_header_source source_type>
+    requires(!std::same_as<std::remove_cvref_t<source_type>, http_header_range_view> && !std::is_lvalue_reference_v<source_type&&>)
 [[nodiscard]] inline http_conditional_headers get_http_conditional_headers(source_type&& headers) noexcept;
 template <typename source_type>
     requires(http_header_field_source<source_type> && !http_borrowed_header_source<source_type>)
@@ -5370,17 +5664,17 @@ struct http_etag_preconditions final {
 #### 9.2.3 日期前提条件与 `If-Range`
 
 ```cpp
-[[nodiscard]] bool http_date_not_modified(std::string_view header_value, std::time_t modified_seconds) noexcept;
-[[nodiscard]] bool http_date_unmodified(std::string_view header_value, std::time_t modified_seconds) noexcept;
+[[nodiscard]] bool http_date_not_modified(std::string_view header_value, std::time_t modified_seconds, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
+[[nodiscard]] bool http_date_unmodified(std::string_view header_value, std::time_t modified_seconds, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
 
-[[nodiscard]] bool http_if_range_allows(std::string_view header_value, std::string_view etag, std::optional<std::time_t> modified_seconds, bool date_validator_strong) noexcept;
+[[nodiscard]] bool http_if_range_allows(std::string_view header_value, std::string_view etag, std::optional<std::time_t> modified_seconds, bool date_validator_strong, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
 ```
 
 | 函数 | 语义 |
 | --- | --- |
-| `http_date_not_modified(value, modified)` | `If-Modified-Since` 判定：`value` 为合法 HTTP-date（[`"ruvia/http_date.h"`](#api-http-date-h)）且 `modified <= date` 时为 `true`；日期非法时为 `false`（条件被忽略，不回答 `304`） |
-| `http_date_unmodified(value, modified)` | `If-Unmodified-Since` 判定：日期非法（条件被忽略）或 `modified <= date` 时为 `true` |
-| `http_if_range_allows(value, etag, modified, strong_date)` | `If-Range` 是否仍授权范围响应（RFC 9110 §13.1.5）。空值返回 `false`。值以 `"` 或 `W/` 开头时按实体标签处理，只有与 `etag` 强比较相等才返回 `true`（弱标签永不匹配）。否则按日期处理：要求 `strong_date` 为真、`modified` 有值且与解析出的日期完全相等（不同于 `If-Modified-Since` 的 `<=`） |
+| `http_date_not_modified(value, modified, rfc850_reference = std::nullopt)` | `If-Modified-Since` 判定：`value` 为合法 HTTP-date（[`"ruvia/http_date.h"`](#api-http-date-h)，`rfc850_reference` 为可选 RFC 850 两位年份滑动窗口基准）且 `modified <= date` 时为 `true`；日期非法时为 `false`（条件被忽略，不回答 `304`） |
+| `http_date_unmodified(value, modified, rfc850_reference = std::nullopt)` | `If-Unmodified-Since` 判定：日期非法（条件被忽略）或 `modified <= date` 时为 `true` |
+| `http_if_range_allows(value, etag, modified, strong_date, rfc850_reference = std::nullopt)` | `If-Range` 是否仍授权范围响应（RFC 9110 §13.1.5）。空值返回 `false`。值以 `"` 或 `W/` 开头时按实体标签处理，只有与 `etag` 强比较相等才返回 `true`（弱标签永不匹配）。否则按日期处理（传入 `rfc850_reference`）：要求 `strong_date` 为真、`modified` 有值且与解析出的日期完全相等（不同于 `If-Modified-Since` 的 `<=`） |
 
 条件日期保留闰秒的比较顺序，不把它视为紧接着的下一个 POSIX 秒。
 
@@ -5424,6 +5718,7 @@ enum class http_range_request_policy : std::uint8_t {
 struct http_representation_response_options final {
     http_status_code normal_status_{http_status::ok};
     http_range_request_policy range_policy_{http_range_request_policy::ignore};
+    std::optional<std::time_t> rfc850_date_reference_{};
 };
 ```
 
@@ -5444,13 +5739,18 @@ struct http_representation_response_options final {
 | `ignore` | 不处理 `Range`，总是回答完整表示（默认） |
 | `honor_byte_ranges` | 按字节范围回答 `206` / `416` |
 
-`http_representation_response_options`：`normal_status_` 为求值前提条件与 `Range` 之前源站本应返回的状态（默认 `200`）；`range_policy_` 默认 `ignore`。
+`http_representation_response_options`：`normal_status_` 为求值前提条件与 `Range` 之前源站本应返回的状态（默认 `200`）；`range_policy_` 默认 `ignore`；`rfc850_date_reference_` 为求值 `If-Modified-Since`、`If-Unmodified-Since` 与日期型 `If-Range` 时传给 [`parse_http_date`](#api-http-date-h) 的可选 RFC 850 两位年份基准（默认 `std::nullopt` 拒绝 RFC 850 日期）。
 
 #### 9.2.6 `class http_representation_response_plan` 与 `plan_http_representation_response`
 
 ```cpp
 class http_representation_response_plan final {
 public:
+    http_representation_response_plan(const http_representation_response_plan&) = default;
+    http_representation_response_plan& operator=(const http_representation_response_plan&) = delete;
+    http_representation_response_plan(http_representation_response_plan&&) noexcept = default;
+    http_representation_response_plan& operator=(http_representation_response_plan&&) = delete;
+
     struct full_type final {
         http_status_code status_;
     };
@@ -5536,6 +5836,10 @@ public:
     using range = http_byte_range;
 
     http_byte_range_set() noexcept = default;
+    http_byte_range_set(const http_byte_range_set&) = default;
+    http_byte_range_set& operator=(const http_byte_range_set&) = default;
+    http_byte_range_set(http_byte_range_set&& other) noexcept;
+    http_byte_range_set& operator=(http_byte_range_set&& other) noexcept;
 
     [[nodiscard]] constexpr bool ignored() const noexcept;
     [[nodiscard]] constexpr bool unsatisfiable() const noexcept;
@@ -5566,7 +5870,7 @@ public:
 | `coalesce` | 重叠或相邻的区间合并进其中最早出现的那个位置，其余区间保持请求顺序（结果不保证升序） |
 | `strict_ascending_disjoint` | 保留每个请求区间（不合并）；任一区间的起点小于前一区间的末尾之后一字节（即回退或交叠；紧邻相接允许）时忽略整个 `Range` 字段 |
 
-`http_byte_range_set`：有界结果。至多 16 个区间使用内联存储，不分配；`max_ranges_` 配置更大时溢出到堆。可拷贝。
+`http_byte_range_set`：有界结果。至多 16 个区间使用内联存储，不分配；`max_ranges_` 配置更大时溢出到堆。可拷贝与 `noexcept` 移动；移动构造与移动赋值使被移动源对象重置为空且忽略态（`ignored() == true`、`size() == 0`），自移动安全无操作。
 
 | 成员 | 语义 |
 | --- | --- |
@@ -5579,7 +5883,7 @@ public:
 
 `resolve_http_byte_range_set(field_value, length, options)` 的规则：
 
-- `options.max_ranges_ == 0` 属于非法配额配置，在解析前直接抛 `std::invalid_argument`。
+- `options.max_ranges_ == 0` 或 `options.order_policy_` 非合法枚举值属于非法本地配置，在解析前直接抛 `std::invalid_argument`。
 - 结果为 `ignored()`：去除 OWS 后不以 `bytes=`（大小写不敏感）开头；`bytes=` 之后为空；任一非空成员语法错误（缺少或多个 `-`、非数字、`first > last`）；空成员超过 32 个；仅含空成员；需要新增区间但已达到 `max_ranges_`；`strict_ascending_disjoint` 下出现非升序或交叠。已达上限时仍允许合并。
 - 数值按饱和十进制解析。`first-last` 中 `last` 超出表示时截断到末字节；`first-` 取到末字节；`-suffix` 取末尾 `min(suffix, length)` 字节。`first >= length` 或 `-0` 的成员不可满足并被跳过。
 - 未被忽略的范围集合没有可满足区间时，结果为 `unsatisfiable()`。
@@ -5624,6 +5928,10 @@ class http_byte_range_slicer final {
 public:
     http_byte_range_slicer(const http_byte_range_set& ranges, http_content_length representation_length, std::string_view media_type = {}, std::string_view boundary = {});
     http_byte_range_slicer(std::span<const http_byte_range> ranges, http_content_length representation_length, std::string_view media_type = {}, std::string_view boundary = {});
+    http_byte_range_slicer(const http_byte_range_slicer&) = default;
+    http_byte_range_slicer& operator=(const http_byte_range_slicer& other);
+    http_byte_range_slicer(http_byte_range_slicer&& other) noexcept;
+    http_byte_range_slicer& operator=(http_byte_range_slicer&& other) noexcept;
 
     [[nodiscard]] bool multipart() const noexcept;
     [[nodiscard]] std::uint64_t content_length() const noexcept;
@@ -5727,7 +6035,7 @@ public:
 ### 9.4 `"ruvia/http_cookie.h"`
 <a id="api-http-cookie-h"></a>
 
-Cookie 协议规则（RFC 6265 / RFC 6265bis）：属性枚举与常量、`Cookie` 请求对写出、Cookie 值与名称前缀校验、`Cookie` 字段遍历、服务端 `Set-Cookie` 写出计划 `set_cookie_plan`，以及面向出站客户端的 `Set-Cookie` 借用解析 `parse_set_cookie()`。无条件编译；公开依赖 [`"ruvia/http_header.h"`](#api-http-header-h)（`http_trim_ows`）与 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。Web 层如何在响应上设置或删除 Cookie 见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_cookie.h`](../ruvia-http/include/ruvia/http_cookie.h)
+Cookie 协议规则（RFC 6265 / RFC 6265bis）：属性枚举与常量、`Cookie` 请求对写出、Cookie 值与名称前缀校验、`Cookie` 字段遍历、服务端 `Set-Cookie` 写出计划 `set_cookie_plan`，以及面向出站客户端的 `Set-Cookie` 借用解析 `parse_set_cookie()`。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h) 与 [`"ruvia/http_header.h"`](#api-http-header-h)（`http_trim_ows`）。Web 层如何在响应上设置或删除 Cookie 见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_cookie.h`](../ruvia-http/include/ruvia/http_cookie.h)
 
 #### 9.4.1 枚举与常量
 
@@ -5915,11 +6223,11 @@ public:
 
 [[nodiscard]] std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value RUVIA_LIFETIMEBOUND) noexcept;
 
-template </* 未指定实现约束：临时拥有型 std::basic_string<char, ...> */ typename value_type>
+template </* 临时拥有型 char 连续容器右值 */ typename value_type>
 std::optional<http_set_cookie_view> parse_set_cookie(value_type&&) = delete;
 ```
 
-面向出站客户端运行时、按 RFC 6265 §5.2 用户代理算法得到的借用型、零分配 `Set-Cookie` 视图。只能由 `parse_set_cookie()` 产生；所有视图借用传入的字段值，因此拒绝临时拥有型字符串的重载为 `= delete`。
+面向出站客户端运行时、按 RFC 6265 §5.2 用户代理算法得到的借用型、零分配 `Set-Cookie` 视图。只能由 `parse_set_cookie()` 产生；所有视图借用传入的字段值，因此拒绝任何元素为 `char` 的右值临时拥有型连续容器（含 `std::string`、`std::vector<char>`、`std::array<char, N>`）的重载为 `= delete`。
 
 分段时同一遍识别 `;`、段内首个 `=` 并校验控制字节；后续 `=` 保留在值内。
 
@@ -5942,7 +6250,7 @@ std::optional<http_set_cookie_view> parse_set_cookie(value_type&&) = delete;
 ### 9.5 `"ruvia/http_cookie_jar.h"`
 <a id="api-http-cookie-jar-h"></a>
 
-固定源站的 Sans-I/O RFC 6265 客户端 Cookie 容器：吸收响应 `Set-Cookie`、按请求目标生成出站 `Cookie` 首部，执行域、路径、`Secure`、`SameSite=None`、`Partitioned` 与 `__Secure-` / `__Host-` 前缀校验，`Max-Age` / `Expires` 400 天封顶、过期淘汰与数量/字节预算。无条件编译；公开依赖 [`"ruvia/http_header.h"`](#api-http-header-h) 与 [`"ruvia/http_message.h"`](#api-http-message-h)（`http_scheme`）；以源站构造需要 [`"ruvia/http_authority.h"`](#api-http-authority-h) 的 `http_origin_view`；解析规则来自 [`"ruvia/http_cookie.h"`](#api-http-cookie-h)。源码：[`ruvia-http/include/ruvia/http_cookie_jar.h`](../ruvia-http/include/ruvia/http_cookie_jar.h)
+固定源站的 Sans-I/O RFC 6265 客户端 Cookie 容器：吸收响应 `Set-Cookie`、按请求目标生成出站 `Cookie` 首部，执行域、路径、`Secure`、`SameSite=None`、`Partitioned` 与 `__Secure-` / `__Host-` 前缀校验，`Max-Age` / `Expires` 400 天封顶、过期淘汰与数量/字节预算。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header.h"`](#api-http-header-h) 与 [`"ruvia/http_message.h"`](#api-http-message-h)（`http_scheme`）；以源站构造需要 [`"ruvia/http_authority.h"`](#api-http-authority-h) 的 `http_origin_view`；解析规则来自 [`"ruvia/http_cookie.h"`](#api-http-cookie-h)。源码：[`ruvia-http/include/ruvia/http_cookie_jar.h`](../ruvia-http/include/ruvia/http_cookie_jar.h)
 
 #### 9.5.1 `struct http_cookie_jar_options`
 
@@ -5969,7 +6277,12 @@ public:
     http_cookie_jar(http_scheme scheme, string_type&& host, http_cookie_jar_options options = {});
 
     void set_cookie(std::string_view name, std::string_view value);
-    // 以及接受 std::same_as<std::string> auto&& 名称和/或值的零复制重载
+    template <std::same_as<std::string> name_type>
+    void set_cookie(name_type&& name, std::string_view value);
+    template <std::same_as<std::string> value_type>
+    void set_cookie(std::string_view name, value_type&& value);
+    template <std::same_as<std::string> name_type, std::same_as<std::string> value_type>
+    void set_cookie(name_type&& name, value_type&& value);
 
     [[nodiscard]] bool apply_set_cookie(std::string_view request_target, std::string_view set_cookie_value, std::chrono::system_clock::time_point now);
 
@@ -5989,6 +6302,14 @@ public:
     [[nodiscard]] static bool cookie_path_matches(std::string_view request_path, std::string_view cookie_path) noexcept;
     [[nodiscard]] static std::string_view request_path_only(std::string_view target RUVIA_LIFETIMEBOUND) noexcept;
     [[nodiscard]] static std::string_view default_cookie_path(std::string_view target RUVIA_LIFETIMEBOUND) noexcept;
+    template </* 临时拥有型 char 连续容器右值 */ target_type>
+    static std::string_view request_path_only(target_type&&) = delete;
+    template </* 临时拥有型 char 连续容器右值 */ target_type>
+    static std::string_view default_cookie_path(target_type&&) = delete;
+    template <std::same_as<char> element_type>
+    static std::string_view request_path_only(std::initializer_list<element_type>) = delete;
+    template <std::same_as<char> element_type>
+    static std::string_view default_cookie_path(std::initializer_list<element_type>) = delete;
 };
 ```
 
@@ -5997,7 +6318,7 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | 构造函数 | 固定源站的方案与主机；IPv6 主机按地址值比较，不区分等价拼写。方案不是 `http` / `https`、主机非法、或 `options.max_cookies_ == 0` / `options.max_cookie_bytes_ == 0` 时抛出 `std::invalid_argument`。`http_origin_view` 重载取其 `scheme()` 与 `host()` |
-| `set_cookie(name, value)` | 追加或覆盖一个应用配置的 Cookie：路径 `/`、host-only、非 `Secure`、永不过期；名称或值非法，或仅配置 Cookie 自身即超出 `max_cookies_` / `max_cookie_bytes_` 时抛出 `std::invalid_argument`（容器保持原状）；若配置项与已有接收项合计超出配额，则按最早接收顺序淘汰接收 Cookie 直至满足预算。配置 Cookie 不会被接收的同名 Cookie 替换，且总会发送（与 `include_received` 无关） |
+| `set_cookie(name, value)` | 追加或同名覆盖一个应用配置的 Cookie：固定路径 `"/"`、空域（host-only）、非 `Secure`、永不过期。校验条件为 `is_valid_http_header_name(name) && is_valid_cookie_value(value)`（不受 `parse_set_cookie` 单条 4096 字节上限约束），每条计入 `max_cookie_bytes_` 的精确存储字节数为 **`name.size() + value.size() + 1`**（含固定 `path_ = "/"`，覆盖已有同名配置项时先扣减旧条目的字节与计数）；名称/值非法，或仅配置 Cookie 自身即超出 `max_cookies_`（默认 256）/ `max_cookie_bytes_`（默认 32768）时抛出 `std::invalid_argument` 且容器保持原状（对比 `apply_set_cookie` 超限时返回 `false` 不修改容器）；若配置项与已有接收项合计超出配额，则按最早接收顺序淘汰接收 Cookie 直至满足预算。配置 Cookie 不会被接收的同名 Cookie 替换，且总会发送（与 `include_received` 无关） |
 | `apply_set_cookie(target, value, now)` | 吸收一个 `Set-Cookie` 值。先淘汰已过期条目；再以 `parse_set_cookie()` 解析；以下情形拒绝并返回 `false`：解析失败、非 `https` 源站收到 `Secure`、`Domain` 与主机不域匹配、`SameSite=None` 或 `Partitioned` 缺少 `Secure`、名称前缀约束不满足、新增或替换后超出容量。返回 `true` 表示已存储、已替换或已按删除处理 |
 | `apply_response_cookies(target, headers, now)` | 对首部块中每个 `Set-Cookie` 行（大小写不敏感）执行与 `apply_set_cookie` 相同的处理，被拒绝的行静默忽略 |
 | `format_cookie_header(target, include_received, now)` | 生成出站 `Cookie` 字段值（以 `"; "` 连接，经 `append_cookie_request_pair()` 写出）；没有匹配时返回空字符串 |
@@ -6023,7 +6344,7 @@ public:
 ### 9.6 `"ruvia/http_cors.h"`
 <a id="api-http-cors-h"></a>
 
-无状态、预先校验的 CORS 策略原语（Fetch 标准 CORS 协议）：按请求求值预检、改写代理响应的 `Access-Control-*` 首部、为服务端响应应用 CORS 首部，以及 `Vary` 令牌合并。`ruvia-web` 的宿主级 CORS 配置复用该策略，其配置入口见 [ruvia-web](ruvia-web.md)。无条件编译；公开依赖 [`"ruvia/http_header.h"`](#api-http-header-h)（`http_header`、`editable_http_headers`）、[`"ruvia/http_response.h"`](#api-http-response-h) 与 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)；以 `const http_request&` 为参数的成员需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_cors.h`](../ruvia-http/include/ruvia/http_cors.h)
+无状态、预先校验的 CORS 策略原语（Fetch 标准 CORS 协议）：按请求求值预检、改写代理响应的 `Access-Control-*` 首部、为服务端响应应用 CORS 首部，以及 `Vary` 令牌合并。`ruvia-web` 的宿主级 CORS 配置复用该策略，其配置入口见 [ruvia-web](ruvia-web.md)。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h)、[`"ruvia/http_header.h"`](#api-http-header-h)（`http_header`、`editable_http_headers`）、[`"ruvia/http_response.h"`](#api-http-response-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)；以 `const http_request&` 为参数的成员需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_cors.h`](../ruvia-http/include/ruvia/http_cors.h)
 
 #### 9.6.1 `struct http_cors_policy_options`
 
@@ -6070,6 +6391,10 @@ struct http_cors_preflight_input final {
 class http_cors_preflight_result final {
 public:
     http_cors_preflight_result() noexcept = default;
+    http_cors_preflight_result(const http_cors_preflight_result&) = default;
+    http_cors_preflight_result& operator=(const http_cors_preflight_result&) = delete;
+    http_cors_preflight_result(http_cors_preflight_result&&) noexcept = default;
+    http_cors_preflight_result& operator=(http_cors_preflight_result&&) = delete;
     http_cors_preflight_result(bool accepted, std::vector<http_header> headers) noexcept;
 
     [[nodiscard]] constexpr bool accepted() const noexcept;
@@ -6112,13 +6437,13 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | `allow_any_origin()` / `allow_credentials()` / `reflect_request_headers()` | 归一化后的有效设置（含上节默认推导） |
-| `allows_origin(origin)` | `origin` 必须是合法序列化源或 `"null"`；任意 Origin 时为真；`"null"` 仅在精确列表包含 `"null"` 时为真；精确源按方案与 authority ASCII 大小写不敏感比较；尾缀规则依次检查方案、端口、主机（非子域模式允许主机相等，子域模式要求标签边界上的 DNS 子域）；IP 字面量 Origin 不匹配尾缀规则 |
+| `allows_origin(origin)` | `origin` 必须是合法 WHATWG 序列化源或字面 `"null"`；当 `origin == "null"` 时，在精确列表包含 `"null"` **或 `allow_any_origin()` 为 `true`** 时均为真（仅在通配尾缀或未含 `"null"` 的精确列表下为假）；对普通序列化源，`allow_any_origin()` 为真时为真，否则先按方案与 authority ASCII 大小写不敏感匹配精确源列表，再按尾缀规则依次检查方案、端口、主机（非子域模式允许主机相等，子域模式要求标签边界上的 DNS 子域）；IP 字面量 Origin 不匹配尾缀规则 |
 | `allows_method(method)` | 合法方法 token，且允许任意方法或在列表中（区分大小写，RFC 9110 §9.1） |
 | `allows_request_header(name)` | 合法字段名，且反射模式或在列表中（大小写不敏感） |
-| `evaluate_preflight(input)` | `method_` 必须精确为 `"OPTIONS"`、`origin_` 非空且被允许、`access_control_request_method_`（去除 OWS 后）非空且被允许；`access_control_request_headers_` 非空时每个名称都须被允许且列表语法完整合法（固定授权模式也一样）。接受时按序生成：`Access-Control-Allow-Origin`（任意 Origin 为 `*`，否则回显 Origin）、`Access-Control-Allow-Credentials: true`（启用凭据时）、`Access-Control-Allow-Methods`（配置列表，未配置时为请求的方法）、`Access-Control-Allow-Headers`（反射模式为请求列表合并成的单一字段，否则为配置列表；为空时省略）、`Access-Control-Max-Age`（配置时）、预检 `Vary`。拒绝时返回默认结果 |
-| `evaluate_preflight(method, headers, max_requested_headers)` / `evaluate_preflight(request, max_requested_headers)` | 要求唯一的 `Origin` 与 `Access-Control-Request-Method`；逐行单遍扫描 `Access-Control-Request-Headers`，不先拼接输入。所有行共享 `max_requested_headers` 名称数量上限（默认 `max_http_header_fields` = 256，含重复名称与空项），拒绝 `*`、空行与非法列表；仅反射输出时构造合并文本。输入结构体重载复用同一主链。 |
+| `evaluate_preflight(input, max_requested_headers = max_http_header_fields)` | `method_` 必须精确为 `"OPTIONS"`、`origin_` 非空且被允许、`access_control_request_method_`（去除 OWS 后）非空且被允许；`access_control_request_headers_` 非空时每个名称都须被允许、列表语法完整合法（固定授权模式也一样）且元素总数不超过 `max_requested_headers`（默认 `max_http_header_fields` = 256；传 `0` **不抛异常**，而是按值拒绝任何携带 `Access-Control-Request-Headers` 元素的预检请求，未携带该请求头时仍可放行）。接受时按序生成：`Access-Control-Allow-Origin`（任意 Origin 为 `*`，否则回显 Origin）、`Access-Control-Allow-Credentials: true`（启用凭据时）、`Access-Control-Allow-Methods`（配置列表，未配置时为请求的方法）、`Access-Control-Allow-Headers`（反射模式为请求列表合并成的单一字段，否则为配置列表；为空时省略）、`Access-Control-Max-Age`（配置时）、预检 `Vary`。拒绝时返回默认结果（`accepted() == false`） |
+| `evaluate_preflight(method, headers, max_requested_headers = max_http_header_fields)` / `evaluate_preflight(request, max_requested_headers = max_http_header_fields)` | 要求唯一的 `Origin` 与 `Access-Control-Request-Method`；逐行单遍扫描 `Access-Control-Request-Headers`，不先拼接输入。所有行共享 `max_requested_headers` 名称数量上限（默认 `256`，含重复名称与空项；传 `0` 行为同上），拒绝 `*`、空行与非法列表；仅反射输出时构造合并文本。输入结构体重载复用同一主链。 |
 | `rewrite_response_headers(origin, headers)` | 用于转发/代理的实际响应：在一个原子首部事务中删除全部受控 `Access-Control-*` 首部并合并 `Vary: Origin`。`origin` 非空且被允许时写入 `Access-Control-Allow-Origin`、按需 `Access-Control-Allow-Credentials` 与 `Access-Control-Expose-Headers`。允许 `origin` 借用待编辑的首部。返回是否授权。所有 `editable_http_headers` 目标均保证全部成功或保持原样 |
-| `apply_response_headers(request, response)` | 服务端响应（含 `OPTIONS` 预检）：先合并 `Vary`（`OPTIONS` 使用预检维度；其他方法合并 `Origin`，通配策略也不例外）。随后在以下情形返回 `false` 且不添加授权首部：`Origin` 重复或存在但不被允许；`OPTIONS` 的 `Access-Control-Request-Method` 重复或不被允许；`OPTIONS` 的任一 `Access-Control-Request-Headers` 名称不被允许或列表无效。否则只补齐响应尚未设置的首部，不覆盖处理器已设置的值：`Access-Control-Allow-Origin`（任意 Origin 为 `*`；否则回显 `Origin`；没有 `Origin` 而配置恰为单个精确源且无尾缀时写该源）、`Access-Control-Allow-Credentials`；预检（`OPTIONS` 且同时携带 `Origin` 与 `Access-Control-Request-Method`）再补 `Access-Control-Allow-Methods`（配置列表；未固定时把响应已有的非空 `Allow` 提升为该字段；否则为请求的方法）、`Access-Control-Allow-Headers`（固定列表或合并后的反射列表）、`Access-Control-Max-Age`；非预检补 `Access-Control-Expose-Headers`。返回 `true` |
+| `apply_response_headers(request, response)` | 服务端响应（含 `OPTIONS` 预检）：先合并 `Vary`（`OPTIONS` 使用预检维度；其他方法合并 `Origin`，通配策略也不例外）。随后在以下情形返回 `false` 且不添加授权首部：`Origin` 重复或存在但不被允许；`OPTIONS` 的 `Access-Control-Request-Method` 重复或不被允许；`OPTIONS` 的 `Access-Control-Request-Headers` 违反列表语法、含不被允许的名称或元素总数超出固定上限 `max_http_header_fields`（`256`）。否则只补齐响应尚未设置的首部，不覆盖处理器已设置的值：`Access-Control-Allow-Origin`（任意 Origin 为 `*`；否则回显 `Origin`；没有 `Origin` 而配置恰为单个精确源且无尾缀时写该源）、`Access-Control-Allow-Credentials`；预检（`OPTIONS` 且同时携带 `Origin` 与 `Access-Control-Request-Method`）再补 `Access-Control-Allow-Methods`（配置列表；未固定时把响应已有的非空 `Allow` 提升为该字段；否则为请求的方法）、`Access-Control-Allow-Headers`（固定列表或合并后的反射列表）、`Access-Control-Max-Age`；非预检补 `Access-Control-Expose-Headers`。返回 `true` |
 
 - **预检缓存维度**：`Origin`、`Access-Control-Request-Method`、`Access-Control-Request-Headers` 均计入 `Vary`；请求字段即使不反射，也会影响是否授权。
 
@@ -6147,11 +6472,19 @@ void merge_http_vary_token(editable_http_headers headers, std::string_view token
 #### 9.7.1 媒体类型
 
 ```cpp
-[[nodiscard]] std::string_view http_media_type_only(borrowed_text value) noexcept;
+[[nodiscard]] std::string_view http_media_type_only(borrowed_text value RUVIA_LIFETIMEBOUND) noexcept;
 
 [[nodiscard]] bool is_valid_http_content_type_field_value(std::string_view value) noexcept;
 [[nodiscard]] std::optional<int> parse_http_quality_value(std::string_view value) noexcept;
-[[nodiscard]] std::optional<http_media_range> parse_http_media_range(borrowed_text value) noexcept;
+
+struct http_media_range final {
+    std::string_view type_;
+    std::string_view subtype_;
+    int quality_{1000};
+    std::size_t parameter_count_{0};
+};
+
+[[nodiscard]] std::optional<http_media_range> parse_http_media_range(borrowed_text value RUVIA_LIFETIMEBOUND) noexcept;
 ```
 
 - `http_media_type_only(value)`：返回第一个 `;` 之前、去除 OWS 的媒体类型部分（不做小写化）。视图借用输入；参数为 `borrowed_text`，因此拥有型字符串临时量无法传入。
@@ -6197,7 +6530,7 @@ public:
 #### 9.7.3 `Accept-Encoding` 质量
 
 ```cpp
-struct http_accepted_encoding_quality {
+struct http_accepted_encoding_quality final {
     int explicit_quality_{-1};
     int wildcard_quality_{-1};
 
@@ -6249,7 +6582,8 @@ public:
     [[nodiscard]] static constexpr http_response_coding_candidates identity_only() noexcept;
     [[nodiscard]] static constexpr http_response_coding_candidates all() noexcept;
 
-    constexpr http_response_coding_candidates& include(http_content_coding coding) noexcept;
+    constexpr http_response_coding_candidates& include(http_content_coding coding) & noexcept RUVIA_LIFETIMEBOUND;
+    http_response_coding_candidates& include(http_content_coding) && = delete;
     [[nodiscard]] constexpr bool contains(http_content_coding coding) const noexcept;
 };
 
@@ -6622,7 +6956,7 @@ public:
 ### 10.2 `"ruvia/http1_server_request.h"`
 <a id="api-http1-server-request-h"></a>
 
-服务端 HTTP/1 请求头解析器、请求体分帧计划与明文非 HTTP 输入判定。公开 include [`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_request.h"`](#api-http-request-h)、[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)。源码：[`ruvia-http/include/ruvia/http1_server_request.h`](../ruvia-http/include/ruvia/http1_server_request.h)
+服务端 HTTP/1 请求头解析器、请求体分帧计划与明文非 HTTP 输入判定。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_request.h"`](#api-http-request-h)、[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)。源码：[`ruvia-http/include/ruvia/http1_server_request.h`](../ruvia-http/include/ruvia/http1_server_request.h)
 
 #### 10.2.1 `class http1_request_body_plan`
 
@@ -6702,7 +7036,7 @@ public:
 };
 ```
 
-一次解析一个请求的 sans-I/O 请求头解析器。解析器拥有它派生的请求、请求体计划与连接计划；请求的描述符存储在同一请求头的多次 `parse()` 之间保留，由 `reset()` 释放。
+一次解析一个请求的 sans-I/O 请求头解析器。解析器拥有它派生的请求、请求体计划与连接计划；请求的描述符存储在同一请求头的多次 `parse()` 之间保留，并在 `reset()` 时保留小容量堆块复用、释放超大容量块。
 
 结果类型：`parse()` 的单步结果是 [`decode_step`](#api-decode-step-h) 三态之一。
 
@@ -6716,11 +7050,12 @@ public:
 
 | 成员 | 说明 |
 |---|---|
-| 默认构造 | `noexcept`；状态 `active`，请求为空，计划为默认值（`no_content` 分帧、`http11_close()`）。 |
+| 默认构造 | `noexcept`；采用默认 `strict_rfc3986` 目标策略，状态 `active`，请求为空，计划为默认值（`no_content` 分帧、`http11_close()`）。 |
+| `http1_server_request_parser_options` / `http1_server_request_parser(options)` | 显式指定请求目标策略 `options.request_target_policy_`（默认 `strict_rfc3986`，`proxy_preserve_utf8` 允许路径/查询保留良构 UTF-8 字节，见 [`"ruvia/http_uri.h"`](#api-http-uri-h)）；传入非法枚举值时构造抛 `std::invalid_argument`。 |
 | `parse(buffer)` | 在左值解析器上解析 `buffer` 开头的请求头。`need_input` 之后以“同一字节 + 新输入”再次调用：已分类的字节不会重扫（解析器内部保存扫描进度；更短的 buffer 丢弃不再覆盖的进度）。完成或拒绝即结束本次解析；非 `active` 状态下调用抛 `std::logic_error`，直到 `reset()`。分配失败以 `std::bad_alloc` 传出且不发布完成状态；释放资源后可用同一 buffer 重试，但部分元数据可能残留，不保证回滚。 |
-| `parse(borrowed_text) && = delete` | 拒绝在临时解析器对象上调用，并经 `borrowed_text` 拒绝右值临时 `std::basic_string<char, ...>`：完成后的 `request()` 零拷贝借用 `buffer`，临时字符串或临时解析器都会导致悬垂。 |
+| `parse(borrowed_text) && = delete` | 拒绝在临时解析器对象上调用，并经 `borrowed_text` 拒绝右值临时拥有型 `char` 连续容器：完成后的 `request()` 零拷贝借用 `buffer`，临时容器或临时解析器都会导致悬垂。 |
 | `state()` | `active`：等待更多输入；`finished`：请求头已完成；`failed`：已拒绝。 |
-| `reset()` | 开始下一请求：释放请求的描述符存储，恢复默认计划与扫描进度，状态回到 `active`。 |
+| `reset()` | 开始下一请求：清空请求（若此前未被 `take_parsed_request() &&` 移走描述符存储，则保留小容量描述符堆缓冲复用，仅释放超大容量块），恢复默认计划与扫描进度，状态回到 `active`。 |
 | `request()` / `body_plan()` / `connection_plan()` | 只读借用解析结果；右值重载被删除。失败后保留已接受的请求版本与要求关闭的连接计划（错误响应不会被悄悄升级为 HTTP/1.1），请求本身被清空；未完成时请求为空。 |
 | `take_parsed_request() &&` | 以单次 `std::move(parser).take_parsed_request()` 移出包含 `request_`、`body_plan_`、`connection_plan_` 的移动唯一聚合 `http1_parsed_request`，并在原处留下默认值；左值重载 `= delete`。此后解析器只可 `reset()` 或析构；取走请求即移交其描述符存储。 |
 
@@ -6776,7 +7111,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 ### 10.3 `"ruvia/http1_message_body.h"`
 <a id="api-http1-message-body-h"></a>
 
-服务端与客户端共用的唯一 HTTP/1 消息正文解码器：先去除分帧，再按逆序去除分帧携带的传输编码。公开 include [`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http1_chunked_body.h"`](#api-http1-chunked-body-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_transfer_coding.h"`](#api-http-transfer-coding-h)。源码：[`ruvia-http/include/ruvia/http1_message_body.h`](../ruvia-http/include/ruvia/http1_message_body.h)
+服务端与客户端共用的唯一 HTTP/1 消息正文解码器：先去除分帧，再按逆序去除分帧携带的传输编码。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http1_chunked_body.h"`](#api-http1-chunked-body-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_transfer_coding.h"`](#api-http-transfer-coding-h)。源码：[`ruvia-http/include/ruvia/http1_message_body.h`](../ruvia-http/include/ruvia/http1_message_body.h)
 
 #### 10.3.1 错误与映射
 
@@ -6851,9 +7186,9 @@ public:
     http1_body_decode_result decode(std::string_view, std::span<char>, std::size_t = 0) && = delete;
     [[nodiscard]] http1_body_decode_result finish_input(std::string_view available RUVIA_LIFETIMEBOUND, std::span<char> scratch RUVIA_LIFETIMEBOUND, std::size_t max_output_bytes = (std::numeric_limits<std::size_t>::max)()) & RUVIA_LIFETIMEBOUND;
     http1_body_decode_result finish_input(std::string_view, std::span<char>, std::size_t = 0) && = delete;
-    template </* 临时拥有型 std::basic_string<char, ...> 右值 */ input_type>
+    template </* 临时拥有型 char 连续容器右值 */ input_type>
     http1_body_decode_result decode(input_type&&, std::span<char>, std::size_t = 0) & = delete;
-    template </* 临时拥有型 std::basic_string<char, ...> 右值 */ input_type>
+    template </* 临时拥有型 char 连续容器右值 */ input_type>
     http1_body_decode_result finish_input(input_type&&, std::span<char>, std::size_t = 0) & = delete;
 
     void discard_content() noexcept;
@@ -6880,7 +7215,7 @@ public:
 | 构造函数 | 绑定分帧与配置。分帧中的编码不是传输编码时抛 `std::invalid_argument`；编解码器无法启动时抛 `http_content_codec_error`（见 [`"ruvia/http_content_codec.h"`](#api-http-content-codec-h)）。不可复制、不可移动。 |
 | `decode(available, scratch, max_output_bytes)` | 推进一步。输出在分帧不含传输编码时借用 `available`，否则借用 `scratch`；须在改变任一存储或进行下一次调用前消费输出。仅在活动状态解码传输编码时要求 `scratch` 非空，否则抛 `std::invalid_argument`；重放终态不需要暂存区。`max_output_bytes` 必须为正（为 0 抛 `std::invalid_argument`），每步最多发布这么多字节。调用方从 `available` 中精确删除 `consumed_bytes()`。`finish_input()` 之后的 `decode()` 沿用同一 EOF 状态：可以排出已缓冲的输入/输出，但缺失的正文字节报告 `incomplete_body` 而不是请求更多输入。 |
 | `finish_input(...)` | 声明 EOF（单调，不可撤销）并提供剩余缓冲字节；之后的调用可以排出解码器输出，但不会再请求网络输入。`close_delimited` 无编码时 EOF 即正常结束；`known_length` 与 `chunked` 在分帧结束前遇到 EOF 报告 `incomplete_body`。 |
-| 删除的 `decode` / `finish_input` 重载 | `&& = delete` 拒绝临时或 `std::move` 后的解码器，避免结果中的 Trailer 视图借用即将销毁的 owner；`&` 上的输入删除重载拒绝右值临时 `std::basic_string`，避免正文输出借用临时输入。两类限制互不替代。 |
+| 删除的 `decode` / `finish_input` 重载 | `&& = delete` 拒绝临时或 `std::move` 后的解码器，避免结果中的 Trailer 视图借用即将销毁的 owner；`&` 上的输入删除重载拒绝任何元素为 `char` 的右值临时拥有型连续容器（`std::string`、`std::vector<char>`、`std::array<char, N>`），避免正文输出借用临时输入。两类限制互不替代。 |
 | `discard_content()` | 自此起，分帧界定的内容被消费但不做传输解码、也不发布：单步只报告 need-input、Trailer、结束或分帧失败。用于接收方不得使用（`205` 响应，RFC 9110 §15.3.6）或不再需要（未读请求体）而连接仍可复用的内容。 |
 | `extract_trailers() &` | 在 Trailer 事件后从左值解码器接管字段块，不逐字段复制（右值重载 `= delete`）；重复提取或没有 Trailer 时得到空块。 |
 | `state()` | `active` / `finished` / `failed`。 |
@@ -6899,7 +7234,7 @@ Trailer 分配失败时，用同一输入重试，不推进调用方的读取游
 ### 10.4 `"ruvia/http1_chunked_body.h"`
 <a id="api-http1-chunked-body-h"></a>
 
-HTTP/1 chunked 分帧的线格式常量、chunk-size 行格式化与增量 chunk 分帧解码器；`http1_body_decoder` 在 chunked 分帧下组合使用它。公开 include [`"ruvia/binary_text_encoding.h"`](#api-binary-text-encoding-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_request_body_failure.h"`](#api-http-request-body-failure-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http1_chunked_body.h`](../ruvia-http/include/ruvia/http1_chunked_body.h)
+HTTP/1 chunked 分帧的线格式常量、chunk-size 行格式化与增量 chunk 分帧解码器；`http1_body_decoder` 在 chunked 分帧下组合使用它。公开 include [`"ruvia/binary_text_encoding.h"`](#api-binary-text-encoding-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_request_body_failure.h"`](#api-http-request-body-failure-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http1_chunked_body.h`](../ruvia-http/include/ruvia/http1_chunked_body.h)
 
 #### 10.4.1 线格式常量与 `class http1_chunk_header`
 
@@ -7000,7 +7335,7 @@ public:
 
     [[nodiscard]] http1_chunk_decode_result decode(std::string_view available RUVIA_LIFETIMEBOUND, std::size_t max_body_bytes = (std::numeric_limits<std::size_t>::max)()) & RUVIA_LIFETIMEBOUND;
     http1_chunk_decode_result decode(std::string_view, std::size_t = 0) && = delete;
-    template </* 临时拥有型 std::basic_string<char, ...> 右值 */ input_type>
+    template </* 临时拥有型 char 连续容器右值 */ input_type>
     http1_chunk_decode_result decode(input_type&&, std::size_t = 0) & = delete;
 
     [[nodiscard]] codec_state state() const noexcept;
@@ -7016,7 +7351,7 @@ public:
 |---|---|
 | 构造函数 | 绑定配置。 |
 | `decode(available, max_body_bytes)` | 推进一步；每次最多发布 `max_body_bytes` 字节 chunk 载荷（为 0 抛 `std::invalid_argument`）。载荷 `decode_output` 借用 `available`，仅在其被修改前有效；不完整的分帧保持未消费，由调用方保留。发布 Trailer 时可能因分配抛 `std::bad_alloc`（已发布字段被清空）。 |
-| 删除的 `decode` 重载 | `&& = delete` 拒绝临时或 `std::move` 后的解码器，因为完成结果可能借用解码器拥有的 Trailer；`&` 上的 `decode(input_type&&, ...) = delete` 拒绝右值临时 `std::basic_string`，因为载荷视图借用输入。 |
+| 删除的 `decode` 重载 | `&& = delete` 拒绝临时或 `std::move` 后的解码器，因为完成结果可能借用解码器拥有的 Trailer；`&` 上的 `decode(input_type&&, ...) = delete` 拒绝任何元素为 `char` 的右值临时拥有型连续容器（`std::string`、`std::vector<char>`、`std::array<char, N>`），因为载荷视图借用输入。 |
 | `state()` | `active` / `finished` / `failed`。 |
 | `extract_trailers() &` | 首次完成事件后可从左值解码器接管字段块，无需复制（右值重载 `= delete`）；重复提取或没有 Trailer 时得到空块。 |
 | `reset()` | 以构造时的配置开始新正文，仅保留不超过缓冲上限的 Trailer 存储。 |
@@ -7064,7 +7399,7 @@ if (const auto* done = result.get_if<ruvia::http1_chunk_decode_complete>()) {
 ### 10.5 `"ruvia/http1_server_response.h"`
 <a id="api-http1-server-response-h"></a>
 
-服务端 HTTP/1 响应侧：响应头缓冲、最终/流式/临时/CONNECT/升级响应头规划与序列化、响应侧连接持久性提交。公开 include [`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http1_server_request.h"`](#api-http1-server-request-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http1_server_response.h`](../ruvia-http/include/ruvia/http1_server_response.h)
+服务端 HTTP/1 响应侧：响应头缓冲、最终/流式/临时/CONNECT/升级响应头规划与序列化、响应侧连接持久性提交。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http1_server_request.h"`](#api-http1-server-request-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http1_server_response.h`](../ruvia-http/include/ruvia/http1_server_response.h)
 
 #### 10.5.1 响应头校验错误模型
 
@@ -7210,12 +7545,23 @@ enum class http1_interim_connection_disposition : std::uint8_t {
 
 class http1_interim_response_buffer_too_small final {
 public:
+    http1_interim_response_buffer_too_small(const http1_interim_response_buffer_too_small&) = default;
+    http1_interim_response_buffer_too_small(http1_interim_response_buffer_too_small&&) noexcept = default;
+    http1_interim_response_buffer_too_small& operator=(const http1_interim_response_buffer_too_small&) = delete;
+    http1_interim_response_buffer_too_small& operator=(http1_interim_response_buffer_too_small&&) = delete;
+
     [[nodiscard]] constexpr std::size_t required_head_bytes() const noexcept;
 };
 
 class prepared_http1_interim_response final {
 public:
-    [[nodiscard]] constexpr std::string_view head() const noexcept;
+    prepared_http1_interim_response(const prepared_http1_interim_response&) = default;
+    prepared_http1_interim_response(prepared_http1_interim_response&&) noexcept = default;
+    prepared_http1_interim_response& operator=(const prepared_http1_interim_response&) = delete;
+    prepared_http1_interim_response& operator=(prepared_http1_interim_response&&) = delete;
+
+    [[nodiscard]] constexpr std::string_view head() const& noexcept RUVIA_LIFETIMEBOUND;
+    std::string_view head() const&& = delete;
 
     [[nodiscard]] constexpr http1_interim_connection_disposition connection_disposition() const noexcept;
 };
@@ -7255,6 +7601,7 @@ public:
 
 [[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept;
 [[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http1_parsed_request& parsed_value, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept;
+[[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http1_server_request_parser& parsed_value, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept;
 
 enum class http1_connection_close_field_policy : std::uint8_t { close_only,
     preserve_upgrade };
@@ -7293,7 +7640,7 @@ public:
 | `request_connection_plan()` | `apply_request_body_consumption(connection_plan, consumption)` 的结果。 |
 | `close_policy()` | 运行时给出的产品策略。 |
 | `request_method()` | 请求的 `http_known_method`。 |
-| `plan_http1_response_stream(...)` | 由已提取的 `(request, connection_plan)` 或 `http1_parsed_request` 给出计划（不依赖保留解析器本体）。路由在流式输出前已读完请求体时传 `complete`；请求体未读时传 `body_plan_.consumption_if_unread()`。提交时据此区分需要关闭定界的 HTTP/1.0 带正文流与已自定界的正文被抑制响应。 |
+| `plan_http1_response_stream(...)` | 由已提取的 `(request, connection_plan)`、`http1_parsed_request` 或左值 `http1_server_request_parser` 给出计划。路由在流式输出前已读完请求体时传 `complete`；请求体未读时传 `body_plan_.consumption_if_unread()`。提交时据此区分需要关闭定界的 HTTP/1.0 带正文流与已自定界的正文被抑制响应。 |
 
 `http1_connection_close_field_policy` 与 `mark_http1_connection_close(response, field_policy)`：运行时的关闭裁决优先于 keep-alive，在套接字生命周期决定之后把响应的全部 `Connection` 字段合并为一个。
 
@@ -7316,7 +7663,7 @@ public:
 - 分帧选择（RFC 9112 §6.3）：响应自身合法的 `Content-Length`、无 `Transfer-Encoding`（它覆盖 `Content-Length`）且正文未被抑制、状态允许正文时，在任一 HTTP/1 版本上选择 `known_length`（`response_head_plan().framing().content_length()` 给出长度），保留 `Content-Length`，连接可复用，不承载 Trailer；否则使用计划的 `chunked`（HTTP/1.1）或 `close_delimited`（HTTP/1.0）并移除 `Content-Length`。定长流的超长与不足由驱动拒绝并关闭连接（RFC 9112 §8）。
 - 连接：仅当请求连接计划与运行时策略都允许复用，且分帧不是 `close_delimited`（或正文被抑制，已自定界）时保持复用，否则要求关闭；随后调用 `commit_http1_final_response()`。
 - 响应随后按 `http_response_stream_commit_plan`（见 [`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)，`trailer_intent` 同样定义于该头）经 `prepare_http_response_stream_head()` 规范化。
-- 返回的 `prepared_http1_response_stream` 把请求/版本/运行时约束与响应方法/状态和 `Connection` 选项合并，并把确切首部字节绑定到权威连接计划：`response()`（左值可变/只读访问，右值重载被删除）、`response_head_plan()`（传给 `append_http1_response_head()`）、`commit_plan()`、`connection_plan()`（提交后的权威连接计划）。
+- 返回的 `prepared_http1_response_stream` 把请求/版本/运行时约束与响应方法/状态和 `Connection` 选项合并，并把确切首部字节绑定到权威连接计划：`response()`（左值可变/只读访问，右值重载被删除）、`take_response() && noexcept`（零拷贝移出规范化后的 `http_response`，移出后 `response_head_plan()`、`commit_plan()` 与 `connection_plan()` 仍可读）、`response_head_plan()`（传给 `append_http1_response_head()`）、`commit_plan()`、`connection_plan()`（提交后的权威连接计划）。
 - 错误：与 `commit_http1_final_response()` 及 `prepare_http_response_stream_head()` 相同（无法发送的响应头返回 `http_response_head_error`）。
 
 #### 10.5.7 CONNECT 与协议升级
@@ -7356,7 +7703,7 @@ if (committed) {
 ### 10.6 `"ruvia/http1_client_request.h"`
 <a id="api-http1-client-request-h"></a>
 
-出站 HTTP/1.1 请求头写出与流式请求内容规划。这些是与传输无关的 HTTP 值：`http_origin_view` 与 `http_request_head_view` 借用其字符串存储；响应内容由遵循分帧计划的外部 sans-I/O 驱动拥有；套接字/TLS 配置、连接池、重定向上限与超时也属于驱动。公开 include [`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http_authority.h"`](#api-http-authority-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)、[`"ruvia/ip_address.h"`](#api-ip-address-h)。源码：[`ruvia-http/include/ruvia/http1_client_request.h`](../ruvia-http/include/ruvia/http1_client_request.h)
+出站 HTTP/1.1 请求头写出与流式请求内容规划。这些是与传输无关的 HTTP 值：`http_origin_view` 与 `http_request_head_view` 借用其字符串存储；响应内容由遵循分帧计划的外部 sans-I/O 驱动拥有；套接字/TLS 配置、连接池、重定向上限与超时也属于驱动。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http_authority.h"`](#api-http-authority-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)、[`"ruvia/http_uri.h"`](#api-http-uri-h)。源码：[`ruvia-http/include/ruvia/http1_client_request.h`](../ruvia-http/include/ruvia/http1_client_request.h)
 
 #### 10.6.1 `class http1_client_exchange_state`
 
@@ -7383,6 +7730,7 @@ enum class http1_request_target_form : std::uint8_t {
 struct http1_client_request_wire_policy final {
     http1_close_policy close_policy_{http1_close_policy::allow_reuse};
     http1_request_target_form target_form_{http1_request_target_form::origin};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
 };
 
 enum class http1_client_request_prepare_error : std::uint8_t {
@@ -7425,13 +7773,14 @@ enum class http1_client_request_prepare_error : std::uint8_t {
 |---|---|---|
 | `close_policy_` | `http1_close_policy::allow_reuse` | `close_after_response` 时（调用方 `Connection` 未含 `close`）生成 `Connection: close`。调用方 `Connection: close` 同样使交换状态的关闭策略为 `close_after_response`。 |
 | `target_form_` | `http1_request_target_form::origin` | 非 CONNECT 请求行的目标形式。 |
+| `request_target_policy_` | `http_request_target_policy::strict_rfc3986` | 请求目标路径/查询语法策略（见 [`"ruvia/http_uri.h"`](#api-http-uri-h)）：`strict_rfc3986` 仅接受 RFC 3986 ASCII 字节，`proxy_preserve_utf8` 允许保留良构非 ASCII UTF-8 字节；传入非法枚举值时请求准备返回 `invalid_target`。 |
 
 `http1_client_request_prepare_error`（`http1_client_request_prepare_error_message()` 返回对应的静态英文诊断文本）：
 
 | 成员 | 值 | 含义 |
 |---|---|---|
 | `invalid_method` | 0 | 方法不是合法 token。 |
-| `invalid_target` | 1 | 目标不是 origin-form（或 `OPTIONS` 的 `*`）。 |
+| `invalid_target` | 1 | 目标不满足 `request_target_policy_` 下的 origin-form（或 `OPTIONS` 的 `*`），或 `request_target_policy_` 为非法枚举值。 |
 | `invalid_connect_authority` | 2 | CONNECT 的 `authority_` 缺失，或不是端口非零的 `host:port`（RFC 9110 §9.3.6）。 |
 | `unsupported_protocol` | 3 | `protocol_` 表示 HTTP/1.1 无法承载的请求：extended CONNECT、除 `connect-udp` 之外的 Upgrade，或其他方法上的协议（`kind()` 无值）。 |
 | `invalid_header` | 4 | 字段名/值非法、字段语义不合法、`field_source_` 越界，或 CONNECT-UDP 握手校验失败。 |
@@ -7495,7 +7844,7 @@ using http1_client_request_prepare_result = std::variant<prepared_http1_client_r
 - `protocol_upgrade` 且 `protocol_` 为 `connect-udp`：生成 RFC 9298 §3.2 的 `GET` Upgrade 请求到 `origin`。校验 `Capsule-Protocol`；`Upgrade` 与 `Connection` 归写出器所有。RFC 9931 §6.3 禁止在服务器成功的协议升级响应之前发送 UDP 载荷。
 - `extended_connect` 没有 HTTP/1.1 形式，返回 `unsupported_protocol`。
 
-校验顺序：先校验线策略（`invalid_close_policy`、`invalid_expectation`、`invalid_target_form`），再按种类校验请求行、字段、内容与上限。
+校验顺序：先校验线策略（`invalid_close_policy`、`invalid_expectation`、`invalid_target_form`，非法 `request_target_policy_` 映射为 `invalid_target`），再按种类校验请求行、字段、内容与上限。
 
 HTTP/1.1 CONNECT-UDP 在暂存字段前先检查字段数量，为自动生成的 `Connection` 和 `Upgrade` 留出预算；超限直接返回 `header_too_large`。
 
@@ -7581,7 +7930,7 @@ public:
 | `plan_chunk(payload)` | 规划一个载荷分段。定长内容的 `prefix()` / `suffix()` 为空；chunked 且载荷非空时 `prefix()` 为十六进制 chunk-size 行、`suffix()` 为 CRLF；chunked 的空载荷不产生分帧（零长度 chunk 会结束正文）。载荷在 `commit_chunk()` 之前保持借用。 |
 | 删除的 `plan_chunk` 重载 | 拒绝右值临时拥有型连续范围（`std::string`、`std::vector<char>`、`std::array<char, N>` 等）与 `std::initializer_list<char>`：`payload()` 借用输入，临时对象会在写出前销毁。左值与借用范围（`std::span`、`std::string_view`）照常绑定。 |
 | `commit_chunk()` | 传输已消费规划的 chunk 后提交，累计载荷字节。没有待提交 chunk、已停止或已完成时抛 `std::logic_error`。 |
-| `plan_finish(buffer, trailers = {})` | 规划结束分段并返回指向 `buffer` 的视图：chunked 时为 `0\r\n`、Trailer 字段行与结束空行；Trailer 预算不计 `0\r\n`。定长内容返回空视图，仍须成功 `commit_finish()`。Trailer 名与值可以借用 `buffer`。失败时 `buffer` 不变。 |
+| `plan_finish(buffer, trailers = {})` | 规划结束分段并返回指向 `buffer` 的视图：chunked 时为 `0\r\n`、Trailer 字段行与结束空行；Trailer 预算不计 `0\r\n`。定长内容返回空视图，仍须成功 `commit_finish()`。`trailers` 为同步消费的 [`argument_list<http_header_view>`](#api-borrowed-text-h)（接受 `{...}` 花括号列表与临时容器），各字段名与值在返回前编码进 `buffer`（可与 `buffer` 别名）。失败时 `buffer` 不变。 |
 | `commit_finish()` | 结束分段已发送后提交，写出器进入完成状态。没有待提交结束分段、已停止或已完成时抛 `std::logic_error`。 |
 | `finished()` | 是否已成功 `commit_finish()`。 |
 | `committed_payload_bytes()` | 已提交的载荷字节数。 |
@@ -7618,7 +7967,7 @@ writer.commit_finish();
 ### 10.7 `"ruvia/http1_client_response.h"`
 <a id="api-http1-client-response-h"></a>
 
-客户端 HTTP/1 响应头状态机：增量解析 `1xx` 临时响应与最终响应头，给出定长/分块/关闭定界的响应体分帧、CONNECT 隧道或协议升级决定（正文由 [`http1_body_decoder`](#api-http1-message-body-h) 解码）。公开 include [`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http1_client_request.h"`](#api-http1-client-request-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_content_coding.h"`](#api-http-content-coding-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http1_client_response.h`](../ruvia-http/include/ruvia/http1_client_response.h)
+客户端 HTTP/1 响应头状态机：增量解析 `1xx` 临时响应与最终响应头，给出定长/分块/关闭定界的响应体分帧、CONNECT 隧道或协议升级决定（正文由 [`http1_body_decoder`](#api-http1-message-body-h) 解码）。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http1_client_request.h"`](#api-http1-client-request-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_content_coding.h"`](#api-http-content-coding-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http1_client_response.h`](../ruvia-http/include/ruvia/http1_client_response.h)
 
 #### 10.7.1 内容完成状态与 `class http1_client_response_plan`
 
@@ -7631,6 +7980,11 @@ enum class http1_client_request_content_completion_status : std::uint8_t {
 
 class http1_client_response_plan final {
 public:
+    http1_client_response_plan(const http1_client_response_plan&) noexcept = default;
+    http1_client_response_plan& operator=(const http1_client_response_plan&) = delete;
+    http1_client_response_plan(http1_client_response_plan&&) noexcept = default;
+    http1_client_response_plan& operator=(http1_client_response_plan&&) = delete;
+
     [[nodiscard]] constexpr bool informational() const noexcept;
 
     [[nodiscard]] constexpr const http1_message_framing* framing() const& noexcept RUVIA_LIFETIMEBOUND;
@@ -7773,7 +8127,8 @@ public:
 
     [[nodiscard]] http1_client_request_content_completion_status complete_request_content() noexcept;
 
-    [[nodiscard]] http1_client_response_parse_result parse(std::string_view buffer);
+    [[nodiscard]] http1_client_response_parse_result parse(std::string_view buffer) &;
+    http1_client_response_parse_result parse(std::string_view) && = delete;
 
     [[nodiscard]] codec_state state() const noexcept;
     void reset(http1_client_exchange_state exchange_state) noexcept;
@@ -7787,7 +8142,7 @@ public:
 | 构造函数 | 接管交换状态；初始请求内容阶段为完成、待发或等待 `100`。 |
 | `release_request_content()` | 报告驱动在未收到 `100` 时释放了 Expect 门控（例如有限等待超时）。它既不表示请求内容完成，也不能替代 `101` 之前所需的 `100`。终止的交换不受影响；始终遵循计划的请求内容信号。 |
 | `complete_request_content()` | 在响应头仍待解析时报告请求内容已完成；返回值见 10.7.1。 |
-| `parse(buffer)` | `need_input` 之后，向同一逻辑前缀追加数据再调用；解析出一个响应头之后，删除 `consumed_bytes()` 再提供后续响应（`1xx` 之后的下一响应头）。分配失败直接传出，不完成也不使交换失败；回收资源后以同一响应前缀重试。终态下调用抛 `std::logic_error`；完整响应头到达但输入不是先前前缀的延伸时也抛 `std::logic_error`。 |
+| `parse(buffer) &` | 仅限左值解析器调用（右值重载 `= delete`）。`need_input` 之后，向同一逻辑前缀追加数据再调用；解析出一个响应头之后，删除 `consumed_bytes()` 再提供后续响应（`1xx` 之后的下一响应头）。分配失败直接传出，不完成也不使交换失败；回收资源后以同一响应前缀重试。终态下调用抛 `std::logic_error`；完整响应头到达但输入不是先前前缀的延伸时也抛 `std::logic_error`。 |
 | `state()` | `active`：等待响应头（临时响应保持 active）；`finished`：已解析最终响应、隧道或升级响应头；`failed`：响应头被拒绝。 |
 | `reset(exchange_state)` | 开始另一个已准备请求的响应侧，清空全部进度。 |
 
@@ -7830,29 +8185,46 @@ if (auto* parsed = step.get_if<ruvia::http1_parsed_client_response_head>()) {
 
 ## 11. HTTP/2 与多路复用共享词汇
 
-本章的头分两类。[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/http2_push.h"`](#api-http2-push-h) 无条件安装和编译：它们只含值类型、常量与内联函数，HTTP/2 与 HTTP/3 引擎（以及未启用 HTTP/2 的构建）共用。[`"ruvia/http2_connection.h"`](#api-http2-connection-h) 与 [`"ruvia/http2_hpack.h"`](#api-http2-hpack-h) 仅在 CMake 选项 `RUVIA_ENABLE_HTTP2` 打开时安装并编译对应实现；该选项以 `PUBLIC` 编译定义 `RUVIA_ENABLE_HTTP2` 传播给 `ruvia::http` 的使用者，实现私有链接 `nghttp2`（分帧、HPACK、流状态、流量控制由 `nghttp2` 完成），`nghttp2` 类型不出现在公开头中。本章所有类型位于 `namespace ruvia`；借用、`decode_step` 与异常的跨头总则见[通用契约](#2-通用契约)。
+本章的头分两类。[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/http2_push.h"`](#api-http2-push-h) 无条件安装和编译：它们只含值类型、常量与内联函数，HTTP/2 与 HTTP/3 引擎（以及未启用 HTTP/2 的构建）共用。[`"ruvia/http2_connection.h"`](#api-http2-connection-h)、[`"ruvia/http2_hpack.h"`](#api-http2-hpack-h) 与 [`"ruvia/http2_observation.h"`](#api-http2-observation-h) 仅在 CMake 选项 `RUVIA_ENABLE_HTTP2` 打开时安装并编译对应实现；该选项以 `PUBLIC` 编译定义 `RUVIA_ENABLE_HTTP2` 传播给 `ruvia::http` 的使用者，实现私有链接 `nghttp2`（分帧、HPACK、流状态、流量控制由 `nghttp2` 完成），`nghttp2` 类型不出现在公开头中。本章所有类型位于 `namespace ruvia`；借用、`decode_step` 与异常的跨头总则见[通用契约](#2-通用契约)。
 
 ### 11.1 `"ruvia/http_multiplexed_stream.h"`
 <a id="api-http-multiplexed-stream-h"></a>
 
-`http2_connection` 与 `http3_connection` 共用的流级契约：统一流标识 `http_stream_id`（`std::uint64_t`）、连接角色、流结束意图、提交结果、响应头校验错误、两种协议共用的非模板具体流事件类型（含统一服务端请求头值对象与隧道结束事件）、接收流控凭证与指纹采集预算。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)（`RUVIA_LIFETIMEBOUND`）、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_priority.h"`](#api-http-priority-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_request.h"`](#api-http-request-h)、[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)。协议独有的枚举值只由对应协议返回。源码：[`ruvia-http/include/ruvia/http_multiplexed_stream.h`](../ruvia-http/include/ruvia/http_multiplexed_stream.h)
+`http2_connection` 与 `http3_connection` 共用的流级契约：统一流标识 `http_stream_id`（`std::uint64_t`）、HTTP/3 应用错误码 `http3_error_code`、连接角色、提交结果、响应头校验错误、两种协议共用的非模板具体流事件类型（含统一服务端请求头值对象与隧道结束事件）、接收流控凭证与指纹采集预算。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)（`RUVIA_LIFETIMEBOUND`）、[`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_priority.h"`](#api-http-priority-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_request.h"`](#api-http-request-h)、[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)。协议独有的枚举值只由对应协议返回。源码：[`ruvia-http/include/ruvia/http_multiplexed_stream.h`](../ruvia-http/include/ruvia/http_multiplexed_stream.h)
 
-#### 11.1.1 流标识、角色与提交结果
+#### 11.1.1 流标识、HTTP/3 错误码、角色与提交结果
 
 ```cpp
 using http_stream_id = std::uint64_t;
+
+enum class http3_error_code : std::uint64_t {
+    no_error = 0x0100,
+    general_protocol_error = 0x0101,
+    internal_error = 0x0102,
+    stream_creation_error = 0x0103,
+    closed_critical_stream = 0x0104,
+    frame_unexpected = 0x0105,
+    frame_error = 0x0106,
+    excessive_load = 0x0107,
+    id_error = 0x0108,
+    settings_error = 0x0109,
+    missing_settings = 0x010a,
+    request_rejected = 0x010b,
+    request_cancelled = 0x010c,
+    request_incomplete = 0x010d,
+    message_error = 0x010e,
+    connect_error = 0x010f,
+    version_fallback = 0x0110,
+    qpack_decompression_failed = 0x0200,
+    qpack_encoder_stream_error = 0x0201,
+    qpack_decoder_stream_error = 0x0202,
+    datagram_error = 0x33,
+};
 
 enum class http_connection_role : std::uint8_t {
     client,
     server,
 };
-
-enum class http_stream_end : std::uint8_t {
-    keep_open,
-    end_stream,
-};
-
-[[nodiscard]] constexpr bool http_stream_ends(http_stream_end value) noexcept;
 
 enum class http_submit_status : std::uint8_t {
     accepted,
@@ -7895,6 +8267,32 @@ enum class http_response_head_error : std::uint8_t {
 };
 ```
 
+`http3_error_code`（底层 `std::uint64_t`，无条件定义于本头以供 `http_stream_closed_event::try_http3_error()` 解包）覆盖 RFC 9114 §8.1 的全部 H3 码、RFC 9204 §6 的 QPACK 码与 RFC 9297 §5.2 的 `H3_DATAGRAM_ERROR`，由 HTTP/3 的 `RESET_STREAM`、`STOP_SENDING` 与 `CONNECTION_CLOSE` 携带。收到的未知码（含保留值 `0x1f * N + 0x21`）在 `http_stream_closed_event::error_code()` 中保留原始 `std::uint64_t`（`try_http3_error()` 对未知/保留码返回 `std::nullopt`），在 `http3_transport_action_event::error()` / `http3_quic_connection::peer_application_error()` 中原样保存在底层 `std::uint64_t` 枚举值中；按 RFC 9114 §9，未知码等价于 `H3_NO_ERROR`。
+
+| 枚举值 | 数值 | 含义 |
+| --- | --- | --- |
+| `no_error` | `0x0100` | H3_NO_ERROR：无错误，用于优雅关闭或不再需要的流 |
+| `general_protocol_error` | `0x0101` | H3_GENERAL_PROTOCOL_ERROR：无更具体码的协议违规 |
+| `internal_error` | `0x0102` | H3_INTERNAL_ERROR：实现内部错误 |
+| `stream_creation_error` | `0x0103` | H3_STREAM_CREATION_ERROR：对端创建了不可接受的流 |
+| `closed_critical_stream` | `0x0104` | H3_CLOSED_CRITICAL_STREAM：控制流或 QPACK 流被关闭或重置 |
+| `frame_unexpected` | `0x0105` | H3_FRAME_UNEXPECTED：帧在当前状态不允许 |
+| `frame_error` | `0x0106` | H3_FRAME_ERROR：帧布局或大小不合法 |
+| `excessive_load` | `0x0107` | H3_EXCESSIVE_LOAD：对端行为造成过量负载 |
+| `id_error` | `0x0108` | H3_ID_ERROR：流 ID 或推送 ID 使用不当 |
+| `settings_error` | `0x0109` | H3_SETTINGS_ERROR：SETTINGS 载荷错误 |
+| `missing_settings` | `0x010a` | H3_MISSING_SETTINGS：控制流首帧不是 SETTINGS |
+| `request_rejected` | `0x010b` | H3_REQUEST_REJECTED：服务端未处理该请求，可安全重试 |
+| `request_cancelled` | `0x010c` | H3_REQUEST_CANCELLED：请求或响应被取消 |
+| `request_incomplete` | `0x010d` | H3_REQUEST_INCOMPLETE：客户端流在请求完整前终止 |
+| `message_error` | `0x010e` | H3_MESSAGE_ERROR：消息畸形（RFC 9114 §4.1.2） |
+| `connect_error` | `0x010f` | H3_CONNECT_ERROR：CONNECT 隧道的 TCP 连接被重置或异常关闭 |
+| `version_fallback` | `0x0110` | H3_VERSION_FALLBACK：请求应改用 HTTP/1.1 |
+| `qpack_decompression_failed` | `0x0200` | QPACK_DECOMPRESSION_FAILED：字段节无法解压 |
+| `qpack_encoder_stream_error` | `0x0201` | QPACK_ENCODER_STREAM_ERROR：编码器流指令错误 |
+| `qpack_decoder_stream_error` | `0x0202` | QPACK_DECODER_STREAM_ERROR：解码器流指令错误 |
+| `datagram_error` | `0x33` | H3_DATAGRAM_ERROR（RFC 9297 §5.2）：HTTP Datagram 畸形，或未协商时收到 |
+
 `http_connection_role`：
 
 | 值 | 含义 |
@@ -7902,13 +8300,7 @@ enum class http_response_head_error : std::uint8_t {
 | `client` | 客户端连接：发起请求流、接收响应 |
 | `server` | 服务端连接：接收请求流、提交响应 |
 
-`http_stream_end` 与 `http_stream_ends(value)`：
-
-| 值 / 函数 | 含义 |
-| --- | --- |
-| `http_stream_end::keep_open` | 本次提交后保持发送半边打开 |
-| `http_stream_end::end_stream` | 本次输入全部消费后结束发送半边（发 `END_STREAM` / `FIN`） |
-| `http_stream_ends(value)` | 等价于 `value == http_stream_end::end_stream` |
+流结束意图枚举 `http_stream_end` 与谓词 `http_stream_ends(value)` 定义于本头公开包含的 [`"ruvia/http_protocol.h"`](#api-http-protocol-h)（见 4.10.4）。
 
 `http_submit_status`（首部与控制类提交的结果；未 `accepted` 的提交不发出任何帧）：
 
@@ -7963,7 +8355,7 @@ enum class http_response_head_error : std::uint8_t {
 | `http_connection_role` | `role()` | `role()` |
 | [`http_request_head_view`](#api-http-request-head-view-h) | 客户端 `submit_request_head(request)`（流号由 HTTP/2 分配，返回 `tl::expected<http_stream_id, http_submit_status>`）；服务端 `submit_push_request()` | 客户端 `submit_request_head(stream_id, request)`（流号由 QUIC 分配） |
 | `http_submit_status` | 请求头失败分支、临时响应、CONNECT 响应、reset、PING、SETTINGS、ORIGIN/ALTSVC、PRIORITY_UPDATE、`begin_drain()` / `finish_drain()` | 见 HTTP/3 章节 |
-| `http_stream_end` / `http_stream_ends` | 多路复用流（HTTP/2、HTTP/3）共享的流结束意图：`keep_open` 发送后保持流打开，`end_stream` 在本次输入全部消费后结束发送半边 |
+| `http_stream_end` / `http_stream_ends`（[`"ruvia/http_protocol.h"`](#api-http-protocol-h)） | `submit_data()` 携带 `END_STREAM` 意图 | `submit_data()` / `read_stream()` 携带 `FIN` 意图 |
 | `http_data_submit_result` | `submit_data(id, bytes, end_stream, max_payload_bytes)` | `submit_data(id, bytes, end_stream)` |
 | `http_finish_status` | `finish_request()`、`finish_response()`、`finish_stream()` | 同名方法 |
 | `http_response_head_error` | 响应头、WebSocket 握手响应、推送响应提交的失败分支（HTTP/1 响应头规划/写出同样共用此枚举） | 响应头与 WebSocket 握手响应提交的失败分支 |
@@ -8197,7 +8589,7 @@ public:
 | `http_stream_message_end_event` | 对端正常结束普通请求或响应消息的发送半边（不含 CONNECT 隧道，隧道结束由 `http_stream_tunnel_end_event` 独立发布）。`trailers()` 返回 `const http_field_block&` 形式的结束前 Trailer 节，无则为空，字段名小写（RFC 9113 §8.2.2、RFC 9114 §4.2）。客户端收到的是已校验字段，且 RFC 9110 §6.5.1 禁止出现在响应 Trailer 中的字段已被丢弃；服务端应交给 `http_request_trailers::append_received()`（见 [`"ruvia/http_request.h"`](#api-http-request-h)）。引用借用事件，事件移动、销毁或 `take_trailers()` 移出后失效。`content_semantics()` 见下表 |
 | `http_stream_tunnel_end_event` | HTTP/2 与 HTTP/3 共用：对端以 `END_STREAM` / `FIN` 正常结束 CONNECT / Extended CONNECT 隧道的接收方向；可复制与移动构造，不可赋值，`stream_id()` 返回流号 |
 | `http_stream_closed_event` | **仅在流异常中止时发布**（reset / STOP_SENDING / 对端 GOAWAY 排除）；HTTP/2 与 HTTP/3 均**永不**对正常 FIN / END_STREAM 完成发布此事件。始终携带线上协议错误码 `error_code()`（可为 `NO_ERROR` / `H3_NO_ERROR`，可用带合法枚举集合校验的 `try_http2_error()` / `try_http3_error()` 解包，未知扩展或保留码返回 `std::nullopt`）与发起端 `source()`。此后不再有事件指名该流；已报告为 request-unprocessed 的流不发布此事件 |
-| `http_stream_request_unprocessed_event` | 仅客户端：本端打开的请求流未被服务端处理，可重试（RFC 9113 §8.7，RFC 9114 §4.1.1 与 §5.2）。在 GOAWAY 事件之后，为该 GOAWAY 排除的每条打开请求流发布；也为服务端在最终响应头之前拒绝的流发布（`RST_STREAM(REFUSED_STREAM)`、`H3_REQUEST_REJECTED`），后者连接仍可用。此后不再有消息事件或关闭事件指名该流 |
+| `http_stream_request_unprocessed_event` | 仅客户端：对端报告本端打开的请求未被处理，可以重试（RFC 9113 §8.7，RFC 9114 §4.1.1 与 §5.2）。仅在尚未收到任何响应头（含 `1xx`）时发布：排除该流的 GOAWAY 事件之后，或收到流级拒绝（`RST_STREAM(REFUSED_STREAM)`、`H3_REQUEST_REJECTED`）时。流级拒绝本身不关闭连接；此后不再有该流的消息事件或关闭事件。 |
 
 | 枚举值 | 含义 |
 | --- | --- |
@@ -8224,7 +8616,7 @@ HTTP/2 与 HTTP/3 引擎以完全对称的五个查询命名并实现排空状�
 ### 11.2 `"ruvia/http2_frame.h"`
 <a id="api-http2-frame-h"></a>
 
-HTTP/2 帧层词汇：连接前言、帧头常量与编解码、帧类型/错误码/设置标识枚举，以及明文监听器上的前言探测。无条件编译，全部为 `constexpr` / `inline` 定义，不依赖 `nghttp2`，也不依赖本 target 其他头。源码：[`ruvia-http/include/ruvia/http2_frame.h`](../ruvia-http/include/ruvia/http2_frame.h)
+HTTP/2 帧层词汇：连接前言、帧头常量与编解码、帧类型/错误码/设置标识枚举，以及明文监听器上的前言探测。无条件编译，全部为 `constexpr` / `inline` 定义，不依赖 `nghttp2`；公开 include [`"ruvia/byte_view.h"`](#api-byte-view-h)。源码：[`ruvia-http/include/ruvia/http2_frame.h`](../ruvia-http/include/ruvia/http2_frame.h)
 
 #### 11.2.1 常量与枚举
 
@@ -8478,8 +8870,8 @@ using http2_data_output_observer = void (*)(void*, http_stream_id, std::size_t) 
 | `protocol_failure` | 连接处于致命错误：调用前已失败（此时直接返回），或本段输入导致失败；`connection_error()` 报告错误码 |
 
 - `http2_output_batch_status` / `http2_output_batch_result`：`drained` 表示本次向 `output` 追加了 `bytes_` 字节，`empty` 表示无待写输出（`bytes_` 为 0）。
-- `http2_data_output_observer`：`drain_output_batch()` 的 DATA 观察回调 `void(void* context, http_stream_id stream_id, std::size_t payload_bytes) noexcept`，对本批取出的每段 DATA 载荷报告流号与字节数，用于 socket 写完成记账。
-- `submit_data()` 的流结束枚举 `http_stream_end` 与 `http_stream_ends()` 定义于 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)。
+- `http2_data_output_observer`：`drain_output_batch()` 的 DATA 观察回调 `void(void* context, http_stream_id stream_id, std::size_t payload_bytes) noexcept`。**回调三要素**：仅在单次 `drain_output_batch()` 调用栈内借用 `observer` 与 `observer_context`（连接不留存）；在本批输出游标已按帧边界提交之后，在当前调用线程同步对本批取出的每段 DATA 载荷调用一次，用于 socket 写完成记账；`noexcept` 不得抛异常，但**不同于 `feed()` 观察器**，允许在回调内继续调用本连接的 `submit_*` 或 `drain_output_batch()`（新排队的帧不计入本批）。
+- `submit_data()` 的流结束枚举 `http_stream_end` 与 `http_stream_ends()` 定义于 [`"ruvia/http_protocol.h"`](#api-http-protocol-h)（经 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h) 公开包含）。
 
 #### 11.4.2 帧与字段观察
 
@@ -8724,12 +9116,13 @@ public:
 
 客户端请求：
 
-- `available_request_streams(local_limit)`：某一时刻可用的客户端请求流数，不预留；把 `local_limit` 限制在协议核心与对端 SETTINGS 上限之内。服务端或不可用的客户端连接返回 0；客户端发起排空或收到 GOAWAY 后均不再接纳新请求（RFC 9113 §6.8）。
+- `available_request_streams(local_limit)`：当前可打开的客户端请求流数，不预留。除 `local_limit` 和对端 SETTINGS 外，也受本地流槽位约束；流虽已关闭但额度仍未归还时，仍占用槽位。服务端、不可用或正在排空的客户端连接返回 0（RFC 9113 §6.8）。
 - `submit_request_head(request)`：打开请求流，由 HTTP/2 分配并返回流号。`request.kind()`（见 [`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)）选择请求形态（RFC 9113 §8.3、§8.5，RFC 8441）：常规请求需要 `scheme_` 与 `target_`（`authority_` 可缺省）；CONNECT 只需 `authority_`；Extended CONNECT 需要 `protocol_`、`scheme_`、`authority_`、`target_`；`content_` 与 `expectation_` 只属于常规请求。字段在返回前编码并复制，调用方可随即释放输入。成功的提交租给所有者直到其终结事件或 `submit_reset()`。失败分支从不是 `accepted`：服务端为 `invalid_state`；连接不再接纳新请求为 `closed`；无空位为 `peer_stream_limit_reached` / `local_stream_capacity_reached`；对端 SETTINGS 未启用 Extended CONNECT 为 `peer_capability_unavailable`；HTTP/2 无法承载的首部为 `invalid_message`。
   - 常规请求的非 HTTP(S) URI 可带存在但为空的 `:path`；HTTP(S) 的 `:path` 仍不得为空（RFC 9113 §8.3.1）。
 - `submit_websocket_request_head(negotiation, scheme, authority, target, headers, source)`：RFC 8441 `:protocol websocket` 的 Extended CONNECT，等价于以协商中的 `Sec-WebSocket-*` 请求字段加应用首部调用 `submit_request_head()`，结果相同。最终响应头用 `validate_extended_connect_websocket_client_response()`（[`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)）校验。
-- `finish_request(stream_id, trailers)`：所有源字节都已被消费后调用；Trailer 字段在返回前编码。无 Trailer 时以空 DATA 帧承载 END_STREAM，窗口规则同 `submit_data()`，窗口不足返回 `backpressured` 且不改变状态。内容短于声明的 `Content-Length`，或 Trailer 字段非法、不允许出现在请求 Trailer（RFC 9110 §6.5.1）或超出首部列表上限时返回 `invalid_message`，不改变状态；请求内容未打开的流抛 `std::logic_error`。
+- `finish_request(stream_id, trailers)`：所有源字节都已被消费后调用；`trailers` 采用单次同步消费参数容器 [`argument_list<http_header_view>`](#api-borrowed-text-h)（接受 `{...}` 与临时容器），Trailer 字段在返回前编码。无 Trailer 时以空 DATA 帧承载 END_STREAM，窗口规则同 `submit_data()`，窗口不足返回 `backpressured` 且不改变状态。内容短于声明的 `Content-Length`，或 Trailer 字段非法、不允许出现在请求 Trailer（RFC 9110 §6.5.1）或超出首部列表上限时返回 `invalid_message`，不改变状态；请求内容未打开的流抛 `std::logic_error`。
 - `release_request_content(stream_id)`：在未收到 `100 (Continue)` 时放行以 `Expect: 100-continue` 暂扣的请求内容，返回 `http_request_content_release_status`（见 [`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)）。流式客户端请求中，响应 END_STREAM 只关闭接收半边；即使已收到 `message_end`，也必须结束或显式复位请求发送半边。
+- 若最终响应在客户端仍等待 `100 Continue` 时到达，未发送的请求内容作废，后续 `submit_data()` 和 `finish_request()` 返回 `closed`；可用 `submit_reset()` 结束请求半边，已排队的响应事件仍可读取。
 
 DATA 提交（双角色）：
 
@@ -8757,7 +9150,7 @@ DATA 提交（双角色）：
 
 控制帧与通告：
 
-- `submit_origin_advertisement(origins)` / `submit_alternative_service_advertisement(stream_id, origin, field_value)`：以 `nghttp2` 扩展帧发送 ORIGIN / ALTSVC；载荷上限为对端 `SETTINGS_MAX_FRAME_SIZE` 与 16384 字节中的较小者，超出返回 `invalid_message`。
+- `submit_origin_advertisement(origins)` / `submit_alternative_service_advertisement(stream_id, origin, field_value)`：以 `nghttp2` 扩展帧发送 ORIGIN / ALTSVC（`origins` 为单次调用内同步消费的 `argument_list<std::string_view>`）；载荷上限为对端 `SETTINGS_MAX_FRAME_SIZE` 与 16384 字节中的较小者，超出返回 `invalid_message`。
 - **排空中的 ALTSVC**：收到对端正常 GOAWAY 后，服务端仍可在未关闭的普通请求流上发送流级通告（RFC 7838 §4、RFC 9113 §6.8）；连接级通告仍不再接纳。
 - `submit_priority_update(stream_id, fields)`：仅客户端；服务端未发送 `SETTINGS_NO_RFC7540_PRIORITIES=1`（RFC 9218 §2.1）时返回 `peer_capability_unavailable`，不发送帧。
 - `submit_reset(stream_id, error)`：复位流。不归还连接发送额度，也不重新打开其他流的发送窗口；复位关联请求会取消其上仍在进行的 PUSH_PROMISE 字段块（承诺流以 CANCEL 复位，不发布事件）。`nghttp2` 已不再跟踪的流（不保留已关闭流历史，RFC 9113 §5.1）返回 `closed`。双方 END_STREAM 已关闭流后，只接受针对畸形消息的 `PROTOCOL_ERROR`，仅在本地退役该流、不发送帧。
@@ -8888,7 +9281,7 @@ public:
 
 独立于连接状态机的 RFC 7541 HPACK 解码器与字段级编码器，基于 `nghttp2` 的 inflater/deflater。仅 `RUVIA_ENABLE_HTTP2`。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http2_hpack.h`](../ruvia-http/include/ruvia/http2_hpack.h)
 
-#### 11.5.1 类型
+#### 11.5.1 类型与公开概念
 
 ```cpp
 enum class hpack_header_block_end : std::uint8_t {
@@ -8900,6 +9293,10 @@ enum class hpack_indexing_policy : std::uint8_t {
     allow_indexing,
     never_indexed,
 };
+
+template <typename callback>
+concept hpack_field_callback = std::predicate<callback&, std::string_view, std::string_view> ||
+    std::predicate<callback&, std::string_view, std::string_view, hpack_indexing_policy>;
 
 class hpack_table_size final : public checked_integer<hpack_table_size, std::uint32_t, /* 未指定实现类型 */> {
 public:
@@ -8915,6 +9312,7 @@ enum class hpack_decode_status : std::uint8_t {
 
 - `hpack_header_block_end`：分片字段块边界（`more_fragments` 表示后续仍有 `CONTINUATION` 分片，`end_headers` 表示字段块在此分片结束）。
 - `hpack_indexing_policy`：字段动态表索引策略（`allow_indexing` 允许进入动态表，`never_indexed` 对应 RFC 7541 §6.2.3 禁止索引字面量）。
+- `hpack_field_callback`：`hpack_decoder::decode` 的字段回调概念，接受两参谓词 `bool(name, value)` 或三参谓词 `bool(name, value, hpack_indexing_policy)`（同时满足两者时优先调用两参形式）。
 - `hpack_table_size`：32 位 HPACK 动态表字节容量（RFC 7541 §6.3）。构造、`try_from_value()`、`value()` 与比较等操作继承自 [`checked_integer`](#api-checked-integer-h)：在窄化前检查 `0..4294967295`，负数或更宽的整数不会回绕成合法值，越界时抛 `std::invalid_argument`（无异常探测用 `try_from_value()`）；可从整数隐式构造，默认值为 0；不接受浮点或枚举，不要预先窄化输入。可平凡复制，大小等于 `std::uint32_t`。
 
 | `hpack_decode_status` 值 | 含义 |
@@ -8953,17 +9351,17 @@ public:
 };
 ```
 
-有状态的 RFC 7541 解码器；只可移动。
+有状态的 RFC 7541 解码器；只可移动（移后对象仅可安全析构与重赋值）。
 
-- `decode(block, callback)` / `decode(fragment, block_end, callback)`：消费完整字段块或 CONTINUATION 分片，按顺序对每个字段调用 `callback(name, value)`，成功返回 `accepted`。名称与值视图只在该次回调期间有效，需保留时复制到自有存储。回调必须让本解码器的实现存活到 `decode()` 返回。
+- `decode(block, callback)` / `decode(fragment, block_end, callback)`：消费完整字段块或 CONTINUATION 分片，按顺序在当前调用栈同步对每个解码字段调用 `callback`（仅在单次 `decode` 调用内借用 `callback` 对象，不留存），成功返回 `accepted`。`block_end` 为非法枚举值时在解码前抛 `std::invalid_argument`（不置毒）。名称与值视图只在该次回调期间有效，需保留时复制到自有存储；回调必须让本解码器的实现存活到 `decode()` 返回。
   - 回调也可只接受 `callback(name, value, indexing)`（第三参为 `hpack_indexing_policy`）。转发者使用该形式保留 RFC 7541 §6.2.3 的 `never_indexed` 标记；若回调允许两种形参，则优先调用两参数形式。
   - 回调返回 `false` 时停止当前字段块的后续回调，但仍解码完剩余字节以保持动态表同步，返回 `callback_rejected`，解码器仍可用。
   - 回调抛出异常时同样停止回调并解码完该块，将解码器置入中毒态直到调用 `reset()`，再重抛该异常（即使继续解码本身也失败，回调异常仍优先传播）。
   - 同一实现上的嵌套 `decode()`（在回调中）抛 `std::logic_error`；不同解码器可以嵌套使用。
-  - 压缩错误、分配失败或回调异常使解码器与对端状态不再信任（RFC 7541 §2.2 无恢复手段）：解码器中毒，此后每次 `decode()` 都报告 `compression_error`，直到调用 `reset()` 重置为全新解码器。
+  - 压缩错误、分配失败（抛 `std::bad_alloc`）或回调异常使解码器与对端状态不再信任（RFC 7541 §2.2 无恢复手段）：解码器进入中毒态，此后每次 `decode()` 都返回 `compression_error`，`set_max_dynamic_table_size()` 抛 `std::logic_error`，直到调用 `reset()` 重建全新解码器。
   - 块首的动态表容量更新按线上顺序生效；出现在字段之后或超过所设上限的容量更新是压缩错误。
-- `reset()`：重置动态表与分片状态为全新 RFC 7541 解码器；在回调内调用抛 `std::logic_error`。
-- `set_max_dynamic_table_size(bytes)`：只能在完整字段块之间调用；在字段回调期间或分片序列中途调用抛 `std::logic_error`，且不改变允许值或动态表。把上限降到动态表当前容量以下会立即驱逐条目，下一个块必须以不大于此后所设最小上限的容量更新开头（RFC 7541 §4.2），否则为压缩错误；调高上限不要求容量更新。
+- `reset()`：重建底层 inflater，重置动态表、分片与中毒状态为全新 RFC 7541 解码器；在回调内调用抛 `std::logic_error`。
+- `set_max_dynamic_table_size(bytes)`：只能在完整字段块之间且未中毒时调用；在字段回调期间、分片序列中途或解码器已中毒时调用抛 `std::logic_error`（不改变状态）。底层扩容分配失败或被拒绝时先将解码器置毒，再分别抛 `std::bad_alloc` / `std::invalid_argument`。把上限降到动态表当前容量以下会立即驱逐条目，下一个块必须以不大于此后所设最小上限的容量更新开头（RFC 7541 §4.2），否则为压缩错误；调高上限不要求容量更新。
 
 #### 11.5.3 `class hpack_encoder`
 
@@ -8989,17 +9387,20 @@ public:
 };
 ```
 
-基于 `nghttp2` deflater 的 RFC 7541 编码器，同时提供带可配置动态表的连接级实例编码（`encode_field` / `encode_headers` / `encode_status_field`、`reset`、`set_max_dynamic_table_size`）与动态表容量为零的无状态静态辅助函数（`encode_header` / `encode_status`）；敏感首部（`authorization`、`proxy-authorization`、`cookie`、`set-cookie`）始终标 `never-indexed`（RFC 7541 §7.1.3）。
+基于 `nghttp2` deflater 的 RFC 7541 编码器，只可移动（移后对象仅可安全析构与重赋值），同时提供带可配置动态表的连接级实例编码与动态表容量为零的无状态静态辅助函数；敏感首部（`authorization`、`proxy-authorization`、`cookie`、`set-cookie`）无论传入何种策略均强制标 `never-indexed`（RFC 7541 §7.1.3）。
 
-- `encode_header(output, name, value)`：把一个字段的表示追加到 `output`。
-- `encode_status(output, status)`：追加 `:status` 伪首部（[`http_status_code`](#api-http-status-h)）。
-- 以零容量创建或重置实例时，首个字段块即使为空也发送容量更新（RFC 7541 §4.2）；静态辅助函数只追加单个字段，不发送容量更新。
-- 名称与值可以借用 `output` 自身；别名输入会在追加可能使其失效前被复制。分配失败时 `output` 已有字节不变（异常传播）。
+- `hpack_encoder(max_dynamic_table_bytes = 0)` / `reset(max_dynamic_table_bytes = 0)`：以给定动态表字节容量创建或重建底层 deflater 并清除中毒态；以零容量创建或重置实例时，首个字段块即使为空也发出动态表容量更新指令（RFC 7541 §4.2）。
+- `set_max_dynamic_table_size(bytes)`：调整动态表容量上限，下一字段块自动按 RFC 7541 §4.2 发出容量更新；编码器已中毒时抛 `std::logic_error`。底层调用分配失败或被拒绝时先将编码器置毒，再分别抛 `std::bad_alloc` / `std::invalid_argument`。
+- `encode_field(output, name, value, indexing = allow_indexing)`：以实例动态表将单个字段追加编码至 `output`；`indexing` 为非法枚举值时抛 `std::invalid_argument`（不置毒、不改 `output`）。
+- `encode_headers(output, headers)`：以实例动态表将整组首部作为一个字段块追加编码至 `output`；`headers` 采用单次调用同步消费参数容器 [`argument_list<http_header_view>`](#api-borrowed-text-h)（接受 `{...}` 初始化列表与临时连续容器），敏感首部自动按 `never-indexed` 编码。
+- `encode_status_field(output, status)`：以实例动态表追加 `:status` 伪首部（[`http_status_code`](#api-http-status-h)）。
+- `encode_header(output, name, value)` / `encode_status(output, status)`：无状态静态辅助函数，使用零容量临时 deflater 且抑制块首零容量更新指令，把自包含的单个字段或 `:status` 伪首部追加到 `output`（可安全用于字段块中途追加）。
+- **别名安全、异常回滚与中毒恢复**：字段名称与值允许借用 `output` 自身（扩容前自动先复制到独立缓冲）。编码上界超过 `output.max_size() - output.size()` 时在修改前抛 `std::length_error`；`nghttp2` 编码过程中发生内部分配失败（抛 `std::bad_alloc`）或拒绝字段块（抛 `std::length_error`）时，**`output` 回滚至调用前长度**，同时实例进入**中毒态**（因底层动态表状态可能已部分推进，此后调用 `encode_*` 或 `set_max_dynamic_table_size` 均抛 `std::logic_error`，须调用 `reset()` 重建 deflater 后方可复用）。
 
 ### 11.6 `"ruvia/http2_observation.h"`
 <a id="api-http2-observation-h"></a>
 
-HTTP/2 帧头与 HPACK 解码观察的独立叶子头，仅 `RUVIA_ENABLE_HTTP2`；[`"ruvia/http2_connection.h"`](#api-http2-connection-h) 仍包含本头，仅需观测记录类型（如 `server_observation.h`）的调用方可单独包含本头而不引入完整连接状态机。公开 include [`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http2_frame.h"`](#api-http2-frame-h)。源码：[`ruvia-http/include/ruvia/http2_observation.h`](../ruvia-http/include/ruvia/http2_observation.h)
+HTTP/2 帧头与 HPACK 解码观察的独立叶子头，仅 `RUVIA_ENABLE_HTTP2`；[`"ruvia/http2_connection.h"`](#api-http2-connection-h) 仍包含本头，仅需观测记录类型（如 `server_observation.h`）的调用方可单独包含本头而不引入完整连接状态机。公开 include [`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)。源码：[`ruvia-http/include/ruvia/http2_observation.h`](../ruvia-http/include/ruvia/http2_observation.h)
 
 ```cpp
 inline constexpr std::size_t http2_max_frame_settings_entries = 32;
@@ -9010,8 +9411,8 @@ struct http2_setting_entry final {
 };
 
 struct http2_received_priority final {
-    std::uint32_t stream_id_{0};
-    std::uint32_t stream_dependency_{0};
+    http_stream_id stream_id_{0};
+    http_stream_id stream_dependency_{0};
     std::uint16_t weight_{0};
     bool exclusive_{false};
 };
@@ -9019,7 +9420,7 @@ struct http2_received_priority final {
 struct http2_frame_metadata final {
     std::uint64_t observation_sequence_{0};
     std::uint32_t payload_length_{0};
-    std::uint32_t stream_id_{0};
+    http_stream_id stream_id_{0};
     http2_frame_type type_{http2_frame_type::data};
     std::uint8_t flags_{0};
     std::array<http2_setting_entry, http2_max_frame_settings_entries> settings_{};
@@ -9037,7 +9438,7 @@ enum class http2_header_observation_phase : std::uint8_t { begin, field, end };
 struct http2_header_metadata final {
     std::uint64_t first_frame_observation_sequence_{0};
     std::uint64_t frame_observation_sequence_{0};
-    std::uint32_t stream_id_{0};
+    http_stream_id stream_id_{0};
     std::size_t field_index_{0};
     http2_header_observation_phase phase_{http2_header_observation_phase::begin};
     std::string_view name_{};
@@ -9077,36 +9478,12 @@ HTTP/2 与 HTTP/3 共用的统一 `http_stream_id`、角色、提交状态、全
 
 HTTP/3 流编解码核心：QUIC 拥有流 ID、重传、流控与包 I/O，本头拥有 QPACK 与 HTTP/3 控制流/请求流分帧（经 nghttp3）。仅 `RUVIA_ENABLE_HTTP3`。公开 include [`"ruvia/http3_observation.h"`](#api-http3-observation-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)、[`"ruvia/http_priority.h"`](#api-http-priority-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_response_body.h"`](#api-http-response-body-h)、[`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)、[`"ruvia/websocket_handshake.h"`](#api-websocket-handshake-h)、[`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_request.h"`](#api-http-request-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)、[`"ruvia/outbound_bytes.h"`](#api-outbound-bytes-h)。源码：[`ruvia-http/include/ruvia/http3_connection.h`](../ruvia-http/include/ruvia/http3_connection.h)
 
-#### 12.1.1 错误码、帧类型与传输结果
+#### 12.1.1 前置声明与传输结果
 
 ```cpp
 namespace ruvia {
 
 class http3_quic_connection;
-
-enum class http3_error_code : std::uint64_t {
-    no_error = 0x0100,
-    general_protocol_error = 0x0101,
-    internal_error = 0x0102,
-    stream_creation_error = 0x0103,
-    closed_critical_stream = 0x0104,
-    frame_unexpected = 0x0105,
-    frame_error = 0x0106,
-    excessive_load = 0x0107,
-    id_error = 0x0108,
-    settings_error = 0x0109,
-    missing_settings = 0x010a,
-    request_rejected = 0x010b,
-    request_cancelled = 0x010c,
-    request_incomplete = 0x010d,
-    message_error = 0x010e,
-    connect_error = 0x010f,
-    version_fallback = 0x0110,
-    qpack_decompression_failed = 0x0200,
-    qpack_encoder_stream_error = 0x0201,
-    qpack_decoder_stream_error = 0x0202,
-    datagram_error = 0x33,
-};
 
 enum class http3_transport_status : std::uint8_t {
     accepted,
@@ -9126,33 +9503,8 @@ struct http3_transport_result final {
 }  // namespace ruvia
 ```
 
-`http3_error_code`（底层 `std::uint64_t`）覆盖 RFC 9114 §8.1 的全部 H3 码、RFC 9204 §6 的 QPACK 码与 RFC 9297 §5.2 的 `H3_DATAGRAM_ERROR`，由 RESET_STREAM、STOP_SENDING 与 CONNECTION_CLOSE 携带。所有 reset、close、事件与 `connection_error()` 都收发这一强类型，公开契约不暴露 nghttp3 宏或库错误码。收到的未知码（含保留值 `0x1f * N + 0x21`）以原值保存在枚举变量中；按 RFC 9114 §9，未知码等价于 `H3_NO_ERROR`。
-
-| 枚举值 | 数值 | 含义 |
-| --- | --- | --- |
-| `no_error` | `0x0100` | H3_NO_ERROR：无错误，用于优雅关闭或不再需要的流 |
-| `general_protocol_error` | `0x0101` | H3_GENERAL_PROTOCOL_ERROR：无更具体码的协议违规 |
-| `internal_error` | `0x0102` | H3_INTERNAL_ERROR：实现内部错误 |
-| `stream_creation_error` | `0x0103` | H3_STREAM_CREATION_ERROR：对端创建了不可接受的流 |
-| `closed_critical_stream` | `0x0104` | H3_CLOSED_CRITICAL_STREAM：控制流或 QPACK 流被关闭或重置 |
-| `frame_unexpected` | `0x0105` | H3_FRAME_UNEXPECTED：帧在当前状态不允许 |
-| `frame_error` | `0x0106` | H3_FRAME_ERROR：帧布局或大小不合法 |
-| `excessive_load` | `0x0107` | H3_EXCESSIVE_LOAD：对端行为造成过量负载 |
-| `id_error` | `0x0108` | H3_ID_ERROR：流 ID 或推送 ID 使用不当 |
-| `settings_error` | `0x0109` | H3_SETTINGS_ERROR：SETTINGS 载荷错误 |
-| `missing_settings` | `0x010a` | H3_MISSING_SETTINGS：控制流首帧不是 SETTINGS |
-| `request_rejected` | `0x010b` | H3_REQUEST_REJECTED：服务端未处理该请求，可安全重试 |
-| `request_cancelled` | `0x010c` | H3_REQUEST_CANCELLED：请求或响应被取消 |
-| `request_incomplete` | `0x010d` | H3_REQUEST_INCOMPLETE：客户端流在请求完整前终止 |
-| `message_error` | `0x010e` | H3_MESSAGE_ERROR：消息畸形（RFC 9114 §4.1.2） |
-| `connect_error` | `0x010f` | H3_CONNECT_ERROR：CONNECT 隧道的 TCP 连接被重置或异常关闭 |
-| `version_fallback` | `0x0110` | H3_VERSION_FALLBACK：请求应改用 HTTP/1.1 |
-| `qpack_decompression_failed` | `0x0200` | QPACK_DECOMPRESSION_FAILED：字段节无法解压 |
-| `qpack_encoder_stream_error` | `0x0201` | QPACK_ENCODER_STREAM_ERROR：编码器流指令错误 |
-| `qpack_decoder_stream_error` | `0x0202` | QPACK_DECODER_STREAM_ERROR：解码器流指令错误 |
-| `datagram_error` | `0x33` | H3_DATAGRAM_ERROR（RFC 9297 §5.2）：HTTP Datagram 畸形，或未协商时收到 |
-
-`http3_frame_type` 定义于叶子头 [`"ruvia/http3_observation.h"`](#api-http3-observation-h)（本头仍包含之）。
+- `http3_error_code`（底层 `std::uint64_t`）：无条件定义于本头公开包含的 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)（完整枚举值表见 [11.1.1](#api-http-multiplexed-stream-h)），覆盖 RFC 9114 §8.1 的全部 H3 码、RFC 9204 §6 的 QPACK 码与 RFC 9297 §5.2 的 `H3_DATAGRAM_ERROR`，公开契约不暴露 nghttp3 宏或库错误码。收到的未知或保留码（`0x1f * N + 0x21`）在 `http_stream_closed_event::error_code()` 中保留原始 `std::uint64_t`（`try_http3_error()` 对未知/保留码返回 `std::nullopt`），在 `http3_transport_action_event::error()` 中原样保存在底层 `std::uint64_t` 枚举值中；按 RFC 9114 §9，未知码等价于 `H3_NO_ERROR`。
+- `http3_frame_type`：定义于叶子头 [`"ruvia/http3_observation.h"`](#api-http3-observation-h)（本头仍包含之）。
 
 `http3_transport_status`（底层 `std::uint8_t`）是 QUIC 拥有者驱动编解码器输入输出（`read_stream()`、`read_datagram()`、`peek_output()` 及流记账调用）的结果：
 
@@ -9273,11 +9625,11 @@ public:
 - 八个共享流事件直接使用 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h) 中的具体非模板类型（统一 `http_stream_id`）：
   - `http_stream_request_head_event`（仅服务端，经 `request_head()` 取得）：已通过验证的 HTTP/3 请求头独立值对象（RFC 9114 §4.3.1），完整成员见 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)。`early_data()` 报告该请求头实际来自 0-RTT 早期数据（不依赖连接的 TLS 恢复协商结果）；`pseudo_header_order()` 在 HTTP/3 下为空；`build_request(body)` 与 `expectation_plan(policy)` 与 HTTP/2 共用同一入口。
   - `http_stream_informational_head_event` / `http_stream_response_head_event`（客户端）：`head()` / `take_head()` 交出 [`http_client_response_head`](#api-http-client-response-head-h)；`request_content_signal()` 对带 `Expect: 100-continue` 的请求在首个 100 给出 `continue_`，在仍等待 100 时到达的最终头给出 `exchange_complete`；`stream_ended()` 表示最终 HEADERS 已结束流。600–999 按 5xx 处理，101 被拒绝；官方 nghttp3 在应用回调前即拒绝 000–099 的状态码。
-  - `http_stream_data_event`：开启 `own_data_events_` 时拥有字节，否则借用 `read_stream()` 的输入（见 12.1.4）。CONNECT 隧道字节以 `kind() == http_stream_data_kind::tunnel` 交付。`std::move(ev).take_credit()` 交出 `http_received_data_credit`，其字节析构时归还到 `received_data_credit_sink_`；消费方应持有到真正读完正文。
+  - `http_stream_data_event`：开启 `own_data_events_` 时拥有字节；关闭时，直接解码的 DATA 借用 `read_stream()` 的输入，QPACK 解阻后补交付的 DATA 仍由事件拥有。CONNECT 隧道字节以 `kind() == http_stream_data_kind::tunnel` 交付。`std::move(ev).take_credit()` 交出 `http_received_data_credit`，其析构归还接收额度；消费方应持有到真正读完正文。
   - `http_stream_message_end_event`：普通请求或响应的对端发送半边正常结束时发布（CONNECT 隧道接收方向结束改发 `http_stream_tunnel_end_event`）。`trailers()` 借用事件自身存储；无 Trailer 时为空。客户端收到的 Trailer 已验证并丢弃仅违反发送方 trailer 限制的字段；服务端收到解码后的普通 trailer 字段（nghttp3 拒绝 trailer 中的伪首部，RFC 9114 §4.3），交 `http_request_trailers::append_received()` 吸收。
   - `http_stream_tunnel_end_event`（经 `tunnel_end()` 取得）：对端以 `FIN` 正常结束 CONNECT / Extended CONNECT 隧道的接收方向。
   - `http_stream_closed_event`：**仅当 QUIC 异常退役该流（任一半边携带应用错误码）时发布一次**，从不对正常 FIN+FIN 关闭或已报告 `http_stream_request_unprocessed_event` 的流发布；可通过 `try_http3_error()` 解包已定义错误码（未知码见 `error_code()`），`source()` 报告 `local` 或 `peer`。此后该流 ID 不得再用于任何提交。
-  - `http_stream_request_unprocessed_event`（客户端）：对 GOAWAY 标识及以上仍开启的请求流（在 `http3_goaway_event` 之后按流号升序），以及在最终响应头之前被 `H3_REQUEST_REJECTED` 重置或停止发送的流发布（RFC 9114 §4.1.1、§5.2），请求可在其他连接重试。编解码器随后只为该流仍开启的方向排队本地 `H3_REQUEST_CANCELLED` 传输动作，此后不再有任何事件（包括 `http_stream_closed_event`）提及该流。
+  - `http_stream_request_unprocessed_event`（客户端）：只为尚未收到任何响应头（含 `1xx`）的流发布。GOAWAY 排除的流在 `http3_goaway_event` 之后按流号升序报告；也报告以 `H3_REQUEST_REJECTED` 拒绝的流（RFC 9114 §4.1.1、§5.2）。编解码器只为该流仍开启的方向排队本地 `H3_REQUEST_CANCELLED` 传输动作；之后不再发布该流的消息或关闭事件。
 - `http3_transport_action` / `http3_transport_action_origin` / `http3_transport_action_event`：
 
   | 枚举值 | 含义 |
@@ -9290,7 +9642,7 @@ public:
   `stream_id()`、`action()`、`error()`（携带的 `http3_error_code`）、`origin()` 为只读访问器。畸形消息（RFC 9114 §4.1.2）由编解码器以本地 STOP_SENDING 与 RESET_STREAM（`H3_MESSAGE_ERROR`）回应，此后没有消息事件提及该流。
 - `http3_deferred_consume_event`：`read_stream()` 返回后 nghttp3 自行消费的流字节——被阻塞字段节解码后释放的分帧与 QPACK 输入，以及编解码器丢弃的 DATA（nghttp3 deferred_consume 语义）。无人持有，QUIC 拥有者应像 `credit_bytes_` 一样立即归还，不转为凭证。`http3_quic_connection` 自行处理该事件，从不发布它。
 - `http3_goaway_event`：对端发送 GOAWAY（[RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2)）。客户端收到时 `id()` 是服务端不会处理的首个请求流 ID；服务端收到时是客户端不再接受的首个推送 ID。仅对应角色的最大标识用 `std::nullopt` 表示排空预告（服务端发送 2^62−4，客户端发送 2^62−1）；即使是预告，标识本身仍在截断范围内。
-- `http3_datagram_event`：本编解码器已解码请求头的请求流上的 HTTP/3 Datagram（RFC 9297 §2.1）。`bytes()` / `text()` 为 Quarter Stream ID 之后的载荷，借用事件，`const&&` 删除；`take_bytes() &&` / `take_text() &&` 分别移出 `std::vector<std::byte>` 或 `std::string`。仅可移动构造，不可赋值。
+- `http3_datagram_event`：本编解码器已解码请求头的请求流上的 HTTP/3 Datagram（RFC 9297 §2.1）。`bytes()` / `text()` 为 Quarter Stream ID 之后的载荷（`const&&` 删除）：**`own_data_events_ == false`（默认）时借用传入 `read_datagram(payload)` 的外部输入缓冲**，调用方必须保持 `payload` 底层存储存活且不变，直到 `next_event()` 取出的该事件视图被消费或经 `take_*()` 提取；开启 `own_data_events_ == true`（`http3_quic_connection` 内部固定开启）时拥有字节副本。`take_bytes() &&` / `take_text() &&` 分别提取为 `std::vector<std::byte>` 或 `std::string`（跨表示或从借用视图复制时非 `noexcept`，分配失败抛 `std::bad_alloc`；成功后原事件载荷置为空视图）。仅可移动构造，不可赋值。
 - `origin_advertisement()`：对端 ORIGIN 帧（RFC 9412），类型 `http_origin_advertisement` 见 [`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)。
 
 #### 12.1.3 设置、输出、观察与选项类型
@@ -9382,7 +9734,7 @@ struct http3_client_options final {
 
 帧与字段观察类型（`http3_frame_metadata`、`http3_field_section_kind`、`http3_field_observation_phase`、`http3_field_metadata`、`http3_frame_observer`、`http3_field_observer`）定义于独立叶子头 [`"ruvia/http3_observation.h"`](#api-http3-observation-h)（本头仍包含之），详细契约见 [12.4](#api-http3-observation-h)。
 
-- `http3_received_data_credit_sink`：接收归还的 DATA 额度——应用已消费 `stream_id` 载荷中的 `bytes` 字节，QUIC 拥有者可据此扩展流与连接接收窗口（RFC 9000 §4.1）。在额度对象析构时同步调用，不得抛出或重入编解码器。
+- `http3_received_data_credit_sink`：接收归还的 DATA 额度——应用已消费 `stream_id` 载荷中的 `bytes` 字节，QUIC 拥有者可据此扩展流与连接接收窗口（RFC 9000 §4.1）。**回调三要素**：由连接内部的非原子引用计数额度账本持有，且在 `http3_connection` 析构时自动解绑（`received_data_credit_context_` 只需活过 `http3_connection`，比连接长寿的 `http_received_data_credit` 析构时安全丢弃归还而不再触发回调）；在连接存活期间，每当一个仍有效的 `http_received_data_credit` 析构时，在连接所属工作线程同步调用一次；`noexcept` 不得抛异常，也不得在回调内重入或销毁编解码器。
 
 `http3_server_options` 与 `http3_client_options`（按角色分拆，服务端专属字段 `enable_connect_protocol_` 与 `origins_` 在编译期仅出现在 `http3_server_options`）：
 
@@ -9526,10 +9878,10 @@ public:
 | 成员 | 说明 |
 | --- | --- |
 | `peek_output(max_bytes, output)` | 借用某一条 HTTP/3 流至多 `max_bytes` 字节，不推进 nghttp3。缓冲在 `commit_output()` 之前保持有效，QUIC 须保持底层字节存活直到 `acknowledge_output()`；正文块与动态 ORIGIN 帧在确认前地址稳定。无输出返回 `would_block`。 |
-| `commit_output(stream_id, bytes)` | 报告 QUIC 实际接受的前缀字节数（必须恰为接受的前缀）。 |
-| `acknowledge_output(stream_id, bytes)` | 报告对端已确认的字节数，释放对应借用存储与 `max_stream_output_bytes_` 预算。 |
+| `commit_output(stream_id, bytes)` | 报告 QUIC 从最近一次成功 `peek_output()` 实际接受的前缀；纯 FIN 被接受时报告 `0`。流号或字节数不匹配返回 `invalid_state`，不推进偏移。 |
+| `acknowledge_output(stream_id, bytes)` | 报告对端已确认的字节数，释放对应借用存储与 `max_stream_output_bytes_` 预算。确认超出已提交的字节返回 `invalid_state`，不推进偏移。 |
 | `block_stream(id)` / `unblock_stream(id)` | QUIC 流信用耗尽时暂停该流本地发送半边的调度，获得信用后恢复；两者都不改变信用、不提交字节、不恢复应用正文源。连接错误后返回 `closed`。 |
-| `shutdown_stream_read(id, peer_error)` | 报告本地接收半边终止。带对端错误码时发布 `peer` 来源的 RESET_STREAM 通知；客户端在最终响应头之前收到 `H3_REQUEST_REJECTED` 时改为发布 `http_stream_request_unprocessed_event`。`std::nullopt` 应用本地终止且不发布通知。关键接收流（控制/QPACK 流）终止可返回 `protocol_error`，码见 `connection_error()`。 |
+| `shutdown_stream_read(id, peer_error)` | 报告本地接收半边终止。带对端错误码时发布 `peer` 来源的 RESET_STREAM 通知；客户端尚未收到任何响应头（含 `1xx`）时，`H3_REQUEST_REJECTED` 改为发布 `http_stream_request_unprocessed_event`。`std::nullopt` 应用本地终止且不发布通知。终止关键流（控制/QPACK 流）返回 `protocol_error`，码见 `connection_error()`。 |
 | `shutdown_stream_write(id, peer_error)` | 报告本地发送半边终止，带码时发布 `peer` 来源的 STOP_SENDING 通知；其余规则同上。两个 `shutdown_stream_*` 都不发送 QUIC 帧，也不关闭相反半边；最终退役仍须调用 `close_stream()`。连接错误后返回 `closed`。 |
 | `set_max_client_streams_bidi(max_streams)` | 仅服务端：QUIC 授予的客户端双向流累计绝对上限（不是增量或并发流数），由传输层单调递增提供；客户端调用无效果。 |
 | `close_stream(id, receive_error, send_error)` | QUIC 流最终退役，附带终止两个半边的 RESET_STREAM/STOP_SENDING 应用错误码（如有）。仅当任一半边携带应用错误码（异常中止）时发布 `http_stream_closed_event`；正常 FIN+FIN 关闭不发布。 |
@@ -9542,9 +9894,10 @@ public:
 | --- | --- |
 | `submit_request_head(stream_id, request)` | 在 QUIC 已分配的客户端双向流上打开请求。`request.kind()` 选择形态（RFC 9114 §4.3.1、§4.4，RFC 9220）：普通请求需要 `scheme_` 与 `target_`（`authority_` 可缺省）；CONNECT 只需 `authority_`；extended CONNECT 需要 `protocol_`、`scheme_`、`authority_`、`target_`；`content_` 与 `expectation_` 只属于普通请求。整个头在发布任何内容前按本地与已知对端字段节上限整体校验；伪首部与 Content-Length 等分帧字段由核心生成，凭据字段始终 never-index；公开 API 不提供原始字段节提交。流保持开启时安装拉取源，`submit_data()` 与结束调用恢复它，不保留调用方视图。返回：非客户端、非客户端双向流或重复提交为 `invalid_state`；无法以 HTTP/3 表示为 `invalid_message`；extended CONNECT 在对端 SETTINGS（或 0-RTT 记忆值）到达前为 `peer_settings_pending`，对端未启用时为 `peer_capability_unavailable`。 |
 | `submit_websocket_request_head(stream_id, negotiation, scheme, authority, target, headers, source)` | RFC 9220 `:protocol websocket` 的 extended CONNECT：先写入协商产生的 `Sec-WebSocket-*` 请求字段，再追加应用首部 `headers`；与 `http2_connection::submit_websocket_request_head()` 同名、共用同一字段合成。返回值规则同 `submit_request_head()`。最终响应头用 `validate_extended_connect_websocket_client_response()`（见 [`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)）校验。 |
-| `finish_request(stream_id, trailers)` | 客户端结束请求内容；`trailers` 非空时发送 trailer 字段节，字段必须是发送方可放入请求 trailer 的合法字段（RFC 9110 §6.5.1）且在字段节上限内。内容未开启时抛 `std::logic_error`。 |
+| `finish_request(stream_id, trailers)` | 客户端结束请求内容；`trailers` 为单次同步消费参数容器 [`argument_list<http_header_view>`](#api-borrowed-text-h)（接受 `{...}` 与临时容器），非空时发送 trailer 字段节，字段必须是发送方可放入请求 trailer 的合法字段（RFC 9110 §6.5.1）且在字段节上限内。内容未开启时抛 `std::logic_error`。 |
 
 客户端发起排空或收到对端 GOAWAY 后，新请求头提交返回 `closed`；已有请求仍按 GOAWAY 的截止流 ID 处理（RFC 9114 §5.2）。
+若最终响应在客户端仍等待 `100 Continue` 时到达，未发送的上传作废，继续提交 DATA 或结束请求内容返回 `closed`。
 
 正文提交（两种角色）：
 
@@ -9552,7 +9905,7 @@ public:
 | --- | --- |
 | `submit_data(stream_id, bytes, end_stream = http_stream_end::keep_open)` | 接管放得进该流输出预算的前缀（右值 `std::string&&`、`std::vector<std::byte>&&`、`outbound_bytes&&` 重载可零复制接管完整缓冲区，其他 `byte_view` 视图按前缀复制）；空输入在 `keep_open` 下视为完成且无效果，`end_stream` 在输入全部消费后结束发送半边。若头部声明了内容长度，超出部分（或不足时终结）返回 `invalid_message` 且不消费任何字节。流内容未开启（无头、头已结束流、内容已结束）时抛 `std::logic_error`。 |
 | `unacknowledged_data_bytes(stream_id)` | 已被 `submit_data()` 接受、尚未经 `acknowledge_output()` 确认的 DATA 载荷字节；无论 QUIC 是否已发送，均计入 `max_stream_output_bytes_`。 |
-| `output_flushed(stream_id)` | 当前排队的 HEADERS/DATA/trailer 是否已全部交给 QUIC；不表示对端已确认，也不禁止继续提交正文。已移除的流返回 `true`。 |
+| `output_flushed(stream_id)` | 当前排队的 HEADERS、DATA、trailer 和 FIN 是否已全部交给 QUIC；不表示对端已确认，也不禁止继续提交正文。已移除的流返回 `true`。 |
 | `available_output_bytes(stream_id)` | 剩余 DATA 容量，是该值的唯一权威；不可用或已结束的流返回 0。 |
 | `finish_stream(stream_id)` | 结束任一角色的内容（包括隧道）；内容未开启时抛 `std::logic_error`。 |
 
@@ -9579,7 +9932,7 @@ public:
 | `peer_settings()` | 对端 SETTINGS 到达前为 `std::nullopt`。 |
 | `header_block_in_progress()` | 是否有接收字段节已开始 QPACK 解码（`begin`）而尚未完成或被放弃；实现为活动接收字段节计数非零。 |
 | `received_stream_progress()` | 单调递增的入站应用流进展计数（完成接收一个合法字段节或交付非空流载荷时递增），供驱动判定连接是否有真实应用进展。 |
-| `submit_origin_advertisement(origins)` | 仅服务端：在已绑定的控制流上排队一个 RFC 9412 ORIGIN 帧。 |
+| `submit_origin_advertisement(origins)` | 仅服务端：在已绑定的控制流上排队一个 RFC 9412 ORIGIN 帧（`origins` 为单次调用内同步消费的 `argument_list<std::string_view>`）。 |
 | `submit_priority_update(stream_id, fields)` | 仅客户端：为开启中的客户端双向请求流在控制流上排队 RFC 9218 PRIORITY_UPDATE 帧；`http_priority_fields` 见 [`"ruvia/http_priority.h"`](#api-http-priority-h)。服务端的响应优先级通过响应 `Priority` 字段表达。 |
 | `stream_priority(stream_id)` | 仅服务端：开启中请求流当前的 RFC 9218 优先级（综合请求 `Priority` 字段与 PRIORITY_UPDATE）。 |
 
@@ -9655,56 +10008,393 @@ if (collector.complete()) {
 
 一条 QUIC v1/v2 + HTTP/3 连接状态机：通过 PIMPL 隐藏 `ngtcp2` 实现细节（公开头不包含 `<ngtcp2/ngtcp2.h>`，仅前置声明不透明 `ngtcp2_conn` 与 `ngtcp2_callbacks`），内部的 [`http3_connection`](#api-http3-connection-h) 负责 QPACK 与 HTTP 流分帧；调用方拥有 UDP socket 与 TLS。仅 `RUVIA_ENABLE_HTTP3`。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http3_connection.h"`](#api-http3-connection-h)、[`"ruvia/ip_address.h"`](#api-ip-address-h)。源码：[`ruvia-http/include/ruvia/http3_quic_connection.h`](../ruvia-http/include/ruvia/http3_quic_connection.h)
 
-#### 12.2.1 常量、CID、路径、数据报与回调
+#### 12.2.1 常量、CID、路径、数据报结果与回调
+
+```cpp
+extern "C" {
+struct ngtcp2_conn;
+struct ngtcp2_callbacks;
+}
+
+namespace ruvia {
+
+class http_codec_memory;
+
+inline constexpr std::uint32_t quic_version_v1 = 0x00000001U;
+inline constexpr std::uint32_t quic_version_v2 = 0x6b3343cfU;
+inline constexpr std::size_t quic_max_cid_bytes = 20;
+inline constexpr std::size_t quic_min_initial_dcid_bytes = 8;
+inline constexpr std::size_t quic_stateless_reset_token_bytes = 16;
+inline constexpr std::size_t quic_min_stateless_reset_random_bytes = 5;
+
+using quic_timestamp = std::uint64_t;
+using http3_quic_stateless_reset_token = std::array<std::byte, quic_stateless_reset_token_bytes>;
+
+class quic_cid final {
+public:
+    static constexpr std::size_t max_bytes = quic_max_cid_bytes;
+
+    constexpr quic_cid() noexcept = default;
+    explicit constexpr quic_cid(byte_view bytes);
+    [[nodiscard]] static constexpr std::optional<quic_cid> try_from_value(byte_view bytes) noexcept;
+
+    [[nodiscard]] constexpr byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND;
+    byte_view bytes() const&& = delete;
+    [[nodiscard]] constexpr const std::byte* data() const& noexcept RUVIA_LIFETIMEBOUND;
+    const std::byte* data() const&& = delete;
+    [[nodiscard]] constexpr std::size_t size() const noexcept;
+    [[nodiscard]] constexpr bool empty() const noexcept;
+
+    [[nodiscard]] friend constexpr bool operator==(const quic_cid& left, const quic_cid& right) noexcept;
+};
+
+struct http3_quic_path final {
+    ip_endpoint local_{};
+    ip_endpoint remote_{};
+    std::uintptr_t user_data_{0};
+
+    [[nodiscard]] friend constexpr bool operator==(const http3_quic_path&, const http3_quic_path&) noexcept = default;
+};
+
+enum class http3_quic_status : std::uint8_t {
+    accepted,
+    would_block,
+    closed,
+    invalid_state,
+    transport_error,
+    application_error,
+};
+
+struct http3_quic_datagram_result final {
+    http3_quic_status status_{http3_quic_status::accepted};
+    std::size_t written_bytes_{0};
+    http3_quic_path path_{};
+    std::uint32_t ecn_{0};
+    std::optional<std::uint64_t> transport_error_code_{};
+    std::optional<http3_error_code> application_error_code_{};
+};
+
+struct http3_quic_result final {
+    http3_quic_status status_{http3_quic_status::accepted};
+    std::optional<std::uint64_t> transport_error_code_{};
+    std::optional<http3_error_code> application_error_code_{};
+};
+
+using http3_quic_configure_crypto_callbacks = void (*)(ngtcp2_callbacks& callbacks) noexcept;
+
+struct http3_quic_owner_callbacks final {
+    bool (*get_new_connection_id_)(quic_cid& cid, http3_quic_stateless_reset_token& token, std::size_t cid_size, void* context) noexcept {nullptr};
+    bool (*remove_connection_id_)(const quic_cid& cid, void* context) noexcept {nullptr};
+    bool (*handshake_completed_)(void* context) noexcept {nullptr};
+    bool (*handshake_confirmed_)(void* context) noexcept {nullptr};
+    bool (*recv_stateless_reset_)(const http3_quic_stateless_reset_token& token, void* context) noexcept {nullptr};
+    bool (*tls_early_data_rejected_)(void* context) noexcept {nullptr};
+};
+
+}  // namespace ruvia
+```
 
 | 声明 | 契约 |
 | --- | --- |
-| `quic_version_v1 = 0x00000001U`、`quic_version_v2 = 0x6b3343cfU` | QUIC v1 / v2 版本号 |
+| `quic_version_v1 = 0x00000001U`、`quic_version_v2 = 0x6b3343cfU` | QUIC v1（RFC 9000）与 QUIC v2（RFC 9369）版本号 |
 | `quic_max_cid_bytes = 20`、`quic_min_initial_dcid_bytes = 8`、`quic_stateless_reset_token_bytes = 16`、`quic_min_stateless_reset_random_bytes = 5` | RFC 9000 连接 ID 与无状态重置尺寸常量 |
-| `using quic_timestamp = std::uint64_t;`、`using http3_quic_stateless_reset_token = std::array<std::byte, 16>;` | 单调纳秒时间戳与 16 字节无状态重置令牌 |
-| `class quic_cid final` | 0..20 字节值语义 Connection ID：`explicit quic_cid(byte_view)`（越界抛 `std::invalid_argument`）、`quic_cid::try_from_value(byte_view) noexcept`、`bytes() const&` / `data() const&`（均 `const&& = delete`）、`size()`、`empty()`、`operator==` |
-| `struct http3_quic_path final { ip_endpoint local_{}; ip_endpoint remote_{}; std::uintptr_t user_data_{0}; };` | 纯值语义 QUIC 路径（支持 `==`） |
-| `enum class http3_quic_status : std::uint8_t` | `accepted`、`would_block`、`closed`、`invalid_state`、`transport_error`、`application_error` |
-| `struct http3_quic_datagram_result final` | `next_datagram()` 的纯值返回结果：`status_`（默认 `accepted`）、`written_bytes_`（写入调用方缓冲区的字节数）、`path_`（`http3_quic_path`）、`ecn_`（`std::uint32_t`）、`transport_error_code_` 与 `application_error_code_` |
-| `struct http3_quic_result final` | `status_`、`transport_error_code_`、`application_error_code_` |
-| `using http3_quic_configure_crypto_callbacks = void (*)(ngtcp2_callbacks& callbacks) noexcept;` | 由 TLS/I/O 层在私有 `ngtcp2_callbacks` 上安装 QUIC-TLS 密码学回调（如 `ngtcp2_crypto_ossl`），之后本连接覆盖全部流、确认、流控与生命周期槽位 |
-| `struct http3_quic_owner_callbacks final` | 纯值拥有者生命周期回调（返回 `false` 使连接以回调错误失败）：`get_new_connection_id_(quic_cid&, http3_quic_stateless_reset_token&, std::size_t, void*)`、`remove_connection_id_(const quic_cid&, void*)`、`handshake_completed_(void*)`、`handshake_confirmed_(void*)`、`recv_stateless_reset_(const http3_quic_stateless_reset_token&, void*)`、`tls_early_data_rejected_(void*)` |
+| `quic_timestamp`、`http3_quic_stateless_reset_token` | 单调纳秒时间戳（`std::uint64_t`）与 16 字节无状态重置令牌 |
+| `class quic_cid final` | 0..20 字节值语义 Connection ID（RFC 9000 §17.2）：默认构造为空 CID（`size() == 0`）；`explicit quic_cid(byte_view)` 超出 `max_bytes`（20）抛 `std::invalid_argument`；`try_from_value(byte_view)` 超长返回 `std::nullopt`；`bytes() const&` 与 `data() const&` 借用内联数组（`RUVIA_LIFETIMEBOUND`，均 `const&& = delete`）；支持 `==` |
+| `struct http3_quic_path final` | 一条 QUIC 路径（RFC 9000 §9）的纯值端点聚合（`local_`、`remote_`、`user_data_`），支持 `==` |
+| `http3_quic_status` | `accepted`（已执行）、`would_block`（无待发包、流控/CID 阻塞或待发数据报队列满）、`closed`（连接已进入 RFC 9000 §10.2 closing/draining 期或空闲/握手超时关闭，不再处理新包，仅在 `close_period()` 内响应迟到包）、`invalid_state`（角色、状态或参数不符）、`transport_error`（QUIC 传输错误，见 `transport_error()`）、`application_error`（HTTP/3 应用错误，见 `application_error()`） |
+| `http3_quic_datagram_result` / `http3_quic_result` | `next_datagram()` 与接收/超时/迁移的纯值返回：`written_bytes_` 为写入调用方缓冲区的 UDP 载荷长度，`path_` 与 `ecn_` 为目标路径和 ECN 标记，`transport_error_code_` 与 `application_error_code_` 携带触发关闭的错误码 |
+| `http3_quic_configure_crypto_callbacks` | 构造期同步调用一次：由 TLS/I/O 层在私有 `ngtcp2_callbacks` 表上安装 QUIC-TLS 密码学与路径挑战回调（如 `ngtcp2_crypto_ossl`），随后本连接覆盖全部流、确认、流控与生命周期槽位 |
+| `http3_quic_owner_callbacks` | **回调三要素**：连接按值留存函数指针表并借用 `callback_context_` 至连接销毁；在 `client()`/`server()` 构造、`receive_datagram()`、`next_datagram()` 或 `expire_timers()` 内同步调用（`get_new_connection_id_` 为必选，且必须返回 `true` 并写入 `cid.size() == cid_size` 的 CID；其余可选，`nullptr` 忽略）；全部 `noexcept`，返回 `false` 使连接以回调失败终止，回调内不得重入、移动或销毁连接 |
 
-#### 12.2.2 角色分拆选项、`http3_quic_connection` 与无状态包工具
+#### 12.2.2 角色分拆选项
 
-- **`http3_quic_server_options` 与 `http3_quic_client_options`**（分别内嵌 `http3_quic_server_http_options http3_` 与 `http3_quic_client_http_options http3_`）：
-  - 共有字段：`configure_crypto_callbacks_`、`owner_callbacks_`、`quic_cid` 形态的 `source_connection_id_` / `destination_connection_id_`、`http3_quic_path initial_path_`、`version_`（默认 `quic_version_v1`）、`initial_timestamp_`、`std::optional<std::chrono::nanoseconds>` 形态的 `handshake_timeout_` / `idle_timeout_`（均默认 `30s`，`std::nullopt` 显式关闭对应超时，任何 `<= 0` 时长构造抛 `std::invalid_argument`，彻底杜绝 `0ns` 在 RFC 9000 §18.2 下静默关闭空闲超时）、流控与流数上限（`initial_max_data_`、`initial_max_stream_data_`、`initial_max_streams_bidi_`、`initial_max_streams_uni_`、`active_connection_id_limit_`）、`max_udp_payload_size_`、`max_pending_datagram_bytes_`、`callback_context_`、内嵌 `http3_` 协议选项，以及统一原生内存预算 `http_codec_memory* memory_{nullptr}`（[`http_codec_memory`](#api-http-codec-memory-h) 仅前置声明，须活过连接）与 `std::size_t max_native_memory_bytes_{SIZE_MAX}`。
-  - `http3_quic_server_options` 专有字段：`original_destination_connection_id_`、`retry_source_connection_id_`、`borrowed_bytes retry_token_`、`stateless_reset_token_`、`disable_active_migration_`；其 `http3_` 额外含服务端专属 `enable_connect_protocol_` 与 `origins_`。
-  - 内嵌 `http3_` 仅暴露由调用方配置的 HTTP/3 协议与观测项（不再重复暴露由 `http3_quic_connection` 统一接管的 `own_data_events_`、`received_data_credit_sink_`、`memory_` 与 `max_native_memory_bytes_`）。
-- **QUIC 参数与原生内存边界**：每个方向的初始流数量至多为 \(2^{60}\)，初始流控字节数和活动 CID 上限须能用 62 位 QUIC 整数表示，活动 CID 上限至少为 2；UDP 负载上限为 1200–65527 字节。客户端首个 Initial 的目的 CID 至少为 8 字节。`max_native_memory_bytes_ == 0`、`handshake_timeout_ <= 0`、`idle_timeout_ <= 0`、无效参数或缺少当前角色所需的 QUIC 回调时，构造抛 `std::invalid_argument`；内部 `ngtcp2` 与 `nghttp3` 共用同一个受 `max_native_memory_bytes_` 约束并透传至 `memory_` 的原生内存账本。`receive_datagram()` 的 ECN 只接受 0–3，其他值返回 `invalid_state`，不消费数据报。
-- **`class http3_quic_connection final`**：`client(const http3_quic_client_options& options)` / `server(const http3_quic_server_options& options)` 工厂构造，仅可移动（`noexcept`）；提供 `role()`、`native()`（左值借用 `ngtcp2_conn*` 供 QUIC-TLS 适配器绑定）、`callback_context()`、`set_tls_session(void*)`、`handshake_completed()`、`after_retry()`、`stateless_reset_received()`、`start_http3()` / `http3_started()` / `open_request_stream()`、0-RTT `start_early_http3(byte_view, http3_peer_settings)` / `reject_early_data()` / `early_data_rejected()` / `encode_early_transport_parameters(mutable_byte_view)`、路径与 I/O `current_path() -> http3_quic_path` / `migrate(path, timestamp)` / `submit_datagram(stream_id, byte_view)` / `max_datagram_payload_size(stream_id)` / `receive_datagram(path, ecn, byte_view, timestamp)` / `next_datagram(std::span<std::byte> buffer, quic_timestamp timestamp) -> http3_quic_datagram_result`（向调用方预分配缓冲写出至多 `min(buffer.size(), max_udp_payload_size_)` 字节，空缓冲返回 `invalid_state`） / `expire_timers(timestamp)` / `expiry()`、终止 `reset_stream` / `reset_send_stream` / `stop_receiving` / `close` / `closed()` / `close_period() -> std::chrono::nanoseconds`、以及 `next_event()`、`http3()`、`application_error()`、`transport_error()`、`live_native_memory_bytes()`（返回 `ngtcp2` 与内部 `nghttp3` 合计活跃原生负载字节数）。
-- **请求流额度**：QUIC 的 `initial_max_streams_bidi_` 可以为零，独立于 `http3_.max_concurrent_streams_`；服务端从实际传输授权初始化累计额度，后续按 QUIC 通知递增。客户端进入排空后，`open_request_stream()` 返回 `std::nullopt`，不消耗新流号。
-- **无状态包解复用与响应原语**：
-  - `enum class quic_packet_version_status : std::uint8_t { ok, version_negotiation, invalid };`
-  - `decode_quic_packet_version_cid(byte_view packet RUVIA_LIFETIMEBOUND, std::size_t short_dcid_size) noexcept -> quic_packet_version_cid`（`status_` 为 `quic_packet_version_status`，`dcid_` / `scid_` 借用 `packet`；编译期拒绝临时拥有型 `std::byte` 连续容器与 `std::initializer_list<std::byte>`）。短首部的目的 CID 长度最多为 20；未知版本的长首部按版本无关格式保留最长 255 字节的 CID，以便响应版本协商。
-  - `decode_quic_initial_packet(byte_view packet RUVIA_LIFETIMEBOUND) noexcept -> std::optional<quic_initial_packet_header>`（校验服务端接入所需的客户端 Initial 包，产出 `version_`、`quic_cid dcid_` / `scid_` 与借用 `token_`；同样编译期拒绝临时拥有型 `std::byte` 连续容器与 `std::initializer_list<std::byte>`）。
-  - `write_quic_version_negotiation_packet(mutable_byte_view output, std::uint8_t unused_random, byte_view dcid, byte_view scid, argument_list<std::uint32_t> supported_versions) noexcept -> std::size_t`。
-    CID 长度不能超过 255，版本列表不得为空；参数无效或空间不足时返回 0，不写输出。
-  - `write_http3_quic_stateless_reset(const http3_quic_stateless_reset_token& token, byte_view random_bytes, mutable_byte_view output, std::size_t max_packet_bytes) noexcept -> std::size_t`。
+```cpp
+namespace ruvia {
+
+struct http3_quic_server_http_options final {
+    std::uint64_t max_field_section_size_{64 * 1024};
+    std::size_t max_concurrent_streams_{100};
+    std::uint64_t qpack_max_dtable_capacity_{4096};
+    std::uint64_t qpack_blocked_streams_{16};
+    std::size_t max_stream_output_bytes_{256 * 1024};
+    bool enable_connect_protocol_{false};
+    bool enable_h3_datagram_{false};
+    borrowed_span<std::string_view> origins_{};
+    http3_frame_observer frame_observer_{nullptr};
+    http3_field_observer field_observer_{nullptr};
+    void* observer_context_{nullptr};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
+};
+
+struct http3_quic_client_http_options final {
+    std::uint64_t max_field_section_size_{64 * 1024};
+    std::size_t max_concurrent_streams_{100};
+    std::uint64_t qpack_max_dtable_capacity_{4096};
+    std::uint64_t qpack_blocked_streams_{16};
+    std::size_t max_stream_output_bytes_{256 * 1024};
+    bool enable_h3_datagram_{false};
+    http3_frame_observer frame_observer_{nullptr};
+    http3_field_observer field_observer_{nullptr};
+    void* observer_context_{nullptr};
+    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
+};
+
+struct http3_quic_server_options final {
+    http3_quic_configure_crypto_callbacks configure_crypto_callbacks_{nullptr};
+    http3_quic_owner_callbacks owner_callbacks_{};
+    quic_cid source_connection_id_{};
+    quic_cid destination_connection_id_{};
+    quic_cid original_destination_connection_id_{};
+    std::optional<quic_cid> retry_source_connection_id_{};
+    borrowed_bytes retry_token_{};
+    std::optional<http3_quic_stateless_reset_token> stateless_reset_token_{};
+    bool disable_active_migration_{false};
+    http3_quic_path initial_path_{};
+    std::uint32_t version_{quic_version_v1};
+    quic_timestamp initial_timestamp_{0};
+    std::optional<std::chrono::nanoseconds> handshake_timeout_{std::chrono::seconds{30}};
+    std::optional<std::chrono::nanoseconds> idle_timeout_{std::chrono::seconds{30}};
+    std::uint64_t initial_max_data_{16 * 1024 * 1024};
+    std::uint64_t initial_max_stream_data_{1024 * 1024};
+    std::uint64_t initial_max_streams_bidi_{100};
+    std::uint64_t initial_max_streams_uni_{16};
+    std::uint64_t active_connection_id_limit_{4};
+    std::size_t max_udp_payload_size_{1350};
+    std::size_t max_pending_datagram_bytes_{64 * 1024};
+    void* callback_context_{nullptr};
+    http3_quic_server_http_options http3_{};
+    http_codec_memory* memory_{nullptr};
+    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+};
+
+struct http3_quic_client_options final {
+    http3_quic_configure_crypto_callbacks configure_crypto_callbacks_{nullptr};
+    http3_quic_owner_callbacks owner_callbacks_{};
+    quic_cid source_connection_id_{};
+    quic_cid destination_connection_id_{};
+    http3_quic_path initial_path_{};
+    std::uint32_t version_{quic_version_v1};
+    quic_timestamp initial_timestamp_{0};
+    std::optional<std::chrono::nanoseconds> handshake_timeout_{std::chrono::seconds{30}};
+    std::optional<std::chrono::nanoseconds> idle_timeout_{std::chrono::seconds{30}};
+    std::uint64_t initial_max_data_{16 * 1024 * 1024};
+    std::uint64_t initial_max_stream_data_{1024 * 1024};
+    std::uint64_t initial_max_streams_bidi_{100};
+    std::uint64_t initial_max_streams_uni_{16};
+    std::uint64_t active_connection_id_limit_{4};
+    std::size_t max_udp_payload_size_{1350};
+    std::size_t max_pending_datagram_bytes_{64 * 1024};
+    void* callback_context_{nullptr};
+    http3_quic_client_http_options http3_{};
+    http_codec_memory* memory_{nullptr};
+    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+};
+
+}  // namespace ruvia
+```
+
+内嵌 `http3_`（`http3_quic_server_http_options` / `http3_quic_client_http_options`）仅暴露由调用方配置的 HTTP/3 协议与观测项（各字段默认值与校验同 [12.1.3](#api-http3-connection-h)）；`own_data_events_`（内部固定 `true`）、`received_data_credit_sink_`、`memory_` 与 `max_native_memory_bytes_` 由 `http3_quic_connection` 统一接管。
+
+| 字段 | 归属 | 默认值 | 含义与构造校验（违规抛 `std::invalid_argument`） |
+| --- | --- | --- | --- |
+| `configure_crypto_callbacks_` / `owner_callbacks_` | 共有 | `nullptr` / `{}` | 构造后须满足当前角色必需的全部 `ngtcp2` 密码学、随机数、路径挑战与 `get_new_connection_id` 回调非空 |
+| `source_connection_id_` | 共有 | 空 CID | 本端初始 SCID；**不得为空** |
+| `destination_connection_id_` | 共有 | 空 CID | 对端初始 DCID；客户端必须至少 `quic_min_initial_dcid_bytes`（8 字节，RFC 9000 §7.2） |
+| `original_destination_connection_id_` | `server` | 空 CID | 客户端首个 Initial 包的 DCID（经 Retry 时从令牌解出，RFC 9000 §7.3）；**服务端不得为空** |
+| `retry_source_connection_id_` / `retry_token_` | `server` | `std::nullopt` / 空 | Retry 包发出的 SCID 与客户端第二个 Initial 回显的已验证 Retry 令牌（解除放大限制，借用仅限构造期）；**两者必须同时存在或同时为空**，且存在时 `retry_source_connection_id_` 不得为空 CID |
+| `stateless_reset_token_` | `server` | `std::nullopt` | `source_connection_id_` 对应的无状态重置令牌传输参数（RFC 9000 §10.3） |
+| `disable_active_migration_` | `server` | `false` | 禁止客户端主动连接迁移（RFC 9000 §9） |
+| `initial_path_` / `version_` / `initial_timestamp_` | 共有 | `{}` / `quic_version_v1` / `0` | 初始四元组路径、QUIC 版本与初始单调纳秒时间戳 |
+| `handshake_timeout_` / `idle_timeout_` | 共有 | `30s` / `30s` | 握手完成时限与通告的 `max_idle_timeout`；`std::nullopt` 显式关闭对应超时，**任何 `<= 0` 时长抛 `std::invalid_argument`**（防 `0ns` 在 RFC 9000 §18.2 下静默关闭空闲超时） |
+| `initial_max_data_` / `initial_max_stream_data_` | 共有 | `16 MiB` / `1 MiB` | 连接级与流级（双向本地/远端及单向流）初始接收窗口，须 `<= 2^62 - 1` |
+| `initial_max_streams_bidi_` / `initial_max_streams_uni_` | 共有 | `100` / `16` | 初始双向流与单向流额度（可为 `0`，独立于 `http3_.max_concurrent_streams_`），须 `<= 2^60` |
+| `active_connection_id_limit_` | 共有 | `4` | 活动 CID 上限，须在 `2..(2^62 - 1)` |
+| `max_udp_payload_size_` | 共有 | `1350` | 最大发送 UDP 载荷（并在 `http3_.enable_h3_datagram_` 开启时作为 `max_datagram_frame_size` 通告），须在 `1200..65527` |
+| `max_pending_datagram_bytes_` | 共有 | `64 KiB` | `submit_datagram()` 待发队列字节上限；为 `0` 时抛 `std::invalid_argument` |
+| `callback_context_` | 共有 | `nullptr` | 传给 `owner_callbacks_` 并由 `callback_context()` 返回的借用指针（须活过连接） |
+| `http3_` | 共有 | `{}` | 角色对应的内嵌 HTTP/3 选项 |
+| `memory_` / `max_native_memory_bytes_` | 共有 | `nullptr` / `SIZE_MAX` | 统一约束内部 `ngtcp2` + `nghttp3` 共享账本的 [`http_codec_memory`](#api-http-codec-memory-h)（须活过连接）与单连接原生工作内存上限（为 `0` 时抛 `std::invalid_argument`） |
+
+#### 12.2.3 `class http3_quic_connection`
+
+```cpp
+namespace ruvia {
+
+class http3_quic_connection final {
+public:
+    [[nodiscard]] static http3_quic_connection client(const http3_quic_client_options& options);
+    [[nodiscard]] static http3_quic_connection server(const http3_quic_server_options& options);
+
+    ~http3_quic_connection();
+    http3_quic_connection(const http3_quic_connection&) = delete;
+    http3_quic_connection& operator=(const http3_quic_connection&) = delete;
+    http3_quic_connection(http3_quic_connection&&) noexcept;
+    http3_quic_connection& operator=(http3_quic_connection&&) noexcept;
+
+    [[nodiscard]] http_connection_role role() const noexcept;
+    [[nodiscard]] ngtcp2_conn* native() & noexcept RUVIA_LIFETIMEBOUND;
+    ngtcp2_conn* native() && = delete;
+    [[nodiscard]] const ngtcp2_conn* native() const& noexcept RUVIA_LIFETIMEBOUND;
+    const ngtcp2_conn* native() const&& = delete;
+    [[nodiscard]] void* callback_context() const noexcept;
+    void set_tls_session(void* tls_session) noexcept;
+    [[nodiscard]] bool handshake_completed() const noexcept;
+    [[nodiscard]] bool after_retry() const noexcept;
+    [[nodiscard]] bool stateless_reset_received() const noexcept;
+
+    [[nodiscard]] http3_quic_status start_http3();
+    [[nodiscard]] bool http3_started() const noexcept;
+    [[nodiscard]] std::optional<http_stream_id> open_request_stream();
+
+    [[nodiscard]] http3_quic_status start_early_http3(byte_view transport_parameters, http3_peer_settings settings);
+    [[nodiscard]] http3_quic_status reject_early_data();
+    [[nodiscard]] bool early_data_rejected() const noexcept;
+    [[nodiscard]] std::optional<std::size_t> encode_early_transport_parameters(mutable_byte_view output) const noexcept;
+
+    [[nodiscard]] http3_quic_path current_path() const noexcept;
+    [[nodiscard]] http3_quic_result migrate(const http3_quic_path& path, quic_timestamp timestamp);
+
+    [[nodiscard]] http3_quic_status submit_datagram(http_stream_id stream_id, byte_view payload);
+    [[nodiscard]] std::size_t max_datagram_payload_size(http_stream_id stream_id) const noexcept;
+    [[nodiscard]] http3_quic_result receive_datagram(const http3_quic_path& path, std::uint32_t ecn, byte_view bytes, quic_timestamp timestamp);
+    [[nodiscard]] http3_quic_datagram_result next_datagram(std::span<std::byte> buffer, quic_timestamp timestamp);
+    [[nodiscard]] http3_quic_result expire_timers(quic_timestamp timestamp);
+    [[nodiscard]] quic_timestamp expiry() const noexcept;
+
+    void reset_stream(http_stream_id stream_id, http3_error_code error) noexcept;
+    void reset_send_stream(http_stream_id stream_id, http3_error_code error) noexcept;
+    void stop_receiving(http_stream_id stream_id, http3_error_code error) noexcept;
+    void close(http3_error_code error) noexcept;
+    [[nodiscard]] bool closed() const noexcept;
+    [[nodiscard]] std::chrono::nanoseconds close_period() const noexcept;
+
+    [[nodiscard]] std::optional<http3_event> next_event() &;
+    std::optional<http3_event> next_event() && = delete;
+    [[nodiscard]] http3_connection& http3() & noexcept RUVIA_LIFETIMEBOUND;
+    http3_connection& http3() && = delete;
+    [[nodiscard]] const http3_connection& http3() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http3_connection& http3() const&& = delete;
+    [[nodiscard]] std::optional<http3_error_code> application_error() const noexcept;
+    [[nodiscard]] std::optional<std::uint64_t> transport_error() const noexcept;
+    [[nodiscard]] std::size_t live_native_memory_bytes() const noexcept;
+};
+
+}  // namespace ruvia
+```
+
+单生命周期连接状态机（无 `reset()`，仅可移动，移后对象仅可析构或重赋值；单线程使用）。入站 DATA 与 HTTP Datagram 事件始终拥有载荷副本，但每次 `receive_datagram()` 前仍须先经 `next_event()` 取空上一包产出的事件。
+
+| 成员 | 契约 |
+| --- | --- |
+| `client(options)` / `server(options)` | 校验选项并创建 `ngtcp2` + 内嵌 `http3_connection`；选项越界抛 `std::invalid_argument`，内存超预算抛 `std::bad_alloc` |
+| `role()` / `callback_context()` | 返回连接角色与构造时传入的 `callback_context_` |
+| `native()` / `set_tls_session(tls_session)` | 左值借用底层 `ngtcp2_conn*`（供 `ngtcp2_crypto_conn_ref::get_conn` 绑定，右值删除）及设置底层 TLS 会话句柄 |
+| `handshake_completed()` / `after_retry()` / `stateless_reset_received()` | 查询 QUIC 握手是否完成、客户端是否经历过 Retry、是否已收到对端无状态重置 |
+| `start_http3()` / `http3_started()` | 打开本端 3 条 HTTP/3 单向控制/QPACK 流并绑定至内嵌 `http3()`（幂等）；单向流额度不足时返回 `would_block` |
+| `open_request_stream()` | 仅客户端（`http3_started()` 且未排空、未关闭、有双向流额度时）：分配新的客户端双向流 ID，否则返回 `std::nullopt`（排空中不消耗流号） |
+| `start_early_http3(transport_parameters, settings)` | 仅客户端握手完成前：载入记忆的 0-RTT 传输参数与 `http3_peer_settings` 并启动早期 HTTP/3；参数为空、解码失败或状态不符返回 `invalid_state` |
+| `reject_early_data()` / `early_data_rejected()` | 客户端处理 TLS 0-RTT 被拒并丢弃早期 HTTP/3 状态，或查询 0-RTT 是否已被拒 |
+| `encode_early_transport_parameters(output)` | 编码用于 0-RTT 会话恢复的传输参数（客户端须已收到对端参数），缓冲不足或不可用时返回 `std::nullopt` |
+| `current_path()` / `migrate(path, timestamp)` | 读取当前活动路径；`migrate` 仅客户端在开放态发起主动路径迁移（无可用 CID 时返回 `would_block`，服务端或非法路径返回 `invalid_state`） |
+| `max_datagram_payload_size(stream_id)` / `submit_datagram(stream_id, payload)` | 查询指定流单条 HTTP/3 Datagram 可发送的最大载荷（未协商或流不可用返回 `0`），以及复制排队一条带 Quarter Stream ID 前缀的数据报（超长或未启用返回 `invalid_state`，超出 64 条或 `max_pending_datagram_bytes_` 返回 `would_block`） |
+| `receive_datagram(path, ecn, bytes, timestamp)` | 喂入一个入站 UDP 数据报；`ecn` 只接受 `0..3` 且要求待消费 HTTP/3 事件已取空，否则返回 `invalid_state` 且不消费 |
+| `next_datagram(buffer, timestamp)` | 向 `buffer` 写出至多 `min(buffer.size(), max_udp_payload_size_)` 字节的下一个出站 UDP 数据报（空缓冲返回 `invalid_state`，无包可发返回 `would_block`，公平轮转数据报与流帧，并在 `close_pending` 时写出 `CONNECTION_CLOSE`） |
+| `expire_timers(timestamp)` / `expiry()` | 处理到达 `timestamp` 的重传/空闲/握手定时器（超时进入 draining 返回 `closed`），及查询下一次定时器截止时间戳 |
+| `reset_stream` / `reset_send_stream` / `stop_receiving` | 以 `http3_error_code` 双向中止流、仅重置发送半边（`RESET_STREAM`）或仅停止接收半边（`STOP_SENDING`），并同步更新内嵌 `http3()` |
+| `close(error)` / `closed()` / `close_period()` | 以应用层 `http3_error_code` 排队 `CONNECTION_CLOSE`；查询是否已离开开放态；查询关闭/排空保持时长（`3 * PTO`） |
+| `next_event()` | 取出下一个 [`http3_event`](#api-http3-connection-h)（内部自动吸收 `http3_deferred_consume_event` 归还接收窗口，并在返回前自动执行 `local` 来源的 `http3_transport_action_event`）；右值删除 |
+| `http3()` | 左值借用内嵌 [`http3_connection`](#api-http3-connection-h) 以提交请求/响应头、DATA、优先级与排空（右值删除；切勿绕过本类直接调用其 `bind_control_streams`、`read_stream`、`peek_output` 等传输驱动接口） |
+| `application_error()` / `transport_error()` / `live_native_memory_bytes()` | 查询应用层 HTTP/3 错误码、QUIC 传输错误码，以及 `ngtcp2` + `nghttp3` 合计活跃原生负载字节数 |
+
+#### 12.2.4 无状态包解复用与响应原语
+
+```cpp
+namespace ruvia {
+
+enum class quic_packet_version_status : std::uint8_t {
+    ok,
+    version_negotiation,
+    invalid,
+};
+
+struct quic_packet_version_cid final {
+    quic_packet_version_status status_{quic_packet_version_status::invalid};
+    std::uint32_t version_{0};
+    byte_view dcid_{};
+    byte_view scid_{};
+};
+
+struct quic_initial_packet_header final {
+    std::uint32_t version_{0};
+    quic_cid dcid_{};
+    quic_cid scid_{};
+    byte_view token_{};
+};
+
+[[nodiscard]] quic_packet_version_cid decode_quic_packet_version_cid(byte_view packet RUVIA_LIFETIMEBOUND, std::size_t short_dcid_size) noexcept;
+template </* 临时拥有型 std::byte 连续容器 */ typename packet_type>
+quic_packet_version_cid decode_quic_packet_version_cid(packet_type&&, std::size_t) = delete;
+quic_packet_version_cid decode_quic_packet_version_cid(std::initializer_list<std::byte>, std::size_t) = delete;
+
+[[nodiscard]] std::optional<quic_initial_packet_header> decode_quic_initial_packet(byte_view packet RUVIA_LIFETIMEBOUND) noexcept;
+template </* 临时拥有型 std::byte 连续容器 */ typename packet_type>
+std::optional<quic_initial_packet_header> decode_quic_initial_packet(packet_type&&) = delete;
+std::optional<quic_initial_packet_header> decode_quic_initial_packet(std::initializer_list<std::byte>) = delete;
+
+[[nodiscard]] std::size_t write_quic_version_negotiation_packet(mutable_byte_view output, std::uint8_t unused_random, byte_view dcid, byte_view scid, argument_list<std::uint32_t> supported_versions) noexcept;
+
+[[nodiscard]] std::size_t write_http3_quic_stateless_reset(const http3_quic_stateless_reset_token& token, byte_view random_bytes, mutable_byte_view output, std::size_t max_packet_bytes) noexcept;
+
+}  // namespace ruvia
+```
+
+- `decode_quic_packet_version_cid(packet, short_dcid_size)`：解码入站 UDP 数据报的版本与 CID 供路由分流和版本协商（RFC 9000 §17.2、§17.3）。`dcid_` 与 `scid_` 借用 `packet`（编译期拒绝临时拥有型 `std::byte` 容器与 `std::initializer_list<std::byte>`）。短首部要求 `short_dcid_size <= 20`；已知版本的长首部限制 CID 不超过 20 字节，未知版本（`version_negotiation`）或 Version Negotiation 包（`version_ == 0`）按版本无关格式保留最长 255 字节的 CID。
+- `decode_quic_initial_packet(packet)`：校验并解码可接纳新服务端连接的客户端 Initial 包（RFC 9000 §7.2、§14.1），产出 `version_`、值类型 `dcid_` / `scid_` 及借用 `packet` 的 `token_`（同上拒绝临时容器与 `initializer_list`）；不合法或长度不足返回 `std::nullopt`。
+- `write_quic_version_negotiation_packet(output, unused_random, dcid, scid, supported_versions)`：写出版本协商包（RFC 9000 §17.2.1，`supported_versions` 为单次同步消费的 `argument_list<std::uint32_t>`）；任一 CID 超过 255 字节、`supported_versions` 为空或 `output` 空间不足时返回 `0` 且不写入。
+- `write_http3_quic_stateless_reset(token, random_bytes, output, max_packet_bytes)`：向 `output` 写出至多 `min(output.size(), max_packet_bytes)` 字节的无状态重置包（RFC 9000 §10.3；传入 `触发数据报长度 - 1` 可确保严格小于触发包以防循环，§10.3.3）。要求 `random_bytes.size() >= quic_min_stateless_reset_random_bytes`（5）且可用上限至少 `1 + 5 + 16 = 22` 字节，不满足时返回 `0` 且不写入。
 
 ### 12.3 `"ruvia/quic_varint.h"`
 <a id="api-quic-varint-h"></a>
 
 RFC 9000 §16 62 位变长整数编解码，供 QUIC 包分帧、HTTP/3 流分帧（RFC 9114 §7）与 Capsule / HTTP Datagram（RFC 9297）共用。无条件安装；公开 include [`"ruvia/byte_view.h"`](#api-byte-view-h)。源码：[`ruvia-http/include/ruvia/quic_varint.h`](../ruvia-http/include/ruvia/quic_varint.h)
 
+```cpp
+namespace ruvia {
+
+inline constexpr std::uint64_t quic_varint_max = (std::uint64_t{1} << 62) - 1;
+
+struct quic_varint final {
+    std::uint64_t value_{0};
+    std::size_t encoded_bytes_{0};
+
+    friend constexpr bool operator==(const quic_varint&, const quic_varint&) noexcept = default;
+};
+
+enum class quic_varint_error : std::uint8_t {
+    value_out_of_range,
+    output_too_small,
+};
+
+[[nodiscard]] constexpr std::size_t quic_varint_size(std::uint64_t value) noexcept;
+[[nodiscard]] constexpr std::optional<quic_varint> decode_quic_varint(byte_view input) noexcept;
+[[nodiscard]] constexpr tl::expected<std::size_t, quic_varint_error> encode_quic_varint(mutable_byte_view output, std::uint64_t value) noexcept;
+
+}  // namespace ruvia
+```
+
 | 声明 | 契约 |
 | --- | --- |
-| `inline constexpr std::uint64_t quic_varint_max = (std::uint64_t{1} << 62) - 1;` | 最大可编码值 $2^{62}-1$ |
-| `struct quic_varint final { std::uint64_t value_{0}; std::size_t encoded_bytes_{0}; };` | 解码结果与所占线上字节数（支持 `==`） |
-| `enum class quic_varint_error : std::uint8_t { value_out_of_range, output_too_small };` | 编码错误枚举 |
-| `[[nodiscard]] constexpr std::size_t quic_varint_size(std::uint64_t value) noexcept;` | 返回 1、2、4 或 8 字节编码长度 |
-| `[[nodiscard]] constexpr std::optional<quic_varint> decode_quic_varint(byte_view input) noexcept;` | 输入不足首字节宣告长度时返回 `std::nullopt` |
-| `[[nodiscard]] constexpr tl::expected<std::size_t, quic_varint_error> encode_quic_varint(mutable_byte_view output, std::uint64_t value) noexcept;` | 编码到 `output` 开头并返回写入字节数；越界或缓冲过小时不写入 |
+| `quic_varint_max` | 最大可编码值 $2^{62}-1$ |
+| `quic_varint` | 解码出的数值 `value_` 与所占线上字节数 `encoded_bytes_`（1、2、4 或 8，支持 `==`） |
+| `quic_varint_error` | 编码错误枚举：`value_out_of_range`（`value > quic_varint_max`）、`output_too_small`（`output` 长度不足） |
+| `quic_varint_size(value)` | 前置条件 `value <= quic_varint_max`：返回编码所需线上字节数（`< 2^6` 为 1、`< 2^14` 为 2、`< 2^30` 为 4、其余返回 8；不抛错也不报错，越界拦截由 `encode_quic_varint` 负责） |
+| `decode_quic_varint(input)` | 输入为空或不足首字节高 2 位宣告的长度时返回 `std::nullopt` |
+| `encode_quic_varint(output, value)` | 将 `value` 编码写入 `output` 开头并返回写入字节数；`value > quic_varint_max` 或 `output` 过小时返回对应 `quic_varint_error` 且不写入 |
 
 ### 12.4 `"ruvia/http3_observation.h"`
 <a id="api-http3-observation-h"></a>
 
-HTTP/3 帧类型与 QPACK 字段解码观察的独立叶子头，仅 `RUVIA_ENABLE_HTTP3`；[`"ruvia/http3_connection.h"`](#api-http3-connection-h) 仍包含本头，仅需观测记录类型（如 `server_observation.h`）的调用方可单独包含本头而不引入完整 HTTP/3 连接状态机。源码：[`ruvia-http/include/ruvia/http3_observation.h`](../ruvia-http/include/ruvia/http3_observation.h)
+HTTP/3 帧类型与 QPACK 字段解码观察的独立叶子头，仅 `RUVIA_ENABLE_HTTP3`；[`"ruvia/http3_connection.h"`](#api-http3-connection-h) 仍包含本头，仅需观测记录类型（如 `server_observation.h`）的调用方可单独包含本头而不引入完整 HTTP/3 连接状态机。公开 include [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)。源码：[`ruvia-http/include/ruvia/http3_observation.h`](../ruvia-http/include/ruvia/http3_observation.h)
 
 ```cpp
 enum class http3_frame_type : std::uint64_t {
@@ -9757,7 +10447,7 @@ using http3_field_observer = void (*)(void*, const http3_field_metadata&) noexce
 
 服务端 WebSocket 打开握手：校验 HTTP/1.1 Upgrade 请求、协商子协议与 `permessage-deflate`，并生成拥有型 101 响应计划；同时定义 HTTP/1.1 与 Extended CONNECT 共用的服务端握手选项、错误枚举与 Extended CONNECT 协商结果。无条件安装；公开 include [`"ruvia/websocket_connection.h"`](#api-websocket-connection-h)、[`"ruvia/http1_server_request.h"`](#api-http1-server-request-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/websocket_handshake.h`](../ruvia-http/include/ruvia/websocket_handshake.h)
 
-#### 13.1.1 常量与 `class websocket_subprotocol_set`
+#### 13.1.1 常量、Accept 派生、`permessage-deflate` 参数与 `class websocket_subprotocol_set`
 
 ```cpp
 namespace ruvia {
@@ -9786,6 +10476,9 @@ public:
 };
 }
 ```
+
+- `websocket_accept_key` / `encode_websocket_accept(output, key)` / `compute_websocket_accept(key)`：按 RFC 6455 §4.2.2 计算 `base64(SHA-1(key + GUID))`（固定 28 个 ASCII 字符），分别原地写入 `std::span<char, 28>` 或返回 `std::string`。
+- `permessage_deflate_params` / `parse_permessage_deflate_params(element)`：解析单条 `Sec-WebSocket-Extensions` 扩展元素（提议与响应共用语法，RFC 7692 §7.1）：名称须为 `permessage-deflate`，每个参数已定义、至多出现一次且窗口位在 `8..15`；因 `client_max_window_bits` 在客户端提议中可无值而在响应中须带值，以 `client_max_window_bits_present_` 与 `client_max_window_bits_` 区分“出现无值”与“携带数值”（角色策略由外部握手校验执行）。其他扩展名或语法畸形返回 `std::nullopt`。
 
 `websocket_subprotocol_set` 是无分配、已校验的 RFC 6455 子协议集合，内联保存最多 `max_websocket_subprotocols`（64）个不同协议的 `std::string_view`。集合只借用：每个元素借用传入 `borrowed_text` 指向的存储（`borrowed_text` 拒绝右值拥有型字符串，见 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)），集合存活期间该存储必须保持有效且不变。默认构造为空集合，可复制。
 
@@ -9910,6 +10603,7 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | `subprotocol()` | 选中的子协议（未选中为空），借用计划；右值重载删除 |
+| `take_subprotocol() &&` | 移出内部选中的子协议 `std::string` 并将其置空（`noexcept`）。**顺序约束**：`for_each_response_part()` 直接读取内部 `subprotocol_` 生成 `Sec-WebSocket-Protocol` 响应行，调用方**必须先执行完 `for_each_response_part(visitor)` 并写出 101 响应头，再调用 `std::move(plan).take_subprotocol()`**；若先移出子协议，后续响应输出将遗漏 `Sec-WebSocket-Protocol` 首部 |
 | `compression()` | 编码进本响应的确切 `permessage-deflate` 协商，用于配置随后的 `websocket_connection`，不要另行重算 |
 | `for_each_response_part(visitor)` | 依次以 `std::string_view` 调用 `visitor`，产出完整响应头：固定前缀 `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: `、accept 值、CRLF；有子协议时 `Sec-WebSocket-Protocol: ` 行；启用压缩时 `Sec-WebSocket-Extensions: ` 行（`permessage-deflate` 及 `server_no_context_takeover`、`client_no_context_takeover`、`server_max_window_bits=N`、`client_max_window_bits=N` 参数）；各附加字段 `name: value` 行；终止空行。各视图借用计划自身或静态存储，适合 scatter-gather 写入；计划须存活且不被移动，直到写入完成。右值重载删除 |
 
@@ -10034,8 +10728,8 @@ HTTP/1.1 Upgrade 交换期间，调用方拥有 base64 编码的 16 字节随机
 
 | 函数 | 语义 |
 | --- | --- |
-| `validate_websocket_client_handshake_headers(headers)` | 拒绝握手或请求写入器自行生成的应用首部（`Host`、分帧字段、`Expect`、`Upgrade` / `Connection` 及任何 `Sec-WebSocket-*`），以及请求写入器会拒绝的任何首部；失败抛 `std::invalid_argument`。与 HTTP 版本无关，可在确定交换版本前调用 |
-| `prepare_http1_websocket_client_request(...)` | 在 `head_buffer` 中写出 `GET target HTTP/1.1` Upgrade 请求头：`Host` 由 `origin` 生成，附加 `Upgrade: websocket`、`Connection: Upgrade`、`Sec-WebSocket-Key: <encoded_key>`、协商字段与 `headers`。返回 [`http1_client_request_prepare_result`](#api-http1-client-request-h)（缓冲不足等按该结果报告）；`headers` 含保留或非法首部时抛 `std::invalid_argument`。`source` 含义同 [`http_request_field_source`](#api-http1-client-request-h) |
+| `validate_websocket_client_handshake_headers(headers)` | `headers` 采用单次调用同步消费的 [`argument_list<http_header_view>`](#api-borrowed-text-h)（接受 `{...}` 初始化列表与临时连续容器）：拒绝握手或请求写入器自行生成的应用首部（`Host`、分帧字段、`Expect`、`Upgrade` / `Connection` 及任何 `Sec-WebSocket-*`），以及请求写入器会拒绝的任何首部；失败抛 `std::invalid_argument`。与 HTTP 版本无关，可在确定交换版本前调用 |
+| `prepare_http1_websocket_client_request(..., headers, head_buffer, source, target_policy)` | 在 `head_buffer` 中写出 `GET target HTTP/1.1` Upgrade 请求头：`Host` 由 `origin` 生成，附加 `Upgrade: websocket`、`Connection: Upgrade`、`Sec-WebSocket-Key: <encoded_key>`、协商字段与应用首部 `headers`（此处 `headers` 为可留存借用型 [`borrowed_http_headers`](#api-http-header-h)，编译期拒绝 `{...}` 初始化列表与临时拥有型容器，区别于上面的 `validate_websocket_client_handshake_headers`）。返回 [`http1_client_request_prepare_result`](#api-http1-client-request-h)（缓冲不足等按该结果报告）；`headers` 含保留或非法首部，或 `target_policy`（默认 `strict_rfc3986`，见 [`http_request_target_policy`](#api-http-protocol-h)）为非法枚举值或拒绝 `target` 时抛 `std::invalid_argument`。`source` 含义同 [`http_request_field_source`](#api-http1-client-request-h) |
 | `validate_http1_websocket_client_response(key, negotiation, response)` | 先按密钥校验 101 响应（状态、`Upgrade`、`Connection`、`Sec-WebSocket-Accept`），再按协商校验服务端选择。结果视图借用 `response`；右值响应头重载删除 |
 | `validate_extended_connect_websocket_client_response(negotiation, head, end_stream)` | Extended CONNECT（HTTP/2、HTTP/3）：校验 2xx 最终响应、`end_stream == http_stream_end::keep_open`（若 `end_stream == http_stream_end::end_stream` 则返回 `stream_closed`）、无连接专用字段，再校验选择。结果视图借用 `head`；右值响应头重载删除 |
 
@@ -10046,58 +10740,16 @@ Extended CONNECT 请求头由连接成员 `submit_websocket_request_head` 发起
 
 已升级连接上的 Sans-I/O RFC 6455 帧状态机 `websocket_connection` 及其会话值类型：`permessage-deflate`（RFC 7692）协商与 zlib 参数、事件、输出计划、终止原因与接收存储预算（帧层共享常量、关闭码、opcode 与掩码类型定义于下层叶子头 [`"ruvia/websocket_frame.h"`](#api-websocket-frame-h)，本头公开包含之）。它供服务端与客户端驱动共用，自身不做 I/O。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h)、[`"ruvia/http_io_buffer.h"`](#api-http-io-buffer-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)（`protocol_byte_limit`、`default_max_websocket_message_bytes`）、[`"ruvia/websocket_frame.h"`](#api-websocket-frame-h)。源码：[`ruvia-http/include/ruvia/websocket_connection.h`](../ruvia-http/include/ruvia/websocket_connection.h)
 
-#### 13.3.1 常量、关闭码与 opcode
+#### 13.3.1 空闲读阈值与帧层共享词汇
 
 ```cpp
 namespace ruvia {
-inline constexpr std::size_t websocket_retained_buffer_bytes = std::size_t{16} * 1024;
 inline constexpr std::size_t websocket_idle_read_bytes = 512;
-
-class websocket_close_code final : public checked_integer<websocket_close_code, std::uint16_t, /* 未指定策略类型 */> {
-public:
-    using checked_integer::checked_integer;
-};
-
-namespace websocket_close_status {
-inline constexpr auto normal_closure = websocket_close_code(1000);
-inline constexpr auto going_away = websocket_close_code(1001);
-inline constexpr auto internal_error = websocket_close_code(1011);
-}
-
-enum class websocket_opcode : std::uint8_t {
-    text = 0x1,
-    binary = 0x2,
-    close = 0x8,
-    ping = 0x9,
-    pong = 0xA
-};
 }
 ```
 
-- `websocket_retained_buffer_bytes`（16 KiB）：每个连接缓冲（传输输入、待发输出、压缩出站负载、解压入站消息）在释放后保留的容量；更大的增长在用完后归还。
 - `websocket_idle_read_bytes`（512）：服务端连接最近帧都较小时，等待下一帧的传输读取大小，用于限制空闲连接持有的读存储；更大的帧按需扩展缓冲。
-
-`websocket_close_code` 是 RFC 6455 §7.4 与 IANA WebSocket Close Code 注册表中受支持的关闭状态码，基于 [`checked_integer`](#api-checked-integer-h)：大小与 `std::uint16_t` 相同且可平凡复制；不允许隐式整数转换，`explicit` 构造在原始整数宽度上校验，非法值抛 `std::invalid_argument`（消息 `invalid WebSocket Close status code`），`try_from_value(input)` 以 `std::nullopt` 报告非法，`value()` 取出整数；比较、哈希等其余操作由 `checked_integer` 提供。合法集合为 `1000..1003`、`1007..1014`、`3000..4999`；本地哨兵码 `1005` / `1006` 以及其他保留码不能上网。不要先转换成 `std::uint16_t`：`66536`、`-64536` 不会截断成 `1000`，而是被拒绝。角色限制由连接执行：`1010`（客户端报告服务端未协商所需扩展）只允许客户端发送，服务端 `submit_close` 返回 `invalid_code`。
-
-`namespace websocket_close_status` 常量：
-
-| 常量 | 值 | 含义 |
-| --- | --- | --- |
-| `normal_closure` | 1000 | 正常关闭 |
-| `going_away` | 1001 | 端点离开（如服务端停机） |
-| `internal_error` | 1011 | 端点遇到意外条件 |
-
-其他受支持值用受检构造得到，如 `websocket_close_code(4000)`。
-
-| `websocket_opcode` | 值 | 含义 |
-| --- | --- | --- |
-| `text` | `0x1` | 文本消息（UTF-8） |
-| `binary` | `0x2` | 二进制消息 |
-| `close` | `0x8` | Close 控制帧 |
-| `ping` | `0x9` | Ping 控制帧 |
-| `pong` | `0xA` | Pong 控制帧 |
-
-续帧 opcode `0x0` 不作为枚举值公开，由连接在分片时自动生成。
+- 帧层与会话层共用的保留缓冲阈值 `websocket_retained_buffer_bytes`（16 KiB）、受检关闭状态码 `websocket_close_code`、`namespace websocket_close_status`（`normal_closure = 1000`、`going_away = 1001`、`internal_error = 1011`）、`enum class websocket_opcode`（`text`、`binary`、`close`、`ping`、`pong`）以及 `websocket_mask_key` / `websocket_mask_key_generator` 均定义于本头公开包含的下层叶子头 [`"ruvia/websocket_frame.h"`](#api-websocket-frame-h)（完整声明与契约见 [13.6.1](#api-websocket-frame-h)）。角色限制由本连接执行：`1010`（客户端报告服务端未协商所需扩展）只允许客户端发送，服务端 `submit_close` 返回 `invalid_code`；续帧 opcode `0x0` 由连接在分片时自动生成。
 
 #### 13.3.2 `permessage-deflate` 与 zlib 选项
 
@@ -10196,8 +10848,8 @@ public:
 
 `websocket_deflate_codecs` 是 RFC 7692 无 context takeover 方向的共享编解码器集合：这些方向每条消息从空字典开始，因此一个拥有者（例如一个 worker）可用一套编解码器服务任意多个连接。不可复制、不可移动，地址对借用者稳定；非线程安全。每次调用处理一整条消息，返回前重置所用编解码器；因异常遗留的编解码器在下次使用时丢弃重建，任何消息（含失败消息）都不影响其他消息。raw deflater 按（压缩等级, 窗口位）组合首次使用时创建；一个 15 位窗口的 raw inflater 服务所有接收窗口。
 
-- `deflate_message(payload, out, options)`：将压缩后的消息负载追加到 `out`，不含最终 flush 的尾部 `00 00 FF FF`（RFC 7692 §7.2.1）。`options` 为命名聚合 `websocket_deflate_message_options{.compression_level_ = 6, .window_bits_ = 15}`（消除重叠值域双 `int` 传反风险）：等级须 `0..9`、窗口须 `8..15`，否则抛 `std::invalid_argument`；返回 `false` 表示编解码器失败；分配异常以原类型传播。
-- `inflate_message(payload, out, message_limit)`：将解压结果追加到 `out`，本次追加总量受 `message_limit` 约束（RFC 7692 §7.2.2）。
+- `deflate_message(payload, out, options)`：将压缩后的消息负载追加到 `out`，不含最终 flush 的尾部 `00 00 FF FF`（RFC 7692 §7.2.1）。`payload` 允许借用 `out` 自身（内部在写入前先复制到独立缓冲）。`options` 为命名聚合 `websocket_deflate_message_options{.compression_level_ = 6, .window_bits_ = 15}`（消除重叠值域双 `int` 传反风险）：等级须 `0..9`、窗口须 `8..15`，否则抛 `std::invalid_argument`；返回 `false` 表示编解码器失败（中途失败时 `out` 可能已追加部分字节）；分配异常以原类型传播。
+- `inflate_message(payload, out, message_limit)`：将解压结果追加到 `out`，本次追加总量受 `message_limit` 约束（RFC 7692 §7.2.2）；`payload` 允许借用 `out` 自身，中途返回 `error` 或 `too_large` 时 `out` 可能已追加失败前写出的前缀字节。
 
 | `websocket_inflate_status` | 含义 |
 | --- | --- |
@@ -10315,7 +10967,7 @@ public:
 
 访问器返回的指针借用事件对象，只允许左值调用（右值重载删除）。事件可复制、移动构造，不可赋值。负载与原因视图借用驱动的输入或消息重组存储：下一次 `next_event()`、`feed()` 或向借用输入缓冲追加数据都可能使其失效。
 
-#### 13.3.4 状态枚举与回调类型
+#### 13.3.4 状态枚举
 
 ```cpp
 namespace ruvia {
@@ -10331,9 +10983,6 @@ enum class websocket_termination : std::uint8_t {
 enum class websocket_output_consume_status : std::uint8_t { pending, drained, out_of_range };
 enum class websocket_connection_role : std::uint8_t { server, client };
 enum class websocket_feed_status : std::uint8_t { accepted, inactive, backpressured };
-
-using websocket_mask_key = std::array<std::byte, 4>;
-using websocket_mask_key_generator = bool (*)(void*, websocket_mask_key&) noexcept;
 }
 ```
 
@@ -10503,7 +11152,7 @@ public:
 | `role_` | `server` | 固定入站掩码校验与出站掩码；非法枚举值构造抛 `std::invalid_argument` |
 | `mask_key_generator_` | `nullptr` | 客户端掩码键生成器；`client` 角色为空时构造抛 `std::invalid_argument` |
 | `mask_key_context_` | `nullptr` | 传给生成器的借用上下文 |
-| `deflater_` | `{}` | 以 context takeover 协商方向的私有 deflater 参数 |
+| `deflater_` | `{}` | 以 context takeover 协商方向的私有 deflater 参数；**无论 `compression_.enabled_` 是否开启，构造时均无条件经 `validate_websocket_zlib_options(deflater_)` 校验**（越界抛 `std::invalid_argument`） |
 | `shared_deflate_` | `nullptr` | 借用的 `websocket_deflate_codecs`，用于所有无 context takeover 的压缩方向；须比连接存活更久，只在连接调用内同步使用。为空时这些方向也使用私有编解码器。私有编解码器在该方向第一条压缩消息时创建 |
 | `max_buffered_input_bytes_` | `default_max_websocket_message_bytes + 14` | `feed()` 后等待 `next_event()` 的字节独立上限（不含已返回帧占用的部分）；为 0 时构造抛 `std::invalid_argument`；超出时 `feed()` 返回 `backpressured` 且不消费 |
 | `receive_storage_` | `{}` | 接收存储预算，见上节；未设置不计费 |
@@ -10517,7 +11166,7 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| 构造函数 | 校验选项：`max_buffered_input_bytes_` 为 0、`role_` 不是合法枚举值、`compression_` 窗口位越界、`client` 角色缺少 `mask_key_generator_` 时抛 `std::invalid_argument` |
+| 构造函数 | 校验选项：`max_buffered_input_bytes_` 为 0、`role_` 不是合法枚举值、`compression_` 窗口位越界、`client` 角色缺少 `mask_key_generator_`，或 `deflater_` 未通过无条件执行的 `validate_websocket_zlib_options()`（`compression_level_` 不在 `0..9` 或 `mem_level_` 不在 `1..9`，即使未启用压缩也校验）时抛 `std::invalid_argument` |
 | `feed(input)` | 追加输入（`std::string_view` 或 `byte_view`，复制进连接输入缓冲，仅左值连接可调用）。`input` 可以借用上一事件的负载：回收已消费输入前先取必要快照。返回 [`websocket_feed_status`](#api-websocket-connection-h) |
 | `next_event()` | 解析下一事件：完整消息、Ping、Pong、Close、协议错误或传输结束；输入不足返回 `std::nullopt` 并更新 `needed_input_bytes()`。自动排队 Pong 与 Close 应答；协议违规时排队对应 Close 并返回 `protocol_error()` 事件。只能对左值调用，事件借用连接（`RUVIA_LIFETIMEBOUND`） |
 | `needed_input_bytes()` | 每次 `next_event()` 开始时清零；已知完整帧头但缺少帧内容时，返回尚缺的字节数。帧头不完整时返回 0，仍需更多输入。 |
@@ -10666,11 +11315,11 @@ public:
 | 构造函数 | 保存配置；`max_capsule_bytes_ == 0` 或越界抛 `std::invalid_argument` |
 | `state()` | [`codec_state`](#api-decode-step-h)：活动、已完成或已失败 |
 | `reset()` | 以构造时配置开始新的 Capsule 流 |
-| `feed(input, end_stream, callback, context, retention)` | 消费全部 `input`（保留 Capsule 超限时除外），对保留 Capsule 的每个片段调用回调。`end_stream == http_stream_end::end_stream` 且全部消费时：处于 Capsule 中途返回 `truncated` 失败，否则进入完成状态返回 `decode_complete`；否则返回 `decode_need_input` |
-| `feed_one(...)` | 在第一个完整的保留 Capsule 处停止，返回 `http_capsule_boundary`，未消费后缀留给调用方；FIN 只在全部输入消费后才提交，因此恰好在 FIN 处结束的 Capsule 报告边界且解码器已完成。便于拉取式适配器，无需缓冲完整 Capsule 队列 |
-| 模板 `feed` / `feed_one`（visitor） | 将 `visitor` 以左值引用包装为回调转发到上面的重载；`visitor` 只在调用期间被借用 |
+| `feed(input, end_stream, callback, context, retention)` | `end_stream` 为非法枚举值时抛 `std::invalid_argument`。消费全部 `input`（保留 Capsule 超限时除外），对保留 Capsule 的每个片段在当前调用栈同步调用 `callback`（仅单次调用期间借用 `callback` 与 `context`；允许 `callback == nullptr`，此时跳过回调但照常执行分帧与长度上限校验）。`end_stream == http_stream_end::end_stream` 且全部消费时：处于 Capsule 中途返回 `truncated` 失败，否则进入完成状态返回 `decode_complete`；否则返回 `decode_need_input` |
+| `feed_one(...)` | `end_stream` 非法枚举校验与 `callback == nullptr` 规则同 `feed()`；在第一个完整的保留 Capsule 处停止，返回 `http_capsule_boundary`，未消费后缀留给调用方；FIN 只在全部输入消费后才提交，因此恰好在 FIN 处结束的 Capsule 报告边界且解码器已完成。便于拉取式适配器，无需缓冲完整 Capsule 队列 |
+| 模板 `feed` / `feed_one`（visitor） | 将 `visitor` 以左值引用包装为同步回调转发到上面的重载；`visitor` 只在该次 `feed` / `feed_one` 调用期间被借用，不留存 |
 
-失败状态与完成状态：失败使解码器失败，完成（FIN）使其完成；此后每次调用都重复该结果，`consumed_bytes()` 为 0，不消费输入，直到 `reset()`。失败结果的 `consumed_bytes()` 为失败前已消费的字节。回调中再次调用同一解码器的 `feed` / `feed_one` 抛 `std::logic_error`；回调抛出的异常传播，解码器进入失败状态（`truncated`）。非线程安全。
+失败状态、回调重入与异常置毒：失败使解码器进入 `codec_state::failed`，完成（FIN）使其进入 `codec_state::finished`；此后每次调用都重复该结果，`consumed_bytes()` 为 0，不消费输入，直到 `reset()`。失败结果的 `consumed_bytes()` 为失败前已消费的字节。回调在当前线程同步执行：回调中再次调用同一解码器的 `feed` / `feed_one` 抛 `std::logic_error`；回调抛出的异常原样向外传播，并将解码器置入 `codec_state::failed`（错误码记为 `truncated`，必须 `reset()` 后方可复用）。非线程安全。
 
 #### 13.4.3 HTTP Datagram 会话与写计划
 
@@ -10702,9 +11351,13 @@ public:
     [[nodiscard]] tl::expected<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode mode, byte_view payload RUVIA_LIFETIMEBOUND) const noexcept;
     template </* 临时拥有型 std::byte 范围 */ typename payload_type>
     tl::expected<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode, payload_type&&) const noexcept = delete;
+    template </* std::byte */ typename element_type>
+    tl::expected<http_datagram_write_plan, http_datagram_error> prepare_datagram(http_datagram_mode, std::initializer_list<element_type>) const noexcept = delete;
     [[nodiscard]] tl::expected<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode mode, byte_view input RUVIA_LIFETIMEBOUND) const noexcept;
     template </* 临时拥有型 std::byte 范围 */ typename input_type>
     tl::expected<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode, input_type&&) const noexcept = delete;
+    template </* std::byte */ typename element_type>
+    tl::expected<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode, std::initializer_list<element_type>) const noexcept = delete;
 };
 }
 ```
@@ -10834,24 +11487,152 @@ Web 层 CONNECT-UDP 路由与隧道驱动见 [ruvia-web](ruvia-web.md)。
 
 RFC 6455 §5.2–§5.5 底层帧头编解码、共享关闭码/opcode/掩码键原语、SSE2/NEON 加速原地掩码、Close 载荷校验与 `http_io_buffer` 零拷贝增量读帧原语，供自定义轻量 WebSocket 帧转发器或网关跳过完整会话状态机直接组合使用（不依赖 `websocket_connection.h`，而由后者单向包含本头）。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_io_buffer.h"`](#api-http-io-buffer-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)。源码：[`ruvia-http/include/ruvia/websocket_frame.h`](../ruvia-http/include/ruvia/websocket_frame.h)
 
+#### 13.6.1 共享常量、受检关闭码、opcode 与掩码键
+
+```cpp
+namespace ruvia {
+
+inline constexpr std::size_t websocket_retained_buffer_bytes = std::size_t{16} * 1024;
+
+class websocket_close_code final : public checked_integer<websocket_close_code, std::uint16_t, /* 未指定策略类型 */> {
+public:
+    using checked_integer::checked_integer;
+};
+
+namespace websocket_close_status {
+inline constexpr auto normal_closure = websocket_close_code(1000);
+inline constexpr auto going_away = websocket_close_code(1001);
+inline constexpr auto internal_error = websocket_close_code(1011);
+}  // namespace websocket_close_status
+
+enum class websocket_opcode : std::uint8_t {
+    text = 0x1,
+    binary = 0x2,
+    close = 0x8,
+    ping = 0x9,
+    pong = 0xA,
+};
+
+using websocket_mask_key = std::array<std::byte, 4>;
+using websocket_mask_key_generator = bool (*)(void*, websocket_mask_key&) noexcept;
+
+}  // namespace ruvia
+```
+
+- `websocket_retained_buffer_bytes`（16 KiB）：每个 WebSocket 缓冲（传输输入、待发输出、压缩出站负载、解压入站消息）在排空后保留的容量上限；更大的突发容量在用完后归还。
+- `websocket_close_code`：RFC 6455 §7.4 与 IANA WebSocket Close Code 注册表中受支持的线上关闭状态码，继承自 [`checked_integer`](#api-checked-integer-h)（`sizeof(std::uint16_t)` 且可平凡复制，禁止隐式整数转换）。`explicit` 构造在原始整数宽度上校验合法集合 `1000..1003`、`1007..1014`、`3000..4999`（本地哨兵码 `1005` / `1006` 及其他保留码非法，宽整数如 `66536` / `-64536` 不会截断回绕），越界抛 `std::invalid_argument`（`"invalid WebSocket Close status code"`），无异常探测用 `try_from_value(input)`，`value()` 取出 `std::uint16_t`。
+- `namespace websocket_close_status`：常用预定义关闭码常量 `normal_closure`（1000，正常关闭）、`going_away`（1001，端点离开）、`internal_error`（1011，端点意外故障）。
+- `websocket_opcode`：高层消息与控制帧 opcode（`text = 0x1`、`binary = 0x2`、`close = 0x8`、`ping = 0x9`、`pong = 0xA`；含续帧 `0x0` 的原始线上分类见下节 `websocket_frame_kind`）。
+- `websocket_mask_key` / `websocket_mask_key_generator`：4 字节掩码键与客户端掩码键生成回调（回调三要素见 [13.3.4](#api-websocket-connection-h)）。
+
+#### 13.6.2 帧头编解码、掩码、Close 载荷与增量读帧
+
+```cpp
+namespace ruvia {
+
+inline constexpr std::size_t websocket_max_frame_header_bytes = 10;
+using websocket_frame_header_bytes = std::array<std::byte, websocket_max_frame_header_bytes>;
+
+enum class websocket_protocol_failure : std::uint16_t {
+    protocol_error = 1002,
+    invalid_payload_data = 1007,
+    message_too_large = 1009,
+};
+
+[[nodiscard]] constexpr std::uint16_t websocket_protocol_failure_close_code(websocket_protocol_failure failure) noexcept;
+
+enum class websocket_frame_kind : std::uint8_t {
+    continuation = 0x0,
+    text = 0x1,
+    binary = 0x2,
+    close = 0x8,
+    ping = 0x9,
+    pong = 0xA,
+};
+
+[[nodiscard]] constexpr bool is_websocket_control_frame_kind(websocket_frame_kind kind) noexcept;
+
+enum class websocket_frame_masking : std::uint8_t {
+    unmasked,
+    masked,
+};
+
+struct websocket_frame_read_options final {
+    bool permessage_deflate_{false};
+    websocket_frame_masking masking_{websocket_frame_masking::unmasked};
+};
+
+struct websocket_frame_header_options final {
+    bool final_{true};
+    bool rsv1_{false};
+    websocket_frame_masking masking_{websocket_frame_masking::unmasked};
+};
+
+class websocket_frame_start final {
+public:
+    [[nodiscard]] constexpr websocket_frame_kind kind() const noexcept;
+    [[nodiscard]] constexpr bool final() const noexcept;
+    [[nodiscard]] constexpr bool compressed() const noexcept;
+};
+
+[[nodiscard]] constexpr std::optional<websocket_frame_start> decode_websocket_frame_start(std::byte first_byte, std::byte second_byte, websocket_frame_read_options options) noexcept;
+[[nodiscard]] constexpr std::size_t encode_websocket_frame_header(mutable_byte_view output, std::uint8_t opcode_bits, std::size_t payload_size, websocket_frame_header_options options) noexcept;
+inline void mask_websocket_payload(mutable_byte_view payload, std::span<const std::byte, 4> mask_key) noexcept;
+
+enum class websocket_close_payload_encode_error : std::uint8_t {
+    invalid_reason,
+    reason_too_large,
+};
+
+class websocket_encoded_close_payload final {
+public:
+    [[nodiscard]] constexpr byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND;
+    byte_view bytes() const&& = delete;
+    [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND;
+    std::string_view text() const&& = delete;
+};
+
+[[nodiscard]] tl::expected<websocket_encoded_close_payload, websocket_close_payload_encode_error> encode_websocket_close_payload(websocket_close_code code, std::string_view reason = {}) noexcept;
+[[nodiscard]] std::optional<websocket_protocol_failure> websocket_close_payload_failure(byte_view payload_value) noexcept;
+[[nodiscard]] inline std::optional<websocket_protocol_failure> websocket_close_payload_failure(std::string_view payload_value) noexcept;
+
+class websocket_frame_view final {
+public:
+    [[nodiscard]] constexpr websocket_frame_kind kind() const noexcept;
+    [[nodiscard]] constexpr std::string_view text() const noexcept;
+    [[nodiscard]] byte_view bytes() const noexcept;
+    [[nodiscard]] constexpr bool final() const noexcept;
+    [[nodiscard]] constexpr bool compressed() const noexcept;
+};
+
+class websocket_frame_need_input final {
+public:
+    [[nodiscard]] constexpr std::size_t missing_bytes() const noexcept;
+};
+
+using websocket_frame_read_failure = decode_failure<websocket_protocol_failure>;
+using websocket_frame_read_result = decode_step<websocket_frame_need_input, websocket_frame_view, websocket_frame_read_failure>;
+
+inline void consume_websocket_read_frame(http_io_buffer& buffer, std::size_t& pending_consume) noexcept;
+[[nodiscard]] inline websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept;
+
+}  // namespace ruvia
+```
+
 | 声明 | 契约 |
 | --- | --- |
-| `websocket_retained_buffer_bytes`、`websocket_close_code`、`websocket_close_status`、`websocket_opcode`、`websocket_mask_key`、`websocket_mask_key_generator` | 帧层与会话层共用的保留缓冲阈值、受检关闭码、opcode 与 4 字节掩码键类型（契约见 [13.3.1](#api-websocket-connection-h) 与 [13.3.4](#api-websocket-connection-h)） |
-| `websocket_max_frame_header_bytes = 10`、`using websocket_frame_header_bytes = std::array<std::byte, 10>;` | 未掩码帧头最大编码尺寸 |
-| `enum class websocket_protocol_failure : std::uint16_t { protocol_error = 1002, invalid_payload_data = 1007, message_too_large = 1009 };` | 线上帧错误及对应应答 Close 码（`websocket_protocol_failure_close_code` 解包） |
-| `enum class websocket_frame_kind : std::uint8_t { continuation = 0x0, text = 0x1, binary = 0x2, close = 0x8, ping = 0x9, pong = 0xA };` | 含续帧的原始帧种类（`is_websocket_control_frame_kind` 判定控制帧） |
-| `enum class websocket_frame_masking : std::uint8_t { unmasked, masked };` | 收帧时选择预期掩码，写帧时选择 MASK 位；客户端发送的帧必须掩码，服务端发送的帧不得掩码 |
-| `websocket_frame_read_options` | `.permessage_deflate_`（默认 `false`）选择是否接收压缩帧；`.masking_`（默认 `unmasked`）独立选择预期掩码 |
-| `websocket_frame_header_options` | `.final_`（默认 `true`）、`.rsv1_`（默认 `false`）及 `.masking_`（默认 `unmasked`）分别设置 FIN、RSV1 及 MASK 位 |
-| `decode_websocket_frame_start(first_byte, second_byte, websocket_frame_read_options options) noexcept -> std::optional<websocket_frame_start>` | 校验 RSV1/RSV2/RSV3、掩码标志与 opcode 组合 |
-| `encode_websocket_frame_header(mutable_byte_view output, std::uint8_t opcode_bits, std::size_t payload_size, websocket_frame_header_options options) noexcept -> std::size_t` | 写出 2 / 4 / 10 字节帧头，空间不足返回 0；选择掩码时由调用方追加 4 字节掩码键及已掩码的载荷 |
-| `mask_websocket_payload(mutable_byte_view payload, std::span<const std::byte, 4> mask_key) noexcept` | 原地异或掩码/解掩码（x86/x64 自动启用 SSE2、ARM64 自动启用 NEON 16 字节批处理） |
-| `enum class websocket_close_payload_encode_error : std::uint8_t { invalid_reason, reason_too_large };` 与 `class websocket_encoded_close_payload final` | Close 载荷编码错误枚举与内联 125 字节定长编码结果（`bytes() const&` / `text() const&`，均 `const&& = delete`） |
-| `encode_websocket_close_payload(websocket_close_code code, std::string_view reason = {}) noexcept -> tl::expected<websocket_encoded_close_payload, websocket_close_payload_encode_error>` | 编码 2 字节大端状态码 + 可选 UTF-8 原因（上限 125 字节）；非法 UTF-8 返回 `invalid_reason`，超长返回 `reason_too_large` |
-| `websocket_close_payload_failure(byte_view \| std::string_view) noexcept -> std::optional<websocket_protocol_failure>` | 校验对端发来的 Close 载荷状态码与 UTF-8 原因 |
-| `using websocket_frame_read_failure = decode_failure<websocket_protocol_failure>;` 与 `using websocket_frame_read_result = decode_step<websocket_frame_need_input, websocket_frame_view, websocket_frame_read_failure>;` | 复用 [`decode_step`](#api-decode-step-h) / `decode_failure` 统一单步结果模型：经 `holds<T>()` / `get_if<T>()` 与 `consumed_bytes()` 分派 `websocket_frame_need_input`（带 `missing_bytes()`）、借用 `buffer` 的 `websocket_frame_view`（`kind()`、`text()`、`bytes()`、`final()`、`compressed()`）或 `websocket_frame_read_failure`（`error()` 返回 `websocket_protocol_failure`） |
-| `consume_websocket_read_frame(http_io_buffer& buffer, std::size_t& pending_consume) noexcept` | 丢弃上一帧占用的前缀字节并在缓冲变空时按 `websocket_retained_buffer_bytes` 收缩 |
-| `websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept -> websocket_frame_read_result` | 先调用 `consume_websocket_read_frame` 消费上一帧，再单遍解析并原地解掩码下一帧，产出上述 `websocket_frame_read_result`；成功时置 `pending_consume = consumed_bytes()`，帧载荷借用 `buffer` 至下次调用或 `consume_websocket_read_frame()` |
+| `websocket_max_frame_header_bytes`（10）、`websocket_frame_header_bytes` | 未掩码帧头最大编码尺寸（2 字节首部 + 至多 8 字节扩展长度，RFC 6455 §5.2） |
+| `websocket_protocol_failure`、`websocket_protocol_failure_close_code(failure)` | 线上帧违规值枚举（`protocol_error = 1002`、`invalid_payload_data = 1007`、`message_too_large = 1009`）及底层 `std::uint16_t` Close 状态码提取函数 |
+| `websocket_frame_kind`、`is_websocket_control_frame_kind(kind)` | 含 `continuation = 0x0` 的原始线上帧类型；`is_websocket_control_frame_kind` 对 `>= 0x8`（`close` / `ping` / `pong`）返回 `true` |
+| `websocket_frame_masking`、`websocket_frame_read_options`、`websocket_frame_header_options` | 掩码方向（`unmasked` / `masked`）、读帧选项（`.permessage_deflate_ = false`、`.masking_ = unmasked`）与写帧头选项（`.final_ = true`、`.rsv1_ = false`、`.masking_ = unmasked`） |
+| `websocket_frame_start`、`decode_websocket_frame_start(first, second, options)` | 校验前 2 字节的 RSV1/RSV2/RSV3、MASK 位与 opcode 组合（仅在 `options.permessage_deflate_` 开启且为非续帧数据帧 `text`/`binary` 时接纳 RSV1，RFC 7692 §6.1）；合法时返回只读 `websocket_frame_start`（无公开构造，提供 `kind()`、`final()`、`compressed()`），否则返回 `std::nullopt` |
+| `encode_websocket_frame_header(output, opcode_bits, payload_size, options)` | 写出 2 / 4 / 10 字节未含掩码键的帧头（续帧传 `opcode_bits = 0`），`output` 空间不足时返回 `0` 且不写入；若选择 `masked`，调用方随后追加 4 字节掩码键与已掩码载荷 |
+| `mask_websocket_payload(payload, mask_key)` | 从掩码偏移 0 起原地异或掩码/解掩码（任意对齐安全，x86/x64 自动启用 SSE2、ARM64 自动启用 NEON 批处理） |
+| `websocket_close_payload_encode_error`、`websocket_encoded_close_payload`、`encode_websocket_close_payload(code, reason)` | 编码 2 字节大端 `code` + 可选 UTF-8 `reason`（总长上限 125 字节）为内联定长值对象（无公开构造，`bytes() const&` / `text() const&` 均带 `RUVIA_LIFETIMEBOUND` 且 `const&& = delete`）；非法 UTF-8 返回 `invalid_reason`，超 125 字节返回 `reason_too_large` |
+| `websocket_close_payload_failure(payload)` | 校验对端发来的 Close 载荷（空载荷合法；1 字节或非法状态码返回 `protocol_error`，非 UTF-8 原因返回 `invalid_payload_data`，合法返回 `std::nullopt`） |
+| `websocket_frame_view`、`websocket_frame_need_input`、`websocket_frame_read_failure`、`websocket_frame_read_result` | 复用 [`decode_step`](#api-decode-step-h) 单步结果模型：`websocket_frame_need_input::missing_bytes()` 在帧头已完整且未超限时给出尚缺字节数（帧头自身不完整时为 `0`）；`websocket_frame_view` 暴露借用 `buffer` 的已解掩码帧（`kind()`、`text()`、`bytes()`、`final()`、`compressed()`）；`websocket_frame_read_failure` 携带 `websocket_protocol_failure` |
+| `consume_websocket_read_frame(buffer, pending_consume)` | 消费上一帧占用的 `pending_consume` 前缀字节并清零 `pending_consume`；`buffer` 排空后按 `websocket_retained_buffer_bytes`（16 KiB）收缩容量 |
+| `websocket_try_read_frame(buffer, pending_consume, message_limit, options)` | 先调用 `consume_websocket_read_frame` 释放上一帧，再单遍校验帧头、控制帧 125 字节上限、数据帧 `message_limit`、Close 载荷并原地解掩码；成功时将整帧线上字节数写入 `pending_consume`（等于 `consumed_bytes()`），返回的 `websocket_frame_view` 借用 `buffer` 直到下一次调用或 `consume_websocket_read_frame()` |
 
 ---
 
@@ -10862,10 +11643,41 @@ RFC 6455 §5.2–§5.5 底层帧头编解码、共享关闭码/opcode/掩码键�
 ### 14.1 `"ruvia/fixed_string.h"`
 <a id="api-fixed-string-h"></a>
 
-把字符串字面量提升为结构化 C++20 NTTP（`fixed_string<N>`，`N` 含结尾 NUL），用作模型字段名（`m.get<"name">()`）、ORM 列名/关系名与校验消息的统一编译期键。源码：[`ruvia-http/include/ruvia/fixed_string.h`](../ruvia-http/include/ruvia/fixed_string.h)
+把字符串字面量提升为结构化 C++20 NTTP（`fixed_string<n>`，`n > 0` 含结尾 NUL），用作模型字段名（`m.get<"name">()`）、ORM 列名/关系名与校验消息的统一编译期键。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)（`RUVIA_LIFETIMEBOUND`）。源码：[`ruvia-http/include/ruvia/fixed_string.h`](../ruvia-http/include/ruvia/fixed_string.h)
+
+```cpp
+namespace ruvia {
+
+template <std::size_t n>
+    requires(n > 0)
+struct fixed_string final {
+    char value_[n]{};
+
+    constexpr fixed_string() noexcept = default;
+    constexpr fixed_string(const char (&text)[n]) noexcept;
+
+    [[nodiscard]] constexpr std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] constexpr std::string_view view() const&& = delete;
+    [[nodiscard]] constexpr const char* data() const& noexcept RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] constexpr const char* data() const&& = delete;
+    [[nodiscard]] constexpr std::size_t size() const noexcept;
+    [[nodiscard]] constexpr bool empty() const noexcept;
+    constexpr operator std::string_view() const& noexcept RUVIA_LIFETIMEBOUND;
+    constexpr operator std::string_view() const&& = delete;
+};
+
+template <std::size_t n>
+fixed_string(const char (&)[n]) -> fixed_string<n>;
+
+template <std::size_t left_n, std::size_t right_n>
+[[nodiscard]] constexpr bool operator==(const fixed_string<left_n>& left, const fixed_string<right_n>& right) noexcept;
+
+}  // namespace ruvia
+```
 
 | 声明 | 契约 |
 | --- | --- |
-| `constexpr fixed_string(const char (&text)[n]) noexcept` | 从字面量构造（支持类模板实参推导 `fixed_string{"id"}`） |
-| `size()`、`empty()`、`operator==` | 长度为 `n - 1`；不同长度比较恒为 `false` |
-| `view() const&`、`data() const&`、`operator std::string_view() const&` | 左值借用视图（`const&& = delete` 防悬垂临时量） |
+| `requires(n > 0)` 与 `char value_[n]{};` | 编译期约束数组长度至少为 1（至少容纳结尾 `'\0'`）；`value_` 为公开成员以满足 C++20 结构化类型（structural type）可作非类型模板参数（NTTP）的要求 |
+| `fixed_string()`、`fixed_string(const char (&text)[n])` 与推导指引 | 默认构造全零填充数组；从长度 `n` 的字符数组字面量复制全部 `n` 字节，并支持 CTAD `fixed_string{"id"}` 推导为 `fixed_string<3>` |
+| `size()`、`empty()`、`operator==` | `size()` 为 `n - 1`（不含末尾 NUL），`empty()` 等价于 `n == 1`；跨长度 `operator==` 在 `left_n != right_n` 时编译期恒返回 `false`，同长度逐元素比较全部 `n` 字节 |
+| `view() const&`、`data() const&`、`operator std::string_view() const&` | 左值借用视图与零结尾指针（均标 `RUVIA_LIFETIMEBOUND`，对应 `const&& = delete` 编译期拦截临时对象悬垂视图） |
