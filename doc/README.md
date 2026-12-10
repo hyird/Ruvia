@@ -79,13 +79,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # 纯 Web 服务（零 DB / Redis 依赖）：
-find_package(ruvia REQUIRED COMPONENTS core http web)
+find_package(ruvia 2.0 CONFIG REQUIRED COMPONENTS core http web)
 
 add_executable(my_web_service src/main.cpp)
 target_link_libraries(my_web_service PRIVATE ruvia::web)
 
 # 启用数据库 / ORM / Redis 时额外请求 db 组件并链接 ruvia::db：
-# find_package(ruvia REQUIRED COMPONENTS core http web db)
+# find_package(ruvia 2.0 CONFIG REQUIRED COMPONENTS core http web db)
 # target_link_libraries(my_data_service PRIVATE ruvia::db)
 ```
 
@@ -100,18 +100,20 @@ set_property(TARGET my_web_service PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
 该属性设置在可执行文件或实际链接 Core 的动态库上，不设置在中间静态库上。进程内实际链接 Core 的目标须选择一致的分配器；该属性无法移除其他库已引入的全局分配器。CMake 不会根据编译或链接选项自动选择后端，Sanitizer 的编译和链接选项仍由下游设置。默认使用 mimalloc；构建 Ruvia 源码（包括 `add_subdirectory`）时可用 `-DRUVIA_CORE_USE_SYSTEM_ALLOCATOR=ON` 更改源码构建及其安装包的默认值。单个最终链接目标上的属性优先。安装包仍要求能找到 mimalloc 依赖，但系统分配器目标不链接它。选择系统分配器不会给预编译的 Ruvia 代码补充 Sanitizer 插桩。
 
 - **重编译**：升级后重新编译并链接下游；不同版本的库、对象文件与头不能混用，不承诺跨版本 ABI。
-- **CMake 版本**：稳定版 `0.x` 要求主版本和次版本相同，稳定版 `1.x` 起要求主版本相同。`2.0.0-b1` 不满足数值版本查找；测试 Beta 时使用 `find_package(ruvia CONFIG REQUIRED COMPONENTS web)`（组件按需替换），并检查 `ruvia_VERSION STREQUAL "2.0.0-b1"`。
+- **CMake 版本**：安装包版本不得低于请求版本。`0.x` 要求主版本和次版本相同，`1.x` 起要求主版本相同。`2.0.0` 满足 `2.0` 请求，不满足 `1.x` 请求；需要锁定 `2.0.0` 时用 `find_package(ruvia 2.0.0 EXACT CONFIG REQUIRED COMPONENTS web)`。
 
-#### 从 1.3.x 升级到 2.0 Beta
+#### 从 1.3.x 升级到 2.0
 
 - **Core**：按[迁移指南](ruvia-core.md#15-从旧版-core-迁移)调整停止钩子、`timeout_duration`（移除裸整数毫秒构造）、`deferred_wake`、`request_stop()`、`acquire_operation_lane`、`one_shot<void>`、外部 Asio 循环和 Windows 异步汇合。`submit`、`spawn`、`async_start`、`as_awaitable` 以 `task&&` 接管，普通临时值或 `std::move(task)` 调用不变；显式声明的函数指针类型须更新。
 - **HTTP**：按 [api-contract.md](api-contract.md) 统一 `bytes()`/`text()`/`take_bytes()`/`take_text()` 命名、`codec_state`、`take_parsed_request() &&`、`extract_trailers() &`、H2/H3/QUIC 服务端/客户端拆分选项、`editable_http_headers::transact()` 全容器回滚及 `try_http2_error()`/`try_http3_error()`；`http3_request_head.h` 已移除，改用 `ruvia/http_multiplexed_stream.h` 的 `http_stream_request_head_event`。
 - **Web**：Model、JSON、Form、Schema 与校验头改由 `ruvia::web` 提供（`RUVIA_MIN_BYTES`/`MAX_BYTES` 与 `RUVIA_MIN_CHARS`/`MAX_CHARS` 拆分，`RUVIA_ENUM(...);` 统一带末尾 `;`）；请求体读取迁至可变 `context&`（`c.read_body*`/`read_json*`/`read_form*`/`read_multipart`/`body_stream`/`multipart_stream`），`c.request()` 回归纯只读；升级路由统一为 `upgraded_context&`；应用错误改为 `http_error_view`/`http_error_value`；跨宿主 `.listen(cfg)` 统一为追加、`.set_listeners(...)` 替换；会话句柄正名 `request_session` 且彻底剥离 Redis 依赖；`http_client` 与 `resolve_dns` 全面迁移至 `tl::expected<..., http_client_failure>`；JWT 改为 `std::variant` 封闭凭据并支持 RS256/ES256/EdDSA 与多密钥 `kid` 轮换。
 - **DB**：宿主挂载移除自由函数双轨，统一为 `host.install(use_db/use_redis/bind_db/bind_redis)`，`redis_session_middleware` 位于 `"ruvia/redis_session.h"`；执行器入口正名 `client.executor()`、`db_repository::truncate()`、`redis_executor::multi()`、`db_expr::column(col)` + `table_column(table, col)`；PostgreSQL 专属算子/子句/锁/游标全量收口至 `"ruvia/db_pg.h"`；DDL 与查询选项全面移除裸 `bool`；实体宏 `RUVIA_DB_ENTITY(...);` / `RUVIA_DB_PROJECTION(...);` / `RUVIA_REDIS_ENTITY(...);` 统一要求末尾 `;`；自定义 `db_query_cache_store` 须更新[插件接口](ruvia-db.md#api-db-query-cache-store-h)，相关部署还须核对 [SQL 迁移锁](ruvia-db.md#api-db-migration-h)及 [Redis ORM 键和索引迁移](ruvia-db.md#api-redis-orm-h)。
 
-安装消费回归 `ruvia_package_lookup` 用已安装的 `ruvia::web` 运行从 `v1.3.0` 示例移植的路由。它覆盖了 `c.request().body_text()` → `c.read_body_text()`（验证实际 PUT 正文和路由参数），以及中间件、JSON 模型和错误响应。Beta 走无版本查找；稳定版走精确版本查找。
+安装消费回归 `ruvia_package_lookup` 用 `2.0.0` 精确版本查找已安装的 `ruvia::web`，运行从 `v1.3.0` 示例移植的路由，覆盖实际 PUT 正文与路由参数、中间件、JSON 模型和错误响应。
 
-从 `2.0.0-b1` 的请求内容计划迁移时，将 `http_known_length_request_content::bytes()` 改为 `text()`；返回值仍是 `std::optional<std::string_view>`，`http_request_content_plan::bytes(...)` 工厂不变。
+#### 从 2.0.0-b1 升级到 2.0.0
+
+将 `http_known_length_request_content::bytes()` 改为 `text()`；返回值仍是 `std::optional<std::string_view>`，`http_request_content_plan::bytes(...)` 工厂不变。
 
 #### 静态库中的控制器链接（`ruvia_link_controllers`）
 

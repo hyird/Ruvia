@@ -1,6 +1,6 @@
 {
   "name": "ruvia",
-  "version-semver": "2.0.0-b1",
+  "version-semver": "2.0.0",
   "default-features": [
     "runtime",
     "protocol",
