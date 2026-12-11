@@ -3377,14 +3377,25 @@ TEST(Ruvia, worker_runtime_terminal_hook_runs_after_completion_retirement) {
         std::optional<int> state = 0;
         struct state_update final : ruvia::worker_completion_node {
             asio::io_context& context_;
+            const ruvia::worker_ref& worker_;
             std::optional<int>& state_;
             bool stop_again_;
-        } accepted{{}, ruvia::asio_context(target), state, force_final_drain};
+        } accepted{{}, ruvia::asio_context(target), worker, state, force_final_drain};
         accepted.run_ = [](ruvia::worker_completion_node* raw) noexcept {
             auto& update = *static_cast<state_update*>(raw);
-            asio::post(update.context_, [&value = update.state_] {
-                EXPECT_EQ(value, 1);
-                value = 42;
+            update.state_ = 1;
+            asio::post(update.context_, [&update] {
+                EXPECT_EQ(update.state_, 1);
+                update.state_ = 2;
+                asio::post(update.context_, [&update] {
+                    EXPECT_TRUE(update.worker_.is_current());
+                    EXPECT_TRUE(update.worker_.valid());
+                    EXPECT_EQ(update.state_, 2);
+                    update.state_ = 42;
+                });
+                if (update.stop_again_) {
+                    update.context_.stop();
+                }
             });
             if (update.stop_again_) {
                 update.context_.stop();
@@ -3393,21 +3404,23 @@ TEST(Ruvia, worker_runtime_terminal_hook_runs_after_completion_retirement) {
         ruvia::worker_completion_node late{nullptr, [](ruvia::worker_completion_node*) noexcept {
             ADD_FAILURE() << "completion ran after terminal cleanup";
         }};
+        bool callable_ran = false;
         bool shutdown_ran = false;
         target.configure({
-            .finalize_ = [&target, &worker, &accepted, &state, force_final_drain]() noexcept {
+            .finalize_ = [&target, &worker, &accepted, &callable_ran, force_final_drain]() noexcept {
             EXPECT_TRUE(worker.enqueue_completion(accepted));
-            EXPECT_TRUE(worker.defer_completion([&state] {
-                state = 1;
+            EXPECT_TRUE(worker.defer_completion([&callable_ran] {
+                callable_ran = true;
             }));
             if (force_final_drain) {
                 // Leave a wake admitted but outside the first Asio drain.
                 ruvia::asio_context(target).stop();
             }
         },
-            .shutdown_ = [&worker, &state, &late, &shutdown_ran]() noexcept {
+            .shutdown_ = [&worker, &state, &late, &callable_ran, &shutdown_ran]() noexcept {
             EXPECT_TRUE(worker.is_current());
             EXPECT_FALSE(worker.valid());
+            EXPECT_TRUE(callable_ran);
             EXPECT_EQ(state, 42);
             state.reset();
             EXPECT_FALSE(worker.enqueue_completion(late));

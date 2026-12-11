@@ -438,7 +438,7 @@ void worker_dispatcher::finish_callable_completion(bool on_context) noexcept {
     }
     notify_waiters(callbacks);
     if (on_context && retirement_work_) {
-        try_finish_retirement();
+        try_finish_retirement(retirement_check::after_completion);
     }
 }
 
@@ -594,26 +594,24 @@ void worker_dispatcher::run_context(move_only_function<void()> startup_handler, 
         deliver_failure(std::current_exception());
     }
     const auto drain_context = [this, &deliver_failure] {
+        bool progressed = false;
         for (;;) {
             try {
-                io_context_.run();
-                return;
+                return io_context_.run() != 0 || progressed;
             } catch (...) {
+                progressed = true;
                 deliver_failure(std::current_exception());
             }
         }
     };
     drain_context();
     if (shutdown_handler) {
-        // A producer can publish after run() exhausts its Asio work.
-        // Close completion admission atomically with the last drain before
-        // letting the owner destroy state borrowed by those callbacks.
-        if (!retire_context({})) {
-            do {
-                io_context_.restart();
-                drain_context();
-            } while (retirement_work_);
-        }
+        // An Asio handler can stop run() after publishing more native work.
+        // Even after the tracked lanes drain, keep this endpoint attached
+        // until a restarted run returns without dispatching anything.
+        do {
+            io_context_.restart();
+        } while (drain_context() || !retire_context({}));
         const current_worker_guard owner(*this);
         shutdown_handler();
     }
@@ -639,7 +637,7 @@ void worker_dispatcher::release_task_worker() noexcept {
         asio::post(io_context_, [self = shared_from_this()] {
             if (--self->started_tasks_ == 0) {
                 self->task_work_.reset();
-                self->try_finish_retirement();
+                self->try_finish_retirement(retirement_check::after_completion);
             }
         });
     } else if (--started_tasks_ == 0) {
@@ -649,11 +647,16 @@ void worker_dispatcher::release_task_worker() noexcept {
 
 bool worker_dispatcher::retire_context(move_only_function<void()> retired) noexcept {
     retired_ = std::move(retired);
-    retirement_work_.emplace(io_context_.get_executor());
-    return try_finish_retirement();
+    if (!retirement_work_) {
+        retirement_work_.emplace(io_context_.get_executor());
+    }
+    return try_finish_retirement(retirement_check::terminal);
 }
 
-bool worker_dispatcher::try_finish_retirement() noexcept {
+bool worker_dispatcher::try_finish_retirement(retirement_check check) noexcept {
+    // An attached context has its own runner; only an owned runtime can
+    // wait for a native drain boundary before detaching.
+    const bool detach = check == retirement_check::terminal || static_cast<bool>(retired_);
     {
         const std::lock_guard lock(mutex_);
         if (completion_wakeup_scheduled_ || callable_completions_ != 0 || started_tasks_ != 0) {
@@ -661,12 +664,17 @@ bool worker_dispatcher::try_finish_retirement() noexcept {
             return false;
         }
         retirement_requested_ = false;
-        accepting_ = false;
-        context_attached_ = false;
-        abandon_drain_ = true;
+        if (detach) {
+            accepting_ = false;
+            context_attached_ = false;
+            abandon_drain_ = true;
+        }
     }
     auto work = std::move(*retirement_work_);
     retirement_work_.reset();
+    if (!detach) {
+        return false;
+    }
     auto retired = std::move(retired_);
     finish_detaching_context();
     if (retired) {
@@ -1159,7 +1167,7 @@ void worker_dispatcher::drain_completions() {
     notify_waiters(callbacks);
     const bool rethrow = failure && !handle_completion_exception(failure);
     if (retirement_work_) {
-        try_finish_retirement();
+        try_finish_retirement(retirement_check::after_completion);
     }
     if (rethrow) {
         std::rethrow_exception(failure);

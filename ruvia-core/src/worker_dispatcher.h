@@ -323,7 +323,11 @@ private:
     void release_abandoned_chain(std::size_t index) noexcept;
     void finish_defer() noexcept;
     void finish_callable_completion(bool on_context) noexcept;
-    bool try_finish_retirement() noexcept;
+    enum class retirement_check : std::uint8_t {
+        terminal,
+        after_completion,
+    };
+    bool try_finish_retirement(retirement_check check) noexcept;
     void finish_detaching_context() noexcept;
     void disable_external_runner() noexcept;
     void drain();

@@ -3,6 +3,7 @@ project(ruvia_package_consumer LANGUAGES CXX)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 if(NOT "core" IN_LIST enabled_components)
     # A full dependency installation must not mask dependencies outside HTTP.
     set(CMAKE_DISABLE_FIND_PACKAGE_asio TRUE)
@@ -33,6 +34,11 @@ function(configure_consumer_target target component)
         INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /WX /bigobj /FS /MP)
+        if(producer_ipo)
+            # The consumer objects are native, but the installed libraries
+            # can contain /GL objects. Avoid an implicit second linker pass.
+            target_link_options(${target} PRIVATE /LTCG)
+        endif()
     else()
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

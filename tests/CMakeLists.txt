@@ -45,7 +45,13 @@ if((RUVIA_BUILD_CORE OR RUVIA_BUILD_HTTP) AND
             "-Dbuild_db=${RUVIA_BUILD_DB}"
             "-Dmsvc_runtime_library=${CMAKE_MSVC_RUNTIME_LIBRARY}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_lookup.cmake")
-    set_tests_properties(ruvia_package_lookup PROPERTIES TIMEOUT 240)
+    if(MSVC)
+        # Includes a clean build of every public header and links consumers
+        # against the installed libraries, including their LTCG objects in CI.
+        set_tests_properties(ruvia_package_lookup PROPERTIES TIMEOUT 900)
+    else()
+        set_tests_properties(ruvia_package_lookup PROPERTIES TIMEOUT 240)
+    endif()
 endif()
 
 if(RUVIA_BUILD_CORE)

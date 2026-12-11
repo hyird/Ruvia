@@ -140,11 +140,13 @@ endif()
 set(cache_options CMAKE_TOOLCHAIN_FILE CMAKE_CXX_COMPILER CMAKE_CXX_COMPILER_LAUNCHER
     CMAKE_MAKE_PROGRAM CMAKE_PREFIX_PATH
     CMAKE_CONFIGURATION_TYPES CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS
+    CMAKE_INTERPROCEDURAL_OPTIMIZATION
     VCPKG_CHAINLOAD_TOOLCHAIN_FILE VCPKG_INSTALLED_DIR VCPKG_TARGET_TRIPLET RUVIA_MUSL_ROOT
     asio_DIR mimalloc_DIR)
 if(NOT config STREQUAL "")
     string(TOUPPER "${config}" config_suffix)
     list(APPEND cache_options CMAKE_CXX_FLAGS_${config_suffix} CMAKE_EXE_LINKER_FLAGS_${config_suffix})
+    list(APPEND cache_options CMAKE_INTERPROCEDURAL_OPTIMIZATION_${config_suffix})
 endif()
 load_cache("${build_dir}" READ_WITH_PREFIX producer_
     CMAKE_GENERATOR CMAKE_GENERATOR_PLATFORM CMAKE_GENERATOR_TOOLSET CMAKE_GENERATOR_INSTANCE
@@ -152,6 +154,10 @@ load_cache("${build_dir}" READ_WITH_PREFIX producer_
 # Only the configuration under test is installed into this prefix.
 if(DEFINED producer_CMAKE_CONFIGURATION_TYPES)
     set(producer_CMAKE_CONFIGURATION_TYPES "${config}")
+endif()
+set(producer_ipo "${producer_CMAKE_INTERPROCEDURAL_OPTIMIZATION}")
+if(DEFINED producer_CMAKE_INTERPROCEDURAL_OPTIMIZATION_${config_suffix})
+    set(producer_ipo "${producer_CMAKE_INTERPROCEDURAL_OPTIMIZATION_${config_suffix}}")
 endif()
 string(REPLACE ";" "\\;" escaped_library_components "${library_components}")
 set(consumer_build "${prefix}/package-consumer")
@@ -162,6 +168,7 @@ set(configure_args --fresh -S "${CMAKE_CURRENT_LIST_DIR}/package_consumer" -B "$
     "-Dinstall_prefix=${prefix}"
     "-Denabled_components=${escaped_library_components}"
     "-Dexpected_version=${expected_version}"
+    "-Dproducer_ipo=${producer_ipo}"
     -DVCPKG_MANIFEST_MODE=OFF)
 if(producer_CMAKE_GENERATOR_PLATFORM)
     list(APPEND configure_args -A "${producer_CMAKE_GENERATOR_PLATFORM}")
