@@ -128,7 +128,7 @@ struct db_transaction_start_plan final {
     throw std::invalid_argument("transaction options require a database driver");
 }
 
-[[nodiscard]] bool is_ambiguous_db_commit_failure(const std::exception_ptr& failure) noexcept {
+[[maybe_unused]] [[nodiscard]] bool is_ambiguous_db_commit_failure(const std::exception_ptr& failure) noexcept {
     try {
         std::rethrow_exception(failure);
     } catch (const db_error& error) {

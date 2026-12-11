@@ -26,7 +26,7 @@ namespace ruvia {
 
 namespace {
 
-using encoder_stream = std::variant<detail::zlib_deflate_stream, detail::brotli_encoder_stream, detail::zstd_encoder_stream>;
+using encoder_stream = std::variant<std::monostate, detail::zlib_deflate_stream, detail::brotli_encoder_stream, detail::zstd_encoder_stream>;
 
 struct encoder_stream_options final {
     std::size_t max_memory_bytes_;
@@ -63,34 +63,37 @@ struct encoder_stream_options final {
     throw std::invalid_argument("invalid HTTP content compression level");
 }
 
-void emplace_encoder_stream(std::optional<encoder_stream>& target, http_content_coding coding, const encoder_stream_options& options) {
+void emplace_encoder_stream(encoder_stream& target, http_content_coding coding, const encoder_stream_options& options) {
     switch (coding) {
         case http_content_coding::gzip:
-        case http_content_coding::deflate:
-            target.emplace(std::in_place_type<detail::zlib_deflate_stream>, options.compression_level_, coding == http_content_coding::gzip ? detail::zlib_gzip_window_bits : detail::zlib_deflate_window_bits, detail::zlib_default_mem_level, Z_DEFAULT_STRATEGY, options.max_memory_bytes_, options.memory_);
+        case http_content_coding::deflate: {
+            auto& stream = target.emplace<detail::zlib_deflate_stream>(options.compression_level_, coding == http_content_coding::gzip ? detail::zlib_gzip_window_bits : detail::zlib_deflate_window_bits, detail::zlib_default_mem_level, Z_DEFAULT_STRATEGY, options.max_memory_bytes_, options.memory_);
+            if (!stream.initialized()) {
+                target.emplace<std::monostate>();
+                throw http_content_codec_error("failed to initialize zlib content encoder");
+            }
             return;
-        case http_content_coding::brotli:
-            target.emplace(std::in_place_type<detail::brotli_encoder_stream>, detail::brotli_stream_window_bits, options.max_memory_bytes_, options.memory_, options.compression_level_);
+        }
+        case http_content_coding::brotli: {
+            auto& stream = target.emplace<detail::brotli_encoder_stream>(detail::brotli_stream_window_bits, options.max_memory_bytes_, options.memory_, options.compression_level_);
+            if (!stream.initialized()) {
+                target.emplace<std::monostate>();
+                throw http_content_codec_error("failed to initialize Brotli content encoder");
+            }
             return;
-        case http_content_coding::zstd:
-            target.emplace(std::in_place_type<detail::zstd_encoder_stream>, options.max_memory_bytes_, options.memory_, options.compression_level_);
+        }
+        case http_content_coding::zstd: {
+            auto& stream = target.emplace<detail::zstd_encoder_stream>(options.max_memory_bytes_, options.memory_, options.compression_level_);
+            if (!stream.initialized()) {
+                target.emplace<std::monostate>();
+                throw http_content_codec_error("failed to initialize Zstd content encoder");
+            }
             return;
+        }
         case http_content_coding::identity:
             break;
     }
     std::terminate();
-}
-
-[[nodiscard]] const char* initialization_failure(const detail::zlib_deflate_stream&) noexcept {
-    return "failed to initialize zlib content encoder";
-}
-
-[[nodiscard]] const char* initialization_failure(const detail::brotli_encoder_stream&) noexcept {
-    return "failed to initialize Brotli content encoder";
-}
-
-[[nodiscard]] const char* initialization_failure(const detail::zstd_encoder_stream&) noexcept {
-    return "failed to initialize Zstd content encoder";
 }
 
 enum class content_encode_step : std::uint8_t { append,
@@ -135,44 +138,46 @@ struct http_content_encoder::impl_type final {
     // False means output would exceed `max_output_bytes` in total.
     [[nodiscard]] bool encode(std::string_view input, std::string& output, content_encode_step step, std::size_t max_output_bytes) {
         ensure_stream();
-        return std::visit([&](auto& stream) {
-            return encode_stream(stream, input, output, step, max_output_bytes);
-        }, *stream_);
+        if (auto* deflater = std::get_if<detail::zlib_deflate_stream>(&stream_)) {
+            return encode_stream(*deflater, input, output, step, max_output_bytes);
+        }
+        if (auto* brotli = std::get_if<detail::brotli_encoder_stream>(&stream_)) {
+            return encode_stream(*brotli, input, output, step, max_output_bytes);
+        }
+        if (auto* zstd = std::get_if<detail::zstd_encoder_stream>(&stream_)) {
+            return encode_stream(*zstd, input, output, step, max_output_bytes);
+        }
+        std::terminate();
     }
 
     void reset() {
-        if (stream_.has_value() && !stream_->valueless_by_exception()) {
-            if (auto* deflater = std::get_if<detail::zlib_deflate_stream>(&*stream_)) {
-                if (!deflater->reset()) {
-                    throw http_content_codec_error("failed to reset zlib content encoder");
-                }
-                return;
+        if (auto* deflater = std::get_if<detail::zlib_deflate_stream>(&stream_)) {
+            if (!deflater->reset()) {
+                stream_.emplace<std::monostate>();
+                throw http_content_codec_error("failed to reset zlib content encoder");
             }
-            if (auto* encoder = std::get_if<detail::zstd_encoder_stream>(&*stream_)) {
-                if (!encoder->reset()) {
-                    throw http_content_codec_error("failed to reset Zstd content encoder");
-                }
-                return;
+            return;
+        }
+        if (auto* encoder = std::get_if<detail::zstd_encoder_stream>(&stream_)) {
+            if (!encoder->reset()) {
+                stream_.emplace<std::monostate>();
+                throw http_content_codec_error("failed to reset Zstd content encoder");
             }
+            return;
         }
         // libbrotli has no native state reset; rebuild a fresh stream.
-        stream_.reset();
+        stream_.emplace<std::monostate>();
         ensure_stream();
     }
 
     void ensure_stream() {
-        if (stream_.has_value() && !stream_->valueless_by_exception()) {
+        if (!std::holds_alternative<std::monostate>(stream_) && !stream_.valueless_by_exception()) {
             return;
         }
         emplace_encoder_stream(stream_, coding_, options_);
-        std::visit([](const auto& stream) {
-            if (!stream.initialized()) {
-                throw http_content_codec_error(initialization_failure(stream));
-            }
-        }, *stream_);
     }
 
-    std::optional<encoder_stream> stream_;
+    encoder_stream stream_;
     const http_content_coding coding_;
     const encoder_stream_options options_;
 };

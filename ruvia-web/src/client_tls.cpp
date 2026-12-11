@@ -22,12 +22,10 @@
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/http_client_types.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
-#include "tls.h"
 
 namespace ruvia::detail {
 
@@ -351,7 +349,7 @@ task<client_tls_config_storage> prepare_client_tls_config(worker_ref worker, cli
             // and retiring the owner must join that read before reporting
             // completion. The read settles the material for every follower even if
             // this caller stopped meanwhile.
-            auto result = co_await run_blocking(std::move(worker), [config = std::move(config), lead = client_tls_flight_lead(material)]() mutable {
+            auto result = co_await run_blocking_joined(std::move(worker), [config = std::move(config), lead = client_tls_flight_lead(material)]() mutable {
                 lead.parse(config);
                 return std::move(config);
             });

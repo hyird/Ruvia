@@ -234,8 +234,9 @@ struct request_head_write_plan final {
     const auto content = http1_wire_content(requested_content);
     const bool explicit_content = content.without_content() == nullptr;
     const auto declared = content.declared_length();
-    const auto length = declared ? std::optional<std::uint64_t>(declared->value()) : std::nullopt;
-    const bool chunked = explicit_content && !length;
+    const bool has_declared_length = declared.has_value();
+    const std::uint64_t declared_bytes = has_declared_length ? declared->value() : 0;
+    const bool chunked = explicit_content && !has_declared_length;
     if (!detail::analyze_http1_client_request_fields(headers, header_facts, error, field_source)) {
         return detail::http1_client_request_prepare_result_access::failure(error);
     }
@@ -245,7 +246,7 @@ struct request_head_write_plan final {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::trailer_requires_chunked_content);
     }
     const bool expect_continue = expectation == http_client_request_expectation::continue_;
-    const auto content_indication = explicit_content && (!length || *length != 0) ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
+    const auto content_indication = explicit_content && (!has_declared_length || declared_bytes != 0) ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
     if (!is_valid_http_client_expectation(expectation, content_indication)) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::expectation_without_content);
     }
@@ -270,7 +271,7 @@ struct request_head_write_plan final {
     const auto port_value = connect || origin.port() != (origin.scheme() == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80}) ? format_decimal(port_buffer, origin.port().value()) : std::string_view{};
     const auto authority_bytes = origin.host().size() + (port_value.empty() ? 0 : 1 + port_value.size());
     std::array<char, max_decimal_size> content_length_buffer;
-    const auto content_length_value = explicit_content && !chunked ? format_decimal(content_length_buffer, *length) : std::string_view{};
+    const auto content_length_value = explicit_content && has_declared_length ? format_decimal(content_length_buffer, declared_bytes) : std::string_view{};
     // absolute-form names the origin as the generated Host does, so the two
     // authorities agree (RFC 9112 section 3.2); OPTIONS * keeps only the
     // authority, with an empty path (section 3.2.4).
@@ -307,7 +308,7 @@ struct request_head_write_plan final {
     // allocation failure leaves request preparation transactional.
     auto offered_upgrade_protocols = header_facts.upgrade_protocols_.has_protocol() ? own_offered_upgrade_protocols(headers, header_facts) : std::string();
 
-    const auto content_state = expect_continue ? detail::http1_client_initial_content_state::awaiting_continue : (explicit_content && (!length || *length != 0) ? detail::http1_client_initial_content_state::pending : detail::http1_client_initial_content_state::complete);
+    const auto content_state = expect_continue ? detail::http1_client_initial_content_state::awaiting_continue : (content_indication == http_request_content_indication::will_follow ? detail::http1_client_initial_content_state::pending : detail::http1_client_initial_content_state::complete);
     auto exchange_state = detail::http1_client_request_prepare_result_access::exchange_state(known_method, effective_close_policy, content_state, std::move(offered_upgrade_protocols));
     const request_head_write_plan write_plan{origin.host(), port_value, method, absolute_scheme, emitted_target, headers, content_length_value, connect, explicit_content, expect_continue, generate_connection_close};
     const auto output = head_buffer.first(head_bytes);
