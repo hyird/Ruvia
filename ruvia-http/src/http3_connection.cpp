@@ -221,6 +221,9 @@ void http3_connection::impl::abort_stream_read(std::int64_t stream_id, stream_st
     const int result = nghttp3_conn_shutdown_stream_read(connection_.get(), stream_id);
     suppress_transport_callbacks_ = false;
     throw_if_no_memory(result);
+    if (result != 0) {
+        (void)fail(result);
+    }
 }
 
 void http3_connection::impl::reset_drained_events(bool preserve_packet_events) noexcept {
@@ -356,7 +359,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             int shutdown_result = 0;
             for (const auto aborted_id : impl_->deferred_read_shutdowns_) {
                 const int r = nghttp3_conn_shutdown_stream_read(impl_->connection_.get(), aborted_id);
-                if (r == NGHTTP3_ERR_NOMEM) {
+                if (r != 0) {
                     shutdown_result = r;
                     break;
                 }
@@ -365,6 +368,9 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             impl_->deferred_read_shutdowns_.clear();
             impl_->rethrow_callback_error();
             impl_->throw_if_no_memory(shutdown_result);
+            if (shutdown_result != 0) {
+                return impl_->fail(shutdown_result);
+            }
         }
     }
     impl_->rethrow_callback_error();

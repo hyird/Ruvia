@@ -4694,3 +4694,34 @@ TEST(Ruvia, http3_malformed_response_with_fin_publishes_stream_closed_and_qpack_
     EXPECT_TRUE(has_local_message_error(open_log, 4));
     EXPECT_FALSE(peers.client_.connection_error().has_value());
 }
+
+TEST(Ruvia, http3_qpack_cancel_overflow_poisoning_is_reported) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    std::string bad_wire;
+    append_http3_wire_headers(bad_wire, {{":status", "200"}, {"te", "trailers"}});
+
+    // nghttp3 buffers QPACK decoder-stream cancellation instructions until the
+    // QUIC owner consumes them. Once that bounded buffer is full, a further
+    // stream rejection returns NGHTTP3_ERR_QPACK_FATAL.
+    constexpr std::size_t max_rejected_streams = 1024;
+    bool connection_failed = false;
+    for (std::size_t index = 0; index < max_rejected_streams; ++index) {
+        const auto stream_id = static_cast<ruvia::http_stream_id>(index * 4);
+        ASSERT_EQ(peers.client_.submit_request_head(stream_id, get_request_head), ruvia::http_submit_status::accepted);
+        http3_event_log client_log;
+        const auto result = receive_http3_wire(peers.client_, stream_id, bad_wire, true, peers.timestamp_, client_log);
+        if (peers.client_.connection_error()) {
+            EXPECT_EQ(result.status_, ruvia::http3_transport_status::protocol_error);
+            // nghttp3 maps its local QPACK output-buffer fatal error to
+            // H3_INTERNAL_ERROR rather than H3_QPACK_DECOMPRESSION_FAILED.
+            EXPECT_EQ(result.error_code_, ruvia::http3_error_code::internal_error);
+            connection_failed = true;
+            break;
+        }
+        EXPECT_EQ(result.status_, ruvia::http3_transport_status::accepted);
+        EXPECT_TRUE(has_local_message_error(client_log, stream_id));
+    }
+    EXPECT_TRUE(connection_failed);
+    EXPECT_EQ(peers.client_.connection_error(), ruvia::http3_error_code::internal_error);
+}
