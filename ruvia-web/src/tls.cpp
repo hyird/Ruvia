@@ -96,13 +96,13 @@ std::optional<std::string> tls_environment_variable(const char* name) {
 }
 
 [[nodiscard]] std::filesystem::path tls_directory_path(std::string_view directory) {
+    if (!std::in_range<int>(directory.size())) {
+        throw std::length_error("TLS trust directory path is too large");
+    }
     if (directory.find('\0') != std::string_view::npos) {
         throw std::invalid_argument("TLS trust directory path must not contain NUL bytes");
     }
 #ifdef _WIN32
-    if (!std::in_range<int>(directory.size())) {
-        throw std::length_error("TLS trust directory path is too large");
-    }
     const int wide_size = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, directory.data(), static_cast<int>(directory.size()), nullptr, 0);
     if (wide_size <= 0) {
         throw std::invalid_argument("TLS trust directory path is not valid UTF-8");
@@ -928,7 +928,8 @@ tls_trust_store tls_trust_store::load_default() {
 #endif
     while (!remaining.empty()) {
         const auto end = remaining.find(separator);
-        const auto directory = remaining.substr(0, end);
+        const auto directory = end < remaining.size() ? remaining.substr(0, end) : remaining;
+        remaining = end < remaining.size() ? remaining.substr(end + 1) : std::string_view{};
         if (!directory.empty()) {
             const auto path = tls_directory_path(directory);
             std::error_code error;
@@ -1050,10 +1051,6 @@ tls_trust_store tls_trust_store::load_default() {
                 throw std::system_error(error, "reading system TLS trust directory");
             }
         }
-        if (end == std::string_view::npos) {
-            break;
-        }
-        remaining.remove_prefix(end + 1);
     }
     std::unique_ptr<X509_STORE, x509_store_deleter> snapshot(X509_STORE_new());
     if (snapshot == nullptr) {

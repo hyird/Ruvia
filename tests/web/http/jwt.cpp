@@ -1491,10 +1491,10 @@ TEST(Ruvia, jwt_verify_claims_strict_unknown_fields_whitelists_rfc7519_claims_an
 }
 
 TEST(Ruvia, jwt_enforces_max_jose_header_bytes_on_signing_and_single_key_precheck) {
-    const std::string secret(32, 'k');
+    const std::string signing_secret(32, 'k');
     const std::string huge_kid(ruvia::max_jwt_header_bytes, 'x');
     const auto sign_res = ruvia::sign_jwt({
-        .key_ = ruvia::jwt_signing_key::hs256(secret),
+        .key_ = ruvia::jwt_signing_key::hs256(signing_secret),
         .key_id_ = huge_kid,
         .subject_ = "u1",
     });
@@ -1507,7 +1507,7 @@ TEST(Ruvia, jwt_enforces_max_jose_header_bytes_on_signing_and_single_key_prechec
     const std::string forged = wire_base64url(oversized_header_json) + "." + wire_base64url(R"({"exp":4102444800})") + "." + std::string(43, 'A');
     const auto verify_res = ruvia::verify_jwt({
         .token_ = forged,
-        .key_ = ruvia::jwt_verifier::hs256(secret),
+        .key_ = ruvia::jwt_verifier::hs256(signing_secret),
         .max_token_bytes_ = 65536,
     });
     ASSERT_FALSE(verify_res.has_value());

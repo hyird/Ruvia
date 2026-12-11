@@ -584,7 +584,8 @@ TEST(Ruvia, independent_server_ipv6_only_rejects_ipv4_and_mismatched_inherited_s
         }
         EXPECT_TRUE(rejected);
         released.listen();
-        const std::array inherited_config{ruvia::listen_config{.address_ = "::1", .ipv6_only_ = true, .http_ = port, .dispatch_ = ruvia::listener_dispatch::request_stream, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {released.release()}}}};
+        std::array inherited_config{ruvia::listen_config{.address_ = "::1", .ipv6_only_ = true, .http_ = port, .dispatch_ = ruvia::listener_dispatch::request_stream}};
+        inherited_config.front().inherited_sockets_.emplace().http_.push_back(released.release());
         auto matching = co_await server.prepare_listeners(inherited_config);
         co_await std::move(matching).activate();
         const std::string origin = "http://[::1]:" + std::to_string(port);
@@ -620,7 +621,9 @@ TEST(Ruvia, independent_server_ipv6_only_validates_inherited_quic_socket_before_
         bool rejected = false;
         std::exception_ptr failure;
         try {
-            const std::array quic{ruvia::listen_config{.address_ = "::", .ipv6_only_ = true, .https_ = endpoint.port(), .http3_ = endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .dispatch_ = ruvia::listener_dispatch::request_stream, .inherited_sockets_ = ruvia::listener_sockets{.http3_ = {socket.release()}}}};
+            std::array quic{ruvia::listen_config{.address_ = "::", .ipv6_only_ = true, .https_ = endpoint.port(), .http3_ = endpoint.port(), .dispatch_ = ruvia::listener_dispatch::request_stream}};
+            quic.front().tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}};
+            quic.front().inherited_sockets_.emplace().http3_.push_back(socket.release());
             auto prepared = co_await server.prepare_listeners(quic);
         } catch (const std::invalid_argument&) {
             rejected = true;
