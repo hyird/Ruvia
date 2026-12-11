@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -26,9 +28,14 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/client_tls.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #if defined(RUVIA_ENABLE_HTTP2)
@@ -717,6 +724,126 @@ TEST(Ruvia, https_alpn_selects_only_served_http_versions) {
         runner.join();
     }
     app.on_start(nullptr);
+}
+
+TEST(Ruvia, default_trust_store_loads_unicode_cert_dir_and_deduplicates_crl) {
+    ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
+    auto* const ca_cert = SSL_CTX_get0_certificate(identity.context_.native_handle());
+    auto* const ca_key = SSL_CTX_get0_privatekey(identity.context_.native_handle());
+    ASSERT_NE(ca_cert, nullptr);
+    ASSERT_NE(ca_key, nullptr);
+
+    int hashed = 0;
+    const unsigned long subject_hash = X509_NAME_hash_ex(X509_get_subject_name(ca_cert), nullptr, nullptr, &hashed);
+    ASSERT_EQ(hashed, 1);
+
+    const std::unique_ptr<X509_CRL, decltype(&X509_CRL_free)> crl(X509_CRL_new(), &X509_CRL_free);
+    const std::unique_ptr<ASN1_TIME, decltype(&ASN1_TIME_free)> last_update(ASN1_TIME_new(), &ASN1_TIME_free);
+    const std::unique_ptr<ASN1_TIME, decltype(&ASN1_TIME_free)> next_update(ASN1_TIME_new(), &ASN1_TIME_free);
+    ASSERT_TRUE(crl && last_update && next_update);
+    ASSERT_NE(X509_gmtime_adj(last_update.get(), -60), nullptr);
+    ASSERT_NE(X509_gmtime_adj(next_update.get(), 86400), nullptr);
+    ASSERT_EQ(X509_CRL_set_version(crl.get(), 1), 1);
+    ASSERT_EQ(X509_CRL_set_issuer_name(crl.get(), X509_get_subject_name(ca_cert)), 1);
+    ASSERT_EQ(X509_CRL_set1_lastUpdate(crl.get(), last_update.get()), 1);
+    ASSERT_EQ(X509_CRL_set1_nextUpdate(crl.get(), next_update.get()), 1);
+    ASSERT_GT(X509_CRL_sign(crl.get(), ca_key, EVP_sha256()), 0);
+
+    const auto encode_pem = [](auto&& write_fn) {
+        const std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), &BIO_free);
+        if (!bio || write_fn(bio.get()) != 1) {
+            throw std::runtime_error("cannot encode PEM trust object");
+        }
+        char* data = nullptr;
+        const long len = BIO_get_mem_data(bio.get(), &data);
+        if (len <= 0 || data == nullptr) {
+            throw std::runtime_error("cannot read encoded PEM trust object");
+        }
+        return std::string(data, static_cast<std::size_t>(len));
+    };
+    const std::string cert_pem = encode_pem([&](BIO* bio) {
+        return PEM_write_bio_X509(bio, ca_cert);
+    });
+    const std::string crl_pem = encode_pem([&](BIO* bio) {
+        return PEM_write_bio_X509_CRL(bio, crl.get());
+    });
+
+    non_ascii_directory unicode_dir;
+    const auto bundle_path = unicode_dir.file(u8"bundle-\u8bc1\u4e66.pem");
+    write_file(bundle_path, cert_pem + crl_pem);
+
+    std::array<char, 24> hash_prefix{};
+    ASSERT_EQ(std::snprintf(hash_prefix.data(), hash_prefix.size(), "%08lx", subject_hash), 8);
+    const std::string prefix(hash_prefix.data(), 8);
+    const auto to_u8 = [](std::string_view ascii) {
+        return std::u8string(ascii.begin(), ascii.end());
+    };
+    write_file(unicode_dir.file(to_u8(prefix + ".0")), cert_pem);
+    write_file(unicode_dir.file(to_u8(prefix + ".r0")), crl_pem);
+    // Non-contiguous `.2` without `.1` must be skipped without failing.
+    write_file(unicode_dir.file(to_u8(prefix + ".2")), "not a valid pem");
+
+    const char* const cert_file_env = X509_get_default_cert_file_env();
+    const char* const cert_dir_env = X509_get_default_cert_dir_env();
+    const auto set_utf8_env = [](const char* key, const std::filesystem::path* target) {
+#ifdef _WIN32
+        const int key_len = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, key, -1, nullptr, 0);
+        std::wstring wide_key(static_cast<std::size_t>(key_len - 1), L'\0');
+        (void)::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, key, -1, wide_key.data(), key_len);
+        if (target == nullptr) {
+            (void)::_wputenv_s(wide_key.c_str(), L"");
+        } else {
+            (void)::_wputenv_s(wide_key.c_str(), target->native().c_str());
+        }
+#else
+        if (target == nullptr) {
+            (void)::unsetenv(key);
+        } else {
+            (void)::setenv(key, target->native().c_str(), 1);
+        }
+#endif
+    };
+    struct env_restore_guard final {
+        const char* file_env_;
+        const char* dir_env_;
+        std::optional<std::filesystem::path> old_file_;
+        std::optional<std::filesystem::path> old_dir_;
+        decltype(set_utf8_env) restore_;
+        ~env_restore_guard() {
+            restore_(file_env_, old_file_ ? &*old_file_ : nullptr);
+            restore_(dir_env_, old_dir_ ? &*old_dir_ : nullptr);
+        }
+    };
+    const auto capture_env = [](const char* key) -> std::optional<std::filesystem::path> {
+#ifdef _WIN32
+        const int key_len = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, key, -1, nullptr, 0);
+        std::wstring wide_key(static_cast<std::size_t>(key_len - 1), L'\0');
+        (void)::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, key, -1, wide_key.data(), key_len);
+        wchar_t* buf = nullptr;
+        std::size_t count = 0;
+        if (::_wdupenv_s(&buf, &count, wide_key.c_str()) != 0 || buf == nullptr) {
+            std::free(buf);
+            return std::nullopt;
+        }
+        const std::unique_ptr<wchar_t, decltype(&std::free)> holder(buf, &std::free);
+        return std::filesystem::path(holder.get());
+#else
+        const char* val = std::getenv(key);
+        return val != nullptr ? std::optional<std::filesystem::path>(val) : std::nullopt;
+#endif
+    };
+    const env_restore_guard guard{cert_file_env, cert_dir_env, capture_env(cert_file_env), capture_env(cert_dir_env), set_utf8_env};
+    const auto dir_path = bundle_path.parent_path();
+    set_utf8_env(cert_file_env, &bundle_path);
+    set_utf8_env(cert_dir_env, &dir_path);
+
+    const auto trust = ruvia::tls_trust_store::load_default();
+    asio::ssl::context verify_ctx(asio::ssl::context::tls_client);
+    trust.install(*verify_ctx.native_handle());
+    const std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)> store_ctx(X509_STORE_CTX_new(), &X509_STORE_CTX_free);
+    ASSERT_NE(store_ctx, nullptr);
+    ASSERT_EQ(X509_STORE_CTX_init(store_ctx.get(), SSL_CTX_get_cert_store(verify_ctx.native_handle()), ca_cert, nullptr), 1);
+    EXPECT_EQ(X509_verify_cert(store_ctx.get()), 1);
 }
 
 }  // namespace tls_paths_test

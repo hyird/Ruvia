@@ -1659,3 +1659,19 @@ TEST(Ruvia, asio_endpoint_conversions_dns_primitives_and_in_memory_mtls_tcp_clie
     loop.submit(run_mtls_and_dialer()).take_value().take_value();
     loops.join();
 }
+
+TEST(Ruvia, dns_resolver_overlong_hostname_always_reports_nonzero_error) {
+    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    auto loop = loops.loop(0);
+    loops.start();
+    const std::string overlong_host(1100, 'a');
+    auto check = [&]() -> ruvia::task<void> {
+        ruvia::dns_resolver resolver(loop.worker());
+        auto operation = resolver.resolve(overlong_host, 443, {});
+        const auto resolved = std::holds_alternative<ruvia::dns_resolve_result>(operation) ? std::move(std::get<ruvia::dns_resolve_result>(operation)) : co_await std::move(std::get<ruvia::task<ruvia::dns_resolve_result>>(operation));
+        EXPECT_TRUE(static_cast<bool>(resolved.error_));
+        EXPECT_TRUE(resolved.addresses_.empty());
+    };
+    loop.submit(check()).take_value().take_value();
+    loops.join();
+}

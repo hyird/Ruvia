@@ -24,7 +24,7 @@ void* allocate_task_storage(std::size_t bytes, std::size_t alignment) {
         return block;
     }
 #else
-    if (alignment == alignof(std::max_align_t)) {
+    if (alignment <= alignof(std::max_align_t)) {
         if (void* block = std::malloc(bytes)) {
             return block;
         }
@@ -37,7 +37,7 @@ void* allocate_task_storage(std::size_t bytes, std::size_t alignment) {
 #endif
 #else
     static_assert(alignof(std::max_align_t) <= 16);
-    if (void* block = alignment == alignof(std::max_align_t) ? mi_malloc(bytes) : mi_malloc_aligned(bytes, alignment)) {
+    if (void* block = alignment <= alignof(std::max_align_t) ? mi_malloc(bytes) : mi_malloc_aligned(bytes, alignment)) {
         return block;
     }
 #endif

@@ -2969,8 +2969,8 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
             try {
                 co_await redis(worker, redis_alias).with_options({.timeout_ = 5s, .stop_token_ = stop_redis->token()}).ping();
                 ADD_FAILURE() << "the Redis command completed without cancellation";
-            } catch (const redis_error& error) {
-                EXPECT_EQ(error.code(), backend_error_code::cancelled);
+            } catch (const redis_error& redis_failure) {
+                EXPECT_EQ(redis_failure.code(), backend_error_code::cancelled);
             }
             dns_resolver(worker.worker()).invalidate_cache("localhost", redis_relay_port);
 

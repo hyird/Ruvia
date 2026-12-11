@@ -1,6 +1,7 @@
 #include "tls.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <cstddef>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -30,6 +32,13 @@
 #include <openssl/x509err.h>
 #include <openssl/x509v3.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
@@ -43,17 +52,68 @@ namespace {
 // setenv/unsetenv mutations.
 std::optional<std::string> tls_environment_variable(const char* name) {
 #ifdef _WIN32
-    char* buffer = nullptr;
+    if (name == nullptr || *name == '\0') {
+        return std::nullopt;
+    }
+    const int wide_name_size = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, nullptr, 0);
+    if (wide_name_size <= 0) {
+        throw std::invalid_argument("TLS environment variable name is not valid UTF-8");
+    }
+    std::wstring wide_name(static_cast<std::size_t>(wide_name_size - 1), L'\0');
+    if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide_name.data(), wide_name_size) != wide_name_size) {
+        throw std::invalid_argument("TLS environment variable name conversion failed");
+    }
+    wchar_t* buffer = nullptr;
     std::size_t size = 0;
-    const auto error = ::_dupenv_s(&buffer, &size, name);
-    std::unique_ptr<char, decltype(&std::free)> value(buffer, &std::free);
+    const auto error = ::_wdupenv_s(&buffer, &size, wide_name.c_str());
+    const std::unique_ptr<wchar_t, decltype(&std::free)> value(buffer, &std::free);
     if (error != 0) {
         throw std::system_error(error, std::generic_category(), "reading TLS environment variable");
     }
-    return value ? std::optional<std::string>(value.get()) : std::nullopt;
+    if (!value) {
+        return std::nullopt;
+    }
+    const std::wstring_view wide_value(value.get());
+    if (wide_value.empty()) {
+        return std::string{};
+    }
+    if (!std::in_range<int>(wide_value.size())) {
+        throw std::length_error("TLS environment variable value is too large");
+    }
+    const int utf8_size = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide_value.data(), static_cast<int>(wide_value.size()), nullptr, 0, nullptr, nullptr);
+    if (utf8_size <= 0) {
+        throw std::invalid_argument("TLS environment variable value is not valid UTF-16");
+    }
+    std::string utf8(static_cast<std::size_t>(utf8_size), '\0');
+    if (::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide_value.data(), static_cast<int>(wide_value.size()), utf8.data(), utf8_size, nullptr, nullptr) != utf8_size) {
+        throw std::invalid_argument("TLS environment variable value conversion failed");
+    }
+    return utf8;
 #else
     const char* value = std::getenv(name);
     return value ? std::optional<std::string>(value) : std::nullopt;
+#endif
+}
+
+[[nodiscard]] std::filesystem::path tls_directory_path(std::string_view directory) {
+    if (directory.find('\0') != std::string_view::npos) {
+        throw std::invalid_argument("TLS trust directory path must not contain NUL bytes");
+    }
+#ifdef _WIN32
+    if (!std::in_range<int>(directory.size())) {
+        throw std::length_error("TLS trust directory path is too large");
+    }
+    const int wide_size = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, directory.data(), static_cast<int>(directory.size()), nullptr, 0);
+    if (wide_size <= 0) {
+        throw std::invalid_argument("TLS trust directory path is not valid UTF-8");
+    }
+    std::wstring wide(static_cast<std::size_t>(wide_size), L'\0');
+    if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, directory.data(), static_cast<int>(directory.size()), wide.data(), wide_size) != wide_size) {
+        throw std::invalid_argument("TLS trust directory path conversion failed");
+    }
+    return std::filesystem::path(std::move(wide));
+#else
+    return std::filesystem::path(directory);
 #endif
 }
 
@@ -643,6 +703,27 @@ private:
     return scratch;
 }
 
+void add_trust_store_cert(X509_STORE& target, X509* certificate, const char* operation) {
+    if (X509_STORE_add_cert(&target, certificate) == 1) {
+        return;
+    }
+    const auto err = ::ERR_peek_last_error();
+    if (ERR_GET_LIB(err) != ERR_LIB_X509 || ERR_GET_REASON(err) != X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+        throw_tls_credential_error(operation);
+    }
+    ::ERR_clear_error();
+}
+
+void add_trust_store_crl(X509_STORE& target, X509_CRL* revocations, const char* operation) {
+    if (X509_STORE_add_crl(&target, revocations) == 1) {
+        return;
+    }
+    const auto err = ::ERR_peek_last_error();
+    if (ERR_GET_LIB(err) != ERR_LIB_X509 || ERR_GET_REASON(err) != X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+        throw_tls_credential_error(operation);
+    }
+    ::ERR_clear_error();
+}
 }  // namespace
 
 void throw_tls_credential_error(const char* operation) {
@@ -804,23 +885,11 @@ tls_trust_store tls_trust_store::load_pem(std::string_view pem) {
     for (int i = 0; i < sk_X509_INFO_num(infos.get()); ++i) {
         const auto* info = sk_X509_INFO_value(infos.get(), i);
         if (info->x509 != nullptr) {
-            if (X509_STORE_add_cert(store.get(), info->x509) != 1) {
-                const auto err = ::ERR_peek_last_error();
-                if (ERR_GET_LIB(err) != ERR_LIB_X509 || ERR_GET_REASON(err) != X509_R_CERT_ALREADY_IN_HASH_TABLE) {
-                    throw_tls_credential_error("load_verify_pem");
-                }
-                ::ERR_clear_error();
-            }
+            add_trust_store_cert(*store, info->x509, "load_verify_pem");
             ++added;
         }
         if (info->crl != nullptr) {
-            if (X509_STORE_add_crl(store.get(), info->crl) != 1) {
-                const auto err = ::ERR_peek_last_error();
-                if (ERR_GET_LIB(err) != ERR_LIB_X509 || ERR_GET_REASON(err) != X509_R_CERT_ALREADY_IN_HASH_TABLE) {
-                    throw_tls_credential_error("load_verify_pem");
-                }
-                ::ERR_clear_error();
-            }
+            add_trust_store_crl(*store, info->crl, "load_verify_pem");
             ++added;
         }
     }
@@ -861,16 +930,34 @@ tls_trust_store tls_trust_store::load_default() {
         const auto end = remaining.find(separator);
         const auto directory = remaining.substr(0, end);
         if (!directory.empty()) {
-            const std::filesystem::path path{std::u8string_view(reinterpret_cast<const char8_t*>(directory.data()), directory.size())};
+            const auto path = tls_directory_path(directory);
             std::error_code error;
             std::filesystem::directory_iterator entries(path, error);
             if (error && (configured_directory || error != std::errc::no_such_file_or_directory)) {
                 throw std::system_error(error, "reading system TLS trust directory");
             }
-            for (const auto& entry : entries) {
-                const auto filename = entry.path().filename().u8string();
-                const std::string_view name(reinterpret_cast<const char*>(filename.data()), filename.size());
-                if (name.size() < 10 || name[8] != '.') {
+            for (const std::filesystem::directory_iterator end_entries; !error && entries != end_entries; entries.increment(error)) {
+                const auto entry_path = entries->path();
+                const auto filename_path = entry_path.filename();
+                const auto& native_name = filename_path.native();
+                std::array<char, 32> ascii_name{};
+                if (native_name.size() < 10 || native_name.size() > ascii_name.size()) {
+                    continue;
+                }
+                bool ascii = true;
+                for (std::size_t pos = 0; pos < native_name.size(); ++pos) {
+                    const auto unit = native_name[pos];
+                    if (unit < 0x21 || unit > 0x7e) {
+                        ascii = false;
+                        break;
+                    }
+                    ascii_name[pos] = static_cast<char>(unit);
+                }
+                if (!ascii) {
+                    continue;
+                }
+                const std::string_view name(ascii_name.data(), native_name.size());
+                if (name[8] != '.') {
                     continue;
                 }
                 unsigned long expected_hash{};
@@ -905,14 +992,20 @@ tls_trust_store tls_trust_store::load_default() {
                 }
                 bool contiguous = true;
                 for (unsigned long previous = 0; previous < sequence; ++previous) {
-                    std::string sibling;
-                    sibling.reserve(24);
-                    sibling.append(name.substr(0, 9));
+                    std::array<char, 32> sibling{};
+                    std::memcpy(sibling.data(), name.data(), 9);
+                    std::size_t sibling_size = 9;
                     if (crl) {
-                        sibling.push_back('r');
+                        sibling[sibling_size++] = 'r';
                     }
-                    sibling.append(std::to_string(previous));
-                    if (!std::filesystem::exists(path / std::u8string_view(reinterpret_cast<const char8_t*>(sibling.data()), sibling.size()))) {
+                    const auto [digits_end, digits_error] = std::to_chars(sibling.data() + sibling_size, sibling.data() + sibling.size(), previous);
+                    if (digits_error != std::errc{}) {
+                        contiguous = false;
+                        break;
+                    }
+                    sibling_size = static_cast<std::size_t>(digits_end - sibling.data());
+                    std::error_code sibling_error;
+                    if (!std::filesystem::exists(path / std::string_view(sibling.data(), sibling_size), sibling_error) || sibling_error) {
                         contiguous = false;
                         break;
                     }
@@ -920,7 +1013,7 @@ tls_trust_store tls_trust_store::load_default() {
                 if (!contiguous) {
                     continue;
                 }
-                const auto file = make_tls_file_name(entry.path());
+                const auto file = make_tls_file_name(entry_path);
                 std::unique_ptr<X509_STORE, x509_store_deleter> candidate(X509_STORE_new());
                 if (candidate == nullptr || X509_STORE_load_file(candidate.get(), tls_file_name_c_str(file)) != 1) {
                     throw_tls_credential_error("load system TLS trust entry");
@@ -936,9 +1029,9 @@ tls_trust_store tls_trust_store::load_default() {
                     if (certificate == nullptr && revocations == nullptr) {
                         continue;
                     }
-                    const auto* name = crl ? X509_CRL_get_issuer(revocations) : X509_get_subject_name(certificate);
+                    const auto* subject_or_issuer = crl ? X509_CRL_get_issuer(revocations) : X509_get_subject_name(certificate);
                     int hashed = 0;
-                    const auto hash = X509_NAME_hash_ex(name, nullptr, nullptr, &hashed);
+                    const auto hash = X509_NAME_hash_ex(subject_or_issuer, nullptr, nullptr, &hashed);
                     if (hashed != 1) {
                         ERR_clear_error();
                         continue;
@@ -946,10 +1039,15 @@ tls_trust_store tls_trust_store::load_default() {
                     if (hash != expected_hash) {
                         continue;
                     }
-                    if (crl ? X509_STORE_add_crl(store.get(), revocations) != 1 : X509_STORE_add_cert(store.get(), certificate) != 1) {
-                        throw_tls_credential_error(crl ? "copy system TLS trust CRL" : "copy system TLS trust certificate");
+                    if (crl) {
+                        add_trust_store_crl(*store, revocations, "copy system TLS trust CRL");
+                    } else {
+                        add_trust_store_cert(*store, certificate, "copy system TLS trust certificate");
                     }
                 }
+            }
+            if (error && (configured_directory || error != std::errc::no_such_file_or_directory)) {
+                throw std::system_error(error, "reading system TLS trust directory");
             }
         }
         if (end == std::string_view::npos) {

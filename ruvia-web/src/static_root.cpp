@@ -442,7 +442,7 @@ namespace {
         throw std::filesystem::filesystem_error("iterate static file root", canonical_root, ec);
     }
     const std::filesystem::recursive_directory_iterator end;
-    for (; iter != end; iter.increment(ec)) {
+    for (; !ec && iter != end; iter.increment(ec)) {
         const auto& file_path = iter->path();
         ec.clear();
         const auto status = iter->symlink_status(ec);

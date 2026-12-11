@@ -948,8 +948,8 @@ void windows_acceptor::steer(const udp_listener& listener, std::span<const std::
     std::size_t listener_index = listener.index_;
     const udp_listener* initial_listener = nullptr;
     for (const auto& candidate : udp_listeners_) {
-        if (candidate != nullptr && candidate->transport_ == listener.transport_) {
-            if (candidate->admitting_ && !candidate->transport_released_) {
+        if (candidate != nullptr && candidate->transport_ == listener.transport_ && !candidate->transport_released_) {
+            if (candidate->admitting_) {
                 initial_listener = candidate.get();
             }
             if (const auto identified = routed_quic_cid_owner(*candidate->secret_, destination, workers_.size())) {

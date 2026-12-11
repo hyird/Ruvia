@@ -124,16 +124,30 @@ void validate_dns_resolver_config(const dns_resolver_config& config) {
 #if defined(EAI_NODATA) && (EAI_NODATA != EAI_NONAME)
         case EAI_NODATA:
 #endif
+#if defined(_WIN32) && (!defined(EAI_NODATA) || (WSANO_DATA != EAI_NODATA && WSANO_DATA != EAI_NONAME))
+        case WSANO_DATA:
+#endif
             return asio::error::host_not_found;
         case EAI_SERVICE:
             return asio::error::service_not_found;
         case EAI_SOCKTYPE:
             return asio::error::socket_type_not_supported;
+#if !defined(_WIN32) && defined(EAI_OVERFLOW)
+        case EAI_OVERFLOW:
+            return std::make_error_code(std::errc::value_too_large);
+#endif
+#if !defined(_WIN32) && defined(EAI_SYSTEM)
+        case EAI_SYSTEM:
+            return errno != 0 ? std::error_code(errno, std::system_category()) : std::error_code(asio::error::no_recovery);
+#endif
         default:
 #if defined(_WIN32)
-            return {WSAGetLastError(), asio::error::get_system_category()};
+        {
+            const int wsa_error = error != 0 ? error : ::WSAGetLastError();
+            return wsa_error != 0 ? std::error_code(wsa_error, asio::error::get_system_category()) : std::error_code(asio::error::no_recovery);
+        }
 #else
-            return {errno, std::system_category()};
+            return asio::error::no_recovery;
 #endif
     }
 }
