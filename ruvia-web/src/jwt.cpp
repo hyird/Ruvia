@@ -998,6 +998,9 @@ tl::expected<std::string, jwt_error> sign_jwt_with_custom_members(std::string_vi
         jwt_append_json_member(header_json, header_first, "typ", "JWT");
         jwt_append_json_member(header_json, header_first, "kid", options.key_id_.view());
         header_json.push_back('}');
+        if (header_json.size() > max_jwt_header_bytes) {
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT JOSE header exceeds maximum size"));
+        }
         const auto header_size = base64_encoded_size(header_json.size(), base64_padding::forbidden);
         encoded_header_storage.resize(header_size);
         jwt_base64_url_encode_into(encoded_header_storage, header_json.view());
@@ -1241,10 +1244,10 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
 
     std::string parsed_alg;
     std::string parsed_kid;
+    if (parts->header_.size() > max_jwt_encoded_header_bytes) {
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_header, "JWT JOSE header exceeds maximum size"));
+    }
     if (!single_credential.has_value()) {
-        if (parts->header_.size() > max_jwt_encoded_header_bytes) {
-            return tl::unexpected(jwt_error(jwt_error_code::invalid_header, "JWT JOSE header exceeds maximum size"));
-        }
         jwt_decoded_section header_section;
         if (!header_section.decode(parts->header_)) {
             return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT JOSE header is not valid base64url"));
@@ -1285,9 +1288,6 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
         if (parts->header_ == jwt_default_encoded_header(single_algorithm)) {
             parsed_alg.assign(expected_alg);
         } else {
-            if (parts->header_.size() > max_jwt_encoded_header_bytes) {
-                return tl::unexpected(jwt_error(jwt_error_code::invalid_header, "JWT JOSE header exceeds maximum size"));
-            }
             jwt_decoded_section header_section;
             if (!header_section.decode(parts->header_)) {
                 return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT JOSE header is not valid base64url"));

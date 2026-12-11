@@ -2316,3 +2316,32 @@ TEST(Ruvia, slot_pool_accepts_value_worker_operation_timeout_and_typed_on_leave)
     EXPECT_TRUE(timed_out_caught);
     EXPECT_EQ(leave_count, 1);
 }
+
+TEST(Ruvia, slot_pool_release_clears_armed_deadline_before_reacquiring_slot) {
+    using pool_type = ruvia::slot_pool<core_public_surface_test::slot_driver::policy>;
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    core_public_surface_test::slot_driver driver;
+    pool_type pool(driver, 1, loop.worker());
+
+    const auto run = [&]() -> ruvia::task<void> {
+        const auto first = pool.try_acquire();
+        EXPECT_TRUE(first.has_value());
+        if (first.has_value()) {
+            EXPECT_TRUE(pool.arm_deadline(*first, std::chrono::steady_clock::now() + std::chrono::milliseconds(15), core_public_surface_test::slot_driver::deadline_kind::io));
+            pool.release(*first);
+        }
+        const auto second = pool.try_acquire();
+        EXPECT_TRUE(second.has_value());
+        (void)co_await ruvia::sleep_for(loop.worker(), std::chrono::milliseconds(35));
+        EXPECT_FALSE(driver.expired_slot_.has_value());
+        if (second.has_value()) {
+            pool.release(*second);
+        }
+        attachment.request_stop();
+    };
+    auto root = loop.submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}

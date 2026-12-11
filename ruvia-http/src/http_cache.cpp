@@ -307,7 +307,7 @@ struct targeted_cache_control_access final {
     template <typename input_type>
     [[nodiscard]] static std::optional<cache_control> parse(input_type input) {
         http_structured_parser<input_type> parser{std::move(input)};
-        parser.ows();
+        parser.spaces();
         if (parser.empty()) {
             return std::nullopt;
         }

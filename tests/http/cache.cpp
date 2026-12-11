@@ -1525,3 +1525,18 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_rejects_excessive_members_or_par
     }
     EXPECT_FALSE(ruvia::parse_targeted_cache_control(many_params).has_value());
 }
+
+TEST(RuviaHttpPublicApi, targeted_cache_control_rejects_leading_tab_and_falls_back_to_cache_control) {
+    EXPECT_FALSE(ruvia::parse_targeted_cache_control("\tmax-age=600").has_value());
+    EXPECT_TRUE(ruvia::parse_targeted_cache_control(" max-age=600").has_value());
+
+    const std::array headers{
+        ruvia::http_header_view{"CDN-Cache-Control", "\tmax-age=600, public"},
+        ruvia::http_header_view{"Cache-Control", "private, no-store"},
+    };
+    const std::array targets{ruvia::borrowed_text{"CDN-Cache-Control"}};
+    const auto resolved = ruvia::resolve_targeted_cache_control(headers, targets);
+    EXPECT_FALSE(resolved.targeted_);
+    EXPECT_TRUE(resolved.control_.no_store());
+    EXPECT_TRUE(resolved.control_.is_private());
+}

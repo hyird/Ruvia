@@ -369,6 +369,10 @@ private:
 }
 
 [[nodiscard]] inline response_file_snapshot snapshot_native_file(HANDLE descriptor, std::error_code& ec) noexcept {
+    if (::GetFileType(descriptor) != FILE_TYPE_DISK) {
+        ec = std::make_error_code(std::errc::not_supported);
+        return {};
+    }
     FILE_ID_INFO id{};
     FILE_STANDARD_INFO standard{};
     FILE_BASIC_INFO basic{};
@@ -394,7 +398,7 @@ private:
 // FILE_SHARE_DELETE lets a served file be renamed or replaced while a handle
 // to it stays open, as POSIX allows.
 inline constexpr DWORD native_file_share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-inline constexpr DWORD native_file_open_flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN;
+inline constexpr DWORD native_file_open_flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS;
 
 // The one open of a file by path; every response, index and read handle
 // starts here.

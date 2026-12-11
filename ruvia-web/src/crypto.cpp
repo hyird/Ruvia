@@ -30,6 +30,11 @@ namespace ruvia {
 namespace {
 
 static_assert(cookie_signature_size == base64_encoded_size(hmac_digest_size(hmac_digest::sha256)));
+inline constexpr unsigned char empty_openssl_byte = 0;
+
+[[nodiscard]] const unsigned char* openssl_input_ptr(byte_view bytes) noexcept {
+    return bytes.empty() ? &empty_openssl_byte : reinterpret_cast<const unsigned char*>(bytes.data());
+}
 
 [[nodiscard]] const EVP_MD* openssl_hmac_md(hmac_digest digest) noexcept {
     switch (digest) {
@@ -66,7 +71,7 @@ bool constant_time_bytes_equal(byte_view left, byte_view right) noexcept {
 
 bool compute_sha256(byte_view bytes, std::span<std::byte, sha256_digest_size> digest) noexcept {
     unsigned int size = 0;
-    if (EVP_Digest(bytes.data(), bytes.size(), reinterpret_cast<unsigned char*>(digest.data()), &size, EVP_sha256(), nullptr) != 1) {
+    if (EVP_Digest(openssl_input_ptr(bytes), bytes.size(), reinterpret_cast<unsigned char*>(digest.data()), &size, EVP_sha256(), nullptr) != 1) {
         ERR_clear_error();
         return false;
     }
@@ -165,7 +170,7 @@ bool compute_hmac(hmac_digest digest, byte_view key, byte_view message, mutable_
         return false;
     }
     unsigned int mac_size = 0;
-    if (::HMAC(md, key.data(), static_cast<int>(key.size()), reinterpret_cast<const unsigned char*>(message.data()), message.size(), reinterpret_cast<unsigned char*>(output.data()), &mac_size) == nullptr) {
+    if (::HMAC(md, openssl_input_ptr(key), static_cast<int>(key.size()), openssl_input_ptr(message), message.size(), reinterpret_cast<unsigned char*>(output.data()), &mac_size) == nullptr) {
         ERR_clear_error();
         return false;
     }
@@ -173,6 +178,9 @@ bool compute_hmac(hmac_digest digest, byte_view key, byte_view message, mutable_
 }
 
 bool fill_random_bytes(mutable_byte_view bytes) noexcept {
+    if (bytes.empty()) {
+        return true;
+    }
     if (RAND_bytes_ex(nullptr, reinterpret_cast<unsigned char*>(bytes.data()), bytes.size(), 0) != 1) {
         ERR_clear_error();
         return false;
@@ -451,7 +459,7 @@ tl::expected<std::string, asymmetric_crypto_error> sign_asymmetric(asymmetric_si
         ERR_clear_error();
         return tl::unexpected(asymmetric_crypto_error::crypto_failure);
     }
-    const auto* const msg_bytes = reinterpret_cast<const unsigned char*>(message.data());
+    const auto* const msg_bytes = openssl_input_ptr(message);
     std::size_t sig_len = 0;
     if (EVP_DigestSign(ctx.get(), nullptr, &sig_len, msg_bytes, message.size()) != 1 || sig_len == 0) {
         ERR_clear_error();
@@ -505,7 +513,7 @@ tl::expected<void, asymmetric_crypto_error> verify_asymmetric(asymmetric_signatu
         ERR_clear_error();
         return tl::unexpected(asymmetric_crypto_error::crypto_failure);
     }
-    const int verified = EVP_DigestVerify(ctx.get(), sig_ptr, sig_len, reinterpret_cast<const unsigned char*>(message.data()), message.size());
+    const int verified = EVP_DigestVerify(ctx.get(), sig_ptr, sig_len, openssl_input_ptr(message), message.size());
     if (verified == 1) {
         return {};
     }

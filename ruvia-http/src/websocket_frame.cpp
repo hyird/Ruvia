@@ -107,7 +107,8 @@ void websocket_inbound_assembler::release_completed(websocket_receive_storage& s
 
 void websocket_inbound_assembler::discard(websocket_receive_storage& storage) noexcept {
     state_.template emplace<websocket_inbound_idle>();
-    release_completed(storage);
+    http_clear_string_retaining_small(message_, 0);
+    storage.settle(websocket_receive_storage::slot::reassembly, message_);
 }
 
 websocket_inbound_result websocket_inbound_assembler::accept(const websocket_frame_view& frame, protocol_byte_limit message_limit, websocket_receive_storage& storage) {

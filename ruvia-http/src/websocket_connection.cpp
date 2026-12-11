@@ -483,6 +483,11 @@ websocket_feed_status websocket_connection::feed(std::string_view input) & {
 
 std::optional<websocket_event> websocket_connection::next_event() & {
     using close_phase_type = impl_type::close_phase_type;
+    const auto release_receive_buffers = [this]() noexcept {
+        impl_->assembler_.discard(impl_->receive_storage_);
+        http_clear_string_retaining_small(impl_->inbound_inflated_, 0);
+        impl_->receive_storage_.settle(detail::websocket_receive_storage::slot::inflate, impl_->inbound_inflated_);
+    };
     try {
         // The last delivered message expires now. Its size is peer-controlled up
         // to the message limit, so only a bounded buffer stays for the next one.
@@ -491,7 +496,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
         impl_->needed_input_bytes_ = 0;
         impl_->stalled_input_size_ = 0;
         if (impl_->close_phase_ == close_phase_type::final_output_queued || impl_->close_phase_ == close_phase_type::transport_end_ready || impl_->close_phase_ == close_phase_type::closed) {
-            impl_->assembler_.discard(impl_->receive_storage_);
+            release_receive_buffers();
             return websocket_event::make_transport_end();
         }
         if (impl_->close_phase_ == close_phase_type::handshake_output_queued) {
@@ -499,6 +504,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
             return std::nullopt;
         }
         if (impl_->close_phase_ == close_phase_type::awaiting_peer_eof) {
+            release_receive_buffers();
             impl_->pending_consume_ = 0;
             impl_->input_->clear_retaining_small(websocket_retained_buffer_bytes);
             return std::nullopt;
@@ -506,13 +512,13 @@ std::optional<websocket_event> websocket_connection::next_event() & {
 
         impl_->assembler_.release_completed(impl_->receive_storage_);
 
-        const auto protocol_failure_event = [this](websocket_protocol_failure failure) {
+        const auto protocol_failure_event = [this, &release_receive_buffers](websocket_protocol_failure failure) {
+            release_receive_buffers();
             const websocket_close_code close_code(websocket_protocol_failure_close_code(failure));
             impl_->fail(close_code);
             impl_->record_termination(websocket_failure_termination(failure));
             return websocket_event::protocol_error(close_code);
         };
-
         const websocket_frame_read_options frame_options{
             .permessage_deflate_ = impl_->deflate_.has_value(),
             .masking_ = impl_->role_ == websocket_connection_role::server ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
@@ -522,7 +528,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
             if (const auto* need_input = read.get_if<websocket_frame_need_input>()) {
                 if (impl_->eof_received_) {
                     impl_->finish_at_eof();
-                    impl_->assembler_.discard(impl_->receive_storage_);
+                    release_receive_buffers();
                     return websocket_event::make_transport_end();
                 }
                 impl_->stalled_input_size_ = impl_->pending_input_bytes();
@@ -578,7 +584,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
                     impl_->record_termination(websocket_termination::local_close);
                 }
                 // No continuation can complete a message after the peer Close.
-                impl_->assembler_.discard(impl_->receive_storage_);
+                release_receive_buffers();
                 return websocket_event::close(code, reason);
             }
 
@@ -598,6 +604,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
                 if (inflate_result != websocket_inflate_status::ok) {
                     return protocol_failure_event(websocket_protocol_failure::protocol_error);
                 }
+                impl_->assembler_.release_completed(impl_->receive_storage_);
                 payload = impl_->inbound_inflated_;
             }
             if (message.opcode() == websocket_opcode::text && !is_valid_utf8(payload)) {
@@ -618,6 +625,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
         // later assembler/deflate/output operation fails, retrying that frame is
         // no longer well-defined. The transport has not ended yet, so the plan
         // and abort() must still tell the driver to end it, as after EOF.
+        release_receive_buffers();
         if (impl_->close_phase_ != close_phase_type::closed) {
             impl_->close_phase_ = close_phase_type::transport_end_ready;
         }

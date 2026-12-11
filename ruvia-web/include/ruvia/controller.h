@@ -638,6 +638,18 @@ private:
 template <typename... paths_type>
 ruvia_path_list(paths_type&&...) -> ruvia_path_list<sizeof...(paths_type)>;
 
+[[nodiscard]] inline std::string_view require_extended_connect_protocol(std::string_view protocol) {
+    if (protocol.empty()) {
+        throw std::invalid_argument("extended CONNECT protocol must not be empty");
+    }
+    if (!is_valid_http_header_name(protocol)) {
+        throw std::invalid_argument("CONNECT protocol must be an HTTP token");
+    }
+    if (http_ascii_equals_ignore_case(protocol, "websocket")) {
+        throw std::invalid_argument("websocket routes must use websocket() or RUVIA_GET_WS");
+    }
+    return protocol;
+}
 }  // namespace ruvia::detail
 
 #define RUVIA_CONTROLLER_GROUP(prefix, ...)                                                                                                                \
@@ -729,7 +741,7 @@ private:                                                                        
 // paths; controller/group middleware always runs.
 #define RUVIA_CONNECT(authority, handler, ...) RUVIA_DETAIL_CHOOSE_VA_MACRO(RUVIA_DETAIL_ADD_TUNNEL_ROUTE_WITH_ARGS, RUVIA_DETAIL_ADD_TUNNEL_ROUTE_NO_ARGS, __VA_ARGS__)({}, authority, handler __VA_OPT__(, ) __VA_ARGS__)
 
-#define RUVIA_CONNECT_PROTOCOL(protocol, path, handler, ...) RUVIA_DETAIL_CHOOSE_VA_MACRO(RUVIA_DETAIL_ADD_TUNNEL_ROUTE_WITH_ARGS, RUVIA_DETAIL_ADD_TUNNEL_ROUTE_NO_ARGS, __VA_ARGS__)(protocol, path, handler __VA_OPT__(, ) __VA_ARGS__)
+#define RUVIA_CONNECT_PROTOCOL(protocol, path, handler, ...) RUVIA_DETAIL_CHOOSE_VA_MACRO(RUVIA_DETAIL_ADD_TUNNEL_ROUTE_WITH_ARGS, RUVIA_DETAIL_ADD_TUNNEL_ROUTE_NO_ARGS, __VA_ARGS__)(::ruvia::detail::require_extended_connect_protocol(protocol), path, handler __VA_OPT__(, ) __VA_ARGS__)
 
 #define RUVIA_DETAIL_ADD_WS_ROUTE_NO_ARGS(path, handler) ruvia_controller_access_type::add_websocket_route(*ruvia_scope_, ::ruvia::http_known_method::get, path, RUVIA_DETAIL_BIND_WS_ROUTE(handler), ruvia_controller_access_type::template make_middlewares<>())
 

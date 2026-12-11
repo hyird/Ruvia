@@ -1727,3 +1727,96 @@ TEST(Ruvia, route_group_binds_group_level_models_for_callback_and_named_groups) 
     attachment.run();
     std::move(root).take_value();
 }
+
+TEST(Ruvia, router_rejects_invalid_connect_protocol_and_charges_interrupted_body_reads) {
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io);
+    const auto loop = attachment.loop();
+    ruvia::test::tcp_port_reservation port(io);
+
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::router routes(loop.worker());
+        const auto noop_tunnel = [](ruvia::upgraded_context&, ruvia::http_tunnel&) -> ruvia::task<void> {
+            co_return;
+        };
+        EXPECT_THROW(routes.connect_protocol("", "/tunnel", noop_tunnel), std::invalid_argument);
+        EXPECT_THROW(routes.connect_protocol("websocket", "/ws", noop_tunnel), std::invalid_argument);
+        EXPECT_THROW(routes.connect_protocol("WebSocket", "/ws2", noop_tunnel), std::invalid_argument);
+        auto grp = routes.group("/g");
+        EXPECT_THROW(grp.connect_protocol("", "/tunnel", noop_tunnel), std::invalid_argument);
+        EXPECT_THROW(grp.connect_protocol("WebSocket", "/ws", noop_tunnel), std::invalid_argument);
+
+        routes.post<ruvia::body_limit<100>>("/capped", [](ruvia::context& ctx) -> ruvia::task<ruvia::http_response> {
+            bool timed_out = false;
+            try {
+                (void)co_await ctx.read_body_text({.timeout_ = std::chrono::milliseconds(20)});
+            } catch (const std::system_error& err) {
+                timed_out = (err.code() == std::errc::timed_out);
+            }
+            EXPECT_TRUE(timed_out);
+            // Subsequent streaming read must enforce remaining quota (100 - 60 = 40 < 80 -> 413).
+            while (const auto chunk = co_await ctx.body_stream().read_text()) {
+                (void)chunk;
+            }
+            co_return ctx.text("unreachable");
+        });
+        routes.freeze();
+
+        ruvia::http_server server(
+            loop,
+            {.request_stream_ = [&routes](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
+        }});
+        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+            asio::ip::tcp::socket client_sock(io);
+            auto connected = co_await ruvia::async_asio([&](auto handler) {
+                client_sock.async_connect(port.endpoint(), std::move(handler));
+            });
+            EXPECT_TRUE(connected.ok());
+
+            const std::string head_and_first_chunk =
+                "POST /capped HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                "3c\r\n" +
+                std::string(60, 'a') + "\r\n";
+            auto wrote1 = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+                asio::async_write(client_sock, asio::buffer(head_and_first_chunk), std::move(handler));
+            });
+            EXPECT_TRUE(wrote1.ok());
+
+            (void)co_await ruvia::sleep_for(loop.worker(), std::chrono::milliseconds(40));
+
+            const std::string second_chunk = "50\r\n" + std::string(80, 'b') + "\r\n0\r\n\r\n";
+            (void)co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+                asio::async_write(client_sock, asio::buffer(second_chunk), std::move(handler));
+            });
+
+            std::string raw_resp;
+            std::array<char, 512> buf{};
+            for (;;) {
+                auto rd = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+                    client_sock.async_read_some(asio::buffer(buf), std::move(handler));
+                });
+                if (!rd.ok() || rd.value() == 0) {
+                    break;
+                }
+                raw_resp.append(buf.data(), rd.value());
+            }
+            EXPECT_TRUE(raw_resp.starts_with("HTTP/1.1 413 ")) << raw_resp;
+            std::error_code ec;
+            client_sock.close(ec);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = loop.submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}

@@ -139,7 +139,8 @@ enum class mariadb_temporal_kind : std::uint8_t {
         if (value.negative_) {
             *out++ = '-';
         }
-        put_number(value.hour_, value.hour_ >= 100 ? 3 : 2);
+        const auto total_hours = static_cast<std::uint64_t>(value.day_) * 24ULL + value.hour_;
+        put_number(total_hours, (std::max)(2U, static_cast<unsigned>(decimal_size(total_hours))));
     }
     *out++ = ':';
     put_number(value.minute_, 2);

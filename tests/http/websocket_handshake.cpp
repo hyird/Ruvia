@@ -2979,3 +2979,64 @@ TEST(Ruvia, websocket_extended_connect_rejects_connection_specific_response_fiel
         EXPECT_EQ(selected.error(), ruvia::websocket_client_handshake_error::forbidden_field);
     }
 }
+
+TEST(Ruvia, websocket_deflate_accepts_bfinal_blocks_and_settles_receive_storage_budget_on_failure) {
+    // 1. RFC 7692 §7.2.1 permits compressed frames ending in a BFINAL=1 block
+    // with the trailing 0x00 0x00 0xFF 0xFF stripped.
+    {
+        http_io_buffer server_in;
+        websocket_connection server(server_in, {.compression_ = {.enabled_ = true}});
+        // Masked client RSV1+FIN text frames: "\x01" -> "" and "\xF2\x48\xCD\xC9\xC9\x07\x04" -> "Hello" (zero mask key).
+        const std::string empty_bfinal_frame("\xC1\x81\x00\x00\x00\x00\x01", 7);
+        const std::string hello_bfinal_frame("\xC1\x87\x00\x00\x00\x00\xF2\x48\xCD\xC9\xC9\x07\x04", 13);
+        ASSERT_EQ(server.feed(empty_bfinal_frame), websocket_feed_status::accepted);
+        const auto ev1 = server.next_event();
+        ASSERT_TRUE(ev1.has_value() && ev1->message() != nullptr);
+        EXPECT_EQ(ev1->message()->text(), "");
+
+        ASSERT_EQ(server.feed(hello_bfinal_frame), websocket_feed_status::accepted);
+        const auto ev2 = server.next_event();
+        ASSERT_TRUE(ev2.has_value() && ev2->message() != nullptr);
+        EXPECT_EQ(ev2->message()->text(), "Hello");
+    }
+
+    // 2. Protocol failure after fragmented reassembly/inflate growth settles the
+    // shared websocket_receive_storage_budget back to 0 inside next_event().
+    {
+        std::size_t live_budget_bytes = 0;
+        const ruvia::websocket_receive_storage_budget budget{
+            .resize_ = [](void* ctx, std::size_t bytes) noexcept {
+            *static_cast<std::size_t*>(ctx) = bytes;
+            return true;
+        },
+            .context_ = &live_budget_bytes,
+        };
+        http_io_buffer server_in;
+        websocket_connection server(server_in, {
+                                                   .message_limit_ = protocol_byte_limit::limited(128),
+                                                   .receive_storage_ = budget,
+                                               });
+        auto append_masked_fragment = [](std::string& wire, std::uint8_t first_byte, std::string_view payload) {
+            wire.push_back(static_cast<char>(first_byte));
+            wire.push_back(static_cast<char>(0x80U | static_cast<std::uint8_t>(payload.size())));
+            wire.append(4, '\0');
+            wire.append(payload);
+        };
+        std::string frag1;
+        append_masked_fragment(frag1, 0x01U, std::string(60, 'a'));
+        std::string frag2;
+        append_masked_fragment(frag2, 0x00U, std::string(40, 'b'));
+        ASSERT_EQ(server.feed(frag1 + frag2), websocket_feed_status::accepted);
+        EXPECT_FALSE(server.next_event().has_value());
+        EXPECT_GT(live_budget_bytes, std::size_t{0});
+
+        // Third fragment exceeds message_limit_ (100 + 50 > 128) -> Close 1009, budget settled to 0.
+        std::string frag3;
+        append_masked_fragment(frag3, 0x80U, std::string(50, 'c'));
+        ASSERT_EQ(server.feed(frag3), websocket_feed_status::accepted);
+        const auto err_ev = server.next_event();
+        ASSERT_TRUE(err_ev.has_value() && err_ev->protocol_error() != nullptr);
+        EXPECT_EQ(err_ev->protocol_error()->close_code().value(), std::uint16_t{1009});
+        EXPECT_EQ(live_budget_bytes, std::size_t{0});
+    }
+}

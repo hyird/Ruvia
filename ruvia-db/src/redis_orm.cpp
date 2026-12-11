@@ -1221,7 +1221,10 @@ redis_orm_write_builder::redis_orm_write_builder(std::string_view storage_prefix
     add_resp_serialized_size(total_args, mutation_arguments);
     remaining_args_ = total_args - 2;
 
-    const std::size_t estimated_tail_bytes = 64U + storage_prefix.size() + id.size() + required_count * 24U + mutation_arguments * 24U;
+    std::size_t estimated_tail_bytes = 64U;
+    add_resp_serialized_size(estimated_tail_bytes, storage_prefix.size() + id.size());
+    add_resp_serialized_size(estimated_tail_bytes, required_count <= (std::numeric_limits<std::size_t>::max)() / 24U ? required_count * 24U : (std::numeric_limits<std::size_t>::max)());
+    add_resp_serialized_size(estimated_tail_bytes, mutation_arguments <= (std::numeric_limits<std::size_t>::max)() / 24U ? mutation_arguments * 24U : (std::numeric_limits<std::size_t>::max)());
     call_ = begin_redis_evalsha(redis_orm_write_script().sha1(), {.argument_count_ = total_args, .tail_capacity_ = estimated_tail_bytes});
 
     append_arg("1");

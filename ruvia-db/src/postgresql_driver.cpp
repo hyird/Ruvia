@@ -94,8 +94,8 @@ constexpr std::int64_t pg_epoch_days_offset = 10957LL;
 constexpr std::int64_t pg_epoch_micros_offset = pg_epoch_days_offset * 86'400'000'000LL;
 // 公历每 400 年重复一次。先平移到 chrono::year 可表示的年份，再补回真实年份。
 constexpr std::chrono::days pg_calendar_cycle{146097};
-constexpr std::int64_t min_chrono_unix_days = std::chrono::sys_days{std::chrono::year::min() / std::chrono::January / std::chrono::day{1}}.time_since_epoch().count();
-constexpr std::int64_t max_chrono_unix_days = std::chrono::sys_days{std::chrono::year::max() / std::chrono::December / std::chrono::day{31}}.time_since_epoch().count();
+constexpr std::int64_t min_chrono_unix_days = std::chrono::sys_days{(std::chrono::year::min)() / std::chrono::January / std::chrono::day{1}}.time_since_epoch().count();
+constexpr std::int64_t max_chrono_unix_days = std::chrono::sys_days{(std::chrono::year::max)() / std::chrono::December / std::chrono::day{31}}.time_since_epoch().count();
 constexpr std::int64_t min_four_digit_unix_days = std::chrono::sys_days{std::chrono::year{0} / std::chrono::January / std::chrono::day{1}}.time_since_epoch().count();
 constexpr std::int64_t max_four_digit_unix_days = std::chrono::sys_days{std::chrono::year{9999} / std::chrono::December / std::chrono::day{31}}.time_since_epoch().count();
 

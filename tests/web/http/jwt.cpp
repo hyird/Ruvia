@@ -1489,3 +1489,27 @@ TEST(Ruvia, jwt_verify_claims_strict_unknown_fields_whitelists_rfc7519_claims_an
     EXPECT_EQ(taken_issues[0].field(), "rogue");
     EXPECT_TRUE(strict_rejected.error().issues().empty());
 }
+
+TEST(Ruvia, jwt_enforces_max_jose_header_bytes_on_signing_and_single_key_precheck) {
+    const std::string secret(32, 'k');
+    const std::string huge_kid(ruvia::max_jwt_header_bytes, 'x');
+    const auto sign_res = ruvia::sign_jwt({
+        .key_ = ruvia::jwt_signing_key::hs256(secret),
+        .key_id_ = huge_kid,
+        .subject_ = "u1",
+    });
+    ASSERT_FALSE(sign_res.has_value());
+    EXPECT_EQ(sign_res.error().code(), ruvia::jwt_error_code::invalid_options);
+
+    // Oversized JOSE header in single-key mode must report invalid_header (Step 2)
+    // rather than signature_mismatch.
+    const std::string oversized_header_json = R"({"alg":"HS256","kid":")" + std::string(ruvia::max_jwt_header_bytes + 64, 'a') + R"("})";
+    const std::string forged = wire_base64url(oversized_header_json) + "." + wire_base64url(R"({"exp":4102444800})") + "." + std::string(43, 'A');
+    const auto verify_res = ruvia::verify_jwt({
+        .token_ = forged,
+        .key_ = ruvia::jwt_verifier::hs256(secret),
+        .max_token_bytes_ = 65536,
+    });
+    ASSERT_FALSE(verify_res.has_value());
+    EXPECT_EQ(verify_res.error().code(), ruvia::jwt_error_code::invalid_header);
+}

@@ -472,14 +472,17 @@ struct sql_token final {
     };
     kind_type kind_{kind_type::eof};
     std::string_view text_{};
+    char quote_{'\0'};
 };
 
-[[nodiscard]] bool is_ascii_alpha(char ch) noexcept {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
+[[nodiscard]] bool is_sql_ident_start(char ch) noexcept {
+    const auto byte = static_cast<unsigned char>(ch);
+    return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || byte == '_' || byte >= 0x80;
 }
 
-[[nodiscard]] bool is_ascii_ident_char(char ch) noexcept {
-    return is_ascii_alpha(ch) || (ch >= '0' && ch <= '9') || ch == '$';
+[[nodiscard]] bool is_sql_ident_char(char ch) noexcept {
+    const auto byte = static_cast<unsigned char>(ch);
+    return is_sql_ident_start(ch) || (byte >= '0' && byte <= '9') || byte == '$';
 }
 
 [[nodiscard]] char ascii_lower(char ch) noexcept {
@@ -496,15 +499,6 @@ struct sql_token final {
         }
     }
     return true;
-}
-
-[[nodiscard]] std::string to_lower_ascii(std::string_view text) {
-    std::string out;
-    out.reserve(text.size());
-    for (const char ch : text) {
-        out.push_back(ascii_lower(ch));
-    }
-    return out;
 }
 
 [[nodiscard]] sql_token next_sql_token(std::string_view& sql, bool* saw_ambiguous = nullptr) noexcept {
@@ -575,6 +569,53 @@ struct sql_token final {
             }
             continue;
         }
+        if ((ch == 'U' || ch == 'u') && sql.size() >= 3 && sql[1] == '&' && (sql[2] == '\'' || sql[2] == '"')) {
+            const char quote = sql[2];
+            sql.remove_prefix(3);
+            while (!sql.empty()) {
+                if (sql.front() == quote) {
+                    sql.remove_prefix(1);
+                    if (!sql.empty() && sql.front() == quote) {
+                        sql.remove_prefix(1);
+                        continue;
+                    }
+                    break;
+                }
+                sql.remove_prefix(1);
+            }
+            std::string_view probe = sql;
+            while (!probe.empty() && (probe.front() == ' ' || probe.front() == '\t' || probe.front() == '\r' || probe.front() == '\n' || probe.front() == '\f' || probe.front() == '\v')) {
+                probe.remove_prefix(1);
+            }
+            if (probe.size() >= 8 && ascii_iequals(probe.substr(0, 7), "UESCAPE") && !is_sql_ident_char(probe[7])) {
+                probe.remove_prefix(7);
+                while (!probe.empty() && (probe.front() == ' ' || probe.front() == '\t' || probe.front() == '\r' || probe.front() == '\n' || probe.front() == '\f' || probe.front() == '\v')) {
+                    probe.remove_prefix(1);
+                }
+                if (!probe.empty() && probe.front() == '\'') {
+                    probe.remove_prefix(1);
+                    while (!probe.empty()) {
+                        if (probe.front() == '\'') {
+                            probe.remove_prefix(1);
+                            if (!probe.empty() && probe.front() == '\'') {
+                                probe.remove_prefix(1);
+                                continue;
+                            }
+                            break;
+                        }
+                        probe.remove_prefix(1);
+                    }
+                    sql = probe;
+                }
+            }
+            if (saw_ambiguous != nullptr) {
+                *saw_ambiguous = true;
+            }
+            if (quote == '\'') {
+                continue;
+            }
+            return {sql_token::kind_type::punct, "&", '\0'};
+        }
         if (ch == '\'') {
             sql.remove_prefix(1);
             bool closed = false;
@@ -607,9 +648,9 @@ struct sql_token final {
             }
             continue;
         }
-        if (ch == '$' && sql.size() >= 2 && (sql[1] == '$' || is_ascii_alpha(sql[1]))) {
+        if (ch == '$' && sql.size() >= 2 && (sql[1] == '$' || is_sql_ident_start(sql[1]))) {
             std::size_t end_tag = 1;
-            while (end_tag < sql.size() && is_ascii_ident_char(sql[end_tag]) && sql[end_tag] != '$') {
+            while (end_tag < sql.size() && is_sql_ident_char(sql[end_tag]) && sql[end_tag] != '$') {
                 ++end_tag;
             }
             if (end_tag < sql.size() && sql[end_tag] == '$') {
@@ -649,11 +690,11 @@ struct sql_token final {
             if (!closed && saw_ambiguous != nullptr) {
                 *saw_ambiguous = true;
             }
-            return {sql_token::kind_type::quoted_identifier, std::string_view(start, len)};
+            return {sql_token::kind_type::quoted_identifier, std::string_view(start, len), quote};
         }
-        if (is_ascii_ident_char(ch)) {
+        if (is_sql_ident_char(ch)) {
             std::size_t len = 1;
-            while (len < sql.size() && is_ascii_ident_char(sql[len])) {
+            while (len < sql.size() && is_sql_ident_char(sql[len])) {
                 ++len;
             }
             const auto word = sql.substr(0, len);
@@ -667,13 +708,28 @@ struct sql_token final {
     return {sql_token::kind_type::eof, {}};
 }
 
-void push_normalized_table_tag(std::vector<std::string>& out, std::string_view schema, std::string_view table) {
-    if (table.empty()) {
+[[nodiscard]] std::string normalize_sql_table_token(const sql_token& tok) {
+    std::string out;
+    out.reserve(tok.text_.size());
+    for (std::size_t i = 0; i < tok.text_.size(); ++i) {
+        const char ch = tok.text_[i];
+        if (tok.kind_ == sql_token::kind_type::quoted_identifier && tok.quote_ != '\0' && ch == tok.quote_ && i + 1 < tok.text_.size() && tok.text_[i + 1] == tok.quote_) {
+            out.push_back(ascii_lower(ch));
+            ++i;
+            continue;
+        }
+        out.push_back(ascii_lower(ch));
+    }
+    return out;
+}
+
+void push_normalized_table_tag(std::vector<std::string>& out, const sql_token& schema, const sql_token& table) {
+    if (table.text_.empty()) {
         return;
     }
-    auto lower_table = to_lower_ascii(table);
-    if (!schema.empty()) {
-        std::string qualified = to_lower_ascii(schema);
+    auto lower_table = normalize_sql_table_token(table);
+    if (!schema.text_.empty()) {
+        std::string qualified = normalize_sql_table_token(schema);
         qualified.push_back('.');
         qualified.append(lower_table);
         out.push_back(std::move(qualified));
@@ -800,7 +856,7 @@ void skip_optional_only(std::string_view& sql, bool* saw_ambiguous = nullptr) no
             return false;
         }
         sql = probe;
-        push_normalized_table_tag(out_tags, first.text_, second.text_);
+        push_normalized_table_tag(out_tags, first, second);
         return true;
     }
     sql = remaining;
@@ -815,7 +871,7 @@ void skip_optional_only(std::string_view& sql, bool* saw_ambiguous = nullptr) no
             return true;
         }
     }
-    push_normalized_table_tag(out_tags, {}, first.text_);
+    push_normalized_table_tag(out_tags, {}, first);
     return true;
 }
 
@@ -1205,7 +1261,7 @@ std::string db_cache_generation_key(std::string_view prefix, std::string_view no
     return key;
 }
 
-void extract_sql_read_tags(std::string_view sql, std::vector<std::string>& out_tags) {
+void extract_sql_read_tags_checked(std::string_view sql, std::vector<std::string>& out_tags, bool* saw_ambiguous) {
     std::vector<cte_binding> cte_names;
     std::vector<std::size_t> from_depths;
     std::string_view cursor = sql;
@@ -1214,19 +1270,19 @@ void extract_sql_read_tags(std::string_view sql, std::vector<std::string>& out_t
     auto consume_table_factor = [&]() {
         for (;;) {
             std::string_view probe = cursor;
-            auto next = next_sql_token(probe);
+            auto next = next_sql_token(probe, saw_ambiguous);
             if (next.kind_ == sql_token::kind_type::word && ascii_iequals(next.text_, "LATERAL")) {
                 cursor = probe;
                 continue;
             }
-            skip_optional_only(cursor);
+            skip_optional_only(cursor, saw_ambiguous);
             probe = cursor;
-            next = next_sql_token(probe);
+            next = next_sql_token(probe, saw_ambiguous);
             if (next.kind_ == sql_token::kind_type::punct && next.text_ == "(") {
                 cursor = probe;
                 ++paren_depth;
                 std::string_view inside = cursor;
-                if (is_subquery_starter(next_sql_token(inside))) {
+                if (is_subquery_starter(next_sql_token(inside, saw_ambiguous))) {
                     return;
                 }
                 if (from_depths.empty() || from_depths.back() != paren_depth) {
@@ -1234,12 +1290,12 @@ void extract_sql_read_tags(std::string_view sql, std::vector<std::string>& out_t
                 }
                 continue;
             }
-            (void)read_table_reference(cursor, out_tags, cte_names);
+            (void)read_table_reference(cursor, out_tags, cte_names, saw_ambiguous);
             return;
         }
     };
 
-    sql_token token = next_sql_token(cursor);
+    sql_token token = next_sql_token(cursor, saw_ambiguous);
     while (token.kind_ != sql_token::kind_type::eof) {
         if (token.kind_ == sql_token::kind_type::punct) {
             if (token.text_ == "(") {
@@ -1292,9 +1348,13 @@ void extract_sql_read_tags(std::string_view sql, std::vector<std::string>& out_t
                 from_depths.pop_back();
             }
         }
-        token = next_sql_token(cursor);
+        token = next_sql_token(cursor, saw_ambiguous);
     }
     dedup_sorted(out_tags);
+}
+
+void extract_sql_read_tags(std::string_view sql, std::vector<std::string>& out_tags) {
+    extract_sql_read_tags_checked(sql, out_tags, nullptr);
 }
 
 void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_tags, bool& out_wildcard) {
@@ -1791,11 +1851,16 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
     std::erase_if(entry_tags, [](const std::string& tag) {
         return tag.empty();
     });
+    const bool has_explicit_tags = !entry_tags.empty();
     for (auto& tag : entry_tags) {
         std::ranges::transform(tag, tag.begin(), ascii_lower);
     }
     entry_tags.emplace_back(global_generation_tag);
-    extract_sql_read_tags(database.sql(), entry_tags);
+    bool read_tags_ambiguous = false;
+    extract_sql_read_tags_checked(database.sql(), entry_tags, &read_tags_ambiguous);
+    if (read_tags_ambiguous && !has_explicit_tags) {
+        co_return co_await std::move(database)(options);
+    }
     std::vector<std::string> gen_keys;
     gen_keys.reserve(entry_tags.size());
     for (const auto& tag : entry_tags) {

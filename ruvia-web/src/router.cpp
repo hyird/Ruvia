@@ -110,8 +110,21 @@ public:
         try {
             if (upstream_read_all_fn_ != nullptr && consumed_ == 0) {
                 const auto effective_limit = limit_ ? (std::min)(max_bytes, *limit_) : max_bytes;
+                const auto before = body.size();
+                struct account_partial_read final {
+                    const std::string& body_;
+                    std::size_t before_;
+                    std::size_t& consumed_;
+                    bool committed_{false};
+                    ~account_partial_read() {
+                        if (!committed_ && body_.size() > before_) {
+                            consumed_ += body_.size() - before_;
+                        }
+                    }
+                } guard{body, before, consumed_};
                 auto result = co_await upstream_read_all_fn_(upstream_read_all_target_, body, reservation, effective_limit, std::move(operation));
-                consumed_ = result.size();
+                guard.committed_ = true;
+                consumed_ = body.size() > before ? body.size() - before : result.size();
                 co_return result;
             }
             if (body.size() > max_bytes) {

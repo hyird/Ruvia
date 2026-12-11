@@ -3269,4 +3269,71 @@ TEST(Ruvia, db_transaction_explicitly_rejects_cached_queries_and_repository_opti
     });
 }
 
+TEST(Ruvia, db_query_result_cache_handles_utf8_identifiers_doubled_quotes_and_pg_unicode_identifiers) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
+        {
+            {.rows_ = {"u_old"}},
+            {.column_ = "", .command_ = "UPDATE 1"},
+            {.rows_ = {"u_new"}},
+            {.rows_ = {"pg_old"}},
+            {.column_ = "", .command_ = "UPDATE 1"},
+            {.rows_ = {"pg_new"}},
+            {.rows_ = {"q_old"}},
+            {.rows_ = {"q_after_invalidate"}},
+        });
+    auto config = peer.config();
+#else
+    peer_type peer(std::vector<peer_type::maria_reply>({
+                       {.rows_ = {"u_old"}},
+                       {.column_ = "", .affected_rows_ = 1},
+                       {.rows_ = {"u_new"}},
+                       {.rows_ = {"pg_old"}},
+                       {.column_ = "", .affected_rows_ = 1},
+                       {.rows_ = {"pg_new"}},
+                       {.rows_ = {"q_old"}},
+                       {.rows_ = {"q_after_invalidate"}},
+                   }),
+        peer_type::after_startup::idle);
+    auto config = peer.config();
+    config.driver_ = db_driver::mariadb;
+    config.username_ = "test";
+#endif
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    db_client client(attachment.loop(), config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+
+        const auto read_cell = [&db](const db_query& q) -> task<std::string> {
+            const auto rows = co_await db.query(q);
+            co_return rows[0][0].as<std::string>().value();
+        };
+
+        // 1. Unquoted UTF-8 table name in SELECT invalidated by quoted UTF-8 UPDATE.
+        db_query utf8_q;
+        utf8_q.select(db_expr::raw_sql("(SELECT v FROM 用户 LIMIT 1)")).cache({.id_ = "utf8-tbl"});
+        EXPECT_EQ(co_await read_cell(utf8_q), "u_old");
+        EXPECT_EQ(co_await read_cell(utf8_q), "u_old");
+        (void)co_await db.execute("UPDATE \"用户\" SET v = 'u_new'");
+        EXPECT_EQ(co_await read_cell(utf8_q), "u_new");
+
+        // 2. PostgreSQL Unicode identifier UPDATE U&"\0072ecords" invalidates cached "records".
+        EXPECT_EQ(co_await read_one(db), "pg_old");
+        EXPECT_EQ(co_await read_one(db), "pg_old");
+        (void)co_await db.execute(R"(UPDATE U&"\0072ecords" SET v = 'pg_new')");
+        EXPECT_EQ(co_await read_one(db), "pg_new");
+
+        // 3. Doubled quote in quoted identifier ("my""tbl") normalizes to "my\"tbl".
+        db_query quoted_q;
+        quoted_q.select(db_expr::column("v")).from("my\"tbl").cache({.id_ = "doubled-quote"});
+        EXPECT_EQ(co_await read_cell(quoted_q), "q_old");
+        EXPECT_EQ(co_await read_cell(quoted_q), "q_old");
+        co_await db.query_result_cache().invalidate_tags("my\"tbl");
+        EXPECT_EQ(co_await read_cell(quoted_q), "q_after_invalidate");
+    });
+}
+
 }  // namespace query_cache_test

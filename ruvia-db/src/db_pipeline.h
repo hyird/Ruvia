@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <cctype>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
@@ -432,6 +431,18 @@ namespace ruvia::detail {
     return has_db_socket_readiness(wanted, db_socket_readiness::write) ? config.write_timeout_ : config.read_timeout_;
 }
 
+[[nodiscard]] constexpr unsigned char ascii_lower_byte(unsigned char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch - 'A' + 'a') : ch;
+}
+
+[[nodiscard]] constexpr bool is_ascii_sql_space(unsigned char ch) noexcept {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v';
+}
+
+[[nodiscard]] constexpr bool is_ascii_sql_alnum(unsigned char ch) noexcept {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+}
+
 [[nodiscard]] inline bool ascii_iequals_token(std::string_view lhs, std::string_view rhs) noexcept {
     if (lhs.size() != rhs.size()) {
         return false;
@@ -439,7 +450,7 @@ namespace ruvia::detail {
     for (std::size_t i = 0; i < lhs.size(); ++i) {
         const auto a = static_cast<unsigned char>(lhs[i]);
         const auto b = static_cast<unsigned char>(rhs[i]);
-        if (std::tolower(a) != std::tolower(b)) {
+        if (ascii_lower_byte(a) != ascii_lower_byte(b)) {
             return false;
         }
     }
@@ -449,7 +460,7 @@ namespace ruvia::detail {
 [[nodiscard]] inline std::string_view leading_sql_keyword(std::string_view sql) noexcept {
     std::size_t pos = 0;
     while (pos < sql.size()) {
-        while (pos < sql.size() && std::isspace(static_cast<unsigned char>(sql[pos])) != 0) {
+        while (pos < sql.size() && is_ascii_sql_space(static_cast<unsigned char>(sql[pos]))) {
             ++pos;
         }
         if (pos == sql.size()) {
@@ -491,7 +502,7 @@ namespace ruvia::detail {
         break;
     }
     const std::size_t start = pos;
-    while (pos < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[pos])) != 0 || sql[pos] == '_')) {
+    while (pos < sql.size() && (is_ascii_sql_alnum(static_cast<unsigned char>(sql[pos])) || sql[pos] == '_')) {
         ++pos;
     }
     return sql.substr(start, pos - start);

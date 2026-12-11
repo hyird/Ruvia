@@ -229,8 +229,13 @@ public:
     }
 
     [[nodiscard]] static route_endpoint tunnel(route_stream_handler::invoke_type invoke, std::string_view protocol, http_tunnel_route_config config) {
-        if (!protocol.empty() && !is_valid_http_header_name(protocol)) {
-            throw std::invalid_argument("CONNECT protocol must be an HTTP token");
+        if (!protocol.empty()) {
+            if (!is_valid_http_header_name(protocol)) {
+                throw std::invalid_argument("CONNECT protocol must be an HTTP token");
+            }
+            if (http_ascii_equals_ignore_case(protocol, "websocket")) {
+                throw std::invalid_argument("websocket routes must use websocket() or RUVIA_GET_WS");
+            }
         }
         const auto kind = classify_connect_tunnel(protocol);
         config = validate_tunnel_config(kind, config);
