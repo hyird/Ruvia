@@ -309,6 +309,12 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
         }
     } catch (...) {
         receive_failure = std::current_exception();
+        // The upload writer may be waiting for application content rather
+        // than transport I/O. Stop its queue before joining it; closing the
+        // connection alone cannot wake that worker-side wait.
+        if (upload != nullptr) {
+            upload->output_.stop();
+        }
         connection_.close();
     }
     co_await writers.join();

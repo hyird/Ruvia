@@ -3035,6 +3035,30 @@ TEST(Ruvia, http1_small_upload_completes_with_a_bounded_response_budget) {
     }
 }
 
+TEST(Ruvia, http_client_response_failure_stops_a_waiting_upload_writer) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    loopback_response_server server(io, worker.worker_, {}, std::chrono::milliseconds::zero(), true);
+    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(server.port())));
+    auto config = local_http_client_config(config_url);
+    config.request_timeout_ = std::chrono::seconds(3);
+    ruvia::http_client client(worker.attachment_.loop(), config);
+    server.start();
+    auto operation = [&]() -> ruvia::task<void> {
+        auto exchange = unwrap_client(co_await client.ref().post("/upload").upload());
+        bool response_failed = false;
+        try {
+            (void)unwrap_client(co_await exchange.response());
+        } catch (const ruvia::http_client_error&) {
+            response_failed = true;
+        }
+        EXPECT_TRUE(response_failed);
+        co_await client.shutdown();
+        co_await server.wait();
+    };
+    run_operation(worker, io, operation);
+}
+
 TEST(Ruvia, http_client_tunnel_claims_output_when_started_and_retires_after_abort) {
     for (const bool aborting : {false, true}) {
         decltype(auto) io = ruvia::test::new_test_io_context();
