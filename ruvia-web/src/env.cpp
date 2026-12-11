@@ -88,6 +88,9 @@ struct free_environment_strings_deleter final {
     if (input.empty()) {
         return std::string{};
     }
+    if (!std::in_range<int>(input.size())) {
+        return std::nullopt;
+    }
     const int required = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), nullptr, 0, nullptr, nullptr);
     if (required <= 0) {
         return std::nullopt;

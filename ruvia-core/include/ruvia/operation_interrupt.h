@@ -179,7 +179,7 @@ public:
             throw std::logic_error("operation interrupt must be armed on its worker");
         }
         const auto current = worker_value.id();
-        auto bound = source_.worker_id_.load(std::memory_order_relaxed);
+        auto bound = source_.worker_id_.load(std::memory_order_acquire);
         operation_interrupt_source::require_worker(bound, current);
         if (interrupt_ == nullptr || operation_name_ == nullptr) {
             throw std::invalid_argument("operation interrupt requires a callback and operation name");
@@ -195,7 +195,7 @@ public:
                 throw_cause(operation_interrupt_cause::timed_out, operation_name_);
             }
         }
-        if (bound == 0 && !source_.worker_id_.compare_exchange_strong(bound, current, std::memory_order_relaxed)) {
+        if (bound == 0 && !source_.worker_id_.compare_exchange_strong(bound, current, std::memory_order_acq_rel, std::memory_order_acquire)) {
             operation_interrupt_source::require_worker(bound, current);
         }
         const bool stoppable = options.stop_token_.stoppable();

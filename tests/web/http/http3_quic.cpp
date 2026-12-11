@@ -2060,6 +2060,19 @@ TEST(Ruvia, http3_rejects_unsafe_zero_rtt_with_425_then_accepts_one_rtt) {
     EXPECT_EQ(http3_resumption_test::unsafe_requests.load(), before + 1);
 }
 
+TEST(Ruvia, http3_misdirected_zero_rtt_request_preserves_421_over_425) {
+    const auto ticket = http3_resumption_test::ticket();
+    const auto before = http3_resumption_test::unsafe_requests.load();
+    auto client = http3_resumption_test::server::shared().connect(true, &ticket, true);
+    const auto misdirected_stream = client.start_early_request("POST", "/resumption/unsafe", {}, "unlisted.invalid");
+    const auto misdirected = client.finish_response(misdirected_stream);
+    client.complete_handshake();
+    EXPECT_TRUE(client.resumed());
+    EXPECT_TRUE(client.early_data_accepted());
+    EXPECT_EQ(misdirected.status_, 421);
+    EXPECT_EQ(http3_resumption_test::unsafe_requests.load(), before);
+}
+
 TEST(Ruvia, http3_default_listener_resumes_without_enabling_early_data) {
     const auto ticket = http3_resumption_test::ticket(false);
     EXPECT_TRUE(!ticket.permits_early_data());

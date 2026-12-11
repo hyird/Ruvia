@@ -2847,9 +2847,9 @@ co_await client.shutdown();
 | 声明 | 说明 |
 | --- | --- |
 | `using checked_integer::checked_integer;` | 继承基类构造函数，即下一行的检查构造 |
-| `template <std::integral integer_type> constexpr redis_positive_count(integer_type value)`（继承自 `explicit(false) constexpr checked_integer(integer_type value)`，隐式） | 窄化前检查；零、负数或越界抛 `std::invalid_argument`；只接受整数（不接受浮点或枚举） |
-| `template <std::integral integer_type> static constexpr bool is_valid_value(integer_type value) noexcept`（继承） | 是否在 `1..INT64_MAX` |
-| `template <std::integral integer_type> static constexpr std::optional<redis_positive_count> try_from_value(integer_type value) noexcept`（继承） | 无异常探测；越界为 `std::nullopt` |
+| `template <standard_integer integer_type> constexpr redis_positive_count(integer_type value)`（继承自 `explicit(false) constexpr checked_integer(integer_type value)`，隐式） | 窄化前检查；零、负数或越界抛 `std::invalid_argument`；只接受标准整数（排除 `bool`、字符类、浮点与枚举） |
+| `template <standard_integer integer_type> static constexpr bool is_valid_value(integer_type value) noexcept`（继承） | 是否在 `1..INT64_MAX` |
+| `template <standard_integer integer_type> static constexpr std::optional<redis_positive_count> try_from_value(integer_type value) noexcept`（继承） | 无异常探测；越界为 `std::nullopt` |
 | `constexpr std::uint64_t value() const noexcept`（继承） | 解包 |
 | `friend constexpr bool operator==(const redis_positive_count& left, const redis_positive_count& right) noexcept`（继承） | 按值相等 |
 | `friend constexpr std::strong_ordering operator<=>(const redis_positive_count& left, const redis_positive_count& right) noexcept`（继承） | 按值排序 |
@@ -3660,7 +3660,6 @@ auto reply = co_await redis.command(std::move(command));
 
 | 声明 | 说明 |
 | --- | --- |
-| `using entity_type` / `using in_value_type` | 所属 `redis_entity` 类型与 `in` / `not_in` 列表元素入参类型（字符串列为 `std::string_view`，字节列为 `byte_view`，其余为列值类型） |
 | `constexpr redis_field_reference() noexcept = default` | 默认构造零开销字段引用 |
 | `template <redis_predicate_argument value_type> redis_predicate operator==(value_type&& value) const` | 等于 |
 | `template <redis_predicate_argument value_type> redis_predicate operator!=(value_type&& value) const` | 不等于 |
@@ -3771,7 +3770,6 @@ auto reply = co_await redis.command(std::move(command));
 
 | 声明 | 说明 |
 | --- | --- |
-| `using primary_key_type = /*实体主键列的 value_type*/` | 实体主键列的值类型别名 |
 | `redis_repository(const redis_repository&) = delete` | 不可拷贝：每个 repository 持有一份作用域登记 |
 | `redis_repository& operator=(const redis_repository&) = delete` | 不可拷贝赋值 |
 | `redis_repository(redis_repository&& other) noexcept` | 移动：转移能力登记与借用的 mapping |

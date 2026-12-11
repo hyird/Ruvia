@@ -63,6 +63,7 @@ struct http_request_admission_input final {
     // replays requests at chosen instants (test_app); empty reads the steady
     // clock at each decision.
     std::optional<std::chrono::steady_clock::time_point> pinned_arrival_{};
+    bool reject_unsafe_early_data_{false};
 };
 
 // Effective request-body ceiling for protocol admission. A route may only tighten the deployment limit.
@@ -241,6 +242,8 @@ private:
 enum class http_request_endpoint : std::uint8_t {
     // Rejections: answer rejection() through respond_http_request_rejection.
     rejection,
+    // RFC 8470 §5.2: replay-unsafe 0-RTT request answered directly with 425.
+    too_early,
     // Admitted endpoints (resolved() is non-null for all but buffered).
     websocket,
     tunnel,

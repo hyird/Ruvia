@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"

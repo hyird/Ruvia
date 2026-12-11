@@ -278,6 +278,7 @@ struct windows_acceptor::udp_listener final {
     std::optional<worker_signal> activated_;
     std::shared_ptr<void> removal_receipt_;
     bool receiving_{false};
+    bool admitting_{false};
 };
 #endif
 
@@ -641,6 +642,7 @@ void windows_acceptor::start_listener(tcp_listener& listener) noexcept {
 #if defined(RUVIA_ENABLE_HTTP3)
     if (listener.http3_index_) {
         auto& udp = *udp_listeners_[*listener.http3_index_];
+        udp.admitting_ = true;
         if (udp.activated_) {
             udp.activated_->notify();
         }
@@ -722,6 +724,11 @@ void windows_acceptor::remove_listener(std::size_t index, std::shared_ptr<void> 
     }
     auto& listener = *tcp_listeners_[index];
     listener.admitting_ = false;
+#if defined(RUVIA_ENABLE_HTTP3)
+    if (listener.http3_index_) {
+        udp_listeners_[*listener.http3_index_]->admitting_ = false;
+    }
+#endif
     if (listener.activated_) {
         listener.activated_->notify();
     }
@@ -750,6 +757,7 @@ void windows_acceptor::close_admission() noexcept {
     // The sockets stay open for sending until request_stop().
     for (auto& listener : udp_listeners_) {
         if (listener != nullptr && listener->transport_ != nullptr) {
+            listener->admitting_ = false;
             std::error_code ignored;
             if (listener->activated_) {
                 listener->activated_->notify();
@@ -938,10 +946,10 @@ void windows_acceptor::steer(const udp_listener& listener, std::span<const std::
     const auto destination = std::as_bytes(std::span<const std::uint8_t>(header.dcid, header.dcidlen));
     std::optional<std::size_t> owner;
     std::size_t listener_index = listener.index_;
-    const udp_listener* initial_listener = &listener;
+    const udp_listener* initial_listener = nullptr;
     for (const auto& candidate : udp_listeners_) {
         if (candidate != nullptr && candidate->transport_ == listener.transport_) {
-            if (!candidate->transport_released_) {
+            if (candidate->admitting_ && !candidate->transport_released_) {
                 initial_listener = candidate.get();
             }
             if (const auto identified = routed_quic_cid_owner(*candidate->secret_, destination, workers_.size())) {
@@ -954,7 +962,7 @@ void windows_acceptor::steer(const udp_listener& listener, std::span<const std::
     if (!owner.has_value()) {
         // Only a long header can open a connection or earn Version
         // Negotiation; a short header naming no worker is dropped.
-        if (header.version == 0) {
+        if (header.version == 0 || initial_listener == nullptr) {
             return;
         }
         listener_index = initial_listener->index_;

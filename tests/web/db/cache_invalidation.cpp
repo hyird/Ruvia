@@ -3146,6 +3146,87 @@ TEST(Ruvia, db_query_result_cache_explicit_invalidate_tags_reports_store_errors_
         (void)co_await db.execute("UPDATE records SET v = 'new'");
     });
 }
+
+TEST(Ruvia, db_query_result_cache_postgresql_raw_commit_inside_transaction_invalidates_writes_after_drop) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
+        {
+            {.rows_ = {"old"}},
+            {.column_ = "", .command_ = "BEGIN", .status_ = 'T'},
+            {.column_ = "", .command_ = "UPDATE 1", .status_ = 'T'},
+            {.column_ = "", .command_ = "COMMIT", .status_ = 'I'},
+            {.column_ = "", .command_ = "ROLLBACK", .status_ = 'I'},
+            {.rows_ = {"new"}},
+        });
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    db_client client(attachment.loop(), peer.config(), std::make_shared<memory_query_cache_store>(), db_cache_config{});
+    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        EXPECT_EQ(co_await read_one(db), "old");
+        co_await db.in_transaction([](db_transaction& tx) -> task<void> {
+            (void)co_await tx.execute("UPDATE records SET v = 'new'");
+            (void)co_await tx.execute("COMMIT");
+            // Subsequent rollback after raw SQL COMMIT must still invalidate
+            // the durably committed writes.
+            co_await tx.rollback();
+        });
+        EXPECT_EQ(co_await read_one(db), "new");
+    });
+}
+
+#ifdef RUVIA_ENABLE_REDIS
+TEST(Ruvia, db_client_with_redis_cache_executor_retires_cleanly_on_off_worker_drop_and_guards_affinity) {
+    using namespace ruvia;
+    redis_store_peer mock_redis;
+    event_loop_pool loops({.loop_count_ = 1});
+    loops.start();
+    auto loop = loops.loop(0);
+
+    const redis_config rcfg{.host_ = "127.0.0.1", .port_ = mock_redis.port(), .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1};
+    redis_client rclient(loop, rcfg);
+    loop.submit([&]() -> task<void> {
+        co_await rclient.connect();
+    }())
+        .take_value()
+        .take_value();
+
+    std::optional<redis_executor> off_worker_exec;
+    std::unique_ptr<db_client> unstarted_db;
+    db_config dcfg;
+    dcfg.driver_ = db_driver::postgresql;
+    dcfg.host_ = "127.0.0.1";
+    dcfg.port_ = port_number(5432);
+    dcfg.username_ = "test";
+    dcfg.database_ = "test";
+
+    loop.submit([&]() -> task<void> {
+        auto exec = rclient.executor();
+        off_worker_exec.emplace(exec);
+        unstarted_db = std::make_unique<db_client>(loop, dcfg, exec, db_cache_config{});
+        co_return;
+    }())
+        .take_value()
+        .take_value();
+
+    // Off-worker make_redis_query_cache_store throws std::logic_error instead of terminating.
+    EXPECT_THROW((void)make_redis_query_cache_store(*off_worker_exec), std::logic_error);
+
+    // Off-worker destruction of an unstarted db_client holding a worker-bound
+    // redis_executor retires its state on the bound worker instead of terminating.
+    unstarted_db.reset();
+
+    loop.submit([&]() -> task<void> {
+        off_worker_exec.reset();
+        co_await rclient.shutdown();
+    }())
+        .take_value()
+        .take_value();
+    loops.request_stop();
+    loops.join();
+}
+#endif
 #endif  // RUVIA_ENABLE_POSTGRESQL
 
 TEST(Ruvia, db_transaction_explicitly_rejects_cached_queries_and_repository_options) {

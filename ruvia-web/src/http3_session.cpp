@@ -1006,15 +1006,8 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
             [[nodiscard]] bool stream_aborted() const noexcept {
                 return stream_.aborted();
             }
-            [[nodiscard]] bool reject_replay_unsafe_early_request(http_response& response, http_response_tail& tail) const {
-                if (!reject_early_request(stream_.head())) {
-                    return false;
-                }
-                tail.disable_response_coding();
-                // Replay rejection bypasses application and error handlers alike.
-                response.status(ruvia::http_status::too_early);
-                response.static_body(static_text{"Replay-unsafe request requires a completed handshake"});
-                return true;
+            [[nodiscard]] bool reject_replay_unsafe_early_request() const noexcept {
+                return reject_early_request(stream_.head());
             }
             [[nodiscard]] bool can_accept_tunnel() const noexcept {
                 return true;

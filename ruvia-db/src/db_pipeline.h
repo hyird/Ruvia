@@ -116,6 +116,39 @@ enum class db_statement_commit : std::uint8_t {
     confirmed,
 };
 
+// Non-owning view of a guaranteed NUL-terminated SQL string (a caller-owned
+// std::string or a string literal), rejecting arbitrary std::string_view slices
+// and temporary std::string objects at compile time for C APIs like libpq.
+class db_c_str_view final {
+public:
+    constexpr db_c_str_view() noexcept = default;
+    db_c_str_view(const std::string& text RUVIA_LIFETIMEBOUND) noexcept :
+        data_(text.c_str()),
+        size_(text.size()) {}
+    db_c_str_view(std::string&&) = delete;
+
+    constexpr db_c_str_view(const char* c_str) noexcept :
+        data_(c_str != nullptr ? c_str : ""),
+        size_(c_str != nullptr ? std::char_traits<char>::length(c_str) : 0) {}
+
+    [[nodiscard]] constexpr const char* c_str() const noexcept {
+        return data_;
+    }
+    [[nodiscard]] constexpr std::string_view view() const noexcept {
+        return {data_, size_};
+    }
+    [[nodiscard]] constexpr bool empty() const noexcept {
+        return size_ == 0;
+    }
+    constexpr operator std::string_view() const noexcept {
+        return view();
+    }
+
+private:
+    const char* data_{""};
+    std::size_t size_{0};
+};
+
 // One pipelined statement. It lives in its caller's coroutine frame; the
 // group refers to it only while it is a member, through records that forget
 // it when it leaves. Construction binds its stop token and makes it findable

@@ -464,7 +464,9 @@ task<bool> http_tunnel_session_core::write_datagram(std::string_view bytes, oper
 task<void> finish_tunnel_session(http_tunnel_session_core& session_value, std::exception_ptr failure, const connection_failure_sink& sink_value, std::string_view remote, connection_scanner::entry& scanner, timeout_duration timeout) {
     if (failure != nullptr) {
         session_value.abort();
-    } else if (!session_value.aborted()) {
+    }
+    co_await session_value.join();
+    if (failure == nullptr && !session_value.aborted()) {
         struct drain_deadline final {
             http_tunnel_session_core& session_;
             std::int64_t deadline_;
@@ -485,7 +487,6 @@ task<void> finish_tunnel_session(http_tunnel_session_core& session_value, std::e
             session_value.abort();
         }
     }
-    co_await session_value.join();
     if (failure != nullptr) {
         std::rethrow_exception(failure);
     }

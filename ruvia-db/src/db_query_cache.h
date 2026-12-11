@@ -95,7 +95,6 @@ public:
     [[nodiscard]] task<db_rows> wrap(std::optional<std::chrono::milliseconds> duration, std::string key, std::vector<std::string> tags, db_cache_query database, operation_options options, operation_deadline deadline);
     [[nodiscard]] task<void> remove(std::span<const std::string_view> ids, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     [[nodiscard]] task<void> invalidate_tags(std::span<const std::string_view> tags, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
-    [[nodiscard]] task<void> invalidate_sql(std::string_view sql, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     [[nodiscard]] task<void> clear(request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
 
 private:

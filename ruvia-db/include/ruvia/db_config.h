@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_transport_config.h"

@@ -1171,6 +1171,7 @@ private:
     std::size_t inbound_frame_header_size_{0};
     std::size_t inbound_payload_remaining_{0};
     std::optional<std::uint64_t> inbound_header_block_bytes_;
+    std::uint32_t inbound_header_block_stream_id_{0};
     bool end_header_block_on_payload_end_{false};
     http2_frame_observer frame_observer_{nullptr};
     http2_header_observer header_observer_{nullptr};

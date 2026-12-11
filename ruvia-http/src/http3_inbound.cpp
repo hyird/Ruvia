@@ -80,8 +80,8 @@ void http3_connection::impl::reject_received_message(std::int64_t stream_id, str
     if (stream.read_aborted_) {
         return;
     }
-    abandon_header_block(stream);
-    stream.read_aborted_ = true;
+    stream.local_abort_error_ = http3_error_code::message_error;
+    abort_stream_read(stream_id, stream);
     abort_stream_write(stream_id, stream);
     if (!stream.abort_source_) {
         stream.abort_source_ = http_stream_close_source::local;
@@ -92,8 +92,12 @@ void http3_connection::impl::reject_received_message(std::int64_t stream_id, str
 
 void http3_connection::impl::report_unprocessed(std::int64_t stream_id, stream_state& stream, open_stream_halves open_halves) {
     stream.unprocessed_ = true;
-    stream.read_aborted_ = true;
-    abandon_header_block(stream);
+    if (open_halves.read_) {
+        abort_stream_read(stream_id, stream);
+    } else {
+        stream.read_aborted_ = true;
+        abandon_header_block(stream);
+    }
     publish(detail::http_stream_event_access::make<http_stream_request_unprocessed_event>(static_cast<http_stream_id>(stream_id)));
     if (open_halves.read_) {
         publish_action(stream_id, http3_transport_action::stop_sending, http3_error_code::request_cancelled, http3_transport_action_origin::local);
@@ -548,6 +552,10 @@ int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t f
         const bool has_rx = (flags & NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET) != 0;
         const bool has_tx = (flags & NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET) != 0;
         if (!has_rx && !has_tx) {
+            if (stream != nullptr && stream->local_abort_error_.has_value()) {
+                const auto source = stream->abort_source_.value_or(http_stream_close_source::local);
+                self.publish(detail::http_stream_event_access::make<http_stream_closed_event>(static_cast<http_stream_id>(stream_id), static_cast<std::uint64_t>(*stream->local_abort_error_), source));
+            }
             // Clean FIN+FIN retirement publishes no stream_closed event,
             // matching HTTP/2.
             return;

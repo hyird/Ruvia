@@ -433,7 +433,7 @@ public:
     // Keep the server handshake incomplete until the request flight is sent.
     // Merely enabling TLS early data does not prevent pacing from deferring
     // request HEADERS until after the normal receive pump completes the handshake.
-    [[nodiscard]] http_stream_id start_early_request(std::string_view method, std::string_view path) {
+    [[nodiscard]] http_stream_id start_early_request(std::string_view method, std::string_view path, std::initializer_list<std::pair<std::string_view, std::string_view>> headers = {}, std::string_view authority_override = {}) {
         if (!early_attempted_ || connection_->handshake_completed()) {
             throw std::logic_error("HTTP/3 early request requires an uncompleted resumed handshake");
         }
@@ -445,7 +445,7 @@ public:
         if (socket_.available() == 0) {
             throw std::runtime_error("HTTP/3 server Initial did not arrive");
         }
-        const auto stream_id = open_request(method, path, {}, {}, false);
+        const auto stream_id = open_request(method, path, headers, {}, false, authority_override);
         asio::steady_timer pacing(io_);
         for (;;) {
             http3_stream_output pending;
@@ -850,11 +850,12 @@ private:
         return *opened;
     }
 
-    [[nodiscard]] http_stream_id open_request(std::string_view method, std::string_view request_path, std::initializer_list<std::pair<std::string_view, std::string_view>> headers, std::string_view body, bool consume_on_arrival) {
+    [[nodiscard]] http_stream_id open_request(std::string_view method, std::string_view request_path, std::initializer_list<std::pair<std::string_view, std::string_view>> headers, std::string_view body, bool consume_on_arrival, std::string_view authority_override = {}) {
         const auto stream_id = open_stream(consume_on_arrival);
         auto& stream = streams_.at(stream_id);
 
-        const auto request_authority = authority();
+        const auto default_authority = authority();
+        const std::string_view request_authority = authority_override.empty() ? std::string_view(default_authority) : authority_override;
         std::vector<http_header_view> fields{};
         fields.reserve(headers.size());
         for (const auto& [name, value] : headers) {

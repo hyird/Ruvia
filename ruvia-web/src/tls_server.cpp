@@ -93,7 +93,7 @@ struct tls_certificate_store::state final {
     [[nodiscard]] static task<void> insert_or_assign(std::shared_ptr<state> owner, worker_ref caller, tls_certificate_id id, owned_identity_pointer identity) {
         const auto lease = co_await owner->writer_.acquire(caller);
         require_accepting_caller(caller);
-        auto prepared = co_await run_blocking(caller, [current = owner->snapshot_.load(std::memory_order_acquire), id, identity = std::move(identity)]() mutable {
+        auto prepared = co_await run_blocking_joined(caller, [current = owner->snapshot_.load(std::memory_order_acquire), id, identity = std::move(identity)]() mutable {
             auto certificate = std::make_shared<const tls_certificate>(detail::load_server_tls_certificate(identity->value_));
             identity.reset();
             auto next = std::make_shared<detail::tls_certificate_snapshot>(*current);
@@ -114,7 +114,7 @@ struct tls_certificate_store::state final {
         }
         // Copying an arbitrarily large immutable map is real preparation, not
         // a synchronous erase disguised by posting a closure to the caller.
-        auto prepared = co_await run_blocking(caller, [current = std::move(current), id] {
+        auto prepared = co_await run_blocking_joined(caller, [current = std::move(current), id] {
             auto next = std::make_shared<detail::tls_certificate_snapshot>(*current);
             next->erase(id);
             return next;

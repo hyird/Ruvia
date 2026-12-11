@@ -24,10 +24,16 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/event_loop.h"
 #include "ruvia/http_client.h"
+#include "ruvia/http_content_codec.h"
+#include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/router.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/streaming.h"
 #include "ruvia/worker_timer.h"
@@ -517,6 +523,83 @@ TEST(Ruvia, inbound_buffer_accounts_charge_worker_and_connection_budgets) {
     moved.release();
     res_b.clear();
     EXPECT_EQ(shared_budget.used(), std::size_t{0});
+}
+
+TEST(Ruvia, http1_offloaded_content_decoding_enforces_connection_inbound_budget) {
+    const std::string fits_inflated(72 * 1024, 'a');
+    const auto fits_compressed = ruvia::encode_http_content(ruvia::http_content_coding::gzip, fits_inflated);
+    ASSERT_TRUE(fits_compressed.has_value());
+
+    const std::string bomb_inflated(256 * 1024, 'z');
+    const auto bomb_compressed = ruvia::encode_http_content(ruvia::http_content_coding::gzip, bomb_inflated);
+    ASSERT_TRUE(bomb_compressed.has_value());
+    ASSERT_LT(bomb_compressed->size(), std::size_t{4096});
+
+    asio::io_context io;
+    ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 8});
+    auto attachment = ruvia::event_loop_attachment(io, {.blocking_pool_ = &pool});
+    ruvia::test::tcp_port_reservation port(io);
+    const auto run = [&]() -> ruvia::task<void> {
+        const auto loop = attachment.loop();
+        ruvia::router routes(loop.worker());
+        routes.post("/inbound-buffered", [](ruvia::context& ctx) -> ruvia::task<ruvia::http_response> {
+            const auto body = co_await ctx.read_body_text();
+            co_return ctx.text(std::to_string(body.size()));
+        });
+        routes.freeze();
+        ruvia::http_server server(
+            attachment.loop(),
+            {.request_stream_ = [&routes](ruvia::request_stream& stream) -> ruvia::task<void> {
+            co_await routes.dispatch(stream);
+        }},
+            {
+                .max_buffered_body_bytes_ = 512 * 1024,
+                .max_inbound_buffer_bytes_per_worker_ = 512 * 1024,
+                .max_inbound_buffer_bytes_per_connection_ = 192 * 1024,
+            });
+        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
+        ruvia::http_client client(attachment.loop(), {.base_url_ = origin, .versions_ = ruvia::http_client_versions{.http2_ = false}});
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+
+            auto ok_resp = co_await client.ref().post("/inbound-buffered").set_header("Content-Encoding", "gzip").body(*fits_compressed).send();
+            EXPECT_TRUE(ok_resp.has_value());
+            if (ok_resp.has_value()) {
+                EXPECT_EQ(ok_resp->status(), ruvia::http_status::ok);
+                const auto body = co_await ok_resp->bytes();
+                EXPECT_TRUE(body.has_value());
+                if (body.has_value()) {
+                    EXPECT_EQ(body->text(), std::to_string(fits_inflated.size()));
+                }
+            }
+
+            auto bomb_resp = co_await client.ref().post("/inbound-buffered").set_header("Content-Encoding", "gzip").body(*bomb_compressed).send();
+            EXPECT_TRUE(bomb_resp.has_value());
+            if (bomb_resp.has_value()) {
+                EXPECT_EQ(bomb_resp->status(), ruvia::http_status::service_unavailable);
+                const auto body = co_await bomb_resp->bytes();
+                EXPECT_TRUE(body.has_value());
+                if (body.has_value()) {
+                    EXPECT_NE(body->text().find("inbound_buffer_limit"), std::string_view::npos) << body->text();
+                }
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = attachment.loop().submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+    pool.request_stop();
+    pool.join();
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)

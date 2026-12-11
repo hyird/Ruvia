@@ -100,8 +100,8 @@ void append_db_resolved_address(db_resolved_addresses_type& addresses, const asi
 
 // Both views refer to static SQL literals.
 struct db_transaction_start_plan final {
-    std::string_view configure_{};
-    std::string_view begin_{};
+    db_c_str_view configure_{};
+    db_c_str_view begin_{};
 };
 
 [[nodiscard]] db_transaction_start_plan make_db_transaction_start_plan(db_driver driver, db_transaction_options options) {
@@ -111,7 +111,7 @@ struct db_transaction_start_plan final {
         throw std::invalid_argument("unsupported transaction options");
     }
     if (driver == db_driver::postgresql) {
-        static constexpr std::array<std::array<std::string_view, 3>, 5> commands{{
+        static constexpr std::array<std::array<db_c_str_view, 3>, 5> commands{{
             {"BEGIN", "BEGIN READ WRITE", "BEGIN READ ONLY"},
             {"BEGIN ISOLATION LEVEL READ UNCOMMITTED", "BEGIN ISOLATION LEVEL READ UNCOMMITTED READ WRITE", "BEGIN ISOLATION LEVEL READ UNCOMMITTED READ ONLY"},
             {"BEGIN ISOLATION LEVEL READ COMMITTED", "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE", "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"},
@@ -121,13 +121,22 @@ struct db_transaction_start_plan final {
         return {.begin_ = commands[isolation][access]};
     }
     if (driver == db_driver::mariadb) {
-        static constexpr std::array<std::string_view, 5> configure{"", "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"};
-        static constexpr std::array<std::string_view, 3> commands{"START TRANSACTION", "START TRANSACTION READ WRITE", "START TRANSACTION READ ONLY"};
+        static constexpr std::array<db_c_str_view, 5> configure{"", "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"};
+        static constexpr std::array<db_c_str_view, 3> commands{"START TRANSACTION", "START TRANSACTION READ WRITE", "START TRANSACTION READ ONLY"};
         return {.configure_ = configure[isolation], .begin_ = commands[access]};
     }
     throw std::invalid_argument("transaction options require a database driver");
 }
 
+[[nodiscard]] bool is_ambiguous_db_commit_failure(const std::exception_ptr& failure) noexcept {
+    try {
+        std::rethrow_exception(failure);
+    } catch (const db_error& error) {
+        return error.code() != backend_error_code::command_failed;
+    } catch (...) {
+        return true;
+    }
+}
 }  // namespace
 
 db_resolved_addresses_type collect_db_resolved_addresses(const dns_resolve_result& results, db_driver driver) {
@@ -789,10 +798,14 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
     operation_deadline command_timeout;
     auto commit = db_statement_commit::none;
     bool started_outside_transaction = false;
+    auto pg_boundary = postgresql_single_boundary::none;
     try {
         enter_transaction_operation(index);
         command_timeout = timeout.constrained_by(config_.command_timeout_);
         if (transaction.pending_) {
+            if constexpr (driver_type::driver == db_driver::postgresql) {
+                pg_boundary = driver_type::classify_transaction_boundary(sql);
+            }
             transaction.pending_->collect(sql);
             if constexpr (driver_type::driver == db_driver::mariadb) {
                 started_outside_transaction = !driver_type::transaction_open(*slot(index).connection_);
@@ -816,6 +829,12 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
             if (commit == db_statement_commit::confirmed) {
                 transaction.record_boundary();
             }
+        } else if (transaction.pending_ != nullptr) {
+            if (pg_boundary == postgresql_single_boundary::commit) {
+                transaction.record_boundary();
+            } else if (pg_boundary == postgresql_single_boundary::rollback) {
+                *transaction.pending_ = {};
+            }
         }
         if (is_ddl_sql(sql)) {
             increment_ddl_epoch();
@@ -831,6 +850,8 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
         } else if (commit == db_statement_commit::possible && (started_outside_transaction || possible_maria_commit_on_error(sql))) {
             transaction.record_boundary(false);
         }
+    } else if (transaction.pending_ != nullptr && pg_boundary == postgresql_single_boundary::commit && is_ambiguous_db_commit_failure(failure)) {
+        transaction.record_boundary(false);
     }
     std::string().swap(sql);
     std::vector<db_value>().swap(params);

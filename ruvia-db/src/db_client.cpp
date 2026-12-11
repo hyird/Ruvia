@@ -40,6 +40,9 @@ public:
     }
     void init_lifecycle() {
         lifecycle_.emplace(*this, loop_);
+        if (worker_bound_cache_) {
+            (void)lifecycle_->operation_scope();
+        }
     }
     void request_stop() noexcept {
         if (lifecycle_) {
@@ -65,6 +68,7 @@ private:
     db_registry databases_;
     // Retires scopes before backend storage and its allocator are destroyed.
     std::optional<client_lifecycle<db_client_state>> lifecycle_;
+    bool worker_bound_cache_{false};
 };
 db_client_state::db_client_state(event_loop loop, const db_config& config) :
     loop_(client_lifecycle<db_client_state>::require_loop(std::move(loop))),
@@ -80,7 +84,8 @@ db_client_state::db_client_state(event_loop loop, const db_config& config, std::
 db_client_state::db_client_state(event_loop loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy) :
     loop_(client_lifecycle<db_client_state>::require_loop(std::move(loop))),
     worker_(loop_.worker()),
-    databases_(asio_context(loop_), worker_, config, cache_store, cache_policy) {}
+    databases_(asio_context(loop_), worker_, config, cache_store, cache_policy),
+    worker_bound_cache_(true) {}
 #endif
 
 void db_client_state::throw_not_ready() {

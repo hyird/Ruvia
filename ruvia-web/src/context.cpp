@@ -1279,6 +1279,130 @@ void deallocate_codec_memory(void* pointer, std::size_t bytes, std::size_t align
     reservation.shrink_to(bytes <= current ? current - bytes : 0U);
 }
 
+[[nodiscard]] std::size_t saturating_size_add(std::size_t left, std::size_t right) noexcept {
+    constexpr auto max_value = (std::numeric_limits<std::size_t>::max)();
+    return right > max_value - left ? max_value : left + right;
+}
+
+[[nodiscard]] std::size_t saturating_size_mul(std::size_t left, std::size_t right) noexcept {
+    if (left == 0 || right == 0) {
+        return 0;
+    }
+    constexpr auto max_value = (std::numeric_limits<std::size_t>::max)();
+    return left > max_value / right ? max_value : left * right;
+}
+
+[[nodiscard]] std::size_t estimate_offload_decode_budget(std::span<const http_content_coding> codings, std::size_t max_decoded_bytes) noexcept {
+    std::size_t codec_peak = 0;
+    std::size_t non_identity_stages = 0;
+    for (const auto coding : codings) {
+        if (coding == http_content_coding::identity) {
+            continue;
+        }
+        ++non_identity_stages;
+        std::size_t stage_codec = 256 * 1024;
+        if (coding == http_content_coding::zstd) {
+            stage_codec = 9 * 1024 * 1024;
+        } else if (coding == http_content_coding::brotli) {
+            stage_codec = 1024 * 1024;
+        }
+        codec_peak = (std::max)(codec_peak, stage_codec);
+    }
+    const std::size_t string_copies = non_identity_stages > 1 ? 4 : 3;
+    return saturating_size_add(codec_peak, saturating_size_add(saturating_size_mul(max_decoded_bytes, string_copies), 64 * 1024));
+}
+
+[[nodiscard]] tl::expected<std::string, http_content_decode_error> decode_accounted_content_stage(http_content_coding coding, std::string_view input, std::size_t max_decoded_bytes, http_codec_memory* codec_memory, std::string& out_string, inbound_buffer_reservation& out_reservation) {
+    http_content_decoder decoder(coding, http_content_decode_options{
+                                             .max_decoded_bytes_ = max_decoded_bytes,
+                                             .memory_ = codec_memory,
+                                         });
+    std::array<char, 16384> scratch;
+    for (;;) {
+        const auto step = decoder.decode(input, scratch);
+        input.remove_prefix(step.consumed_bytes());
+        if (const auto* chunk = step.get_if<decode_output>()) {
+            detail::inbound_append(out_string, out_reservation, chunk->text());
+            continue;
+        }
+        if (const auto* failure = step.get_if<http_content_decode_failure>()) {
+            return tl::unexpected(failure->error());
+        }
+        if (step.holds<decode_complete>()) {
+            return std::string{};
+        }
+        if (!input.empty()) {
+            continue;
+        }
+        const auto end = decoder.finish_input();
+        if (const auto* failure = end.get_if<http_content_decode_failure>()) {
+            return tl::unexpected(failure->error());
+        }
+        return std::string{};
+    }
+}
+
+[[nodiscard]] tl::expected<std::string, http_content_decode_error> decode_accounted_http_content(std::span<const http_content_coding> codings, std::string_view input, std::size_t max_decoded_bytes, inbound_buffer_account* account) {
+    if (codings.size() > max_content_codings) {
+        return tl::unexpected(http_content_decode_error::unsupported_coding);
+    }
+    inbound_buffer_reservation codec_reservation(account);
+    std::optional<http_codec_memory> codec_memory;
+    if (account != nullptr) {
+        codec_memory.emplace(
+            (std::numeric_limits<std::size_t>::max)(),
+            http_codec_allocation_callbacks{
+                .context_ = &codec_reservation,
+                .allocate_ = &allocate_codec_memory,
+                .deallocate_ = &deallocate_codec_memory,
+            });
+    }
+    std::optional<std::string> current;
+    inbound_buffer_reservation current_reservation(account);
+    for (auto coding = codings.rbegin(); coding != codings.rend(); ++coding) {
+        const std::string_view source_value = current.has_value() ? std::string_view(*current) : input;
+        if (*coding == http_content_coding::identity) {
+            if (source_value.size() > max_decoded_bytes) {
+                return tl::unexpected(http_content_decode_error::decoded_size_exceeded);
+            }
+            continue;
+        }
+        if (http_content_coding_token(*coding).empty()) {
+            return tl::unexpected(http_content_decode_error::unsupported_coding);
+        }
+        if (source_value.empty()) {
+            if (!input.empty()) {
+                return tl::unexpected(http_content_decode_error::invalid_content);
+            }
+            continue;
+        }
+        std::string stage_output;
+        inbound_buffer_reservation stage_reservation(account);
+        auto status = decode_accounted_content_stage(*coding, source_value, max_decoded_bytes, codec_memory ? &*codec_memory : nullptr, stage_output, stage_reservation);
+        if (!status) {
+            return tl::unexpected(status.error());
+        }
+        if (current.has_value()) {
+            detail::inbound_discard(*current, current_reservation);
+        }
+        current.emplace(std::move(stage_output));
+        current_reservation = std::move(stage_reservation);
+    }
+    if (current.has_value()) {
+        auto final_text = std::move(*current);
+        current_reservation.clear();
+        return final_text;
+    }
+    if (input.size() > max_decoded_bytes) {
+        return tl::unexpected(http_content_decode_error::decoded_size_exceeded);
+    }
+    std::string passthrough;
+    inbound_buffer_reservation passthrough_reservation(account);
+    detail::inbound_append(passthrough, passthrough_reservation, input);
+    passthrough_reservation.clear();
+    return passthrough;
+}
+
 void store_owned_input(std::string& storage, inbound_buffer_reservation& reservation, std::string_view bytes) {
     storage.clear();
     reservation.shrink_to(detail::inbound_string_heap_bytes(storage));
@@ -1678,8 +1802,9 @@ task<std::string_view> decoded_request_body_stream::read_all_buffered(operation_
             }
             const auto& codings = *offload_coding_;
             const std::span<const http_content_coding> coding_span(codings.data(), codings.size());
+            auto* const account = storage_.services_.inbound_buffers();
             if (!offload_needed_ && raw_encoded_view.size() <= inline_request_decode_bytes) {
-                auto inline_decoded = decode_http_content(coding_span, raw_encoded_view, http_content_decode_options{.max_decoded_bytes_ = inline_request_decode_bytes});
+                auto inline_decoded = decode_accounted_http_content(coding_span, raw_encoded_view, inline_request_decode_bytes, account);
                 if (inline_decoded.has_value()) {
                     commit_decoded_body(std::move(*inline_decoded));
                     co_return std::string_view(storage_.decoded_body_);
@@ -1689,32 +1814,96 @@ task<std::string_view> decoded_request_body_stream::read_all_buffered(operation_
                 }
                 offload_needed_ = true;
             }
-            // Retain a wire-borrowed preread slice in owned storage across retries.
-            if (storage_.services_.wire_request_body() != nullptr && raw_encoded_.empty() && !raw_encoded_view.empty()) {
+            // Retain or charge the encoded payload in owned storage so no
+            // uncharged duplicate buffer crosses the blocking-pool boundary.
+            if (raw_encoded_.empty() && !raw_encoded_view.empty()) {
                 inbound_append(raw_encoded_, raw_encoded_reservation_, raw_encoded_view);
                 raw_encoded_view = raw_encoded_;
             }
-            const linked_operation_options offload_options(next_step_or_timeout(steps, "request body read"), storage_.services_.stop_token());
-            auto result = co_await run_blocking(
+            const auto step_options = next_step_or_timeout(steps, "request body read");
+            const operation_deadline offload_deadline(step_options.timeout_);
+            const linked_operation_options offload_options(step_options, storage_.services_.stop_token());
+            if (offload_options.options().stop_token_.stop_requested()) {
+                operation_interrupt::throw_cause(operation_interrupt_cause::cancelled, "request body read");
+            }
+            if (offload_deadline.expired()) {
+                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
+            }
+            std::string offload_encoded;
+            inbound_buffer_reservation offload_copy_reservation(account);
+            const bool moved_raw_encoded = !step_options.timeout_.has_value() && !step_options.stop_token_.has_state();
+            if (moved_raw_encoded) {
+                offload_encoded = std::move(raw_encoded_);
+            } else if (!raw_encoded_.empty()) {
+                inbound_append(offload_encoded, offload_copy_reservation, raw_encoded_);
+            }
+            std::size_t offload_budget_bytes = 0;
+            inbound_buffer_reservation offload_work_reservation(account);
+            if (account != nullptr) {
+                offload_budget_bytes = (std::min)(estimate_offload_decode_budget(coding_span, effective_limit), account->available());
+                if (offload_budget_bytes == 0) {
+                    if (moved_raw_encoded) {
+                        raw_encoded_ = std::move(offload_encoded);
+                    }
+                    throw inbound_buffer_limit_error();
+                }
+                offload_work_reservation.resize_to(offload_budget_bytes);
+            }
+            struct offload_decode_outcome final {
+                std::string encoded_;
+                tl::expected<std::string, http_content_decode_error> decoded_;
+            };
+            auto result = co_await run_blocking_joined(
                 storage_.services_.worker(),
-                [codings, encoded = std::string(raw_encoded_view), effective_limit]() {
-                return decode_http_content(
-                    std::span<const http_content_coding>(codings.data(), codings.size()),
-                    encoded,
-                    http_content_decode_options{.max_decoded_bytes_ = effective_limit});
+                [codings, encoded = std::move(offload_encoded), effective_limit, offload_budget_bytes]() mutable {
+                const std::span<const http_content_coding> span(codings.data(), codings.size());
+                if (offload_budget_bytes == 0) {
+                    auto decoded = decode_accounted_http_content(span, encoded, effective_limit, nullptr);
+                    return offload_decode_outcome{std::move(encoded), std::move(decoded)};
+                }
+                inbound_buffer_budget local_budget(offload_budget_bytes);
+                inbound_buffer_account local_account(local_budget, offload_budget_bytes);
+                auto decoded = decode_accounted_http_content(span, encoded, effective_limit, &local_account);
+                return offload_decode_outcome{std::move(encoded), std::move(decoded)};
             },
                 offload_options.options());
+            offload_work_reservation.clear();
+            offload_copy_reservation.clear();
+            if (moved_raw_encoded) {
+                if (result.completed()) {
+                    auto outcome = std::move(result).take_value();
+                    raw_encoded_ = std::move(outcome.encoded_);
+                    if (offload_options.options().stop_token_.stop_requested()) {
+                        operation_interrupt::throw_cause(operation_interrupt_cause::cancelled, "request body read");
+                    }
+                    if (offload_deadline.expired()) {
+                        operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
+                    }
+                    if (!outcome.decoded_.has_value()) {
+                        throw make_http_protocol_error(outcome.decoded_.error(), http_coding_field::content_encoding);
+                    }
+                    commit_decoded_body(std::move(*outcome.decoded_));
+                    co_return std::string_view(storage_.decoded_body_);
+                }
+                inbound_discard(raw_encoded_, raw_encoded_reservation_);
+            }
             if (result.status() == blocking_status::timed_out) {
                 operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
             }
             if (result.status() == blocking_status::cancelled) {
                 operation_interrupt::throw_cause(operation_interrupt_cause::cancelled, "request body read");
             }
-            auto decoded = std::move(result).take_value();
-            if (!decoded.has_value()) {
-                throw make_http_protocol_error(decoded.error(), http_coding_field::content_encoding);
+            auto outcome = std::move(result).take_value();
+            if (offload_options.options().stop_token_.stop_requested()) {
+                operation_interrupt::throw_cause(operation_interrupt_cause::cancelled, "request body read");
             }
-            commit_decoded_body(std::move(*decoded));
+            if (offload_deadline.expired()) {
+                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
+            }
+            if (!outcome.decoded_.has_value()) {
+                throw make_http_protocol_error(outcome.decoded_.error(), http_coding_field::content_encoding);
+            }
+            commit_decoded_body(std::move(*outcome.decoded_));
             co_return std::string_view(storage_.decoded_body_);
         }
         ensure_initialized();

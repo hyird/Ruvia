@@ -210,6 +210,19 @@ void http3_connection::impl::abandon_header_block(stream_state& stream) noexcept
     }
 }
 
+void http3_connection::impl::abort_stream_read(std::int64_t stream_id, stream_state& stream) {
+    abandon_header_block(stream);
+    stream.read_aborted_ = true;
+    if (input_stream_id_.has_value()) {
+        deferred_read_shutdowns_.push_back(stream_id);
+        return;
+    }
+    suppress_transport_callbacks_ = true;
+    const int result = nghttp3_conn_shutdown_stream_read(connection_.get(), stream_id);
+    suppress_transport_callbacks_ = false;
+    throw_if_no_memory(result);
+}
+
 void http3_connection::impl::reset_drained_events(bool preserve_packet_events) noexcept {
     if (event_offset_ >= events_.size() && (!preserve_packet_events || !packet_input_)) {
         events_.clear();
@@ -335,6 +348,25 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     impl_->input_stream_id_ = *native_id;
     const auto result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), http_stream_ends(end_stream) ? 1 : 0, ts_nanoseconds);
     impl_->input_stream_id_.reset();
+    if (!impl_->deferred_read_shutdowns_.empty()) {
+        if (impl_->callback_error_ || result < 0) {
+            impl_->deferred_read_shutdowns_.clear();
+        } else {
+            impl_->suppress_transport_callbacks_ = true;
+            int shutdown_result = 0;
+            for (const auto aborted_id : impl_->deferred_read_shutdowns_) {
+                const int r = nghttp3_conn_shutdown_stream_read(impl_->connection_.get(), aborted_id);
+                if (r == NGHTTP3_ERR_NOMEM) {
+                    shutdown_result = r;
+                    break;
+                }
+            }
+            impl_->suppress_transport_callbacks_ = false;
+            impl_->deferred_read_shutdowns_.clear();
+            impl_->rethrow_callback_error();
+            impl_->throw_if_no_memory(shutdown_result);
+        }
+    }
     impl_->rethrow_callback_error();
     if (result < 0) {
         impl_->throw_if_no_memory(static_cast<int>(result));
@@ -584,6 +616,7 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
     if (!native_id) {
         return native_id.error();
     }
+    impl_->reset_drained_events(true);
     impl_->discard_output_offer(*native_id);
     std::uint32_t flags = 0;
     if (receive_error) {

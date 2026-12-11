@@ -4662,3 +4662,35 @@ TEST(Ruvia, http3_connection_rejects_zero_max_field_section_size) {
     EXPECT_THROW((void)ruvia::http3_connection::server({.max_field_section_size_ = 0}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::http3_connection::client({.max_field_section_size_ = 0}), std::invalid_argument);
 }
+
+TEST(Ruvia, http3_malformed_response_with_fin_publishes_stream_closed_and_qpack_cancellation) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    http3_event_log server_log;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, server_log));
+    ASSERT_TRUE(peers.send_request(4, get_request_head, true, server_log));
+
+    // Stream 0: malformed response delivered with FIN, followed by transport close_stream
+    // without QUIC RX/TX application error flags (both FINs already observed on wire).
+    std::string bad_fin_wire;
+    append_http3_wire_headers(bad_fin_wire, {{":status", "200"}, {"te", "trailers"}});
+    http3_event_log client_log;
+    EXPECT_EQ(receive_http3_wire(peers.client_, 0, bad_fin_wire, true, peers.timestamp_, client_log).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(has_local_message_error(client_log, 0));
+    EXPECT_TRUE(client_log.closes_.empty());
+
+    ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+    while (auto event = peers.client_.next_event()) {
+        client_log(*event);
+    }
+    ASSERT_EQ(client_log.closes_.size(), 1U);
+    EXPECT_EQ(client_log.closes_[0].stream_id(), ruvia::http_stream_id{0});
+    EXPECT_EQ(client_log.closes_[0].try_http3_error(), std::optional{ruvia::http3_error_code::message_error});
+    EXPECT_EQ(client_log.closes_[0].source(), ruvia::http_stream_close_source::local);
+
+    // Stream 4: mid-stream malformed response without FIN notifies nghttp3 read shutdown.
+    http3_event_log open_log;
+    EXPECT_EQ(receive_http3_wire(peers.client_, 4, bad_fin_wire, false, peers.timestamp_, open_log).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(has_local_message_error(open_log, 4));
+    EXPECT_FALSE(peers.client_.connection_error().has_value());
+}

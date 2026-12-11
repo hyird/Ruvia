@@ -518,6 +518,11 @@ TEST(Ruvia, csrf_custom_names_validate_at_construction) {
     EXPECT_TRUE(throws_invalid([] {
         (void)ruvia::csrf_middleware({.cookie_name_ = "XSRF-TOKEN", .header_name_ = "Bad Header"});
     }));
+    for (const std::string_view bad_origin : {"https://[::not-an-ip]", "https://bad\\host", "https://example.com:0", "https://example.com:", "https://user@example.com", "https://example.com/path"}) {
+        EXPECT_TRUE(throws_invalid([bad_origin] {
+            (void)ruvia::csrf_middleware({.trusted_origins_ = {std::string(bad_origin)}});
+        })) << bad_origin;
+    }
 }
 
 TEST(Ruvia, csrf_rejects_safelisted_and_ambient_token_fields) {
@@ -591,6 +596,27 @@ TEST(Ruvia, csrf_unsafe_method_requires_matching_double_submit) {
     const auto no_header = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, token, false, {});
     EXPECT_TRUE(!no_header.accepted_);
     EXPECT_EQ(no_header.status_, std::uint16_t{403});
+    {
+        ruvia::csrf_middleware ipv6_csrf({.trusted_origins_ = {"http://[0:0:0:0:0:0:0:1]:8080"}});
+        const auto ipv6_token = issued_token(ipv6_csrf);
+        ruvia::test_app app;
+        app.use<csrf_test::csrf_test_middleware>(&ipv6_csrf);
+        app.use<csrf_test::accepted_response>();
+
+        auto trusted_req = ruvia::test_request::post("/")
+                               .cookie("XSRF-TOKEN", ipv6_token)
+                               .set_header("X-XSRF-TOKEN", ipv6_token)
+                               .set_header("Host", "other.internal:8080")
+                               .set_header("Origin", "http://[::1]:8080");
+        EXPECT_EQ(app.dispatch(trusted_req).status(), ruvia::http_status::ok);
+
+        auto same_ipv6_req = ruvia::test_request::post("/")
+                                 .cookie("XSRF-TOKEN", ipv6_token)
+                                 .set_header("X-XSRF-TOKEN", ipv6_token)
+                                 .set_header("Host", "[0:0:0:0:0:0:0:2]:9090")
+                                 .set_header("Origin", "http://[::2]:9090");
+        EXPECT_EQ(app.dispatch(same_ipv6_req).status(), ruvia::http_status::ok);
+    }
 
     const auto no_cookie = run_csrf(csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, false, {}, true, token);
     EXPECT_TRUE(!no_cookie.accepted_);

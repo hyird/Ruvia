@@ -852,3 +852,19 @@ TEST(RuviaHttpModel, model_parse_options_zero_quotas_throw_invalid_argument) {
         EXPECT_THROW((void)ruvia::json_object::parse(R"({"title":"ok"})", bad_options), std::invalid_argument);
     }
 }
+
+TEST(RuviaHttpModel, parse_form_decoded_byte_budget_blocks_plus_encoded_amplification) {
+    const std::string plus_value = "+" + std::string(700, 'a');
+    const ruvia::model_parse_options tight{.max_representation_bytes_ = sizeof(form_security_model) + 300};
+
+    const auto over_string = ruvia::parse_form<form_security_model>("title=" + plus_value, tight);
+    ASSERT_FALSE(over_string.has_value());
+    EXPECT_EQ(over_string.error().code(), ruvia::model_parse_error::code_type::invalid_format);
+
+    const auto over_name = ruvia::parse_form<form_security_model>("title=ok&" + plus_value + "=1", tight);
+    ASSERT_FALSE(over_name.has_value());
+    EXPECT_EQ(over_name.error().code(), ruvia::model_parse_error::code_type::invalid_format);
+
+    const auto over_scalar = ruvia::parse_form<ruvia::test_model_ns::enabled_flags_model>("flags=" + plus_value, {.max_representation_bytes_ = sizeof(ruvia::test_model_ns::enabled_flags_model) + 300});
+    ASSERT_FALSE(over_scalar.has_value());
+}

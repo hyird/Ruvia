@@ -1,9 +1,14 @@
 #pragma once
 
+#include <concepts>
+#include <cstdint>
 #include <ctime>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <variant>
 
 #include "ruvia/borrowed_text.h"

@@ -1,7 +1,6 @@
 #include "ruvia/security_middleware.h"
 
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -15,9 +14,11 @@
 
 #include "context_access.h"
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http_authority.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
@@ -52,79 +53,7 @@ struct csrf_token_binding final {
     return true;
 }
 
-[[nodiscard]] std::string to_ascii_lowercase(std::string_view value) {
-    std::string out(value);
-    for (char& ch : out) {
-        ch = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(ch)));
-    }
-    return out;
-}
-
-[[nodiscard]] std::optional<std::uint16_t> parse_port_decimal(std::string_view text) noexcept {
-    if (text.empty()) {
-        return std::nullopt;
-    }
-    std::uint32_t value = 0;
-    const auto* const end = text.data() + text.size();
-    const auto [ptr, ec] = std::from_chars(text.data(), end, value, 10);
-    if (ec != std::errc{} || ptr != end || value == 0 || value > 65535) {
-        return std::nullopt;
-    }
-    return static_cast<std::uint16_t>(value);
-}
-
-[[nodiscard]] bool parse_host_and_port(std::string_view authority, std::uint16_t default_port, std::string& host_out, std::uint16_t& port_out) {
-    if (authority.empty() || authority.find('@') != std::string_view::npos || authority.find('/') != std::string_view::npos || authority.find('?') != std::string_view::npos || authority.find('#') != std::string_view::npos) {
-        return false;
-    }
-    std::string_view host_part = authority;
-    std::uint16_t port = default_port;
-    if (authority.front() == '[') {
-        const auto close = authority.find(']');
-        if (close == std::string_view::npos || close == 1) {
-            return false;
-        }
-        host_part = authority.substr(0, close + 1);
-        const auto rest = authority.substr(close + 1);
-        if (!rest.empty()) {
-            if (rest.front() != ':') {
-                return false;
-            }
-            const auto parsed_port = parse_port_decimal(rest.substr(1));
-            if (!parsed_port) {
-                return false;
-            }
-            port = *parsed_port;
-        }
-    } else {
-        const auto colon = authority.rfind(':');
-        if (colon != std::string_view::npos) {
-            if (authority.find(':') != colon) {
-                return false;
-            }
-            host_part = authority.substr(0, colon);
-            const auto parsed_port = parse_port_decimal(authority.substr(colon + 1));
-            if (!parsed_port) {
-                return false;
-            }
-            port = *parsed_port;
-        }
-    }
-    if (host_part.empty()) {
-        return false;
-    }
-    for (const char ch : host_part) {
-        const unsigned char uch = static_cast<unsigned char>(ch);
-        if (uch <= 0x20 || uch == 0x7F) {
-            return false;
-        }
-    }
-    host_out = to_ascii_lowercase(host_part);
-    port_out = port;
-    return true;
-}
-
-[[nodiscard]] bool parse_serialized_origin(std::string_view origin, std::string& scheme_out, std::string& host_out, std::uint16_t& port_out) {
+[[nodiscard]] bool parse_serialized_origin(std::string_view origin, std::string& scheme_out, std::string_view& host_out, std::uint16_t& port_out) {
     if (origin == "null") {
         return false;
     }
@@ -143,7 +72,13 @@ struct csrf_token_binding final {
     } else {
         return false;
     }
-    return parse_host_and_port(origin.substr(sep + 3), default_port, host_out, port_out);
+    const auto authority = parse_http_authority(borrowed_text(origin.substr(sep + 3)), http_authority_policy::endpoint);
+    if (!authority) {
+        return false;
+    }
+    host_out = authority->host();
+    port_out = authority->effective_port(port_number(default_port)).value();
+    return true;
 }
 
 [[nodiscard]] std::string compute_csrf_mac_b64url(byte_view key, std::string_view timestamp_text, std::string_view nonce_hex) {
@@ -284,7 +219,7 @@ const csrf_config& csrf_middleware::validate(const csrf_config& source_value) {
     }
     for (const auto& origin : source_value.trusted_origins_) {
         std::string scheme;
-        std::string host;
+        std::string_view host;
         std::uint16_t port = 0;
         if (!parse_serialized_origin(origin, scheme, host, port)) {
             throw std::invalid_argument("CSRF trusted origin is invalid");
@@ -309,7 +244,9 @@ std::vector<csrf_middleware::parsed_origin> csrf_middleware::parse_trusted_origi
     origins.reserve(source_value.trusted_origins_.size());
     for (const auto& origin : source_value.trusted_origins_) {
         parsed_origin parsed;
-        (void)parse_serialized_origin(origin, parsed.scheme_, parsed.host_, parsed.port_);
+        std::string_view host;
+        (void)parse_serialized_origin(origin, parsed.scheme_, host, parsed.port_);
+        parsed.host_.assign(host);
         origins.push_back(std::move(parsed));
     }
     return origins;
@@ -369,7 +306,7 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
             } else {
                 const auto is_trusted_origin = [&](std::string_view scheme, std::string_view host, std::uint16_t port) noexcept {
                     for (const auto& trusted : trusted_origins_) {
-                        if (trusted.scheme_ == scheme && trusted.host_ == host && trusted.port_ == port) {
+                        if (trusted.scheme_ == scheme && trusted.port_ == port && http_authorities_equal(borrowed_text(trusted.host_), borrowed_text(host), std::nullopt)) {
                             return true;
                         }
                     }
@@ -379,7 +316,7 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
                 bool origin_trusted = false;
                 if (has_origin) {
                     std::string origin_scheme;
-                    std::string origin_host;
+                    std::string_view origin_host;
                     std::uint16_t origin_port = 0;
                     if (!parse_serialized_origin(origin_hdr.value_, origin_scheme, origin_host, origin_port)) {
                         co_await reject_csrf(c, "csrf_origin_mismatch", "request Origin header is invalid or opaque");
@@ -390,19 +327,21 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
                     } else {
                         const auto expected_scheme = secure_transport ? std::string_view("https") : std::string_view("http");
                         const auto host_hdr = c.request().unique_header("Host");
-                        const std::string_view authority = host_hdr.status_ == unique_lookup_status::found ? host_hdr.value_ : c.request().authority();
+                        const std::string_view req_authority = c.request().authority();
+                        const std::string_view authority = !req_authority.empty() ? req_authority : (host_hdr.status_ == unique_lookup_status::found ? host_hdr.value_ : std::string_view{});
                         if (host_hdr.status_ == unique_lookup_status::repeated || authority.empty()) {
                             co_await reject_csrf(c, "csrf_origin_mismatch", "cannot verify Origin against ambiguous request authority");
                             co_return;
                         }
-                        std::string expected_host;
-                        std::uint16_t expected_port = 0;
                         const std::uint16_t default_port = secure_transport ? 443 : 80;
-                        if (!parse_host_and_port(authority, default_port, expected_host, expected_port)) {
+                        const auto expected_authority = parse_http_authority(borrowed_text(authority), http_authority_policy::rfc);
+                        if (!expected_authority || expected_authority->effective_port(port_number(default_port)).value() == 0) {
                             co_await reject_csrf(c, "csrf_origin_mismatch", "request Host header is invalid");
                             co_return;
                         }
-                        if (origin_scheme != expected_scheme || origin_host != expected_host || origin_port != expected_port) {
+                        if (origin_scheme != expected_scheme ||
+                            origin_port != expected_authority->effective_port(port_number(default_port)).value() ||
+                            !http_authorities_equal(borrowed_text(origin_host), borrowed_text(expected_authority->host()), std::nullopt)) {
                             co_await reject_csrf(c, "csrf_origin_mismatch", "request Origin does not match target origin");
                             co_return;
                         }

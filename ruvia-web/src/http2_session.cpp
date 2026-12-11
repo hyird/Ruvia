@@ -1457,7 +1457,7 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
             [[nodiscard]] bool stream_aborted() const noexcept {
                 return engine_.connection_.stream_aborted(stream_id_);
             }
-            [[nodiscard]] bool reject_replay_unsafe_early_request(http_response&, http_response_tail&) const noexcept {
+            [[nodiscard]] bool reject_replay_unsafe_early_request() const noexcept {
                 return false;
             }
             [[nodiscard]] bool can_accept_tunnel() const noexcept {

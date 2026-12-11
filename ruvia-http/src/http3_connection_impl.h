@@ -240,6 +240,7 @@ public:
         bool write_aborted_{false};
         bool transport_write_blocked_{false};
         std::optional<http_stream_close_source> abort_source_;
+        std::optional<http3_error_code> local_abort_error_;
         // Client: reported as http_stream_request_unprocessed_event; no later
         // event names the stream.
         bool unprocessed_{false};
@@ -445,6 +446,7 @@ public:
         stream.body_.discard_unprovided(stream.pending_bytes_);
         nghttp3_conn_shutdown_stream_write(connection_.get(), stream_id);
     }
+    void abort_stream_read(std::int64_t stream_id, stream_state& stream);
     [[nodiscard]] http_submit_status submit_status_from(int result) noexcept;
     void throw_if_no_memory(int result);
     void rethrow_callback_error();
@@ -598,6 +600,7 @@ public:
     std::optional<output_offer> output_offer_;
     std::size_t pending_bare_fins_{0};
     std::optional<std::int64_t> input_stream_id_;
+    std::vector<std::int64_t> deferred_read_shutdowns_;
     detail::http3_control_extension_output control_output_;
     std::optional<http_origin_advertisement> building_origins_;
     std::uint64_t building_origin_bytes_{0};

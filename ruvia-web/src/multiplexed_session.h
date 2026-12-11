@@ -1695,6 +1695,7 @@ template <typename adapter_type>
             .coding_ = http_response_coding_selection_for(request),
             .expectation_ = &expectation_plan,
             .start_ = request_start,
+            .reject_unsafe_early_data_ = adapter.reject_replay_unsafe_early_request(),
         },
         admission_policy, admission_services);
     const auto& request_services = admission.services();
@@ -1716,9 +1717,7 @@ template <typename adapter_type>
     };
     http_response response;
     bool body_failure_handled = false;
-    if (adapter.reject_replay_unsafe_early_request(response, admission.tail())) {
-        body_failure_handled = true;
-    } else if (const auto& body_failure = stream.body_failure(); body_failure.has_value() && admission.endpoint() != http_request_endpoint::rejection) {
+    if (const auto& body_failure = stream.body_failure(); body_failure.has_value() && admission.endpoint() != http_request_endpoint::rejection && admission.endpoint() != http_request_endpoint::too_early) {
         body_failure_handled = true;
         response = co_await respond_http_request_body_failure(routes, request, *body_failure, request_services, admission.tail());
     } else {
@@ -1726,6 +1725,13 @@ template <typename adapter_type>
             case http_request_endpoint::rejection:
                 admission.tail().disable_response_coding();
                 response = co_await respond_http_request_rejection(routes, request, *admission.rejection(), request_services);
+                break;
+            case http_request_endpoint::too_early:
+                admission.tail().disable_response_coding();
+                // Replay rejection bypasses application and error handlers alike.
+                response.status(http_status::too_early);
+                response.static_body(static_text{"Replay-unsafe request requires a completed handshake"});
+                body_failure_handled = true;
                 break;
             case http_request_endpoint::tunnel: {
                 if (!adapter.can_accept_tunnel()) {

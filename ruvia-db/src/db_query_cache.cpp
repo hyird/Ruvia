@@ -2059,14 +2059,6 @@ task<void> db_query_cache_state::invalidate_committed_writes(const db_write_set&
         ignore_errors_, io_metrics, {.timeout_ = std::chrono::seconds(5)}, {}, invalidation_context::committed_write);
 }
 
-task<void> db_query_cache_state::invalidate_sql(std::string_view sql, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
-    std::vector<std::string> write_tags;
-    bool wildcard = false;
-    extract_sql_write_tags(sql, write_tags, wildcard);
-    co_await advance_generations(generation_keys(prefix_, std::span<const std::string>(write_tags), wildcard),
-        ignore_errors_, io_metrics, std::move(options), std::move(request_stop));
-}
-
 task<void> db_query_cache_state::remove(std::span<const std::string_view> ids, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
     require_open();
     for (const auto id : ids) {
@@ -2093,6 +2085,9 @@ namespace ruvia {
 
 #ifdef RUVIA_ENABLE_REDIS
 std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_executor& redis) {
+    if (!redis.worker().is_current()) {
+        throw std::logic_error("Redis query cache store must be created on its bound worker");
+    }
     return std::make_shared<detail::redis_query_cache_store>(redis);
 }
 #endif

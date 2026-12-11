@@ -151,17 +151,17 @@ struct postgresql_pipeline_io final {
 
     // The statement text (kept by its caller), encoded parameters, and caching policy.
     struct statement_type final {
-        statement_type(std::string_view sql, std::span<const db_value> params, db_statement_policy policy) :
+        statement_type(db_c_str_view sql, std::span<const db_value> params, db_statement_policy policy) :
             sql_(sql),
             encoded_(params),
             policy_(policy) {}
 
-        std::string_view sql_;
+        db_c_str_view sql_;
         postgresql_params encoded_;
         db_statement_policy policy_;
     };
 
-    [[nodiscard]] static statement_type prepare(std::string_view sql, std::span<const db_value> params, db_statement_policy policy);
+    [[nodiscard]] static statement_type prepare(db_c_str_view sql, std::span<const db_value> params, db_statement_policy policy);
     [[nodiscard]] static db_slot_socket::native_socket_type socket(pool_type& pool, std::size_t slot);
     static void open(state_type& state, std::size_t slot);
     [[nodiscard]] static bool queue(state_type& state, std::size_t slot, member_type& member, statement_type& statement, flight_type& flight);

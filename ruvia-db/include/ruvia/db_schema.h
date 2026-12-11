@@ -2,6 +2,7 @@
 
 #ifdef RUVIA_ENABLE_DATABASE
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>

@@ -3437,3 +3437,44 @@ TEST(Ruvia, http2_connection_exposes_native_memory_budget_and_drops_stream_head_
     EXPECT_TRUE(server.submit_response_head(*stream_id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, response)).has_value());
     EXPECT_GE(server.live_native_memory_bytes(), baseline_live);
 }
+
+TEST(Ruvia, http2_header_fragment_budget_yields_to_frame_size_and_frame_sequence_errors) {
+    // With 4 * max_header_list_size_ (4096) < max_frame_size_ (16384), structural
+    // frame errors must still report RFC 9113 FRAME_SIZE_ERROR / PROTOCOL_ERROR
+    // rather than COMPRESSION_ERROR.
+    {
+        auto server = ruvia::http2_connection::server({.max_header_list_size_ = 1024});
+        std::string wire(ruvia::http2_client_preface);
+        append_peer_settings(wire);
+        append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, std::string(16385, '\0'));
+        EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::protocol_failure);
+        EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::frame_size_error);
+    }
+    {
+        auto server = ruvia::http2_connection::server({.max_header_list_size_ = 1024});
+        std::string wire(ruvia::http2_client_preface);
+        append_peer_settings(wire);
+        append_frame(wire, ruvia::http2_frame_type::continuation, 0x4, 1, std::string(5000, '\0'));
+        EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::protocol_failure);
+        EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::protocol_error);
+    }
+    {
+        auto server = ruvia::http2_connection::server({.max_header_list_size_ = 1024});
+        std::string wire(ruvia::http2_client_preface);
+        append_peer_settings(wire);
+        append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 0, std::string(5000, '\0'));
+        EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::protocol_failure);
+        EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::protocol_error);
+    }
+    {
+        auto server = ruvia::http2_connection::server({.max_header_list_size_ = 1024});
+        std::string wire(ruvia::http2_client_preface);
+        append_peer_settings(wire);
+        std::string partial;
+        ruvia::hpack_encoder::encode_header(partial, ":method", "GET");
+        append_frame(wire, ruvia::http2_frame_type::headers, 0x0, 1, partial);
+        append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 3, std::string(5000, '\0'));
+        EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::protocol_failure);
+        EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::protocol_error);
+    }
+}

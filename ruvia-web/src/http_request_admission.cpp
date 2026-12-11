@@ -182,6 +182,10 @@ http_request_admission admit_http_request(const http_request_admission_input& in
         mark_rejected(http_request_rejection::error(make_http_unsupported_expectation_error()));
         return admission;
     }
+    if (input.reject_unsafe_early_data_) {
+        admission.endpoint_ = http_request_endpoint::too_early;
+        return admission;
+    }
     if (policy.apply_rate_limit_ && !request_stream) {
         if (const auto rejection = decide_request_rate_limit(admission.services_.rate_limiter(), client_address, input.pinned_arrival_)) {
             mark_rejected(http_request_rejection::rate_limited(*rejection));

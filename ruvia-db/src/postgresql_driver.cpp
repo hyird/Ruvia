@@ -1370,13 +1370,13 @@ void remember_sql_error(pg_conn& connection, const PGresult& result_value, std::
     return oids;
 }
 
-[[nodiscard]] bool send_stream_query(postgresql_pool& pool, std::size_t index, std::string_view sql, std::span<const db_value> params) {
+[[nodiscard]] bool send_stream_query(postgresql_pool& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params) {
     auto* connection = pool.slot(index).connection_;
     const postgresql_params encoded(params);
     if (PQenterPipelineMode(connection) == 0) {
         throw postgresql_error(*connection, "PQenterPipelineMode", backend_error_code::io_error);
     }
-    if (PQsendQueryParams(connection, sql.data(), encoded.count(), encoded.types(), encoded.values(), encoded.lengths(), encoded.formats(), 0) == 0) {
+    if (PQsendQueryParams(connection, sql.c_str(), encoded.count(), encoded.types(), encoded.values(), encoded.lengths(), encoded.formats(), 0) == 0) {
         throw postgresql_error(*connection, "PQsendQueryParams", backend_error_code::io_error);
     }
     if (PQsetSingleRowMode(connection) == 0) {
@@ -1536,7 +1536,7 @@ task<bool> verify_described_shape(postgresql_pool& pool, std::size_t index, post
 [[nodiscard]] postgresql_flight queue_statement(
     postgresql_pool& pool,
     std::size_t slot_index,
-    std::string_view sql,
+    db_c_str_view sql,
     const postgresql_params& encoded,
     db_statement_policy policy,
     bool force_prepare) {
@@ -1552,7 +1552,7 @@ task<bool> verify_described_shape(postgresql_pool& pool, std::size_t index, post
     };
 
     if (policy == db_statement_policy::unnamed_one_shot) {
-        if (PQsendQueryParams(connection, sql.data(), count, types, values, lengths, formats, 0) == 0) {
+        if (PQsendQueryParams(connection, sql.c_str(), count, types, values, lengths, formats, 0) == 0) {
             throw queue_failure("PQsendQueryParams");
         }
         return postgresql_flight{};
@@ -1567,7 +1567,7 @@ task<bool> verify_described_shape(postgresql_pool& pool, std::size_t index, post
     },
         force_prepare);
     if (!lookup.statement_.has_value()) {
-        if (PQsendQueryParams(connection, sql.data(), count, types, values, lengths, formats, 0) == 0) {
+        if (PQsendQueryParams(connection, sql.c_str(), count, types, values, lengths, formats, 0) == 0) {
             throw queue_failure("PQsendQueryParams");
         }
         return postgresql_flight{};
@@ -1591,7 +1591,7 @@ task<bool> verify_described_shape(postgresql_pool& pool, std::size_t index, post
         if (PQsendClosePrepared(connection, name) == 0) {
             throw queue_failure("PQsendClosePrepared");
         }
-        if (PQsendPrepare(connection, name, sql.data(), count, types) == 0) {
+        if (PQsendPrepare(connection, name, sql.c_str(), count, types) == 0) {
             throw queue_failure("PQsendPrepare");
         }
         if (PQsendDescribePrepared(connection, name) == 0) {
@@ -1813,7 +1813,7 @@ template <typename result_type>
 task<result_type> run_single_statement(
     postgresql_pool& pool,
     std::size_t index,
-    std::string_view sql,
+    db_c_str_view sql,
     std::span<const db_value> params,
     const operation_deadline& deadline_value,
     db_statement_policy policy,
@@ -2174,7 +2174,7 @@ postgresql_params::postgresql_params(postgresql_params&& other) noexcept :
     }
 }
 
-postgresql_pipeline_io::statement_type postgresql_pipeline_io::prepare(std::string_view sql, std::span<const db_value> params, db_statement_policy policy) {
+postgresql_pipeline_io::statement_type postgresql_pipeline_io::prepare(db_c_str_view sql, std::span<const db_value> params, db_statement_policy policy) {
     return {sql, params, policy};
 }
 
@@ -2425,11 +2425,25 @@ bool postgresql_driver::idle_connection_alive(connection_type& connection) noexc
     return status == db_idle_socket_status::quiet;
 }
 
-task<db_rows> postgresql_driver::query(pool_type& pool, std::size_t index, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy policy) {
+postgresql_single_boundary postgresql_driver::classify_transaction_boundary(std::string_view sql) noexcept {
+    switch (postgresql_control(sql).boundary_) {
+        case postgresql_boundary::commit:
+        case postgresql_boundary::commit_prepared:
+            return postgresql_single_boundary::commit;
+        case postgresql_boundary::rollback:
+            return postgresql_single_boundary::rollback;
+        case postgresql_boundary::none:
+        case postgresql_boundary::prepare:
+            return postgresql_single_boundary::none;
+    }
+    return postgresql_single_boundary::none;
+}
+
+task<db_rows> postgresql_driver::query(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy policy) {
     return run_single_statement<db_rows>(pool, index, sql, params, deadline_value, policy);
 }
 
-task<db_exec_result> postgresql_driver::execute(pool_type& pool, std::size_t index, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy policy) {
+task<db_exec_result> postgresql_driver::execute(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy policy) {
     return run_single_statement<db_exec_result>(pool, index, sql, params, deadline_value, policy);
 }
 
@@ -2730,7 +2744,7 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
     co_return out;
 }
 
-task<db_stream_start> postgresql_driver::start_stream(pool_type& pool, std::size_t index, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy) {
+task<db_stream_start> postgresql_driver::start_stream(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy) {
     if (send_stream_query(pool, index, sql, params)) {
         co_await flush_output(pool, index, deadline_value);
     }

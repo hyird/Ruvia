@@ -336,6 +336,8 @@ void http2_engine::record_callback_failure() noexcept {
 
 void http2_engine::discard_inbound_header_block() noexcept {
     inbound_header_block_bytes_.reset();
+    inbound_header_block_stream_id_ = 0;
+    end_header_block_on_payload_end_ = false;
     header_block_.reset();
 }
 
@@ -556,6 +558,7 @@ int http2_engine::receive_input(std::string_view input) {
         inbound_payload_remaining_ -= payload_bytes;
         if (inbound_payload_remaining_ == 0 && end_header_block_on_payload_end_) {
             inbound_header_block_bytes_.reset();
+            inbound_header_block_stream_id_ = 0;
             end_header_block_on_payload_end_ = false;
         }
     }
@@ -563,26 +566,32 @@ int http2_engine::receive_input(std::string_view input) {
 }
 
 bool http2_engine::account_inbound_header_fragment(const http2_frame_header& header) noexcept {
-    switch (header.type_) {
-        case NGHTTP2_HEADERS:
-        case NGHTTP2_PUSH_PROMISE:
-            inbound_header_block_bytes_ = 0;
-            [[fallthrough]];
-        case NGHTTP2_CONTINUATION: {
-            const auto used = inbound_header_block_bytes_.value_or(0);
-            const auto limit = std::uint64_t{4} * local_settings_.max_header_list_size_;
-            if (header.length_ > limit - used) {
-                // Even when fields are discarded, skipping part of their
-                // encoded block would desynchronize HPACK (RFC 9113 §4.3).
-                return false;
-            }
-            inbound_header_block_bytes_ = used + header.length_;
-            end_header_block_on_payload_end_ = (header.flags_ & NGHTTP2_FLAG_END_HEADERS) != 0;
-            break;
-        }
-        default:
-            break;
+    if (header.length_ > local_settings_.max_frame_size_) {
+        return true;
     }
+    if (inbound_header_block_bytes_.has_value()) {
+        if (header.type_ != NGHTTP2_CONTINUATION || header.stream_id_ != inbound_header_block_stream_id_) {
+            return true;
+        }
+    } else {
+        if (header.type_ != NGHTTP2_HEADERS && header.type_ != NGHTTP2_PUSH_PROMISE) {
+            return true;
+        }
+        if (header.stream_id_ == 0 || (header.type_ == NGHTTP2_PUSH_PROMISE && role_ == http_connection_role::server)) {
+            return true;
+        }
+        inbound_header_block_bytes_ = 0;
+        inbound_header_block_stream_id_ = header.stream_id_;
+    }
+    const auto used = *inbound_header_block_bytes_;
+    const auto limit = std::uint64_t{4} * local_settings_.max_header_list_size_;
+    if (header.length_ > limit - used) {
+        // Even when fields are discarded, skipping part of their
+        // encoded block would desynchronize HPACK (RFC 9113 §4.3).
+        return false;
+    }
+    inbound_header_block_bytes_ = used + header.length_;
+    end_header_block_on_payload_end_ = (header.flags_ & NGHTTP2_FLAG_END_HEADERS) != 0;
     return true;
 }
 

@@ -1,10 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -116,16 +118,41 @@ private:
     bool exhausted_{false};
 };
 
+struct form_decoded_scan final {
+    std::size_t size_{0};
+    bool needs_decode_{false};
+};
+
+[[nodiscard]] constexpr form_decoded_scan scan_form_decoded(std::string_view input) noexcept {
+    form_decoded_scan result{};
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '+') {
+            result.needs_decode_ = true;
+            ++result.size_;
+            continue;
+        }
+        if (input[i] == '%' && ruvia::decode_percent_byte(input, i).has_value()) {
+            result.needs_decode_ = true;
+            ++result.size_;
+            i += 2;
+            continue;
+        }
+        ++result.size_;
+    }
+    return result;
+}
+
 template <typename visitor_type>
     requires std::invocable<visitor_type&, std::string_view, std::string_view>
 [[nodiscard]] bool visit_form_body_fields(std::string_view body, form_parse_budget& budget, visitor_type&& visitor) {
     auto& visitor_ref = visitor;
     std::string decoded_name;
     return ruvia::visit_url_encoded_pairs(body, [&](std::string_view name, std::string_view value) -> bool {
-        if (!budget.consume_scanned_token() || !budget.can_afford_bytes(name.size() / 3U)) {
+        const auto scan = scan_form_decoded(name);
+        if (!budget.consume_scanned_token() || !budget.can_afford_bytes(scan.size_)) {
             return false;
         }
-        const auto decoded = *ruvia::decode_url_component(name, decoded_name, url_decode_mode::form);
+        const auto decoded = scan.needs_decode_ ? *ruvia::decode_url_component(name, decoded_name, url_decode_mode::form) : name;
         return static_cast<bool>(visitor_ref(decoded, value));
     });
 }
@@ -161,41 +188,63 @@ template <typename number_type>
 
 [[nodiscard]] std::string_view decode_form_value(std::string_view input, form_value_encoding encoding, std::string& storage);
 
+template <typename parse_fn_type>
+[[nodiscard]] auto decode_and_parse_form_token(std::string_view input, form_value_encoding encoding, const form_decoded_scan& scan, parse_fn_type&& parse_fn) {
+    if (encoding == form_value_encoding::decoded || !scan.needs_decode_) {
+        return parse_fn(input);
+    }
+    std::array<char, 128> inline_buffer;
+    if (scan.size_ <= inline_buffer.size()) {
+        const auto written = *ruvia::decode_url_bytes(input, inline_buffer, url_decode_mode::form);
+        return parse_fn(std::string_view(inline_buffer.data(), written));
+    }
+    std::string decoded_storage;
+    return parse_fn(decode_form_value(input, encoding, decoded_storage));
+}
+
 template <typename t_type>
     requires is_form_scalar_or_text<t_type>
 [[nodiscard]] std::optional<t_type> parse_form_value(std::string_view input, form_value_encoding encoding, form_parse_budget& budget) {
     using field_type = std::remove_cvref_t<t_type>;
-    if (encoding == form_value_encoding::url_encoded && !budget.can_afford_bytes(input.size() / 3U)) {
+    const auto scan = encoding == form_value_encoding::url_encoded ? scan_form_decoded(input) : form_decoded_scan{.size_ = input.size(), .needs_decode_ = false};
+    if (encoding == form_value_encoding::url_encoded && scan.needs_decode_ && !budget.can_afford_bytes(scan.size_)) {
         return std::nullopt;
     }
     if constexpr (std::is_same_v<field_type, bool>) {
-        std::string decoded_storage;
-        return parse_form_bool(decode_form_value(input, encoding, decoded_storage));
+        return decode_and_parse_form_token(input, encoding, scan, [](std::string_view s) noexcept {
+            return parse_form_bool(s);
+        });
     } else if constexpr (is_model_scalar<field_type>) {
-        std::string decoded_storage;
-        return parse_form_number<field_type>(decode_form_value(input, encoding, decoded_storage));
+        return decode_and_parse_form_token(input, encoding, scan, [](std::string_view s) {
+            return parse_form_number<field_type>(s);
+        });
     } else if constexpr (is_ruvia_enum<field_type>) {
-        std::string decoded_storage;
-        return try_parse_enum<field_type>(decode_form_value(input, encoding, decoded_storage));
+        return decode_and_parse_form_token(input, encoding, scan, [](std::string_view s) noexcept {
+            return try_parse_enum<field_type>(s);
+        });
     } else if constexpr (is_ruvia_uuid<field_type>) {
-        std::string decoded_storage;
-        return uuid::try_parse(decode_form_value(input, encoding, decoded_storage));
+        return decode_and_parse_form_token(input, encoding, scan, [](std::string_view s) noexcept {
+            return uuid::try_parse(s);
+        });
     } else if constexpr (is_ruvia_decimal<field_type>) {
-        std::string decoded_storage;
-        return decimal::try_parse(decode_form_value(input, encoding, decoded_storage));
+        return decode_and_parse_form_token(input, encoding, scan, [](std::string_view s) noexcept {
+            return decimal::try_parse(s);
+        });
     } else if constexpr (is_chrono_timestamp<field_type>) {
-        std::string decoded_storage;
-        return try_parse_rfc3339<typename field_type::duration>(decode_form_value(input, encoding, decoded_storage));
+        return decode_and_parse_form_token(input, encoding, scan, [](std::string_view s) noexcept {
+            return try_parse_rfc3339<typename field_type::duration>(s);
+        });
     } else if constexpr (is_civil_date<field_type>) {
-        std::string decoded_storage;
-        return try_parse_civil_date(decode_form_value(input, encoding, decoded_storage));
+        return decode_and_parse_form_token(input, encoding, scan, [](std::string_view s) noexcept {
+            return try_parse_civil_date(s);
+        });
     } else {
-        // Reject raw input exceeding remaining byte quota before allocating decode scratch.
-        std::string decoded_storage;
-        const std::string_view decoded = decode_form_value(input, encoding, decoded_storage);
-        if (!budget.consume_owned_text(decoded.size())) {
+        // Reject input exceeding remaining byte quota before allocating decode scratch.
+        if (!budget.consume_owned_text(scan.size_)) {
             return std::nullopt;
         }
+        std::string decoded_storage;
+        const std::string_view decoded = scan.needs_decode_ ? decode_form_value(input, encoding, decoded_storage) : input;
         if (decoded.find('\0') != std::string_view::npos || !is_valid_utf8(decoded)) {
             return std::nullopt;
         }

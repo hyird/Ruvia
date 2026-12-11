@@ -7,6 +7,7 @@ set(ruvia_http_sources
     src/http1_server_response.cpp
     src/http_authority.cpp
     src/http_brotli_codec.cpp
+    src/http_binary_request_head.cpp
     src/http_c_library_memory.cpp
     src/http_cache.cpp
     src/http_capsule.cpp
@@ -53,9 +54,6 @@ set(ruvia_http_sources
     src/websocket_frame.cpp
     src/websocket_handshake.cpp
 )
-if(RUVIA_ENABLE_HTTP2 OR RUVIA_ENABLE_HTTP3)
-    list(APPEND ruvia_http_sources src/http_binary_request_head.cpp)
-endif()
 if(RUVIA_ENABLE_HTTP2)
     list(APPEND ruvia_http_sources
         src/http2_connection.cpp
