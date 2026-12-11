@@ -29,9 +29,7 @@ enable_testing()
 
 function(configure_consumer_target target component)
     target_link_libraries(${target} PRIVATE ruvia::${component})
-    set_target_properties(${target} PROPERTIES
-        INTERPROCEDURAL_OPTIMIZATION OFF
-        INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+    set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION OFF)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /WX /bigobj /FS /MP)
         if(producer_ipo)

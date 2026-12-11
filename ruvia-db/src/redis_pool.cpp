@@ -329,6 +329,12 @@ task<void> redis_pool::connect(operation_options options) {
     }
 }
 
+void redis_pool::retain_dns_during_shutdown() noexcept {
+    for (const auto& connection : connections_) {
+        connection->retain_dns_during_shutdown();
+    }
+}
+
 void redis_pool::close_now() noexcept {
     if (!slots_.close()) {
         return;

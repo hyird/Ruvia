@@ -342,14 +342,6 @@ windows_acceptor::windows_acceptor(std::span<const http_server_listener_definiti
             [this]() noexcept {
         stopping_ = true;
         close_admission();
-#if defined(RUVIA_ENABLE_HTTP3)
-        for (auto& listener : udp_listeners_) {
-            if (listener != nullptr && listener->transport_ != nullptr) {
-                std::error_code ignored;
-                listener->transport_->socket_.close(ignored);
-            }
-        }
-#endif
         runtime_.finalize();
     },
         .finalize_ =
@@ -363,6 +355,16 @@ windows_acceptor::windows_acceptor(std::span<const http_server_listener_definiti
         failure_sink_.notify(failure);
     },
         .shutdown_ = [this]() noexcept {
+#if defined(RUVIA_ENABLE_HTTP3)
+        // The dispatcher has drained accepted sends; they could outlive
+        // the stop control that cancelled receives.
+        for (auto& listener : udp_listeners_) {
+            if (listener != nullptr && listener->transport_ != nullptr) {
+                std::error_code ignored;
+                listener->transport_->socket_.close(ignored);
+            }
+        }
+#endif
         std::exception_ptr failure;
         try {
             failure = std::make_exception_ptr(std::logic_error("HTTP server acceptor stopped before its phase completed"));
@@ -472,6 +474,9 @@ task<void> windows_acceptor::join(worker_ref caller) {
 }
 
 void windows_acceptor::stop_admission() noexcept {
+    if (admission_.exchange(admission_state::stopped, std::memory_order_acq_rel) == admission_state::stopped) {
+        return;
+    }
     // A refused control means the acceptor is already stopping, which closes
     // admission itself.
     (void)runtime_.post_control([this] {
@@ -603,10 +608,10 @@ void windows_acceptor::open_udp_listener(udp_listener& listener) {
 #endif
 
 void windows_acceptor::serve_on_context() {
-    if (stopping_) {
+    auto expected = admission_state::waiting;
+    if (!admission_.compare_exchange_strong(expected, admission_state::accepting, std::memory_order_acq_rel)) {
         return;
     }
-    admitting_ = true;
     for (auto& listener : tcp_listeners_) {
         start_listener(*listener);
     }
@@ -649,7 +654,7 @@ void windows_acceptor::prepare_listener(std::size_t index, [[maybe_unused]] std:
     http3_worker_directory* directory
 #endif
 ) {
-    if (stopping_) {
+    if (admission_.load(std::memory_order_acquire) == admission_state::stopped) {
         throw std::logic_error("the Windows acceptor is stopping");
     }
     if (tcp_listeners_.size() <= index) {
@@ -686,7 +691,7 @@ void windows_acceptor::prepare_listener(std::size_t index, [[maybe_unused]] std:
 }
 
 void windows_acceptor::open_listener(std::size_t index) noexcept {
-    if (!admitting_ || index >= tcp_listeners_.size() || tcp_listeners_[index] == nullptr) {
+    if (!admitting() || index >= tcp_listeners_.size() || tcp_listeners_[index] == nullptr) {
         return;
     }
     start_listener(*tcp_listeners_[index]);
@@ -729,7 +734,7 @@ void windows_acceptor::remove_listener(std::size_t index, std::shared_ptr<void> 
 }
 
 void windows_acceptor::close_admission() noexcept {
-    admitting_ = false;
+    admission_.store(admission_state::stopped, std::memory_order_release);
     // Closing a listener completes its pending AcceptEx operations as aborted.
     for (auto& listener : tcp_listeners_) {
         if (listener != nullptr) {
@@ -762,7 +767,7 @@ task<void> windows_acceptor::run_accepts(tcp_listener& listener) {
     std::array<std::byte, 2 * accept_address_bytes> addresses{};
     const auto protocol = listener.endpoint_.protocol();
     try {
-        while (admitting_ && listener.admitting_) {
+        while (admitting() && listener.admitting_) {
             // Not associated with any completion port: the business worker
             // that adopts it binds it to its own.
             windows_accepted_socket accepted(::WSASocketW(protocol.family(), protocol.type(), protocol.protocol(), nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT));
@@ -785,7 +790,7 @@ task<void> windows_acceptor::run_accepts(tcp_listener& listener) {
                 error = completion.code();
             }
             // A stop, or this listener's removal, aborted the accept.
-            if (!admitting_ || !listener.admitting_) {
+            if (!admitting() || !listener.admitting_) {
                 break;
             }
             if (!error) {
@@ -830,9 +835,12 @@ void windows_acceptor::dispatch(std::size_t listener_index, windows_accepted_soc
     const auto& target = workers_[select_worker()]->target_;
     // Admission is reserved before the callable takes the socket; a refused
     // socket stays here and closes with `accepted`.
-    const auto status = target.worker_.post_factory([&]() -> move_only_function<void()> {
-        return [adopt = target.adopt_, owner = target.target_, listener_index, owned = std::move(accepted)]() mutable {
-            adopt(owner, listener_index, std::move(owned));
+    const auto status = target.worker_.post_factory([&target, &accepted, listener_index]() -> move_only_function<void()> {
+        return [adopt = target.adopt_, owner = target.target_, lifetime = target.lifetime_, listener_index, owned = std::move(accepted)]() mutable {
+            const auto pinned = lifetime ? lifetime->lock() : nullptr;
+            if (!lifetime || pinned) {
+                adopt(owner, listener_index, std::move(owned));
+            }
         };
     });
     if (status == post_status::queue_full) {
@@ -874,7 +882,7 @@ task<void> windows_acceptor::run_receives(udp_listener& listener) {
     } release{listener};
     co_await listener.activated_->wait();
     try {
-        while (admitting_ && socket.is_open()) {
+        while (admitting() && socket.is_open()) {
             asio::ip::udp::endpoint remote;
             alignas(WSACMSGHDR) std::array<char, WSA_CMSG_SPACE(sizeof(IN6_PKTINFO)) + WSA_CMSG_SPACE(sizeof(IN_PKTINFO))> control{};
             WSABUF payload{};
@@ -899,7 +907,7 @@ task<void> windows_acceptor::run_receives(udp_listener& listener) {
                 }
             });
             // A stop, or the last worker's release of a removed listener.
-            if (!admitting_ || !socket.is_open()) {
+            if (!admitting() || !socket.is_open()) {
                 co_return;
             }
             if (const auto error = completion.code()) {
@@ -1037,7 +1045,7 @@ void windows_acceptor::release_http3_listener(std::size_t http3_listener_index) 
     // socket itself.
     (void)runtime_.post_control([this, http3_listener_index] {
         auto& listener = *udp_listeners_[http3_listener_index];
-        if (++listener.released_ == workers_.size()) {
+        if (++listener.released_ == workers_.size() && admission_.load(std::memory_order_acquire) != admission_state::stopped) {
             listener.release_transport();
         }
     });

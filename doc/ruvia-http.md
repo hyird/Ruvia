@@ -2792,7 +2792,7 @@ public:
 | `send_continue` (1) | 应发送 `100 (Continue)`。 |
 | `reject_unsupported` (2) | 应以 `make_http_unsupported_expectation_error()` 拒绝。 |
 
-`http_request_content_release_status`：客户端在 `100-continue` 等待定时器到期后手动解除请求内容门控（RFC 9110 §10.1.1，如 [`http1_client_exchange_state::release_request_content`](#api-http1-client-request-h)、[`http2_connection::release_request_content`](#api-http2-connection-h)、[`http3_connection::release_request_content`](#api-http3-connection-h)）的结果。
+`http_request_content_release_status`：HTTP/2 与 HTTP/3 客户端在 `100-continue` 等待定时器到期后手动解除请求内容门控（RFC 9110 §10.1.1）的结果，见 [`http2_connection::release_request_content`](#api-http2-connection-h)、[`http3_connection::release_request_content`](#api-http3-connection-h)。HTTP/1 由 [`http1_client_response_parser::release_request_content`](#api-http1-client-response-h) 接收此通知，不返回状态。
 
 | 成员 | 含义 |
 | --- | --- |
@@ -4468,7 +4468,7 @@ public:
 | --- | --- |
 | `http_origin_options::host_` | 借用的 RFC 3986 `uri-host`，IP-literal 必须带方括号（如 `"[::1]"`）；存储须在源站值被使用期间存活且不变。 |
 | `http_origin_options::port_` | 可选端口；缺省时回填 scheme 默认端口（`http` 80，`https` 443）。 |
-| `http_origin_view(scheme, options)` | 按运行期 `http_scheme` 构造源站。主机为空抛 `std::invalid_argument`（"HTTP origin host must not be empty"），主机语法非法抛 `std::invalid_argument`（"HTTP origin host is invalid"）；因此可观察到的源站主机总是合法非空。 |
+| `http_origin_view(scheme, options)` | 按运行期 `http_scheme` 构造源站。非 `http` / `https` 的方案、空主机或非法主机语法抛 `std::invalid_argument`。 |
 | `http(options)` / `https(options)` | 等价于 `http_origin_view(http_scheme::http / https, options)`。 |
 | `scheme()` / `host()` / `port()` | 访问器；`host()` 只含 `uri-host`（借用 `options.host_`），端口单独由 `port()` 给出（已回填默认值）。 |
 | `format_http_origin_authority(origin)` | 返回拥有型 RFC 3986 authority：保留 IP-literal 方括号，仅当端口不等于 scheme 默认端口时附加 `:port`。返回值拥有字节，源站本身仍是借用。 |
@@ -8140,7 +8140,7 @@ public:
 | 成员 | 说明 |
 |---|---|
 | 构造函数 | 接管交换状态；初始请求内容阶段为完成、待发或等待 `100`。 |
-| `release_request_content()` | 报告驱动在未收到 `100` 时释放了 Expect 门控（例如有限等待超时）。它既不表示请求内容完成，也不能替代 `101` 之前所需的 `100`。终止的交换不受影响；始终遵循计划的请求内容信号。 |
+| `release_request_content()` | 报告驱动在未收到 `100` 时释放了 Expect 门控（例如有限等待超时）。它不表示请求内容完成；仍须发完请求内容并调用 `complete_request_content()`，才可接受 `101`。终止的交换不受影响；始终遵循计划的请求内容信号。 |
 | `complete_request_content()` | 在响应头仍待解析时报告请求内容已完成；返回值见 10.7.1。 |
 | `parse(buffer) &` | 仅限左值解析器调用（右值重载 `= delete`）。`need_input` 之后，向同一逻辑前缀追加数据再调用；解析出一个响应头之后，删除 `consumed_bytes()` 再提供后续响应（`1xx` 之后的下一响应头）。分配失败直接传出，不完成也不使交换失败；回收资源后以同一响应前缀重试。终态下调用抛 `std::logic_error`；完整响应头到达但输入不是先前前缀的延伸时也抛 `std::logic_error`。 |
 | `state()` | `active`：等待响应头（临时响应保持 active）；`finished`：已解析最终响应、隧道或升级响应头；`failed`：响应头被拒绝。 |
@@ -8267,7 +8267,7 @@ enum class http_response_head_error : std::uint8_t {
 };
 ```
 
-`http3_error_code`（底层 `std::uint64_t`，无条件定义于本头以供 `http_stream_closed_event::try_http3_error()` 解包）覆盖 RFC 9114 §8.1 的全部 H3 码、RFC 9204 §6 的 QPACK 码与 RFC 9297 §5.2 的 `H3_DATAGRAM_ERROR`，由 HTTP/3 的 `RESET_STREAM`、`STOP_SENDING` 与 `CONNECTION_CLOSE` 携带。收到的未知码（含保留值 `0x1f * N + 0x21`）在 `http_stream_closed_event::error_code()` 中保留原始 `std::uint64_t`（`try_http3_error()` 对未知/保留码返回 `std::nullopt`），在 `http3_transport_action_event::error()` / `http3_quic_connection::peer_application_error()` 中原样保存在底层 `std::uint64_t` 枚举值中；按 RFC 9114 §9，未知码等价于 `H3_NO_ERROR`。
+`http3_error_code`（底层 `std::uint64_t`，无条件定义于本头以供 `http_stream_closed_event::try_http3_error()` 解包）覆盖 RFC 9114 §8.1 的 H3 码、RFC 9204 §6 的 QPACK 码与 RFC 9297 §5.2 的 `H3_DATAGRAM_ERROR`。收到的未知码（含保留值 `0x1f * N + 0x21`）经 `http_stream_closed_event::error_code()` 保留原始数值，`try_http3_error()` 返回 `std::nullopt`；`http3_transport_action_event::error()` 与 `http3_quic_connection::application_error()` 保留原始枚举值。按 RFC 9114 §9，未知码按 `H3_NO_ERROR` 处理。
 
 | 枚举值 | 数值 | 含义 |
 | --- | --- | --- |
@@ -9919,7 +9919,7 @@ public:
 | `finish_response(stream_id, trailers)` | 结束流式响应：空字段节仅结束内容，否则作为尾随 HEADERS 帧发送；内容未开启时抛 `std::logic_error`。 |
 | `submit_connect_response_head(stream_id, response, generated_date = std::nullopt)` | 以不分帧内容的 2xx 头（无 Content-Length、无 Transfer-Encoding、无正文）接受 CONNECT（§4.4）或 extended CONNECT（RFC 9220）；之后流双向开启，隧道字节作为 DATA 传输（`submit_data()`、`finish_stream()`）。其他应答用 `submit_response_head()`。该流未收到 CONNECT 头或已应答返回 `invalid_state`；头不能接受隧道返回 `invalid_message`。 |
 | `validate_websocket_handshake(stream_id, request, options)` | 校验 RFC 9220 extended CONNECT WebSocket 引导：该流收到了 `:protocol websocket` 的 CONNECT 头、流保持开启且未声明内容，且 `request` 带可接受的 `Sec-WebSocket-*` 字段。`request` 只需在调用期间存活。 |
-| `submit_websocket_handshake(stream_id, request, validation, options, generated_date = std::nullopt)` | 接受经 `validate_websocket_handshake()` 接受的引导：200 头携带协商的子协议与 permessage-deflate 参数，流随后像 `submit_connect_response_head()` 一样成为隧道。成功返回 `websocket_extended_connect_negotiation`。 |
+| `submit_websocket_handshake(stream_id, request, validation, options, generated_date = std::nullopt)` | 接受经 `validate_websocket_handshake()` 验证的引导。提交时流仍须双向开放且等待引导响应；验证不会保留提交资格。200 头携带协商的子协议与 permessage-deflate 参数，流随后成为隧道。成功返回 `websocket_extended_connect_negotiation`。 |
 
 **互操作限制**：nghttp3 1.19.0 会拒收 HTTP/3 客户端收到的 `204` CONNECT 响应之后的隧道 DATA；RFC 9114 §4.4 规定所有 2xx 都开启隧道。与该版本互通时，接受 CONNECT 请用 `200`。
 
@@ -11308,6 +11308,8 @@ public:
 
 按 RFC 9297 §3.2，接收方静默跳过不用的 Capsule；被跳过的负载不回调、不缓冲、不受长度上限约束。通常由完成 Capsule 头部的 `feed()` 决定保留策略；若该次调用选择 `udp_payloads` 而 Context ID 尚未读完，则以补齐 Context ID 的调用所选策略为准。
 
+`feed()` / `feed_one()` 收到非法 `retention` 枚举值时抛 `std::invalid_argument`，不消费输入。
+
 `http_capsule_decoder` 是 HTTP/1 隧道的增量解码器：头部状态内联保存，不创建拥有型负载或事件队列。
 
 | 成员 | 语义 |
@@ -11329,6 +11331,7 @@ enum class http_datagram_error : std::uint8_t {
     send_closed,
     payload_too_large,
     malformed,
+    invalid_mode,
 };
 
 class http_datagram_write_plan final {
@@ -11367,6 +11370,7 @@ public:
 | `send_closed` | 发送方向已经 `close_send()` |
 | `payload_too_large` | 负载超出上限：`connect_udp` 为 65527 字节（65535 减 8 字节 UDP 头），`raw` 为 Capsule 长度可编码上限 |
 | `malformed` | `connect_udp` 接收时 Context ID 变长整数不完整 |
+| `invalid_mode` | 发送或接收指定的模式不是 `raw` 或 `connect_udp` |
 
 | `http_datagram_mode` | 含义 |
 | --- | --- |

@@ -502,7 +502,7 @@ struct dns_resolver::query_state final {
     explicit query_state(worker_ref worker) :
         worker_(std::move(worker)),
         operations_(worker_) {}
-    [[nodiscard]] task<dns_resolve_result> resolve(std::string host, std::uint16_t port, dns_address_family family, dns_family_preference preference, dns_resolve_mode mode, dns_cache_config cache_options, operation_deadline timeout, stop_token stop);
+    [[nodiscard]] task<dns_resolve_result> resolve(std::string host, std::uint16_t port, dns_address_family family, dns_family_preference preference, dns_resolve_mode mode, dns_cache_config cache_options, operation_deadline timeout, stop_token stop, bool retain_io);
     worker_ref worker_;
     std::optional<stop_source> stop_;
     operation_scope operations_;
@@ -588,15 +588,33 @@ void dns_resolver::clear_cache() {
     service.clear();
 }
 
-task<dns_resolve_result> dns_resolver::resolve_query(std::string host, std::uint16_t port, dns_address_family family, dns_family_preference preference, dns_resolve_mode mode, operation_deadline timeout, stop_token stop) {
+namespace {
+
+[[nodiscard]] dns_resolve_result finish_dns_offload(blocking_result<dns_resolve_result> result) {
+    switch (result.status()) {
+        case blocking_status::completed:
+        case blocking_status::failed:
+            return std::move(result).take_value();
+        case blocking_status::timed_out:
+            return {.error_ = asio::error::timed_out};
+        case blocking_status::queue_full:
+            return {.error_ = asio::error::no_buffer_space};
+        default:
+            return {.error_ = asio::error::operation_aborted};
+    }
+}
+
+}  // namespace
+
+task<dns_resolve_result> dns_resolver::resolve_query(std::string host, std::uint16_t port, dns_address_family family, dns_family_preference preference, dns_resolve_mode mode, operation_deadline timeout, stop_token stop, bool retain_io) {
     // Only a hostname needs address-stable cancellation and cold task state.
     if (!state_) {
         state_ = std::make_unique<query_state>(worker_);
     }
-    return state_->operations_.attach(state_->resolve(std::move(host), port, family, preference, mode, config_.cache_, timeout, std::move(stop)));
+    return state_->operations_.attach(state_->resolve(std::move(host), port, family, preference, mode, config_.cache_, timeout, std::move(stop), retain_io));
 }
 
-task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, std::uint16_t port, dns_address_family family, dns_family_preference preference, dns_resolve_mode mode, dns_cache_config cache_options, operation_deadline timeout, stop_token stop) {
+task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, std::uint16_t port, dns_address_family family, dns_family_preference preference, dns_resolve_mode mode, dns_cache_config cache_options, operation_deadline timeout, stop_token stop, bool retain_io) {
     if (!worker_.is_current()) {
         throw std::logic_error("DNS resolver must be awaited on its bound worker");
     }
@@ -620,18 +638,7 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
 
     if (mode == dns_resolve_mode::bypass_cache) {
         const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
-        auto result = co_await run_blocking(worker_, query{std::move(host), port, family, preference}, linked.options());
-        switch (result.status()) {
-            case blocking_status::completed:
-            case blocking_status::failed:
-                co_return std::move(result).take_value();
-            case blocking_status::timed_out:
-                co_return dns_resolve_result{.error_ = asio::error::timed_out};
-            case blocking_status::queue_full:
-                co_return dns_resolve_result{.error_ = asio::error::no_buffer_space};
-            default:
-                co_return dns_resolve_result{.error_ = asio::error::operation_aborted};
-        }
+        co_return finish_dns_offload(co_await run_blocking(worker_, query{std::move(host), port, family, preference}, linked.options()));
     }
 
     auto& service = asio::use_service<dns_worker_cache_service>(asio_executor(worker_).context());
@@ -653,11 +660,20 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
         if (timeout.expired()) {
             co_return dns_resolve_result{.error_ = asio::error::timed_out};
         }
+        if (retain_io && !worker_.accepting()) {
+            // Normal flights and their follower timers stop at admission
+            // close. A retained reconnect has its own finite I/O deadline.
+            const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
+            co_return finish_dns_offload(co_await detail::run_blocking_impl(worker_, query{std::move(host), port, family, preference}, linked.options(), detail::blocking_wait_mode::retained_io));
+        }
         auto [flight, leading] = service.acquire_or_join_flight(key, cache_options, mode);
         if (leading) {
             dns_flight_lead_guard lead_guard(service, alive, flight);
             const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
             auto result = co_await run_blocking(worker_, query{host, port, family, preference}, linked.options());
+            if (result.status() == blocking_status::worker_stopping && retain_io && !worker_.accepting()) {
+                continue;
+            }
             switch (result.status()) {
                 case blocking_status::completed:
                 case blocking_status::failed: {
@@ -690,7 +706,7 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
         if (flight->settled() && flight->result_.has_value()) {
             co_return *flight->result_;
         }
-        if (!*alive || (woken == sleep_status::worker_stopping && !flight->done_signal_.token().stop_requested())) {
+        if (!*alive || (woken == sleep_status::worker_stopping && (!retain_io || worker_.accepting()) && !flight->done_signal_.token().stop_requested())) {
             co_return dns_resolve_result{.error_ = asio::error::operation_aborted};
         }
         // Leader aborted or retired without settling: re-check cache or become the new leader.

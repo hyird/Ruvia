@@ -240,7 +240,7 @@ inherited_listener_sockets::~inherited_listener_sockets() {
     }
 }
 
-http_server_listener_definition validate_run_listener(const http_server_listener_definition& listener, const http_server_options& options, std::chrono::steady_clock::time_point key_origin) {
+http_server_listener_definition validate_run_listener(const http_server_listener_definition& listener, listener_validation_options options, std::chrono::steady_clock::time_point key_origin) {
     const auto worker_count = options.worker_count_;
     if (const auto* redirect = std::get_if<http_server_listener_definition::redirect_http_to_https>(&listener.transport_)) {
         detail::ensure_non_zero_port(redirect->https_port_, "HTTP-to-HTTPS redirect requires a fixed HTTPS listen port");
@@ -304,7 +304,7 @@ validated_http_server_configuration::validated_http_server_configuration(std::sp
     tls_key_origin_(std::chrono::steady_clock::now()) {
     listeners_.reserve(listeners.size());
     for (const auto& listener : listeners) {
-        listeners_.push_back(validate_run_listener(listener, options_, tls_key_origin_));
+        listeners_.push_back(validate_run_listener(listener, {.worker_count_ = options_.worker_count_, .connection_ = static_cast<bool>(options_.connection_), .request_stream_ = static_cast<bool>(options_.request_stream_)}, tls_key_origin_));
     }
 }
 

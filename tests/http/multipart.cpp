@@ -2216,6 +2216,34 @@ TEST(Ruvia, http_datagram_capsule_channel_frames_opaque_payloads_and_obeys_half_
     EXPECT_FALSE(session.prepare_datagram(ruvia::http_datagram_mode::raw, ruvia::byte_view{}).has_value());
 }
 
+TEST(Ruvia, http_datagram_capsule_channel_rejects_an_unknown_mode) {
+    constexpr auto invalid_mode = static_cast<ruvia::http_datagram_mode>(0xff);
+    const ruvia::http_datagram_session session;
+    const auto payload = ruvia::as_bytes(std::string_view("\0udp", 4));
+    const auto sent = session.prepare_datagram(invalid_mode, payload);
+    ASSERT_FALSE(sent.has_value());
+    EXPECT_EQ(sent.error(), ruvia::http_datagram_error::invalid_mode);
+    const auto received = session.receive_datagram(invalid_mode, payload);
+    ASSERT_FALSE(received.has_value());
+    EXPECT_EQ(received.error(), ruvia::http_datagram_error::invalid_mode);
+}
+
+TEST(Ruvia, http_capsule_decoder_rejects_unknown_retention_without_consuming_input) {
+    constexpr auto invalid_retention = static_cast<ruvia::http_capsule_retention>(0xff);
+    const auto wire = ruvia::as_bytes(std::string_view("\x17\1x", 3));
+    ruvia::http_capsule_decoder decoder;
+    std::string payload;
+    const auto collect = [&payload](ruvia::http_capsule_event event) {
+        payload.append(ruvia::as_chars(event.payload_));
+    };
+    const auto prefix = decoder.feed(wire.first(1), ruvia::http_stream_end::keep_open, collect);
+    ASSERT_TRUE(prefix.holds<ruvia::decode_need_input>());
+    EXPECT_THROW((void)decoder.feed_one(wire.subspan(1), ruvia::http_stream_end::end_stream, collect, invalid_retention), std::invalid_argument);
+    const auto result = decoder.feed(wire.subspan(1), ruvia::http_stream_end::end_stream, collect);
+    ASSERT_TRUE(result.holds<ruvia::decode_complete>());
+    EXPECT_EQ(payload, "x");
+}
+
 TEST(Ruvia, http_capsule_datagram_retention_is_decided_when_the_context_id_completes) {
     using enum ruvia::http_capsule_retention;
     constexpr std::string_view prefix("\0\x03\x40", 3);

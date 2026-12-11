@@ -294,7 +294,7 @@ struct request_head_write_plan final {
         !head_budget.add(crlf.size())) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::header_too_large);
     }
-    if (!connect_udp_headers.empty() && !validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers})) {
+    if (!connect_udp_headers.empty() && !validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}, policy.request_target_policy_)) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_header);
     }
     const auto head_bytes = head_budget.bytes();

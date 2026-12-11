@@ -650,11 +650,11 @@ http_submit_status http3_connection::submit_connect_response_head(http_stream_id
 
 websocket_handshake_validation_result http3_connection::validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options) const noexcept {
     const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (!native_id) {
+    if (impl_->connection_error_ || !native_id) {
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     const auto* stream = impl_->find_stream(*native_id);
-    if (stream == nullptr || !stream->websocket_bootstrap_) {
+    if (stream == nullptr || !stream->websocket_bootstrap_pending()) {
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     return detail::validate_extended_connect_websocket_headers(request, options);
@@ -669,7 +669,7 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
         return tl::unexpected(*error);
     }
     const auto* stream = impl_->find_stream(*native_id);
-    if (!stream->received_head_ || !stream->websocket_requested_ || !validation.has_value()) {
+    if (!stream->websocket_bootstrap_pending() || !validation.has_value()) {
         return tl::unexpected(http_response_head_error::invalid_state);
     }
     const detail::binary_websocket_response_preparation preparation(request, options);

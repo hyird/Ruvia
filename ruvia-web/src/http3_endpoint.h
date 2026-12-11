@@ -193,7 +193,7 @@ public:
     void register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const quic_endpoint_secret> secret, std::size_t listener_index);
     void unregister_endpoint(std::size_t worker_index, http3_endpoint& endpoint) noexcept;
     [[nodiscard]] std::span<const http3_endpoint_registration> endpoints(std::size_t worker_index) const noexcept {
-        return slots_[worker_index]->endpoints_;
+        return slots_[worker_index].receiver_->endpoints_;
     }
 
 #if !defined(_WIN32)
@@ -211,13 +211,16 @@ public:
     [[nodiscard]] bool hand_off(std::size_t owner, std::size_t listener_index, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& remote, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, std::uint32_t ecn = 0) noexcept;
 
 private:
-    struct slot final {
-        worker_ref worker_;
+    struct receiver final {
         // Read and written only on the owning worker's thread.
         void* target_{nullptr};
         receive_type receive_{nullptr};
         std::atomic<std::size_t> in_flight_{0};
         std::vector<http3_endpoint_registration> endpoints_{};
+    };
+    struct worker_slot final {
+        worker_ref worker_;
+        std::shared_ptr<receiver> receiver_{std::make_shared<receiver>()};
     };
 
     struct listener_socket_group final {
@@ -225,7 +228,7 @@ private:
         bool initializing_{false};
     };
 
-    std::vector<std::unique_ptr<slot>> slots_;
+    std::vector<worker_slot> slots_;
     std::mutex bind_mutex_;
     std::condition_variable bind_cv_;
     std::vector<listener_socket_group> listener_sockets_;

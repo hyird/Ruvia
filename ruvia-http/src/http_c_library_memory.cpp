@@ -266,8 +266,8 @@ void* http_c_library_memory::reallocate(void* pointer, std::size_t size, void* c
         if (extra > 0) {
             if (extra > self.native_budget_ - self.live_bytes_) {
                 if (self.soft_budget_fallback_) {
-                    target_budgeted = 0;
-                    covered = 0;
+                    // Keep the existing charge and apply available reservation;
+                    // only the bytes that could not be reserved are unbudgeted.
                     extra = 0;
                 } else {
                     self.budget_exceeded_ = true;
@@ -279,8 +279,6 @@ void* http_c_library_memory::reallocate(void* pointer, std::size_t size, void* c
             }
             if (extra > 0 && self.memory_ != nullptr && extra > self.memory_->max_bytes_ - self.memory_->live_bytes_) {
                 if (self.soft_budget_fallback_) {
-                    target_budgeted = 0;
-                    covered = 0;
                     extra = 0;
                 } else {
                     if (!self.failure_) {
@@ -290,6 +288,7 @@ void* http_c_library_memory::reallocate(void* pointer, std::size_t size, void* c
                 }
             }
         }
+        target_budgeted = old_budgeted + covered + extra;
     }
     bool reserved_external = false;
     try {

@@ -288,6 +288,9 @@ public:
     // slot unarmed; an expired one returns false so the caller reports its own
     // timeout. A scheduling failure rolls the slot back before propagating.
     [[nodiscard]] bool arm_deadline(std::size_t slot, std::optional<std::chrono::steady_clock::time_point> deadline, deadline_kind_type kind) {
+        if (!scheduler_.worker().is_current()) {
+            throw std::logic_error("slot pool deadline must be armed on its worker");
+        }
         auto& state = slots_[slot];
         (void)clear_deadline(slot);
         if (!deadline.has_value()) {

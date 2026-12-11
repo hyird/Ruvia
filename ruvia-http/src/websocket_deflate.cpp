@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -13,6 +14,7 @@
 
 #include "http_compression_codec.h"
 #include "http_field_text.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/websocket_connection.h"
 
@@ -164,10 +166,18 @@ websocket_inflate_status websocket_deflate::decompress(std::string_view input, s
     return codec == nullptr ? websocket_inflate_status::error : websocket_inflate_message(*codec, input, out, message_limit, &storage);
 }
 
-void websocket_deflate::discard_compression() {
-    if (deflater_ != nullptr && !deflater_->reset()) {
-        throw std::runtime_error("failed to reset discarded WebSocket compression");
+byte_view websocket_deflate::save_compression_history(std::span<std::byte, max_history_bytes> storage) {
+    uInt size = 0;
+    if (deflateGetDictionary(&deflater_->native(), reinterpret_cast<Bytef*>(storage.data()), &size) != Z_OK) {
+        throw std::runtime_error("failed to read WebSocket compression history");
     }
+    return storage.first(size);
+}
+
+bool websocket_deflate::restore_compression(byte_view history) noexcept {
+    // A sync flush ends at a byte boundary, so the next block may start
+    // from the restored dictionary in a fresh raw DEFLATE stream.
+    return deflater_ == nullptr || (deflater_->reset() && (history.empty() || deflateSetDictionary(&deflater_->native(), reinterpret_cast<const Bytef*>(history.data()), static_cast<uInt>(history.size())) == Z_OK));
 }
 
 }  // namespace ruvia::detail

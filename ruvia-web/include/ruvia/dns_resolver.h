@@ -187,6 +187,22 @@ public:
     template <typename host_type>
         requires(std::constructible_from<std::string_view, const std::remove_reference_t<host_type>&> && std::constructible_from<std::string, host_type&&>)
     [[nodiscard]] dns_resolve_operation resolve(host_type&& host, port_number port, const operation_deadline& timeout, dns_resolve_options resolve_options, stop_token stop = {}) & RUVIA_LIFETIMEBOUND {
+        return resolve_impl(std::forward<host_type>(host), port, timeout, resolve_options, std::move(stop), false);
+    }
+    template <typename host_type>
+    dns_resolve_operation resolve(host_type&&, port_number, const operation_deadline&, stop_token = {}) && = delete;
+    template <typename host_type>
+    dns_resolve_operation resolve(host_type&&, port_number, const operation_deadline&, dns_resolve_options, stop_token = {}) && = delete;
+
+    void invalidate_cache(std::string_view host, std::optional<port_number> port = std::nullopt, std::optional<dns_address_family> family = std::nullopt);
+    void clear_cache();
+    void cancel() noexcept;
+
+private:
+    friend class client_tcp_transport;
+
+    template <typename host_type>
+    [[nodiscard]] dns_resolve_operation resolve_impl(host_type&& host, port_number port, const operation_deadline& timeout, dns_resolve_options resolve_options, stop_token stop, bool retain_io) {
         require_valid_resolve_call(resolve_options);
         if (stop.stop_requested()) {
             return dns_resolve_result{.error_ = asio::error::operation_aborted};
@@ -208,23 +224,14 @@ public:
                 return std::move(*cached);
             }
         }
-        return resolve_query(std::string(std::forward<host_type>(host)), port_val, family, preference, resolve_options.mode_, timeout, std::move(stop));
+        return resolve_query(std::string(std::forward<host_type>(host)), port_val, family, preference, resolve_options.mode_, timeout, std::move(stop), retain_io);
     }
-    template <typename host_type>
-    dns_resolve_operation resolve(host_type&&, port_number, const operation_deadline&, stop_token = {}) && = delete;
-    template <typename host_type>
-    dns_resolve_operation resolve(host_type&&, port_number, const operation_deadline&, dns_resolve_options, stop_token = {}) && = delete;
 
-    void invalidate_cache(std::string_view host, std::optional<port_number> port = std::nullopt, std::optional<dns_address_family> family = std::nullopt);
-    void clear_cache();
-    void cancel() noexcept;
-
-private:
     struct query;
     struct query_state;
     void require_valid_resolve_call(const dns_resolve_options& resolve_options) const;
     [[nodiscard]] std::optional<dns_resolve_result> try_cached_resolve(std::string_view host, std::uint16_t port, dns_address_family family, dns_family_preference preference) const;
-    [[nodiscard]] task<dns_resolve_result> resolve_query(std::string host, std::uint16_t port, dns_address_family family, dns_family_preference preference, dns_resolve_mode mode, operation_deadline timeout, stop_token stop);
+    [[nodiscard]] task<dns_resolve_result> resolve_query(std::string host, std::uint16_t port, dns_address_family family, dns_family_preference preference, dns_resolve_mode mode, operation_deadline timeout, stop_token stop, bool retain_io);
 
     worker_ref worker_;
     dns_resolver_config config_;

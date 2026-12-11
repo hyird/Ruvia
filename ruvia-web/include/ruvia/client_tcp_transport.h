@@ -34,6 +34,7 @@ namespace ruvia {
 
 namespace detail {
 class client_tcp_tunnel;
+class redis_connection;
 }  // namespace detail
 
 // Returns the error of the first enabled policy that cannot be applied.
@@ -165,6 +166,12 @@ public:
 
 private:
     friend class detail::client_tcp_tunnel;
+    friend class detail::redis_connection;
+
+    void retain_dns_during_shutdown() noexcept {
+        retain_dns_io_ = true;
+    }
+
     struct stream_state;
 
     // The socket owns an initiated Asio wait; a not-yet-initiated wait must
@@ -242,6 +249,7 @@ private:
     happy_eyeballs_dialer* connecting_{nullptr};
     bool tls_close_ready_{false};
     bool writing_{false};
+    bool retain_dns_io_{false};
     static constexpr std::uint8_t max_inline_io = 64;
     std::uint8_t remaining_inline_io_{max_inline_io};
     operation_scope operations_;

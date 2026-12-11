@@ -265,15 +265,16 @@ public:
 protected:
     static task<void> run_add(std::shared_ptr<derived_type> self, worker_ref caller, owned_listen_configs input, bool external, std::shared_ptr<prepared_listener_state> transaction) {
         const auto serialized = co_await self->control_gate().acquire(caller);
-        co_await run_add_locked(std::move(self), std::move(caller), std::move(input), external, std::move(transaction));
+        // Keep the gate's owner in this frame until the lease is released.
+        co_await run_add_locked(*self, std::move(caller), std::move(input), external, std::move(transaction));
     }
 
-    static task<void> run_add_locked(std::shared_ptr<derived_type> self, worker_ref caller, owned_listen_configs input, bool external, std::shared_ptr<prepared_listener_state> transaction) {
-        auto pin = self->pin_running_runtime("listeners can be added only while the host is running");
-        auto candidate = co_await self->prepare_addition_candidate(pin, caller, std::move(input), external);
-        const auto slots = co_await self->allocate_addition_slots(pin, caller, candidate, external);
-        const auto worker_count = self->backend_worker_count(pin);
-        const auto count = self->addition_definition_count(candidate);
+    static task<void> run_add_locked(derived_type& self, worker_ref caller, owned_listen_configs input, bool external, std::shared_ptr<prepared_listener_state> transaction) {
+        auto pin = self.pin_running_runtime("listeners can be added only while the host is running");
+        auto candidate = co_await self.prepare_addition_candidate(pin, caller, std::move(input), external);
+        const auto slots = co_await self.allocate_addition_slots(pin, caller, candidate, external);
+        const auto worker_count = self.backend_worker_count(pin);
+        const auto count = self.addition_definition_count(candidate);
         const auto first_slot = slots.first_slot_;
 
         runtime_control_completion prepared_completion(caller);
@@ -282,35 +283,40 @@ protected:
         listener_control_list prepare_controls;
         listener_control_list discard_controls;
         listener_control_list open_controls;
-        build_worker_listener_controls(prepare_controls, worker_count, prepared_completion, [&](std::size_t worker_index) {
+        build_worker_listener_controls(prepare_controls, worker_count, prepared_completion, [&self, &pin, &slots, &candidate, first_slot, count, external](std::size_t worker_index) {
             for (std::size_t index = 0; index < count; ++index) {
-                self->prepare_worker_listener(pin, worker_index, first_slot + index, slots.http3_slots_[index], candidate, index, external);
+                self.prepare_worker_listener(pin, worker_index, first_slot + index, slots.http3_slots_[index], candidate, index, external);
             }
         });
-        build_worker_listener_controls(discard_controls, worker_count, discarded_completion, [self = self.get(), &pin, first_slot, count, receipt = std::make_shared<runtime_control_completion::receipt>(discarded_completion.make_receipt())](std::size_t worker_index) {
+        build_worker_listener_controls(discard_controls, worker_count, discarded_completion, [&self, &pin, first_slot, count, receipt = std::make_shared<runtime_control_completion::receipt>(discarded_completion.make_receipt())](std::size_t worker_index) {
             for (std::size_t index = 0; index < count; ++index) {
-                self->discard_worker_listener(pin, worker_index, first_slot + index, receipt);
+                self.discard_worker_listener(pin, worker_index, first_slot + index, receipt);
             }
         });
-        build_worker_listener_controls(open_controls, worker_count, opened_completion, [self = self.get(), &pin, first_slot, count](std::size_t worker_index) {
+        build_worker_listener_controls(open_controls, worker_count, opened_completion, [&self, &pin, first_slot, count](std::size_t worker_index) {
             for (std::size_t index = 0; index < count; ++index) {
-                self->open_worker_listener(pin, worker_index, first_slot + index);
+                self.open_worker_listener(pin, worker_index, first_slot + index);
             }
         });
 
 #if defined(_WIN32)
-        auto* const acceptor = external ? nullptr : self->backend_acceptor(pin);
+        auto* const acceptor = external ? nullptr : self.backend_acceptor(pin);
         move_only_function<void()> prepare_acceptor;
         move_only_function<void()> discard_acceptor;
         runtime_control_completion accepting_completion(caller);
         move_only_function<void()> open_acceptor;
         if (acceptor != nullptr) {
-            prepare_acceptor = build_acceptor_listener_control(*acceptor, prepared_completion, [&](windows_acceptor& target) {
+            prepare_acceptor = build_acceptor_listener_control(*acceptor, prepared_completion, [&self, &candidate, &slots, first_slot, count
+#if defined(RUVIA_ENABLE_HTTP3)
+                                                                                                   ,
+                                                                                                   &pin
+#endif
+            ](windows_acceptor& target) {
                 for (std::size_t index = 0; index < count; ++index) {
 #if defined(RUVIA_ENABLE_HTTP3)
-                    target.prepare_listener(first_slot + index, slots.http3_slots_[index], self->addition_definition(candidate, index), self->backend_http3_directory(pin));
+                    target.prepare_listener(first_slot + index, slots.http3_slots_[index], self.addition_definition(candidate, index), self.backend_http3_directory(pin));
 #else
-                    target.prepare_listener(first_slot + index, slots.http3_slots_[index], self->addition_definition(candidate, index));
+                    target.prepare_listener(first_slot + index, slots.http3_slots_[index], self.addition_definition(candidate, index));
 #endif
                 }
             });
@@ -331,7 +337,7 @@ protected:
 #endif
 
         std::exception_ptr posting_failure;
-        bool posted = post_worker_controls(*self, pin, prepare_controls, posting_failure);
+        bool posted = post_worker_controls(self, pin, prepare_controls, posting_failure);
 #if defined(_WIN32)
         if (acceptor != nullptr) {
             if (posted) {
@@ -344,20 +350,20 @@ protected:
         auto failure = listener_control_round_failure(prepared_completion, posted, prepare_targets, "the host began stopping before every worker prepared the listeners", posting_failure);
         if (!failure && transaction) {
             try {
-                co_await transaction->checkpoint(self->backend_stop_token(pin));
+                co_await transaction->checkpoint(self.backend_stop_token(pin));
             } catch (...) {
                 failure = std::current_exception();
             }
         }
         if (!failure) {
             posting_failure = nullptr;
-            posted = self->backend_running(pin) && post_worker_controls(*self, pin, open_controls, posting_failure);
+            posted = self.backend_running(pin) && post_worker_controls(self, pin, open_controls, posting_failure);
             open_controls.clear();
             co_await opened_completion.wait();
             failure = listener_control_round_failure(opened_completion, posted, worker_count, "the host began stopping before every worker accepted the listeners", posting_failure);
 #if defined(_WIN32)
             if (!failure && acceptor != nullptr) {
-                posted = self->backend_running(pin) && acceptor->post_control(std::move(open_acceptor));
+                posted = self.backend_running(pin) && acceptor->post_control(std::move(open_acceptor));
                 open_acceptor = nullptr;
                 co_await accepting_completion.wait();
                 failure = listener_control_round_failure(accepting_completion, posted, 1, "the host began stopping before the acceptor accepted the listeners");
@@ -369,14 +375,14 @@ protected:
         std::vector<std::shared_ptr<inherited_listener_sockets>> released_sockets;
         if (!failure) {
             try {
-                self->commit_addition(pin, candidate, slots, released_sockets);
+                self.commit_addition(pin, candidate, slots, released_sockets);
             } catch (...) {
                 failure = std::current_exception();
             }
         }
         if (failure) {
             std::exception_ptr ignored_posting;
-            (void)post_worker_controls(*self, pin, discard_controls, ignored_posting);
+            (void)post_worker_controls(self, pin, discard_controls, ignored_posting);
 #if defined(_WIN32)
             if (acceptor != nullptr) {
                 (void)acceptor->post_control(std::move(discard_acceptor));
@@ -388,7 +394,7 @@ protected:
                 report_unhandled_failure("listener rollback", rollback_failure);
             }
 #if defined(RUVIA_ENABLE_HTTP3) && !defined(_WIN32)
-            if (auto* const directory = self->backend_http3_directory(pin)) {
+            if (auto* const directory = self.backend_http3_directory(pin)) {
                 for (const auto& slot : slots.http3_slots_) {
                     if (slot) {
                         directory->close_unclaimed_listener_sockets(*slot);

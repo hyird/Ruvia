@@ -422,6 +422,20 @@ TEST(Ruvia, dotenv_invalid_utf8_rejects_all_entries_without_changing_prior_state
     }
 }
 
+TEST(Ruvia, dotenv_rejects_embedded_nul_without_applying_any_entry) {
+    using namespace std::string_view_literals;
+    const ruvia::test::scoped_temp_directory directory("ruvia_dotenv_nul");
+    ruvia::env env;
+    env.set("DOTENV_NUL_ROLLBACK", "original");
+    for (const auto value : {"a\0b"sv, "'a\0b'"sv, "\"a\0b\""sv, "\"a\\\0b\""sv}) {
+        const auto path = write_temp_env(directory.path(), "invalid.env", std::string("DOTENV_NUL_ROLLBACK=changed\nDOTENV_NUL_INVALID=") + std::string(value) + '\n');
+        EXPECT_THROW(env.load_dotenv(path, {.existing_variables_ = ruvia::dotenv_existing_variable_policy::override}), std::invalid_argument);
+        EXPECT_EQ(env.get("DOTENV_NUL_ROLLBACK"), "original"sv);
+        EXPECT_FALSE(env.get("DOTENV_NUL_INVALID").has_value());
+        EXPECT_THROW((void)ruvia::env::load(path), std::invalid_argument);
+    }
+}
+
 TEST(Ruvia, independent_dotenv_instances_keep_values_and_policies_isolated) {
     const ruvia::test::scoped_temp_directory directory("ruvia_dotenv_isolation");
     const auto first = write_temp_env(directory.path(), "first.env", "PORT=8080\nMODE=first\n");

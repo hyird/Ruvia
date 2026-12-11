@@ -1712,7 +1712,7 @@ private:
 };
 
 void db_query_cache_state::close_now() noexcept {
-    // Keep maintenance open for committed writes handed off by pool cleanup.
+    // Write retirement outlives ordinary cache admission and cancellation.
     closed_ = true;
     stop_.request_stop();
 }
@@ -1723,8 +1723,7 @@ task<void> db_query_cache_state::join() {
 
 task<void> db_query_cache_state::run_scheduled_write_invalidation(db_query_cache_state& self, db_write_set owned_writes) {
     try {
-        co_await self.advance_generations(generation_keys(self.prefix_, std::span<const std::string>(owned_writes.tables_), owned_writes.wildcard_),
-            self.ignore_errors_, nullptr, {.timeout_ = std::chrono::seconds(5)}, {}, invalidation_context::scheduled_committed_write);
+        co_await self.invalidate_committed_writes(owned_writes, nullptr);
     } catch (...) {
         report_unhandled_failure("invalidating cache after dropped transaction implicit commit", std::current_exception());
     }
@@ -2054,15 +2053,18 @@ task<void> db_query_cache_state::advance_generations(std::vector<std::string> ge
     }
 }
 
-task<void> db_query_cache_state::invalidate_tables(std::span<const std::string> tables, bool include_global, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
-    return advance_generations(generation_keys(prefix_, tables, include_global), ignore_errors_, io_metrics, std::move(options), std::move(request_stop));
+task<void> db_query_cache_state::invalidate_committed_writes(const db_write_set& writes, request_io_metrics* io_metrics) {
+    // Neither a caller deadline nor cache shutdown can undo database durability.
+    return advance_generations(generation_keys(prefix_, std::span<const std::string>(writes.tables_), writes.wildcard_),
+        ignore_errors_, io_metrics, {.timeout_ = std::chrono::seconds(5)}, {}, invalidation_context::committed_write);
 }
 
 task<void> db_query_cache_state::invalidate_sql(std::string_view sql, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
     std::vector<std::string> write_tags;
     bool wildcard = false;
     extract_sql_write_tags(sql, write_tags, wildcard);
-    co_await invalidate_tables(write_tags, wildcard, io_metrics, std::move(options), std::move(request_stop));
+    co_await advance_generations(generation_keys(prefix_, std::span<const std::string>(write_tags), wildcard),
+        ignore_errors_, io_metrics, std::move(options), std::move(request_stop));
 }
 
 task<void> db_query_cache_state::remove(std::span<const std::string_view> ids, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {

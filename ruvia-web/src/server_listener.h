@@ -606,13 +606,16 @@ struct app_state;
 // Requires app_state::mutex_; only the stopped app's owners are available here.
 [[nodiscard]] bool owns_stopped_app_listener_socket(const app_state& state, native_socket socket) noexcept;
 
-// `listener` prepared for a run with `options`: a clone sharing its loaded
-// credentials and inherited sockets, with a ticket key ring whose epochs
-// start at `key_origin`, the run's origin for every TLS listener, and with
-// HTTP/3 its connection ID secret. Throws std::invalid_argument for a
-// listener the run cannot serve, including a connection or request_stream
-// listener whose application callback `options` lacks.
-[[nodiscard]] http_server_listener_definition validate_run_listener(const http_server_listener_definition& listener, const http_server_options& options, std::chrono::steady_clock::time_point key_origin);
+struct listener_validation_options final {
+    std::size_t worker_count_;
+    bool connection_;
+    bool request_stream_;
+};
+
+// Clone a listener sharing its loaded credentials and inherited sockets, with
+// a ticket key ring starting at the common key_origin and a QUIC connection
+// ID secret for HTTP/3. Reject listeners the run cannot serve.
+[[nodiscard]] http_server_listener_definition validate_run_listener(const http_server_listener_definition& listener, listener_validation_options options, std::chrono::steady_clock::time_point key_origin);
 
 class validated_http_server_configuration final {
 public:

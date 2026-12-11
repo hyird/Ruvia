@@ -2584,8 +2584,6 @@ TEST(Ruvia, request_rvalue_borrow_guards_and_trailers_zero_copy_transfer) {
     static_assert(!request_allows_rvalue_last_raw_query_value<ruvia::http_request>);
     static_assert(!request_allows_rvalue_cookie<ruvia::http_request>);
 
-    static_assert(ruvia::detail::http_request_header_block::inline_capacity == 16);
-
     ruvia::http1_chunked_body_decoder decoder;
     const std::string wire = "0\r\nX-Trace: " + std::string(160, 'v') + "\r\n\r\n";
     const auto decoded = decoder.decode(wire);

@@ -15,6 +15,7 @@
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -62,14 +63,17 @@ inline std::optional<std::string_view> extract_tls_client_certificate(SSL* ssl, 
     }
     const auto bio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(BIO_s_mem()), &BIO_free);
     if (bio == nullptr) {
+        ERR_clear_error();
         throw std::runtime_error("TLS client certificate subject buffer could not be allocated");
     }
     if (X509_NAME_print_ex(bio.get(), subject, 0, XN_FLAG_RFC2253) < 0) {
+        ERR_clear_error();
         throw std::runtime_error("TLS client certificate subject could not be rendered");
     }
     char* bytes = nullptr;
     const long length = BIO_get_mem_data(bio.get(), &bytes);
     if (length < 0 || (length > 0 && bytes == nullptr)) {
+        ERR_clear_error();
         throw std::runtime_error("TLS client certificate subject could not be read");
     }
     if (length > 0) {

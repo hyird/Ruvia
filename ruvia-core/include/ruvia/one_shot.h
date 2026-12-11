@@ -62,11 +62,12 @@ template <one_shot_payload t_type>
 struct one_shot_state : one_shot_receiver_state {
     using ready_storage_type = std::conditional_t<std::is_void_v<t_type>, std::monostate, t_type>;
 
-    explicit one_shot_state(worker_ref target) :
+    explicit one_shot_state(worker_ref target, bool retain_io = false) :
         one_shot_receiver_state{[](one_shot_receiver_state& state) noexcept {
             static_cast<one_shot_state&>(state).close_receiver();
         }},
-        worker_(std::move(target)) {
+        worker_(std::move(target)),
+        retain_io_(retain_io) {
         if (!worker_.valid()) {
             throw std::invalid_argument("one-shot requires a valid worker");
         }
@@ -80,6 +81,12 @@ struct one_shot_state : one_shot_receiver_state {
     }
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
+    }
+    [[nodiscard]] bool retains_io() const noexcept {
+        return retain_io_;
+    }
+    [[nodiscard]] bool accepts_completion() const noexcept {
+        return retain_io_ || worker_.accepting();
     }
     [[nodiscard]] worker_wait_slot<std::monostate, one_shot_state>& wait_slot() noexcept {
         return wait_slot_;
@@ -113,6 +120,7 @@ struct one_shot_state : one_shot_receiver_state {
     // First member: unlinks from the worker registry after every other member is gone.
     worker_shutdown_registration shutdown_registration_;
     worker_ref worker_;
+    const bool retain_io_;
     std::mutex mutex_;
     using lifecycle_type = std::variant<one_shot_pending, one_shot_completing, one_shot_ready, one_shot_consumed, one_shot_receiver_closed, one_shot_worker_stopping>;
     lifecycle_type lifecycle_;
@@ -212,7 +220,7 @@ public:
                 rejection = one_shot_complete_status::worker_stopping;
             } else if (std::holds_alternative<detail::one_shot_receiver_closed>(state->lifecycle_)) {
                 rejection = one_shot_complete_status::receiver_closed;
-            } else if (!state->worker_.accepting()) {
+            } else if (!state->accepts_completion()) {
                 state->lifecycle_.template emplace<detail::one_shot_worker_stopping>();
                 wake_waiter = state->complete_wait_terminal(wait_status::worker_stopping);
                 rejection = one_shot_complete_status::worker_stopping;
@@ -256,7 +264,7 @@ private:
                 rejection = one_shot_complete_status::worker_stopping;
             } else if (std::holds_alternative<detail::one_shot_receiver_closed>(state->lifecycle_)) {
                 rejection = one_shot_complete_status::receiver_closed;
-            } else if (!state->worker_.accepting()) {
+            } else if (!state->accepts_completion()) {
                 rejection = one_shot_complete_status::worker_stopping;
             } else {
                 assert(std::holds_alternative<detail::one_shot_pending>(state->lifecycle_));
@@ -280,7 +288,7 @@ private:
             std::lock_guard lock(state->mutex_);
             if (std::holds_alternative<detail::one_shot_receiver_closed>(state->lifecycle_)) {
                 rejection = one_shot_complete_status::receiver_closed;
-            } else if (std::holds_alternative<detail::one_shot_worker_stopping>(state->lifecycle_) || !state->worker_.accepting()) {
+            } else if (std::holds_alternative<detail::one_shot_worker_stopping>(state->lifecycle_) || !state->accepts_completion()) {
                 state->lifecycle_.template emplace<detail::one_shot_worker_stopping>();
                 wake_waiter = state->complete_wait_terminal(wait_status::worker_stopping);
                 rejection = one_shot_complete_status::worker_stopping;

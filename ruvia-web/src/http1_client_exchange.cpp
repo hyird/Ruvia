@@ -280,18 +280,10 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     } else {
         writers.spawn(write_upload(state_value, timeout, http1_request_content_writer(*prepared), parser, writer_failure));
     }
+    worker_timer_registration upload_completion_timer;
     std::exception_ptr receive_failure;
     try {
         co_await receive(request, timeout, state_value, parser);
-    } catch (...) {
-        receive_failure = std::current_exception();
-    }
-    if (receive_failure) {
-        if (upload != nullptr) {
-            upload->output_.stop();
-        }
-        connection_.close();
-    } else {
         // Response framing can finish before the request content. Publish that
         // boundary independently, but keep the connection leased until the
         // writer finishes the request or is explicitly stopped.
@@ -302,18 +294,22 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
             // for a peer that stopped consuming content, or pool its remainder.
             connection_.close();
         }
-    }
-    worker_timer_registration upload_completion_timer;
-    if (upload != nullptr && !upload->output_.ended_ && !upload->output_.stopped_) {
-        if (timeout.expired()) {
-            connection_.cancel(connection_.generation_, client_abort_reason::timeout);
-        } else if (const auto deadline = timeout.deadline()) {
-            (void)upload_completion_timer.schedule(pool_.worker(), *deadline, [this, generation = connection_.generation_](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired) {
-                    connection_.cancel(generation, client_abort_reason::timeout);
-                }
-            });
+        // Keep fallible deadline setup on the same close-and-join path as
+        // receive: the writer can still be parked waiting for its producer.
+        if (upload != nullptr && !upload->output_.ended_ && !upload->output_.stopped_) {
+            if (timeout.expired()) {
+                connection_.cancel(connection_.generation_, client_abort_reason::timeout);
+            } else if (const auto deadline = timeout.deadline()) {
+                (void)upload_completion_timer.schedule(pool_.worker(), *deadline, [this, generation = connection_.generation_](worker_timer_status outcome) noexcept {
+                    if (outcome == worker_timer_status::expired) {
+                        connection_.cancel(generation, client_abort_reason::timeout);
+                    }
+                });
+            }
         }
+    } catch (...) {
+        receive_failure = std::current_exception();
+        connection_.close();
     }
     co_await writers.join();
     upload_completion_timer.cancel();

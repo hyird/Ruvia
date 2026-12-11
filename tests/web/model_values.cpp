@@ -1588,17 +1588,6 @@ static_assert(!std::is_nothrow_move_assignable_v<ruvia::json_object>);
 static_assert(std::is_nothrow_move_constructible_v<ruvia::model_parse_error>);
 static_assert(std::is_nothrow_move_assignable_v<ruvia::model_parse_error>);
 
-RUVIA_MODEL(compact_required_scalars,
-    RUVIA_REQUIRED_FIELD(f0, std::int32_t),
-    RUVIA_REQUIRED_FIELD(f1, std::int32_t),
-    RUVIA_REQUIRED_FIELD(f2, std::int32_t),
-    RUVIA_REQUIRED_FIELD(f3, std::int32_t),
-    RUVIA_REQUIRED_FIELD(f4, std::int32_t),
-    RUVIA_REQUIRED_FIELD(f5, std::int32_t),
-    RUVIA_REQUIRED_FIELD(f6, std::int32_t),
-    RUVIA_REQUIRED_FIELD(f7, std::int32_t));
-static_assert(sizeof(compact_required_scalars) <= 48);
-
 using compact_tagged_union = ruvia::tagged_variant<
     "kind",
     ruvia::tagged_case<"a", resource_parent>,

@@ -87,12 +87,14 @@ public:
     void close_now() noexcept;
     [[nodiscard]] task<void> join();
     void schedule_invalidate_writes(db_write_set writes) noexcept;
+    // The SQL lease has returned; finish durable or possibly durable writes
+    // even when ordinary cache operations have been stopped.
+    [[nodiscard]] task<void> invalidate_committed_writes(const db_write_set& writes, request_io_metrics* io_metrics);
     [[nodiscard]] std::optional<std::string> key(const db_query& query, const db_statement& statement, db_driver driver);
     // Serves the step from the cache if generations match, or reads from `database` and stores via atomic CAS.
     [[nodiscard]] task<db_rows> wrap(std::optional<std::chrono::milliseconds> duration, std::string key, std::vector<std::string> tags, db_cache_query database, operation_options options, operation_deadline deadline);
     [[nodiscard]] task<void> remove(std::span<const std::string_view> ids, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     [[nodiscard]] task<void> invalidate_tags(std::span<const std::string_view> tags, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
-    [[nodiscard]] task<void> invalidate_tables(std::span<const std::string> tables, bool include_global, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     [[nodiscard]] task<void> invalidate_sql(std::string_view sql, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     [[nodiscard]] task<void> clear(request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
 
@@ -122,7 +124,7 @@ private:
     void unlist_fill(const fill& ended) noexcept;
     [[nodiscard]] task<void> invalidate(std::optional<std::vector<std::string>> keys, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     enum class invalidation_context : std::uint8_t { ordinary,
-        scheduled_committed_write };
+        committed_write };
     [[nodiscard]] task<void> advance_generations(std::vector<std::string> keys, bool ignore_errors, request_io_metrics* io_metrics, operation_options options, stop_token request_stop, invalidation_context context = invalidation_context::ordinary);
     static task<void> run_scheduled_write_invalidation(db_query_cache_state& self, db_write_set owned_writes);
 

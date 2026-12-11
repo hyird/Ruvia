@@ -10,6 +10,12 @@
 #include <string_view>
 #include <variant>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_protocol.h"
@@ -17,12 +23,6 @@
 #include "ruvia/websocket_connection.h"
 #include "websocket_deflate.h"
 #include "websocket_inbound_assembler.h"
-
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <emmintrin.h>
-#elif defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
 
 namespace ruvia {
 

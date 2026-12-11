@@ -411,7 +411,7 @@ public:
 
         registry.close_now();
         try {
-            co_await registry.join();
+            co_await registry.join_after_operations();
         } catch (...) {
             if (failure == nullptr) {
                 failure = std::current_exception();

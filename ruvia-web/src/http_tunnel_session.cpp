@@ -211,6 +211,7 @@ task<std::error_code> tls_tunnel_output::flush(http_stream_end end) {
         const auto result_value = SSL_shutdown(&ssl_);
         if (result_value < 0) {
             const auto code = ERR_get_error();
+            ERR_clear_error();
             fail(code == 0 ? std::make_error_code(std::errc::protocol_error) : std::error_code(static_cast<int>(code), asio::error::get_ssl_category()));
             co_return error_;
         }
@@ -486,7 +487,6 @@ task<void> finish_tunnel_session(http_tunnel_session_core& session_value, std::e
     }
     co_await session_value.join();
     if (failure != nullptr) {
-        sink_value.invoke(remote, failure);
         std::rethrow_exception(failure);
     }
 }

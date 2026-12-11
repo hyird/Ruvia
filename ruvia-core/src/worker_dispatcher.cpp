@@ -22,6 +22,7 @@
 
 #include "join_dependency.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
@@ -65,16 +66,18 @@ private:
 class current_worker_guard final {
 public:
     explicit current_worker_guard(const worker_dispatcher& worker_value) :
-        previous_(worker_value.enter_worker()) {}
+        worker_(worker_value),
+        previous_(worker_.enter_worker()) {}
 
     ~current_worker_guard() {
-        worker_dispatcher::leave_worker(previous_);
+        worker_.leave_worker(previous_);
     }
 
     current_worker_guard(const current_worker_guard&) = delete;
     current_worker_guard& operator=(const current_worker_guard&) = delete;
 
 private:
+    const worker_dispatcher& worker_;
     const worker_dispatcher* previous_;
 };
 
@@ -93,10 +96,10 @@ const worker_dispatcher* worker_dispatcher::enter_worker() const {
     return previous;
 }
 
-void worker_dispatcher::leave_worker(const worker_dispatcher* previous) noexcept {
+void worker_dispatcher::leave_worker(const worker_dispatcher* previous) const noexcept {
     // Nested entry is only allowed for the current worker. Its exit must
     // leave both detachment and replacement by a new attachment intact.
-    if (previous == nullptr) {
+    if (previous == nullptr && g_current_worker == this) {
         g_current_worker = nullptr;
     }
 }
@@ -634,12 +637,20 @@ void worker_dispatcher::release_task_worker() noexcept {
     if (started_tasks_ == 1 && retirement_work_) {
         // A handler just posted to this same worker must see its identity.
         // Keep the last lease charged until the subsequent owner turn.
-        asio::post(io_context_, [self = shared_from_this()] {
-            if (--self->started_tasks_ == 0) {
-                self->task_work_.reset();
-                self->try_finish_retirement(retirement_check::after_completion);
-            }
-        });
+        // The still-charged lease prevents another release post from being
+        // outstanding. Use its own storage and do not overtake the native
+        // handler by joining a completion drain already queued before it.
+        try {
+            asio::post(io_context_, asio::bind_allocator(single_slot_allocator<std::byte>(&task_release_slot_), [self = shared_from_this()] {
+                if (--self->started_tasks_ == 0) {
+                    self->task_work_.reset();
+                    self->try_finish_retirement(retirement_check::after_completion);
+                }
+            }));
+        } catch (...) {
+            report_unhandled_failure("worker task lease retirement", std::current_exception());
+            std::terminate();
+        }
     } else if (--started_tasks_ == 0) {
         task_work_.reset();
     }
@@ -1060,7 +1071,9 @@ bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noe
         if (!context_attached_) {
             return false;
         }
-        resumes_.push_back(continuation);
+        if (!resumes_.try_push_back(continuation)) {
+            return false;
+        }
         post_wakeup = schedule_completion_wakeup_locked(track_defer);
     }
     if (post_wakeup) {
@@ -1069,7 +1082,7 @@ bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noe
     return true;
 }
 
-bool worker_dispatcher::handle_completion_exception(const std::exception_ptr& failure) noexcept {
+bool worker_dispatcher::route_completion_failure(const std::exception_ptr& failure) noexcept {
     const bool batch_active = begin_stopping(true);
     notify_stopping(batch_active);
     abandon_queued();
@@ -1165,7 +1178,7 @@ void worker_dispatcher::drain_completions() {
         post_completion_wakeup_unlocked(track_defer);
     }
     notify_waiters(callbacks);
-    const bool rethrow = failure && !handle_completion_exception(failure);
+    const bool rethrow = failure && !route_completion_failure(failure);
     if (retirement_work_) {
         try_finish_retirement(retirement_check::after_completion);
     }
@@ -1321,6 +1334,10 @@ bool worker_timer_registration::schedule(const worker_ref& worker_value, std::ch
 
 void detail::keep_io_timers_until_finalize(const worker_ref& worker) noexcept {
     detail::worker_dispatcher::of(worker)->keep_io_timers_until_finalize();
+}
+
+bool detail::retained_io_available(const worker_ref& worker) noexcept {
+    return detail::worker_dispatcher::of(worker)->retained_io_available();
 }
 
 bool detail::schedule_io_timer(worker_timer_registration& timer, const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) {

@@ -1047,7 +1047,11 @@ websocket_connection client(http_io_buffer& input, mask_source& source_value, pr
 }
 
 std::string drain(websocket_connection& connection) {
-    const std::string bytes_value(connection.output_plan().frame_text());
+    const auto plan = connection.output_plan();
+    std::string bytes_value(plan.frame_text());
+    if (const auto borrowed = plan.borrowed_payload_text(); !borrowed.empty()) {
+        bytes_value.append(borrowed);
+    }
     if (connection.consume_output(bytes_value.size()) != websocket_output_consume_status::drained) {
         throw std::runtime_error("output did not drain");
     }
@@ -1384,11 +1388,27 @@ TEST(Ruvia, ws_rfc7692_takeover_is_directional_and_survives_uncompressed_message
             ASSERT_TRUE(event && event->message());
             EXPECT_EQ(event->message()->text(), payload);
         };
+        const auto transfer_fallback = [](auto& sender, auto& receiver, bool unmasked) {
+            constexpr std::string_view payload = "HELLO";
+            ASSERT_EQ(sender.protocol_.submit_frame(websocket_opcode::text, websocket_borrowed_payload(payload)), websocket_frame_submit_status::accepted);
+            if (unmasked) {
+                EXPECT_EQ(sender.protocol_.output_plan().borrowed_payload_text().data(), payload.data());
+            }
+            const auto wire = drain(sender.protocol_);
+            ASSERT_FALSE(wire.empty());
+            EXPECT_EQ(static_cast<unsigned char>(wire.front()), 0x81);
+            receiver.input_.append(wire);
+            const auto event = receiver.protocol_.next_event();
+            ASSERT_TRUE(event && event->message());
+            EXPECT_EQ(event->message()->text(), payload);
+        };
         std::size_t server_first = 0, client_first = 0, server_repeat = 0, client_repeat = 0;
         transfer_compressed(server, client, server_pattern, server_first);
         transfer_compressed(client, server, client_pattern, client_first);
         transfer_plain(server, client);
         transfer_plain(client, server);
+        transfer_fallback(server, client, true);
+        transfer_fallback(client, server, false);
         transfer_compressed(server, client, server_pattern, server_repeat);
         transfer_compressed(client, server, client_pattern, client_repeat);
         if (server_takeover) {

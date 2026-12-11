@@ -18,6 +18,7 @@
 
 namespace ruvia::detail {
 class worker_dispatcher;
+struct wait_bounds_access;
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -178,7 +179,8 @@ public:
 private:
     using end_type = void (*)(void*, wait_status) noexcept;
 
-    [[nodiscard]] bool arm_deadline(void* owner, end_type end) &;
+    friend struct detail::wait_bounds_access;
+    [[nodiscard]] bool arm_deadline(void* owner, end_type end, bool retain_io = false) &;
 
     std::optional<operation_timeout> timeout_;
     stop_token token_;
@@ -186,6 +188,19 @@ private:
     const worker_ref* worker_{nullptr};
     worker_timer_registration timer_;
 };
+
+namespace detail {
+
+struct wait_bounds_access final {
+    template <typename owner_type, void (owner_type::*end)(wait_status) noexcept>
+    [[nodiscard]] static bool arm_io_deadline(wait_bounds& bounds, owner_type& owner) {
+        return bounds.arm_deadline(std::addressof(owner), [](void* target, wait_status status) noexcept {
+            (static_cast<owner_type*>(target)->*end)(status);
+        }, true);
+    }
+};
+
+}  // namespace detail
 
 enum class sleep_status : std::uint8_t {
     elapsed,

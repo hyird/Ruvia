@@ -66,7 +66,11 @@ bool constant_time_bytes_equal(byte_view left, byte_view right) noexcept {
 
 bool compute_sha256(byte_view bytes, std::span<std::byte, sha256_digest_size> digest) noexcept {
     unsigned int size = 0;
-    return EVP_Digest(bytes.data(), bytes.size(), reinterpret_cast<unsigned char*>(digest.data()), &size, EVP_sha256(), nullptr) == 1 && size == digest.size();
+    if (EVP_Digest(bytes.data(), bytes.size(), reinterpret_cast<unsigned char*>(digest.data()), &size, EVP_sha256(), nullptr) != 1) {
+        ERR_clear_error();
+        return false;
+    }
+    return size == digest.size();
 }
 
 void sha256::context_deleter::operator()(::evp_md_ctx_st* context) const noexcept {
@@ -90,11 +94,13 @@ void sha256::update(byte_view bytes) {
         }
         context_.reset(EVP_MD_CTX_new());
         if (context_ == nullptr || EVP_DigestInit_ex(context_.get(), EVP_sha256(), nullptr) != 1 || (buffered_ != 0 && EVP_DigestUpdate(context_.get(), buffer_.data(), buffered_) != 1)) {
+            ERR_clear_error();
             state_ = state_type::failed;
             throw_digest_failure();
         }
     }
     if (EVP_DigestUpdate(context_.get(), bytes.data(), bytes.size()) != 1) {
+        ERR_clear_error();
         state_ = state_type::failed;
         throw_digest_failure();
     }
@@ -123,6 +129,7 @@ sha256_digest sha256::finish() {
     }
     unsigned int size = 0;
     if (EVP_DigestFinal_ex(context_.get(), reinterpret_cast<unsigned char*>(digest.data()), &size) != 1 || size != digest.size()) {
+        ERR_clear_error();
         state_ = state_type::failed;
         throw_digest_failure();
     }
@@ -158,11 +165,19 @@ bool compute_hmac(hmac_digest digest, byte_view key, byte_view message, mutable_
         return false;
     }
     unsigned int mac_size = 0;
-    return ::HMAC(md, key.data(), static_cast<int>(key.size()), reinterpret_cast<const unsigned char*>(message.data()), message.size(), reinterpret_cast<unsigned char*>(output.data()), &mac_size) != nullptr && mac_size == digest_size;
+    if (::HMAC(md, key.data(), static_cast<int>(key.size()), reinterpret_cast<const unsigned char*>(message.data()), message.size(), reinterpret_cast<unsigned char*>(output.data()), &mac_size) == nullptr) {
+        ERR_clear_error();
+        return false;
+    }
+    return mac_size == digest_size;
 }
 
 bool fill_random_bytes(mutable_byte_view bytes) noexcept {
-    return RAND_bytes_ex(nullptr, reinterpret_cast<unsigned char*>(bytes.data()), bytes.size(), 0) == 1;
+    if (RAND_bytes_ex(nullptr, reinterpret_cast<unsigned char*>(bytes.data()), bytes.size(), 0) != 1) {
+        ERR_clear_error();
+        return false;
+    }
+    return true;
 }
 
 namespace {

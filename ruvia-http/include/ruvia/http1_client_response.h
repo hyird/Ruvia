@@ -238,9 +238,9 @@ public:
     http1_client_response_parser& operator=(http1_client_response_parser&&) = delete;
 
     // Reports that the driver released the Expect gate without receiving 100,
-    // for example after its finite wait. This neither completes request content
-    // nor substitutes for the 100 required before 101. A terminal response-head
-    // exchange is unchanged; always honor the plan's request-content signal.
+    // for example after its finite wait. The writer still must finish sending
+    // and report completion before a 101 can be accepted. A terminal exchange
+    // is unchanged; always honor the plan's request-content signal.
     void release_request_content() noexcept;
 
     // Reports request-content completion while response heads are still pending.

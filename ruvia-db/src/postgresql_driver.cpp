@@ -2537,7 +2537,7 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
         update_commit_progress();
     };
 
-    auto handle_result_record = [&](PGresult* raw) {
+    auto consume_result_record = [&](PGresult* raw) {
         postgresql_result_owner res(raw);
         while (recv_cmd_idx < entries.size()) {
             auto& ent = entries[recv_cmd_idx];
@@ -2672,11 +2672,11 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
                 throw postgresql_error(*connection, "PQconsumeInput", backend_error_code::io_error);
             }
             while (recv_cmd_idx < entries.size() && PQisBusy(connection) == 0) {
-                handle_result_record(PQgetResult(connection));
+                consume_result_record(PQgetResult(connection));
             }
         }
         while (recv_cmd_idx < entries.size() && PQisBusy(connection) == 0) {
-            handle_result_record(PQgetResult(connection));
+            consume_result_record(PQgetResult(connection));
         }
     }
 
@@ -2696,7 +2696,7 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
             co_await wait_for_postgresql(pool, index, db_socket_readiness::read, deadline_value);
             (void)exchange_postgresql_io(*connection, false);
         }
-        handle_result_record(PQgetResult(connection));
+        consume_result_record(PQgetResult(connection));
     }
 
     if (PQexitPipelineMode(connection) == 0) {

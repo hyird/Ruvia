@@ -12,7 +12,9 @@
 
 #include <gtest/gtest.h>
 #include <openssl/bio.h>
+#include <openssl/crypto.h>
 #include <openssl/ec.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
@@ -96,6 +98,32 @@ TEST(Ruvia, crypto_sha256_enforces_state_guard_and_supports_reset_reuse) {
     const auto le_digest = hasher.finish();
     const std::string expected_le_bytes("\x08\x07\x06\x05\x04\x03\x02\x01", 8);
     EXPECT_EQ(le_digest, ruvia::sha256_of(expected_le_bytes));
+}
+
+TEST(Ruvia, crypto_sha256_provider_failure_does_not_leave_openssl_errors) {
+    const std::unique_ptr<OSSL_LIB_CTX, decltype(&OSSL_LIB_CTX_free)> context(OSSL_LIB_CTX_new(), &OSSL_LIB_CTX_free);
+    ASSERT_TRUE(context);
+    ASSERT_EQ(EVP_set_default_properties(context.get(), "provider=ruvia_unavailable"), 1);
+    struct restore_default_context final {
+        OSSL_LIB_CTX* previous_;
+        ~restore_default_context() {
+            (void)OSSL_LIB_CTX_set0_default(previous_);
+        }
+    };
+    const restore_default_context restore{OSSL_LIB_CTX_set0_default(context.get())};
+    ASSERT_NE(restore.previous_, nullptr);
+
+    ERR_clear_error();
+    ruvia::sha256_digest digest{};
+    EXPECT_FALSE(ruvia::compute_sha256(ruvia::as_bytes(std::string_view("abc")), digest));
+    EXPECT_EQ(ERR_peek_error(), 0UL);
+    ERR_clear_error();
+
+    ruvia::sha256 hasher;
+    const std::string large(1024, 'x');
+    EXPECT_THROW(hasher.update(large), std::runtime_error);
+    EXPECT_EQ(ERR_peek_error(), 0UL);
+    ERR_clear_error();
 }
 
 TEST(Ruvia, crypto_signed_cookie_values_bind_name_and_secret) {

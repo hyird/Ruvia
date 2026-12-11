@@ -71,7 +71,7 @@ void db_registry_close_now(void* instance) noexcept {
 }
 
 task<void> db_registry_join(void* instance) {
-    co_await static_cast<db_registry*>(instance)->join();
+    return static_cast<db_registry*>(instance)->join_after_operations();
 }
 
 constexpr erased_capability_ops db_capability_ops{

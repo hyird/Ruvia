@@ -228,9 +228,7 @@ public:
         bool read_finished_{false};
         detail::http_request_continue_gate request_continue_gate_;
         bool tunnel_active_{false};
-        bool websocket_requested_{false};
-        // Server: the head is an RFC 9220 WebSocket bootstrap that left the
-        // stream open and declared no content.
+        // Server: the decoded WebSocket request head did not carry FIN.
         bool websocket_bootstrap_{false};
         // Client: the final response carries no content semantics (a HEAD
         // response, 204 or 304).
@@ -263,6 +261,9 @@ public:
         }
         [[nodiscard]] bool read_open_on_transport() const noexcept {
             return !read_aborted_ && !read_finished_;
+        }
+        [[nodiscard]] bool websocket_bootstrap_pending() const noexcept {
+            return websocket_bootstrap_ && !head_submitted() && read_open_on_transport() && write_open_on_transport();
         }
         [[nodiscard]] bool received_any_response_head() const noexcept {
             return received_head_ || received_informational_head_;
@@ -481,6 +482,7 @@ public:
     }
 
     void abandon_header_block(stream_state& stream) noexcept;
+    [[nodiscard]] stream_state* stream_for_shutdown(std::int64_t stream_id);
     void reset_drained_events(bool preserve_packet_events = false) noexcept;
 
     // --- inbound decoding & callbacks (http3_inbound.cpp) ---------------------

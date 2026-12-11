@@ -824,6 +824,23 @@ TEST(Ruvia, http1_client_request_preparation_of_connect_udp_preserves_specific_p
     expect_error("/udp", content_type_headers, http1_client_request_prepare_error::invalid_header);
 }
 
+TEST(Ruvia, http1_connect_udp_request_preserves_proxy_target_bytes) {
+    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    const std::array headers{ruvia::http_header_view{"Capsule-Protocol", "?1"}};
+    const http_request_head_view request{.protocol_ = "connect-udp", .target_ = "/udp/\xE7\x9B\xAE", .headers_ = headers};
+    std::array<char, 256> output;
+
+    const auto strict = prepare_http1_client_request(origin, request, output);
+    const auto* failure = std::get_if<http1_client_request_prepare_error>(&strict);
+    ASSERT_NE(failure, nullptr);
+    EXPECT_EQ(*failure, http1_client_request_prepare_error::invalid_target);
+
+    const auto proxy = prepare_http1_client_request(origin, request, output, {.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
+    const auto* prepared = std::get_if<prepared_http1_client_request>(&proxy);
+    ASSERT_NE(prepared, nullptr);
+    EXPECT_TRUE(prepared->head().starts_with("GET /udp/\xE7\x9B\xAE HTTP/1.1\r\n"));
+}
+
 TEST(Ruvia, http1_client_forwards_received_application_fields_without_regenerating_values) {
     const std::array cases{ruvia::http_header_view{"Content-Type", "not-a-media-type"}, ruvia::http_header_view{"Origin", "https://example.test/path"}, ruvia::http_header_view{"Access-Control-Request-Method", "GET, POST"}, ruvia::http_header_view{"Access-Control-Request-Headers", "X-Good, Bad Header"}, ruvia::http_header_view{"Content-Encoding", ""}, ruvia::http_header_view{"Content-Encoding", ",,"}, ruvia::http_header_view{"Content-Encoding", ", gzip,, br,"}, ruvia::http_header_view{"Content-Encoding", ", unknown-coding,,"}};
     for (const auto& field : cases) {

@@ -400,18 +400,20 @@ private:
         const bool inexpensive = std::ranges::none_of(input.configs_, [needs_routes](const auto& config) {
             return config.https_.has_value() || (needs_routes && config.dispatch_ == listener_dispatch::routes);
         });
-        auto prepare = [state = state_, worker_count, key_origin, needs_routes, input = std::move(input)]() mutable {
+        const detail::listener_validation_options validation{.worker_count_ = worker_count, .connection_ = static_cast<bool>(state_->options_.connection_), .request_stream_ = static_cast<bool>(state_->options_.request_stream_)};
+        const bool observe_client_hello = static_cast<bool>(state_->options_.tls_client_hello_);
+        auto prepare = [state = state_, validation, key_origin, observe_client_hello, needs_routes, input = std::move(input)]() mutable {
             app_addition_candidate result;
             result.added_ = input.load();
             result.prepared_.reserve(result.added_.size());
             for (const auto& definition : result.added_) {
-                result.prepared_.push_back(detail::validate_run_listener(definition, state->options_, key_origin));
+                result.prepared_.push_back(detail::validate_run_listener(definition, validation, key_origin));
             }
-            result.sessions_ = detail::prepare_listener_sessions(result.prepared_, worker_count, static_cast<bool>(state->options_.tls_client_hello_));
+            result.sessions_ = detail::prepare_listener_sessions(result.prepared_, validation.worker_count_, observe_client_hello);
             if (needs_routes && std::ranges::any_of(result.added_, [](const auto& listener) {
                 return !listener.connection_.has_value() && !listener.request_stream_ && !std::holds_alternative<detail::http_server_listener_definition::redirect_http_to_https>(listener.transport_);
             })) {
-                result.routes_.emplace(prepare_runtime_routes(*state, worker_count));
+                result.routes_.emplace(prepare_runtime_routes(*state, validation.worker_count_));
             }
             return result;
         };

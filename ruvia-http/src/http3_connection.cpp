@@ -7,6 +7,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -699,6 +700,23 @@ bool http3_connection::events_pending() const noexcept {
     return impl_->event_offset_ < impl_->events_.size();
 }
 
+http3_connection::impl::stream_state* http3_connection::impl::stream_for_shutdown(std::int64_t stream_id) {
+    if (auto* stream = find_stream(stream_id)) {
+        return stream;
+    }
+    if (role_ != http_connection_role::server || (stream_id & 3) != 0) {
+        return nullptr;
+    }
+    // Transport termination can arrive before nghttp3 starts decoding the
+    // request. Keep it with the stream until close_stream() retires it.
+    try {
+        return &ensure_stream(stream_id);
+    } catch (const std::bad_alloc&) {
+        connection_error_ = http3_error_code::internal_error;
+        throw;
+    }
+}
+
 http3_transport_status http3_connection::shutdown_stream_read(http_stream_id stream_id, std::optional<http3_error_code> peer_error) {
     const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
@@ -713,7 +731,7 @@ http3_transport_status http3_connection::shutdown_stream_read(http_stream_id str
         }
     }
     bool write_open = false;
-    if (auto* stream = impl_->find_stream(*native_id)) {
+    if (auto* stream = impl_->stream_for_shutdown(*native_id)) {
         impl_->abandon_header_block(*stream);
         stream->read_aborted_ = true;
         if (!stream->abort_source_) {
@@ -741,7 +759,7 @@ http3_transport_status http3_connection::shutdown_stream_write(http_stream_id st
         return impl_->fail(NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM).status_;
     }
     bool read_open = false;
-    if (auto* stream = impl_->find_stream(*native_id)) {
+    if (auto* stream = impl_->stream_for_shutdown(*native_id)) {
         impl_->abort_stream_write(*native_id, *stream);
         if (!stream->abort_source_) {
             stream->abort_source_ = peer_error.has_value() ? http_stream_close_source::peer : http_stream_close_source::local;

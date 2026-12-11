@@ -239,6 +239,7 @@ TEST(Ruvia, worker_defer_resume_preserves_fifo_across_runner_guard) {
     };
     auto first = record(worker, resumed, 1);
     auto second = record(worker, resumed, 2);
+    auto third = record(worker, resumed, 3);
 
     asio::post(io_context, [&worker, &first] {
         worker.defer_resume(first.continuation_);
@@ -248,11 +249,12 @@ TEST(Ruvia, worker_defer_resume_preserves_fifo_across_runner_guard) {
         EXPECT_EQ(io_context.run_one(), 1U);
     }
     worker.defer_resume(second.continuation_);
+    worker.defer_resume(third.continuation_);
     EXPECT_TRUE(resumed.empty());
 
     attachment.request_stop();
     attachment.run();
-    EXPECT_EQ(resumed, (std::vector<int>{1, 2}));
+    EXPECT_EQ(resumed, (std::vector<int>{1, 2, 3}));
 }
 
 TEST(Ruvia, worker_runtime_cold_stop_cancels_io_and_reclaims_inputs_before_shutdown) {

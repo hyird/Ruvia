@@ -452,14 +452,17 @@ bool http_authorities_equal(borrowed_text left, borrowed_text right, std::option
 
 http_origin_view::http_origin_view(http_scheme scheme, http_origin_options options) :
     host_(options.host_.view()),
-    port_(options.port_.has_value() ? *options.port_ : port_number(detail::http_scheme_default_port(scheme))),
     scheme_(scheme) {
+    if (scheme != http_scheme::http && scheme != http_scheme::https) {
+        throw std::invalid_argument("invalid HTTP origin scheme");
+    }
     if (host_.empty()) {
         throw std::invalid_argument("HTTP origin host must not be empty");
     }
     if (!detail::is_valid_http_host(host_)) {
         throw std::invalid_argument("HTTP origin host is invalid");
     }
+    port_ = options.port_.has_value() ? *options.port_ : port_number(detail::http_scheme_default_port(scheme));
 }
 
 std::string format_http_origin_authority(const http_origin_view& origin) {

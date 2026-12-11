@@ -112,6 +112,9 @@ http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, http_s
     if (end_stream != http_stream_end::keep_open && end_stream != http_stream_end::end_stream) {
         throw std::invalid_argument("invalid HTTP stream end flag");
     }
+    if (retention != http_capsule_retention::all && retention != http_capsule_retention::datagrams && retention != http_capsule_retention::udp_payloads) {
+        throw std::invalid_argument("invalid HTTP capsule retention");
+    }
     const bool fin = http_stream_ends(end_stream);
     if (feeding_) {
         throw std::logic_error("recursive capsule feed");
@@ -258,6 +261,9 @@ http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, http_s
 }
 
 tl::expected<http_datagram_write_plan, http_datagram_error> http_datagram_session::prepare_datagram(http_datagram_mode mode, byte_view payload_value) const noexcept {
+    if (mode != http_datagram_mode::raw && mode != http_datagram_mode::connect_udp) {
+        return tl::unexpected(http_datagram_error::invalid_mode);
+    }
     if (!send_open_) {
         return tl::unexpected(http_datagram_error::send_closed);
     }
@@ -271,6 +277,9 @@ tl::expected<http_datagram_write_plan, http_datagram_error> http_datagram_sessio
 }
 
 tl::expected<std::optional<byte_view>, http_datagram_error> http_datagram_session::receive_datagram(http_datagram_mode mode, byte_view input) const noexcept {
+    if (mode != http_datagram_mode::raw && mode != http_datagram_mode::connect_udp) {
+        return tl::unexpected(http_datagram_error::invalid_mode);
+    }
     if (!receive_open_) {
         return std::optional<byte_view>{};
     }

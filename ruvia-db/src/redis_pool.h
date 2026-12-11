@@ -174,6 +174,9 @@ public:
         }
     }
     [[nodiscard]] bool reusable_idle() noexcept;
+    void retain_dns_during_shutdown() noexcept {
+        transport_.retain_dns_during_shutdown();
+    }
 
     // Connects when closed. A connected connection whose peer closed it or
     // sent unsolicited bytes would desynchronize the next reply, so it is
@@ -252,6 +255,7 @@ public:
     redis_pool& operator=(const redis_pool&) = delete;
 
     task<void> connect(operation_options options = {});
+    void retain_dns_during_shutdown() noexcept;
     void close_now() noexcept;
     task<void> join();
     // `reply_timeout` starts when the command is written, so a server-side

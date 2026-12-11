@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <condition_variable>
 #include <coroutine>
@@ -3504,6 +3505,12 @@ public:
             co_return;
         }
 
+        [[nodiscard]] task<void> join_after_operations() {
+            EXPECT_TRUE(owner_.loop_.worker().is_current());
+            ++owner_.after_operations_calls_;
+            co_return;
+        }
+
         void close_now() noexcept {
             EXPECT_TRUE(owner_.loop_.worker().is_current());
             ++owner_.close_now_calls_;
@@ -3552,6 +3559,7 @@ public:
 
     std::atomic<int> close_now_calls_{0};
     std::atomic<int> join_calls_{0};
+    std::atomic<int> after_operations_calls_{0};
     bool fail_join_{false};
 
 private:
@@ -3708,6 +3716,80 @@ TEST(Ruvia, worker_attachment_concurrent_retirement_and_current_lookup) {
     EXPECT_FALSE(ruvia::worker_ref::current().valid());
     idle_attachment.request_stop();
     idle_attachment.run();
+}
+
+TEST(Ruvia, retired_attachment_guard_leaves_replacement_worker_current) {
+    asio::io_context io;
+    ruvia::event_loop_attachment original(io, {.blocking_pool_ = nullptr});
+    auto original_runner = std::optional<ruvia::event_loop_runner_guard>(std::in_place, original);
+    original.request_stop();
+    original.run();
+    ASSERT_FALSE(original.valid());
+
+    io.restart();
+    ruvia::event_loop_attachment replacement(io, {.blocking_pool_ = nullptr});
+    const auto loop = replacement.loop();
+    {
+        const ruvia::event_loop_runner_guard runner(replacement);
+        original_runner.reset();
+        EXPECT_EQ(ruvia::worker_ref::current().id(), loop.worker().id());
+        EXPECT_TRUE(loop.worker().is_current());
+    }
+    EXPECT_FALSE(ruvia::worker_ref::current().valid());
+    replacement.request_stop();
+    replacement.run();
+}
+
+TEST(Ruvia, client_lifecycle_foreign_stop_closes_initially_connected_idle_backend) {
+    using ruvia::test::runtime_worker_lifecycle_tests::lifecycle_mock_owner;
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
+    const auto owner = std::make_shared<lifecycle_mock_owner>(attachment.loop());
+    owner->init_lifecycle(ruvia::client_phase::connected);
+
+    auto& lifecycle = owner->lifecycle();
+    lifecycle.request_stop();
+    lifecycle.request_stop();
+    EXPECT_TRUE(lifecycle.token().stop_requested());
+    EXPECT_EQ(owner->close_now_calls_.load(), 0);
+    attachment.request_stop();
+    attachment.run();
+    EXPECT_FALSE(lifecycle.operation_scope().active());
+    EXPECT_EQ(owner->close_now_calls_.load(), 1);
+    EXPECT_EQ(owner->join_calls_.load(), 1);
+    EXPECT_EQ(owner->after_operations_calls_.load(), 1);
+}
+
+TEST(Ruvia, client_lifecycle_fresh_scope_handoff_races_foreign_stop) {
+    using ruvia::test::runtime_worker_lifecycle_tests::lifecycle_mock_owner;
+    using ruvia::test::runtime_worker_lifecycle_tests::retain_cold_payload;
+    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8, .blocking_pool_ = nullptr});
+    const auto loop = loops.loop(0);
+    loops.start();
+    const auto exercise = [](lifecycle_mock_owner& owner, std::barrier<>& begin) -> ruvia::task<void> {
+        begin.arrive_and_wait();
+        auto& lifecycle = owner.lifecycle();
+        auto payload = std::make_shared<int>(42);
+        const std::weak_ptr<int> lifetime(payload);
+        auto cold = lifecycle.operation_scope().attach(retain_cold_payload(std::move(payload)));
+        co_await lifecycle.shutdown();
+        EXPECT_FALSE(cold.valid());
+        EXPECT_TRUE(lifetime.expired());
+        EXPECT_FALSE(lifecycle.operation_scope().active());
+    };
+    for (int iteration = 0; iteration < 32; ++iteration) {
+        const auto owner = lifecycle_mock_owner::create(loop);
+        std::barrier<> begin(2);
+        auto root = loop.submit(exercise(*owner, begin)).take_value();
+        begin.arrive_and_wait();
+        owner->lifecycle().request_stop();
+        std::move(root).take_value();
+        EXPECT_TRUE(owner->lifecycle().token().stop_requested());
+        EXPECT_LE(owner->close_now_calls_.load(), 1);
+        EXPECT_EQ(owner->join_calls_.load(), owner->close_now_calls_.load());
+        EXPECT_EQ(owner->after_operations_calls_.load(), owner->close_now_calls_.load());
+    }
+    loops.join();
 }
 
 TEST(Ruvia, client_lifecycle_connect_failure_concurrently_with_request_stop) {
@@ -3996,22 +4078,18 @@ TEST(Ruvia, defer_cleanup_null_callable_checks_and_client_lifecycle_unrun_attach
         EXPECT_THROW(bad_phase_owner->init_lifecycle(ruvia::client_phase::closing), std::invalid_argument);
     }
 
-    // External event_loop_attachment unwinding before run() due to a setup exception
-    // after constructing client_lifecycle (fresh or untouched connected) must not terminate.
-    for (const auto initial : {ruvia::client_phase::fresh, ruvia::client_phase::connected}) {
-        bool unwound = false;
-        try {
-            asio::io_context io;
-            ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
-            const auto owner = std::make_shared<lifecycle_mock_owner>(attachment.loop());
-            owner->init_lifecycle(initial);
-            owner->lifecycle().request_stop();
-            throw std::runtime_error("configuration failure before attachment.run()");
-        } catch (const std::runtime_error&) {
-            unwound = true;
-        }
-        EXPECT_TRUE(unwound);
+    // An unexposed fresh client needs no worker turn when setup unwinds.
+    bool unwound = false;
+    try {
+        asio::io_context io;
+        ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
+        const auto owner = lifecycle_mock_owner::create(attachment.loop());
+        owner->lifecycle().request_stop();
+        throw std::runtime_error("configuration failure before attachment.run()");
+    } catch (const std::runtime_error&) {
+        unwound = true;
     }
+    EXPECT_TRUE(unwound);
 }
 
 TEST(Ruvia, worker_runtime_async_join_races_safely_with_concurrent_sync_join_and_destruction) {

@@ -222,10 +222,14 @@ std::optional<task<void>> finish_transaction_statement(auto& operation, detail::
         return std::nullopt;
     }
     detail::db_write_set committed = std::move(operation.lease().committed_writes_);
-    committed.merge_from(std::move(transaction.committed_));
     fail_transaction_statement(operation, transaction.on_failure_);
-    if (cache != nullptr && !committed.empty()) {
-        return invalidate_after_failure(detail::invalidate_db_writes(*cache, committed, io_metrics), failure);
+    if (cache != nullptr && (!committed.empty() || !transaction.committed_.empty())) {
+        try {
+            committed.merge_from(std::move(transaction.committed_));
+            return invalidate_after_failure(cache->invalidate_committed_writes(committed, io_metrics), failure);
+        } catch (...) {
+            report_unhandled_failure("invalidating cache after failed transaction statement", std::current_exception());
+        }
     }
     std::rethrow_exception(failure);
 }
@@ -507,32 +511,32 @@ task<void> db_transaction::finish_task(state_type& state, request_io_metrics* io
     if constexpr (commit_lease) {
         pending_writes = std::move(lease_value.writes_);
     }
-    auto finish = [&] {
-        try {
-            return detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-                return commit_lease ? client.commit_transaction(lease_value.slot_, linked.options()) : client.rollback_transaction(lease_value.slot_, linked.options());
-            });
-        } catch (...) {
-            lease_value.abort();
-            throw;
-        }
-    }();
     std::exception_ptr failure;
+    bool finish_started = false;
     try {
+        auto finish = detail::visit_db_pool(lease_value.client_, [&](auto& client) {
+            return commit_lease ? client.commit_transaction(lease_value.slot_, linked.options()) : client.rollback_transaction(lease_value.slot_, linked.options());
+        });
+        finish_started = true;
         co_await std::move(finish);
     } catch (...) {
         failure = std::current_exception();
+        if (!finish_started) {
+            lease_value.abort();
+        }
     }
     if (failure != nullptr) {
         operation.finish_failed();
-        if constexpr (commit_lease) {
-            if (commit_outcome_ambiguous(failure)) {
-                committed_writes.merge_from(std::move(pending_writes));
-            }
-        }
-        if (cache != nullptr && !committed_writes.empty()) {
+        if (cache != nullptr) {
             try {
-                co_await detail::invalidate_db_writes(*cache, committed_writes, io_metrics);
+                if constexpr (commit_lease) {
+                    if (finish_started && commit_outcome_ambiguous(failure)) {
+                        committed_writes.merge_from(std::move(pending_writes));
+                    }
+                }
+                if (!committed_writes.empty()) {
+                    co_await cache->invalidate_committed_writes(committed_writes, io_metrics);
+                }
             } catch (...) {
                 report_unhandled_failure("invalidating cache after failed transaction finish", std::current_exception());
             }
@@ -544,7 +548,7 @@ task<void> db_transaction::finish_task(state_type& state, request_io_metrics* io
         committed_writes.merge_from(std::move(pending_writes));
     }
     if (cache != nullptr && !committed_writes.empty()) {
-        co_await detail::invalidate_db_writes(*cache, committed_writes, io_metrics);
+        co_await cache->invalidate_committed_writes(committed_writes, io_metrics);
     }
 }
 

@@ -188,6 +188,8 @@ public:
 
     // Resumes `continuation` on the worker in a later turn, never inline --
     // for a coroutine suspended in an operation this worker already runs.
+    // An empty handle, a detached worker, or failure to grow the resume queue
+    // terminates; the caller has already transferred the continuation.
     void defer_resume(std::coroutine_handle<> continuation) const noexcept;
 
     // Enqueues an intrusive caller-owned completion node on the worker without
@@ -219,8 +221,8 @@ struct worker_ref_access final {
     static void retain_task_worker(const worker_ref& worker) noexcept;
     static void release_task_worker(const worker_ref& worker) noexcept;
     static void defer_or_terminate(const worker_ref& worker, move_only_function<void()> task) noexcept;
-    // Resumes `continuation` in a later turn of `worker`; inline when the worker
-    // has no attached context or posting cannot allocate, rather than strand it.
+    // On the bound worker, as the last action of a scope wake: resume later
+    // or inline if no queue owns the continuation (detachment or failed growth).
     static void resume_later_or_inline(const worker_ref& worker, std::coroutine_handle<> continuation) noexcept;
 };
 

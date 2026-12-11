@@ -155,6 +155,7 @@ int tls_record_state_index() {
     static const int index = [] {
         const int allocated = SSL_get_ex_new_index(0, nullptr, nullptr, copy_record_state, free_record_state);
         if (allocated < 0) {
+            ERR_clear_error();
             throw std::runtime_error("failed to register TLS record storage");
         }
         return allocated;
@@ -318,6 +319,7 @@ int tls_context_policy_index() {
     static const int index = [] {
         const int allocated = SSL_CTX_get_ex_new_index(0, nullptr, native_tls_context_scope::new_context, nullptr, free_context_policy);
         if (allocated < 0) {
+            ERR_clear_error();
             throw std::runtime_error("failed to register TLS context policy storage");
         }
         return allocated;
@@ -390,6 +392,7 @@ void native_tls_context_scope::new_context(void* parent, void*, CRYPTO_EX_DATA* 
     try {
         auto owner = std::make_unique<tls_context_policy>(*context, current_->host_, current_->record_limit_, current_->tls_config_);
         if (CRYPTO_set_ex_data(storage, index, owner.get()) != 1) {
+            ERR_clear_error();
             throw std::bad_alloc();
         }
         install_context_callbacks(*context, owner.release());
@@ -415,16 +418,19 @@ void apply_tls_protocol_policy(SSL_CTX& context, std::uint64_t record_limit) {
     auto owner = std::make_unique<tls_context_policy>(context, std::string_view{}, record_limit);
     auto* previous = static_cast<tls_context_policy*>(SSL_CTX_get_ex_data(&context, index));
     if (SSL_CTX_set_ex_data(&context, index, owner.get()) != 1) {
+        ERR_clear_error();
         throw std::bad_alloc();
     }
     const std::unique_ptr<tls_context_policy> previous_owner(previous);
     auto* policy = owner.release();
     install_context_callbacks(context, policy);
     if (SSL_CTX_set_min_proto_version(&context, TLS1_2_VERSION) != 1 || SSL_CTX_set_max_proto_version(&context, 0) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("failed to configure TLS versions");
     }
     SSL_CTX_set_options(&context, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
     if (SSL_CTX_set_cipher_list(&context, tls_cipher_suites) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("failed to configure TLS cipher suites");
     }
 }
@@ -482,12 +488,18 @@ bool tls_served_certificate::check(const http_target_origin& origin) const noexc
     if (certificate_ == nullptr) {
         return false;
     }
+    int matched = 0;
     if (origin.host_kind() == http_target_host_kind::dns_name) {
         const auto host = origin.host();
-        return X509_check_host(certificate_, host.data(), host.size(), X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, nullptr) == 1;
+        matched = X509_check_host(certificate_, host.data(), host.size(), X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, nullptr);
+    } else {
+        const auto address = origin.address();
+        matched = X509_check_ip(certificate_, address.data(), address.size(), 0);
     }
-    const auto address = origin.address();
-    return X509_check_ip(certificate_, address.data(), address.size(), 0) == 1;
+    if (matched < 0) {
+        ERR_clear_error();
+    }
+    return matched == 1;
 }
 
 namespace {
@@ -635,6 +647,7 @@ private:
 
 void throw_tls_credential_error(const char* operation) {
     const auto code = ::ERR_get_error();
+    ::ERR_clear_error();
     const auto error = ERR_SYSTEM_ERROR(code) ? std::error_code(ERR_GET_REASON(code), asio::error::get_system_category()) : std::error_code(static_cast<int>(code), asio::error::get_ssl_category());
     throw asio::system_error(error, operation);
 }
@@ -701,14 +714,17 @@ tls_certificate::tls_certificate(X509* certificate, STACK_OF(X509) * chain, EVP_
     if (chain != nullptr) {
         chain_.reset(X509_chain_up_ref(chain));
         if (chain_ == nullptr) {
+            ERR_clear_error();
             throw std::bad_alloc();
         }
     }
     if (X509_up_ref(certificate) != 1) {
+        ERR_clear_error();
         throw std::bad_alloc();
     }
     certificate_.reset(certificate);
     if (EVP_PKEY_up_ref(private_key) != 1) {
+        ERR_clear_error();
         throw std::bad_alloc();
     }
     private_key_.reset(private_key);
@@ -745,7 +761,11 @@ void tls_certificate::install(SSL_CTX& context) const {
 
 bool tls_certificate::present(SSL& connection) const noexcept {
     // Override the whole slot: an absent chain_ clears any earlier chain.
-    return ::SSL_use_cert_and_key(&connection, certificate_.get(), private_key_.get(), chain_.get(), 1) == 1;
+    if (::SSL_use_cert_and_key(&connection, certificate_.get(), private_key_.get(), chain_.get(), 1) != 1) {
+        ERR_clear_error();
+        return false;
+    }
+    return true;
 }
 
 tls_trust_store tls_trust_store::load_file(const char* file) {
@@ -910,14 +930,24 @@ tls_trust_store tls_trust_store::load_default() {
                 // Only matching current indexes contribute trust objects.
                 for (int index = 0; index < sk_X509_OBJECT_num(objects); ++index) {
                     const auto* object = sk_X509_OBJECT_value(objects, index);
-                    if (!crl && X509_OBJECT_get_type(object) == X509_LU_X509 && X509_subject_name_hash(X509_OBJECT_get0_X509(object)) == expected_hash) {
-                        if (X509_STORE_add_cert(store.get(), X509_OBJECT_get0_X509(object)) != 1) {
-                            throw_tls_credential_error("copy system TLS trust certificate");
-                        }
-                    } else if (crl && X509_OBJECT_get_type(object) == X509_LU_CRL && X509_NAME_hash_ex(X509_CRL_get_issuer(X509_OBJECT_get0_X509_CRL(object)), nullptr, nullptr, nullptr) == expected_hash) {
-                        if (X509_STORE_add_crl(store.get(), X509_OBJECT_get0_X509_CRL(object)) != 1) {
-                            throw_tls_credential_error("copy system TLS trust CRL");
-                        }
+                    const auto type = X509_OBJECT_get_type(object);
+                    auto* const certificate = !crl && type == X509_LU_X509 ? X509_OBJECT_get0_X509(object) : nullptr;
+                    auto* const revocations = crl && type == X509_LU_CRL ? X509_OBJECT_get0_X509_CRL(object) : nullptr;
+                    if (certificate == nullptr && revocations == nullptr) {
+                        continue;
+                    }
+                    const auto* name = crl ? X509_CRL_get_issuer(revocations) : X509_get_subject_name(certificate);
+                    int hashed = 0;
+                    const auto hash = X509_NAME_hash_ex(name, nullptr, nullptr, &hashed);
+                    if (hashed != 1) {
+                        ERR_clear_error();
+                        continue;
+                    }
+                    if (hash != expected_hash) {
+                        continue;
+                    }
+                    if (crl ? X509_STORE_add_crl(store.get(), revocations) != 1 : X509_STORE_add_cert(store.get(), certificate) != 1) {
+                        throw_tls_credential_error(crl ? "copy system TLS trust CRL" : "copy system TLS trust certificate");
                     }
                 }
             }
@@ -955,6 +985,7 @@ tls_trust_store::tls_trust_store(x509_store_st* store) noexcept :
 tls_trust_store::tls_trust_store(const tls_trust_store& other) {
     if (other.store_ != nullptr) {
         if (X509_STORE_up_ref(other.store_.get()) != 1) {
+            ERR_clear_error();
             throw std::bad_alloc();
         }
         store_.reset(other.store_.get());

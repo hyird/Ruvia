@@ -16,6 +16,7 @@
 #include <utility>
 
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
@@ -378,6 +379,7 @@ void configure_client_tls_context(SSL_CTX& context_value, const client_tls_confi
     }
     apply_tls_protocol_policy(context_value, config.max_outgoing_records_);
     if (SSL_CTX_set_min_proto_version(&context_value, static_cast<int>(config.minimum_version_)) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("failed to configure client TLS minimum version");
     }
     SSL_CTX_set_verify(&context_value, SSL_VERIFY_PEER, nullptr);
@@ -403,6 +405,7 @@ client_tls_setup_error prepare_client_tls_stream(SSL& ssl, std::string_view host
         host.remove_suffix(1);
     }
     if (SSL_clear(&ssl) != 1) {
+        ERR_clear_error();
         return client_tls_setup_error::reset_failed;
     }
     // SNI is DNS-only. The SNI setter and OpenSSL's textual IP parser both
@@ -411,15 +414,18 @@ client_tls_setup_error prepare_client_tls_stream(SSL& ssl, std::string_view host
     std::ranges::copy(host, tls_host_buffer.begin());
     tls_host_buffer[host.size()] = '\0';
     if (!is_ip_address && SSL_set_tlsext_host_name(&ssl, tls_host_buffer.data()) != 1) {
+        ERR_clear_error();
         return client_tls_setup_error::sni_failed;
     }
     if (!configure_client_tls_peer_identity(ssl, {tls_host_buffer.data(), host.size()}, is_ip_address)) {
+        ERR_clear_error();
         return client_tls_setup_error::peer_identity_failed;
     }
     if (protocols.size() > 65535U || !std::in_range<unsigned int>(protocols.size())) {
         return client_tls_setup_error::alpn_failed;
     }
     if (SSL_set_alpn_protos(&ssl, protocols.empty() ? nullptr : protocols.data(), static_cast<unsigned int>(protocols.size())) != 0) {
+        ERR_clear_error();
         return client_tls_setup_error::alpn_failed;
     }
     return client_tls_setup_error::none;

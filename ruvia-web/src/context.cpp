@@ -2136,11 +2136,6 @@ task<tl::expected<std::string_view, request_bind_error>> try_read_unscoped_reque
         co_return tl::unexpected(request_bind_error(http_status::service_unavailable, request_bind_error_code::buffer_limit_exceeded, "buffer_limit_exceeded", error.what()));
     } catch (const http_content_codec_error& error) {
         co_return tl::unexpected(request_bind_error(http_status::bad_request, request_bind_error_code::read_failed, "content_decoding_failed", error.what()));
-    } catch (const std::system_error& error) {
-        if (error.code() == std::errc::timed_out || error.code() == std::errc::operation_canceled) {
-            throw;
-        }
-        co_return tl::unexpected(request_bind_error(http_status::bad_request, request_bind_error_code::read_failed, "body_read_failed", error.what()));
     }
 }
 

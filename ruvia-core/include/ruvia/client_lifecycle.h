@@ -39,6 +39,7 @@ concept client_lifecycle_owner = requires(owner_type& owner, operation_options o
     requires(!requires { owner.backend().connect(std::move(options)); } || requires { { owner.backend().connect(std::move(options)) } -> std::same_as<task<void>>; });
     { owner.backend().close_now() } noexcept;
     requires(!requires { owner.backend().join(); } || requires { { owner.backend().join() } -> std::same_as<task<void>>; });
+    requires(!requires { owner.backend().join_after_operations(); } || requires { { owner.backend().join_after_operations() } -> std::same_as<task<void>>; });
 };
 
 // Composed by an address-stable protocol owner, after its backend and memory.
@@ -59,7 +60,7 @@ public:
         if (initial != client_phase::closed) {
             bind_stop();
         } else {
-            close_complete_ = true;
+            // There is no stop callback or other observer before construction returns.
             operations_.close();
         }
     }
@@ -67,11 +68,10 @@ public:
     client_lifecycle(owner_type&, const event_loop&&, client_phase = client_phase::fresh) = delete;
 
     ~client_lifecycle() {
-        if (phase_.load(std::memory_order_acquire) == client_phase::fresh &&
-            (!worker_.valid() || (!worker_touched_.load(std::memory_order_seq_cst) && !connecting_ && !close_started_))) {
+        if (phase_.load(std::memory_order_acquire) == lifecycle_state::fresh) {
             finish_unpublished_close();
         }
-        if (phase_.load(std::memory_order_acquire) != client_phase::closed || !close_complete_ || operations_.has_pending_operations()) {
+        if (phase_.load(std::memory_order_acquire) != lifecycle_state::closed || operations_.has_pending_operations()) {
             std::terminate();
         }
         if (close_failure_ && !close_failure_observed_) {
@@ -101,14 +101,21 @@ public:
 
     void require_ready() const {
         require_current(" must be used on its bound event loop");
-        worker_touched_.store(true, std::memory_order_seq_cst);
-        if (phase_.load(std::memory_order_seq_cst) != client_phase::connected) {
+        if (phase_.load(std::memory_order_acquire) != lifecycle_state::connected) {
             owner_type::throw_not_ready();
         }
     }
 
     [[nodiscard]] ::ruvia::operation_scope& operation_scope() & noexcept RUVIA_LIFETIMEBOUND {
-        worker_touched_.store(true, std::memory_order_seq_cst);
+        auto phase = phase_.load(std::memory_order_acquire);
+        while (phase == lifecycle_state::fresh) {
+            if (phase_.compare_exchange_weak(phase, lifecycle_state::fresh_scope_exposed, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                break;
+            }
+        }
+        if (phase == lifecycle_state::closing_unpublished) {
+            phase_.wait(lifecycle_state::closing_unpublished, std::memory_order_acquire);
+        }
         return operations_;
     }
     ::ruvia::operation_scope& operation_scope() && = delete;
@@ -120,15 +127,16 @@ public:
 
     void request_stop() noexcept {
         stop_.request_stop();
-        const auto prior = begin_close();
-        if (!prior.has_value()) {
+        const bool current = worker_.is_current();
+        const auto claimed = begin_close(current ? lifecycle_state::closing : lifecycle_state::closing_unpublished);
+        if (!claimed.has_value()) {
             return;
         }
-        if (worker_.is_current()) {
+        if (current) {
             start_close();
             return;
         }
-        if (!worker_touched_.load(std::memory_order_seq_cst) && !connecting_ && !close_started_) {
+        if (*claimed == lifecycle_state::closing_unpublished) {
             finish_unpublished_close();
             return;
         }
@@ -138,20 +146,12 @@ public:
             })) {
                 return;
             }
-            if (*prior == client_phase::fresh && !connecting_ && !close_started_ && !operations_.has_pending_operations()) {
-                finish_unpublished_close();
-                return;
-            }
-            if (phase_.load(std::memory_order_acquire) != client_phase::closed) {
+            if (phase_.load(std::memory_order_acquire) != lifecycle_state::closed) {
                 std::terminate();
             }
         } catch (...) {
             report_unhandled_failure("client_lifecycle::request_stop", std::current_exception());
-            if (*prior == client_phase::fresh && !worker_.valid() && !connecting_ && !close_started_ && !operations_.has_pending_operations()) {
-                finish_unpublished_close();
-                return;
-            }
-            if (phase_.load(std::memory_order_acquire) != client_phase::closed) {
+            if (phase_.load(std::memory_order_acquire) != lifecycle_state::closed) {
                 std::terminate();
             }
         }
@@ -170,8 +170,21 @@ private:
             requires(!requires { owner.backend().connect(std::move(options)); } || requires { { owner.backend().connect(std::move(options)) } -> std::same_as<task<void>>; });
             { owner.backend().close_now() } noexcept;
             requires(!requires { owner.backend().join(); } || requires { { owner.backend().join() } -> std::same_as<task<void>>; });
+            requires(!requires { owner.backend().join_after_operations(); } || requires { { owner.backend().join_after_operations() } -> std::same_as<task<void>>; });
         };
     }
+
+    // Exposing a fresh scope competes atomically with claiming an empty,
+    // off-worker close. Only the winner can touch the scope until publication.
+    enum class lifecycle_state : std::uint8_t {
+        fresh,
+        fresh_scope_exposed,
+        connecting,
+        connected,
+        closing,
+        closing_unpublished,
+        closed,
+    };
 
     enum class shutdown_mode : std::uint8_t {
         caller,
@@ -209,11 +222,17 @@ private:
         return loop.worker();
     }
 
-    [[nodiscard]] static client_phase validate_initial_phase(client_phase initial) {
-        if (initial == client_phase::connecting || initial == client_phase::closing) {
-            throw std::invalid_argument(message(" initial phase cannot be connecting or closing"));
+    [[nodiscard]] static lifecycle_state validate_initial_phase(client_phase initial) {
+        switch (initial) {
+            case client_phase::fresh:
+                return lifecycle_state::fresh;
+            case client_phase::connected:
+                return lifecycle_state::connected;
+            case client_phase::closed:
+                return lifecycle_state::closed;
+            default:
+                throw std::invalid_argument(message(" initial phase cannot be connecting or closing"));
         }
-        return initial;
     }
 
     void bind_stop() {
@@ -221,6 +240,8 @@ private:
         try {
             state = owner_.shared_from_this();
             std::weak_ptr<owner_type> weak = state;
+            // The loop publishes the callback only after registration can no
+            // longer fail. The worker does not use stop_registration_.
             stop_registration_ = loop_.on_stop([this, weak = std::move(weak)]() -> task<void> {
                 return shutdown_if_alive(this, weak);
             });
@@ -247,7 +268,6 @@ private:
         // Registration failed during construction before anything was published.
         // Never capture `this` in deferred cleanup because unwinding throws out
         // of the constructor and destroys this object.
-        (void)begin_close();
         stop_.request_stop();
         if (worker_.is_current()) {
             owner_.backend().close_now();
@@ -267,21 +287,26 @@ private:
     }
 
     void finish_unpublished_close() noexcept {
-        stop_registration_.reset();
         operations_.close();
-        publish_closed();
+        phase_.store(lifecycle_state::closed, std::memory_order_release);
+        phase_.notify_all();
+        stop_registration_.reset();
     }
 
     // This startup frame retains the client until completion.
     task<void> connect_on_worker([[maybe_unused]] std::shared_ptr<owner_type> owner_lifetime, operation_options options) {
         require_current(" must connect on its bound event loop");
-        worker_touched_.store(true, std::memory_order_seq_cst);
-        auto expected = client_phase::fresh;
-        if (!phase_.compare_exchange_strong(expected, client_phase::connecting, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
-            if (expected == client_phase::closing || expected == client_phase::closed) {
+        auto expected = phase_.load(std::memory_order_acquire);
+        for (;;) {
+            if (expected == lifecycle_state::fresh || expected == lifecycle_state::fresh_scope_exposed) {
+                if (phase_.compare_exchange_weak(expected, lifecycle_state::connecting, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    break;
+                }
+            } else if (expected == lifecycle_state::closing || expected == lifecycle_state::closing_unpublished || expected == lifecycle_state::closed) {
                 throw std::runtime_error(message(" closed before connecting"));
+            } else {
+                throw std::logic_error(message(" can only connect once"));
             }
-            throw std::logic_error(message(" can only connect once"));
         }
         std::exception_ptr failure;
         connecting_ = true;
@@ -294,8 +319,8 @@ private:
             if constexpr (requires { owner_.backend().connect(std::move(options)); }) {
                 co_await owner_.backend().connect(std::move(options));
             }
-            expected = client_phase::connecting;
-            if (!phase_.compare_exchange_strong(expected, client_phase::connected, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+            expected = lifecycle_state::connecting;
+            if (!phase_.compare_exchange_strong(expected, lifecycle_state::connected, std::memory_order_acq_rel, std::memory_order_acquire)) {
                 throw std::runtime_error(message(" stopped while connecting"));
             }
         } catch (...) {
@@ -310,7 +335,7 @@ private:
             // A distinct close failure remains available to shutdown().
             const caller_wait_guard waiter_guard(*this, true);
             start_close();
-            while (!close_complete_) {
+            while (phase_.load(std::memory_order_acquire) != lifecycle_state::closed) {
                 co_await close_signal_.wait();
             }
             if (close_failure_ && equivalent_failures(close_failure_, failure)) {
@@ -320,11 +345,12 @@ private:
         }
     }
 
-    [[nodiscard]] std::optional<client_phase> begin_close() noexcept {
-        auto phase = phase_.load(std::memory_order_seq_cst);
-        while (phase != client_phase::closed && phase != client_phase::closing) {
-            if (phase_.compare_exchange_weak(phase, client_phase::closing, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
-                return phase;
+    [[nodiscard]] std::optional<lifecycle_state> begin_close(lifecycle_state fresh_close) noexcept {
+        auto phase = phase_.load(std::memory_order_acquire);
+        while (phase != lifecycle_state::closed && phase != lifecycle_state::closing && phase != lifecycle_state::closing_unpublished) {
+            const auto next = phase == lifecycle_state::fresh ? fresh_close : lifecycle_state::closing;
+            if (phase_.compare_exchange_weak(phase, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return next;
             }
         }
         return std::nullopt;
@@ -343,7 +369,7 @@ private:
         const caller_wait_guard waiter_guard(*this, mode == shutdown_mode::caller);
         // The coroutine frame retains the client until its cleanup completes.
         start_close();
-        while (!close_complete_) {
+        while (phase_.load(std::memory_order_acquire) != lifecycle_state::closed) {
             co_await close_signal_.wait();
         }
         if (mode == shutdown_mode::caller && close_failure_) {
@@ -356,9 +382,15 @@ private:
         if (!worker_.is_current()) {
             std::terminate();
         }
-        worker_touched_.store(true, std::memory_order_seq_cst);
-        (void)begin_close();
-        if (close_started_ || close_complete_) {
+        (void)begin_close(lifecycle_state::closing);
+        // A foreign close of an unexposed fresh scope never needs the worker.
+        // It publishes closed before unregistering from the event loop.
+        const auto phase = phase_.load(std::memory_order_acquire);
+        if (phase == lifecycle_state::closing_unpublished) {
+            phase_.wait(lifecycle_state::closing_unpublished, std::memory_order_acquire);
+            return;
+        }
+        if (phase == lifecycle_state::closed || close_started_) {
             return;
         }
         close_started_ = true;
@@ -397,27 +429,35 @@ private:
                 report_unhandled_failure("client operation scope close", std::move(second));
             }
         }
+        // Some backends drain maintenance produced by retiring idle capabilities.
+        if constexpr (requires { owner_.backend().join_after_operations(); }) {
+            try {
+                co_await owner_.backend().join_after_operations();
+            } catch (...) {
+                auto second = std::current_exception();
+                if (failure == nullptr) {
+                    failure = std::move(second);
+                } else if (!equivalent_failures(second, failure)) {
+                    report_unhandled_failure("client backend close", std::move(second));
+                }
+            }
+        }
         if (failure != nullptr) {
             std::rethrow_exception(failure);
         }
     }
 
     void finish_close(std::exception_ptr failure) noexcept {
-        if (!worker_.is_current() || !close_started_ || close_complete_ || connecting_ || operations_.has_pending_operations()) {
+        if (!worker_.is_current() || !close_started_ || phase_.load(std::memory_order_acquire) != lifecycle_state::closing || connecting_ || operations_.has_pending_operations()) {
             std::terminate();
         }
         close_failure_ = std::move(failure);
-        publish_closed();
+        phase_.store(lifecycle_state::closed, std::memory_order_release);
         close_signal_.notify();
         if (close_failure_ && caller_close_waiters_ == 0) {
             close_failure_observed_ = true;
             loop_.report_failure(close_failure_);
         }
-    }
-
-    void publish_closed() noexcept {
-        close_complete_ = true;
-        phase_.store(client_phase::closed, std::memory_order_release);
     }
 
     owner_type& owner_;
@@ -426,12 +466,10 @@ private:
     stop_source stop_;
     worker_signal close_signal_;
     bool close_started_{};
-    bool close_complete_{};
     std::exception_ptr close_failure_;
     bool close_failure_observed_{};
     std::size_t caller_close_waiters_{0};
-    std::atomic<client_phase> phase_;
-    mutable std::atomic<bool> worker_touched_{false};
+    std::atomic<lifecycle_state> phase_;
     bool connecting_{};
     // Destroy stop registration first to unlink callbacks before invalidating
     // cold operations in operations_.

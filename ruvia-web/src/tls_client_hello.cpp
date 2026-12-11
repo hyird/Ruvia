@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+#include <openssl/err.h>
 #include <openssl/evp.h>
 
 #include "ruvia/binary_text_encoding.h"
@@ -29,9 +30,11 @@ public:
     md5_hasher() :
         ctx_(EVP_MD_CTX_new(), &EVP_MD_CTX_free) {
         if (!ctx_) {
+            ERR_clear_error();
             throw std::bad_alloc();
         }
         if (EVP_DigestInit_ex(ctx_.get(), EVP_md5(), nullptr) != 1) {
+            ERR_clear_error();
             throw std::runtime_error("OpenSSL EVP_DigestInit_ex failed");
         }
     }
@@ -45,6 +48,7 @@ public:
         }
         if (input.size() >= buffer_.size()) {
             if (EVP_DigestUpdate(ctx_.get(), input.data(), input.size()) != 1) {
+                ERR_clear_error();
                 throw std::runtime_error("OpenSSL EVP_DigestUpdate failed");
             }
             return;
@@ -65,6 +69,7 @@ public:
         std::array<std::uint8_t, 16> digest{};
         unsigned int written = 0;
         if (EVP_DigestFinal_ex(ctx_.get(), digest.data(), &written) != 1 || written != digest.size()) {
+            ERR_clear_error();
             throw std::runtime_error("OpenSSL EVP_DigestFinal_ex failed");
         }
         std::array<char, 32> out{};
@@ -78,6 +83,7 @@ private:
             return;
         }
         if (EVP_DigestUpdate(ctx_.get(), buffer_.data(), buffered_) != 1) {
+            ERR_clear_error();
             throw std::runtime_error("OpenSSL EVP_DigestUpdate failed");
         }
         buffered_ = 0U;

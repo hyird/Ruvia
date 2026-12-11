@@ -63,11 +63,10 @@
 namespace ruvia::detail {
 namespace {
 
-http_server_options standalone_options(const server_config& config, const http_server_callbacks& callbacks, std::size_t count) {
+http_server_options standalone_options(const server_config& config, std::size_t count) {
     http_server_options options;
     options.set_server(config);
     options.worker_count_ = count;
-    options.use_callbacks(callbacks);
     return options;
 }
 
@@ -112,13 +111,13 @@ struct listener_candidate final {
     std::vector<sessions> sessions_;
 };
 
-void append_listener_definitions(definitions& result, owned_listen_configs& input, bool external, const http_server_options& options, std::chrono::steady_clock::time_point origin) {
+void append_listener_definitions(definitions& result, owned_listen_configs& input, bool external, listener_validation_options validation, std::chrono::steady_clock::time_point origin) {
     for (auto& entry : input.configs_) {
         if (!entry.dispatch_) {
-            if (static_cast<bool>(options.connection_) == static_cast<bool>(options.request_stream_)) {
+            if (validation.connection_ == validation.request_stream_) {
                 throw std::invalid_argument("standalone listener requires an unambiguous callback or explicit dispatch");
             }
-            entry.dispatch_ = options.connection_ ? listener_dispatch::connection : listener_dispatch::request_stream;
+            entry.dispatch_ = validation.connection_ ? listener_dispatch::connection : listener_dispatch::request_stream;
         }
     }
     auto loaded = input.load();
@@ -130,7 +129,7 @@ void append_listener_definitions(definitions& result, owned_listen_configs& inpu
             throw std::invalid_argument("an externally accepted service cannot own a listener or redirect");
         }
         ensure_new_listener_endpoints(result, std::span<const http_server_listener_definition>(&definition, 1));
-        result.push_back(validate_run_listener(definition, options, origin));
+        result.push_back(validate_run_listener(definition, validation, origin));
     }
 }
 
@@ -199,7 +198,7 @@ class http_server_state final : public std::enable_shared_from_this<http_server_
     };
 
 public:
-    http_server_state(event_loop loop, std::shared_ptr<http_server_callbacks> callbacks, server_config config, std::size_t index = 0, std::size_t count = 1
+    http_server_state(event_loop loop, const server_config& config, std::size_t index, std::size_t count
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         std::shared_ptr<http3_worker_directory> directory = {}
@@ -207,8 +206,7 @@ public:
         ) :
         loop_(require_loop(std::move(loop))),
         worker_(loop_.worker()),
-        callbacks_(std::move(callbacks)),
-        options_(standalone_options(config, *callbacks_, count)),
+        options_(standalone_options(config, count)),
         inbound_budget_(options_.server_.max_inbound_buffer_bytes_per_worker_),
         tasks_(worker_),
         capabilities_(loop_, {}, {.max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_, .request_target_policy_ = options_.server_.request_target_policy_, .http_client_worker_ = options_.server_.http_client_worker_, .trusted_proxies_ = &options_.trusted_proxies_, .precompressed_static_files_ = options_.compression_.has_value(), .file_io_timeout_ = options_.server_.write_timeout_, .connection_failure_ = &options_.connection_failure_}),
@@ -238,9 +236,15 @@ public:
         }
     }
     void bind_stop() {
-        stop_registration_ = loop_.on_stop([weak = weak_from_this()] {
+        auto registration = loop_.on_stop([weak = weak_from_this()] {
             return close_on_loop_stop(weak);
         });
+        {
+            std::lock_guard lock(closed_mutex_);
+            if (!closed_) {
+                std::swap(stop_registration_, registration);
+            }
+        }
     }
     void adopt(const listener_endpoint& endpoint, native_socket socket, adopt_options options) {
         std::size_t index;
@@ -272,38 +276,7 @@ public:
         }
         return expected == close_gate::touched;
     }
-    void request_close() noexcept {
-        const auto self = shared_from_this();
-        close_server_group(group_);
-        stop_.request_stop();
-        const auto prior_gate = close_gate_.exchange(close_gate::closing, std::memory_order_acq_rel);
-        if (prior_gate == close_gate::closing) {
-            return;
-        }
-        closing_.store(true, std::memory_order_release);
-        group_retirement_ = group_.lock();
-        if (worker_.is_current()) {
-            begin_close();
-            return;
-        }
-        if (prior_gate == close_gate::untouched) {
-            stop_registration_.reset();
-            finish_closed();
-            return;
-        }
-        try {
-            if (!loop_.defer_cleanup([self] {
-                self->begin_close();
-            })) {
-                if (io_started_.load(std::memory_order_acquire)) {
-                    std::terminate();
-                }
-                finish_closed();
-            }
-        } catch (...) {
-            std::terminate();
-        }
-    }
+    void request_close(const std::shared_ptr<http_server_group_state>& group) noexcept;
     http_server_stats stats() const {
         auto result = connections_.stats();
         result.worker_failures_ = fatal_count_.load(std::memory_order_relaxed);
@@ -355,7 +328,6 @@ private:
         }
         self.fatal_count_.fetch_add(1, std::memory_order_relaxed);
         fail_server_group(self.group_, error);
-        self.request_close();
     }
     void validate_new(const definitions& definitions_value) const {
         require_open();
@@ -455,7 +427,6 @@ private:
         self->phase_ = http_server_worker_state::running;
         std::exception_ptr failure;
         try {
-            self->io_started_.store(true, std::memory_order_release);
             self->connections_.prepare();
 #if defined(_WIN32)
             co_await prepare_range(self, 0, std::move(prepared));
@@ -476,7 +447,7 @@ private:
     static task<void> close_on_loop_stop(std::weak_ptr<http_server_state> owner) {
         if (auto state = owner.lock()) {
             state->require_current();
-            state->request_close();
+            close_server_group(state->group_);
             runtime_control_completion completion(state->worker_);
             state->subscribe_closed(completion.make_receipt());
             co_await completion.wait();
@@ -485,15 +456,17 @@ private:
     }
     void finish_closed() noexcept {
         std::vector<runtime_control_completion::receipt> waiters;
+        event_loop_stop_registration registration;
         {
             std::lock_guard lock(closed_mutex_);
-            closed_.store(true, std::memory_order_release);
+            closed_ = true;
+            std::swap(stop_registration_, registration);
             waiters.swap(closed_waiters_);
         }
+        registration.reset();
         for (const auto& waiter : waiters) {
             waiter.complete();
         }
-        group_retirement_.reset();
     }
     void subscribe_closed(runtime_control_completion::receipt receipt) {
         for (;;) {
@@ -501,7 +474,7 @@ private:
             std::size_t needed_capacity = 0;
             {
                 std::lock_guard lock(closed_mutex_);
-                if (closed_.load(std::memory_order_acquire)) {
+                if (closed_) {
                     break;
                 }
                 if (closed_waiters_.size() < closed_waiters_.capacity()) {
@@ -514,7 +487,7 @@ private:
             std::vector<runtime_control_completion::receipt> retired;
             {
                 std::lock_guard lock(closed_mutex_);
-                if (!closed_.load(std::memory_order_acquire) && closed_waiters_.capacity() < grown.capacity()) {
+                if (!closed_ && closed_waiters_.capacity() < grown.capacity()) {
                     for (auto& existing : closed_waiters_) {
                         grown.push_back(std::move(existing));
                     }
@@ -525,77 +498,12 @@ private:
         }
         receipt.complete();
     }
-    void begin_close() noexcept {
-        if (!worker_.is_current()) {
-            std::terminate();
-        }
-        (void)close_gate_.exchange(close_gate::closing, std::memory_order_acq_rel);
-        closing_.store(true, std::memory_order_release);
-        stop_.request_stop();
-        if (close_started_) {
-            return;
-        }
-        close_started_ = true;
-#if defined(_WIN32)
-        if (acceptor_) {
-            acceptor_->stop_admission();
-        }
-#endif
-        phase_ = http_server_worker_state::stopped;
-        connections_.stop();
-        capabilities_.close_now();
-        try {
-            ruvia::async_start(cleanup(), asio::bind_executor(asio_executor(loop_), [self = shared_from_this()](std::exception_ptr failure) noexcept {
-                if (failure) {
-                    {
-                        std::lock_guard lock(self->failure_mutex_);
-                        if (!self->failure_) {
-                            self->failure_ = failure;
-                        }
-                    }
-                    fail_server_group(self->group_, failure);
-                }
-                self->finish_closed();
-                self->changed_.notify();
-            }));
-        } catch (...) {
-            std::terminate();
-        }
-    }
-    task<void> cleanup() {
-        while (starting_ || controls_) {
-            co_await changed_.wait();
-        }
-        std::exception_ptr failure;
-        try {
-            co_await tasks_.join();
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        try {
-            co_await capabilities_.stop();
-        } catch (...) {
-            if (!failure) {
-                failure = std::current_exception();
-            }
-        }
-        connections_.retire_tls();
-#if defined(_WIN32)
-        // One native thread barrier per acceptor. The first member's cleanup
-        // remains live on its loop until the HANDLE wait and reclaim finish.
-        if (acceptor_ && worker_index_ == 0) {
-            acceptor_->request_stop();
-            co_await acceptor_->join(worker_);
-        }
-#endif
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
-    }
+    void begin_close(std::shared_ptr<http_server_group_state> group) noexcept;
+    task<void> cleanup(http_server_group_state& group);
 
     event_loop loop_;
     worker_ref worker_;
-    std::shared_ptr<http_server_callbacks> callbacks_;
+    http_server_callbacks callbacks_;
     http_server_options options_;
     inbound_buffer_budget inbound_budget_;
     worker_codecs codecs_;
@@ -608,12 +516,11 @@ private:
     std::shared_ptr<http3_worker_directory> directory_;
 #endif
 #if defined(_WIN32)
-    std::shared_ptr<windows_acceptor> acceptor_;
+    windows_acceptor* acceptor_{};
 #endif
     worker_connections connections_;
     std::vector<service> services_;
     std::size_t http3_slots_{};
-    std::chrono::steady_clock::time_point key_origin_{std::chrono::steady_clock::now()};
     worker_signal changed_;
     std::size_t controls_{};
     enum class close_gate : std::uint8_t {
@@ -624,30 +531,35 @@ private:
 
     bool starting_{};
     bool started_{};
-    bool close_started_{};
     std::atomic<close_gate> close_gate_{close_gate::untouched};
     std::atomic<bool> closing_{};
-    std::atomic<bool> closed_{};
-    std::atomic<bool> io_started_{};
     std::mutex closed_mutex_;
+    bool closed_{};
     std::vector<runtime_control_completion::receipt> closed_waiters_;
     std::mutex failure_mutex_;
     std::exception_ptr failure_;
     bool failure_observed_{};
     std::atomic<std::size_t> fatal_count_{};
 #if defined(_WIN32)
-    // Only worker 0 drives the shared native acceptor.
+    // Worker 0 prepares the shared native listeners.
     std::size_t worker_index_{};
 #endif
+    // Published for all members before any stop callback is registered.
     std::weak_ptr<http_server_group_state> group_;
-    std::shared_ptr<http_server_group_state> group_retirement_;
+    // Guarded by closed_mutex_; retained until cleanup finishes on either path.
     event_loop_stop_registration stop_registration_;
 };
 
 class http_server_group_state final : public server_listener_backend<http_server_group_state>, public std::enable_shared_from_this<http_server_group_state> {
 public:
     http_server_group_state(std::span<const event_loop> loops, http_server_callbacks_factory callbacks, server_config config) :
-        callbacks_factory_(std::move(callbacks)) {
+        callbacks_factory_(std::move(callbacks))
+#if defined(_WIN32)
+        ,
+        retiring_members_(loops.size())
+#endif
+        ,
+        listener_validation_{.worker_count_ = loops.size(), .connection_ = false, .request_stream_ = false} {
         if (!callbacks_factory_) {
             throw std::invalid_argument("HTTP server group requires a callback factory");
         }
@@ -670,9 +582,9 @@ public:
         workers_.reserve(loops.size());
         for (std::size_t index = 0; index != loops.size(); ++index) {
 #if defined(RUVIA_ENABLE_HTTP3)
-            auto worker = std::make_shared<http_server_state>(loops[index], std::make_shared<http_server_callbacks>(), config, index, loops.size(), directory_);
+            auto worker = std::make_shared<http_server_state>(loops[index], config, index, loops.size(), directory_);
 #else
-            auto worker = std::make_shared<http_server_state>(loops[index], std::make_shared<http_server_callbacks>(), config, index, loops.size());
+            auto worker = std::make_shared<http_server_state>(loops[index], config, index, loops.size());
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
             directory_->bind_worker(index, worker->worker_);
@@ -680,7 +592,7 @@ public:
             workers_.push_back(std::move(worker));
         }
 #if defined(_WIN32)
-        acceptor_ = std::make_shared<windows_acceptor>(std::span<const http_server_listener_definition>{}, loops.size(),
+        acceptor_ = std::make_unique<windows_acceptor>(std::span<const http_server_listener_definition>{}, loops.size(),
 #if defined(RUVIA_ENABLE_HTTP3)
             directory_.get(),
 #endif
@@ -689,16 +601,21 @@ public:
             http_server_state::fail(self.workers_.front().get(), error);
         }});
         for (std::size_t index = 0; index != workers_.size(); ++index) {
-            workers_[index]->acceptor_ = acceptor_;
+            workers_[index]->acceptor_ = acceptor_.get();
             workers_[index]->connections_.bind_acceptor(*acceptor_);
-            acceptor_->bind_worker(index, workers_[index]->connections_.acceptor_target());
+            auto target = workers_[index]->connections_.acceptor_target();
+            target.lifetime_ = workers_[index];
+            acceptor_->bind_worker(index, std::move(target));
         }
 #endif
     }
     void bind_stop() {
+        const auto group = weak_from_this();
+        for (const auto& worker : workers_) {
+            worker->group_ = group;
+        }
         try {
-            for (auto& worker : workers_) {
-                worker->group_ = shared_from_this();
+            for (const auto& worker : workers_) {
                 worker->bind_stop();
             }
         } catch (...) {
@@ -832,15 +749,16 @@ public:
         close();
     }
     void close() noexcept {
+#if defined(_WIN32)
+        acceptor_->stop_admission();
+#endif
         if (closing_.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
+        const auto group = shared_from_this();
         for (const auto& worker : workers_) {
-            worker->request_close();
+            worker->request_close(group);
         }
-#if defined(_WIN32)
-        acceptor_->request_stop();
-#endif
     }
     std::size_t worker_count() const noexcept {
         return workers_.size();
@@ -855,6 +773,7 @@ public:
     }
 
 private:
+    friend class http_server_state;
     friend class server_listener_backend<http_server_group_state>;
 
     [[nodiscard]] bool owns_staged_listener_socket(native_socket socket) const noexcept {
@@ -1034,15 +953,14 @@ private:
 #endif
 
     [[nodiscard]] task<listener_candidate> prepare_addition_candidate(empty_pin, worker_ref caller, owned_listen_configs input, bool external) {
-        const auto& source = workers_.front();
+        const auto validation = listener_validation_;
         const bool blocking = input.needs_tls_preparation();
-        auto prepare_fn = [input = std::move(input), external, config = source->options_.server_, callbacks = source->callbacks_, count = workers_.size(), origin = source->key_origin_, prepare_sessions = started_]() mutable {
-            const auto options = standalone_options(config, *callbacks, count);
+        auto prepare_fn = [input = std::move(input), external, validation, origin = key_origin_, observe_client_hello = observe_client_hello_, prepare_sessions = started_]() mutable {
             listener_candidate candidate;
-            append_listener_definitions(candidate.definitions_, input, external, options, origin);
+            append_listener_definitions(candidate.definitions_, input, external, validation, origin);
             // Before startup, an external service stages definitions only.
             if (prepare_sessions) {
-                candidate.sessions_ = prepare_listener_sessions(candidate.definitions_, count, static_cast<bool>(callbacks->tls_client_hello_));
+                candidate.sessions_ = prepare_listener_sessions(candidate.definitions_, validation.worker_count_, observe_client_hello);
             }
             return candidate;
         };
@@ -1129,15 +1047,22 @@ private:
         if (!callbacks_factory_) {
             co_return;
         }
+        std::optional<std::uint32_t> presence;
         std::exception_ptr failure;
         try {
             for (const auto& worker : workers_) {
-                co_await control(caller, worker, [this](http_server_state& state) {
-                    *state.callbacks_ = callbacks_factory_(state.worker_);
-                    state.options_.use_callbacks(*state.callbacks_);
-                    if (&state != workers_.front().get() && callbacks_presence(*workers_.front()->callbacks_) != callbacks_presence(*state.callbacks_)) {
+                co_await control(caller, worker, [this, &presence](http_server_state& state) {
+                    state.callbacks_ = callbacks_factory_(state.worker_);
+                    const auto current_presence = callbacks_presence(state.callbacks_);
+                    if (!presence) {
+                        presence = current_presence;
+                        listener_validation_.connection_ = static_cast<bool>(state.callbacks_.connection_);
+                        listener_validation_.request_stream_ = static_cast<bool>(state.callbacks_.request_stream_);
+                        observe_client_hello_ = static_cast<bool>(state.callbacks_.tls_client_hello_);
+                    } else if (*presence != current_presence) {
                         throw std::invalid_argument("HTTP server group callbacks must have identical presence");
                     }
+                    state.options_.use_callbacks(state.callbacks_);
                 });
             }
         } catch (...) {
@@ -1147,6 +1072,9 @@ private:
         if (failure) {
             close();
             co_await join_closed(caller);
+            if (const auto fatal = observe_failure()) {
+                std::rethrow_exception(fatal);
+            }
             std::rethrow_exception(failure);
         }
     }
@@ -1157,6 +1085,8 @@ private:
             return worker->mark_worker_touched() && worker->loop_.defer_cleanup(std::move(command));
         }, [worker, function = std::move(function)](const auto& receipt) mutable {
             try {
+                worker->require_open();
+                http_server_state::activity active(*worker);
                 function(*worker);
                 receipt.complete();
             } catch (...) {
@@ -1171,6 +1101,7 @@ private:
             return worker->mark_worker_touched() && worker->loop_.defer_cleanup(std::move(command));
         }, [worker, function = std::move(function)](const auto& receipt) mutable {
             try {
+                worker->require_open();
                 // Keep the callable address-stable until the task and
                 // its completion callback have both been reclaimed.
                 auto operation = std::make_shared<function_type>(std::move(function));
@@ -1267,9 +1198,9 @@ private:
             inputs.swap(self->staged_);
             trusted_proxies.swap(self->staged_trusted_proxies_);
         }
+        co_await self->build_callbacks(caller);
         std::exception_ptr failure;
         try {
-            co_await self->build_callbacks(caller);
             auto existing = std::make_shared<listener_candidate>();
             co_await control(caller, self->workers_.front(), [existing](http_server_state& state) {
                 for (const auto& entry : state.services_) {
@@ -1277,19 +1208,18 @@ private:
                 }
             });
             const auto first = existing->definitions_.size();
-            const auto& source = self->workers_.front();
+            const auto validation = self->listener_validation_;
             const bool blocking = needs_tls_preparation(inputs, existing->definitions_);
-            auto prepare_fn = [inputs = std::move(inputs), existing, config = source->options_.server_, callbacks = source->callbacks_, count = self->workers_.size(), origin = source->key_origin_]() mutable {
-                const auto options = standalone_options(config, *callbacks, count);
+            auto prepare_fn = [inputs = std::move(inputs), existing, validation, origin = self->key_origin_, observe_client_hello = self->observe_client_hello_]() mutable {
                 definitions loaded;
                 for (const auto& input : inputs) {
-                    append_listener_definitions(loaded, *input, false, options, origin);
+                    append_listener_definitions(loaded, *input, false, validation, origin);
                 }
                 ensure_new_listener_endpoints(existing->definitions_, loaded);
                 for (auto& definition : loaded) {
                     existing->definitions_.push_back(std::move(definition));
                 }
-                existing->sessions_ = prepare_listener_sessions(existing->definitions_, count, static_cast<bool>(callbacks->tls_client_hello_));
+                existing->sessions_ = prepare_listener_sessions(existing->definitions_, validation.worker_count_, observe_client_hello);
             };
             require_caller_accepting(caller);
             if (blocking) {
@@ -1321,6 +1251,7 @@ private:
             }
             self->listener_slots_ = existing->definitions_.size();
 #if defined(_WIN32)
+            self->require_open();
             co_await self->acceptor_->start(caller);
             co_await self->acceptor_->serve(caller);
 #endif
@@ -1353,7 +1284,7 @@ private:
         auto lease = co_await self->gate_.acquire(caller);
         self->require_open();
         if (self->started_) {
-            co_await run_add_locked(std::move(self), std::move(caller), std::move(input), true, {});
+            co_await run_add_locked(*self, std::move(caller), std::move(input), true, {});
             co_return;
         }
         co_await self->build_callbacks(caller);
@@ -1377,7 +1308,6 @@ private:
         try {
             for (std::size_t index = 0; index != self->workers_.size(); ++index) {
                 co_await control(caller, self->workers_[index], [staged, index](http_server_state& state) {
-                    state.require_open();
                     state.services_.reserve(state.services_.size() + (*staged)[index].size());
                     for (auto& entry : (*staged)[index]) {
                         state.services_.push_back(std::move(entry));
@@ -1431,6 +1361,8 @@ private:
         if (registration_failure) {
             std::rethrow_exception(registration_failure);
         }
+        // An explicitly joined cold host may never have consumed its factory.
+        callbacks_factory_ = {};
         for (const auto& worker : workers_) {
             for (auto& entry : worker->services_) {
                 entry.definition_.inherited_sockets_.reset();
@@ -1490,7 +1422,8 @@ private:
     std::shared_ptr<http3_worker_directory> directory_;
 #endif
 #if defined(_WIN32)
-    std::shared_ptr<windows_acceptor> acceptor_;
+    std::unique_ptr<windows_acceptor> acceptor_;
+    std::atomic<std::size_t> retiring_members_;
 #endif
     runtime_control_gate gate_;
     std::mutex config_mutex_;
@@ -1502,10 +1435,111 @@ private:
     std::exception_ptr failure_;
     bool failure_observed_{};
     bool started_{};
+    listener_validation_options listener_validation_;
+    bool observe_client_hello_{};
+    const std::chrono::steady_clock::time_point key_origin_{std::chrono::steady_clock::now()};
     std::vector<group_listener_entry> group_listeners_;
     std::size_t listener_slots_{};
     std::size_t http3_slot_count_{};
 };
+
+void http_server_state::request_close(const std::shared_ptr<http_server_group_state>& group) noexcept {
+    const auto prior = close_gate_.exchange(close_gate::closing, std::memory_order_acq_rel);
+    if (prior == close_gate::closing) {
+        return;
+    }
+    closing_.store(true, std::memory_order_release);
+    if (prior == close_gate::untouched) {
+#if defined(_WIN32)
+        // Startup touches every member before it can launch the acceptor.
+        if (group->retiring_members_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            group->acceptor_->request_stop();
+        }
+#endif
+        finish_closed();
+        return;
+    }
+    if (worker_.is_current()) {
+        begin_close(group);
+        return;
+    }
+    try {
+        // The registered stop callback keeps a touched worker alive until
+        // finish_closed(), even after it has sealed loop-level cleanup posts.
+        if (!worker_.defer_completion([self = shared_from_this(), group] {
+            self->begin_close(group);
+        })) {
+            std::terminate();
+        }
+    } catch (...) {
+        std::terminate();
+    }
+}
+
+void http_server_state::begin_close(std::shared_ptr<http_server_group_state> group) noexcept {
+    if (!worker_.is_current()) {
+        std::terminate();
+    }
+    stop_.request_stop();
+    phase_ = http_server_worker_state::stopped;
+    connections_.stop();
+    capabilities_.close_now();
+    try {
+        auto operation = cleanup(*group);
+        ruvia::async_start(std::move(operation), asio::bind_executor(asio_executor(loop_), [self = shared_from_this(), group = std::move(group)](std::exception_ptr failure) noexcept {
+            if (failure) {
+                {
+                    std::lock_guard lock(self->failure_mutex_);
+                    if (!self->failure_) {
+                        self->failure_ = failure;
+                    }
+                }
+                group->record_failure(failure);
+            }
+            self->finish_closed();
+        }));
+    } catch (...) {
+        std::terminate();
+    }
+}
+
+task<void> http_server_state::cleanup([[maybe_unused]] http_server_group_state& group) {
+    while (starting_ || controls_) {
+        co_await changed_.wait();
+    }
+    std::exception_ptr failure;
+    try {
+        co_await tasks_.join();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    try {
+        co_await capabilities_.stop();
+    } catch (...) {
+        if (!failure) {
+            failure = std::current_exception();
+        }
+    }
+    connections_.retire_tls();
+    // Drivers borrow through options_. Unlink them before running any
+    // user-owned callback destructors on this worker.
+    {
+        const http_server_callbacks empty;
+        options_.use_callbacks(empty);
+        callbacks_ = {};
+    }
+#if defined(_WIN32)
+    // The last member owns native shutdown. Earlier members can retire their
+    // loops as soon as local sessions are gone, without a round trip to them.
+    if (group.retiring_members_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        acceptor_->request_stop();
+        co_await acceptor_->join(worker_);
+    }
+#endif
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
 
 namespace {
 

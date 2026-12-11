@@ -353,10 +353,9 @@ void http3_connection::impl::finalize_request_head_section(std::int64_t stream_i
     ++received_stream_progress_;
     stream.request_method_ = decoder.known_method();
     stream.tunnel_active_ = stream.is_connect_request();
-    stream.websocket_requested_ = decoder.websocket_requested();
     // RFC 9220 uses the extended CONNECT request in place of the HTTP/1
     // key exchange.
-    stream.websocket_bootstrap_ = stream.websocket_requested_ && !stream_ended;
+    stream.websocket_bootstrap_ = decoder.websocket_requested() && !stream_ended;
     publish(std::move(decoder).take_event());
 }
 

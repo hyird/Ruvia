@@ -255,14 +255,20 @@ struct associator<associator_type, ruvia::client_tls_write_handler<handler_type>
 namespace ruvia {
 
 struct client_tcp_transport::stream_state final {
-    stream_state(const asio::ip::tcp::socket::executor_type& executor, asio::ssl::context& context) :
-        handle_(executor, context) {}
-
-    [[nodiscard]] asio::ip::tcp::socket& socket() noexcept {
-        return handle_.next_layer().socket();
+    stream_state(const asio::ip::tcp::socket::executor_type& executor, asio::ssl::context& context) try :
+        tls_stream_(executor, context) {
+    } catch (const std::system_error& error) {
+        if (error.code().category() == asio::error::get_ssl_category()) {
+            ::ERR_clear_error();
+        }
+        throw;
     }
 
-    asio::ssl::stream<client_tls_socket> handle_;
+    [[nodiscard]] asio::ip::tcp::socket& socket() noexcept {
+        return tls_stream_.next_layer().socket();
+    }
+
+    asio::ssl::stream<client_tls_socket> tls_stream_;
 };
 
 detail::client_tcp_tunnel::client_tcp_tunnel(client_tcp_transport& transport) :
@@ -270,7 +276,7 @@ detail::client_tcp_tunnel::client_tcp_tunnel(client_tcp_transport& transport) :
     transport_.tls_close_ready_ = false;
     if (transport_.secure()) {
         auto& stream = *transport_.stream_;
-        tls_.emplace(*stream.handle_.native_handle(), stream.socket(), transport_.worker_);
+        tls_.emplace(*stream.tls_stream_.native_handle(), stream.socket(), transport_.worker_);
         tls_->start();
     }
 }
@@ -278,7 +284,7 @@ detail::client_tcp_tunnel::client_tcp_tunnel(client_tcp_transport& transport) :
 task<std::error_code> detail::client_tcp_tunnel::write_bytes(std::string_view bytes, http_stream_end end, std::size_t& completed_bytes) {
     auto& stream = *transport_.stream_;
     if (tls_) {
-        return http_socket_tunnel_transport<asio::ssl::stream<client_tls_socket>>::write_to(stream.handle_, &*tls_, nullptr, bytes, end, &completed_bytes);
+        return http_socket_tunnel_transport<asio::ssl::stream<client_tls_socket>>::write_to(stream.tls_stream_, &*tls_, nullptr, bytes, end, &completed_bytes);
     }
     return http_socket_tunnel_transport<asio::ip::tcp::socket>::write_to(stream.socket(), nullptr, nullptr, bytes, end, &completed_bytes);
 }
@@ -322,7 +328,7 @@ void client_tcp_transport::abort(client_abort_reason reason) noexcept {
     if (connecting_ != nullptr) {
         connecting_->cancel();
     } else if (stream_) {
-        stream_->handle_.lowest_layer().cancel(ignored);
+        stream_->tls_stream_.lowest_layer().cancel(ignored);
     }
 }
 
@@ -340,8 +346,8 @@ void client_tcp_transport::close() noexcept {
     }
     send_close_notify();
     std::error_code ignored;
-    stream_->handle_.lowest_layer().cancel(ignored);
-    stream_->handle_.lowest_layer().close(ignored);
+    stream_->tls_stream_.lowest_layer().cancel(ignored);
+    stream_->tls_stream_.lowest_layer().close(ignored);
 }
 
 void client_tcp_transport::send_close_notify() noexcept {
@@ -349,9 +355,9 @@ void client_tcp_transport::send_close_notify() noexcept {
         return;
     }
     tls_close_ready_ = false;
-    auto& layer = stream_->handle_.next_layer();
+    auto& layer = stream_->tls_stream_.next_layer();
     auto& socket = layer.socket();
-    SSL* const native = stream_->handle_.native_handle();
+    SSL* const native = stream_->tls_stream_.native_handle();
     // One worker runs every engine call, so the engine orders the alert after
     // the records of the pending read and write. On the socket it must follow
     // them whole too: while a record write waits for the socket or ended
@@ -370,7 +376,10 @@ void client_tcp_transport::send_close_notify() noexcept {
     // the write and the close proceeds without the alert.
     SSL_set_shutdown(native, SSL_get_shutdown(native) | SSL_RECEIVED_SHUTDOWN);
     std::error_code error;
-    (void)stream_->handle_.shutdown(error);
+    (void)stream_->tls_stream_.shutdown(error);
+    if (error) {
+        ::ERR_clear_error();
+    }
 }
 
 // An idle pooled connection is reusable only while the peer has sent nothing:
@@ -395,7 +404,7 @@ client_idle_transport_status client_tcp_transport::idle_status() noexcept {
         return client_idle_transport_status::closed;
     }
     if (secure()) {
-        SSL* const native = stream_->handle_.native_handle();
+        SSL* const native = stream_->tls_stream_.native_handle();
         if (SSL_has_pending(native) != 0 || BIO_ctrl_pending(SSL_get_rbio(native)) != 0) {
             return client_idle_transport_status::pending_input;
         }
@@ -499,11 +508,11 @@ task<client_transport_result> client_tcp_transport::connect_socket(operation_dea
         // alive. Swap through a fresh stream so the retired SSL engine is
         // destroyed without overwriting its native owner, and the socket
         // layer's record accounting starts over.
-        asio::ssl::stream<client_tls_socket> fresh(stream_->handle_.get_executor(), tls_);
-        std::swap(stream_->handle_, fresh);
+        stream_state fresh(stream_->tls_stream_.get_executor(), tls_);
+        std::swap(stream_->tls_stream_, fresh.tls_stream_);
         tls_started_ = false;
     } else {
-        stream_->handle_.next_layer().reset();
+        stream_->tls_stream_.next_layer().reset();
     }
     if (!arm(read_, timeout)) {
         co_return aborted();
@@ -517,7 +526,7 @@ task<client_transport_result> client_tcp_transport::connect_socket(operation_dea
     } else if (literal_endpoint_) {
         resolved.literal_ = literal_endpoint_;
     } else {
-        auto pending = resolver_.resolve(endpoint_.host_, endpoint_.port_, timeout);
+        auto pending = resolver_.resolve_impl(endpoint_.host_, endpoint_.port_, timeout, {}, {}, retain_dns_io_);
         if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
             resolved = std::move(*immediate);
         } else {
@@ -534,7 +543,7 @@ task<client_transport_result> client_tcp_transport::connect_socket(operation_dea
         // One numeric endpoint needs neither a resolver result allocation nor
         // the multi-address race. The same transport deadline and cancellation
         // own this socket as in the ordinary I/O paths.
-        stream_->handle_.next_layer().replace_socket(asio::ip::tcp::socket(stream_->handle_.get_executor()));
+        stream_->tls_stream_.next_layer().replace_socket(asio::ip::tcp::socket(stream_->tls_stream_.get_executor()));
         const auto connected = co_await async_asio([this, endpoint = *resolved.literal_](auto handler) mutable {
             stream_->socket().async_connect(endpoint, std::move(handler));
         });
@@ -542,7 +551,7 @@ task<client_transport_result> client_tcp_transport::connect_socket(operation_dea
             co_return finish(read_, timeout, connected.code(), 0, client_transport_status::connect_failed);
         }
     } else {
-        happy_eyeballs_dialer connector(worker_, stream_->handle_.get_executor(), resolved.addresses_);
+        happy_eyeballs_dialer connector(worker_, stream_->tls_stream_.get_executor(), resolved.addresses_);
         resolved = {};
         connecting_ = &connector;
         struct clear_connector final {
@@ -559,7 +568,7 @@ task<client_transport_result> client_tcp_transport::connect_socket(operation_dea
         if (!connected.socket_) {
             std::terminate();
         }
-        stream_->handle_.next_layer().replace_socket(std::move(*connected.socket_));
+        stream_->tls_stream_.next_layer().replace_socket(std::move(*connected.socket_));
     }
     connect_duration_ = std::chrono::steady_clock::now() - connect_started;
     std::error_code peer_error;
@@ -580,7 +589,7 @@ task<client_transport_result> client_tcp_transport::connect_socket(operation_dea
         co_return finish(read_, timeout, mode_error, 0, client_transport_status::connect_failed);
     }
     // Match inbound TLS: fill the existing bounded BIO before flushing.
-    auto* const native = stream_->handle_.native_handle();
+    auto* const native = stream_->tls_stream_.native_handle();
     SSL_clear_mode(native, SSL_MODE_ENABLE_PARTIAL_WRITE);
     tls_started_ = true;
     if (const auto prepared = prepare_client_tls_stream(*native, endpoint_.identity_host_.empty() ? endpoint_.tls_->tls_host(endpoint_.host_) : endpoint_.identity_host_, endpoint_.alpn_); prepared != client_tls_setup_error::none) {
@@ -589,7 +598,7 @@ task<client_transport_result> client_tcp_transport::connect_socket(operation_dea
     }
     const auto tls_started = std::chrono::steady_clock::now();
     const auto handshake = co_await async_asio([this](auto handler) mutable {
-        stream_->handle_.async_handshake(asio::ssl::stream_base::client, std::move(handler));
+        stream_->tls_stream_.async_handshake(asio::ssl::stream_base::client, std::move(handler));
     });
     tls_duration_ = std::chrono::steady_clock::now() - tls_started;
     auto result_value = finish(read_, timeout, handshake.code(), 0, client_transport_status::tls_failed);
@@ -598,7 +607,7 @@ task<client_transport_result> client_tcp_transport::connect_socket(operation_dea
 }
 
 std::string_view client_tcp_transport::alpn() & noexcept {
-    return tls_started_ ? detail::tls_selected_alpn(*stream_->handle_.native_handle()) : std::string_view{};
+    return tls_started_ ? detail::tls_selected_alpn(*stream_->tls_stream_.native_handle()) : std::string_view{};
 }
 
 task<client_transport_result> client_tcp_transport::read_some(std::span<char> bytes_value, operation_deadline timeout) & {
@@ -644,7 +653,7 @@ task<client_transport_result> client_tcp_transport::read_bytes(std::span<char> b
     }
     const auto completion = secure()
         ? co_await async_asio<std::size_t>([this, buffer](auto handler) mutable {
-        stream_->handle_.async_read_some(buffer, std::move(handler));
+        stream_->tls_stream_.async_read_some(buffer, std::move(handler));
     })
         : co_await async_asio<std::size_t>([this, buffer](auto handler) mutable {
         auto& socket = stream_->socket();
@@ -751,7 +760,7 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
     const auto tail = std::span<const asio::const_buffer>(remaining_buffers.data(), sync_written != 0 ? remaining_count : 0);
     const auto completion = co_await async_asio<std::size_t>([this, &buffers, tail](auto handler) {
         if (secure()) {
-            asio::async_write(stream_->handle_, buffers, std::move(handler));
+            asio::async_write(stream_->tls_stream_, buffers, std::move(handler));
         } else if (!tail.empty()) {
             async_write_plain(stream_->socket(), tail, std::move(handler));
         } else {
@@ -798,9 +807,9 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
         }
         co_return client_transport_result{};
     }
-    auto& layer = stream_->handle_.next_layer();
+    auto& layer = stream_->tls_stream_.next_layer();
     auto& socket = layer.socket();
-    SSL* const native = stream_->handle_.native_handle();
+    SSL* const native = stream_->tls_stream_.native_handle();
     if (!layer.records_whole() || !socket.is_open() || SSL_is_init_finished(native) != 1) {
         tls_close_ready_ = false;
         co_return client_transport_result{.status_ = client_transport_status::tls_failed, .error_ = std::make_error_code(std::errc::io_error)};
@@ -811,11 +820,13 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
     }
     BIO* const previous_wbio = SSL_get_wbio(native);
     if (previous_wbio == nullptr || BIO_up_ref(previous_wbio) != 1) {
+        ::ERR_clear_error();
         tls_close_ready_ = false;
         throw std::bad_alloc();
     }
     BIO* const capture = BIO_new(BIO_s_mem());
     if (capture == nullptr) {
+        ::ERR_clear_error();
         BIO_free(previous_wbio);
         tls_close_ready_ = false;
         throw std::bad_alloc();
@@ -831,10 +842,12 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
         shutdown_rc = ::SSL_shutdown(native);
         if (shutdown_rc < 0) {
             ssl_err = ::ERR_get_error();
+            ::ERR_clear_error();
         } else {
             char* alert_ptr = nullptr;
             const long len = BIO_get_mem_data(capture, &alert_ptr);
             if (len < 0 || (len > 0 && alert_ptr == nullptr)) {
+                ::ERR_clear_error();
                 shutdown_rc = -1;
             } else if (len > 0) {
                 alert_size = static_cast<std::size_t>(len);
@@ -874,7 +887,7 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
     } guard(writing_);
     const auto buf = heap_alert.empty() ? asio::buffer(inline_alert.data(), alert_size) : asio::buffer(heap_alert.data(), heap_alert.size());
     const auto completion = co_await async_asio<std::size_t>([this, buf](auto handler) mutable {
-        asio::async_write(stream_->handle_.next_layer(), buf, std::move(handler));
+        asio::async_write(stream_->tls_stream_.next_layer(), buf, std::move(handler));
     });
     auto result_value = finish(write_, timeout, completion.code(), completion.value(), client_transport_status::io_failed);
     if (result_value.status_ == client_transport_status::eof) {

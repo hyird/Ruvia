@@ -321,6 +321,45 @@ public:
         record_termination(websocket_termination::eof);
     }
 
+    [[nodiscard]] bool rollback_compressed_frame(bool first, byte_view history) noexcept {
+        http_clear_string_retaining_small(outbound_deflated_, websocket_retained_buffer_bytes);
+        if (first && deflate_->restore_compression(history)) {
+            return true;
+        }
+        // The peer has already consumed earlier fragments, or we cannot
+        // restore the first frame's context to a known message boundary.
+        close_phase_ = close_phase_type::transport_end_ready;
+        record_termination(websocket_termination::aborted);
+        return false;
+    }
+
+    [[nodiscard]] bool try_append_compressed_frame(websocket_opcode opcode, std::string_view payload_value, websocket_fragment_position position, byte_view history = {}) {
+        const bool whole = position == websocket_fragment_position::whole;
+        const bool first = whole || position == websocket_fragment_position::first;
+        try {
+            if (deflate_->compress(payload_value, position, outbound_deflated_) && (!whole || outbound_deflated_.size() < payload_value.size())) {
+                // The next call reuses the deflate scratch, so the frame owns a copy.
+                append_frame(opcode, outbound_deflated_, first, websocket_payload_storage::copy, position);
+                http_clear_string_retaining_small(outbound_deflated_, websocket_retained_buffer_bytes);
+                return true;
+            }
+        } catch (...) {
+            (void)rollback_compressed_frame(first, history);
+            throw;
+        }
+        if (!rollback_compressed_frame(first, history)) {
+            throw std::runtime_error("failed to compress a WebSocket message");
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool try_append_takeover_frame(websocket_opcode opcode, std::string_view payload_value, websocket_fragment_position position) {
+        // Snapshot only at a takeover message boundary, where a whole
+        // trial or a failed first-fragment submission can be rolled back.
+        std::array<std::byte, websocket_deflate::max_history_bytes> history;
+        return try_append_compressed_frame(opcode, payload_value, position, deflate_->save_compression_history(history));
+    }
+
     // The one submission behind both submit_frame() payload forms.
     [[nodiscard]] websocket_frame_submit_status submit_frame(websocket_opcode opcode, std::string_view payload_value, websocket_frame_options options, websocket_payload_storage storage) {
         if (close_phase_ != close_phase_type::open || eof_received_) {
@@ -354,60 +393,13 @@ public:
         if (opcode == websocket_opcode::text && (!utf8.append(payload_value) || (final && !utf8.complete()))) {
             return websocket_frame_submit_status::invalid_text_payload;
         }
-        const bool compression_attempted = first ? options.compress_ && deflate_.has_value() : outbound_fragments_->compressed_;
-        bool compressed = compression_attempted;
         const auto position = first ? (final ? websocket_fragment_position::whole : websocket_fragment_position::first) : (final ? websocket_fragment_position::last : websocket_fragment_position::middle);
-        try {
-            if (compressed) {
-                outbound_deflated_.clear();
-                // A whole message is sent compressed only if it shrinks. The
-                // DEFLATE output for inputs of at most four bytes cannot shrink;
-                // skipping the trial preserves a takeover dictionary.
-                const bool whole = position == websocket_fragment_position::whole;
-                const bool try_deflate = !whole || uncompressed_size > 4;
-                if (try_deflate && deflate_->compress(payload_value, position, outbound_deflated_) && (!whole || outbound_deflated_.size() < uncompressed_size)) {
-                    payload_value = outbound_deflated_;
-                } else if (first) {
-                    // Nothing went out yet: abandon the trial and send plain.
-                    if (try_deflate) {
-                        deflate_->discard_compression();
-                    }
-                    compressed = false;
-                } else {
-                    throw std::runtime_error("failed to compress a WebSocket message fragment");
-                }
-            }
-            // A compressed payload lives in outbound_deflated_, which the next
-            // message reuses, so only the caller's own bytes can be borrowed.
-            append_frame(opcode, payload_value, first && compressed, compressed ? websocket_payload_storage::copy : storage, position);
-        } catch (...) {
-            if (compression_attempted) {
-                http_clear_string_retaining_small(outbound_deflated_, websocket_retained_buffer_bytes);
-            }
-            if (compressed) {
-                // The peer never received a first frame's trial, so a later
-                // message must not refer to its dictionary. Earlier fragments
-                // already advanced the peer's inflater, so a later fragment
-                // cannot be retried; nor can the first one once resetting its
-                // trial fails.
-                bool reusable = first;
-                if (first) {
-                    try {
-                        deflate_->discard_compression();
-                    } catch (...) {
-                        reusable = false;
-                    }
-                }
-                if (!reusable) {
-                    close_phase_ = close_phase_type::transport_end_ready;
-                    record_termination(websocket_termination::aborted);
-                }
-            }
-            throw;
-        }
-        if (compression_attempted) {
-            // The frame owns a copy now; keep only a bounded scratch.
-            http_clear_string_retaining_small(outbound_deflated_, websocket_retained_buffer_bytes);
+        // A whole message is only sent compressed if it shrinks. Inputs of
+        // at most four bytes cannot shrink and need no speculative deflate.
+        const bool try_deflate = first ? options.compress_ && deflate_.has_value() && (!final || uncompressed_size > 4) : outbound_fragments_->compressed_;
+        const bool compressed = try_deflate && (first && deflate_->has_compression_history() ? try_append_takeover_frame(opcode, payload_value, position) : try_append_compressed_frame(opcode, payload_value, position));
+        if (!compressed) {
+            append_frame(opcode, payload_value, false, storage, position);
         }
         if (final) {
             outbound_fragments_.reset();

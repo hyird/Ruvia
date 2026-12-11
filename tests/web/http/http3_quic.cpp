@@ -53,6 +53,7 @@
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_client.h"
+#include "ruvia/http_content_codec.h"
 #include "ruvia/http_response.h"
 #include "ruvia/quic_connection_id.h"
 #include "ruvia/stop_token.h"
@@ -657,8 +658,9 @@ namespace {
 
 // A one-connection HTTP/3 server on a real loopback UDP socket, built from the
 // same server path as the in-memory tests and run on its own thread. Routes:
-// GET /hello, POST /echo (the request content back) and GET /shutdown, which
-// answers and then drains (GOAWAY notice, final GOAWAY a round trip later)
+// GET /hello, POST /echo (the request content back), GET /response-budget
+// (a gzip response held open until the client stops it) and GET /shutdown,
+// which answers and then drains (GOAWAY notice, final GOAWAY a round trip later)
 // and closes with H3_NO_ERROR once every admitted stream has closed. The
 // thread ends when its connection closes, on stop, or after a bounded
 // lifetime.
@@ -704,6 +706,14 @@ public:
             thread_.join();
         }
         return std::string(failure_);
+    }
+
+    [[nodiscard]] std::optional<ruvia::http3_error_code> wait_for_response_stop() {
+        auto stop = response_stop_.get_future();
+        if (stop.wait_for(2s) != std::future_status::ready) {
+            return std::nullopt;
+        }
+        return stop.get();
     }
 
 private:
@@ -848,6 +858,10 @@ private:
                 if (const auto found = streams_.find(end->stream_id()); found != streams_.end() && !found->second.responding_) {
                     respond(end->stream_id(), found->second);
                 }
+            } else if (const auto* action = event->transport_action(); action && action->origin() == ruvia::http3_transport_action_origin::peer && action->action() == ruvia::http3_transport_action::stop_sending) {
+                if (const auto found = streams_.find(action->stream_id()); found != streams_.end() && found->second.head_->path() == "/response-budget") {
+                    response_stop_.set_value(action->error());
+                }
             } else if (const auto* closed = event->stream_closed()) {
                 streams_.erase(closed->stream_id());
             }
@@ -872,6 +886,9 @@ private:
             stream.response_body_ = "hello over http/3";
         } else if (method == "POST" && target == "/echo") {
             stream.response_body_ = std::move(stream.request_body_);
+        } else if (method == "GET" && target == "/response-budget") {
+            response.header("content-encoding", "gzip");
+            stream.response_body_ = ruvia::encode_http_content(ruvia::http_content_coding::gzip, std::string(128, 'a')).value();
         } else if (method == "GET" && target == "/shutdown") {
             stream.response_body_ = "draining";
             drain_requested_ = true;
@@ -904,7 +921,7 @@ private:
                 }
             }
             if (stream.response_offset_ == stream.response_body_.size()) {
-                if (codec.finish_stream(stream_id) != ruvia::http_finish_status::accepted) {
+                if (stream.head_->path() != "/response-budget" && codec.finish_stream(stream_id) != ruvia::http_finish_status::accepted) {
                     throw std::runtime_error("server cannot finish a response");
                 }
                 stream.finished_ = true;
@@ -944,6 +961,7 @@ private:
     bool drain_notice_pending_flush_{false};
     bool drain_notice_sent_{false};
     bool close_after_goaway_{false};
+    std::promise<ruvia::http3_error_code> response_stop_;
     std::atomic<bool> stop_{false};
     std::string failure_{};
     // Started last: every member above is ready before the thread runs.
@@ -1037,6 +1055,51 @@ TEST(Ruvia, http3_client_does_not_replay_an_admitted_post_when_drain_ends) {
         co_await client.shutdown();
     };
     ruvia::test::run_worker_tasks(attachment, run());
+    EXPECT_TRUE(server.join().empty());
+}
+
+TEST(Ruvia, http3_client_reports_the_response_abort_class_to_the_peer) {
+    asio::io_context io;
+    ruvia::test::udp_port_reservation reservation(io);
+    ruvia::test::tls_identity identity("localhost");
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
+    udp_h3_test_server server(identity.context_.native_handle(), reservation.endpoint());
+    ruvia::blocking_pool preparation({.thread_count_ = 1});
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &preparation});
+    const std::string origin = "https://localhost:" + std::to_string(reservation.endpoint().port());
+    ruvia::http_client_config config{.base_url_ = origin, .connection_limits_ = {.max_open_ = 1}, .max_decompressed_response_bytes_ = 64, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};
+    config.tls_.ca_file_ = identity.ca_file_;
+    config.request_timeout_ = 5s;
+
+    const auto run = [&]() -> ruvia::task<void> {
+        auto loop = attachment.loop();
+        ruvia::http_client client(loop, config);
+        std::exception_ptr failure;
+        try {
+            auto response = (co_await client.ref().get("/response-budget").send()).value();
+            const auto body = co_await response.body().read_text();
+            EXPECT_FALSE(body.has_value());
+            if (!body) {
+                EXPECT_EQ(body.error().code(), ruvia::make_error_code(ruvia::http_client_errc::response_too_large));
+            }
+            const auto stop = co_await ruvia::run_blocking(loop.worker(), [&server] {
+                return server.wait_for_response_stop();
+            });
+            EXPECT_EQ(stop.value(), std::optional(ruvia::http3_error_code::message_error));
+            auto recovery = (co_await client.ref().get("/hello").send()).value();
+            const auto recovered = (co_await recovery.bytes()).value();
+            EXPECT_EQ(recovered.text(), "hello over http/3");
+            EXPECT_EQ(recovery.connection_info().id_, response.connection_info().id_);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await client.shutdown();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    ruvia::test::run_worker_tasks(attachment, run());
+    preparation.join();
     EXPECT_TRUE(server.join().empty());
 }
 

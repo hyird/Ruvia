@@ -290,6 +290,7 @@ bool tls_session_ticket_key_ring::copy_to(std::chrono::steady_clock::time_point 
 tls_session_ticket_key_set::tls_session_ticket_key_set() :
     aes_256_cbc_(EVP_CIPHER_fetch(nullptr, "AES-256-CBC", nullptr)) {
     if (aes_256_cbc_ == nullptr) {
+        ERR_clear_error();
         throw std::runtime_error("failed to fetch the TLS session ticket cipher");
     }
 }
@@ -301,6 +302,7 @@ tls_session_ticket_key_set::~tls_session_ticket_key_set() {
 void tls_session_ticket_key_set::install(SSL_CTX& context) {
     const int index = ticket_key_set_index();
     if (index < 0 || SSL_CTX_set_ex_data(&context, index, this) != 1 || SSL_CTX_set_tlsext_ticket_key_evp_cb(&context, &tls_session_ticket_key_set::protect_ticket) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("failed to install TLS session ticket keys");
     }
     (void)SSL_CTX_set_timeout(&context, static_cast<long>(tls_session_lifetime.count()));
@@ -679,6 +681,7 @@ void bind_tls_local_address(SSL& tls, const asio::ip::address& local_address) {
     const auto index = local_address_index();
     // OpenSSL's ex_data stores a mutable pointer; selection only reads it.
     if (index < 0 || SSL_set_ex_data(&tls, index, const_cast<asio::ip::address*>(&local_address)) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("failed to attach the TLS connection's local address");
     }
 }
@@ -692,6 +695,7 @@ void observe_tls_client_hello(SSL& tls, const tls_client_hello_observation& obse
     const auto index = client_hello_observation_index();
     // OpenSSL's ex_data stores a mutable pointer; the observer only reads it.
     if (index < 0 || SSL_set_ex_data(&tls, index, const_cast<tls_client_hello_observation*>(&observation)) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("failed to attach the TLS ClientHello observer");
     }
 }
@@ -725,12 +729,14 @@ void validate_ocsp_response(std::span<const std::byte> bytes) {
     }
     const auto size = i2d_OCSP_RESPONSE(response.get(), nullptr);
     if (cursor != end || size <= 0 || static_cast<std::size_t>(size) != bytes.size()) {
+        ERR_clear_error();
         throw std::invalid_argument("TLS OCSP response must be a DER OCSPResponse");
     }
     // d2i also accepts BER; require the canonical DER encoding we advertise.
     std::vector<std::byte> canonical(bytes.size());
     auto* output = reinterpret_cast<unsigned char*>(canonical.data());
     if (i2d_OCSP_RESPONSE(response.get(), &output) != size || !std::equal(bytes.begin(), bytes.end(), canonical.begin())) {
+        ERR_clear_error();
         throw std::invalid_argument("TLS OCSP response must be a DER OCSPResponse");
     }
 }

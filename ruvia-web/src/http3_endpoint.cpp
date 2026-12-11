@@ -987,13 +987,8 @@ void attach_reuseport_cbpf(int fd, const quic_endpoint_secret& secret, std::size
 #endif
 
 http3_worker_directory::http3_worker_directory(std::size_t worker_count) :
-    slots_(),
-    listener_sockets_() {
-    slots_.reserve(worker_count);
-    for (std::size_t index = 0; index < worker_count; ++index) {
-        slots_.push_back(std::make_unique<slot>());
-    }
-}
+    slots_(worker_count),
+    listener_sockets_() {}
 
 http3_worker_directory::~http3_worker_directory() {
 #if !defined(_WIN32)
@@ -1011,27 +1006,27 @@ void http3_worker_directory::bind_worker(std::size_t index, const worker_ref& wo
     if (index >= slots_.size() || !worker_value.valid()) {
         throw std::invalid_argument("invalid HTTP/3 worker directory slot");
     }
-    slots_[index]->worker_ = worker_value;
+    slots_[index].worker_ = worker_value;
 }
 
 void http3_worker_directory::attach(std::size_t index, void* target, receive_type receive) noexcept {
-    auto& value = *slots_[index];
+    auto& value = *slots_[index].receiver_;
     value.target_ = target;
     value.receive_ = receive;
 }
 
 void http3_worker_directory::detach(std::size_t index) noexcept {
-    auto& value = *slots_[index];
+    auto& value = *slots_[index].receiver_;
     value.target_ = nullptr;
     value.receive_ = nullptr;
 }
 
 void http3_worker_directory::register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const quic_endpoint_secret> secret, std::size_t listener_index) {
-    slots_[worker_index]->endpoints_.push_back({&endpoint, local, std::move(secret), listener_index});
+    slots_[worker_index].receiver_->endpoints_.push_back({&endpoint, local, std::move(secret), listener_index});
 }
 
 void http3_worker_directory::unregister_endpoint(std::size_t worker_index, http3_endpoint& endpoint) noexcept {
-    for (auto& registration : slots_[worker_index]->endpoints_) {
+    for (auto& registration : slots_[worker_index].receiver_->endpoints_) {
         if (registration.endpoint_ == &endpoint) {
             registration.endpoint_ = nullptr;
             return;
@@ -1174,13 +1169,47 @@ bool http3_worker_directory::hand_off(std::size_t owner, std::size_t listener_in
     if (owner >= slots_.size()) {
         return false;
     }
-    auto& target = *slots_[owner];
-    auto token = http3_in_flight_token::reserve(target.in_flight_);
+    const auto& slot = slots_[owner];
+    auto token = http3_in_flight_token::reserve(slot.receiver_->in_flight_);
     if (!token) {
         return false;
     }
+    struct pending_handoff final {
+        // A queued packet can outlive the directory. Retire the in-flight
+        // credit before its counter, and do not own the dispatcher's worker.
+        std::shared_ptr<receiver> receiver_;
+        http3_in_flight_token token_;
+        http3_handoff_datagram datagram_;
+        std::size_t listener_index_;
+
+        void operator()() noexcept {
+            const auto& target = *receiver_;
+            // The target pointer is confined to this, the owner's, thread.
+            if (target.receive_ == nullptr) {
+                return;
+            }
+            for (const auto& registration : target.endpoints_) {
+                if (registration.listener_index_ != listener_index_) {
+                    continue;
+                }
+                if (registration.endpoint_ != nullptr) {
+                    target.receive_(target.target_, listener_index_, datagram_);
+                    return;
+                }
+                // This worker may already have released the old endpoint
+                // while another worker still owns one of its connections.
+                for (const auto& fallback : target.endpoints_) {
+                    if (fallback.endpoint_ != nullptr && fallback.local_ == registration.local_) {
+                        target.receive_(target.target_, fallback.listener_index_, datagram_);
+                        return;
+                    }
+                }
+                return;
+            }
+        }
+    };
     try {
-        const auto status = target.worker_.post_factory([&]() -> move_only_function<void()> {
+        const auto status = slot.worker_.post_factory([&slot, &token, bytes, &remote, &local, listener_index, interface_index, ecn]() -> move_only_function<void()> {
             std::vector<std::byte> copied(bytes.begin(), bytes.end());
             http3_handoff_datagram datagram{
                 .bytes_ = std::move(copied),
@@ -1189,30 +1218,7 @@ bool http3_worker_directory::hand_off(std::size_t owner, std::size_t listener_in
                 .local_ = local,
                 .interface_index_ = interface_index,
             };
-            return [&target, listener_index, owned = std::move(datagram), token = std::move(token)]() mutable noexcept {
-                // The target pointer is confined to this, the owner's, thread.
-                if (target.receive_ == nullptr) {
-                    return;
-                }
-                for (const auto& registration : target.endpoints_) {
-                    if (registration.listener_index_ != listener_index) {
-                        continue;
-                    }
-                    if (registration.endpoint_ != nullptr) {
-                        target.receive_(target.target_, listener_index, owned);
-                        return;
-                    }
-                    // This worker may already have released the old endpoint
-                    // while another worker still owns one of its connections.
-                    for (const auto& fallback : target.endpoints_) {
-                        if (fallback.endpoint_ != nullptr && fallback.local_ == registration.local_) {
-                            target.receive_(target.target_, fallback.listener_index_, owned);
-                            return;
-                        }
-                    }
-                    return;
-                }
-            };
+            return pending_handoff{slot.receiver_, std::move(token), std::move(datagram), listener_index};
         });
         return status == post_status::accepted;
     } catch (...) {

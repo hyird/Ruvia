@@ -458,7 +458,14 @@ namespace {
     return result_value;
 }
 
-[[nodiscard]] std::size_t dotenv_utf8_sequence_length(std::string_view value, std::size_t index, const std::filesystem::path& path, std::size_t line_number) {
+[[nodiscard]] std::size_t dotenv_value_character_width(std::string_view value, std::size_t index, const std::filesystem::path& path, std::size_t line_number) {
+    const auto first = static_cast<unsigned char>(value[index]);
+    if (first == 0) {
+        throw std::invalid_argument(location_message(path, line_number, "value contains an embedded NUL").c_str());
+    }
+    if (first < 0x80) {
+        return 1;
+    }
     const auto sequence = ::ruvia::scan_utf8_sequence(value, index);
     if (!sequence.well_formed_) {
         throw std::invalid_argument(location_message(path, line_number, "value is not valid UTF-8").c_str());
@@ -492,8 +499,9 @@ namespace {
     bool has_escape = false;
     for (std::size_t index = 1; index < value.size(); ++index) {
         const char current = value[index];
-        if (static_cast<unsigned char>(current) >= 0x80) {
-            index += dotenv_utf8_sequence_length(value, index, path, line_number) - 1;
+        const auto length = dotenv_value_character_width(value, index, path, line_number);
+        if (length != 1) {
+            index += length - 1;
             continue;
         }
         if (current == '"') {
@@ -515,9 +523,9 @@ namespace {
                 result.push_back(*decoded);
             } else {
                 result.push_back('\\');
-                const auto length = static_cast<unsigned char>(escaped) >= 0x80 ? dotenv_utf8_sequence_length(value, index, path, line_number) : 1;
-                result.append(value.substr(index, length));
-                index += length - 1;
+                const auto escaped_length = dotenv_value_character_width(value, index, path, line_number);
+                result.append(value.substr(index, escaped_length));
+                index += escaped_length - 1;
             }
             literal_start = index + 1;
         }
@@ -531,9 +539,7 @@ namespace {
             consumed = index + 1;
             return std::string(value.substr(1, index - 1));
         }
-        if (static_cast<unsigned char>(value[index]) >= 0x80) {
-            index += dotenv_utf8_sequence_length(value, index, path, line_number) - 1;
-        }
+        index += dotenv_value_character_width(value, index, path, line_number) - 1;
     }
     throw std::invalid_argument(location_message(path, line_number, "unterminated single-quoted value").c_str());
 }
@@ -552,9 +558,7 @@ void validate_quoted_remainder(std::string_view value, const std::filesystem::pa
             end = index;
             break;
         }
-        if (static_cast<unsigned char>(value[index]) >= 0x80) {
-            index += dotenv_utf8_sequence_length(value, index, path, line_number) - 1;
-        }
+        index += dotenv_value_character_width(value, index, path, line_number) - 1;
     }
 
     return std::string(trim(value.substr(0, end)));

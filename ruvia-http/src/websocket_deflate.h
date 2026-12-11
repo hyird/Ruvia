@@ -5,9 +5,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
+#include "ruvia/byte_view.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/websocket_connection.h"
 
@@ -114,6 +116,7 @@ class websocket_deflate final {
 public:
     static constexpr int min_window_bits = 8;
     static constexpr int max_window_bits = 15;
+    static constexpr std::size_t max_history_bytes = std::size_t{1} << max_window_bits;
 
     struct direction_options final {
         bool context_takeover_{true};
@@ -140,11 +143,13 @@ public:
 
     [[nodiscard]] websocket_inflate_status decompress(std::string_view input, std::string& out, protocol_byte_limit message_limit, websocket_receive_storage& storage);
 
-    // A trial that is not sent must not enter the peer's future dictionary.
-    // Starting the next compressed message with an empty sender dictionary is
-    // legal even when the receiver retains its prior dictionary (RFC 7692).
-    // The shared codecs already reset after every message.
-    void discard_compression();
+    [[nodiscard]] bool has_compression_history() const noexcept {
+        return options_.send_.context_takeover_ && deflater_ != nullptr;
+    }
+    [[nodiscard]] byte_view save_compression_history(std::span<std::byte, max_history_bytes> storage);
+    // At a message boundary, restore the usable LZ77 history without
+    // retaining bytes from a trial that the peer never received.
+    [[nodiscard]] bool restore_compression(byte_view history) noexcept;
 
 private:
     options options_;

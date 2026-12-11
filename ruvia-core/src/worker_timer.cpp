@@ -24,6 +24,7 @@
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
 #include "worker_dispatcher.h"
+#include "worker_io_timer.h"
 
 namespace ruvia {
 
@@ -144,7 +145,7 @@ std::optional<wait_status> wait_bounds::ended() const noexcept {
     return std::nullopt;
 }
 
-bool wait_bounds::arm_deadline(void* owner, end_type end) & {
+bool wait_bounds::arm_deadline(void* owner, end_type end, bool retain_io) & {
     const auto deadline = deadline_.deadline();
     if (!deadline.has_value()) {
         return true;
@@ -153,7 +154,7 @@ bool wait_bounds::arm_deadline(void* owner, end_type end) & {
         end(owner, outcome == worker_timer_status::expired ? wait_status::timed_out : wait_status::worker_stopping);
     };
     static_assert(move_only_function_fits_inline<decltype(completion)>);
-    return timer_.schedule(*worker_, *deadline, std::move(completion));
+    return retain_io ? detail::schedule_io_timer(timer_, *worker_, *deadline, std::move(completion)) : timer_.schedule(*worker_, *deadline, std::move(completion));
 }
 
 // Only a cold operation may move; a started one is referenced by its timer

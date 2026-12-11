@@ -16,11 +16,11 @@
 #include "ruvia/worker_ref.h"
 
 #if defined(_MSC_VER)
-#define RUVIA_TASK_NOINLINE __declspec(noinline)
+#define RUVIA_DETAIL_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
-#define RUVIA_TASK_NOINLINE __attribute__((noinline))
+#define RUVIA_DETAIL_NOINLINE __attribute__((noinline))
 #else
-#define RUVIA_TASK_NOINLINE
+#define RUVIA_DETAIL_NOINLINE
 #endif
 
 namespace ruvia {
@@ -93,7 +93,7 @@ public:
         started_ = true;
     }
 
-    [[noreturn]] static RUVIA_TASK_NOINLINE void terminate_contract_violation() noexcept;
+    [[noreturn]] static RUVIA_DETAIL_NOINLINE void terminate_contract_violation() noexcept;
     void check_start_worker(const worker_ref* destination = nullptr) const;
     void prepare_start() const;
     [[nodiscard]] const worker_ref& bound_worker() const noexcept;
@@ -606,7 +606,7 @@ private:
         return task_.coroutine().promise().result();
     }
 
-    RUVIA_TASK_NOINLINE t_type await_resume_scoped() {
+    RUVIA_DETAIL_NOINLINE t_type await_resume_scoped() {
         if (!task_.scoped_node()->started()) [[unlikely]] {
             task_.mark_started();
         }
@@ -645,4 +645,4 @@ static_assert(sizeof(task<void>) == sizeof(void*));
 
 }  // namespace ruvia
 
-#undef RUVIA_TASK_NOINLINE
+#undef RUVIA_DETAIL_NOINLINE

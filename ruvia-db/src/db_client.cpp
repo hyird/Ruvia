@@ -271,6 +271,7 @@ task<void> detail::db_registry::connect(operation_options options) {
     for (auto& entry : entries_) {
         if (entry.pending_cache_) {
             auto& pending = *entry.pending_cache_;
+            pending.runtime_.general().retain_dns_during_shutdown();
             const auto executor = pending.runtime_.executor(cache_scope_, nullptr);
             entry.cache_ = std::make_unique<db_query_cache_state>(pending.runtime_.worker(),
                 make_redis_query_cache_store(executor), pending.policy_, std::move(pending.prefix_), true);
@@ -296,7 +297,7 @@ void detail::db_registry::close_now() noexcept {
     }
 }
 
-task<void> detail::db_registry::join() & {
+task<void> detail::db_registry::join_after_operations() & {
     for (auto& entry : entries_) {
         co_await visit_db_pool(pool_ref(entry.pool_), [](auto& pool) {
             return pool.join();

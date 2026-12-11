@@ -1434,7 +1434,7 @@ private:
         }
     }
 
-    static auto make_key_slot_helper() {
+    static auto make_pending_key_slot() {
         if constexpr (is_redis_vector_v<unwrapped_type>) {
             using item_type = typename unwrapped_type::value_type;
             if constexpr (std::same_as<item_type, redis_scored_value>) {
@@ -1640,7 +1640,7 @@ private:
     std::size_t expected_top_count_{0};
     std::size_t seen_top_count_{0};
     bool nested_pair_mode_{false};
-    decltype(make_key_slot_helper()) pending_key_{};
+    decltype(make_pending_key_slot()) pending_key_{};
 };
 
 class redis_watched_session;
@@ -1837,114 +1837,114 @@ class redis_command_set {
     static constexpr bool is_lvalue_only_surface = is_watched_tx_surface || is_queue_surface;
     static constexpr bool is_batch_surface = !is_executor_surface && !is_lvalue_only_surface;
 
-#define RUVIA_REDIS_COMMAND(result, name, parameters, bare_parameters, arguments)                     \
-public:                                                                                               \
-    [[nodiscard]] reply<result> name parameters const                                                 \
-        requires is_executor_surface                                                                  \
-    {                                                                                                 \
-        return name##_command(static_cast<const surface_type&>(*this) RUVIA_REDIS_FORWARD arguments); \
-    }                                                                                                 \
-    [[nodiscard]] reply<result> name parameters& RUVIA_LIFETIMEBOUND                                  \
-        requires is_watched_tx_surface                                                                \
-    {                                                                                                 \
-        return name##_command(static_cast<surface_type&>(*this) RUVIA_REDIS_FORWARD arguments);       \
-    }                                                                                                 \
-    reply<result> name parameters& RUVIA_LIFETIMEBOUND                                                \
-        requires(is_batch_surface || is_queue_surface)                                                \
-    {                                                                                                 \
-        return name##_command(static_cast<surface_type&>(*this) RUVIA_REDIS_FORWARD arguments);       \
-    }                                                                                                 \
-    surface_type&& name parameters&& RUVIA_LIFETIMEBOUND                                              \
-        requires is_batch_surface                                                                     \
-    {                                                                                                 \
-        name##_command(static_cast<surface_type&>(*this) RUVIA_REDIS_FORWARD arguments);              \
-        return static_cast<surface_type&&>(*this);                                                    \
-    }                                                                                                 \
-    reply<result> name parameters&&                                                                   \
-        requires is_lvalue_only_surface                                                               \
-    = delete;                                                                                         \
-                                                                                                      \
-private:                                                                                              \
-    static reply<result> name##_command(command_surface& self RUVIA_REDIS_FORWARD bare_parameters);
-#define RUVIA_REDIS_FORWARD(...) __VA_OPT__(, ) __VA_ARGS__
-    RUVIA_REDIS_COMMAND(void, ping, (), (), ())
-    RUVIA_REDIS_COMMAND(std::string, ping, (std::string_view message), (std::string_view message), (message))
-    RUVIA_REDIS_COMMAND(std::string, info, (std::string_view section = {}), (std::string_view section), (section))
-    RUVIA_REDIS_COMMAND(std::optional<std::string>, get, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::vector<std::optional<std::string>>, mget, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
-    RUVIA_REDIS_COMMAND(redis_set_result, set, (std::string_view key, std::string_view value, redis_set_options options = {}), (std::string_view key, std::string_view value, redis_set_options options), (key, value, options))
-    RUVIA_REDIS_COMMAND(void, mset, (std::span<const std::pair<std::string_view, std::string_view>> items), (std::span<const std::pair<std::string_view, std::string_view>> items), (items))
-    RUVIA_REDIS_COMMAND(std::optional<std::string>, get_del, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::int64_t, append, (std::string_view key, std::string_view value), (std::string_view key, std::string_view value), (key, value))
-    RUVIA_REDIS_COMMAND(std::int64_t, strlen, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::int64_t, incr, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::int64_t, incr_by, (std::string_view key, std::int64_t value), (std::string_view key, std::int64_t value), (key, value))
-    RUVIA_REDIS_COMMAND(std::int64_t, decr, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::int64_t, decr_by, (std::string_view key, std::int64_t value), (std::string_view key, std::int64_t value), (key, value))
-    RUVIA_REDIS_COMMAND(std::int64_t, del, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::int64_t, del, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
-    RUVIA_REDIS_COMMAND(std::int64_t, unlink, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::int64_t, unlink, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
-    RUVIA_REDIS_COMMAND(bool, exists, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(bool, touch, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::string, type, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(void, rename, (std::string_view key, std::string_view new_key), (std::string_view key, std::string_view new_key), (key, new_key))
-    RUVIA_REDIS_COMMAND(bool, rename_nx, (std::string_view key, std::string_view new_key), (std::string_view key, std::string_view new_key), (key, new_key))
-    RUVIA_REDIS_COMMAND(bool, expire, (std::string_view key, timeout_duration ttl), (std::string_view key, timeout_duration ttl), (key, ttl))
-    RUVIA_REDIS_COMMAND(bool, pexpire, (std::string_view key, timeout_duration ttl), (std::string_view key, timeout_duration ttl), (key, ttl))
-    RUVIA_REDIS_COMMAND(bool, expire_at, (std::string_view key, std::chrono::system_clock::time_point expires_at), (std::string_view key, std::chrono::system_clock::time_point expires_at), (key, expires_at))
-    RUVIA_REDIS_COMMAND(bool, persist, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(redis_ttl, ttl, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(redis_ttl, pttl, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::optional<std::string>, hget, (std::string_view key, std::string_view field), (std::string_view key, std::string_view field), (key, field))
-    RUVIA_REDIS_COMMAND(std::int64_t, hset, (std::string_view key, std::string_view field, std::string_view value), (std::string_view key, std::string_view field, std::string_view value), (key, field, value))
-    RUVIA_REDIS_COMMAND(std::int64_t, hset, (std::string_view key, std::span<const std::pair<std::string_view, std::string_view>> fields), (std::string_view key, std::span<const std::pair<std::string_view, std::string_view>> fields), (key, fields))
-    RUVIA_REDIS_COMMAND(std::vector<std::optional<std::string>>, hmget, (std::string_view key, std::span<const std::string_view> fields), (std::string_view key, std::span<const std::string_view> fields), (key, fields))
-    RUVIA_REDIS_COMMAND(std::vector<redis_key_value>, hget_all, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::int64_t, hdel, (std::string_view key, std::string_view field), (std::string_view key, std::string_view field), (key, field))
-    RUVIA_REDIS_COMMAND(bool, hexists, (std::string_view key, std::string_view field), (std::string_view key, std::string_view field), (key, field))
-    RUVIA_REDIS_COMMAND(std::int64_t, hlen, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::vector<std::string>, hkeys, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::vector<std::string>, hvals, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::int64_t, hincr_by, (std::string_view key, std::string_view field, std::int64_t value), (std::string_view key, std::string_view field, std::int64_t value), (key, field, value))
-    RUVIA_REDIS_COMMAND(std::int64_t, lpush, (std::string_view key, std::string_view value), (std::string_view key, std::string_view value), (key, value))
-    RUVIA_REDIS_COMMAND(std::int64_t, rpush, (std::string_view key, std::string_view value), (std::string_view key, std::string_view value), (key, value))
-    RUVIA_REDIS_COMMAND(std::optional<std::string>, lpop, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::optional<std::string>, rpop, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::int64_t, llen, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::vector<std::string>, lrange, (std::string_view key, std::int64_t start, std::int64_t stop), (std::string_view key, std::int64_t start, std::int64_t stop), (key, start, stop))
-    RUVIA_REDIS_COMMAND(std::optional<std::string>, lindex, (std::string_view key, std::int64_t index), (std::string_view key, std::int64_t index), (key, index))
-    RUVIA_REDIS_COMMAND(void, lset, (std::string_view key, std::int64_t index, std::string_view value), (std::string_view key, std::int64_t index, std::string_view value), (key, index, value))
-    RUVIA_REDIS_COMMAND(void, ltrim, (std::string_view key, std::int64_t start, std::int64_t stop), (std::string_view key, std::int64_t start, std::int64_t stop), (key, start, stop))
-    RUVIA_REDIS_COMMAND(std::int64_t, lrem, (std::string_view key, std::int64_t count, std::string_view value), (std::string_view key, std::int64_t count, std::string_view value), (key, count, value))
-    RUVIA_REDIS_COMMAND(std::int64_t, sadd, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
-    RUVIA_REDIS_COMMAND(std::int64_t, srem, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
-    RUVIA_REDIS_COMMAND(std::vector<std::string>, smembers, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::int64_t, scard, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(bool, sis_member, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
-    RUVIA_REDIS_COMMAND(std::optional<std::string>, spop, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::optional<std::string>, srand_member, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::vector<std::string>, sinter, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
-    RUVIA_REDIS_COMMAND(std::vector<std::string>, sunion, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
-    RUVIA_REDIS_COMMAND(std::vector<std::string>, sdiff, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
-    RUVIA_REDIS_COMMAND(std::int64_t, zadd, (std::string_view key, double score, std::string_view member), (std::string_view key, double score, std::string_view member), (key, score, member))
-    RUVIA_REDIS_COMMAND(std::int64_t, zrem, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
-    RUVIA_REDIS_COMMAND(std::vector<std::string>, zrange, (std::string_view key, std::int64_t start, std::int64_t stop), (std::string_view key, std::int64_t start, std::int64_t stop), (key, start, stop))
-    RUVIA_REDIS_COMMAND(std::vector<redis_scored_value>, zrange_with_scores, (std::string_view key, std::int64_t start, std::int64_t stop), (std::string_view key, std::int64_t start, std::int64_t stop), (key, start, stop))
-    RUVIA_REDIS_COMMAND(std::optional<double>, zscore, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
-    RUVIA_REDIS_COMMAND(std::int64_t, zcard, (std::string_view key), (std::string_view key), (key))
-    RUVIA_REDIS_COMMAND(std::int64_t, zcount, (std::string_view key, double min, double max), (std::string_view key, double min, double max), (key, min, max))
-    RUVIA_REDIS_COMMAND(redis_scan_result, scan, (redis_scan_options options = {}), (redis_scan_options options), (options))
-    RUVIA_REDIS_COMMAND(redis_hscan_result, hscan, (std::string_view key, redis_scan_options options = {}), (std::string_view key, redis_scan_options options), (key, options))
-    RUVIA_REDIS_COMMAND(redis_scan_result, sscan, (std::string_view key, redis_scan_options options = {}), (std::string_view key, redis_scan_options options), (key, options))
-    RUVIA_REDIS_COMMAND(redis_zscan_result, zscan, (std::string_view key, redis_scan_options options = {}), (std::string_view key, redis_scan_options options), (key, options))
-    RUVIA_REDIS_COMMAND(redis_value, eval, (std::string_view script, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}), (std::string_view script, std::span<const std::string_view> keys, std::span<const std::string_view> args), (script, keys, args))
-    RUVIA_REDIS_COMMAND(redis_value, eval_sha, (std::string_view sha1, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}), (std::string_view sha1, std::span<const std::string_view> keys, std::span<const std::string_view> args), (sha1, keys, args))
-    RUVIA_REDIS_COMMAND(std::string, script_load, (std::string_view script), (std::string_view script), (script))
-    RUVIA_REDIS_COMMAND(std::vector<bool>, script_exists, (std::span<const std::string_view> sha1s), (std::span<const std::string_view> sha1s), (sha1s))
-    RUVIA_REDIS_COMMAND(std::int64_t, publish, (std::string_view channel, std::string_view payload), (std::string_view channel, std::string_view payload), (channel, payload))
-#undef RUVIA_REDIS_FORWARD
-#undef RUVIA_REDIS_COMMAND
+#define RUVIA_DETAIL_REDIS_COMMAND(result, name, parameters, bare_parameters, arguments)                     \
+public:                                                                                                      \
+    [[nodiscard]] reply<result> name parameters const                                                        \
+        requires is_executor_surface                                                                         \
+    {                                                                                                        \
+        return name##_command(static_cast<const surface_type&>(*this) RUVIA_DETAIL_REDIS_FORWARD arguments); \
+    }                                                                                                        \
+    [[nodiscard]] reply<result> name parameters& RUVIA_LIFETIMEBOUND                                         \
+        requires is_watched_tx_surface                                                                       \
+    {                                                                                                        \
+        return name##_command(static_cast<surface_type&>(*this) RUVIA_DETAIL_REDIS_FORWARD arguments);       \
+    }                                                                                                        \
+    reply<result> name parameters& RUVIA_LIFETIMEBOUND                                                       \
+        requires(is_batch_surface || is_queue_surface)                                                       \
+    {                                                                                                        \
+        return name##_command(static_cast<surface_type&>(*this) RUVIA_DETAIL_REDIS_FORWARD arguments);       \
+    }                                                                                                        \
+    surface_type&& name parameters&& RUVIA_LIFETIMEBOUND                                                     \
+        requires is_batch_surface                                                                            \
+    {                                                                                                        \
+        name##_command(static_cast<surface_type&>(*this) RUVIA_DETAIL_REDIS_FORWARD arguments);              \
+        return static_cast<surface_type&&>(*this);                                                           \
+    }                                                                                                        \
+    reply<result> name parameters&&                                                                          \
+        requires is_lvalue_only_surface                                                                      \
+    = delete;                                                                                                \
+                                                                                                             \
+private:                                                                                                     \
+    static reply<result> name##_command(command_surface& self RUVIA_DETAIL_REDIS_FORWARD bare_parameters);
+#define RUVIA_DETAIL_REDIS_FORWARD(...) __VA_OPT__(, ) __VA_ARGS__
+    RUVIA_DETAIL_REDIS_COMMAND(void, ping, (), (), ())
+    RUVIA_DETAIL_REDIS_COMMAND(std::string, ping, (std::string_view message), (std::string_view message), (message))
+    RUVIA_DETAIL_REDIS_COMMAND(std::string, info, (std::string_view section = {}), (std::string_view section), (section))
+    RUVIA_DETAIL_REDIS_COMMAND(std::optional<std::string>, get, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::optional<std::string>>, mget, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
+    RUVIA_DETAIL_REDIS_COMMAND(redis_set_result, set, (std::string_view key, std::string_view value, redis_set_options options = {}), (std::string_view key, std::string_view value, redis_set_options options), (key, value, options))
+    RUVIA_DETAIL_REDIS_COMMAND(void, mset, (std::span<const std::pair<std::string_view, std::string_view>> items), (std::span<const std::pair<std::string_view, std::string_view>> items), (items))
+    RUVIA_DETAIL_REDIS_COMMAND(std::optional<std::string>, get_del, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, append, (std::string_view key, std::string_view value), (std::string_view key, std::string_view value), (key, value))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, strlen, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, incr, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, incr_by, (std::string_view key, std::int64_t value), (std::string_view key, std::int64_t value), (key, value))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, decr, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, decr_by, (std::string_view key, std::int64_t value), (std::string_view key, std::int64_t value), (key, value))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, del, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, del, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, unlink, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, unlink, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
+    RUVIA_DETAIL_REDIS_COMMAND(bool, exists, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(bool, touch, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::string, type, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(void, rename, (std::string_view key, std::string_view new_key), (std::string_view key, std::string_view new_key), (key, new_key))
+    RUVIA_DETAIL_REDIS_COMMAND(bool, rename_nx, (std::string_view key, std::string_view new_key), (std::string_view key, std::string_view new_key), (key, new_key))
+    RUVIA_DETAIL_REDIS_COMMAND(bool, expire, (std::string_view key, timeout_duration ttl), (std::string_view key, timeout_duration ttl), (key, ttl))
+    RUVIA_DETAIL_REDIS_COMMAND(bool, pexpire, (std::string_view key, timeout_duration ttl), (std::string_view key, timeout_duration ttl), (key, ttl))
+    RUVIA_DETAIL_REDIS_COMMAND(bool, expire_at, (std::string_view key, std::chrono::system_clock::time_point expires_at), (std::string_view key, std::chrono::system_clock::time_point expires_at), (key, expires_at))
+    RUVIA_DETAIL_REDIS_COMMAND(bool, persist, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(redis_ttl, ttl, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(redis_ttl, pttl, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::optional<std::string>, hget, (std::string_view key, std::string_view field), (std::string_view key, std::string_view field), (key, field))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, hset, (std::string_view key, std::string_view field, std::string_view value), (std::string_view key, std::string_view field, std::string_view value), (key, field, value))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, hset, (std::string_view key, std::span<const std::pair<std::string_view, std::string_view>> fields), (std::string_view key, std::span<const std::pair<std::string_view, std::string_view>> fields), (key, fields))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::optional<std::string>>, hmget, (std::string_view key, std::span<const std::string_view> fields), (std::string_view key, std::span<const std::string_view> fields), (key, fields))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<redis_key_value>, hget_all, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, hdel, (std::string_view key, std::string_view field), (std::string_view key, std::string_view field), (key, field))
+    RUVIA_DETAIL_REDIS_COMMAND(bool, hexists, (std::string_view key, std::string_view field), (std::string_view key, std::string_view field), (key, field))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, hlen, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, hkeys, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, hvals, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, hincr_by, (std::string_view key, std::string_view field, std::int64_t value), (std::string_view key, std::string_view field, std::int64_t value), (key, field, value))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, lpush, (std::string_view key, std::string_view value), (std::string_view key, std::string_view value), (key, value))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, rpush, (std::string_view key, std::string_view value), (std::string_view key, std::string_view value), (key, value))
+    RUVIA_DETAIL_REDIS_COMMAND(std::optional<std::string>, lpop, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::optional<std::string>, rpop, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, llen, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, lrange, (std::string_view key, std::int64_t start, std::int64_t stop), (std::string_view key, std::int64_t start, std::int64_t stop), (key, start, stop))
+    RUVIA_DETAIL_REDIS_COMMAND(std::optional<std::string>, lindex, (std::string_view key, std::int64_t index), (std::string_view key, std::int64_t index), (key, index))
+    RUVIA_DETAIL_REDIS_COMMAND(void, lset, (std::string_view key, std::int64_t index, std::string_view value), (std::string_view key, std::int64_t index, std::string_view value), (key, index, value))
+    RUVIA_DETAIL_REDIS_COMMAND(void, ltrim, (std::string_view key, std::int64_t start, std::int64_t stop), (std::string_view key, std::int64_t start, std::int64_t stop), (key, start, stop))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, lrem, (std::string_view key, std::int64_t count, std::string_view value), (std::string_view key, std::int64_t count, std::string_view value), (key, count, value))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, sadd, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, srem, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, smembers, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, scard, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(bool, sis_member, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
+    RUVIA_DETAIL_REDIS_COMMAND(std::optional<std::string>, spop, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::optional<std::string>, srand_member, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, sinter, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, sunion, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, sdiff, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, zadd, (std::string_view key, double score, std::string_view member), (std::string_view key, double score, std::string_view member), (key, score, member))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, zrem, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, zrange, (std::string_view key, std::int64_t start, std::int64_t stop), (std::string_view key, std::int64_t start, std::int64_t stop), (key, start, stop))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<redis_scored_value>, zrange_with_scores, (std::string_view key, std::int64_t start, std::int64_t stop), (std::string_view key, std::int64_t start, std::int64_t stop), (key, start, stop))
+    RUVIA_DETAIL_REDIS_COMMAND(std::optional<double>, zscore, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, zcard, (std::string_view key), (std::string_view key), (key))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, zcount, (std::string_view key, double min, double max), (std::string_view key, double min, double max), (key, min, max))
+    RUVIA_DETAIL_REDIS_COMMAND(redis_scan_result, scan, (redis_scan_options options = {}), (redis_scan_options options), (options))
+    RUVIA_DETAIL_REDIS_COMMAND(redis_hscan_result, hscan, (std::string_view key, redis_scan_options options = {}), (std::string_view key, redis_scan_options options), (key, options))
+    RUVIA_DETAIL_REDIS_COMMAND(redis_scan_result, sscan, (std::string_view key, redis_scan_options options = {}), (std::string_view key, redis_scan_options options), (key, options))
+    RUVIA_DETAIL_REDIS_COMMAND(redis_zscan_result, zscan, (std::string_view key, redis_scan_options options = {}), (std::string_view key, redis_scan_options options), (key, options))
+    RUVIA_DETAIL_REDIS_COMMAND(redis_value, eval, (std::string_view script, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}), (std::string_view script, std::span<const std::string_view> keys, std::span<const std::string_view> args), (script, keys, args))
+    RUVIA_DETAIL_REDIS_COMMAND(redis_value, eval_sha, (std::string_view sha1, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}), (std::string_view sha1, std::span<const std::string_view> keys, std::span<const std::string_view> args), (sha1, keys, args))
+    RUVIA_DETAIL_REDIS_COMMAND(std::string, script_load, (std::string_view script), (std::string_view script), (script))
+    RUVIA_DETAIL_REDIS_COMMAND(std::vector<bool>, script_exists, (std::span<const std::string_view> sha1s), (std::span<const std::string_view> sha1s), (sha1s))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, publish, (std::string_view channel, std::string_view payload), (std::string_view channel, std::string_view payload), (channel, payload))
+#undef RUVIA_DETAIL_REDIS_FORWARD
+#undef RUVIA_DETAIL_REDIS_COMMAND
 
 public:
     reply<std::vector<std::optional<std::string>>> mget(std::initializer_list<std::string_view> keys) const = delete;
@@ -1961,36 +1961,36 @@ public:
     // Multi-argument commands as ordinary arguments: mget(a, b, c) instead of a
     // hand-built array plus a span. A span argument is not convertible to
     // string_view and therefore never selects one of these.
-#define RUVIA_REDIS_EXPAND(...) __VA_ARGS__
-#define RUVIA_REDIS_VARIADIC(result, name, pack, condition, parameters, arguments)                      \
-public:                                                                                                 \
-    template <typename... pack>                                                                         \
-        requires(is_executor_surface && (RUVIA_REDIS_EXPAND condition))                                 \
-    [[nodiscard]] reply<result> name parameters const {                                                 \
-        return name##_arguments(static_cast<const surface_type&>(*this), RUVIA_REDIS_EXPAND arguments); \
-    }                                                                                                   \
-    template <typename... pack>                                                                         \
-        requires(is_watched_tx_surface && (RUVIA_REDIS_EXPAND condition))                               \
-    [[nodiscard]] reply<result> name parameters& RUVIA_LIFETIMEBOUND {                                  \
-        return name##_arguments(static_cast<surface_type&>(*this), RUVIA_REDIS_EXPAND arguments);       \
-    }                                                                                                   \
-    template <typename... pack>                                                                         \
-        requires((is_batch_surface || is_queue_surface) && (RUVIA_REDIS_EXPAND condition))              \
-    reply<result> name parameters& RUVIA_LIFETIMEBOUND {                                                \
-        return name##_arguments(static_cast<surface_type&>(*this), RUVIA_REDIS_EXPAND arguments);       \
-    }                                                                                                   \
-    template <typename... pack>                                                                         \
-        requires(is_batch_surface && (RUVIA_REDIS_EXPAND condition))                                    \
-    surface_type&& name parameters&& RUVIA_LIFETIMEBOUND {                                              \
-        name##_arguments(static_cast<surface_type&>(*this), RUVIA_REDIS_EXPAND arguments);              \
-        return static_cast<surface_type&&>(*this);                                                      \
-    }                                                                                                   \
-    template <typename... pack>                                                                         \
-        requires(is_lvalue_only_surface && (RUVIA_REDIS_EXPAND condition))                              \
-    reply<result> name parameters&& = delete;                                                           \
-                                                                                                        \
+#define RUVIA_DETAIL_REDIS_EXPAND(...) __VA_ARGS__
+#define RUVIA_DETAIL_REDIS_VARIADIC(result, name, pack, condition, parameters, arguments)                      \
+public:                                                                                                        \
+    template <typename... pack>                                                                                \
+        requires(is_executor_surface && (RUVIA_DETAIL_REDIS_EXPAND condition))                                 \
+    [[nodiscard]] reply<result> name parameters const {                                                        \
+        return name##_arguments(static_cast<const surface_type&>(*this), RUVIA_DETAIL_REDIS_EXPAND arguments); \
+    }                                                                                                          \
+    template <typename... pack>                                                                                \
+        requires(is_watched_tx_surface && (RUVIA_DETAIL_REDIS_EXPAND condition))                               \
+    [[nodiscard]] reply<result> name parameters& RUVIA_LIFETIMEBOUND {                                         \
+        return name##_arguments(static_cast<surface_type&>(*this), RUVIA_DETAIL_REDIS_EXPAND arguments);       \
+    }                                                                                                          \
+    template <typename... pack>                                                                                \
+        requires((is_batch_surface || is_queue_surface) && (RUVIA_DETAIL_REDIS_EXPAND condition))              \
+    reply<result> name parameters& RUVIA_LIFETIMEBOUND {                                                       \
+        return name##_arguments(static_cast<surface_type&>(*this), RUVIA_DETAIL_REDIS_EXPAND arguments);       \
+    }                                                                                                          \
+    template <typename... pack>                                                                                \
+        requires(is_batch_surface && (RUVIA_DETAIL_REDIS_EXPAND condition))                                    \
+    surface_type&& name parameters&& RUVIA_LIFETIMEBOUND {                                                     \
+        name##_arguments(static_cast<surface_type&>(*this), RUVIA_DETAIL_REDIS_EXPAND arguments);              \
+        return static_cast<surface_type&&>(*this);                                                             \
+    }                                                                                                          \
+    template <typename... pack>                                                                                \
+        requires(is_lvalue_only_surface && (RUVIA_DETAIL_REDIS_EXPAND condition))                              \
+    reply<result> name parameters&& = delete;                                                                  \
+                                                                                                               \
 private:
-    RUVIA_REDIS_VARIADIC(std::vector<std::optional<std::string>>, mget, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::optional<std::string>>, mget, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
     template <typename... keys_type>
         requires redis_argument_pack<keys_type...>
     static reply<std::vector<std::optional<std::string>>> mget_arguments(command_surface& self, keys_type&&... keys) {
@@ -1998,7 +1998,7 @@ private:
         return self.mget(std::span<const std::string_view>(views));
     }
 
-    RUVIA_REDIS_VARIADIC(std::int64_t, del, keys_type, ((redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, del, keys_type, ((redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
     template <typename... keys_type>
         requires(redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)
     static reply<std::int64_t> del_arguments(command_surface& self, keys_type&&... keys) {
@@ -2006,7 +2006,7 @@ private:
         return self.del(std::span<const std::string_view>(views));
     }
 
-    RUVIA_REDIS_VARIADIC(std::int64_t, unlink, keys_type, ((redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, unlink, keys_type, ((redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
     template <typename... keys_type>
         requires(redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)
     static reply<std::int64_t> unlink_arguments(command_surface& self, keys_type&&... keys) {
@@ -2014,7 +2014,7 @@ private:
         return self.unlink(std::span<const std::string_view>(views));
     }
 
-    RUVIA_REDIS_VARIADIC(void, mset, args_type, (redis_pair_argument_pack<args_type...>), (args_type && ... args), (std::forward<args_type>(args)...))
+    RUVIA_DETAIL_REDIS_VARIADIC(void, mset, args_type, (redis_pair_argument_pack<args_type...>), (args_type && ... args), (std::forward<args_type>(args)...))
     template <typename... args_type>
         requires redis_pair_argument_pack<args_type...>
     static reply<void> mset_arguments(command_surface& self, args_type&&... args) {
@@ -2022,7 +2022,7 @@ private:
         return self.mset(std::span<const std::pair<std::string_view, std::string_view>>(items));
     }
 
-    RUVIA_REDIS_VARIADIC(std::int64_t, hset, args_type, ((redis_pair_argument_pack<args_type...> && sizeof...(args_type) >= 4)), (std::string_view key, args_type&&... args), (key, std::forward<args_type>(args)...))
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, hset, args_type, ((redis_pair_argument_pack<args_type...> && sizeof...(args_type) >= 4)), (std::string_view key, args_type&&... args), (key, std::forward<args_type>(args)...))
     template <typename... args_type>
         requires(redis_pair_argument_pack<args_type...> && sizeof...(args_type) >= 4)
     static reply<std::int64_t> hset_arguments(command_surface& self, std::string_view key, args_type&&... args) {
@@ -2030,7 +2030,7 @@ private:
         return self.hset(key, std::span<const std::pair<std::string_view, std::string_view>>(fields));
     }
 
-    RUVIA_REDIS_VARIADIC(std::vector<std::optional<std::string>>, hmget, fields_type, (redis_argument_pack<fields_type...>), (std::string_view key, fields_type&&... fields), (key, std::forward<fields_type>(fields)...))
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::optional<std::string>>, hmget, fields_type, (redis_argument_pack<fields_type...>), (std::string_view key, fields_type&&... fields), (key, std::forward<fields_type>(fields)...))
     template <typename... fields_type>
         requires redis_argument_pack<fields_type...>
     static reply<std::vector<std::optional<std::string>>> hmget_arguments(command_surface& self, std::string_view key, fields_type&&... fields) {
@@ -2038,7 +2038,7 @@ private:
         return self.hmget(key, std::span<const std::string_view>(views));
     }
 
-    RUVIA_REDIS_VARIADIC(std::vector<std::string>, sinter, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sinter, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
     template <typename... keys_type>
         requires redis_argument_pack<keys_type...>
     static reply<std::vector<std::string>> sinter_arguments(command_surface& self, keys_type&&... keys) {
@@ -2046,7 +2046,7 @@ private:
         return self.sinter(std::span<const std::string_view>(views));
     }
 
-    RUVIA_REDIS_VARIADIC(std::vector<std::string>, sunion, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sunion, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
     template <typename... keys_type>
         requires redis_argument_pack<keys_type...>
     static reply<std::vector<std::string>> sunion_arguments(command_surface& self, keys_type&&... keys) {
@@ -2054,7 +2054,7 @@ private:
         return self.sunion(std::span<const std::string_view>(views));
     }
 
-    RUVIA_REDIS_VARIADIC(std::vector<std::string>, sdiff, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sdiff, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
     template <typename... keys_type>
         requires redis_argument_pack<keys_type...>
     static reply<std::vector<std::string>> sdiff_arguments(command_surface& self, keys_type&&... keys) {
@@ -2062,7 +2062,7 @@ private:
         return self.sdiff(std::span<const std::string_view>(views));
     }
 
-    RUVIA_REDIS_VARIADIC(std::vector<bool>, script_exists, sha1s_type, (redis_argument_pack<sha1s_type...>), (sha1s_type && ... sha1s), (std::forward<sha1s_type>(sha1s)...))
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<bool>, script_exists, sha1s_type, (redis_argument_pack<sha1s_type...>), (sha1s_type && ... sha1s), (std::forward<sha1s_type>(sha1s)...))
     template <typename... sha1s_type>
         requires redis_argument_pack<sha1s_type...>
     static reply<std::vector<bool>> script_exists_arguments(command_surface& self, sha1s_type&&... sha1s) {
@@ -2070,8 +2070,8 @@ private:
         return self.script_exists(std::span<const std::string_view>(views));
     }
 
-#undef RUVIA_REDIS_VARIADIC
-#undef RUVIA_REDIS_EXPAND
+#undef RUVIA_DETAIL_REDIS_VARIADIC
+#undef RUVIA_DETAIL_REDIS_EXPAND
 
 protected:
     redis_command_set() noexcept = default;

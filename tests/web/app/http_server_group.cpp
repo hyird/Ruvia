@@ -1,11 +1,13 @@
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <future>
 #include <initializer_list>
 #include <memory>
 #include <semaphore>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -373,6 +375,39 @@ TEST(Ruvia, independent_group_accepts_member_worker_controls_and_coordinates_loo
     EXPECT_EQ(std::move(unrelated_root).take_value(), ruvia::sleep_status::cancelled);
 }
 
+TEST(Ruvia, independent_group_construction_racing_member_retirement_preserves_other_loop) {
+    external_loops runtime;
+    std::barrier race{2};
+    std::jthread retire_member([&] {
+        race.arrive_and_wait();
+        runtime.first_attachment_.request_stop();
+    });
+    race.arrive_and_wait();
+    std::unique_ptr<ruvia::http_server_group> group;
+    try {
+        group = std::make_unique<ruvia::http_server_group>(runtime.loops_, &answer_callbacks);
+    } catch (const std::logic_error&) {
+        EXPECT_FALSE(runtime.loops_[0].worker().accepting());
+    } catch (const std::runtime_error&) {
+        EXPECT_FALSE(runtime.loops_[0].worker().accepting());
+    }
+    retire_member.join();
+    runtime.first_thread_.join();
+
+    const auto& caller_loop = runtime.loops_[1];
+    if (group) {
+        EXPECT_THROW(caller_loop.submit(group->start(caller_loop.worker())).take_value().take_value(), std::logic_error);
+        caller_loop.submit(group->shutdown(caller_loop.worker())).take_value().take_value();
+    }
+    asio::io_context ports;
+    ruvia::test::tcp_port_reservation port(ports);
+    ruvia::http_server replacement(caller_loop, {.request_stream_ = &answer});
+    replacement.listen(plain(port.endpoint().port()));
+    caller_loop.submit(replacement.start()).take_value().take_value();
+    EXPECT_NE(request(port.endpoint().port()).find(" 200 "), std::string::npos);
+    caller_loop.submit(replacement.shutdown()).take_value().take_value();
+}
+
 #if !defined(_WIN32)
 TEST(Ruvia, independent_group_rejected_handoff_does_not_release_staged_listener) {
     external_loops runtime(false);
@@ -430,6 +465,52 @@ TEST(Ruvia, independent_group_duplicates_in_worker_order_and_rolls_back_invalid_
 #endif
 
 #if defined(RUVIA_ENABLE_HTTP3)
+#if defined(_WIN32)
+TEST(Ruvia, independent_group_retires_one_loop_before_delivering_the_other_workers_quic_close) {
+    external_loops runtime;
+    asio::io_context ports;
+    ruvia::test::tcp_port_reservation tcp(ports);
+    ruvia::test::udp_port_reservation udp(ports);
+    const ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
+    ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
+    group.listen(secure(tcp.endpoint().port(), udp.endpoint().port(), identity));
+    runtime.loops_[0].submit(group.start(runtime.loops_[0].worker())).take_value().take_value();
+    ruvia::test::http3_test_client client({asio::ip::address_v4::loopback(), udp.endpoint().port()}, identity.ca_file_, "localhost", 5s);
+    const auto response = client.request("GET", "/worker");
+    ASSERT_EQ(response.status_, 200);
+    const std::size_t serving = response.body_.starts_with(std::to_string(group.worker(0).id()) + ":") ? 0 : 1;
+    ASSERT_TRUE(response.body_.starts_with(std::to_string(group.worker(serving).id()) + ":"));
+
+    const auto& serving_loop = runtime.loops_[serving];
+    held_work held;
+    std::promise<void> entered;
+    auto entered_result = entered.get_future();
+    ASSERT_TRUE(serving_loop.worker().post([gate = held.gate_, &entered] {
+        entered.set_value();
+        gate->acquire();
+    }).accepted());
+    entered_result.get();
+
+    auto& idle_attachment = serving == 0 ? runtime.second_attachment_ : runtime.first_attachment_;
+    auto& idle_thread = serving == 0 ? runtime.second_thread_ : runtime.first_thread_;
+    idle_attachment.request_stop();
+    auto retired = std::async(std::launch::async, [&idle_thread] {
+        idle_thread.join();
+    });
+    const auto retired_before_session_close = retired.wait_for(5s);
+    held.release();
+    EXPECT_EQ(retired_before_session_close, std::future_status::ready);
+    retired.get();
+
+    serving_loop.submit(group.shutdown(serving_loop.worker())).take_value().take_value();
+    EXPECT_TRUE(client.wait_until([&client] {
+        return client.closed();
+    }, 2s));
+    EXPECT_EQ(client.application_error(), std::optional(ruvia::http3_error_code::no_error));
+    EXPECT_TRUE(client.goaway_ids().empty());
+}
+#endif
+
 TEST(Ruvia, independent_group_shared_http3_endpoint_survives_repeated_migration_rebind_and_listener_replacement) {
     external_loops runtime;
     asio::io_context ports;
@@ -911,6 +992,38 @@ TEST(Ruvia, independent_group_prepared_batch_defers_handlers_and_rolls_back_aban
     EXPECT_THROW(runtime.loops_[0].submit(std::move(stopped).activate()).take_value().take_value(), std::logic_error);
 }
 
+TEST(Ruvia, independent_group_prepared_ticket_rolls_back_after_facade_destruction) {
+    external_loops runtime;
+    asio::io_context ports;
+    ruvia::test::tcp_port_reservation port(ports);
+    const std::array members{runtime.loops_[0]};
+    auto group = std::make_unique<ruvia::http_server_group>(members, &answer_callbacks);
+    const auto& caller_loop = runtime.loops_[1];
+    caller_loop.submit(group->start(caller_loop.worker())).take_value().take_value();
+    const std::array configs{plain(port.endpoint().port())};
+    auto prepared = caller_loop.submit(group->prepare_listeners(caller_loop.worker(), configs)).take_value().take_value();
+
+    // Join the host's member before letting the transaction resume on its caller.
+    std::promise<void> parked;
+    auto parked_result = parked.get_future();
+    held_work held;
+    ASSERT_TRUE(caller_loop.worker().post([gate = held.gate_, &parked] {
+        parked.set_value();
+        gate->acquire();
+    }).accepted());
+    parked_result.get();
+    group.reset();
+    runtime.first_attachment_.request_stop();
+    runtime.first_thread_.join();
+    held.release();
+
+    EXPECT_THROW(caller_loop.submit(std::move(prepared).activate()).take_value().take_value(), std::logic_error);
+    asio::ip::tcp::socket refused(ports);
+    asio::error_code error;
+    refused.connect(port.endpoint(), error);
+    EXPECT_EQ(error, asio::error::connection_refused);
+}
+
 TEST(Ruvia, independent_group_prepared_batch_second_bind_failure_rolls_back_without_interrupting_old_listener) {
     external_loops runtime;
     asio::io_context io;
@@ -1129,10 +1242,10 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_on_member_loops)
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
     const auto port = acceptor.local_endpoint().port();
     std::vector<std::uint64_t> built_workers;
-    ruvia::http_server_group group(runtime.loops_, [&](const ruvia::worker_ref& worker) {
+    ruvia::http_server_group group(runtime.loops_, [&built_workers](const ruvia::worker_ref& worker) {
         EXPECT_TRUE(worker.is_current());
         built_workers.push_back(worker.id());
-        auto routes = std::make_shared<ruvia::router>(worker);
+        auto routes = std::make_unique<ruvia::router>(worker);
         routes->add("GET", "/who", [id = worker.id()](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
             co_return context.text(std::to_string(id));
         });
@@ -1155,6 +1268,33 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_on_member_loops)
         EXPECT_TRUE(request_on(peer, "/who").ends_with("\r\n\r\n" + std::to_string(group.worker(index).id())));
     }
     runtime.loops_[0].submit(group.shutdown(caller)).take_value().take_value();
+}
+
+struct callback_retirement final {
+    ruvia::worker_ref worker_;
+    std::shared_ptr<std::atomic<bool>> retired_on_owner_;
+
+    ~callback_retirement() {
+        retired_on_owner_->store(worker_.is_current());
+    }
+};
+
+TEST(Ruvia, independent_group_factory_failure_retires_callbacks_already_built_on_another_member) {
+    external_loops runtime;
+    const auto retired_on_owner = std::make_shared<std::atomic<bool>>(false);
+    ruvia::http_server_group group(runtime.loops_, [retired_on_owner, first = runtime.loops_[0].worker().id()](const ruvia::worker_ref& worker) -> ruvia::http_server_callbacks {
+        if (worker.id() != first) {
+            throw std::runtime_error("second worker callback setup failed");
+        }
+        auto retirement = std::make_unique<callback_retirement>(worker, retired_on_owner);
+        return {.request_stream_ = [retirement = std::move(retirement)](ruvia::request_stream& stream) {
+            return answer(stream);
+        }};
+    });
+
+    const auto& caller_loop = runtime.loops_[1];
+    EXPECT_THROW(caller_loop.submit(group.start(caller_loop.worker())).take_value().take_value(), std::runtime_error);
+    EXPECT_TRUE(retired_on_owner->load());
 }
 
 TEST(Ruvia, independent_group_listener_append_atomic_replace_clear_and_trusted_proxies_clear) {

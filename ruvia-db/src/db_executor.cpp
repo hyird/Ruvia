@@ -65,7 +65,7 @@ task<std::conditional_t<exec_statement, db_exec_result, db_rows>> complete_write
     }
     if (commit != detail::db_statement_commit::none) {
         try {
-            co_await detail::invalidate_db_writes(*backend.cache_, writes, backend.io_metrics_);
+            co_await backend.cache_->invalidate_committed_writes(writes, backend.io_metrics_);
         } catch (...) {
             if (!failure) {
                 throw;
@@ -427,12 +427,6 @@ void detail::db_pipeline_batch::collect_write_tags(db_write_set& writes) const {
     }
 }
 
-task<void> detail::invalidate_db_writes(db_query_cache_state& cache, const db_write_set& writes, request_io_metrics* io_metrics) {
-    // The SQL may already be durable, and caller cancellation and the SQL
-    // deadline cannot undo it. The cache still honors its own shutdown signal.
-    return cache.invalidate_tables(writes.tables_, writes.wildcard_, io_metrics, {.timeout_ = std::chrono::seconds(5)}, {});
-}
-
 task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_pool_ref_type client, detail::db_query_cache_state* cache, request_io_metrics* io_metrics, operation_options options, stop_token request_stop, std::vector<detail::db_pipeline_command> commands) {
     scoped_request_io_timer timer(io_metrics, "db");
     if (commands.empty()) {
@@ -456,7 +450,7 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_
             batch.collect_write_tags(writes);
             commands.clear();  // Release SQL and bound values before waiting on the cache.
             if (!writes.empty()) {
-                co_await detail::invalidate_db_writes(*cache, writes, io_metrics);
+                co_await cache->invalidate_committed_writes(writes, io_metrics);
             }
         } catch (...) {
             if (!failure) {

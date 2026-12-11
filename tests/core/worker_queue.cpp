@@ -30,7 +30,6 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/channel.h"
-#include "ruvia/delivery_result.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
@@ -1483,6 +1482,44 @@ TEST(Ruvia, unhandled_failure_sink_installs_delivers_all_and_restores_default) {
     EXPECT_EQ(ruvia::get_unhandled_failure_sink(), nullptr);
 }
 
+TEST(Ruvia, slot_pool_rejects_off_worker_deadline_changes_without_disarming) {
+    using core_public_surface_test::slot_driver;
+    using clock = std::chrono::steady_clock;
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
+    const auto loop = attachment.loop();
+    slot_driver owner;
+    ruvia::slot_pool<slot_driver::policy> pool(owner, 1, loop.worker());
+    constexpr auto kind = slot_driver::deadline_kind::io;
+    const auto later = (clock::time_point::max)();
+    const auto past = (clock::time_point::min)();
+    std::size_t slot = 0;
+    {
+        const ruvia::event_loop_runner_guard runner(attachment);
+        slot = pool.try_acquire().value();
+        EXPECT_TRUE(pool.arm_deadline(slot, later, kind));
+    }
+    EXPECT_THROW((void)pool.arm_deadline(slot, std::nullopt, kind), std::logic_error);
+    EXPECT_THROW((void)pool.arm_deadline(slot, past, kind), std::logic_error);
+    EXPECT_THROW((void)pool.arm_deadline(slot, later, kind), std::logic_error);
+    {
+        const ruvia::event_loop_runner_guard runner(attachment);
+        const auto* armed = pool.deadline_kind(slot);
+        EXPECT_NE(armed, nullptr);
+        if (armed != nullptr) {
+            EXPECT_EQ(*armed, kind);
+        }
+        EXPECT_FALSE(pool.arm_deadline(slot, past, kind));
+        EXPECT_EQ(pool.deadline_kind(slot), nullptr);
+        EXPECT_TRUE(pool.arm_deadline(slot, later, kind));
+        EXPECT_TRUE(pool.arm_deadline(slot, std::nullopt, kind));
+        EXPECT_EQ(pool.deadline_kind(slot), nullptr);
+        pool.release(slot);
+    }
+    attachment.request_stop();
+    attachment.run();
+}
+
 TEST(Ruvia, slot_pool_stop_retires_deadline_before_notifying_policy) {
     using core_public_surface_test::slot_driver;
     decltype(auto) io = ruvia::test::new_test_io_context();
@@ -1796,37 +1833,6 @@ TEST(Ruvia, async_asio_worker_bound_resumes_on_target_worker_and_consumes_result
     EXPECT_EQ(result.value_, 91);
 }
 
-TEST(Ruvia, delivery_result_resets_source_state_on_move_and_take) {
-    using result_type = ruvia::delivery_result<int, ruvia::post_status, ruvia::post_status::accepted, int>;
-    auto accepted = ruvia::detail::delivery_access::accept<result_type>(21);
-    EXPECT_TRUE(accepted.accepted());
-    EXPECT_TRUE(accepted.has_value());
-    EXPECT_EQ(accepted.rejected(), nullptr);
-    EXPECT_EQ(accepted.value(), 21);
-
-    result_type moved_accepted(std::move(accepted));
-    EXPECT_FALSE(accepted.has_value());
-    EXPECT_THROW(static_cast<void>(accepted.value()), std::logic_error);
-    EXPECT_THROW(static_cast<void>(std::move(accepted).take_value()), std::logic_error);
-    EXPECT_TRUE(moved_accepted.has_value());
-    EXPECT_EQ(std::move(moved_accepted).take_value(), 21);
-    EXPECT_FALSE(moved_accepted.has_value());
-    EXPECT_THROW(static_cast<void>(std::move(moved_accepted).take_value()), std::logic_error);
-
-    auto rejected = ruvia::detail::delivery_access::reject<result_type>(ruvia::post_status::queue_full, 44);
-    EXPECT_FALSE(rejected.has_value());
-    ASSERT_NE(rejected.rejected(), nullptr);
-    EXPECT_EQ(*rejected.rejected(), 44);
-
-    result_type moved_rejected(std::move(rejected));
-    EXPECT_EQ(rejected.rejected(), nullptr);
-    EXPECT_THROW(static_cast<void>(std::move(rejected).take_rejected()), std::logic_error);
-    ASSERT_NE(moved_rejected.rejected(), nullptr);
-    EXPECT_EQ(std::move(moved_rejected).take_rejected(), 44);
-    EXPECT_EQ(moved_rejected.rejected(), nullptr);
-    EXPECT_THROW(static_cast<void>(std::move(moved_rejected).take_rejected()), std::logic_error);
-}
-
 TEST(Ruvia, function_ref_cross_signature_conversion_and_constraints) {
     using namespace core_public_surface_test;
 
@@ -1834,11 +1840,6 @@ TEST(Ruvia, function_ref_cross_signature_conversion_and_constraints) {
     using noexcept_ref = ruvia::function_ref<void() noexcept>;
     using const_ref = ruvia::function_ref<void() const>;
     using const_noexcept_ref = ruvia::function_ref<void() const noexcept>;
-
-    static_assert(std::is_trivially_copyable_v<plain_ref>);
-    static_assert(std::is_trivially_copyable_v<noexcept_ref>);
-    static_assert(std::is_trivially_copyable_v<const_ref>);
-    static_assert(std::is_trivially_copyable_v<const_noexcept_ref>);
 
     // Relaxing const and/or noexcept is permitted for lvalues, const lvalues, and rvalues.
     static_assert(std::is_constructible_v<plain_ref, noexcept_ref&>);

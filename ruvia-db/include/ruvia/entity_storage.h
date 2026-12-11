@@ -253,6 +253,28 @@ template <typename duration_type>
     return std::chrono::floor<duration_type>(total_micros);
 }
 
+struct positive_size_policy final {
+    static constexpr std::size_t default_value = 1;
+    static constexpr bool implicit_conversion = true;
+    static constexpr const char* invalid_value_message = "configured size must be greater than zero";
+
+    template <std::integral integer_type>
+    [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
+        return std::cmp_greater(value, 0) && std::in_range<std::size_t>(value);
+    }
+};
+
+struct query_row_count_policy final {
+    static constexpr std::uint64_t default_value = 0;
+    static constexpr bool implicit_conversion = true;
+    static constexpr const char* invalid_value_message = "query row count must be in 0..9223372036854775807";
+
+    template <std::integral integer_type>
+    [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
+        return std::cmp_greater_equal(+value, 0) && std::in_range<std::int64_t>(+value);
+    }
+};
+
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -274,19 +296,8 @@ concept text_scalar = std::is_same_v<t_type, std::remove_cv_t<t_type>> &&
         std::is_same_v<t_type, utc_microseconds> ||
         enum_model<t_type>);
 
-struct positive_size_policy final {
-    static constexpr std::size_t default_value = 1;
-    static constexpr bool implicit_conversion = true;
-    static constexpr const char* invalid_value_message = "configured size must be greater than zero";
-
-    template <std::integral integer_type>
-    [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        return std::cmp_greater(value, 0) && std::in_range<std::size_t>(value);
-    }
-};
-
 // Non-zero size for pool capacities, reply byte budgets, and nesting limits.
-class positive_size final : public checked_integer<positive_size, std::size_t, positive_size_policy> {
+class positive_size final : public checked_integer<positive_size, std::size_t, detail::positive_size_policy> {
 public:
     using checked_integer::checked_integer;
 };
@@ -294,20 +305,9 @@ public:
 static_assert(std::is_trivially_copyable_v<positive_size>);
 static_assert(sizeof(positive_size) == sizeof(std::size_t));
 
-struct query_row_count_policy final {
-    static constexpr std::uint64_t default_value = 0;
-    static constexpr bool implicit_conversion = true;
-    static constexpr const char* invalid_value_message = "query row count must be in 0..9223372036854775807";
-
-    template <std::integral integer_type>
-    [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        return std::cmp_greater_equal(+value, 0) && std::in_range<std::int64_t>(+value);
-    }
-};
-
 // Non-negative row count or offset in SQL and RediSearch 64-bit signed range.
 // Checked before narrowing so negative integers cannot wrap into huge counts.
-class query_row_count final : public checked_integer<query_row_count, std::uint64_t, query_row_count_policy> {
+class query_row_count final : public checked_integer<query_row_count, std::uint64_t, detail::query_row_count_policy> {
 public:
     using checked_integer::checked_integer;
 };

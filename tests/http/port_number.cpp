@@ -59,6 +59,11 @@ TEST(Ruvia, port_number_preserves_zero_maximum_and_scheme_default_authorities) {
     EXPECT_EQ(ruvia::format_http_origin_authority(zero), "example.test:0");
 }
 
+TEST(Ruvia, http_origin_rejects_unknown_scheme_even_with_explicit_port) {
+    constexpr auto invalid_scheme = static_cast<ruvia::http_scheme>(0xff);
+    EXPECT_THROW((void)ruvia::http_origin_view(invalid_scheme, {.host_ = "example.test", .port_ = 8443}), std::invalid_argument);
+}
+
 TEST(Ruvia, port_number_rejects_invalid_authority_defaults_before_origin_comparison) {
     const auto authority = ruvia::parse_http_authority("example.test");
     EXPECT_TRUE(authority.has_value());

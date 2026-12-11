@@ -278,6 +278,19 @@ TEST(Ruvia, client_tls_stream_rejects_invalid_hosts) {
     }
 }
 
+TEST(Ruvia, tls_trust_file_failure_preserves_the_exception_diagnostic_and_clears_openssl_errors) {
+    const ruvia::test::scoped_temp_directory directory("ruvia-tls-missing-trust-file");
+    const auto missing = ruvia::make_tls_file_name(directory.path() / "missing.pem");
+    try {
+        (void)ruvia::tls_trust_store::load_file(ruvia::tls_file_name_c_str(missing));
+        ADD_FAILURE() << "loading a missing trust file must fail";
+    } catch (const std::system_error& error) {
+        EXPECT_TRUE(error.code());
+    }
+    EXPECT_EQ(ERR_peek_error(), 0UL);
+    ERR_clear_error();
+}
+
 // RFC 9110 §4.3.4 and RFC 9525 §6.3: a DNS name is authenticated only by a
 // DNS-ID subjectAltName. A certificate naming the host only in its subject
 // Common Name, or through a wildcard that is not a whole left-most label,

@@ -214,6 +214,7 @@ public:
         bool retry_{};
         bool retry_425_{};
         bool rejected_{};
+        bool reset_requested_{};
         bool write_stopped_{};
         // Protocol submission precedes UDP completion and the producer's resumption.
         bool request_end_submitted_{};
@@ -437,12 +438,17 @@ public:
             schedule(item);
         }
     }
-    void cancel(stream& item, error_code code) noexcept {
-        item.error_ = code;
-        item.response_.request_informational_stop();
-        if (quic_ && item.id_.has_value()) {
-            quic_->reset_stream(*item.id_, http3_error_code::request_cancelled);
+    void reset_stream(stream& item, http3_error_code code = http3_error_code::request_cancelled) noexcept {
+        if (!quic_ || !item.id_ || item.response_.connection_generation_ != generation_ || item.rejected_ || (item.early_ && early_rejected_) || std::exchange(item.reset_requested_, true)) {
+            return;
         }
+        quic_->reset_stream(*item.id_, code);
+        writer_.notify();
+    }
+    void cancel(stream& item, error_code code, http3_error_code reset_code = http3_error_code::request_cancelled) noexcept {
+        item.error_ = code;
+        reset_stream(item, reset_code);
+        item.response_.request_informational_stop();
         if (auto* output = item.response_.output()) {
             output->stop();
         }
@@ -453,11 +459,8 @@ public:
     }
     void fail_stream(stream& item, std::exception_ptr failure, http3_error_code reset_code) noexcept {
         item.failure_ = std::move(failure);
+        reset_stream(item, reset_code);
         item.response_.request_informational_stop();
-        if (quic_ && item.id_) {
-            quic_->reset_stream(*item.id_, reset_code);
-            writer_.notify();
-        }
         changed_.notify();
         item.signal_.notify();
     }
@@ -678,13 +681,13 @@ public:
     // The server did not process the request (RFC 9114 §4.1.1, §5.2). The
     // codec cancels the stream itself and publishes nothing more for it.
     void consume_stream_event(stream& item, const http_stream_request_unprocessed_event&) {
+        item.rejected_ = true;
         auto& response = item.response_;
         if (response.head_ready_ || (!draining_ && response.output() != nullptr)) {
             fail_closed_stream(item, http3_error_code::request_rejected);
             return;
         }
         item.retry_ = true;
-        item.rejected_ = true;
         item.error_.reset();
         if (auto* output = response.output()) {
             output->stop();
@@ -1721,10 +1724,7 @@ void http3_client_connection::abandon(http_client_response_state& response, bool
     auto& self = *session_;
     for (auto* item : self.streams_) {
         if (&item->response_ == &response) {
-            self.cancel(*item, std::make_error_code(std::errc::operation_canceled));
-            if (malformed && item->id_.has_value() && self.quic_) {
-                self.quic_->reset_stream(*item->id_, http3_error_code::message_error);
-            }
+            self.cancel(*item, std::make_error_code(std::errc::operation_canceled), malformed ? http3_error_code::message_error : http3_error_code::request_cancelled);
             return;
         }
     }
@@ -1774,9 +1774,8 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
             }
             item_.timer_.cancel();
             owner_.release(item_.response_);
-            if (item_.id_.has_value() && !item_.done_ && owner_.quic_ && item_.response_.connection_generation_ == owner_.generation_) {
-                owner_.quic_->reset_stream(*item_.id_, http3_error_code::request_cancelled);
-                owner_.writer_.notify();
+            if (!item_.done_) {
+                owner_.reset_stream(item_);
             }
             if (auto* output = item_.response_.output()) {
                 output->wake_ = nullptr;
@@ -1916,8 +1915,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
                 }
                 self.check(item);
             } catch (...) {
-                self.quic_->reset_stream(*item.id_, http3_error_code::request_cancelled);
-                self.writer_.notify();
+                self.reset_stream(item);
                 throw;
             }
         }
@@ -1928,25 +1926,17 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
             if ((!may_send_early && !item.rejected_) || attempt != 0 || (item.id_.has_value() && request.output() != nullptr)) {
                 throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 early request replay exhausted");
             }
-            if (!self.early_rejected_ && !item.rejected_ && item.id_.has_value()) {
-                self.quic_->reset_stream(*item.id_, http3_error_code::request_cancelled);
-            }
-        } else {
-            if (attempt != 0 || (item.id_.has_value() && request.output() != nullptr)) {
-                throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 request was not processed by the server (GOAWAY)");
-            }
-            // The codec already cancelled an unprocessed stream.
-            if (item.id_.has_value() && self.quic_ && !item.rejected_) {
-                self.quic_->reset_stream(*item.id_, http3_error_code::request_cancelled);
-                self.writer_.notify();
-            }
+        } else if (attempt != 0 || (item.id_.has_value() && request.output() != nullptr)) {
+            throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 request was not processed by the server (GOAWAY)");
         }
+        self.reset_stream(item);
         item.id_.reset();
         self.changed_.notify();
         item.done_ = false;
         item.retry_ = false;
         item.retry_425_ = false;
         item.rejected_ = false;
+        item.reset_requested_ = false;
         item.write_stopped_ = false;
         item.request_end_submitted_ = false;
         item.request_end_flushed_ = false;

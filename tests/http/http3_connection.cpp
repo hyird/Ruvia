@@ -3658,6 +3658,71 @@ TEST(Ruvia, http3_websocket_extended_connect_commits_negotiated_200) {
     EXPECT_EQ(response.field(name), exact);
 }
 
+TEST(Ruvia, http3_websocket_bootstrap_requires_a_pending_open_stream) {
+    enum class termination : std::uint8_t { fin_with_head,
+        fin_after_head,
+        receive_reset,
+        send_stop,
+        send_stop_before_head,
+        rejected };
+    for (const auto cause : {termination::fin_with_head, termination::fin_after_head, termination::receive_reset, termination::send_stop, termination::send_stop_before_head, termination::rejected}) {
+        SCOPED_TRACE(static_cast<unsigned>(cause));
+        http3_peers peers({.enable_connect_protocol_ = true});
+        ASSERT_TRUE(peers.bind());
+        http3_event_log client;
+        ASSERT_TRUE(peers.to_client(client));
+        const ruvia::websocket_client_negotiation negotiation(ruvia::websocket_client_negotiation_config_view{});
+        ASSERT_EQ(peers.client_.submit_websocket_request_head(0, negotiation, "https", "example.test", "/ws"), ruvia::http_submit_status::accepted);
+        if (cause == termination::fin_with_head) {
+            ASSERT_EQ(peers.client_.finish_stream(0), ruvia::http_finish_status::accepted);
+        } else if (cause == termination::send_stop_before_head) {
+            ASSERT_EQ(peers.server_.shutdown_stream_write(0, ruvia::http3_error_code::no_error), ruvia::http3_transport_status::accepted);
+            ASSERT_TRUE(peers.server_.next_event().has_value());
+        }
+        std::optional<ruvia::http_stream_request_head_event> head;
+        ASSERT_TRUE(peers.to_server([&](ruvia::http3_event& event) {
+            if (auto* received = event.request_head()) {
+                head.emplace(std::move(*received));
+            }
+        }));
+        ASSERT_TRUE(head.has_value());
+        const auto request = head->build_request();
+        const auto validation = peers.server_.validate_websocket_handshake(0, request);
+        const bool open_before_transition = cause != termination::fin_with_head && cause != termination::send_stop_before_head;
+        ASSERT_EQ(validation.has_value(), open_before_transition);
+        switch (cause) {
+            case termination::fin_with_head:
+            case termination::send_stop_before_head:
+                break;
+            case termination::fin_after_head: {
+                ASSERT_EQ(peers.client_.finish_stream(0), ruvia::http_finish_status::accepted);
+                http3_event_log server;
+                ASSERT_TRUE(peers.to_server(server));
+                break;
+            }
+            case termination::receive_reset:
+                ASSERT_EQ(peers.server_.shutdown_stream_read(0, ruvia::http3_error_code::no_error), ruvia::http3_transport_status::accepted);
+                break;
+            case termination::send_stop:
+                ASSERT_EQ(peers.server_.shutdown_stream_write(0, ruvia::http3_error_code::no_error), ruvia::http3_transport_status::accepted);
+                break;
+            case termination::rejected: {
+                ruvia::http_response response;
+                response.status(ruvia::http_status::forbidden);
+                const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::connect, response);
+                ASSERT_TRUE(peers.server_.submit_response_head(0, response, plan).has_value());
+                break;
+            }
+        }
+        const auto revalidated = peers.server_.validate_websocket_handshake(0, request);
+        ASSERT_FALSE(revalidated.has_value());
+        EXPECT_EQ(revalidated.error(), ruvia::websocket_handshake_error::invalid_request);
+        const auto submitted = peers.server_.submit_websocket_handshake(0, request, validation);
+        ASSERT_FALSE(submitted.has_value());
+        EXPECT_EQ(submitted.error(), cause == termination::send_stop || cause == termination::send_stop_before_head ? ruvia::http_response_head_error::closed : ruvia::http_response_head_error::invalid_state);
+    }
+}
+
 TEST(Ruvia, http3_client_processes_600_to_999_statuses_as_server_errors) {
     for (const unsigned code : {600U, 999U}) {
         SCOPED_TRACE(code);
@@ -4013,6 +4078,16 @@ TEST(Ruvia, http3_websocket_client_request_round_trips_the_negotiation) {
         }
     }));
     EXPECT_TRUE(validated);
+
+    ASSERT_EQ(peers.client_.finish_stream(0), ruvia::http_finish_status::accepted);
+    http3_event_log server;
+    ASSERT_TRUE(peers.to_server(server));
+    EXPECT_TRUE(server.tunnel_ended(0));
+    ASSERT_EQ(peers.server_.submit_data(0, "reply", ruvia::http_stream_end::end_stream).status_, ruvia::http_data_submit_status::complete);
+    http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    EXPECT_EQ(client.data(0), "reply");
+    EXPECT_TRUE(client.tunnel_ended(0));
 }
 
 TEST(Ruvia, http3_response_submission_validates_method_plan_and_connect_state) {

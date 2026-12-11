@@ -240,8 +240,8 @@ struct blocking_offload_state final : one_shot_state<blocking_payload<t_type>>, 
         bool suspended_{false};
     };
 
-    blocking_offload_state(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, bool join_started) :
-        one_shot_state<blocking_payload<t_type>>(std::move(worker_value)),
+    blocking_offload_state(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, bool join_started, bool retain_io) :
+        one_shot_state<blocking_payload<t_type>>(std::move(worker_value), retain_io),
         deadline_(deadline),
         stop_token_(std::move(stop_token_value)),
         join_started_(join_started) {}
@@ -253,7 +253,7 @@ struct blocking_offload_state final : one_shot_state<blocking_payload<t_type>>, 
             if (!std::holds_alternative<one_shot_pending>(this->lifecycle_)) {
                 return false;
             }
-            if (!this->worker_.accepting()) {
+            if (!this->accepts_completion()) {
                 this->lifecycle_.template emplace<one_shot_worker_stopping>();
                 wake_waiter = this->complete_wait_terminal(wait_status::worker_stopping);
             } else {
@@ -645,8 +645,17 @@ concept blocking_callable = (!std::is_reference_v<fn_type>) && (!detail::is_refe
 
 namespace detail {
 
+enum class blocking_wait_mode : std::uint8_t {
+    detach,
+    join,
+    retained_io,
+};
+
+// Owner-worker only. Available only while the host retains I/O deadlines.
+[[nodiscard]] bool retained_io_available(const worker_ref& worker) noexcept;
+
 template <blocking_callable fn_type>
-[[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, bool join_started, blocking_pool* explicit_pool = nullptr) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+[[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, blocking_wait_mode mode, blocking_pool* explicit_pool = nullptr) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
     using result_type = std::invoke_result_t<fn_type&>;
     using payload = blocking_payload<result_type>;
     using outcome_type = blocking_result<result_type>;
@@ -669,16 +678,20 @@ template <blocking_callable fn_type>
     if (deadline.expired()) {
         co_return outcome_type::from_status(blocking_status::timed_out);
     }
-    if (!worker_value.accepting()) {
+    const bool retain_io = mode == blocking_wait_mode::retained_io;
+    if (retain_io) {
+        if (!deadline.deadline() || !retained_io_available(worker_value)) {
+            co_return outcome_type::from_status(blocking_status::worker_stopping);
+        }
+    } else if (!worker_value.accepting()) {
         co_return outcome_type::from_status(blocking_status::worker_stopping);
     }
 
-    // A worker that is already stopping refuses the registration. That is the
-    // shutdown race, not a failure of this call, so it becomes the status a
-    // shutdown always produces -- an offload must never turn into an exception
-    // the caller did not ask for.
-    auto state = std::make_shared<blocking_offload_state<result_type>>(std::move(worker_value), deadline, std::move(stop_token_value), join_started);
-    if (!state->worker().register_shutdown(state, &blocking_offload_state<result_type>::shutdown_registration_)) {
+    const bool join_started = mode == blocking_wait_mode::join;
+    auto state = std::make_shared<blocking_offload_state<result_type>>(std::move(worker_value), deadline, std::move(stop_token_value), join_started, retain_io);
+    // Retained waits instead stop with their I/O timer or caller token. A
+    // normal offload still loses a race with worker shutdown registration.
+    if (!retain_io && !state->worker().register_shutdown(state, &blocking_offload_state<result_type>::shutdown_registration_)) {
         co_return outcome_type::from_status(blocking_status::worker_stopping);
     }
     // The receiver keeps the state alive after transferring the other owner to
@@ -794,7 +807,7 @@ template <blocking_callable fn_type>
     if (detail::is_null_callable(fn)) {
         throw std::invalid_argument("blocking operation requires a callable");
     }
-    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), false);
+    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::detach);
 }
 
 template <blocking_callable fn_type>
@@ -802,7 +815,7 @@ template <blocking_callable fn_type>
     if (detail::is_null_callable(fn)) {
         throw std::invalid_argument("blocking operation requires a callable");
     }
-    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), false, &pool);
+    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::detach, &pool);
 }
 
 // Like run_blocking(), except options.timeout_, options.stop_token_, and
@@ -817,7 +830,7 @@ template <blocking_callable fn_type>
     if (detail::is_null_callable(fn)) {
         throw std::invalid_argument("blocking operation requires a callable");
     }
-    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), true);
+    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::join);
 }
 
 template <blocking_callable fn_type>
@@ -825,7 +838,7 @@ template <blocking_callable fn_type>
     if (detail::is_null_callable(fn)) {
         throw std::invalid_argument("blocking operation requires a callable");
     }
-    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), true, &pool);
+    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::join, &pool);
 }
 
 }  // namespace ruvia

@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <exception>
 #include <semaphore>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -11,6 +13,7 @@
 #include <asio/buffer.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/read_until.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
@@ -18,6 +21,7 @@
 #include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/model_binding.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
 // A peer that resets its connection while a buffered handler is still running
@@ -41,6 +45,7 @@ std::atomic<std::size_t> error_handler_calls{0};
 std::atomic<std::size_t> handlers_finished{0};
 std::atomic<bool> head_write_failed{false};
 std::atomic<bool> head_write_aborted{false};
+std::atomic<std::size_t> tunnel_failures{0};
 
 ruvia::task<void> wait_for_peer_close(ruvia::context& c) {
     while (!peer_closed.load()) {
@@ -57,6 +62,7 @@ class peer_reset_routes final {
     RUVIA_POST("/peer-reset/body", body);
     RUVIA_GET("/peer-reset/idle-stream", idle_stream);
     RUVIA_GET("/peer-reset/head-only", head_only);
+    RUVIA_CONNECT("throwing.test:443", throwing_tunnel);
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> inform(ruvia::context& c) {
@@ -69,13 +75,18 @@ class peer_reset_routes final {
         co_return c.text("informed");
     }
 
-    ruvia::task<ruvia::http_response> body(ruvia::context& c) {
-        co_await wait_for_peer_close(c);
-        // The client expected 100 Continue and sent no body: the lazy read
-        // writes the interim response first.
-        (void)co_await c.read_body_text();
+    ruvia::task<void> body(ruvia::context& c) {
+        if (!c.request().query("during-read")) {
+            // The lazy read sends 100 Continue only after the peer has reset.
+            co_await wait_for_peer_close(c);
+        }
+        const auto parsed = co_await c.read_json<ruvia::json_object>();
+        if (!parsed) {
+            co_await c.respond_error(parsed.error());
+            co_return;
+        }
         handlers_finished.fetch_add(1);
-        co_return c.text("read");
+        c.respond(c.text("read"));
     }
 
     // Pauses past idle_timeout, so the server closes the connection before the
@@ -104,11 +115,20 @@ class peer_reset_routes final {
         }
         handlers_finished.fetch_add(1);
     }
+
+    ruvia::task<void> throwing_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
+        (void)co_await tunnel.read();
+        throw std::runtime_error("tunnel handler failed");
+    }
 };
 
 ruvia::task<ruvia::http_response> count_error(ruvia::context& c, ruvia::http_error_view error) {
     error_handler_calls.fetch_add(1);
     co_return c.text("error", {.status_ = error.status()});
+}
+
+void count_connection_failure(const ruvia::connection_failure_record&) noexcept {
+    tunnel_failures.fetch_add(1);
 }
 
 // Sends `request`, then closes with a zero linger so the close is a reset.
@@ -141,7 +161,12 @@ TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connectio
 
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 1}).server({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}).set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}}).on_error(&count_error).on_start([] {
+    app.workers({.worker_count_ = 1})
+        .server({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms})
+        .set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}})
+        .on_error(&count_error)
+        .callbacks({.connection_failure_ = &count_connection_failure})
+        .on_start([] {
         started.release();
     });
     ruvia::test::app_run runner(app);
@@ -154,10 +179,24 @@ TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connectio
         EXPECT_EQ(app.stats().active_connections_, std::size_t{0});
 
         peer_closed.store(false);
-        send_and_reset(io, endpoint, "POST /peer-reset/body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n");
+        send_and_reset(io, endpoint, "POST /peer-reset/body HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n");
         peer_closed.store(true);
         wait_until_idle(app);
         EXPECT_EQ(app.stats().active_connections_, std::size_t{0});
+
+        for (const std::string_view framing : {"Content-Length: 4", "Transfer-Encoding: chunked"}) {
+            asio::ip::tcp::socket socket(io);
+            socket.connect(endpoint);
+            std::string request = "POST /peer-reset/body?during-read HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: 100-continue\r\n";
+            request.append(framing).append("\r\n\r\n");
+            asio::write(socket, asio::buffer(request));
+            std::string head;
+            asio::read_until(socket, asio::dynamic_buffer(head), "\r\n\r\n");
+            EXPECT_TRUE(head.starts_with("HTTP/1.1 100 "));
+            socket.set_option(asio::socket_base::linger(true, 0));
+            socket.close();
+            wait_until_idle(app);
+        }
 
         send_and_read_to_close(io, endpoint, "GET /peer-reset/idle-stream HTTP/1.1\r\nHost: localhost\r\n\r\n");
         wait_until_idle(app);
@@ -173,9 +212,23 @@ TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connectio
         EXPECT_EQ(app.stats().connection_failures_, std::size_t{0});
         // The failed write ended each handler; none ran to its end.
         EXPECT_EQ(handlers_finished.load(), std::size_t{0});
+
+        asio::ip::tcp::socket tunnel(io);
+        tunnel.connect(endpoint);
+        asio::write(tunnel, asio::buffer(std::string_view("CONNECT throwing.test:443 HTTP/1.1\r\nHost: throwing.test:443\r\n\r\n")));
+        std::string head;
+        asio::read_until(tunnel, asio::dynamic_buffer(head), "\r\n\r\n");
+        EXPECT_TRUE(head.starts_with("HTTP/1.1 200 "));
+        asio::write(tunnel, asio::buffer(std::string_view("x")));
+        asio::error_code end;
+        EXPECT_TRUE(ruvia::test::read_to_end(tunnel, end).empty());
+        wait_until_idle(app);
+        EXPECT_EQ(tunnel_failures.load(), std::size_t{1});
+        EXPECT_EQ(app.stats().connection_failures_, std::size_t{1});
     }
     app.request_stop();
     runner.join();
+    app.callbacks({});
     EXPECT_TRUE(runner.failure() == nullptr);
 }
 

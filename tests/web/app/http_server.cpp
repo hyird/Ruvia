@@ -288,6 +288,36 @@ TEST(Ruvia, independent_server_failed_addition_releases_every_prepared_listener)
     std::move(root).take_value();
 }
 
+struct callback_retirement final {
+    ruvia::worker_ref worker_;
+    const bool& session_exited_;
+    bool& retired_after_session_;
+
+    ~callback_retirement() {
+        retired_after_session_ = worker_.is_current() && session_exited_;
+    }
+};
+
+TEST(Ruvia, independent_server_shutdown_releases_unstarted_callbacks_on_its_loop) {
+    asio::io_context io;
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto run = [&attachment]() -> ruvia::task<void> {
+        const auto loop = attachment.loop();
+        bool callback_retired = false;
+        const bool no_pending_session = true;
+        auto retirement = std::make_unique<callback_retirement>(loop.worker(), no_pending_session, callback_retired);
+        ruvia::http_server server(loop, {.request_stream_ = [retirement = std::move(retirement)](ruvia::request_stream& stream) {
+            return answer(stream);
+        }});
+        co_await server.shutdown();
+        EXPECT_TRUE(callback_retired);
+        attachment.request_stop();
+    };
+    auto root = attachment.loop().submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}
+
 TEST(Ruvia, independent_server_loop_retirement_joins_pending_adopted_connection) {
     asio::io_context io;
     auto attachment = ruvia::event_loop_attachment(io);
@@ -297,11 +327,13 @@ TEST(Ruvia, independent_server_loop_retirement_joins_pending_adopted_connection)
     auto accepted = acceptor.accept();
     bool cancelled = false;
     bool token_stopped = false;
+    bool callback_retired = false;
     const auto run = [&]() -> ruvia::task<void> {
         const auto loop_for_worker = attachment.loop();
         const auto& worker = loop_for_worker.worker();
         ruvia::worker_signal entered(worker);
-        ruvia::http_server server(attachment.loop(), {.connection_ = [&](ruvia::server_connection& connection) -> ruvia::task<void> {
+        auto retirement = std::make_unique<callback_retirement>(worker, token_stopped, callback_retired);
+        ruvia::http_server server(attachment.loop(), {.connection_ = [retirement = std::move(retirement), &entered, &cancelled, &token_stopped](ruvia::server_connection& connection) -> ruvia::task<void> {
             entered.notify();
             try {
                 (void)co_await connection.read();
@@ -317,6 +349,7 @@ TEST(Ruvia, independent_server_loop_retirement_joins_pending_adopted_connection)
         attachment.request_stop();
         co_await server.shutdown();
         EXPECT_EQ(server.stats().active_connections_, 0);
+        EXPECT_TRUE(callback_retired);
     };
     auto root = attachment.loop().submit(run()).take_value();
     attachment.run();

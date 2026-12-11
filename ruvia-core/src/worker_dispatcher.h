@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -150,10 +151,16 @@ public:
         return count_ == 0;
     }
 
-    void push_back(std::coroutine_handle<> continuation) {
+    [[nodiscard]] bool try_push_back(std::coroutine_handle<> continuation) noexcept {
         if (count_ == ring_.size()) {
-            const std::size_t next_cap = ring_.size() * 2;
-            std::vector<std::coroutine_handle<>> next(next_cap);
+            std::vector<std::coroutine_handle<>> next;
+            try {
+                next.resize(ring_.size() * 2);
+            } catch (const std::bad_alloc&) {
+                return false;
+            } catch (const std::length_error&) {
+                return false;
+            }
             for (std::size_t i = 0; i < count_; ++i) {
                 next[i] = ring_[(head_ + i) % ring_.size()];
             }
@@ -162,6 +169,7 @@ public:
         }
         ring_[(head_ + count_) % ring_.size()] = continuation;
         ++count_;
+        return true;
     }
 
     [[nodiscard]] std::coroutine_handle<> pop_front() noexcept {
@@ -210,6 +218,7 @@ public:
     void defer_or_terminate(fn_type&& fn) noexcept;
     [[nodiscard]] bool enqueue_completion(worker_completion_node& node) noexcept;
     void enqueue_completion_or_terminate(worker_completion_node& node) noexcept;
+    // False only if detached or ring growth failed before publication.
     [[nodiscard]] bool enqueue_resume(std::coroutine_handle<> continuation) noexcept;
     void retain_task_worker() noexcept;
     void release_task_worker() noexcept;
@@ -226,6 +235,9 @@ public:
     [[nodiscard]] bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion, timer_kind kind);
     void keep_io_timers_until_finalize() noexcept {
         keep_io_timers_ = true;
+    }
+    [[nodiscard]] bool retained_io_available() const noexcept {
+        return keep_io_timers_ && !timers_stopping_.load(std::memory_order_acquire);
     }
     void stop_admission_timers() noexcept;
     enum class timer_cancel_delivery : std::uint8_t {
@@ -266,7 +278,7 @@ public:
     // handlers run on its context.
     void enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> failure_handler);
     [[nodiscard]] const worker_dispatcher* enter_worker() const;
-    static void leave_worker(const worker_dispatcher* previous) noexcept;
+    void leave_worker(const worker_dispatcher* previous) const noexcept;
     [[nodiscard]] bool accepting() const noexcept;
     [[nodiscard]] worker_id id() const noexcept;
     [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept;
@@ -334,7 +346,7 @@ private:
     [[nodiscard]] bool schedule_completion_wakeup_locked(bool& track_defer) noexcept;
     void post_completion_wakeup_unlocked(bool track_defer) noexcept;
     void drain_completions();
-    bool handle_completion_exception(const std::exception_ptr& failure) noexcept;
+    bool route_completion_failure(const std::exception_ptr& failure) noexcept;
     void arm_timer();
     void fire_timers();
     void fail_timers(std::string_view context_value, std::exception_ptr failure) noexcept;
@@ -384,6 +396,7 @@ private:
     waiter_list_type shutdown_notification_waiters_{};
     single_slot_storage completion_wakeup_slot_{};
     single_slot_storage drain_wakeup_slot_{};
+    single_slot_storage task_release_slot_{};
     // Runner-only tracking of early yields to work posted directly to Asio.
     bool draining_completions_{false};
     bool defer_posted_during_drain_{false};

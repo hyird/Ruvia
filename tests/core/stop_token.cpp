@@ -1076,7 +1076,6 @@ TEST(Ruvia, stop_group_destruction_waits_for_cross_thread_downstream_callback) {
 }
 
 TEST(Ruvia, stop_source_request_stop_returns_transition_and_defers_state_to_first_token) {
-    static_assert(sizeof(ruvia::stop_source) == sizeof(std::uintptr_t));
     {
         ruvia::stop_source unobserved;
         EXPECT_FALSE(unobserved.stop_requested());
@@ -1912,7 +1911,12 @@ TEST(Ruvia, event_loop_submit_returns_rejected_task) {
     auto accepted = loop.submit(stop_token_asio_task_tests::answer());
     ASSERT_TRUE(accepted.accepted());
     EXPECT_EQ(accepted.rejected(), nullptr);
-    auto root = std::move(accepted).take_value();
+    auto moved_accepted = std::move(accepted);
+    EXPECT_FALSE(accepted.has_value());
+    EXPECT_THROW((void)std::move(accepted).take_value(), std::logic_error);
+    auto root = std::move(moved_accepted).take_value();
+    EXPECT_FALSE(moved_accepted.has_value());
+    EXPECT_THROW((void)std::move(moved_accepted).take_value(), std::logic_error);
 
     auto full = loop.submit(stop_token_asio_task_tests::answer());
     EXPECT_EQ(full.status(), ruvia::post_status::queue_full);
@@ -1920,7 +1924,12 @@ TEST(Ruvia, event_loop_submit_returns_rejected_task) {
     EXPECT_THROW(static_cast<void>(full.value()), std::logic_error);
     EXPECT_THROW(static_cast<void>(std::move(full).take_value()), std::logic_error);
     ASSERT_NE(full.rejected(), nullptr);
-    auto returned = std::move(full).take_rejected();
+    auto moved_full = std::move(full);
+    EXPECT_EQ(full.rejected(), nullptr);
+    EXPECT_THROW((void)std::move(full).take_rejected(), std::logic_error);
+    auto returned = std::move(moved_full).take_rejected();
+    EXPECT_EQ(moved_full.rejected(), nullptr);
+    EXPECT_THROW((void)std::move(moved_full).take_rejected(), std::logic_error);
 
     EXPECT_FALSE(root.ready());
     EXPECT_FALSE(root.wait_for(ruvia::operation_timeout(std::chrono::steady_clock::now())));

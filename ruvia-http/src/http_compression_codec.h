@@ -162,6 +162,9 @@ public:
     [[nodiscard]] bool initialized() const noexcept {
         return stream_.state != nullptr;
     }
+    [[nodiscard]] z_stream& native() noexcept {
+        return stream_;
+    }
     [[nodiscard]] bool reset() noexcept;
     // Consume input and drain the requested flush (Z_NO_FLUSH, Z_SYNC_FLUSH
     // or Z_FINISH) using nonempty scratch. Never append past max_encoded_bytes.

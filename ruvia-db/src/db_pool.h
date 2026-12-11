@@ -145,8 +145,6 @@ struct db_pipeline_batch final {
     void collect_write_tags(db_write_set& writes) const;
 };
 
-[[nodiscard]] task<void> invalidate_db_writes(db_query_cache_state& cache, const db_write_set& writes, request_io_metrics* io_metrics);
-
 // The configured port as a NUL-terminated buffer, the form both asio's
 // resolver and libpq take it in.
 [[nodiscard]] std::array<char, 6> format_db_port(std::uint16_t port);

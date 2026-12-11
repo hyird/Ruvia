@@ -492,11 +492,7 @@ private:
     template <typename v_type>
     friend std::optional<v_type> detail::parse_json_tagged_variant(std::string_view&, std::size_t, detail::json_parse_budget&, bool*);
 
-    template <typename first_case, typename...>
-    struct first_case_helper final {
-        using type = typename first_case::type;
-    };
-    using first_case_type = typename first_case_helper<case_types...>::type;
+    using first_case_type = std::variant_alternative_t<0, std::variant<typename case_types::type...>>;
 
     [[nodiscard]] static tagged_variant make_empty() noexcept {
         return tagged_variant(empty_tag{}, std::in_place_index<0>, detail::model::model_access::empty<first_case_type>());

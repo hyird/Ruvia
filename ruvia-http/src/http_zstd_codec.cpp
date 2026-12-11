@@ -1,3 +1,7 @@
+#define ZSTD_STATIC_LINKING_ONLY
+#include "http_compression_codec.h"
+#undef ZSTD_STATIC_LINKING_ONLY
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -7,12 +11,7 @@
 #include <string_view>
 #include <variant>
 
-#include "http_compression_codec.h"
-
-#define ZSTD_STATIC_LINKING_ONLY
-#include <zstd.h>
 #include <zstd_errors.h>
-#undef ZSTD_STATIC_LINKING_ONLY
 
 #include "http_c_library_memory.h"
 #include "ruvia/http_content_codec.h"

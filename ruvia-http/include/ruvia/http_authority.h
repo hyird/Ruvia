@@ -117,9 +117,9 @@ class http_origin_view final {
 public:
     // `host` is a borrowed RFC 3986 uri-host; its storage must remain alive and
     // unchanged whenever this value is consumed. IP literals therefore include
-    // brackets (for example, "[::1]"). Factories reject an empty or malformed
-    // host before an origin can be observed. An absent port resolves to the
-    // scheme default.
+    // brackets (for example, "[::1]"). Construction rejects an empty or malformed
+    // host and any scheme other than HTTP or HTTPS. An absent port resolves to
+    // the scheme default.
     http_origin_view(http_scheme scheme, http_origin_options options);
 
     [[nodiscard]] static http_origin_view http(http_origin_options options) {

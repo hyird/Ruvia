@@ -189,7 +189,7 @@ int main() {
 
 | 级别 | 触发场景 | 返回形状 / 异常类型 |
 | :--- | :--- | :--- |
-| **第一级：预期内业务缺席、流结束与乐观锁冲突** | 查询首行无匹配（`find_first` / `find_by_id` / `first`）、`db_stream_result::read()` 到达 EOF、`redis_subscription::read()` 因宿主订阅正常关闭结束、Redis `nil` 回复（`get` / `hget` / `lpop` / `blpop` / `zscore` 等）、有返回值 `in_watched_transaction` 遇 `EXEC` 返回 `nil` 放弃；存在性探测、条件写入与无返回值乐观锁结果；Redis 命令的原始错误回复 | `std::optional<T>`（`std::nullopt`）；`bool`（`exists`、`redis_set_result::applied()`、无返回值 `in_watched_transaction` 提交或空队列 `UNWATCH` 返 `true`、冲突返 `false`）；`redis_value`（`kind_type::error_reply`，由原始 `command()`、`eval*()`、pipeline 的命令回复、transaction 的 `EXEC` 数组元素作为值返回；`exec_as<...>()` / `exec_each<T>()` 仅在结果槽选用 `redis_value` 时保留原始错误，类型化解码和 `MULTI`、排队或 `EXEC` 本身报错抛 `redis_error(command_failed)`） |
+| **第一级：预期内业务缺席、流结束与乐观锁冲突** | 查询首行无匹配（`find_first` / `find_by_id` / `get_first`）、`db_stream_result::read()` 到达 EOF、`redis_subscription::read()` 因宿主订阅正常关闭结束、Redis `nil` 回复（`get` / `hget` / `lpop` / `blpop` / `zscore` 等）、有返回值 `in_watched_transaction` 遇 `EXEC` 返回 `nil` 放弃；存在性探测、条件写入与无返回值乐观锁结果；Redis 命令的原始错误回复 | `std::optional<T>`（`std::nullopt`）；`bool`（`exists` / `get_exists`、`redis_set_result::applied()`、无返回值 `in_watched_transaction` 提交或空队列 `UNWATCH` 返 `true`、冲突返 `false`）；`redis_value`（`kind_type::error_reply`，由原始 `command()`、`eval*()`、pipeline 的命令回复、transaction 的 `EXEC` 数组元素作为值返回；`exec_as<...>()` / `exec_each<T>()` 仅在结果槽选用 `redis_value` 时保留原始错误，类型化解码和 `MULTI`、排队或 `EXEC` 本身报错抛 `redis_error(command_failed)`） |
 | **第二级：网络/对端故障、不可信输入与类型转换失败** | 连接建立/握手失败、I/O 断开、协议错误、服务端拒绝 SQL/Redis 命令、超时或取消；结果字段/回复标量格式非法、数值越界、非空目标遇 `NULL`、缺列或行数不符 | [`db_error`](#api-db-executor-h) 与 [`redis_error`](#api-redis-executor-h)（均继承 `std::system_error`，`code()` 可直接与 [`backend_error_code`](#api-entity-storage-h) 或 `std::errc::timed_out` / `std::errc::operation_canceled` 比较；`db_error` 另带 `driver()` / `kind()` / `sqlstate()` / `vendor_code()` 与 `is_retryable_db_error`）；[`conversion_error`](#api-entity-storage-h)（`db_field::as<T>()`、`decode_db_row*`、`redis_value::as<T>()`、`command<T>()` 及 Redis ORM 解码抛出；`db_field::try_as<T>()` 与 `redis_value::try_as<T>()` 将转换失败作为 `tl::expected<std::optional<T>, conversion_error>` 的错误值返回，但函数不是 `noexcept`，内存分配失败等异常仍可传播） |
 | **第三级：本地编程契约违例与分配失败** | 非法配置/枚举底层值、空或含 NUL 的 SQL/标识符/前缀、未知列名、参数类型/范围不符、Redis 池化入口传入有状态或非法阻塞命令；下标/列访问越界；SQL 标识符/参数槽位或 RESP 序列化超上限；`db_pipeline_result` 取错分支；跨出 `operation_scope`、未连接/已关闭客户端、移后/消费后句柄、事务内启用缓存或流、同连接并发冲突；内存不足；`redis_script` SHA1 摘要失败 | `std::invalid_argument`；`std::out_of_range`（`db_rows::at`、`db_row::operator[]` / `at`、`entity_value_storage::set` 越界）；`std::length_error`；`std::bad_variant_access`；`std::logic_error`；`std::bad_alloc`（含 hiredis `REDIS_ERR_OOM`）；`std::runtime_error`（`redis_script` OpenSSL SHA1 失败） |
 | **第四级：不可恢复生命周期违例** | 销毁已启动未完成的 `task<T>`；`db_transaction` 或 `db_stream_result` 在仍有未销毁冷任务（`cold_borrows_ != 0`）、在途异步操作（`operating_type`）或存活同步借用包装（`db_transaction::option_borrows_ != 0`，如 [`pg_transaction`](#api-db-pg-h)）时析构，或在 `option_borrows_ != 0` 时移动 `db_transaction`；`redis_subscription` 在仍有在途写命令或 `read()` 时析构，或跨非所属 Worker 线程调用 `abort()` / 析构 | 直接调用 `std::terminate()` |
@@ -223,7 +223,7 @@ int main() {
 - **严禁等外部远程 I/O 或同别名重入**：持有 `db_transaction` 独占槽位期间，严禁在事务内 `co_await` 外部远程网络 I/O（HTTP、Redis、外部 RPC）或重入同一数据库别名的外层池化 `db_executor`（同 Worker 池满时重入外层 `db_executor` 将造成确定性自死锁）。
 - **事务全路径禁缓存与流**：事务内调用任何带查询缓存的入口（`tx.query(q)`、`tx.query_and_count(q, count)`、`tx.pipeline().query(q)`、绑定事务的 `db_repository` 传入 `db_find_options::cache_`、绑定事务的 `db_query_builder` / `pg_query_builder` 调用 `.cache(...)`）或流式读取，一律显式抛 `std::logic_error`。
 - **先释放槽位再远程失效缓存**：普通池化写、池化 `db_pipeline::flush()`、`tx.commit()`、MariaDB 事务内发生隐式 DDL 提交后的失败/回滚/析构，以及 `tx.commit()` 因非 `command_failed` 异常导致提交结果未知（`commit_outcome_ambiguous`）时，一律**先释放或关闭数据库池槽位**，再以独立 `5s` 超时预算（忽略调用方取消令牌）远程递增缓存表代际。
-- **停机顺序**：先停止普通缓存操作，再收回数据库池连接并汇合已交付的隐式提交缓存失效。宿主正常停机时，托管 Redis 保持可用至借用它的 SQL 能力汇合。独立 `db_client` 的外部缓存存储由调用方保活至 `shutdown()` 完成。
+- **停机顺序**：先停止普通缓存操作，再收回数据库池连接；已提交或可能已提交的写入仍在独立预算内完成缓存失效，包括在途操作及事务退役时移交的失效。宿主正常停机时，托管 Redis 保持可用至借用它的 SQL 能力汇合。独立 `db_client` 的外部缓存存储由调用方保活至 `shutdown()` 完成。
 
 #### 2.3.7 集合与切片入参三分规则
 
@@ -1738,7 +1738,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 | `delete_using(std::string_view table, std::string_view alias = {}) & / &&`<br>`template <typename source_type> delete_using(const db_query_clauses<source_type>& query, std::string_view alias) & / &&` | `DELETE ... USING` 表或子查询来源 |
 | `db_statement compile(db_parameter_mode mode = db_parameter_mode::bound) const` | 固定编译为 `db_driver::postgresql` 语句 |
 
-**`template <typename entity_type> class pg_query_builder final`** —— 借用左值 [`db_query_builder<entity_type>`](#api-db-repository-h) 的零拷贝 PostgreSQL 适配器（保留实体别名重写与列校验，各链式方法按值返回 `pg_query_builder`；终结动作 `all` / `first` / `stream` / `exists` / `count` / `page` / `compile` / `query` 在取回的 `builder()` 上执行）：
+**`template <typename entity_type> class pg_query_builder final`** —— 借用左值 [`db_query_builder<entity_type>`](#api-db-repository-h) 的零拷贝 PostgreSQL 适配器（保留实体别名重写与列校验，各链式方法按值返回 `pg_query_builder`；`get_many()` / `get_first()` / `stream()` / `get_exists()` / `get_count()` / `get_many_and_count()` / `compile()` / `query()` 在取回的 `builder()` 上调用）：
 
 | 声明 | 说明 |
 | --- | --- |
@@ -1754,7 +1754,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 | `pg_query_builder with(std::string_view name, const db_query& \| const source_type& source, const pg_cte_options& options = {}) const`<br>`pg_query_builder with(std::string_view name, const db_values_builder& values, pg_materialization materialization = pg_materialization::default_) const` | 注册 CTE（接受 `db_query`、`pg_query`、ORM 读写 Builder 或 [`db_values_builder`](#api-db-repository-h)） |
 | `template <typename source> pg_query_builder combine(pg_set_operation operation, const db_query_builder<source>& source_value) const` | 执行集合运算（含 `intersect_all` / `except_all`） |
 
-**`template <typename entity_type> class pg_write_query_builder final`** —— 借用左值 [`db_write_query_builder<entity_type>`](#api-db-repository-h) 的零拷贝 PostgreSQL 写入适配器（终结动作 `execute` / `returning` / `returning_one` / `compile` / `query` 在取回的 `builder()` 上执行）：
+**`template <typename entity_type> class pg_write_query_builder final`** —— 借用左值 [`db_write_query_builder<entity_type>`](#api-db-repository-h) 的零拷贝 PostgreSQL 写入适配器（`returning()` 选择返回字段，`execute()` / `get_many()` / `get_first()` / `compile()` / `query()` 同样调用取回的 `builder()`）：
 
 | 声明 | 说明 |
 | --- | --- |

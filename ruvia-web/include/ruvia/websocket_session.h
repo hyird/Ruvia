@@ -32,9 +32,9 @@ struct websocket_session_options final {
     // Frame bytes the handshake already read past the HTTP head; copied
     // before the constructor returns.
     borrowed_text initial_bytes_{};
-    // Charged for the read buffer, fragment reassembly and inflate output, so
-    // a read that would exceed it throws std::bad_alloc; null leaves them
-    // uncharged.
+    // Charges frame buffering, fragment reassembly and inflate output. An
+    // exhausted frame buffer throws std::bad_alloc; reassembly or inflate
+    // exceeding the budget closes with 1009. Null leaves them uncharged.
     inbound_buffer_account* inbound_{nullptr};
 };
 

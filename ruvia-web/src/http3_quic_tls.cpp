@@ -15,6 +15,7 @@
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 
 #include "ruvia/client_tls.h"
@@ -25,7 +26,12 @@ namespace ruvia {
 namespace {
 
 void initialize_quic_tls_backend() {
-    static const bool initialized = ngtcp2_crypto_ossl_init() == 0;
+    static const bool initialized = [] {
+        const bool loaded = ngtcp2_crypto_ossl_init() == 0;
+        // Optional algorithm prefetches can fail even when initialization succeeds.
+        ERR_clear_error();
+        return loaded;
+    }();
     if (!initialized) {
         throw std::runtime_error("failed to initialize the QUIC TLS backend");
     }
@@ -37,22 +43,41 @@ void fill_random(std::uint8_t* destination, std::size_t size, const ngtcp2_rand_
     }
 }
 
+// ngtcp2 consumes the TLS result, including SSL_get_error() where applicable,
+// before returning a QUIC status. The native error frames belong to that call.
+template <auto callback, typename... argument_type>
+int call_quic_crypto(argument_type... arguments) noexcept {
+    const int status = callback(arguments...);
+    if (status != 0) {
+        ERR_clear_error();
+    }
+    return status;
+}
+
+template <auto callback, typename... argument_type>
+int call_quic_handshake(argument_type... arguments) noexcept {
+    // SSL_get_error() inside ngtcp2 requires a clean queue at entry.
+    ERR_clear_error();
+    return call_quic_crypto<callback>(arguments...);
+}
+
 void install_common_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept {
-    callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
-    callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
-    callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
-    callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
-    callbacks.update_key = ngtcp2_crypto_update_key_cb;
+    callbacks.recv_crypto_data = call_quic_handshake<ngtcp2_crypto_recv_crypto_data_cb>;
+    callbacks.encrypt = call_quic_crypto<ngtcp2_crypto_encrypt_cb>;
+    callbacks.decrypt = call_quic_crypto<ngtcp2_crypto_decrypt_cb>;
+    callbacks.hp_mask = call_quic_crypto<ngtcp2_crypto_hp_mask_cb>;
+    callbacks.update_key = call_quic_crypto<ngtcp2_crypto_update_key_cb>;
     callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-    callbacks.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
-    callbacks.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+    callbacks.get_path_challenge_data2 = call_quic_crypto<ngtcp2_crypto_get_path_challenge_data2_cb>;
+    callbacks.version_negotiation = call_quic_crypto<ngtcp2_crypto_version_negotiation_cb>;
     callbacks.rand = fill_random;
 }
 
 // RFC 9001 §4.2: QUIC requires TLS 1.3.
 void restrict_to_tls_1_3(SSL_CTX& context) {
     if (SSL_CTX_set_min_proto_version(&context, TLS1_3_VERSION) != 1 || SSL_CTX_set_max_proto_version(&context, TLS1_3_VERSION) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("failed to restrict the QUIC TLS context to TLS 1.3");
     }
 }
@@ -106,13 +131,13 @@ struct free_crypto final {
 
 void install_http3_quic_client_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept {
     install_common_crypto_callbacks(callbacks);
-    callbacks.client_initial = ngtcp2_crypto_client_initial_cb;
-    callbacks.recv_retry = ngtcp2_crypto_recv_retry_cb;
+    callbacks.client_initial = call_quic_handshake<ngtcp2_crypto_client_initial_cb>;
+    callbacks.recv_retry = call_quic_crypto<ngtcp2_crypto_recv_retry_cb>;
 }
 
 void install_http3_quic_server_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept {
     install_common_crypto_callbacks(callbacks);
-    callbacks.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
+    callbacks.recv_client_initial = call_quic_crypto<ngtcp2_crypto_recv_client_initial_cb>;
 }
 
 void configure_http3_client_tls_context(ssl_ctx_st& context, const client_tls_config_storage& config) {
@@ -127,6 +152,7 @@ void configure_http3_server_tls_context(ssl_ctx_st& context, http3_quic_early_da
     SSL_CTX_set_alpn_select_cb(&context, select_h3, nullptr);
     const bool allow_early_data = early_data == http3_quic_early_data::enabled;
     if (SSL_CTX_set_max_early_data(&context, allow_early_data ? UINT32_MAX : 0) != 1 || SSL_CTX_set_session_ticket_cb(&context, generate_ticket, decrypt_ticket, nullptr) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("failed to configure QUIC session tickets");
     }
     if (allow_early_data) {
@@ -146,7 +172,7 @@ struct http3_quic_tls_session::state final {
     state(const state&) = delete;
     state& operator=(const state&) = delete;
     ~state() {
-        if (tls_) {
+        if (tls_ && SSL_get_app_data(tls_.get()) != nullptr) {
             SSL_set_app_data(tls_.get(), nullptr);
         }
     }
@@ -158,7 +184,10 @@ struct http3_quic_tls_session::state final {
 
     // Completes a session whose SSL its role already configured.
     void attach_adapter() {
-        SSL_set_app_data(tls_.get(), &reference_);
+        if (SSL_set_app_data(tls_.get(), &reference_) != 1) {
+            ERR_clear_error();
+            throw std::runtime_error("failed to create the QUIC crypto context");
+        }
         ngtcp2_crypto_ossl_ctx* crypto = nullptr;
         if (ngtcp2_crypto_ossl_ctx_new(&crypto, tls_.get()) != 0) {
             throw std::runtime_error("failed to create the QUIC crypto context");
@@ -180,12 +209,14 @@ http3_quic_tls_session http3_quic_tls_session::client(ssl_ctx_st& context, std::
     auto value = std::make_unique<state>(false);
     value->tls_.reset(SSL_new(&context));
     if (!value->tls_) {
+        ERR_clear_error();
         throw std::runtime_error("failed to create the QUIC TLS session");
     }
     if (const auto error = prepare_client_tls_stream(*value->tls_, server_name, h3_alpn); error != client_tls_setup_error::none) {
         throw std::system_error(make_client_tls_setup_error_code(error), "failed to prepare the QUIC client TLS session");
     }
     if (ngtcp2_crypto_ossl_configure_client_session(value->tls_.get()) != 0) {
+        ERR_clear_error();
         throw std::runtime_error("failed to create the QUIC TLS session");
     }
     SSL_set_connect_state(value->tls_.get());
@@ -198,6 +229,7 @@ http3_quic_tls_session http3_quic_tls_session::server(ssl_ctx_st& context) {
     auto value = std::make_unique<state>(true);
     value->tls_.reset(SSL_new(&context));
     if (!value->tls_ || ngtcp2_crypto_ossl_configure_server_session(value->tls_.get()) != 0) {
+        ERR_clear_error();
         throw std::runtime_error("failed to create the QUIC TLS session");
     }
     SSL_set_accept_state(value->tls_.get());
@@ -261,6 +293,7 @@ void http3_quic_tls_session::bind_server_resumption(std::uint32_t version, const
     auto& tls = *state_->tls_;
     const auto index = resumption_context_index();
     if (index < 0 || !compute_sha256(byte_view(encoded.data(), encoded_size), state_->resumption_) || SSL_set_ex_data(&tls, index, &state_->resumption_) != 1 || SSL_set_quic_tls_early_data_enabled(&tls, allow_early_data ? 1 : 0) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("failed to bind QUIC TLS resumption settings");
     }
 }

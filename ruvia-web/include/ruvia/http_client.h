@@ -159,25 +159,25 @@ private:
 
 // The decoded model and its reservation for the collected JSON body travel
 // together. The charge is the input size, not a model-specific heap estimate.
-template <typename T>
+template <typename value_type>
 class http_client_response_json final {
 public:
-    http_client_response_json(http_client_response_json&& other) noexcept(std::is_nothrow_move_constructible_v<T>) :
+    http_client_response_json(http_client_response_json&& other) noexcept(std::is_nothrow_move_constructible_v<value_type>) :
         http_client_response_json(std::move(other.value_), std::move(other.lease_)) {}
-    [[nodiscard]] const T& value() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const value_type& value() const& noexcept RUVIA_LIFETIMEBOUND {
         return value_;
     }
-    const T& value() const&& = delete;
+    const value_type& value() const&& = delete;
 
 private:
     friend class http_client_response;
-    http_client_response_json(T&& value, detail::http_client_result_budget_lease&& lease) :
+    http_client_response_json(value_type&& value, detail::http_client_result_budget_lease&& lease) :
         value_(std::move(value)) {
         // If moving a user-defined model throws, its source must retain its reservation.
         lease_ = std::move(lease);
     }
     detail::http_client_result_budget_lease lease_;
-    T value_;
+    value_type value_;
 };
 
 // A borrow-only facade embedded in http_client_response. It cannot be detached,

@@ -273,7 +273,15 @@ public:
         // await_ready and locking below may already detach this waiter.
         bool armed = false;
         try {
-            armed = bounds_.arm_deadline<worker_single_wait_awaiter, &worker_single_wait_awaiter::on_end>(*this);
+            if constexpr (requires { { owner_value.retains_io() } -> std::same_as<bool>; }) {
+                if (owner_value.retains_io()) {
+                    armed = detail::wait_bounds_access::arm_io_deadline<worker_single_wait_awaiter, &worker_single_wait_awaiter::on_end>(bounds_, *this);
+                } else {
+                    armed = bounds_.arm_deadline<worker_single_wait_awaiter, &worker_single_wait_awaiter::on_end>(*this);
+                }
+            } else {
+                armed = bounds_.arm_deadline<worker_single_wait_awaiter, &worker_single_wait_awaiter::on_end>(*this);
+            }
         } catch (...) {
             auto lock = owner_value.lock_state();
             if (owner_value.wait_slot().detach(waiter)) {

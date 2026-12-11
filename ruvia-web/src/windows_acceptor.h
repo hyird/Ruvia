@@ -99,6 +99,8 @@ public:
         const connection_count* load_{nullptr};
         void* target_{nullptr};
         adopt_type adopt_{nullptr};
+        // Hosted workers may retire independently of their caller's loop.
+        std::optional<std::weak_ptr<void>> lifetime_{};
     };
 
     windows_acceptor(std::span<const http_server_listener_definition> listeners, std::size_t worker_count,
@@ -170,6 +172,16 @@ public:
 #endif
 
 private:
+    enum class admission_state : std::uint8_t {
+        waiting,
+        accepting,
+        stopped,
+    };
+
+    [[nodiscard]] bool admitting() const noexcept {
+        return admission_.load(std::memory_order_acquire) == admission_state::accepting;
+    }
+
     struct tcp_listener;
     struct worker_slot;
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -213,9 +225,9 @@ private:
     http3_worker_directory* directory_;
     std::vector<std::unique_ptr<udp_listener>> udp_listeners_;
 #endif
+    std::atomic<admission_state> admission_{admission_state::waiting};
     // Owner thread.
     std::size_t next_worker_{0};
-    bool admitting_{false};
     bool stopping_{false};
     std::atomic<std::size_t> refused_{0};
     std::atomic<std::size_t> accept_failures_{0};

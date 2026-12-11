@@ -806,8 +806,10 @@ event_loop_stop_registration event_loop::register_stop_callback(move_only_functi
         throw std::runtime_error("cannot register a stop callback on a stopping event loop");
     }
     auto listener_value = std::make_shared<detail::event_loop_stop_listener>(state_->worker_, state_->executor_, std::move(callback_value), state_);
-    listener_value->install_shutdown_registration();
+    // Once linked, the worker may start this callback immediately. Complete
+    // the fallible bookkeeping before publishing it to the shutdown registry.
     state_->track_stop_listener(listener_value);
+    listener_value->install_shutdown_registration();
     return event_loop_stop_registration(std::move(listener_value));
 }
 
@@ -865,7 +867,7 @@ event_loop_runner_guard::event_loop_runner_guard(std::shared_ptr<detail::event_l
 }
 
 event_loop_runner_guard::~event_loop_runner_guard() {
-    detail::worker_dispatcher::leave_worker(previous_);
+    state_->dispatcher_.leave_worker(previous_);
 }
 
 }  // namespace ruvia

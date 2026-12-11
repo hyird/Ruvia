@@ -406,7 +406,7 @@ int main() {
 - 双引号值只识别 `\n`、`\r`、`\t`、`\"`、`\\`；其他字符前的反斜杠与该字符一起保留（`"\q"` 得 `\q`，同 POSIX sh）。
 - 引号闭合后只允许空白或 `#` 注释；不支持多行值与变量展开。
 - 同一文件重复赋值同一名称视为重复变量名错误；`existing_variables_` 只裁决与先前加载的冲突。
-- 值须为合法 UTF-8；编码错误在提交前拒绝整个文件。
+- 值须为合法 UTF-8 且不得包含 `'\0'`；值不合法时拒绝整个文件，不改变已有变量。
 
 **类型化读取**：`get<T>(name)` 区分缺失与格式错误——缺失返回 `std::nullopt`，存在但无法解析为 `T` 抛 `std::invalid_argument`（`invalid value for environment variable '<name>'`）。因此 `value_or()` 适合可选部署项，却不会掩盖拼错的端口、上限或布尔值。支持类型：`std::string_view`（原样）、`bool`（`1`/`0`，ASCII 大小写无关的 `true`/`yes`/`on`、`false`/`no`/`off`）、整型（`parse_integer`，见 [`"ruvia/decimal_text.h"`](ruvia-http.md#api-decimal-text-h)）、浮点（[`parse_finite_float<T>`](ruvia-http.md#api-decimal-text-h)，完整消费且拒绝 `NaN`/`Inf` 等非有限值）；其他类型 `static_assert` 失败。
 
@@ -447,7 +447,7 @@ const auto port = variables.get<std::uint16_t>("PORT").value_or(8080);
 | `env& load_dotenv(const std::filesystem::path& path, dotenv_options options = {}) & RUVIA_LIFETIMEBOUND` | 读取指定文件（`&& = delete`） |
 | `std::optional<std::string_view> get(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND` | 原始值视图，`O(1)` 透明查找，`const&& = delete` |
 | `template <typename t_type> std::optional<std::remove_cvref_t<t_type>> get(std::string_view name) const&` | 类型化读取（`string_view` 重载 `noexcept RUVIA_LIFETIMEBOUND`），`const&& = delete` |
-| `bool loaded() const noexcept` | 是否有 `.env` 文件成功加载过（缺失文件被 `ignore` 时不算） |
+| `bool loaded() const noexcept` | 是否成功加载过进程环境或 `.env` 文件，或者调用过 `set()`；忽略缺失文件不改变此状态 |
 | `std::size_t size() const noexcept` | 已加载变量数 |
 | `bool empty() const noexcept` | `size() == 0` |
 
@@ -2492,7 +2492,7 @@ if (const auto decision = limiter.decide(c.connection().client().address()); !de
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `rule_` | `rate_limit_rule` | `{}` | 默认规则 |
-| `capacity_per_worker_` | `std::size_t` | `default_rate_limit_capacity_per_worker` | 每 worker 键槽数 |
+| `capacity_per_worker_` | `std::size_t` | `default_rate_limit_capacity_per_worker` | 每 worker 键槽数，须为 2 的幂 |
 
 `rate_limit_decision`：
 
@@ -2520,8 +2520,8 @@ if (const auto decision = limiter.decide(c.connection().client().address()); !de
 
 | 声明 | 说明 |
 | --- | --- |
-| `explicit sliding_window_rate_limiter(const rate_limit_config& config)` | 带默认规则与容量；`capacity_per_worker_ == 0`、`rule_.max_requests_ == 0`、`rule_.window_ <= 0ms` 或非法 `overflow_policy_` 抛 `std::invalid_argument` |
-| `explicit sliding_window_rate_limiter(std::size_t capacity_per_worker = default_rate_limit_capacity_per_worker)` | 无默认规则，只用带 `rule` 的 `decide`；`capacity_per_worker == 0` 抛 `std::invalid_argument` |
+| `explicit sliding_window_rate_limiter(const rate_limit_config& config)` | 带默认规则与容量；容量不是 2 的幂、`rule_.max_requests_ == 0`、`rule_.window_ <= 0ms` 或非法 `overflow_policy_` 抛 `std::invalid_argument` |
+| `explicit sliding_window_rate_limiter(std::size_t capacity_per_worker = default_rate_limit_capacity_per_worker)` | 无默认规则，只用带 `rule` 的 `decide`；容量不是 2 的幂抛 `std::invalid_argument` |
 | `sliding_window_rate_limiter(const sliding_window_rate_limiter&) = delete` | 不可复制：计数表只有一个所有者，副本会分裂计数 |
 | `sliding_window_rate_limiter& operator=(const sliding_window_rate_limiter&) = delete` | 不可复制赋值 |
 | `sliding_window_rate_limiter(sliding_window_rate_limiter&&) noexcept` | 移动构造：转移计数表；源进入移后空态（`has_default_rule() == false`、`capacity() == 0`，调用任何 `decide(...)` 确定性抛 `std::logic_error`） |
@@ -3322,7 +3322,7 @@ ruvia::task<void> echo(asio::ip::tcp::socket& socket, std::string_view pending, 
 | `subprotocol_` | `std::string` | `{}` | 握手选中的子协议，未选中为空 |
 | `lifecycle_` | `websocket_lifecycle_options` | `{}` | 与路由相同的校验与规范化（未设 Pong 时限取 Ping 间隔）；非法值抛 `std::invalid_argument` |
 | `initial_bytes_` | `borrowed_text` | `{}` | 握手读过 HTTP 头部的帧字节；构造返回前复制 |
-| `inbound_` | `inbound_buffer_account*` | `nullptr` | 读缓冲、分片重组与解压输出计入该账户，超限的读取抛 `std::bad_alloc`；空指针不计费 |
+| `inbound_` | `inbound_buffer_account*` | `nullptr` | 帧读缓冲、分片重组与解压输出计入该账户；帧读缓冲超限抛 `std::bad_alloc`，分片重组或解压超限发送 Close `1009`；空指针不计费 |
 
 #### 9.6.4 `class websocket_session final`
 
@@ -4495,9 +4495,12 @@ RFC 8259 单遍词法扫描、SSE2/NEON 字符串快速跳读、Copy-on-Unescape
 struct signup final : ruvia::model_base<signup,
     ruvia::required_field<"email", ruvia::string, ruvia::field_wire_name<"emailAddress">, ruvia::email_rule<"bad email">>,
     ruvia::optional_field<"tags", ruvia::array<ruvia::string>, ruvia::each_rule<ruvia::min_bytes_rule<2, "too short">>>> {};
-// 等价宏：RUVIA_MODEL(signup, RUVIA_REQUIRED_FIELD_NAME("emailAddress", email, ruvia::string, RUVIA_EMAIL("bad email")), ...);
+// 等价宏：RUVIA_MODEL(signup,
+//     RUVIA_REQUIRED_FIELD_NAME("emailAddress", email, ruvia::string, RUVIA_EMAIL("bad email")),
+//     RUVIA_OPTIONAL_FIELD(tags, ruvia::array<ruvia::string>, RUVIA_EACH(RUVIA_MIN_BYTES(2, "too short"))));
 ```
 
+- **线面字段名**：`RUVIA_REQUIRED_FIELD_NAME(wire_name, field, type, ...)` 与 `RUVIA_OPTIONAL_FIELD_NAME(wire_name, field, type, ...)` 分别声明必填、可选字段，并显式指定线面名（`field_wire_name`）。
 - **模型宿主、描述符与取值/抛错契约**：`model_base<Derived, Items...>`（`RUVIA_MODEL(...);`，调用点末尾加 `;`）、`field_descriptor`（`required_field` / `optional_field`）、`field_value_view<T>`、`model_field_slot`、`model_issue_sink`、`visit_model_fields(model, visitor)`。`model_base` 提供 `.clone()`、事务性移动（自包含移动抛 `std::invalid_argument`）、`operator==`、`is_present<"f">()`、`is_null<"f">()`、`has_value<"f">()`、`optional<"f">() const&`（对 `required && !nullable` 返回 `field_value_view<T>`，其余返回 `const std::optional<T>&`）、`set<"f">(v)`、`set_null<"f">()` / `set<"f">(nullptr)`（编译期要求 `RUVIA_NULLABLE`；对非可空 `json_value` 字段运行期 `set` 一个 `is_null()` 的 `json_value` 同步抛 `std::invalid_argument`）、`ensure<"f">()`（编译期禁止用于 `json_value` 字段）、`reset<"f">()`（编译期仅限 `!required` 可选字段）、`get<"f">() const&` 与 `take<"f">() &&`。
   - **`RUVIA_DEFAULT` vs `RUVIA_INITIAL` 与 `get<"f">()` / `take<"f">()` 契约**：当字段满足 `(required || has_default) && !nullable` 时，`get<"f">() const&` 返回 `const T&`、`take<"f">() &&` 返回 `T`——**但 `RUVIA_DEFAULT` 仅在解析缺失线面字段时回填，默认构造时不填充**！因此对**默认构造但尚未赋值的 `RUVIA_REQUIRED_FIELD`（无 `RUVIA_INITIAL`）、默认构造的带 `RUVIA_DEFAULT` 的 `RUVIA_OPTIONAL_FIELD`、或 `std::move(m).take<"f">()` 移走之后的字段**调用 `get<"f">()` 或 `take<"f">()`，**一律同步抛 `std::logic_error("model field has no value")`**（序列化未赋值的必填非空字段同样抛 `std::logic_error`）。反之，`RUVIA_REQUIRED_FIELD` + `RUVIA_INITIAL` 在默认构造时即填入初值且 `get<"f">()` 返回 `const T&`；`RUVIA_OPTIONAL_FIELD` + `RUVIA_INITIAL` 在默认构造时填入初值（`has_value() == true`），但因解析缺失线面字段时不触发 `RUVIA_INITIAL`，其 `get<"f">()` 返回 `const std::optional<T>&`。
 - **命名枚举、字段与模型级选项及编译期互斥约束**：`enum class naming_convention : std::uint8_t { identity, camel_case }`；`field_default`（`RUVIA_DEFAULT`）、`field_initial`（`RUVIA_INITIAL`）、`field_nullable`（`RUVIA_NULLABLE`）、`field_omit_empty`（`RUVIA_OMIT_EMPTY`）、`field_emit_null`（`RUVIA_EMIT_NULL`）、`field_stringify_int64`（`RUVIA_STRINGIFY_INT64`）、`field_decimal_number`（`RUVIA_DECIMAL_NUMBER`）、`field_bytes_encoding`（`RUVIA_BYTES_BASE64` / `_BASE64URL` / `_HEX`）、`field_aliases`（`RUVIA_ALIAS`）、`field_wire_name`、`model_naming_option`（`RUVIA_MODEL_NAMING`）、`model_validate_option`（`RUVIA_MODEL_VALIDATE`，回调接收 `(const Model&, validator&)` 或 `(const Model&, model_issue_sink&)`）。**编译期 `static_assert` 约束**：`RUVIA_DEFAULT` 禁止用于 `RUVIA_REQUIRED_FIELD` 且禁止与 `RUVIA_INITIAL` 同设；`RUVIA_EMIT_NULL` 禁止与 `RUVIA_OMIT_EMPTY` 同设；同一字段上任一选项宏最多出现一次；同一模型最多一个 `RUVIA_MODEL_NAMING`（允许多个 `RUVIA_MODEL_VALIDATE`）；`RUVIA_STRINGIFY_INT64` 仅限 `int64_t`/`uint64_t`；`RUVIA_DECIMAL_NUMBER` 仅限 `decimal`；`RUVIA_BYTES_*` 仅限 `bytes` 或 `array<bytes>`；`json_value`/`json_object` 字段禁止附加字段级校验规则；全部有效线面字段名与 `RUVIA_ALIAS` 别名须非空、良构 UTF-8 且全模型互不重复。
@@ -4554,6 +4557,7 @@ struct signup final : ruvia::model_base<signup,
 - **绑定来源**：在控制器、路由组或显式 `router` 的路由上声明下表中的模型校验器。校验成功后，处理器在 `context&`（或 `upgraded_context&`）后以 `const T&` 借用模型，引用在本次处理器调用期间有效。
 - **编译期匹配**：有多个模型时，参数顺序按控制器、外层组、内层组、路由排列，同层按修饰器的书写顺序排列（`route_group<GroupModels...>` 与 `RUVIA_GROUP_BEGIN` 具有完全一致的编译期签名校验）。仅需校验时，处理器可只接收 `context&`。
 - **请求体解码与一致约束**：JSON 与表单绑定复用 `parse_json` / `parse_form` 与请求流增量正文读取；手动调用 `c.read_json<T>()` / `read_form<T>()` / `read_json_if<T>()` / `read_form_if<T>()` 返回 `tl::expected<..., request_bind_error>`。`form` / `query` / `param` / `header` / `cookie` 绑定全面支持 `unknown_field_policy::reject`、`model_parse_options` 配额以及 `ruvia::string` 的合法 UTF-8 与无内嵌 `'\0'` 校验。
+- **传输失败不是绑定错误**：请求断连、流重置和读取取消继续抛异常，不作为 `request_bind_error` 或 400 交给错误处理器。
 - **媒体类型与字符集防线**：`is_json_media_type` 同时接受 `application/json` 与结构化后缀 `application/*+json`（RFC 6838 §4.2.8，如 `application/problem+json`、`application/vnd.api+json`）；`is_form_urlencoded_media_type` 接受 `application/x-www-form-urlencoded`。两者均要求合法 `Content-Type` 语法，且显式提供 `charset` 参数时仅允许 `utf-8`（大小写不敏感），不匹配时报告 `415`（`request_bind_error_code::unsupported_media_type`）。
 - **强类型校验状态码**：NTTP `validation_error_status` 仅接受 4xx/5xx `http_status_code`（编译期 `consteval` 拦截非错误状态码），默认 `http_status::bad_request`（如可定制为 `http_status::unprocessable_content`），绑定中间件在解析/结构/字段/规则失败时构造携带 `validation_issues` 的 [`request_bind_error`](#api-http-error-h) 并经 `co_await c.respond_error(...)` 交付错误处理器与响应。
 

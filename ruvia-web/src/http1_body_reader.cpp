@@ -48,7 +48,12 @@ constexpr std::size_t chunked_encoded_buffer_bytes = max_http_header_bytes;
     throw make_http_protocol_error(http_request_body_failure::too_large);
 }
 
-[[noreturn]] void throw_incomplete_request_body() {
+[[noreturn]] void throw_request_body_read_failure(const std::error_code& error) {
+    // A clean read EOF leaves the peer's receive half available for an HTTP
+    // error; reset, cancellation and other transport errors end dispatch.
+    if (error && error != asio::error::eof) {
+        throw inbound_transport_error(error, "HTTP/1 request body read");
+    }
     throw make_http_protocol_error(http_request_body_failure::incomplete);
 }
 
@@ -391,7 +396,7 @@ task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_b
                 if (ec || bytes_read == 0) {
                     // The unread window never received bytes; it must not survive as body.
                     body.resize(filled);
-                    throw_incomplete_request_body();
+                    throw_request_body_read_failure(ec);
                 }
             }
             mark_finished();
@@ -529,7 +534,7 @@ task<void> stream_body_reader::read_more() {
         throw_if_read_interrupted();
     }
     if (ec || bytes_read == 0) {
-        throw_incomplete_request_body();
+        throw_request_body_read_failure(ec);
     }
 }
 
