@@ -1960,6 +1960,26 @@ TEST(Ruvia, db_query_result_cache_owns_explicit_tags_for_rows_and_count) {
     });
 }
 
+TEST(Ruvia, db_query_result_cache_refuses_ambiguous_sql_even_with_explicit_tags) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"uncached"}}});
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    auto store = std::make_shared<query_cache_test::memory_query_cache_store>();
+    db_client client(attachment.loop(), peer.config(), store, db_cache_config{});
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        db_query query;
+        query.select(db_expr::raw_sql("U&'uncacheable'")).from("records");
+        constexpr std::array explicit_tags{std::string_view{"records"}};
+        query.cache({.id_ = "ambiguous", .duration_ = query_cache_test::cache_lifetime, .tags_ = explicit_tags});
+
+        const auto rows = co_await connected.executor().query(query);
+        EXPECT_EQ(rows.size(), std::size_t{1});
+        EXPECT_EQ(store->set_count_, std::size_t{0});
+    });
+}
+
 TEST(Ruvia, db_query_result_cache_tracks_cte_sources_and_all_truncate_targets) {
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;

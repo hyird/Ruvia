@@ -1851,14 +1851,16 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
     std::erase_if(entry_tags, [](const std::string& tag) {
         return tag.empty();
     });
-    const bool has_explicit_tags = !entry_tags.empty();
     for (auto& tag : entry_tags) {
         std::ranges::transform(tag, tag.begin(), ascii_lower);
     }
     entry_tags.emplace_back(global_generation_tag);
     bool read_tags_ambiguous = false;
     extract_sql_read_tags_checked(database.sql(), entry_tags, &read_tags_ambiguous);
-    if (read_tags_ambiguous && !has_explicit_tags) {
+    // Explicit tags are additional invalidation dependencies, not a
+    // replacement for the tables inferred from SQL. If the scanner cannot
+    // establish the complete read set, caching would permit a stale result.
+    if (read_tags_ambiguous) {
         co_return co_await std::move(database)(options);
     }
     std::vector<std::string> gen_keys;
