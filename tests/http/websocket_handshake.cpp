@@ -626,6 +626,31 @@ TEST(Ruvia, http1_websocket_upgrade_does_not_take_a_protocol_version_suffix) {
     EXPECT_EQ(result.error(), ruvia::websocket_client_handshake_error::upgrade);
 }
 
+TEST(Ruvia, ws_rfc7692_single_element_decodes_quoted_digits_and_distinguishes_valueless_offers) {
+    const auto params = ruvia::parse_permessage_deflate_params(" \tPerMessage-Deflate ; server_max_window_bits = \"1\\5\" ; client_max_window_bits \t");
+    ASSERT_TRUE(params);
+    EXPECT_EQ(params->server_max_window_bits_, 15);
+    EXPECT_TRUE(params->client_max_window_bits_present_);
+    EXPECT_FALSE(params->client_max_window_bits_);
+    for (const auto element : {"permessage-deflate; server_max_window_bits=\"\\08\"", "permessage-deflate; client_max_window_bits=16", "permessage-deflate; client_max_window_bits; CLIENT_MAX_WINDOW_BITS=9", "permessage-deflate; server_no_context_takeover=1", "permessage-deflate, x-test"}) {
+        SCOPED_TRACE(element);
+        EXPECT_FALSE(ruvia::parse_permessage_deflate_params(element));
+    }
+}
+
+TEST(Ruvia, ws_deflate_offer_rejection_does_not_skip_remaining_extension_syntax) {
+    std::string wire(valid_handshake());
+    wire.resize(wire.size() - 2);
+    wire.append("Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=\"008\"; server_no_context_takeover, permessage-deflate; server_max_window_bits=\"\\8\"\r\n\r\n");
+    ASSERT_TRUE(accepts_request(wire));
+    const auto request = parse_request(wire);
+    const auto plan = ruvia::prepare_http1_websocket_handshake(request, {.deflate_ = {.context_takeover_ = true}});
+    EXPECT_EQ(plan.compression(), (ruvia::websocket_compression{.enabled_ = true, .server_no_context_takeover_ = false, .client_no_context_takeover_ = false, .server_max_window_bits_ = 8}));
+
+    wire.insert(wire.size() - 4, ", x-test; bad=\"abc def\"");
+    EXPECT_TRUE(rejects_request(wire));
+}
+
 TEST(Ruvia, ws_rfc7692_server_preserves_offer_order_across_extension_fields) {
     // Both offers are valid, but their takeover and window preferences differ.
     // Ruvia selects the first acceptable offer without merging the alternatives.

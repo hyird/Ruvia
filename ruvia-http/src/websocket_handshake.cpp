@@ -8,17 +8,17 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include "http_connection_fields.h"
 #include "http_field_kind.h"
-#include "http_field_text.h"
 #include "http_field_validation.h"
 #include "http_message_access.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/http1_server_request.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_protocol.h"
@@ -31,163 +31,133 @@
 namespace ruvia::detail {
 namespace {
 
-// Decode RFC 7692 window parameters (8 through 15), including quoted tokens.
-// The negotiated send and receive bounds are independent of takeover policy.
-[[nodiscard]] inline std::optional<int> websocket_deflate_window_bits(std::string_view value) noexcept {
-    value = http_trim_ows(value);
-    int parsed_value = 0;
-    std::size_t digits = 0;
-    bool leading_zero = false;
-    // RFC 7692 section 7.1.2 defines both max-window-bits parameters as
-    // decimal integers without leading zeroes. Apply that grammar after
-    // quoted-pair decoding as well as to tokens.
-    const auto append_digit = [&](unsigned char ch) noexcept {
-        if (ch < '0' || ch > '9' || ++digits > 2) {
-            return false;
-        }
-        if (digits == 1) {
-            leading_zero = ch == '0';
-        } else if (leading_zero) {
-            return false;
-        }
-        parsed_value = parsed_value * 10 + (ch - '0');
-        return true;
-    };
-    if (!value.empty() && value.front() == '"') {
-        http_quoted_string_cursor quoted(value);
+void skip_extension_ows(std::string_view& input) noexcept {
+    while (!input.empty() && is_http_ows_char(input.front())) {
+        input.remove_prefix(1);
+    }
+}
+
+[[nodiscard]] std::string_view take_extension_token(std::string_view& input) noexcept {
+    const auto token = input.substr(0, http_token_prefix_size(input));
+    input.remove_prefix(token.size());
+    return token;
+}
+
+// RFC 6455 §4.3: even a quoted value must decode to a nonempty token.
+// A token outside RFC 7692's 8..15 range declines only this deflate offer.
+[[nodiscard]] bool consume_extension_value(std::string_view& input, std::optional<int>* window) noexcept {
+    std::array<char, 2> decoded;
+    std::string_view token;
+    if (input.starts_with('"')) {
+        http_quoted_string_cursor quoted(input);
+        std::size_t length = 0;
         unsigned char byte = 0;
         while (quoted.next(byte)) {
-            if (!append_digit(byte)) {
-                return std::nullopt;
+            if (!is_http_token_char(byte)) {
+                return false;
             }
+            if (length < decoded.size()) {
+                decoded[length] = static_cast<char>(byte);
+            }
+            ++length;
         }
-        if (!quoted.closed() || quoted.consumed() != value.size()) {
-            return std::nullopt;
+        if (!quoted.closed() || length == 0) {
+            return false;
         }
+        input.remove_prefix(quoted.consumed());
+        if (length > decoded.size()) {
+            return true;
+        }
+        token = {decoded.data(), length};
     } else {
-        for (const char ch : value) {
-            if (!append_digit(static_cast<unsigned char>(ch))) {
-                return std::nullopt;
+        token = take_extension_token(input);
+        if (token.empty()) {
+            return false;
+        }
+    }
+    if (window != nullptr) {
+        if (token.size() == 1 && (token.front() == '8' || token.front() == '9')) {
+            *window = token.front() - '0';
+        } else if (token.size() == 2 && token.front() == '1' && token.back() >= '0' && token.back() <= '5') {
+            *window = 10 + (token.back() - '0');
+        }
+    }
+    return true;
+}
+
+// Consume one element, leaving the comma for the list reader. Syntax errors
+// fail the whole field. Unsupported parameters clear only the candidate, so
+// the remaining syntax is still checked and a later offer may be selected.
+[[nodiscard]] bool consume_websocket_extension(std::string_view& input, std::optional<permessage_deflate_params>* candidate) noexcept {
+    const auto name = take_extension_token(input);
+    if (name.empty()) {
+        return false;
+    }
+    if (candidate != nullptr && http_ascii_equals_ignore_case(name, "permessage-deflate")) {
+        candidate->emplace();
+    }
+    for (;;) {
+        skip_extension_ows(input);
+        if (input.empty() || input.front() == ',') {
+            return true;
+        }
+        if (input.front() != ';') {
+            return false;
+        }
+        input.remove_prefix(1);
+        skip_extension_ows(input);
+        const auto parameter = take_extension_token(input);
+        if (parameter.empty()) {
+            return false;
+        }
+        skip_extension_ows(input);
+        const bool has_value = input.starts_with('=');
+        std::optional<int>* window = nullptr;
+        if (candidate != nullptr && *candidate) {
+            auto& params = **candidate;
+            if (has_value && !params.server_max_window_bits_ && http_ascii_equals_ignore_case(parameter, "server_max_window_bits")) {
+                window = &params.server_max_window_bits_;
+            } else if (!params.client_max_window_bits_present_ && http_ascii_equals_ignore_case(parameter, "client_max_window_bits")) {
+                params.client_max_window_bits_present_ = true;
+                if (has_value) {
+                    window = &params.client_max_window_bits_;
+                }
+            } else if (!has_value && !params.server_no_context_takeover_ && http_ascii_equals_ignore_case(parameter, "server_no_context_takeover")) {
+                params.server_no_context_takeover_ = true;
+            } else if (!has_value && !params.client_no_context_takeover_ && http_ascii_equals_ignore_case(parameter, "client_no_context_takeover")) {
+                params.client_no_context_takeover_ = true;
+            } else {
+                candidate->reset();
+            }
+        }
+        if (has_value) {
+            input.remove_prefix(1);
+            skip_extension_ows(input);
+            if (!consume_extension_value(input, window)) {
+                return false;
+            }
+            if (window != nullptr && !*window) {
+                candidate->reset();
             }
         }
     }
-    return digits != 0 && parsed_value >= 8 && parsed_value <= 15 ? std::optional<int>(parsed_value) : std::nullopt;
 }
 
-}  // namespace
-}  // namespace ruvia::detail
-
-namespace ruvia {
-
-std::optional<permessage_deflate_params> parse_permessage_deflate_params(std::string_view element) noexcept {
-    const auto [name, suffix] = detail::split_http_field_parameters(element);
-    if (!http_ascii_equals_ignore_case(name, "permessage-deflate")) {
-        return std::nullopt;
-    }
-
-    permessage_deflate_params params;
-    const bool valid = http_all_parameters(suffix, [&params](std::string_view parameter) noexcept {
-        const auto equals = parameter.find('=');
-        const bool has_value = equals != std::string_view::npos;
-        const auto parameter_name = http_trim_ows(parameter.substr(0, equals));
-        const auto parameter_value = has_value ? http_trim_ows(parameter.substr(equals + 1)) : std::string_view{};
-
-        switch (parameter_name.size()) {
-            case 22:
-                if (http_ascii_equals_ignore_case(parameter_name, "server_max_window_bits")) {
-                    // A missing or empty value fails window decoding.
-                    if (params.server_max_window_bits_.has_value()) {
-                        return false;
-                    }
-                    params.server_max_window_bits_ = detail::websocket_deflate_window_bits(parameter_value);
-                    return params.server_max_window_bits_.has_value();
-                }
-                if (http_ascii_equals_ignore_case(parameter_name, "client_max_window_bits")) {
-                    if (params.client_max_window_bits_present_) {
-                        return false;
-                    }
-                    params.client_max_window_bits_present_ = true;
-                    if (has_value) {
-                        params.client_max_window_bits_ = detail::websocket_deflate_window_bits(parameter_value);
-                        return params.client_max_window_bits_.has_value();
-                    }
-                    return true;
-                }
-                return false;
-            case 26:
-                if (http_ascii_equals_ignore_case(parameter_name, "server_no_context_takeover")) {
-                    if (params.server_no_context_takeover_ || has_value) {
-                        return false;
-                    }
-                    params.server_no_context_takeover_ = true;
-                    return true;
-                }
-                if (http_ascii_equals_ignore_case(parameter_name, "client_no_context_takeover")) {
-                    if (params.client_no_context_takeover_ || has_value) {
-                        return false;
-                    }
-                    params.client_no_context_takeover_ = true;
-                    return true;
-                }
-                return false;
-            default:
-                // Includes an empty parameter, such as a trailing ';'.
-                return false;
+[[nodiscard]] bool append_websocket_extension_list(std::string_view input, bool& has_extension, std::optional<permessage_deflate_params>* selected = nullptr) noexcept {
+    // RFC 6455 §9.1: ignore empty list members, but require an extension
+    // somewhere across the combined field lines.
+    while (!input.empty()) {
+        if (input.front() == ',' || is_http_ows_char(input.front())) {
+            input.remove_prefix(1);
+            continue;
         }
-    });
-    return valid ? std::optional(params) : std::nullopt;
+        if (!consume_websocket_extension(input, selected != nullptr && !*selected ? selected : nullptr)) {
+            return false;
+        }
+        has_extension = true;
+    }
+    return true;
 }
-
-}  // namespace ruvia
-
-namespace ruvia::detail {
-namespace {
-
-struct websocket_deflate_offer_selection final {
-    bool context_takeover_;
-    websocket_compression compression_{};
-
-    void consider(std::string_view offer) noexcept {
-        if (compression_.enabled_) {
-            return;
-        }
-        const auto params = parse_permessage_deflate_params(offer);
-        if (!params) {
-            return;
-        }
-        // An offered client_max_window_bits is accepted but not echoed.
-        compression_ = {.enabled_ = true, .server_max_window_bits_ = params->server_max_window_bits_};
-        if (context_takeover_) {
-            compression_.server_no_context_takeover_ = params->server_no_context_takeover_;
-            compression_.client_no_context_takeover_ = params->client_no_context_takeover_;
-        }
-    }
-};
-
-[[nodiscard]] bool append_websocket_extension_list(std::string_view value, bool& has_extension, websocket_deflate_offer_selection* selection = nullptr) noexcept;
-
-}  // namespace
-
-[[nodiscard]] websocket_compression websocket_negotiate_permessage_deflate(const http_request& request, websocket_server_deflate_options config) {
-    validate_websocket_zlib_options(config.deflater_);
-    if (!config.enabled_) {
-        return (websocket_compression{});
-    }
-    // RFC 6455 §9.1: extension declarations may be split across multiple
-    // Sec-WebSocket-Extensions field lines, which RFC 9110 §5.3 makes equivalent to
-    // one comma-joined list. Scan every line in order, validating the whole
-    // extension list while honoring the first acceptable permessage-deflate offer.
-    bool has_extension = false;
-    websocket_deflate_offer_selection selection{.context_takeover_ = config.context_takeover_};
-    const bool valid = http_request_access::visit_known_headers(request, http_field_kind::sec_websocket_extensions, [&has_extension, &selection](std::string_view value) noexcept {
-        return append_websocket_extension_list(value, has_extension, &selection);
-    });
-    return valid && has_extension ? selection.compression_ : websocket_compression{};
-}
-}  // namespace ruvia::detail
-
-namespace ruvia::detail {
-namespace {
 
 [[nodiscard]] std::vector<http_header> copy_websocket_response_headers(std::span<const http_header_view> headers, std::string_view subprotocol, std::string_view extension) {
     http_field_section_budget size;
@@ -210,99 +180,29 @@ namespace {
     return result;
 }
 
-void skip_websocket_extension_ows(std::string_view value, std::size_t& cursor_value) noexcept {
-    while (cursor_value < value.size() && is_http_ows_char(value[cursor_value])) {
-        ++cursor_value;
-    }
-}
-
-[[nodiscard]] bool consume_websocket_extension_token(std::string_view value, std::size_t& cursor_value) noexcept {
-    const auto start = cursor_value;
-    while (cursor_value < value.size() && is_http_token_char(static_cast<unsigned char>(value[cursor_value]))) {
-        ++cursor_value;
-    }
-    return cursor_value != start;
-}
-
-// RFC 6455 section 4.3 narrows quoted-string extension values: after
-// quoted-pair unescaping, the result still has to be a nonempty token.
-[[nodiscard]] bool consume_websocket_extension_quoted_token(std::string_view value, std::size_t& cursor_value) noexcept {
-    http_quoted_string_cursor quoted(value.substr(cursor_value));
-    bool decoded_any = false;
-    unsigned char byte = 0;
-    while (quoted.next(byte)) {
-        if (!is_http_token_char(byte)) {
-            return false;
-        }
-        decoded_any = true;
-    }
-    if (!quoted.closed()) {
-        return false;
-    }
-    cursor_value += quoted.consumed();
-    return decoded_any;
-}
-
-bool append_websocket_extension_list(std::string_view value, bool& has_extension, websocket_deflate_offer_selection* selection) noexcept {
-    std::size_t cursor_value = 0;
-    while (true) {
-        skip_websocket_extension_ows(value, cursor_value);
-        // RFC 2616's #rule permits null comma-list elements, but 1#extension
-        // still requires at least one real extension across the logical field.
-        while (cursor_value < value.size() && value[cursor_value] == ',') {
-            ++cursor_value;
-            skip_websocket_extension_ows(value, cursor_value);
-        }
-        if (cursor_value == value.size()) {
-            return true;
-        }
-        const auto start = cursor_value;
-        if (!consume_websocket_extension_token(value, cursor_value)) {
-            return false;
-        }
-        has_extension = true;
-
-        while (true) {
-            skip_websocket_extension_ows(value, cursor_value);
-            if (cursor_value == value.size() || value[cursor_value] == ',') {
-                if (selection != nullptr) {
-                    selection->consider(value.substr(start, cursor_value - start));
-                }
-                if (cursor_value == value.size()) {
-                    return true;
-                }
-                ++cursor_value;
-                break;
-            }
-            if (value[cursor_value] != ';') {
-                return false;
-            }
-            ++cursor_value;
-            skip_websocket_extension_ows(value, cursor_value);
-            if (!consume_websocket_extension_token(value, cursor_value)) {
-                return false;
-            }
-            skip_websocket_extension_ows(value, cursor_value);
-            if (cursor_value == value.size() || value[cursor_value] != '=') {
-                continue;
-            }
-            ++cursor_value;
-            skip_websocket_extension_ows(value, cursor_value);
-            if (cursor_value == value.size()) {
-                return false;
-            }
-            if (value[cursor_value] == '"') {
-                if (!consume_websocket_extension_quoted_token(value, cursor_value)) {
-                    return false;
-                }
-            } else if (!consume_websocket_extension_token(value, cursor_value)) {
-                return false;
-            }
-        }
-    }
-}
-
 }  // namespace
+
+websocket_compression websocket_negotiate_permessage_deflate(const http_request& request, websocket_server_deflate_options config) {
+    validate_websocket_zlib_options(config.deflater_);
+    if (!config.enabled_) {
+        return {};
+    }
+    bool has_extension = false;
+    std::optional<permessage_deflate_params> selected;
+    const bool valid = http_request_access::visit_known_headers(request, http_field_kind::sec_websocket_extensions, [&has_extension, &selected](std::string_view value) noexcept {
+        return append_websocket_extension_list(value, has_extension, &selected);
+    });
+    if (!valid || !selected) {
+        return {};
+    }
+    // An offered client_max_window_bits is accepted but not echoed.
+    return {
+        .enabled_ = true,
+        .server_no_context_takeover_ = !config.context_takeover_ || selected->server_no_context_takeover_,
+        .client_no_context_takeover_ = !config.context_takeover_ || selected->client_no_context_takeover_,
+        .server_max_window_bits_ = selected->server_max_window_bits_,
+    };
+}
 
 std::string_view choose_websocket_subprotocol(const websocket_subprotocol_set& offered, std::span<const std::string_view> supported) noexcept {
     if (offered.empty()) {
@@ -378,12 +278,6 @@ websocket_handshake_validation_result websocket_request_header_validator::finish
     return {};
 }
 
-websocket_server_negotiation::websocket_server_negotiation(std::string_view subprotocol, websocket_compression compression, std::span<const http_header_view> response_headers_value) :
-    subprotocol_(subprotocol),
-    compression_(compression),
-    extensions_(compression),
-    response_headers_(copy_websocket_response_headers(response_headers_value, subprotocol, extensions_.view())) {}
-
 void validate_websocket_response_header(const http_header_view& header) {
     const auto name = header.name();
     if (!is_valid_http_header_name(name) || !is_valid_http_header_value(header.value())) {
@@ -396,10 +290,6 @@ void validate_websocket_response_header(const http_header_view& header) {
     if ((kind != http_field_kind::host && kind != http_field_kind::expect && is_protocol_managed_request_field(kind, name)) || is_sec_websocket) {
         throw std::invalid_argument("WebSocket handshake controls this response header");
     }
-}
-
-websocket_server_negotiation make_websocket_server_negotiation(const http_request& request, const websocket_server_handshake_options& options) {
-    return websocket_server_negotiation(choose_websocket_subprotocol(request, options.supported_subprotocols_), websocket_negotiate_permessage_deflate(request, options.deflate_), options.response_headers_);
 }
 
 websocket_handshake_validation_result validate_extended_connect_websocket_headers(const http_request& request, websocket_handshake_validation_options options) noexcept {
@@ -417,11 +307,23 @@ websocket_handshake_validation_result validate_extended_connect_websocket_header
 
 namespace ruvia {
 
+std::optional<permessage_deflate_params> parse_permessage_deflate_params(std::string_view element) noexcept {
+    detail::skip_extension_ows(element);
+    std::optional<permessage_deflate_params> params;
+    if (!detail::consume_websocket_extension(element, &params) || !element.empty()) {
+        return std::nullopt;
+    }
+    return params;
+}
+
 http1_websocket_handshake_plan prepare_http1_websocket_handshake(const http_request& request, websocket_server_handshake_options options) {
     websocket_accept_key accept;
     encode_websocket_accept(accept, detail::http_request_access::known_header(request, detail::http_field_kind::sec_websocket_key));
-    auto negotiation = detail::make_websocket_server_negotiation(request, options);
-    return http1_websocket_handshake_plan(accept, std::move(negotiation).take_subprotocol(), negotiation.compression(), std::move(negotiation).take_response_headers());
+    const auto subprotocol = detail::choose_websocket_subprotocol(request, options.supported_subprotocols_);
+    const auto compression = detail::websocket_negotiate_permessage_deflate(request, options.deflate_);
+    http1_websocket_handshake_plan plan(accept, std::string(subprotocol), compression, {});
+    plan.response_headers_ = detail::copy_websocket_response_headers(options.response_headers_, subprotocol, plan.compression_extension_.view());
+    return plan;
 }
 
 }  // namespace ruvia

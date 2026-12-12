@@ -82,7 +82,6 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate(cons
     websocket_client_negotiation_result_view result;
     std::size_t selected = 0;
     bool extensions_present = false;
-    bool saw_extension = false;
     for (const auto& field : fields_value) {
         const auto kind = detail::classify_http_field(field.name());
         if (kind == detail::http_field_kind::sec_websocket_protocol) {
@@ -93,27 +92,23 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate(cons
             }
         } else if (kind == detail::http_field_kind::sec_websocket_extensions) {
             extensions_present = true;
-            bool valid_line = true;
-            http_visit_comma_separated_quoted_field_items(field.value(), [&](std::string_view item) noexcept {
-                if (item.empty()) {
-                    return true;
-                }
-                saw_extension = true;
-                if (result.compression_.enabled_) {
-                    valid_line = false;
-                    return false;
-                }
-                auto negotiation = parse_response_extension(item, offer);
-                if (!negotiation) {
-                    valid_line = false;
-                    return false;
-                }
-                result.compression_ = *negotiation;
-                return true;
-            });
-            if (!valid_line) {
+            // Only one selection is supported. Ignore empty list members
+            // at either end; an interior comma cannot be part of a valid
+            // extension token, even after quoted-pair decoding (RFC 6455 §4.3).
+            const auto value = field.value();
+            const auto first = value.find_first_not_of(" \t,");
+            if (first == std::string_view::npos) {
+                continue;
+            }
+            if (result.compression_.enabled_) {
                 return tl::unexpected(error_type::extensions);
             }
+            const auto last = value.find_last_not_of(" \t,");
+            const auto negotiation = parse_response_extension(value.substr(first, last - first + 1), offer);
+            if (!negotiation) {
+                return tl::unexpected(error_type::extensions);
+            }
+            result.compression_ = *negotiation;
         } else if (extended && detail::is_forbidden_http_binary_response_field(field.name())) {
             // Connection-specific fields are malformed in HTTP/2 (RFC 9113
             // section 8.2.2). Sec-WebSocket-Accept is superseded by :protocol
@@ -121,7 +116,7 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate(cons
             return tl::unexpected(error_type::forbidden_field);
         }
     }
-    if (extensions_present && !saw_extension) {
+    if (extensions_present && !result.compression_.enabled_) {
         return tl::unexpected(error_type::extensions);
     }
     return result;
