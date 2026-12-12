@@ -10,7 +10,7 @@
 #include "http_connection_fields.h"
 #include "http_field_kind.h"
 #include "http_message_access.h"
-#include "http_message_framing_fields.h"
+#include "ruvia/http_content_length.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
@@ -19,10 +19,6 @@
 // encoding: the HTTP/1 Connection/Upgrade commit, the HTTP/2 and HTTP/3
 // connection-specific field ban, and the shared framed head plan.
 namespace ruvia::detail {
-
-enum class http_binary_final_response_control_plan_error : std::uint8_t { invalid_status,
-    upgrade_unavailable,
-    connection_specific_field_forbidden };
 
 // The protocol writer alone frames a response (RFC 9112 section 6.1, RFC 9113
 // section 8.2.2), so an application Transfer-Encoding is accepted only as a
@@ -102,28 +98,16 @@ private:
 // RFC 9113 section 8.2.2 and RFC 9114 section 4.2 require rejection rather than
 // silent filtering. A replaceable Transfer-Encoding hint is not application
 // metadata but writer-owned framing, so both encoders omit it.
-[[nodiscard]] inline std::optional<http_binary_final_response_control_plan_error> http_binary_final_response_control_plan(const http_response& response) noexcept {
-    const auto status_code = response.status();
-    if (!status_code.is_final()) {
-        return http_binary_final_response_control_plan_error::invalid_status;
-    }
-    if (status_code == http_status::upgrade_required) {
-        return http_binary_final_response_control_plan_error::upgrade_unavailable;
-    }
-    if (response_has_known_header(response, response_header_connection | response_header_upgrade | response_header_keep_alive | response_header_proxy_connection) || !response_transfer_encoding_replaceable(response)) {
-        return http_binary_final_response_control_plan_error::connection_specific_field_forbidden;
-    }
-    return std::nullopt;
+inline constexpr auto binary_connection_fields = response_header_connection | response_header_upgrade | response_header_keep_alive | response_header_proxy_connection;
+
+[[nodiscard]] inline bool valid_http_binary_response_control(const http_response& response) noexcept {
+    const auto status = response.status();
+    return status.is_final() && status != http_status::upgrade_required && !response_has_known_header(response, binary_connection_fields) && response_transfer_encoding_replaceable(response);
 }
 
 // Shared response Content-Length semantics. HTTP/1 adds its chunked and
 // close-delimited framing policy; HTTP/2 and HTTP/3 delimit content with DATA
 // frames but enforce the same normalized field value.
-
-enum class http_framed_response_head_plan_error : std::uint8_t { invalid_content_length,
-    connect_tunnel_required,
-    response_status_mismatch,
-    response_representation_mismatch };
 
 class http_framed_response_head_plan final {
 public:
@@ -147,17 +131,16 @@ public:
         return http_framed_response_head_plan(body_plan, content_length_mode_type::canonical, value);
     }
 
-    [[nodiscard]] static tl::expected<http_framed_response_head_plan, http_framed_response_head_plan_error> preserve_explicit(http_response_body_plan body_plan, const http_response& response) noexcept {
-        if (!response_has_known_header(response, response_header_content_length)) {
+    [[nodiscard]] static tl::expected<http_framed_response_head_plan, http_response_head_error> preserve_explicit(http_response_body_plan body_plan, const http_response& response) noexcept {
+        const auto* field = http_response_header_state_access::known_header(response.headers(), response_header_content_length);
+        if (field == nullptr) {
             return omit(body_plan);
         }
-
-        const auto value = http_response_header_state_access::known_header_value(response.headers(), response_header_content_length);
-        http_content_length_state state;
-        if (state.parse_field(value) != http_content_length_parse_status::ok) {
-            return tl::unexpected(http_framed_response_head_plan_error::invalid_content_length);
+        const auto length = parse_http_content_length(field->value());
+        if (!length) {
+            return tl::unexpected(http_response_head_error::invalid_message);
         }
-        return http_framed_response_head_plan(body_plan, content_length_mode_type::explicit_value, *state.value());
+        return http_framed_response_head_plan(body_plan, content_length_mode_type::explicit_value, *length);
     }
 
     [[nodiscard]] static http_framed_response_head_plan omit(http_response_body_plan body_plan) noexcept {
@@ -184,7 +167,7 @@ private:
 static_assert(std::is_trivially_copyable_v<http_framed_response_head_plan>);
 static_assert(sizeof(http_framed_response_head_plan) <= 24);
 
-using http_framed_response_head_plan_result = tl::expected<http_framed_response_head_plan, http_framed_response_head_plan_error>;
+using http_framed_response_head_plan_result = tl::expected<http_framed_response_head_plan, http_response_head_error>;
 
 // Callers first match the plan to the response they are committing.
 [[nodiscard]] inline http_framed_response_head_plan_result plan_framed_buffered_response_fields(http_response_body_plan body_plan, std::uint64_t content_length, const http_response& response) noexcept {
@@ -203,29 +186,15 @@ using http_framed_response_head_plan_result = tl::expected<http_framed_response_
     return http_framed_response_head_plan::omit(body_plan);
 }
 
-[[nodiscard]] inline http_framed_response_head_plan_result http_framed_buffered_response_head_plan(const http_response_body_plan& body_plan, std::uint64_t content_length, const http_response& response) noexcept {
-    if (body_plan.response_status() != response.status()) {
-        return tl::unexpected(http_framed_response_head_plan_error::response_status_mismatch);
-    }
-    if (content_length != body_plan.buffered_representation_length(response)) {
-        return tl::unexpected(http_framed_response_head_plan_error::response_representation_mismatch);
-    }
-    return plan_framed_buffered_response_fields(body_plan, content_length, response);
-}
-
-[[nodiscard]] inline tl::expected<http_framed_response_head_plan, http_response_head_error> plan_http_binary_buffered_response_head(http_known_method request_method, const http_buffered_response_write_plan& write_plan, const http_response& response) noexcept {
+[[nodiscard]] inline http_framed_response_head_plan_result plan_http_binary_buffered_response_head(http_known_method request_method, const http_buffered_response_write_plan& write_plan, const http_response& response) noexcept {
     const auto body_plan = write_plan.body_plan();
     if (body_plan.request_method() != request_method || !write_plan.matches_response(response)) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
-    if (http_binary_final_response_control_plan(response)) {
+    if (!valid_http_binary_response_control(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    const auto fields = plan_framed_buffered_response_fields(body_plan, write_plan.content_length(), response);
-    if (!fields) {
-        return tl::unexpected(http_response_head_error::invalid_message);
-    }
-    return *fields;
+    return plan_framed_buffered_response_fields(body_plan, write_plan.content_length(), response);
 }
 
 [[nodiscard]] inline http_framed_response_head_plan_result plan_framed_streaming_response_fields(http_response_body_plan body_plan, const http_response& response) noexcept {
@@ -238,12 +207,9 @@ using http_framed_response_head_plan_result = tl::expected<http_framed_response_
     return http_framed_response_head_plan::omit(body_plan);
 }
 
-[[nodiscard]] inline http_framed_response_head_plan_result http_framed_streaming_response_head_plan(const http_response_body_plan& body_plan, const http_response& response) noexcept {
-    if (body_plan.response_status() != response.status()) {
-        return tl::unexpected(http_framed_response_head_plan_error::response_status_mismatch);
-    }
-    return plan_framed_streaming_response_fields(body_plan, response);
-}
+// The caller has matched the status and checked trailer intent and the
+// Transfer-Encoding hint before mutating the response.
+void normalize_stream_response_headers(http_response& response, const http_response_stream_commit_plan& commit_plan);
 
 struct http_binary_streaming_response_head final {
     http_response_stream_head head_;
@@ -257,23 +223,24 @@ struct http_binary_streaming_response_head final {
         return tl::unexpected(head.error());
     }
     // The common preparation already checked and removed Transfer-Encoding.
-    if (http_binary_final_response_control_plan(head->response())) {
+    if (!valid_http_binary_response_control(head->response())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto fields = plan_framed_streaming_response_fields(commit_plan.body_plan(), head->response());
     if (!fields) {
-        return tl::unexpected(http_response_head_error::invalid_message);
+        return tl::unexpected(fields.error());
     }
     return tl::expected<http_binary_streaming_response_head, http_response_head_error>(tl::in_place, std::move(*head), *fields);
 }
 
 // A successful CONNECT opens a tunnel and carries no Content-Length (RFC 9110
 // §9.3.6); any other outcome must take the generic final-response path.
-[[nodiscard]] inline http_framed_response_head_plan_result http_framed_connect_response_head_plan(const http_response_body_plan& body_plan) noexcept {
-    if (body_plan.content_semantics() == ::ruvia::http_response_content_semantics::connect_tunnel) {
-        return http_framed_response_head_plan::omit(body_plan);
+[[nodiscard]] inline http_framed_response_head_plan_result plan_http_binary_connect_response_head(const http_response& response) noexcept {
+    const auto& body = http_response_body_access::body(response);
+    if (!response.status().is_successful() || body.size() != 0 || body.file().has_value() || response_has_known_header(response, binary_connection_fields | response_header_content_length | response_header_transfer_encoding)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
-    return tl::unexpected(http_framed_response_head_plan_error::connect_tunnel_required);
+    return http_framed_response_head_plan::omit(plan_http_response_body(http_known_method::connect, response.status()));
 }
 
 }  // namespace ruvia::detail

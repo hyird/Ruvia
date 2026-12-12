@@ -25,6 +25,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_connection_plan.h"
+#include "ruvia/http_content_length.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_request.h"
@@ -113,30 +114,30 @@ namespace ruvia {
 tl::expected<void, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan, std::optional<std::time_t> generated_date) {
     const auto body_plan = plan.body_plan();
     const auto& framing = plan.framing();
-    const auto content_length_plan = plan.content_source() == http1_response_content_source::buffered ? detail::http_framed_buffered_response_head_plan(body_plan, framing.content_length(), response) : detail::http_framed_streaming_response_head_plan(body_plan, response);
-    if (!content_length_plan) {
-        switch (content_length_plan.error()) {
-            case detail::http_framed_response_head_plan_error::invalid_content_length:
-            case detail::http_framed_response_head_plan_error::connect_tunnel_required:
-                return tl::unexpected(http_response_head_error::invalid_message);
-            case detail::http_framed_response_head_plan_error::response_status_mismatch:
-            case detail::http_framed_response_head_plan_error::response_representation_mismatch:
-                return tl::unexpected(http_response_head_error::response_plan_mismatch);
-        }
+    const bool buffered = plan.content_source() == http1_response_content_source::buffered;
+    if (body_plan.response_status() != response.status() || (buffered && framing.content_length() != body_plan.buffered_representation_length(response))) {
+        return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
-    const auto& framed = *content_length_plan;
+    const auto framed = buffered ? detail::plan_framed_buffered_response_fields(body_plan, framing.content_length(), response) : detail::plan_framed_streaming_response_fields(body_plan, response);
+    if (!framed) {
+        return tl::unexpected(framed.error());
+    }
+    // A stream head remains mutable after preparation. The writer counts
+    // bytes against the plan, not a subsequently replaced or removed field.
+    if (!buffered && framing.kind() == http1_framing_kind::known_length && !body_plan.body_suppressed() && framed->streaming_content_length() != framing.content_length()) {
+        return tl::unexpected(http_response_head_error::response_plan_mismatch);
+    }
     if (!detail::response_transfer_encoding_replaceable(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto response_status = body_plan.response_status();
-    const bool chunked_payload_plan = framing.kind() == http1_framing_kind::chunked && body_plan.transfer_encoding_allowed() && !body_plan.body_suppressed();
-    if (chunked_payload_plan && plan.protocol_version() == http_protocol_version::http10) {
+    const bool emit_chunked_transfer_encoding = framing.kind() == http1_framing_kind::chunked && body_plan.transfer_encoding_allowed() && !body_plan.body_suppressed();
+    if (emit_chunked_transfer_encoding && plan.protocol_version() == http_protocol_version::http10) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    const bool emit_chunked_transfer_encoding = chunked_payload_plan;
     // HTTP/1 alone can frame a stream with chunked coding or connection close.
     // Those delimiters replace Content-Length except suppressed HEAD metadata.
-    const auto content_length = emit_chunked_transfer_encoding || (framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed()) ? std::nullopt : framed.content_length();
+    const auto content_length = emit_chunked_transfer_encoding || (framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed()) ? std::nullopt : framed->content_length();
     const auto known_bits = detail::response_known_header_bits(response);
 
     const auto reason_phrase = http_reason_phrase(response_status);
@@ -377,21 +378,22 @@ namespace {
 // The length a body-carrying stream declares for itself: a valid
 // Content-Length without a Transfer-Encoding, which overrides it (RFC 9112
 // §6.3). Body-suppressed and no-content responses keep their planned framing.
-[[nodiscard]] std::optional<std::uint64_t> declared_stream_content_length(const http_response& response, http_response_body_plan body_plan) noexcept {
-    if (body_plan.body_suppressed() || !body_plan.status_allows_body() || detail::response_has_known_header(response, detail::response_header_transfer_encoding)) {
-        return std::nullopt;
+[[nodiscard]] http1_message_framing stream_framing(const http_response& response, const http1_response_stream_plan& plan) noexcept {
+    constexpr auto framing_fields = detail::response_header_content_length | detail::response_header_transfer_encoding;
+    if ((detail::response_known_header_bits(response) & framing_fields) == detail::response_header_content_length && !plan_http_response_body(plan.request_method(), response.status()).body_suppressed()) {
+        const auto value = detail::http_response_header_state_access::known_header_value(response.headers(), detail::response_header_content_length);
+        if (const auto length = parse_http_content_length(value)) {
+            return http1_message_framing::known_length(*length);
+        }
     }
-    const auto field = response.header("Content-Length");
-    return field.has_value() ? parse_http_content_length(*field) : std::nullopt;
+    return plan.framing() == http1_framing_kind::chunked ? http1_message_framing::chunked() : http1_message_framing::close_delimited();
 }
 
 }  // namespace
 
 tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent) {
-    const auto content_length = declared_stream_content_length(response, plan_http_response_body(plan.request_method(), response.status()));
-    const auto framing = content_length.has_value() ? http1_message_framing::known_length(*content_length) : plan.framing() == http1_framing_kind::chunked ? http1_message_framing::chunked()
-                                                                                                                                                           : http1_message_framing::close_delimited();
-    auto commit_plan = plan_http_response_stream_commit(framing.kind(), plan.request_method(), response.status(), trailer_intent);
+    const auto framing = stream_framing(response, plan);
+    const auto commit_plan = plan_http_response_stream_commit(framing.kind(), plan.request_method(), response.status(), trailer_intent);
     const auto body_plan = commit_plan.body_plan();
     if (!commit_plan.trailer_intent_allowed()) {
         return tl::unexpected(http_response_head_error::invalid_message);
@@ -401,18 +403,17 @@ tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_h
     // payload is already self-delimited. Make this decision at head commit, when
     // the response is finally known, instead of pessimistically baking close into
     // the pre-commit plan.
-    const auto planned_connection = plan.request_connection_plan().close_policy() == http1_close_policy::allow_reuse && plan.close_policy() == http1_close_policy::allow_reuse && (framing.kind() != http1_framing_kind::close_delimited || body_plan.body_suppressed()) ? plan.request_connection_plan() : plan.request_connection_plan().require_close();
+    auto planned_connection = plan.request_connection_plan();
+    if (plan.close_policy() == http1_close_policy::close_after_response || (framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed())) {
+        planned_connection = planned_connection.require_close();
+    }
     const auto committed = commit_http1_final_response(response, planned_connection);
     if (!committed) {
         return tl::unexpected(committed.error());
     }
-    const auto connection_plan = *committed;
-    auto prepared_head = prepare_http_response_stream_head(std::move(response), commit_plan);
-    if (!prepared_head) {
-        return tl::unexpected(prepared_head.error());
-    }
-    const auto response_head_plan = plan_http1_response_stream_head(prepared_head->commit_plan().body_plan(), connection_plan, framing);
-    return prepared_http1_response_stream(std::move(*prepared_head).take_response(), prepared_head->commit_plan(), response_head_plan, connection_plan);
+    detail::normalize_stream_response_headers(response, commit_plan);
+    const auto response_head_plan = plan_http1_response_stream_head(body_plan, *committed, framing);
+    return prepared_http1_response_stream(std::move(response), commit_plan, response_head_plan, *committed);
 }
 
 bool http1_request_offers_upgrade(const http_request& request) noexcept {

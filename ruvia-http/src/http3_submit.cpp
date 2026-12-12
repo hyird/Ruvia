@@ -635,10 +635,7 @@ http_submit_status http3_connection::submit_connect_response_head(http_stream_id
     if (!stream->received_head_ || !stream->is_connect_request()) {
         return http_submit_status::invalid_state;
     }
-    if (!detail::is_valid_http_binary_connect_response_head(response) || detail::http_binary_final_response_control_plan(response).has_value()) {
-        return http_submit_status::invalid_message;
-    }
-    const auto plan = detail::http_framed_connect_response_head_plan(plan_http_response_body(http_known_method::connect, response.status()));
+    const auto plan = detail::plan_http_binary_connect_response_head(response);
     if (!plan) {
         return http_submit_status::invalid_message;
     }

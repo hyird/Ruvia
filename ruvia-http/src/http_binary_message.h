@@ -819,14 +819,6 @@ void apply_http_binary_response_priority(native_priority_type& priority, const h
     }
 }
 
-[[nodiscard]] inline bool is_valid_http_binary_connect_response_head(const http_response& response) noexcept {
-    const auto& body = http_response_body_access::body(response);
-    if (!response.status().is_successful() || body.size() != 0 || body.file().has_value()) {
-        return false;
-    }
-    return !response_has_known_header(response, response_header_content_length | response_header_transfer_encoding);
-}
-
 class binary_websocket_response_preparation final {
 public:
     explicit binary_websocket_response_preparation(const http_request& request, const websocket_server_handshake_options& options) :

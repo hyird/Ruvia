@@ -1101,6 +1101,35 @@ TEST(Ruvia, http1_stream_with_declared_content_length_is_length_delimited_and_re
     EXPECT_EQ(wire.find("Trailer:"), std::string::npos);
 }
 
+TEST(Ruvia, http1_stream_head_matches_the_committed_length_before_appending) {
+    for (const std::string_view request : {"GET / HTTP/1.0\r\nHost: a\r\n\r\n", "GET / HTTP/1.1\r\nHost: a\r\n\r\n"}) {
+        http_response response;
+        response.header("Content-Length", "5");
+        auto prepared = prepare_stream_for(request, std::move(response));
+        auto& current = prepared.response();
+        const auto& plan = prepared.response_head_plan();
+        ruvia::http_response_head_buffer output;
+        output.append("previous");
+        const auto expect_rejection = [&](ruvia::http_response_head_error error) {
+            const auto appended = ruvia::append_http1_response_head(current, output, plan);
+            ASSERT_FALSE(appended);
+            EXPECT_EQ(appended.error(), error);
+            EXPECT_EQ(output.view(), "previous");
+        };
+        current.header("Content-Length", "6");
+        expect_rejection(ruvia::http_response_head_error::response_plan_mismatch);
+        current.remove_header("Content-Length");
+        expect_rejection(ruvia::http_response_head_error::response_plan_mismatch);
+        current.header("Content-Length", "5, 6");
+        expect_rejection(ruvia::http_response_head_error::invalid_message);
+
+        // Equivalent decimal spellings still describe the committed stream.
+        current.header("Content-Length", "005, 5");
+        ASSERT_TRUE(ruvia::append_http1_response_head(current, output, plan));
+        EXPECT_TRUE(output.view().ends_with("Content-Length: 5\r\n\r\n"));
+    }
+}
+
 TEST(Ruvia, http1_stream_transfer_encoding_hint_overrides_declared_content_length) {
     http_response response;
     response.header("Content-Length", "5");

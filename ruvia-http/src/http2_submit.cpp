@@ -282,10 +282,7 @@ http_submit_status http2_engine::submit_connect_response_head(std::uint32_t stre
     if (role_ != http_connection_role::server || !http2_remote_final_head_decoded(*stream) || stream->local_send().head_pending() == nullptr || stream->tunnel().pending() == nullptr) {
         return http_submit_status::invalid_state;
     }
-    if (!is_valid_http_binary_connect_response_head(response) || http_binary_final_response_control_plan(response).has_value()) {
-        return http_submit_status::invalid_message;
-    }
-    const auto head_plan_result = http_framed_connect_response_head_plan(plan_http_response_body(http_known_method::connect, response.status()));
+    const auto head_plan_result = plan_http_binary_connect_response_head(response);
     if (!head_plan_result || !append_http_binary_response_fields(fields_, response, *head_plan_result, max_http_header_bytes, generated_date)) {
         return http_submit_status::invalid_message;
     }

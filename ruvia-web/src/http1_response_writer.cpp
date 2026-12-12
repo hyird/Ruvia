@@ -571,7 +571,7 @@ task<void> response_stream_sink::commit_head(http_response_trailer_intent traile
         if (!prepared_stream) {
             throw make_http1_response_head_exception(prepared_stream.error());
         }
-        auto stream_head = std::move(*prepared_stream);
+        const auto& stream_head = *prepared_stream;
         compression_.activate(stream_head.commit_plan().body_plan());
 
         head_.reset();

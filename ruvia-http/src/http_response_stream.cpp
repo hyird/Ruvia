@@ -14,14 +14,17 @@ tl::expected<http_response_stream_head, http_response_head_error> prepare_http_r
     if (response.status() != commit_plan.body_plan().response_status()) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
-    if (!commit_plan.trailer_intent_allowed()) {
+    if (!commit_plan.trailer_intent_allowed() || !detail::response_transfer_encoding_replaceable(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
+    detail::normalize_stream_response_headers(response, commit_plan);
+    return http_response_stream_head(std::move(response), commit_plan);
+}
+
+void detail::normalize_stream_response_headers(http_response& response, const http_response_stream_commit_plan& commit_plan) {
     const auto framing = commit_plan.framing();
-    if (!detail::response_transfer_encoding_replaceable(response)) {
-        return tl::unexpected(http_response_head_error::invalid_message);
-    }
     const auto body_plan = commit_plan.body_plan();
+    const auto fields = response_known_header_bits(response);
     const bool writer_owns_http1_chunked = framing == http_response_stream_framing(http1_framing_kind::chunked) && body_plan.transfer_encoding_allowed() && !body_plan.body_suppressed();
 
     // Keep the prepared response metadata consistent with the wire plan. The
@@ -30,28 +33,20 @@ tl::expected<http_response_stream_head, http_response_head_error> prepare_http_r
     // and HTTP/3 frames and an HTTP/1.0 close-delimited body carry none. An HTTP/1.0
     // close-delimited body cannot retain Content-Length either. HEAD/304 may
     // retain Content-Length metadata because their body is suppressed.
-    if (writer_owns_http1_chunked) {
-        response.remove_header("Content-Length");
-    } else {
+    if (!writer_owns_http1_chunked && (fields & response_header_transfer_encoding) != 0) {
         response.remove_header("Transfer-Encoding");
     }
-    if (framing == http_response_stream_framing(http1_framing_kind::close_delimited) && !body_plan.body_suppressed()) {
+    if ((fields & response_header_content_length) != 0 && (writer_owns_http1_chunked || (framing == http_response_stream_framing(http1_framing_kind::close_delimited) && !body_plan.body_suppressed()))) {
         response.remove_header("Content-Length");
     }
     // Without a chunked body the trailer section is discarded, so the head must
     // not announce trailer fields that will never follow (RFC 9110 6.6.2).
-    if (!commit_plan.trailers_available()) {
+    if ((fields & response_header_trailer) != 0 && !commit_plan.trailers_available()) {
         response.remove_header("Trailer");
     }
-
     if (writer_owns_http1_chunked) {
-        if (!detail::response_has_known_header(response, detail::response_header_transfer_encoding)) {
-            response.reserve_headers(response.headers().size() + 1);
-        }
         response.header("Transfer-Encoding", "chunked");
     }
-
-    return http_response_stream_head(std::move(response), commit_plan);
 }
 
 }  // namespace ruvia
