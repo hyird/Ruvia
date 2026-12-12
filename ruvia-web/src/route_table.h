@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -17,7 +18,6 @@
 
 #include "context_access.h"
 #include "ruvia/app.h"
-#include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/http_error.h"
@@ -378,6 +378,15 @@ private:
 };
 class route_table;
 
+template <typename callback_type>
+using callback_registration = std::unique_ptr<callback_type>;
+
+template <typename handler_type>
+struct scoped_fallback final {
+    std::string prefix_;
+    callback_registration<handler_type> handler_;
+};
+
 // The one immutable route plan of a process run, compiled once at startup and
 // shared by every worker: every route with its endpoint metadata, limits and
 // parameter names, the middleware frame layout, the lookup indices, and the
@@ -385,22 +394,7 @@ class route_table;
 // middleware instances to it (route_table), by route and frame index.
 class compiled_route_plan final {
 public:
-    compiled_route_plan() :
-        routes_(),
-        middleware_instances_(),
-        middleware_frame_instances_(),
-        middleware_scopes_(),
-        param_names_(),
-        extension_route_indices_(),
-        extension_paths_(),
-        extension_methods_(),
-        connect_route_indices_(),
-        connect_protocols_(),
-        static_slots_(),
-        dynamic_node_arena_(),
-        url_patterns_(),
-        prefix_error_handlers_(),
-        prefix_not_found_handlers_() {}
+    compiled_route_plan() = default;
 
     compiled_route_plan(const compiled_route_plan&) = delete;
     compiled_route_plan& operator=(const compiled_route_plan&) = delete;
@@ -452,17 +446,6 @@ private:
         dynamic_node_type root_;
     };
 
-    // Normalized prefixes with descendants before their ancestors.
-    template <typename handler_type>
-    struct prefix_handler_type final {
-        prefix_handler_type(std::string_view prefix_value, handler_type handler_value) :
-            prefix_(prefix_value),
-            handler_(handler_value) {}
-
-        std::string prefix_;
-        handler_type handler_{nullptr};
-    };
-
     std::vector<route_entry> routes_;
     // One descriptor per middleware instance a worker materializes. Frames
     // name their instance by index, so an app-wide middleware is one instance
@@ -496,8 +479,9 @@ private:
     std::vector<std::string_view> url_patterns_;
     http_error_handler_ref error_handler_{nullptr};
     http_not_found_handler_ref not_found_handler_{nullptr};
-    std::vector<prefix_handler_type<http_error_handler_ref>> prefix_error_handlers_;
-    std::vector<prefix_handler_type<http_not_found_handler_ref>> prefix_not_found_handlers_;
+    // Sealed host registrations outlive the plan, descendants before ancestors.
+    std::span<const scoped_fallback<http_error_handler>> prefix_error_handlers_;
+    std::span<const scoped_fallback<http_not_found_handler>> prefix_not_found_handlers_;
     std::uint32_t static_method_mask_{0};
     std::uint32_t dynamic_method_mask_{0};
     std::size_t static_slot_mask_{};
@@ -894,9 +878,6 @@ struct resolved_route_invocation final {
 // lifecycle guards remain outside the component; validation, callback
 // ownership, registration storage and router binding have one implementation.
 // Bound callback views borrow this immovable owner until its routers have retired.
-template <typename callback_type>
-using callback_registration = std::unique_ptr<callback_type>;
-
 class app_configuration final {
 public:
     app_configuration();
@@ -909,11 +890,11 @@ public:
     void add_middleware(owned_middleware_descriptor&& descriptor);
     void add_worker_state(worker_state_definition&& definition);
     void on_error(callback_registration<http_error_handler>&& handler);
-    void on_error(borrowed_text prefix, callback_registration<http_error_handler>&& handler);
+    void on_error(scoped_fallback<http_error_handler>&& registration);
     // Returns the cleared handler so the caller destroys it after releasing its lock.
     [[nodiscard]] callback_registration<http_error_handler> on_error(std::nullptr_t) noexcept;
     void on_not_found(callback_registration<http_not_found_handler>&& handler);
-    void on_not_found(borrowed_text prefix, callback_registration<http_not_found_handler>&& handler);
+    void on_not_found(scoped_fallback<http_not_found_handler>&& registration);
     [[nodiscard]] callback_registration<http_not_found_handler> on_not_found(std::nullptr_t) noexcept;
     // The rule every request of the host passes; validated before it replaces
     // the previous one.
@@ -929,13 +910,13 @@ public:
     }
     const std::optional<rate_limit_config>& rate_limit() const&& = delete;
 
-    [[nodiscard]] compiled_route_plan_ptr_type compile(router& routes) const;
-
 private:
+    friend class router;
+
     callback_registration<http_error_handler> error_handler_;
     callback_registration<http_not_found_handler> not_found_handler_;
-    std::vector<std::pair<std::string, callback_registration<http_error_handler>>> prefix_error_handlers_;
-    std::vector<std::pair<std::string, callback_registration<http_not_found_handler>>> prefix_not_found_handlers_;
+    std::vector<scoped_fallback<http_error_handler>> prefix_error_handlers_;
+    std::vector<scoped_fallback<http_not_found_handler>> prefix_not_found_handlers_;
     std::vector<owned_middleware_descriptor> middlewares_;
     std::vector<worker_state_definition> worker_states_;
     std::optional<rate_limit_config> rate_limit_;
@@ -994,13 +975,6 @@ public:
     router(router&&) = delete;
     router& operator=(router&&) = delete;
 
-    void set_error_handler(http_error_handler_ref handler) noexcept;
-    void set_not_found_handler(http_not_found_handler_ref handler) noexcept;
-    // Copies normalized, de-duplicated prefixes into the plan, deepest first.
-    // Callback views borrow their app_configuration owners until the plan retires.
-    void set_prefix_error_handlers(std::span<const std::pair<std::string, callback_registration<http_error_handler>>> handlers);
-    void set_prefix_not_found_handlers(std::span<const std::pair<std::string, callback_registration<http_not_found_handler>>> handlers);
-
     // Runs every registrar against its controller instance, in slot order.
     void declare_controllers(std::span<const controller_registrar> registrars, const controller_store& controllers);
     // The single registration path. `handler_target` must be the instance of
@@ -1011,7 +985,7 @@ public:
     // path without a controller declaration in progress.
     void register_owned_endpoint(std::size_t slot, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
 
-    [[nodiscard]] compiled_route_plan_ptr_type compile(std::span<const owned_middleware_descriptor> registrations);
+    [[nodiscard]] compiled_route_plan_ptr_type compile(const app_configuration& configuration);
 
 private:
     // A route's own (controller + route) middleware descriptors, as a slice of

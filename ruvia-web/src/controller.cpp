@@ -1,5 +1,6 @@
 #include "ruvia/controller.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <initializer_list>
@@ -270,18 +271,28 @@ std::string_view normalize_fallback_prefix(std::string_view prefix) {
 
 namespace {
 
-template <typename handlers_type, typename handler_type>
-void append_prefix_handler(handlers_type& handlers, std::string_view prefix, handler_type&& handler) {
-    if (!handler) {
+template <typename handler_type>
+[[nodiscard]] scoped_fallback<handler_type> own_scoped_fallback(borrowed_text prefix, handler_type&& handler) {
+    // Moving an inline callable can change or release the borrowed prefix.
+    // Validate inside the guard to preserve the sealed-host error.
+    return {.prefix_ = std::string(prefix.view()), .handler_ = own_callback(std::move(handler))};
+}
+
+template <typename handler_type>
+void insert_scoped_fallback(std::vector<scoped_fallback<handler_type>>& handlers, scoped_fallback<handler_type>&& registration) {
+    if (!registration.handler_) {
         throw std::invalid_argument("fallback handler must not be null");
     }
-    const auto normalized = normalize_fallback_prefix(prefix);
-    for (const auto& existing : handlers) {
-        if (uri_paths_equivalent(existing.first, normalized)) {
-            throw std::invalid_argument("duplicate fallback prefix");
-        }
+    auto& prefix = registration.prefix_;
+    prefix.resize(normalize_fallback_prefix(prefix).size());
+    // Reverse canonical order puts every descendant before its ancestors.
+    const auto position = std::ranges::lower_bound(handlers, prefix, [](std::string_view left, std::string_view right) noexcept {
+        return compare_uri_paths(left, right) > 0;
+    }, &scoped_fallback<handler_type>::prefix_);
+    if (position != handlers.end() && uri_paths_equivalent(position->prefix_, prefix)) {
+        throw std::invalid_argument("duplicate fallback prefix");
     }
-    handlers.emplace_back(std::string(normalized), std::move(handler));
+    handlers.insert(position, std::move(registration));
 }
 
 }  // namespace
@@ -327,8 +338,8 @@ callback_registration<http_error_handler> app_configuration::on_error(std::nullp
     return std::exchange(error_handler_, nullptr);
 }
 
-void app_configuration::on_error(borrowed_text prefix, callback_registration<http_error_handler>&& handler) {
-    append_prefix_handler(prefix_error_handlers_, prefix.view(), std::move(handler));
+void app_configuration::on_error(scoped_fallback<http_error_handler>&& registration) {
+    insert_scoped_fallback(prefix_error_handlers_, std::move(registration));
 }
 
 void app_configuration::on_not_found(callback_registration<http_not_found_handler>&& handler) {
@@ -345,8 +356,8 @@ callback_registration<http_not_found_handler> app_configuration::on_not_found(st
     return std::exchange(not_found_handler_, nullptr);
 }
 
-void app_configuration::on_not_found(borrowed_text prefix, callback_registration<http_not_found_handler>&& handler) {
-    append_prefix_handler(prefix_not_found_handlers_, prefix.view(), std::move(handler));
+void app_configuration::on_not_found(scoped_fallback<http_not_found_handler>&& registration) {
+    insert_scoped_fallback(prefix_not_found_handlers_, std::move(registration));
 }
 
 void app_configuration::rate_limit(const rate_limit_config& config) {
@@ -356,14 +367,6 @@ void app_configuration::rate_limit(const rate_limit_config& config) {
 
 void app_configuration::rate_limit(std::nullptr_t) noexcept {
     rate_limit_.reset();
-}
-
-compiled_route_plan_ptr_type app_configuration::compile(router& routes_value) const {
-    routes_value.set_error_handler(error_handler_ ? http_error_handler_ref(*error_handler_) : http_error_handler_ref{});
-    routes_value.set_not_found_handler(not_found_handler_ ? http_not_found_handler_ref(*not_found_handler_) : http_not_found_handler_ref{});
-    routes_value.set_prefix_error_handlers(prefix_error_handlers_);
-    routes_value.set_prefix_not_found_handlers(prefix_not_found_handlers_);
-    return routes_value.compile(middlewares_);
 }
 
 }  // namespace ruvia::detail
@@ -429,17 +432,17 @@ host_type& dispatch_configuration<host_type>::on_not_found(std::nullptr_t) & {
 
 template <typename host_type>
 host_type& dispatch_configuration<host_type>::on_error(scoped_error_handler_options options) & {
-    auto owned = detail::own_callback(std::move(options.handler_));
-    return edit([&options, &owned](detail::app_configuration& configuration) {
-        configuration.on_error(options.prefix_, std::move(owned));
+    auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
+    return edit([&owned](detail::app_configuration& configuration) {
+        configuration.on_error(std::move(owned));
     });
 }
 
 template <typename host_type>
 host_type& dispatch_configuration<host_type>::on_not_found(scoped_not_found_handler_options options) & {
-    auto owned = detail::own_callback(std::move(options.handler_));
-    return edit([&options, &owned](detail::app_configuration& configuration) {
-        configuration.on_not_found(options.prefix_, std::move(owned));
+    auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
+    return edit([&owned](detail::app_configuration& configuration) {
+        configuration.on_not_found(std::move(owned));
     });
 }
 

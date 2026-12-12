@@ -280,7 +280,7 @@ public:
                     targets.push_back(view.raw_target());
                 }, route.handler_);
             }
-            auto plan = configuration_.compile(builder);
+            auto plan = builder.compile(configuration_);
             const auto route_limits = plan->has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent;
             const auto& rate_limit = configuration_.rate_limit();
             auto limiter = rate_limit || route_limits == route_rate_limit_presence::present ? std::make_unique<rate_limiter>(rate_limit ? std::optional<rate_limit_rule>(rate_limit->rule_) : std::nullopt, route_limits, rate_limit ? rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker) : std::unique_ptr<rate_limiter>{};

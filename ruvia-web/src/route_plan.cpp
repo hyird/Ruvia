@@ -11,12 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include "context_access.h"
 #include "route_path_segment.h"
 #include "route_table.h"
 #include "ruvia/controller.h"
-#include "ruvia/function_ref.h"
-#include "ruvia/http_error.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_request.h"
 #include "ruvia/middleware.h"
@@ -80,26 +77,6 @@ websocket_route_endpoint::websocket_route_endpoint(route_stream_handler::invoke_
 }  // namespace ruvia::detail
 
 namespace ruvia {
-namespace {
-
-// app_configuration already normalized, null-checked and de-duplicated the prefixes.
-template <typename stored_type, typename registration_type>
-void replace_prefix_handlers(std::vector<stored_type>& stored, std::span<const registration_type> handlers) {
-    std::vector<stored_type> ordered;
-    ordered.reserve(handlers.size());
-    for (const auto& registration : handlers) {
-        using ref_type = decltype(stored_type::handler_);
-        ordered.emplace_back(registration.first, ref_type(*registration.second));
-    }
-    // An ancestor is a proper prefix in canonical path order. Descendants
-    // sort before it in reverse order; unrelated scopes cannot both match.
-    std::ranges::sort(ordered, [](const stored_type& left, const stored_type& right) noexcept {
-        return compare_uri_paths(left.prefix_, right.prefix_) > 0;
-    });
-    stored = std::move(ordered);
-}
-
-}  // namespace
 
 detail::router::router() :
     plan_(std::make_unique<compiled_route_plan>()),
@@ -108,22 +85,6 @@ detail::router::router() :
     route_middleware_ranges_() {}
 
 detail::router::~router() = default;
-
-void detail::router::set_error_handler(http_error_handler_ref handler) noexcept {
-    plan_->error_handler_ = handler;
-}
-
-void detail::router::set_not_found_handler(http_not_found_handler_ref handler) noexcept {
-    plan_->not_found_handler_ = handler;
-}
-
-void detail::router::set_prefix_error_handlers(std::span<const std::pair<std::string, callback_registration<http_error_handler>>> handlers) {
-    replace_prefix_handlers(plan_->prefix_error_handlers_, handlers);
-}
-
-void detail::router::set_prefix_not_found_handlers(std::span<const std::pair<std::string, callback_registration<http_not_found_handler>>> handlers) {
-    replace_prefix_handlers(plan_->prefix_not_found_handlers_, handlers);
-}
 
 std::size_t detail::router::append_route_middlewares(std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
     const auto offset = route_middleware_descriptors_.size();
@@ -199,10 +160,18 @@ void detail::router::validate_route_target(http_known_method method, std::string
     }
 }
 
-detail::compiled_route_plan_ptr_type detail::router::compile(std::span<const owned_middleware_descriptor> registrations) {
+detail::compiled_route_plan_ptr_type detail::router::compile(const app_configuration& configuration) {
     validate_no_dynamic_route_conflict();
-    build_middleware_frames(registrations);
+    build_middleware_frames(configuration.middlewares_);
     auto& plan = *plan_;
+    if (configuration.error_handler_) {
+        plan.error_handler_ = *configuration.error_handler_;
+    }
+    if (configuration.not_found_handler_) {
+        plan.not_found_handler_ = *configuration.not_found_handler_;
+    }
+    plan.prefix_error_handlers_ = configuration.prefix_error_handlers_;
+    plan.prefix_not_found_handlers_ = configuration.prefix_not_found_handlers_;
     for (const auto& route : plan.routes_) {
         if (route.endpoint().tunnel() != nullptr) {
             plan.connect_route_indices_.push_back(route.index());
@@ -221,7 +190,7 @@ detail::compiled_route_plan_ptr_type detail::router::compile(std::span<const own
 detail::compiled_route_plan_ptr_type detail::compile_route_plan(std::span<const controller_registrar> registrars, const controller_store& controllers, const app_configuration& configuration) {
     router routes_value;
     routes_value.declare_controllers(registrars, controllers);
-    return configuration.compile(routes_value);
+    return routes_value.compile(configuration);
 }
 
 void detail::router::register_endpoint(http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, void* handler_target, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {

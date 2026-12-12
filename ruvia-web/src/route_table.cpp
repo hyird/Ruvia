@@ -27,6 +27,7 @@
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
 #include "ruvia/middleware.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/url_encoding.h"
@@ -961,27 +962,24 @@ namespace {
 
 // Descendants precede ancestors, so the first hit is the tightest scope.
 // Matching uses whole segments; "/api" scopes "/api/x" but not "/apix".
-template <typename stored_type>
-[[nodiscard]] auto select_prefix_handler(const std::vector<stored_type>& stored, std::string_view path) noexcept {
-    for (const auto& candidate : stored) {
-        const std::string_view prefix(candidate.prefix_);
-        if (detail::path_is_under_prefix(path, prefix)) {
-            return candidate.handler_;
+template <typename signature_type>
+[[nodiscard]] function_ref<signature_type> select_prefix_handler(std::span<const detail::scoped_fallback<move_only_function<signature_type>>> handlers, std::string_view path, function_ref<signature_type> fallback) noexcept {
+    for (const auto& candidate : handlers) {
+        if (detail::path_is_under_prefix(path, candidate.prefix_)) {
+            return *candidate.handler_;
         }
     }
-    return decltype(stored.front().handler_){nullptr};
+    return fallback;
 }
 
 }  // namespace
 
 detail::http_error_handler_ref detail::route_table::error_handler_for(std::string_view path) const noexcept {
-    const auto handler = select_prefix_handler(plan_->prefix_error_handlers_, path);
-    return handler != nullptr ? handler : plan_->error_handler_;
+    return select_prefix_handler(plan_->prefix_error_handlers_, path, plan_->error_handler_);
 }
 
 detail::http_not_found_handler_ref detail::route_table::not_found_handler_for(std::string_view path) const noexcept {
-    const auto handler = select_prefix_handler(plan_->prefix_not_found_handlers_, path);
-    return handler != nullptr ? handler : plan_->not_found_handler_;
+    return select_prefix_handler(plan_->prefix_not_found_handlers_, path, plan_->not_found_handler_);
 }
 
 // Running a route that streams its response: binding the writer to the context

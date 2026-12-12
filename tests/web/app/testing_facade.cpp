@@ -1064,8 +1064,48 @@ TEST(Ruvia, testing_facade_error_responses_are_not_renegotiated_into_406) {
     }
 }
 
+TEST(Ruvia, testing_facade_snapshots_fallback_prefix_before_moving_the_handler) {
+    struct fallback final {
+        explicit fallback(std::string& prefix) noexcept :
+            prefix_(prefix) {}
+        fallback(const fallback&) = default;
+        fallback(fallback&& other) noexcept :
+            prefix_(other.prefix_) {
+            prefix_[1] = 'u';
+        }
+
+        ruvia::task<ruvia::http_response> operator()(ruvia::context& c) const {
+            return api_scoped_miss(c);
+        }
+
+        ruvia::task<ruvia::http_response> operator()(ruvia::context& c, ruvia::http_error_view error) const {
+            return facade_error(c, error);
+        }
+
+        std::string& prefix_;
+    };
+
+    std::string prefix = "/t/";
+    const fallback handler(prefix);
+    ruvia::test_app app;
+    app.controllers<testing_facade_controller>();
+    app.on_not_found({.prefix_ = prefix, .handler_ = handler});
+    prefix = "/t/";
+    app.on_error({.prefix_ = prefix, .handler_ = handler});
+    prefix.clear();
+
+    const auto missed = app.dispatch(ruvia::test_request::get("/t/missing"));
+    EXPECT_EQ(missed.body(), "api-miss");
+    const auto failed = app.dispatch(ruvia::test_request::get("/t/boom"));
+    EXPECT_EQ(failed.body(), "custom-error");
+    const auto outside = app.dispatch(ruvia::test_request::get("/u/missing"));
+    EXPECT_NE(outside.body(), "api-miss");
+    EXPECT_THROW(app.on_error({.prefix_ = "/other", .handler_ = &facade_error}), std::logic_error);
+}
+
 TEST(Ruvia, testing_facade_rejects_duplicate_normalized_fallback_prefixes) {
     ruvia::test_app not_found_app;
+    EXPECT_THROW(not_found_app.on_not_found({.prefix_ = "/api", .handler_ = nullptr}), std::invalid_argument);
     not_found_app.on_not_found({.prefix_ = "/api", .handler_ = &api_scoped_miss});
 
     bool not_found_rejected = false;
