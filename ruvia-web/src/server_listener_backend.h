@@ -21,15 +21,17 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/http_server.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/one_shot.h"
 #include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/tls_config.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
 #include "server_listener.h"
 #include "tls_server.h"
-#include "transport_stream_end.h"
 #include "worker_connections.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_endpoint.h"
@@ -462,7 +464,7 @@ private:
     }
 
     static task<void> run_wait_connections(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) {
-        operation_steps steps(options);
+        const operation_deadline deadline(options.timeout_);
         using runtime_pin = decltype(self->pin_running_runtime(""));
         std::optional<runtime_pin> pin;
         std::vector<std::shared_ptr<connection_count>> counts;
@@ -472,9 +474,29 @@ private:
             pin.emplace(self->pin_running_runtime("connections can be awaited only while the host is running"));
             self->collect_connection_waiters(*pin, target, counts, stops);
         }
-        stop_group stopping(stops);
-        for (const auto& count : counts) {
-            co_await connection_count::wait(count, caller, detail::next_step_or_timeout(steps, "wait_connections_closed"), stopping.token());
+        stops.push_back(std::move(options.stop_token_));
+        const stop_group stopping(stops);
+        const operation_options wait_options{.timeout_ = deadline.timeout(), .stop_token_ = stopping.token()};
+        for (;;) {
+            if (deadline.expired()) {
+                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "wait_connections_closed");
+            }
+            if (wait_options.stop_token_.stop_requested()) {
+                operation_interrupt::throw_cause(operation_interrupt_cause::cancelled, "wait_connections_closed");
+            }
+            auto* busy = connection_count::first_active(counts);
+            if (busy == nullptr) {
+                co_return;
+            }
+            auto [completion, receiver] = make_one_shot<void>(caller);
+            connection_count::subscription registration(std::move(completion));
+            if (!registration.try_link(*busy)) {
+                continue;
+            }
+            const auto result = co_await receiver.wait(wait_options);
+            if (!result.has_value()) {
+                operation_interrupt::throw_cause(result.status() == wait_status::timed_out ? operation_interrupt_cause::timed_out : operation_interrupt_cause::cancelled, "wait_connections_closed");
+            }
         }
     }
 

@@ -32,6 +32,7 @@
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_test_client.h"
@@ -210,9 +211,12 @@ TEST(Ruvia, connection_registry_closes_adopted_and_accepted_ids_and_retains_owne
                 throw std::runtime_error("open factory failed");
             }
             return std::make_shared<payload>(destroyed);
-        }, .connection_close_ = [&throw_open, &close_count, &ended](const ruvia::connection_event& event, const std::shared_ptr<void>& state, const ruvia::connection_close_info&) noexcept {
+        }, .connection_close_ = [&throw_open, &close_count, &ended](const ruvia::connection_event& event, const std::shared_ptr<void>& state, const ruvia::connection_close_info& info) noexcept {
             EXPECT_NE(event.connection_id(), 0u);
             EXPECT_EQ(state == nullptr, throw_open.load());
+            if (throw_open.load()) {
+                EXPECT_EQ(info.reason_, ruvia::connection_close_reason::handler_error);
+            }
             ++close_count;
             ended.release();
         }};
@@ -251,6 +255,61 @@ TEST(Ruvia, connection_registry_closes_adopted_and_accepted_ids_and_retains_owne
     EXPECT_EQ(open_count.load(), close_count.load());
     EXPECT_EQ(destroyed.load(), server.worker_count() + 1);
     EXPECT_EQ(failures.load(), 1u);
+}
+
+TEST(Ruvia, connection_wait_requires_all_workers_to_be_idle_together) {
+    loops runtime;
+    asio::io_context io;
+    asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
+    const auto address = acceptor.local_endpoint();
+    const ruvia::listener_endpoint endpoint{.address_ = "127.0.0.1", .port_ = address.port()};
+    const auto& loop = runtime.connections_.front();
+    const auto caller = loop.worker();
+    std::counting_semaphore<> entered{0};
+    ruvia::http_server_group server(runtime.connections_, [&entered](const ruvia::worker_ref&) {
+        return ruvia::http_server_callbacks{.connection_ = [&entered](ruvia::server_connection& connection) -> ruvia::task<void> {
+            entered.release();
+            (void)co_await connection.read();
+        }};
+    });
+    loop.submit(server.add_connection_service(caller, raw(address.port()))).take_value().take_value();
+    loop.submit(server.start(caller)).take_value().take_value();
+    const auto connect = [&](std::size_t worker) {
+        asio::ip::tcp::socket peer(io);
+        peer.connect(address);
+        auto accepted = acceptor.accept();
+        loop.submit(server.adopt(caller, worker, endpoint, accepted.release())).take_value().take_value();
+        return peer;
+    };
+    auto second = connect(1);
+    ASSERT_TRUE(entered.try_acquire_for(5s));
+    auto waiting = loop.submit(server.wait_connections_closed(caller, endpoint, {.timeout_ = 5s})).take_value();
+    // The wait starts on the same loop before the new adoption. Worker 0
+    // was idle at that point, but is busy before worker 1 retires.
+    auto first = connect(0);
+    ASSERT_TRUE(entered.try_acquire_for(5s));
+    second.shutdown(asio::ip::tcp::socket::shutdown_send);
+    ASSERT_TRUE(closed(second));
+    ruvia::stop_source stop;
+    auto cancelled = loop.submit(server.wait_connections_closed(caller, endpoint, {.stop_token_ = stop.token()})).take_value();
+    try {
+        loop.submit(server.wait_connections_closed(caller, endpoint, {.timeout_ = 50ms})).take_value().take_value();
+        FAIL() << "the new connection is still open";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code(), std::errc::timed_out);
+    }
+    stop.request_stop();
+    try {
+        std::move(cancelled).take_value();
+        FAIL() << "the cancelled wait completed normally";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code(), std::errc::operation_canceled);
+    }
+    EXPECT_EQ(server.stats().active_connections_, 1u);
+    EXPECT_FALSE(waiting.ready());
+    first.close();
+    std::move(waiting).take_value();
+    loop.submit(server.shutdown(caller)).take_value().take_value();
 }
 
 TEST(Ruvia, connection_endpoint_snapshots_outlive_request_and_listener_callbacks) {

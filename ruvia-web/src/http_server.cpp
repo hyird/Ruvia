@@ -883,7 +883,7 @@ private:
     void collect_connection_waiters(empty_pin, const asio::ip::tcp::endpoint& target, std::vector<std::shared_ptr<connection_count>>& counts, std::vector<stop_token>& stops) const {
         require_running();
         counts.reserve(workers_.size());
-        stops.reserve(workers_.size());
+        stops.reserve(workers_.size() + 1);
         for (const auto& worker : workers_) {
             counts.push_back(worker->connections_.listener_connections(target));
             stops.push_back(worker->token_);

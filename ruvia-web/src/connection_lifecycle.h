@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -32,13 +33,8 @@
 #include "ruvia/http_server.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/lifetimebound.h"
-#include "ruvia/operation_interrupt.h"
-#include "ruvia/operation_options.h"
+#include "ruvia/one_shot.h"
 #include "ruvia/server_observation.h"
-#include "ruvia/stop_token.h"
-#include "ruvia/task.h"
-#include "ruvia/worker_ref.h"
-#include "ruvia/worker_signal.h"
 #include "server_options.h"
 #include "transport_stream_end.h"
 
@@ -105,118 +101,106 @@ public:
         }
     }
 
-    // Worker thread: one closed connection.
-    void release() noexcept {
-        const auto previous = active_.fetch_sub(1, std::memory_order_relaxed);
-        if (previous == 0) {
-            std::terminate();
-        }
-        if (parent_) {
-            parent_->release();
-        }
-        if (previous == 1) {
-            std::vector<std::weak_ptr<wait_state>> ready;
-            {
-                std::lock_guard lock(mutex_);
-                ready.swap(waiters_);
-            }
-            for (auto& weak : ready) {
-                if (auto state = weak.lock()) {
-                    state->closed_.store(true, std::memory_order_release);
-                    // A waiter suspended on a worker that can no longer run
-                    // this notification would be stranded; that is terminal.
-                    const bool deferred = state->worker_.defer_completion([state] {
-                        state->changed_.notify();
-                    });
-                    if (!deferred) {
-                        std::terminate();
-                    }
+    // A subscription lives in the waiting coroutine. Only the completion
+    // crosses workers; cancellation unlinks the node before the frame retires.
+    class subscription final {
+    public:
+        explicit subscription(one_shot_completion<void> completion) noexcept :
+            completion_(std::move(completion)) {}
+        subscription(const subscription&) = delete;
+        subscription& operator=(const subscription&) = delete;
+        ~subscription() {
+            if (count_ != nullptr) {
+                std::lock_guard lock(count_->mutex_);
+                if (previous_ != nullptr) {
+                    unlink();
                 }
             }
+        }
+
+        [[nodiscard]] bool try_link(connection_count& count) {
+            std::lock_guard lock(count.mutex_);
+            if (count.active() == 0) {
+                return false;
+            }
+            count_ = &count;
+            previous_ = &count.waiters_;
+            next_ = count.waiters_;
+            if (next_ != nullptr) {
+                next_->previous_ = &next_;
+            }
+            count.waiters_ = this;
+            return true;
+        }
+
+    private:
+        friend class connection_count;
+        void unlink() noexcept {
+            *previous_ = next_;
+            if (next_ != nullptr) {
+                next_->previous_ = previous_;
+            }
+            previous_ = nullptr;
+        }
+        connection_count* count_{};
+        subscription** previous_{};
+        subscription* next_{};
+        one_shot_completion<void> completion_;
+    };
+
+    // Only the owning worker changes the count. Serialize its last release
+    // with idle snapshots and registration, not every admission or departure.
+    void release() noexcept {
+        if (parent_ != nullptr) {
+            parent_->release();
+        }
+        if (parent_ == nullptr || active() != 1) {
+            if (active_.fetch_sub(1, std::memory_order_relaxed) == 0) {
+                std::terminate();
+            }
+            return;
+        }
+        std::unique_lock lock(mutex_);
+        active_.store(0, std::memory_order_relaxed);
+        while (waiters_ != nullptr) {
+            {
+                auto& waiter = *waiters_;
+                waiter.unlink();
+                auto completion = std::move(waiter.completion_);
+                lock.unlock();
+                (void)completion.complete();
+            }
+            lock.lock();
         }
     }
 
-    // The caller retains the gauge; registrations never borrow its coroutine.
-    static task<void> wait(std::shared_ptr<connection_count> count, worker_ref caller, operation_options options, stop_token host_stop) {
-        if (!caller.is_current()) {
-            throw std::logic_error("connection wait must run on its caller worker");
-        }
-        const linked_operation_options linked(options, host_stop);
-        auto state = std::make_shared<wait_state>(caller);
-        operation_interrupt_source source;
-        operation_interrupt interrupt(source, caller, linked.options(), state.get(), [](void* target) noexcept {
-            static_cast<wait_state*>(target)->changed_.notify();
-        }, "wait_connections_closed");
-        for (;;) {
-            std::vector<std::weak_ptr<wait_state>> grown;
-            std::size_t needed_capacity = 0;
-            {
-                std::lock_guard lock(count->mutex_);
-                if (count->active() == 0) {
-                    state->closed_.store(true, std::memory_order_relaxed);
-                    break;
-                }
-                if (count->waiters_.size() < count->waiters_.capacity()) {
-                    count->waiters_.push_back(state);
-                    break;
-                }
-                needed_capacity = (std::max)(count->waiters_.capacity() * 2U, std::size_t{4});
-            }
-            grown.reserve(needed_capacity);
-            std::vector<std::weak_ptr<wait_state>> retired;
-            {
-                std::lock_guard lock(count->mutex_);
-                if (count->waiters_.capacity() < grown.capacity()) {
-                    for (auto& existing : count->waiters_) {
-                        grown.push_back(std::move(existing));
-                    }
-                    retired.swap(count->waiters_);
-                    count->waiters_.swap(grown);
+    [[nodiscard]] static connection_count* first_active(std::span<const std::shared_ptr<connection_count>> counts) {
+        const auto busy = [&counts]() -> connection_count* {
+            for (const auto& count : counts) {
+                if (count->active() != 0) {
+                    return count.get();
                 }
             }
+            return nullptr;
+        };
+        if (auto* count = busy(); count != nullptr || counts.size() == 1) {
+            return count;
         }
-        // Never lock() under the gauge mutex: a temporary strong reference
-        // could become the last owner and destroy a wait state while locked.
-        struct subscription final {
-            connection_count& count_;
-            std::weak_ptr<wait_state> state_;
-            ~subscription() {
-                std::weak_ptr<wait_state> retired;
-                {
-                    std::lock_guard lock(count_.mutex_);
-                    auto& waiters = count_.waiters_;
-                    for (auto& weak : waiters) {
-                        if (!weak.owner_before(state_) && !state_.owner_before(weak)) {
-                            retired.swap(weak);
-                            weak.swap(waiters.back());
-                            waiters.pop_back();
-                            break;
-                        }
-                    }
-                }
-            }
-        } registration{*count, state};
-        interrupt.throw_if_interrupted();
-        while (!state->closed_.load(std::memory_order_acquire)) {
-            co_await state->changed_.wait();
-            interrupt.throw_if_interrupted();
+        // Lock in worker order. No gauge can become idle while all locks
+        // are held, so observing all zeros proves a common idle instant.
+        std::vector<std::unique_lock<std::mutex>> locks;
+        locks.reserve(counts.size());
+        for (const auto& count : counts) {
+            locks.emplace_back(count->mutex_);
         }
-        interrupt.throw_if_interrupted();
+        return busy();
     }
 
 private:
     std::atomic<std::size_t> active_{};
-    struct wait_state final {
-        explicit wait_state(worker_ref worker) :
-            worker_(std::move(worker)),
-            changed_(worker_) {}
-        worker_ref worker_;
-        worker_signal changed_;
-        std::atomic<bool> closed_{false};
-    };
     connection_count* parent_;
     std::mutex mutex_;
-    std::vector<std::weak_ptr<wait_state>> waiters_;
+    subscription* waiters_{};
 };
 
 // One admitted connection's place in its worker's connection_count, as a
@@ -339,7 +323,6 @@ public:
         event_(std::move(event)),
         closed_(closed),
         transport_(transport),
-        bound_(transport.valid()),
         interface_index_(interface_index) {
         next_ = registry.head_;
         if (next_ != nullptr) {
@@ -352,22 +335,8 @@ public:
                 state_ = opened(event_);
             }
         } catch (...) {
-            if (prev_ != nullptr) {
-                prev_->next_ = next_;
-            } else {
-                registry_->head_ = next_;
-            }
-            if (next_ != nullptr) {
-                next_->prev_ = prev_;
-            }
-            registry_ = nullptr;
-            if (bound_) {
-                transport_.close();
-            }
             info_.reason_ = connection_close_reason::handler_error;
-            if (closed_) {
-                closed_(event_, state_, info_);
-            }
+            retire(transport_);
             throw;
         }
     }
@@ -389,7 +358,6 @@ public:
         hop_restricted_(other.hop_restricted_),
         transport_(other.transport_),
         aborted_(other.aborted_),
-        bound_(other.bound_),
         interface_index_(other.interface_index_),
         local_text_(other.local_text_),
         local_text_size_(other.local_text_size_) {
@@ -405,24 +373,8 @@ public:
         }
     }
     ~connection_lifecycle() {
-        if (registry_ == nullptr) {
-            return;
-        }
-        if (prev_ != nullptr) {
-            prev_->next_ = next_;
-        } else {
-            registry_->head_ = next_;
-        }
-        if (next_ != nullptr) {
-            next_->prev_ = prev_;
-        }
-        registry_ = nullptr;
-        const auto closed = closed_;
-        const auto event = event_;
-        const auto info = info_;
-        const auto state = std::move(state_);
-        if (closed) {
-            closed(event, state, info);
+        if (registry_ != nullptr) {
+            retire();
         }
     }
     [[nodiscard]] std::uint64_t connection_id() const noexcept {
@@ -509,7 +461,6 @@ public:
     }
     void bind_transport(connection_transport transport) noexcept {
         transport_ = transport;
-        bound_ = true;
         if (aborted_) {
             transport_.close();
         }
@@ -517,7 +468,7 @@ public:
     void abort() noexcept {
         set_reason(connection_close_reason::aborted);
         aborted_ = true;
-        if (bound_) {
+        if (transport_.valid()) {
             transport_.close();
         }
     }
@@ -528,6 +479,27 @@ public:
 private:
     friend class connection_registry;
     friend class connection_scanner::entry;
+    void retire(connection_transport failed_transport = {}) noexcept {
+        if (prev_ != nullptr) {
+            prev_->next_ = next_;
+        } else {
+            registry_->head_ = next_;
+        }
+        if (next_ != nullptr) {
+            next_->prev_ = prev_;
+        }
+        registry_ = nullptr;
+        const auto closed = closed_;
+        const auto event = event_;
+        const auto info = info_;
+        const auto state = std::move(state_);
+        if (failed_transport.valid()) {
+            failed_transport.close();
+        }
+        if (closed) {
+            closed(event, state, info);
+        }
+    }
     static void add_bytes(std::uint64_t& value, std::size_t bytes) noexcept {
         value = saturating_add(value, static_cast<std::uint64_t>(bytes));
     }
@@ -547,7 +519,6 @@ private:
     connection_transport transport_;
     connection_scanner::entry* write_progress_{};
     bool aborted_{};
-    bool bound_{};
     std::uint32_t interface_index_{};
     std::array<char, ip_address::max_text_size> local_text_{};
     std::uint8_t local_text_size_{};

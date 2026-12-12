@@ -312,7 +312,7 @@ private:
     void collect_connection_waiters(const active_app_control& pin, const asio::ip::tcp::endpoint& target, std::vector<std::shared_ptr<detail::connection_count>>& counts, std::vector<stop_token>& stops) const {
         auto& runtime = pin.runtime();
         counts.reserve(runtime.workers_.size());
-        stops.reserve(runtime.workers_.size());
+        stops.reserve(runtime.workers_.size() + 1);
         {
             std::lock_guard lock(state_->mutex_);
             (void)running_runtime(*state_, "connections can be awaited only while the app is running");

@@ -1388,9 +1388,6 @@ TEST(Ruvia, http_server_adopt_accounts_prefix_against_worker_inbound_budget) {
         signal.notify();
         co_return;
     };
-    const auto wait_closed = [](ruvia::http_server& target_server, ruvia::listener_endpoint endpoint) -> ruvia::task<void> {
-        co_await target_server.wait_connections_closed(endpoint);
-    };
 
     const ruvia::listener_endpoint http_target{.address_ = "127.0.0.1", .port_ = http_port};
     const ruvia::listener_endpoint conn_target{.address_ = "127.0.0.1", .port_ = conn_port};
@@ -1424,7 +1421,7 @@ TEST(Ruvia, http_server_adopt_accounts_prefix_against_worker_inbound_budget) {
 
     runtime.loop_.submit(notify_signal(release_first)).take_value().take_value();
     EXPECT_TRUE(ruvia::test::read_to_end(first_peer).starts_with("HTTP/1.1 200"));
-    runtime.loop_.submit(wait_closed(server, conn_target)).take_value().take_value();
+    runtime.loop_.submit(server.wait_connections_closed(conn_target)).take_value().take_value();
 
     asio::ip::tcp::socket third_peer(io);
     third_peer.connect(conn_acceptor.local_endpoint());
