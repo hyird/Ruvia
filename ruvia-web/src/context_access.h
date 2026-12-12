@@ -377,17 +377,19 @@ public:
 private:
     std::string decoded_bytes_;
     request_name_value_list fields_;
-    // Keep the first requested group at the front. Later lookups append the
-    // other groups in key order without reallocating any published views.
     struct group_type final {
         std::size_t first_field_;
         std::size_t begin_;
     };
     // A first miss records fields_.size(), so the next lookup indexes every key.
     std::size_t first_field_{0};
-    std::size_t group_count_{0};
+    // Before indexing, count the first result. Afterwards groups_[0].begin_
+    // holds that length and count_ counts the other groups.
+    std::size_t count_{0};
     std::unique_ptr<group_type[]> groups_;
-    std::vector<std::string_view> values_;
+    std::unique_ptr<std::string_view[]> values_;
+    // A single first match stays here even when later lookups build the index.
+    std::string_view single_;
 
     void index_remaining_values();
 };
