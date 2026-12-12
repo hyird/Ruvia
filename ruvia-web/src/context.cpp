@@ -1083,6 +1083,9 @@ namespace {
         return fields;
     }
     fields.reserve(pair_count);
+    // Two bulk searches amortize across many components. For a couple
+    // of pairs, inspect the components directly instead.
+    const bool measure_components = pair_count <= 2 || raw_query.find('%') != std::string_view::npos || raw_query.find('+') != std::string_view::npos;
     std::size_t capacity = 0;
     std::size_t first_encoded = 0;
     std::size_t end_encoded = 0;
@@ -1098,8 +1101,10 @@ namespace {
         }
     };
     (void)visit_url_encoded_pairs(raw_query, [&](std::string_view key, std::string_view value) {
-        measure(key);
-        measure(value);
+        if (measure_components) {
+            measure(key);
+            measure(value);
+        }
         fields.emplace_back(key, value);
     });
     if (capacity == 0) {
@@ -1175,6 +1180,43 @@ void request_query_cache::index_remaining_values(std::size_t skip) {
     values_ = std::move(values);
 }
 
+request_query_cache::repeated_values request_query_cache::collect_repeated(std::string_view first_value, std::span<const http_header_view> from_second) {
+    const auto name = from_second.front().name();
+    const auto tail = from_second.subspan(1);
+    // Remember the first window's matches while sizing the array. Byte
+    // offsets keep scratch space bounded even for large request targets.
+    std::array<std::uint8_t, (std::numeric_limits<std::uint8_t>::max)() + 1> offsets;
+    const auto window = (std::min)(offsets.size(), tail.size());
+    std::size_t found = 0;
+    for (std::size_t i = 0; i < window; ++i) {
+        if (tail[i].name() == name) {
+            offsets[found++] = static_cast<std::uint8_t>(i);
+        }
+    }
+    const auto rest = tail.subspan(window);
+    const auto extra = static_cast<std::size_t>(std::ranges::count(rest, name, &http_header_view::name));
+    const auto size = 2 + found + extra;
+    repeated_values result{std::make_unique_for_overwrite<std::string_view[]>(size), size};
+    auto* out = result.items_.get();
+    *out++ = first_value;
+    *out++ = from_second.front().value();
+    if (found + extra == tail.size()) {
+        std::ranges::transform(tail, out, &http_header_view::value);
+        return result;
+    }
+    for (const auto offset : std::span(offsets).first(found)) {
+        *out++ = tail[offset].value();
+    }
+    if (extra != 0) {
+        for (const auto& field : rest) {
+            if (field.name() == name) {
+                *out++ = field.value();
+            }
+        }
+    }
+    return result;
+}
+
 std::span<const std::string_view> request_query_cache::values(std::string_view name) & {
     if (first_field_ < fields_.size()) {
         if (std::holds_alternative<std::monostate>(first_)) {
@@ -1190,25 +1232,9 @@ std::span<const std::string_view> request_query_cache::values(std::string_view n
                 first_field_ = index;
                 return {&first_.emplace<std::string_view>(first->value()), 1};
             }
-            const auto tail = std::span(second + 1, fields.end());
-            const auto extra = static_cast<std::size_t>(std::ranges::count(tail, name, &http_header_view::name));
-            const auto size = 2 + extra;
-            auto items = std::make_unique_for_overwrite<std::string_view[]>(size);
-            items[0] = first->value();
-            items[1] = second->value();
-            if (extra == tail.size()) {
-                std::ranges::transform(tail, items.get() + 2, &http_header_view::value);
-            } else if (extra != 0) {
-                std::size_t pos = 2;
-                for (const auto& field : tail) {
-                    if (field.name() == name) {
-                        items[pos++] = field.value();
-                    }
-                }
-            }
+            const auto& result = first_.emplace<repeated_values>(collect_repeated(first->value(), {second, fields.end()}));
             first_field_ = index;
-            const auto& result = first_.emplace<repeated_values>(repeated_values{std::move(items), size});
-            return {result.items_.get(), size};
+            return {result.items_.get(), result.size_};
         }
         if (fields_[first_field_].name() == name) {
             return first_values();

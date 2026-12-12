@@ -389,6 +389,7 @@ private:
     std::unique_ptr<std::size_t[]> order_;
     std::unique_ptr<std::string_view[]> values_;
 
+    [[nodiscard]] static repeated_values collect_repeated(std::string_view first_value, std::span<const http_header_view> from_second);
     [[nodiscard]] std::span<const std::string_view> first_values() const& noexcept RUVIA_LIFETIMEBOUND;
     std::span<const std::string_view> first_values() const&& = delete;
     void index_remaining_values(std::size_t skip);

@@ -620,11 +620,11 @@ TEST(Ruvia, context_request_query_preserves_many_decoded_values) {
 }
 
 TEST(Ruvia, context_request_queries_preserve_interleaved_wire_order_across_many_names) {
-    std::string target = "/?z=start&tag=first";
-    for (unsigned i = 0; i < 64; ++i) {
+    std::string target = "/?z=start&tag=first&mid=x&%74ag=second";
+    for (unsigned i = 0; i < 255; ++i) {
         target.append("&key").append(std::to_string(i)).append("=x");
     }
-    target.append("&%74ag=last&a=end");
+    target.append("&%74ag=third&tag=last&a=end");
     const auto request = make_request(target);
     (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
         const auto query = context_value.request();
@@ -632,10 +632,12 @@ TEST(Ruvia, context_request_queries_preserve_interleaved_wire_order_across_many_
         const auto first = query.queries("a");
         const auto last = query.queries("z");
         EXPECT_TRUE(query.queries("unknown").empty());
-        EXPECT_EQ(tags.size(), 2U);
-        if (tags.size() == 2) {
+        EXPECT_EQ(tags.size(), 4U);
+        if (tags.size() == 4) {
             EXPECT_EQ(tags[0], "first");
-            EXPECT_EQ(tags[1], "last");
+            EXPECT_EQ(tags[1], "second");
+            EXPECT_EQ(tags[2], "third");
+            EXPECT_EQ(tags[3], "last");
         }
         EXPECT_TRUE(first.size() == 1 && first.front() == "end");
         EXPECT_TRUE(last.size() == 1 && last.front() == "start");
