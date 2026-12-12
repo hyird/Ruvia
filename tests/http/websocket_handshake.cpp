@@ -116,6 +116,7 @@ TEST(Ruvia, ws_public_subprotocol_set_validates_unique_tokens) {
     EXPECT_TRUE(protocols.contains("superchat"));
     EXPECT_TRUE(!protocols.append("chat"));
     EXPECT_TRUE(!protocols.append_list("other, chat"));
+    EXPECT_TRUE(protocols.contains("other"));
     EXPECT_TRUE(!protocols.append("bad token"));
 
     // A received offer skips repeats instead of failing (RFC 6455 4.2.1).
@@ -125,6 +126,22 @@ TEST(Ruvia, ws_public_subprotocol_set_validates_unique_tokens) {
     EXPECT_TRUE(offered.contains("chat"));
     EXPECT_TRUE(offered.contains("superchat"));
     EXPECT_TRUE(!offered.append_offered_list("chat, bad token"));
+}
+
+TEST(Ruvia, ws_full_subprotocol_set_skips_only_repeated_received_offers) {
+    std::array<std::string, ruvia::max_websocket_subprotocols> names;
+    ruvia::websocket_subprotocol_set protocols;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        names[i] = "chat." + std::to_string(names.size() - i);
+        ASSERT_TRUE(protocols.append(names[i]));
+    }
+    EXPECT_TRUE(protocols.append_offered_list("chat.1, chat.64"));
+    EXPECT_FALSE(protocols.append_list("chat.1"));
+    EXPECT_FALSE(protocols.append_offered_list("chat.1, Chat.1"));
+    EXPECT_FALSE(protocols.contains("Chat.1"));
+    for (const auto& name : names) {
+        EXPECT_TRUE(protocols.contains(name)) << name;
+    }
 }
 
 TEST(Ruvia, ws_subprotocol_offers_require_http_tokens_and_skip_repeats) {
@@ -724,6 +741,10 @@ TEST(Ruvia, ws_subprotocol_selection_uses_server_order_across_request_lines) {
     check_selection(supported, "mqtt");
     check_selection(std::span(supported).last<1>(), "Redfish");
     check_selection(std::span(supported).first<1>(), "");
+    constexpr std::array repeated{std::string_view{"mqtt"}, std::string_view{"mqtt"}};
+    constexpr std::array malformed{std::string_view{"mqtt"}, std::string_view{"bad token"}};
+    check_selection(repeated, "");
+    check_selection(malformed, "");
 }
 
 TEST(Ruvia, websocket_client_handshake_matches_subprotocol_case_exactly) {

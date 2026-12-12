@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -56,41 +57,52 @@ public:
     // offers a client sends, which RFC 6455 section 4.1 requires to be unique).
     [[nodiscard]] bool append(borrowed_text protocol) noexcept {
         const auto protocol_view = protocol.view();
-        if (!is_valid_http_header_name(protocol_view) || size_ == protocols_.size() || contains(protocol_view)) {
-            return false;
-        }
-        protocols_[size_++] = protocol_view;
-        return true;
+        return is_valid_http_header_name(protocol_view) && insert_token(protocol_view, duplicates::reject);
     }
 
     // Strict list form of append(); empty list elements are ignored.
     [[nodiscard]] bool append_list(borrowed_text value) noexcept {
-        return append_elements(value.view(), false);
+        return append_elements(value.view(), duplicates::reject);
     }
 
     // A received Sec-WebSocket-Protocol offer. Uniqueness binds the sending
     // client only (RFC 6455 section 4.1); a server receiving a repeated
     // protocol skips it (section 4.2.1 imposes no recipient check).
     [[nodiscard]] bool append_offered_list(borrowed_text value) noexcept {
-        return append_elements(value.view(), true);
+        return append_elements(value.view(), duplicates::skip);
     }
 
     [[nodiscard]] bool contains(std::string_view protocol) const noexcept {
-        for (std::size_t i = 0; i < size_; ++i) {
-            if (protocols_[i] == protocol) {
-                return true;
-            }
-        }
-        return false;
+        return std::ranges::binary_search(protocols_.begin(), protocols_.begin() + size_, protocol);
     }
     [[nodiscard]] bool empty() const noexcept {
         return size_ == 0;
     }
 
 private:
-    [[nodiscard]] bool append_elements(std::string_view value, bool skip_duplicates) noexcept {
-        return http_visit_token_list(value, http_field_list_role::recipient, [this, skip_duplicates](std::string_view protocol) noexcept {
-            return (skip_duplicates && contains(protocol)) || append(protocol);
+    enum class duplicates : std::uint8_t { reject,
+        skip };
+
+    // Only membership is sorted. Negotiation follows the caller's preference
+    // order, and a repeated offer is still legal at full capacity.
+    [[nodiscard]] bool insert_token(std::string_view protocol, duplicates policy) noexcept {
+        const auto end = protocols_.begin() + size_;
+        const auto position = std::ranges::lower_bound(protocols_.begin(), end, protocol);
+        if (position != end && *position == protocol) {
+            return policy == duplicates::skip;
+        }
+        if (size_ == protocols_.size()) {
+            return false;
+        }
+        std::ranges::move_backward(position, end, end + 1);
+        *position = protocol;
+        ++size_;
+        return true;
+    }
+
+    [[nodiscard]] bool append_elements(std::string_view value, duplicates policy) noexcept {
+        return http_visit_token_list(value, http_field_list_role::recipient, [this, policy](std::string_view protocol) noexcept {
+            return insert_token(protocol, policy);
         }) == http_field_list_parse_status::ok;
     }
 

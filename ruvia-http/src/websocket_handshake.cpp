@@ -305,21 +305,22 @@ bool append_websocket_extension_list(std::string_view value, bool& has_extension
 }  // namespace
 
 std::string_view choose_websocket_subprotocol(const websocket_subprotocol_set& offered, std::span<const std::string_view> supported) noexcept {
-    websocket_subprotocol_set configured;
-    for (const auto protocol : supported) {
-        if (!configured.append(protocol)) {
-            return {};
-        }
-    }
     if (offered.empty()) {
         return {};
     }
+    websocket_subprotocol_set configured;
+    std::string_view selected;
     for (const auto protocol : supported) {
-        if (offered.contains(protocol)) {
-            return protocol;
+        // A malformed entry invalidates the entire preference list, even
+        // after the first match.
+        if (!configured.append(protocol)) {
+            return {};
+        }
+        if (selected.empty() && offered.contains(protocol)) {
+            selected = protocol;
         }
     }
-    return {};
+    return selected;
 }
 
 std::string_view choose_websocket_subprotocol(const http_request& request, std::span<const std::string_view> supported) noexcept {
