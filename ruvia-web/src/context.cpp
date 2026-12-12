@@ -32,6 +32,7 @@
 #include "request_cookie.h"
 #include "response_coding_policy.h"
 #include "route_table.h"
+#include "ruvia/binary_text_encoding.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -1033,6 +1034,27 @@ std::optional<bool> parse_request_bool(std::string_view decoded) noexcept {
 
 namespace {
 
+// The request target has already been validated. Raw '&' and '=' never
+// split a percent triplet, so both lookup and materialization can consume it whole.
+[[nodiscard]] char consume_query_byte(std::string_view& input) noexcept {
+    const auto byte = input.front();
+    if (byte != '%') {
+        input.remove_prefix(1);
+        return byte == '+' ? ' ' : byte;
+    }
+    static constexpr auto hex = [] {
+        std::array<unsigned char, 128> digits{};
+        for (std::size_t i = 0; i < digits.size(); ++i) {
+            digits[i] = static_cast<unsigned char>(decode_hex_nibble(static_cast<char>(i)));
+        }
+        return digits;
+    }();
+    const auto high = hex[static_cast<unsigned char>(input[1])];
+    const auto low = hex[static_cast<unsigned char>(input[2])];
+    input.remove_prefix(3);
+    return static_cast<char>((high << 4) | low);
+}
+
 [[nodiscard]] std::size_t query_field_count(std::string_view raw_query) noexcept {
     // Count nonempty segments, not separators: "&&" cannot inflate the reservation.
     std::size_t pair_count = !raw_query.empty() && raw_query.front() != '&';
@@ -1070,7 +1092,7 @@ namespace {
                 first_encoded = fields.size();
             }
             end_encoded = fields.size() + 1;
-            // HTTP has validated each percent triplet. Only these shrink; '+' keeps its width.
+            // Only percent triplets shrink; '+' keeps its width.
             const auto escapes = static_cast<std::size_t>(std::ranges::count(input, '%'));
             capacity += input.size() - 2 * escapes;
         }
@@ -1093,7 +1115,7 @@ namespace {
         }
         const auto* begin = cursor;
         while (!input.empty()) {
-            *cursor++ = *consume_url_decoded_byte(input, url_decode_mode::form);
+            *cursor++ = consume_query_byte(input);
         }
         return {begin, cursor};
     };
@@ -1236,7 +1258,7 @@ namespace {
         return false;
     }
     for (const char byte : name) {
-        if (raw_name.empty() || *detail::consume_url_decoded_byte(raw_name, url_decode_mode::form) != byte) {
+        if (raw_name.empty() || detail::consume_query_byte(raw_name) != byte) {
             return false;
         }
     }
