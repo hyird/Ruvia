@@ -54,6 +54,12 @@ RUVIA_MODEL(testing_facade_report, RUVIA_REQUIRED_FIELD(path, ruvia::string), RU
 namespace testing_facade_core_tests {
 
 struct testing_facade_counter final {
+    testing_facade_counter() = default;
+    testing_facade_counter(const testing_facade_counter&) = delete;
+    testing_facade_counter& operator=(const testing_facade_counter&) = delete;
+    testing_facade_counter(testing_facade_counter&&) = delete;
+    testing_facade_counter& operator=(testing_facade_counter&&) = delete;
+
     int count_{0};
 };
 
@@ -72,24 +78,20 @@ template <std::size_t index>
 class testing_facade_startup_state final {
 public:
     testing_facade_startup_state(std::array<int, 3>& retirement_order, int& retired) noexcept :
-        retirement_order_(&retirement_order),
+        retirement_order_(retirement_order),
         retired_(retired) {}
 
-    testing_facade_startup_state(testing_facade_startup_state&& other) noexcept :
-        retirement_order_(std::exchange(other.retirement_order_, nullptr)),
-        retired_(other.retired_) {}
+    testing_facade_startup_state(testing_facade_startup_state&&) = delete;
     testing_facade_startup_state(const testing_facade_startup_state&) = delete;
     testing_facade_startup_state& operator=(const testing_facade_startup_state&) = delete;
     testing_facade_startup_state& operator=(testing_facade_startup_state&&) = delete;
 
     ~testing_facade_startup_state() {
-        if (retirement_order_ != nullptr) {
-            (*retirement_order_)[index] = ++retired_;
-        }
+        retirement_order_[index] = ++retired_;
     }
 
 private:
-    std::array<int, 3>* retirement_order_;
+    std::array<int, 3>& retirement_order_;
     int& retired_;
 };
 
@@ -1145,6 +1147,19 @@ TEST(Ruvia, testing_facade_rejects_root_scopes_and_second_app_wide_fallbacks) {
     const auto matched = app.dispatch(ruvia::test_request::get("/t/hello"));
     EXPECT_EQ(matched.status(), ruvia::http_status::ok);
     EXPECT_TRUE(!matched.header("X-Test-Scope"));
+}
+
+TEST(Ruvia, testing_facade_rejects_empty_worker_factories_before_registering_the_type) {
+    ruvia::test_app app;
+    app.controllers<testing_facade_controller>();
+    using factory_type = testing_facade_counter (*)();
+    EXPECT_THROW(app.use_worker_state<testing_facade_counter>(factory_type{}), std::invalid_argument);
+    EXPECT_THROW(app.use_worker_state<testing_facade_counter>(std::function<testing_facade_counter()>{}), std::invalid_argument);
+    app.use_worker_state<testing_facade_counter>([] {
+        return testing_facade_counter{};
+    });
+    const auto response = app.dispatch(ruvia::test_request::get("/t/count"));
+    EXPECT_EQ(response.body(), "1");
 }
 
 TEST(Ruvia, testing_facade_isolates_instances) {

@@ -46,16 +46,6 @@ namespace ruvia::detail {
 class router;
 class app_configuration;
 
-template <typename state_type>
-[[nodiscard]] worker_state_definition make_default_worker_state() {
-    static_assert(std::is_default_constructible_v<state_type>,
-        "use_worker_state<T>() without a factory requires T to be default "
-        "constructible; pass a factory otherwise");
-    return worker_state_definition::make<state_type>([] {
-        return state_type();
-    });
-}
-
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -130,8 +120,8 @@ public:
     template <int = 0, typename modifier_type>
     host_type& use_at(const middleware_scope_options&, modifier_type&&) && = delete;
 
-    // One recipe per type; every worker of the host owns an independent
-    // instance. A request or posted job only borrows its own worker's instance.
+    // The host retains one factory per type. Each worker invokes it once per
+    // startup, possibly concurrently. Only the resulting state is worker-local.
     template <typename state_type, typename factory_type>
     host_type& use_worker_state(factory_type&& factory) & RUVIA_LIFETIMEBOUND {
         return add_worker_state(detail::worker_state_definition::make<state_type>(std::forward<factory_type>(factory)));
@@ -141,7 +131,7 @@ public:
 
     template <typename state_type>
     host_type& use_worker_state() & RUVIA_LIFETIMEBOUND {
-        return add_worker_state(detail::make_default_worker_state<state_type>());
+        return add_worker_state(detail::worker_state_definition::make<state_type>());
     }
     template <typename state_type>
     host_type& use_worker_state() && = delete;

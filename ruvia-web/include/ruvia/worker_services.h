@@ -8,9 +8,11 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/lifetimebound.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
@@ -74,88 +76,85 @@ namespace detail {
     return type_key<http_client>();
 }
 
-// Startup-registered recipe for one per-worker state type: the erased user
-// factory plus the instance create/destroy pair. The factory runs once inside
-// each worker's active identity window before that worker begins dispatching
-// callbacks or requests.
+using worker_instance = std::unique_ptr<void, void (*)(void*) noexcept>;
+
+template <typename t_type>
+[[nodiscard]] worker_instance erase_worker_instance(std::unique_ptr<t_type> instance) noexcept {
+    return {instance.release(), [](void* target) noexcept {
+        std::default_delete<t_type>{}(static_cast<t_type*>(target));
+    }};
+}
+
+// Keep user factories at a stable address: publishing or relocating recipes
+// under the application guard must not run user move constructors or destructors.
 class worker_state_definition final {
 public:
-    worker_state_definition(const worker_state_definition&) = delete;
-    worker_state_definition& operator=(const worker_state_definition&) = delete;
-
-    worker_state_definition(worker_state_definition&& other) noexcept :
-        type_key_(std::exchange(other.type_key_, nullptr)),
-        factory_(std::exchange(other.factory_, nullptr)),
-        destroy_factory_(std::exchange(other.destroy_factory_, nullptr)),
-        create_instance_(std::exchange(other.create_instance_, nullptr)),
-        destroy_instance_(std::exchange(other.destroy_instance_, nullptr)) {}
-    worker_state_definition& operator=(worker_state_definition&&) = delete;
-
-    ~worker_state_definition() {
-        auto* const factory = std::exchange(factory_, nullptr);
-        auto* const destroy = std::exchange(destroy_factory_, nullptr);
-        if (factory != nullptr && destroy != nullptr) {
-            destroy(factory);
-        }
+    template <typename t_type>
+    [[nodiscard]] static worker_state_definition make() {
+        static_assert(std::is_default_constructible_v<t_type>, "use_worker_state<T>() requires a default constructor or a factory");
+        const auto create = [](void*) -> created_state {
+            auto instance = std::make_unique<t_type>();
+            auto* const value = instance.get();
+            return {value, erase_worker_instance(std::move(instance))};
+        };
+        return {ruvia::type_key<t_type>(), recipe{{nullptr, nullptr}, create}};
     }
 
     template <typename t_type, typename factory_type>
     [[nodiscard]] static worker_state_definition make(factory_type&& factory) {
         using stored_type = std::decay_t<factory_type>;
-        static_assert(std::is_invocable_v<stored_type&>, "worker state factory must be invocable with no arguments");
-        static_assert(std::is_constructible_v<t_type, std::invoke_result_t<stored_type&>>, "worker state factory must return a value that constructs T");
-        worker_state_definition definition;
-        definition.type_key_ = ruvia::type_key<t_type>();
-        auto stored_factory = std::make_unique<stored_type>(std::forward<factory_type>(factory));
-        definition.factory_ = stored_factory.release();
-        definition.destroy_factory_ = [](void* factory_value) noexcept {
-            std::default_delete<stored_type>{}(static_cast<stored_type*>(factory_value));
+        static_assert(std::is_object_v<t_type> && requires(stored_type& fn) { t_type(fn()); }, "worker state factory must construct an owned T from a nullary call");
+        if (is_null_callable(factory)) {
+            throw std::invalid_argument("worker state factory must not be empty");
+        }
+        // Construct the member directly from the call expression. Forwarding
+        // its result through make_unique<T> would require a move even for T().
+        struct storage final {
+            explicit storage(stored_type& fn) :
+                value_(fn()) {}
+
+            t_type value_;
         };
-        definition.create_instance_ = [](void* factory_value) -> void* {
-            return std::make_unique<t_type>((*static_cast<stored_type*>(factory_value))()).release();
+        const auto create = [](void* target) -> created_state {
+            auto instance = std::make_unique<storage>(*static_cast<stored_type*>(target));
+            auto* const value = std::addressof(instance->value_);
+            return {value, erase_worker_instance(std::move(instance))};
         };
-        definition.destroy_instance_ = [](void* instance) noexcept {
-            std::default_delete<t_type>{}(static_cast<t_type*>(instance));
-        };
-        return definition;
+        auto pinned = std::make_unique<stored_type>(std::forward<factory_type>(factory));
+        return {ruvia::type_key<t_type>(), recipe{erase_worker_instance(std::move(pinned)), create}};
     }
 
     template <typename t_type>
     [[nodiscard]] static worker_state_definition borrow(t_type& instance) noexcept {
         static_assert(!std::is_const_v<t_type>, "a borrowed worker state must be mutable");
-        worker_state_definition definition;
-        definition.type_key_ = ruvia::type_key<t_type>();
-        definition.factory_ = std::addressof(instance);
-        definition.destroy_factory_ = [](void*) noexcept {};
-        definition.create_instance_ = [](void* borrowed) -> void* {
-            return borrowed;
-        };
-        definition.destroy_instance_ = [](void*) noexcept {};
-        return definition;
+        return {ruvia::type_key<t_type>(), std::addressof(instance)};
     }
 
     [[nodiscard]] const void* type_key() const noexcept {
         return type_key_;
     }
 
-    [[nodiscard]] bool valid() const noexcept {
-        return type_key_ != nullptr && factory_ != nullptr && destroy_factory_ != nullptr && create_instance_ != nullptr && destroy_instance_ != nullptr;
-    }
-
 private:
     friend class worker_state_registry;
 
-    using destroy_factory_type = void (*)(void*) noexcept;
-    using create_instance_type = void* (*)(void*);
-    using destroy_instance_type = void (*)(void*) noexcept;
+    struct created_state final {
+        void* value_;
+        worker_instance owner_;
+    };
 
-    worker_state_definition() noexcept = default;
+    struct recipe final {
+        worker_instance factory_;
+        created_state (*create_)(void*);
+    };
 
-    const void* type_key_{nullptr};
-    void* factory_{nullptr};
-    destroy_factory_type destroy_factory_{nullptr};
-    create_instance_type create_instance_{nullptr};
-    destroy_instance_type destroy_instance_{nullptr};
+    using source_type = std::variant<void*, recipe>;
+
+    worker_state_definition(const void* key, source_type source) noexcept :
+        type_key_(key),
+        source_(std::move(source)) {}
+
+    const void* type_key_;
+    source_type source_;
 };
 
 }  // namespace detail

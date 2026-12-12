@@ -303,7 +303,12 @@ void app_configuration::add_middleware(owned_middleware_descriptor&& descriptor)
 }
 
 void app_configuration::add_worker_state(worker_state_definition&& definition) {
-    append_worker_state_definition(worker_states_, std::move(definition));
+    for (const auto& existing : worker_states_) {
+        if (existing.type_key() == definition.type_key()) {
+            throw std::invalid_argument("worker state type is already registered");
+        }
+    }
+    worker_states_.push_back(std::move(definition));
 }
 
 // A second app-wide registration throws like a duplicate scoped prefix rather

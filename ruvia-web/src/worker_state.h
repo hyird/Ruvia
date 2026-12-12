@@ -5,13 +5,12 @@
 #include <memory>
 #include <span>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ruvia/worker_services.h"
 
 namespace ruvia::detail {
-
-using worker_instance = std::unique_ptr<void, void (*)(void*) noexcept>;
 
 // Controllers and worker states can depend on earlier registrations. Detach
 // each slot before running user code, including on partial construction.
@@ -32,12 +31,19 @@ public:
     explicit worker_state_registry(std::span<const worker_state_definition> definitions, const worker_state_registry* parent = nullptr) :
         worker_state_registry() {
         parent_ = parent;
-        entries_.reserve(definitions.size());
         type_index_.reserve(definitions.size());
         for (const auto& definition : definitions) {
-            // Borrowed definitions supply a no-op deleter.
-            auto& instance = entries_.emplace_back(definition.create_instance_(definition.factory_), definition.destroy_instance_);
-            type_index_.push_back({definition.type_key_, instance.get()});
+            if (const auto* borrowed = std::get_if<void*>(&definition.source_)) {
+                type_index_.push_back({definition.type_key_, *borrowed});
+                continue;
+            }
+            if (entries_.empty()) {
+                entries_.reserve(definitions.size() - type_index_.size());
+            }
+            const auto& recipe = std::get<worker_state_definition::recipe>(definition.source_);
+            auto instance = recipe.create_(recipe.factory_.get());
+            entries_.push_back(std::move(instance.owner_));
+            type_index_.push_back({definition.type_key_, instance.value_});
         }
         std::ranges::sort(type_index_, std::less<const void*>{}, &type_index_entry_type::type_key_);
     }
