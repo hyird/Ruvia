@@ -9,6 +9,7 @@
 #include <ctime>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -27,6 +28,7 @@
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_content_coding.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_message.h"
@@ -806,42 +808,7 @@ public:
         return true;
     }
 
-    // Transfer parsed fields only after checking their retained-byte budget.
-    // A 100 (Continue) releases request content gated on it.
-    void retain_informational(http_status_code status, http_field_block&& fields_value, std::optional<http_client_request_content_signal> request_content_signal) {
-        http_client_informational_response head(status);
-        // Fieldless heads still consume response-budgeted vector storage.
-        // Each head's own field count is bounded by its decoder; across heads
-        // only the retained bytes are bounded, so many small interim heads
-        // (e.g. repeated 103 Early Hints) stay acceptable.
-        auto budget = informational_budget_;
-        for (const auto& field : fields_value) {
-            if (!budget.add(field.name().size()) || !budget.add(field.value().size()) || !budget.add(http_field_line_overhead)) {
-                throw http_client_error(make_error_code(http_client_errc::protocol_error), "informational response metadata exceeds byte limit");
-            }
-        }
-        const auto heap = saturating_add(informational_heap_, fields_value.heap_bytes());
-        auto capacity = informational_.capacity();
-        if (capacity == informational_.size()) {
-            capacity = (std::max)(capacity + 1, (std::min)(informational_.max_size(), saturating_mul(capacity, 2)));
-        }
-        informational_reservation_.resize_to(saturating_add(saturating_mul(capacity, sizeof(head)), heap));
-        try {
-            informational_.reserve(capacity);
-            informational_reservation_.resize_to(saturating_add(saturating_mul(informational_.capacity(), sizeof(head)), heap));
-        } catch (...) {
-            informational_reservation_.shrink_to(saturating_add(saturating_mul(informational_.capacity(), sizeof(head)), informational_heap_));
-            throw;
-        }
-        head.headers_ = std::move(fields_value);
-        informational_.push_back(std::move(head));
-        informational_budget_ = budget;
-        informational_heap_ = heap;
-        if (upload_ && request_content_signal == http_client_request_content_signal::continue_) {
-            upload_->content_released_ = true;
-            upload_->output_.notify_chunk();
-        }
-    }
+    void retain_informational(http_client_response_head&& received, std::optional<http_client_request_content_signal> request_content_signal);
 
     [[nodiscard]] http_client_output_queue* output() noexcept {
         return tunnel_ ? &tunnel_->output_ : (upload_ ? &upload_->output_ : nullptr);

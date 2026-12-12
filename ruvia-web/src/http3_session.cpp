@@ -667,35 +667,25 @@ void http3_session::on_request_head(http_stream_request_head_event& event) {
     // The connection validated the head; a malformed request never reaches
     // here (RFC 9114 §4.1.2).
     auto resolution = resolve_multiplexed_stream_route(services_.routes_, endpoint_.session_config().request_stream_, event.method(), event.path(), event.authority(), event.protocol());
-    const bool connect = event.connect();
-    const bool resolved_route = resolution.resolved() != nullptr && !connect;
-    const auto expectation_plan = event.expectation_plan(http_unsupported_expectation_policy::reject);
-    const bool ended = event.stream_ended();
     auto& stream = streams_.emplace(stream_id, std::move(event), std::move(resolution), &inbound_buffers_);
     stream.set_priority(codec().stream_priority(stream_id));
     // An accepted stream ends the stream-less idle wait (awaiting_stream).
     set_inactivity_phase();
-    if (ended) {
-        stream.body_queue().mark_ended();
+    const auto& head = stream.head();
+    if (!head.connect()) {
+        stream.prepare_request_body(head.snapshot(), admission_policy_, scanner_entry_.last_active_ms());
+    } else if (head.stream_ended()) {
         stream.mark_request_ended();
-    } else if (!connect) {
-        stream.mark_request_body_open(scanner_entry_.last_active_ms());
     }
-    const multiplexed_request_head_admission head_admission{
-        .expectation_ = expectation_plan,
-        .resolved_route_ = resolved_route,
-        .declared_content_length_ = stream.head().declared_content_length(),
-        .body_open_ = !ended,
-        .dispatch_with_head_ = true,
-    };
-    const auto plan = plan_multiplexed_request_head(stream, admission_policy_, head_admission);
-    if (plan.admit_ && !admit_stream(stream_id)) {
+    if (!admit_stream(stream_id)) {
         reset_stream(stream_id, http3_error_code::internal_error);
     }
 }
 
 void http3_session::on_data(http_stream_data_event& event) {
     const auto stream_id = event.stream_id();
+    const auto kind = event.kind();
+    const auto bytes = event.text();
     // Credit the stream does not keep returns when this scope ends.
     auto credit = std::move(event).take_credit();
     if (credit.valid()) {
@@ -709,23 +699,21 @@ void http3_session::on_data(http_stream_data_event& event) {
     }
     stream->note_request_body_progress(scanner_entry_.last_active_ms());
     const auto backlog_limit = services_.options_.server_.max_buffered_body_bytes_;
-    if (event.kind() == http_stream_data_kind::tunnel) {
+    if (kind == http_stream_data_kind::tunnel) {
         // Tunnel bytes, as HTTP/2's on_tunnel_data. A CONNECT that no tunnel
         // or WebSocket route accepts has no reader: its bytes are dropped and
         // their credit returns, so its refusal is still answered.
         if (stream->allows_tunnel_data(endpoint_.session_config().request_stream_)) {
-            store_multiplexed_tunnel_bytes(*stream, event.text(), std::move(credit), backlog_limit, [this, stream_id]() noexcept {
+            store_multiplexed_tunnel_bytes(*stream, bytes, std::move(credit), backlog_limit, [this, stream_id]() noexcept {
                 reset_stream(stream_id, http3_error_code::request_cancelled);
             });
         }
         return;
     }
-    store_multiplexed_request_body_chunk(*stream, event.text(), std::move(credit), http_request_body_limit(stream->resolution(), admission_policy_), backlog_limit, [this, stream_id](bool cancelled) noexcept {
-        reset_stream(stream_id, cancelled ? http3_error_code::request_cancelled : http3_error_code::internal_error);
+    store_multiplexed_request_body_chunk(*stream, bytes, std::move(credit), backlog_limit, [this, stream_id]() noexcept {
+        reset_stream(stream_id, http3_error_code::request_cancelled);
     }, [this]() noexcept {
         wake_writer();
-    }, [this, stream_id] {
-        return admit_stream(stream_id);
     });
 }
 

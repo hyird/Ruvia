@@ -337,7 +337,7 @@ private:
 };
 
 // Stable per-stream Web runtime storage. The common multiplexing case uses inline
-// slots; overflow objects are PMR-owned and remain stable when the pointer vector
+// slots; overflow objects remain stable when the owning pointer vector
 // compacts, so request body views and dispatch signal references cannot be invalidated
 // by another stream being admitted or erased.
 class http2_sans_io_stream_runtime_table final {
@@ -422,19 +422,6 @@ public:
         runtime->mark_tunnel();
         ++tunnel_count_;
         return true;
-    }
-
-    // `now_ms` is the time of the read that carried the request head.
-    void mark_request_body_open(http_stream_id stream_id, std::int64_t now_ms) noexcept {
-        if (auto* runtime = find(stream_id)) {
-            runtime->mark_request_body_open(now_ms);
-        }
-    }
-
-    void mark_request_body_closed(http_stream_id stream_id) noexcept {
-        if (auto* runtime = find(stream_id)) {
-            runtime->mark_request_body_closed();
-        }
     }
 
     [[nodiscard]] bool remove(http_stream_id stream_id) noexcept {
@@ -1215,21 +1202,20 @@ void http2_sans_io_session_engine::expire_stream_deadlines(std::int64_t now_ms) 
     // marked closed, a send-window wait expires once), so the passes end.
     while (!termination_.terminated()) {
         http_stream_id overdue_stream = 0;
-        auto expiry = multiplexed_stream_deadline_expiry::none;
         stream_runtimes_.for_each([&](http2_sans_io_stream_runtime& runtime) {
             if (overdue_stream != 0) {
                 return;
             }
-            expiry = check_multiplexed_stream_deadlines(runtime, now_ms, server);
+            const auto expiry = check_multiplexed_stream_deadlines(runtime, now_ms, server);
+            if (expiry == multiplexed_stream_deadline_expiry::request_body) {
+                runtime.mark_request_body_closed();
+            }
             if (expiry != multiplexed_stream_deadline_expiry::none) {
                 overdue_stream = runtime.stream_id();
             }
         });
         if (overdue_stream == 0) {
             return;
-        }
-        if (expiry == multiplexed_stream_deadline_expiry::request_body) {
-            stream_runtimes_.mark_request_body_closed(overdue_stream);
         }
         // Only this stream ends, without a response, where HTTP/1 closes its
         // connection for the same timeout.
@@ -1577,8 +1563,6 @@ void http2_sans_io_session_engine::on_message_head(http_stream_request_head_even
     if (!connection_.draining() && options.server_.max_requests_per_connection_.has_value() && accepted_request_heads_ >= *options.server_.max_requests_per_connection_) {
         begin_drain();
     }
-    const auto expectation_plan = message_head.expectation_plan(http_unsupported_expectation_policy::reject);
-    const auto snapshot = message_head.snapshot();
     auto* stream_runtime = resolve_stream_route(message_head);
     if (stream_runtime == nullptr || !stream_runtime->hold_request_head(std::move(message_head))) {
         reset_event_stream(stream_id, http2_error_code::internal_error);
@@ -1587,25 +1571,14 @@ void http2_sans_io_session_engine::on_message_head(http_stream_request_head_even
     // An accepted stream ends the stream-less idle wait (awaiting_stream),
     // even when it starts and ends within this input batch.
     set_inactivity_phase();
+    const auto& snapshot = stream_runtime->request_head()->snapshot();
     if (snapshot.priority_update_.has_value()) {
         stream_runtime->set_priority(snapshot.priority_update_->request_priority());
     }
-    const bool connect_request = snapshot.connect_pending_;
-    if (snapshot.body_open_ && !connect_request) {
-        stream_runtimes_.mark_request_body_open(stream_id, session_.scanner_entry().last_active_ms());
-    } else if (!snapshot.body_open_ && !connect_request) {
-        stream_runtime->body_queue().mark_ended();
+    if (!snapshot.connect_pending_) {
+        stream_runtime->prepare_request_body(snapshot, admission_policy_, session_.scanner_entry().last_active_ms());
     }
-    const bool resolved_route = !connect_request && stream_runtime->route_selected() && stream_runtime->resolution().resolved() != nullptr;
-    const multiplexed_request_head_admission head_admission{
-        .expectation_ = expectation_plan,
-        .resolved_route_ = resolved_route,
-        .declared_content_length_ = snapshot.declared_content_length_,
-        .body_open_ = snapshot.body_open_,
-        .dispatch_with_head_ = false,
-    };
-    const auto plan = plan_multiplexed_request_head(*stream_runtime, admission_policy_, head_admission);
-    if (plan.admit_ && !admit_stream(stream_id)) {
+    if (!admit_stream(stream_id)) {
         reset_event_stream(stream_id, http2_error_code::internal_error);
     }
 }
@@ -1638,12 +1611,11 @@ void http2_sans_io_session_engine::on_body_chunk(http_stream_data_event& body_ch
         reset_event_stream(stream_id, http2_error_code::internal_error);
         return;
     }
-    store_multiplexed_request_body_chunk(*stream_runtime, body_chunk.text(), std::move(body_chunk).take_credit(), http_request_body_limit(stream_runtime->resolution(), admission_policy_), options.server_.max_buffered_body_bytes_, [this, stream_id](bool cancelled) noexcept {
-        reset_event_stream(stream_id, cancelled ? http2_error_code::cancel : http2_error_code::internal_error);
+    const auto bytes = body_chunk.text();
+    store_multiplexed_request_body_chunk(*stream_runtime, bytes, std::move(body_chunk).take_credit(), options.server_.max_buffered_body_bytes_, [this, stream_id]() noexcept {
+        reset_event_stream(stream_id, http2_error_code::cancel);
     }, [this]() noexcept {
         wake_writer();
-    }, [this, stream_id] {
-        return admit_stream(stream_id);
     });
 }
 
@@ -1664,7 +1636,8 @@ void http2_sans_io_session_engine::on_tunnel_data(http_stream_data_event& tunnel
         wake_writer();
         return;
     }
-    store_multiplexed_tunnel_bytes(*stream_runtime, tunnel_data.text(), std::move(tunnel_data).take_credit(), options.server_.max_buffered_body_bytes_, [this, stream_id]() noexcept {
+    const auto bytes = tunnel_data.text();
+    store_multiplexed_tunnel_bytes(*stream_runtime, bytes, std::move(tunnel_data).take_credit(), options.server_.max_buffered_body_bytes_, [this, stream_id]() noexcept {
         reset_event_stream(stream_id, http2_error_code::cancel);
     });
 }
@@ -1687,7 +1660,7 @@ void http2_sans_io_session_engine::on_message_end(http_stream_message_end_event&
         }
         return;
     }
-    stream_runtimes_.mark_request_body_closed(stream_id);
+    stream_runtime->mark_request_body_closed();
     if (stream_runtime->trailers().append_received(std::move(message_end).take_trailers()) != http_request_trailer_status::accepted) {
         throw std::logic_error("HTTP/2 decoder published invalid request trailers");
     }

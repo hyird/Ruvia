@@ -796,7 +796,9 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
         ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
         ruvia::hpack_encoder::encode_header(block, ":path", path);
         append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
-        append_frame(wire, ruvia::http2_frame_type::data, 0x1, 1, oversized);
+        // Each frame fits independently; only their sum exceeds the limit.
+        append_frame(wire, ruvia::http2_frame_type::data, 0, 1, "0123456789abcdef");
+        append_frame(wire, ruvia::http2_frame_type::data, 0x1, 1, "x");
         asio::write(client, asio::buffer(wire));
         check_body_limit_response(client, decoder);
         client.close();

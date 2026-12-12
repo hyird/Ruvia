@@ -25,6 +25,7 @@
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_server.h"
 #include "ruvia/router.h"
@@ -1162,6 +1163,35 @@ TEST(Ruvia, http1_client_informational_callbacks_backpressure_coalesced_heads) {
         EXPECT_EQ(statuses, (std::vector<unsigned>{103, 102}));
         EXPECT_TRUE(returned);
     });
+}
+
+TEST(Ruvia, http1_client_charges_normalized_field_bytes_across_informational_heads) {
+    constexpr std::string_view field = "X: \r\n";
+    for (const bool overflow : {false, true}) {
+        SCOPED_TRACE(overflow);
+        std::string wire;
+        for (const auto bytes : {ruvia::max_http_header_bytes / 2, ruvia::max_http_header_bytes / 2 + (overflow ? 1U : 0U)}) {
+            wire.append("HTTP/1.1 103 Early Hints\r\nX: ");
+            wire.append(bytes - field.size(), 'a');
+            wire.append("\r\n\r\n");
+        }
+        wire.append("HTTP/1.1 204 No Content\r\n\r\n");
+        client_upgrade_tests::exchange(wire, [overflow](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+            auto result = co_await client.ref().get("/hints").send();
+            if (overflow) {
+                EXPECT_FALSE(result);
+                if (!result) {
+                    EXPECT_EQ(result.error().code(), ruvia::make_error_code(ruvia::http_client_errc::protocol_error));
+                }
+            } else {
+                EXPECT_TRUE(result);
+                if (result) {
+                    EXPECT_EQ(result->status(), ruvia::http_status::no_content);
+                    EXPECT_EQ(result->informational_responses().size(), 2U);
+                }
+            }
+        });
+    }
 }
 
 TEST(Ruvia, http1_client_informational_callback_failure_terminates_exchange) {

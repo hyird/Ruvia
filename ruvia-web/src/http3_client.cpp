@@ -539,8 +539,7 @@ public:
             return;
         }
         const auto content_signal = value.request_content_signal();
-        auto head = std::move(value).take_head();
-        item.response_.retain_informational(head.status(), std::move(head).take_headers(), content_signal);
+        item.response_.retain_informational(std::move(value).take_head(), content_signal);
         queue_multiplexed_client_informational(pool_.tasks(), item.response_, item.timer_, item.timeout_, borrowed_operations_, [this]() noexcept {
             release_work(borrowed_operations_);
         }, [this, id = *item.id_](http_client_response_state& response, std::exception_ptr& failure) noexcept {
@@ -604,9 +603,9 @@ public:
     }
     void consume_stream_event(stream& item, http_stream_data_event& value) {
         auto& response = item.response_;
+        const auto bytes = value.text();
         // Credit not retained below returns when this scope ends.
         auto credit = std::move(value).take_credit();
-        const auto bytes = value.text();
         pool_.wire_counters().received_ += bytes.size();
         if (item.retry_425_) {
             return;

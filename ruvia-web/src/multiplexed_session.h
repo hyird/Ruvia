@@ -708,17 +708,31 @@ public:
         return resolved != nullptr && (resolved->route().endpoint().tunnel() != nullptr || resolved->route().endpoint().websocket() != nullptr);
     }
 
+    // Non-CONNECT heads dispatch immediately. Record a declared oversize
+    // before dispatch; consuming queued DATA never replenishes this limit.
+    void prepare_request_body(const http_stream_request_snapshot& head, const http_request_admission_policy& policy, std::int64_t now_ms) noexcept {
+        remaining_body_bytes_ = http_request_body_limit(resolution_, policy).read_ceiling();
+        if (head.declared_content_length_ && *head.declared_content_length_ > remaining_body_bytes_ && resolution_.resolved() != nullptr) {
+            mark_body_failure(http_request_body_failure::too_large);
+        }
+        if (head.body_open_) {
+            request_body_deadline_.open(now_ms);
+        } else {
+            body_queue_.mark_ended();
+        }
+    }
+
     // One DATA chunk of the request body. Every stream queues the bytes with
     // their receive-window credit until the reader takes them. Credit not moved
     // from stays with the caller, whose token returns it.
-    [[nodiscard]] multiplexed_body_store_status store_body(std::string_view data, http_received_data_credit&& credit, protocol_byte_limit total_limit, std::size_t backlog_limit) {
-        if (http_request_body_addition_failure(received_bytes_, data.size(), total_limit).has_value()) {
+    [[nodiscard]] multiplexed_body_store_status store_body(std::string_view data, http_received_data_credit&& credit, std::size_t backlog_limit) {
+        if (data.size() > remaining_body_bytes_) {
             return multiplexed_body_store_status::too_large;
         }
         if (const auto status = body_queue_.enqueue_bounded(data, std::move(credit), backlog_limit); status != multiplexed_body_store_status::stored) {
             return status;
         }
-        received_bytes_ += data.size();
+        remaining_body_bytes_ -= data.size();
         return multiplexed_body_store_status::stored;
     }
 
@@ -771,10 +785,7 @@ public:
         }
     }
 
-    // `now_ms` is the time of the read that carried the request head or DATA.
-    void mark_request_body_open(std::int64_t now_ms) noexcept {
-        request_body_deadline_.open(now_ms);
-    }
+    // `now_ms` is the time of the read that carried the DATA.
     void note_request_body_progress(std::int64_t now_ms) noexcept {
         request_body_deadline_.progress(now_ms);
     }
@@ -806,7 +817,7 @@ private:
     std::optional<http_priority> priority_{};
     route_resolution resolution_{};
     multiplexed_request_body_queue body_queue_;
-    std::size_t received_bytes_{0};
+    std::size_t remaining_body_bytes_{0};
     std::optional<multiplexed_stream_signal> signal_;
     std::optional<http_request_body_failure> body_failure_{};
     multiplexed_request_body_deadline request_body_deadline_;
@@ -1335,78 +1346,39 @@ template <typename notify_type>
     return respond_http_request_rejection(routes, request, http_request_rejection::error(make_http_protocol_error(failure)), services);
 }
 
-struct multiplexed_request_head_admission final {
-    http_server_expectation_plan expectation_;
-    bool resolved_route_;
-    std::optional<std::uint64_t> declared_content_length_;
-    bool body_open_;
-    bool dispatch_with_head_;
-};
-
-// What a request head decides before any content arrives, alike for HTTP/2
-// and HTTP/3.
-struct multiplexed_request_head_plan final {
-    // 100 Continue is always deferred to the first body pull; Head-First
-    // dispatches immediately on head receipt.
-    bool send_continue_{false};
-    bool admit_{true};
-};
-
-// Same policy as HTTP/1: `resolved_route_` names a resolved route of a
-// request that is not CONNECT; its declared length past the body limit is
-// recorded as the stream's body failure. Every request dispatches Head-First;
-// any 100 Continue is deferred until the handler or binder pulls content.
-[[nodiscard]] inline multiplexed_request_head_plan plan_multiplexed_request_head(multiplexed_request_stream_state& stream, const http_request_admission_policy& policy, const multiplexed_request_head_admission& admission) noexcept {
-    if (admission.resolved_route_ && admission.declared_content_length_.has_value()) {
-        if (const auto failure = http_request_body_size_failure(*admission.declared_content_length_, http_request_body_limit(stream.resolution(), policy))) {
-            stream.mark_body_failure(*failure);
-        }
-    }
-    return {.send_continue_ = false, .admit_ = true};
-}
-
 // Stores one DATA chunk of a request body that is still wanted and applies
 // the outcome, alike for HTTP/2 and HTTP/3. A streamed backlog past its bound
 // cancels the stream. Content past the body limit or the inbound buffer
 // budget fails the body: the response reports it (413, or 503 for the
 // budget), or the stream is cancelled once a response was committed. The
 // host operations:
-//   reset_stream(bool cancelled) noexcept: resets the stream as cancelled, or
-//     with an internal error;
-//   wake_writer() noexcept: lets the writer send returned credit;
-//   admit_stream() -> bool: dispatches the stream, which has no handler yet.
-template <typename reset_type, typename wake_writer_type, typename admit_type>
-void store_multiplexed_request_body_chunk(multiplexed_request_stream_state& stream, std::string_view bytes, http_received_data_credit&& chunk_credit, protocol_byte_limit total_limit, std::size_t backlog_limit, reset_type&& reset_stream, wake_writer_type&& wake_writer, admit_type&& admit_stream) {
+//   cancel_stream() noexcept: resets a stream that cannot report the failure;
+//   wake_writer() noexcept: lets the writer send returned credit.
+template <typename cancel_type, typename wake_writer_type>
+void store_multiplexed_request_body_chunk(multiplexed_request_stream_state& stream, std::string_view bytes, http_received_data_credit&& chunk_credit, std::size_t backlog_limit, cancel_type&& cancel_stream, wake_writer_type&& wake_writer) {
     auto status = multiplexed_body_store_status::stored;
     {
         // Credit the stream does not keep returns here, before the writer is
         // woken for it.
         auto credit = std::move(chunk_credit);
-        status = stream.store_body(bytes, std::move(credit), total_limit, backlog_limit);
+        status = stream.store_body(bytes, std::move(credit), backlog_limit);
     }
     if (status != multiplexed_body_store_status::stored) {
         stream.discard_unread_body();
-    }
-    if (status == multiplexed_body_store_status::backlog_overflow) {
-        reset_stream(true);
-        return;
-    }
-    if (status == multiplexed_body_store_status::stored) {
-        if (auto* signal = stream.signal()) {
-            signal->wake();
+        if (status == multiplexed_body_store_status::backlog_overflow) {
+            cancel_stream();
+            return;
         }
-        return;
+        stream.mark_body_failure(status == multiplexed_body_store_status::buffer_limit ? http_request_body_failure::buffer_limit : http_request_body_failure::too_large);
+        if (stream.response_committed()) {
+            cancel_stream();
+            return;
+        }
+        wake_writer();
     }
-    stream.mark_body_failure(status == multiplexed_body_store_status::buffer_limit ? http_request_body_failure::buffer_limit : http_request_body_failure::too_large);
-    if (stream.response_committed()) {
-        reset_stream(true);
-        return;
-    }
-    wake_writer();
+    // A deferred HTTP/3 request observes the queue and failure at dispatch.
     if (auto* signal = stream.signal()) {
         signal->wake();
-    } else if (!admit_stream()) {
-        reset_stream(false);
     }
 }
 

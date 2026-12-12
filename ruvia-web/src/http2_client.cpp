@@ -639,7 +639,10 @@ void http_client_connection::publish_http2_head(http2_stream& stream, http_strea
     restart_http2_stream_read(stream);
 }
 
-void http_client_connection::consume_http2_data(http_stream_id stream_id, std::string_view bytes_value, http_received_data_credit credit) {
+void http_client_connection::consume_http2_data(http_stream_data_event& event) {
+    const auto stream_id = event.stream_id();
+    const auto bytes_value = event.text();
+    auto credit = std::move(event).take_credit();
     auto* stream = find_http2_stream(stream_id);
     if (stream == nullptr || stream->complete_ || stream->failed()) {
         // Unretained credits return on destruction, including failed or
@@ -711,9 +714,8 @@ void http_client_connection::on_http2_event(http2_event& event) {
         }
         try {
             const auto content_signal = interim->request_content_signal();
-            auto head = std::move(*interim).take_head();
-            stream->state_->retain_informational(head.status(), std::move(head).take_headers(), content_signal);
             auto& state_value = *stream->state_;
+            state_value.retain_informational(std::move(*interim).take_head(), content_signal);
             queue_multiplexed_client_informational(pool_.tasks(), state_value, stream->timer_, *stream->timeout_, borrowed_operations_, [this]() noexcept {
                 if (--borrowed_operations_ == 0) {
                     pool_.connection_retired();
@@ -758,7 +760,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
             fail_http2_stream(*stream, std::current_exception(), true);
         }
     } else if (auto* chunk = event.data()) {
-        consume_http2_data(chunk->stream_id(), chunk->text(), std::move(*chunk).take_credit());
+        consume_http2_data(*chunk);
     } else if (const auto* tunnel_end = event.tunnel_end()) {
         if (auto* stream = find_http2_stream(tunnel_end->stream_id()); stream != nullptr && !stream->failed()) {
             auto& state_value = *stream->state_;

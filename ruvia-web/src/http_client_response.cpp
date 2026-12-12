@@ -613,6 +613,47 @@ void configure_http_client_response_decoding(http_client_response_state& state_v
     throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP response body decoding timed out");
 }
 
+void http_client_response_state::retain_informational(http_client_response_head&& received, std::optional<http_client_request_content_signal> request_content_signal) {
+    // The packed block contains exactly the names and values. Decoders bound
+    // each head's field count; only the byte limit spans multiple heads.
+    const auto& fields = received.headers();
+    auto budget = informational_budget_;
+    if (!budget.add(fields.storage_bytes()) || !budget.add(saturating_mul(fields.size(), http_field_line_overhead))) {
+        throw http_client_error(make_error_code(http_client_errc::protocol_error), "informational response metadata exceeds byte limit");
+    }
+
+    // Even fieldless heads consume vector storage. Reserve before taking
+    // ownership so a failure leaves the previous heads and their charge intact.
+    const auto heap = saturating_add(informational_heap_, fields.heap_bytes());
+    constexpr auto entry_bytes = sizeof(http_client_informational_response);
+    const auto capacity = informational_.capacity();
+    if (capacity == informational_.size()) {
+        const auto target = (std::max)(capacity + 1, (std::min)(informational_.max_size(), saturating_mul(capacity, 2)));
+        informational_reservation_.resize_to(saturating_add(saturating_mul(target, entry_bytes), heap));
+        try {
+            informational_.reserve(target);
+            if (informational_.capacity() != target) {
+                informational_reservation_.resize_to(saturating_add(saturating_mul(informational_.capacity(), entry_bytes), heap));
+            }
+        } catch (...) {
+            informational_reservation_.shrink_to(saturating_add(saturating_mul(informational_.capacity(), entry_bytes), informational_heap_));
+            throw;
+        }
+    } else {
+        informational_reservation_.resize_to(saturating_add(saturating_mul(capacity, entry_bytes), heap));
+    }
+
+    http_client_informational_response head(received.status());
+    head.headers_ = std::move(received).take_headers();
+    informational_.push_back(std::move(head));
+    informational_budget_ = budget;
+    informational_heap_ = heap;
+    if (upload_ && request_content_signal == http_client_request_content_signal::continue_) {
+        upload_->content_released_ = true;
+        upload_->output_.notify_chunk();
+    }
+}
+
 void retain_http_client_binary_response_head(http_client_response_state& state_value, http_client_response_head&& head) {
     state_value.content_length_ = head.content_length();
     state_value.set_headers(std::move(head).take_headers());

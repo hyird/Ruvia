@@ -370,8 +370,8 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
             head.emplace(std::move(*parsed));
             break;
         }
-        auto informational = std::move(*parsed).take_head();
-        state_value.retain_informational(informational.status(), std::move(informational).take_headers(), parsed->plan().request_content_signal());
+        const auto content_signal = parsed->plan().request_content_signal();
+        state_value.retain_informational(std::move(*parsed).take_head(), content_signal);
         read_buffer.consume(parse_result.consumed_bytes());
         // No further transport input or parsing while the consumer is suspended.
         if (state_value.informational_callback_) {
