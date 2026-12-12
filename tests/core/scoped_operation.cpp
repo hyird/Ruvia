@@ -1036,13 +1036,11 @@ TEST(Ruvia, scoped_operation_result_survives_join_after_frame_release) {
         EXPECT_EQ(result_value.bytes_.size(), 2048U);
         EXPECT_EQ(result_resource.live_allocations(), allocations_per_result);
         {
-            auto repeated_root = loop.submit([&]() -> ruvia::task<owned_result> {
-                ruvia::operation_scope repeated_scope(worker_value);
-                auto repeated = repeated_scope.attach(return_with_payload(tracked_payload(1024, 'q', &parameter_resource), result_resource));
-                co_return co_await std::move(repeated);
-            }())
-                                     .take_value();
-            auto repeated_result = std::move(repeated_root).take_value();
+            const auto repeat = [](const ruvia::worker_ref& worker, payload_counter& parameters, payload_counter& results) -> ruvia::task<owned_result> {
+                ruvia::operation_scope repeated_scope(worker);
+                co_return co_await repeated_scope.attach(return_with_payload(tracked_payload(1024, 'q', &parameters), results));
+            };
+            auto repeated_result = loop.submit(repeat(worker_value, parameter_resource, result_resource)).take_value().take_value();
             EXPECT_EQ(parameter_resource.live_allocations(), 0U);
             EXPECT_EQ(result_resource.live_allocations(), 2 * allocations_per_result);
             EXPECT_EQ(result_value.bytes_.find_first_not_of('r'), std::string::npos);
