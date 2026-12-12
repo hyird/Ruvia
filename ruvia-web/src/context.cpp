@@ -12,7 +12,6 @@
 #include <limits>
 #include <memory>
 #include <new>
-#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -1063,59 +1062,71 @@ request_query_cache::request_query_cache(std::string_view raw_query) {
     });
 }
 
-void request_query_cache::index_values() {
+void request_query_cache::index_remaining_values() {
     const auto fields = fields_.entries();
+    const auto remaining = fields.size() - values_.size();
+    const auto key = [fields](std::size_t index) noexcept {
+        return fields[index].name();
+    };
     // Count adjacent groups while checking whether wire order is usable.
-    std::size_t group_count = 1;
+    std::size_t groups = 1;
     for (std::size_t i = 1; i < fields.size(); ++i) {
-        const auto comparison = fields[i - 1].name().compare(fields[i].name());
+        const auto comparison = key(i - 1).compare(key(i));
         if (comparison > 0) {
-            group_count = 0;
+            groups = 0;
             break;
         }
         if (comparison != 0) {
-            ++group_count;
+            ++groups;
         }
     }
-    values_.reserve(fields.size());
-    if (group_count == 1) {
-        for (const auto& field : fields) {
-            values_.push_back(field.value());
-        }
-        return;
-    }
+
     constexpr std::size_t inline_capacity = 32;
     std::array<std::size_t, inline_capacity> local;
     std::unique_ptr<std::size_t[]> overflow;
     std::span<std::size_t> order;
-    if (group_count == 0) {
-        if (fields.size() <= local.size()) {
-            order = std::span(local).first(fields.size());
-        } else {
-            overflow = std::make_unique_for_overwrite<std::size_t[]>(fields.size());
-            order = {overflow.get(), fields.size()};
+    if (groups != 0) {
+        // The first result is a single contiguous run in sorted input.
+        if (!values_.empty()) {
+            --groups;
         }
-        std::iota(order.begin(), order.end(), std::size_t{0});
-        std::ranges::sort(order, [fields](std::size_t left, std::size_t right) noexcept {
-            const auto comparison = fields[left].name().compare(fields[right].name());
-            return comparison == 0 ? left < right : comparison < 0;
-        });
-        group_count = 1;
-        for (std::size_t i = 1; i < order.size(); ++i) {
-            if (fields[order[i - 1]].name() != fields[order[i]].name()) {
-                ++group_count;
+    } else {
+        if (remaining <= local.size()) {
+            order = std::span(local).first(remaining);
+        } else {
+            overflow = std::make_unique_for_overwrite<std::size_t[]>(remaining);
+            order = {overflow.get(), remaining};
+        }
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            if (i < first_field_ || key(i) != key(first_field_)) {
+                order[count++] = i;
+            }
+        }
+        if (!std::ranges::is_sorted(order, {}, key)) {
+            std::ranges::sort(order, [key](std::size_t left, std::size_t right) noexcept {
+                const auto comparison = key(left).compare(key(right));
+                return comparison == 0 ? left < right : comparison < 0;
+            });
+        }
+        groups = 1;
+        for (std::size_t i = 1; i < remaining; ++i) {
+            if (key(order[i - 1]) != key(order[i])) {
+                ++groups;
             }
         }
     }
-
-    // Finish both allocations before publishing values so a failed lookup can retry.
-    groups_.reserve(group_count);
+    // A first miss hasn't reserved any storage. Finish all allocations
+    // before appending so failure leaves published views intact for retry.
+    values_.reserve(fields.size());
+    groups_ = std::make_unique_for_overwrite<group_type[]>(groups);
+    const auto skip = values_.size();
     std::string_view previous;
-    for (std::size_t i = 0; i < fields.size(); ++i) {
-        const auto index = order.empty() ? i : order[i];
+    for (std::size_t i = 0; i < remaining; ++i) {
+        const auto index = order.empty() ? (i < first_field_ ? i : i + skip) : order[i];
         const auto& field = fields[index];
         if (i == 0 || previous != field.name()) {
-            groups_.push_back({index, i});
+            groups_[group_count_++] = {index, values_.size()};
             previous = field.name();
         }
         values_.push_back(field.value());
@@ -1123,24 +1134,45 @@ void request_query_cache::index_values() {
 }
 
 std::span<const std::string_view> request_query_cache::values(std::string_view name) & {
-    if (values_.empty()) {
-        if (fields_.empty()) {
+    if (first_field_ < fields_.size()) {
+        if (values_.empty()) {
+            const auto fields = fields_.entries();
+            const auto first = std::ranges::find(fields, name, &http_header_view::name);
+            if (first == fields.end()) {
+                first_field_ = fields.size();
+                return {};
+            }
+            // Later groups must not relocate this span.
+            values_.reserve(fields.size());
+            first_field_ = static_cast<std::size_t>(first - fields.begin());
+            values_.push_back(first->value());
+            for (auto it = first + 1; it != fields.end(); ++it) {
+                if (it->name() == name) {
+                    values_.push_back(it->value());
+                }
+            }
+            return values_;
+        }
+        if (fields_[first_field_].name() == name) {
+            return std::span<const std::string_view>(values_).first(groups_ ? groups_[0].begin_ : values_.size());
+        }
+    }
+    if (!groups_) {
+        if (values_.size() == fields_.size()) {
             return {};
         }
-        index_values();
-    }
-    if (groups_.empty()) {
-        return fields_[0].name() == name ? std::span<const std::string_view>(values_) : std::span<const std::string_view>{};
+        index_remaining_values();
     }
     const auto group_name = [this](const group_type& group) noexcept {
         return fields_[group.first_field_].name();
     };
-    const auto group = std::ranges::lower_bound(groups_, name, {}, group_name);
-    if (group == groups_.end() || group_name(*group) != name) {
+    const std::span<const group_type> groups(groups_.get(), group_count_);
+    const auto group = std::ranges::lower_bound(groups, name, {}, group_name);
+    if (group == groups.end() || group_name(*group) != name) {
         return {};
     }
     const auto next = group + 1;
-    const auto end = next == groups_.end() ? values_.size() : next->begin_;
+    const auto end = next == groups.end() ? values_.size() : next->begin_;
     return std::span<const std::string_view>(values_).subspan(group->begin_, end - group->begin_);
 }
 

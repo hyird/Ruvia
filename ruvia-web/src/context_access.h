@@ -377,16 +377,19 @@ public:
 private:
     std::string decoded_bytes_;
     request_name_value_list fields_{request_name_value_list_access::make()};
-    // The first multi-value lookup populates values_ without reordering
-    // fields_. Only distinct keys need an index; the next start gives the end.
+    // Keep the first requested group at the front. Later lookups append the
+    // other groups in key order without reallocating any published views.
     struct group_type final {
         std::size_t first_field_;
         std::size_t begin_;
     };
-    std::vector<group_type> groups_;
+    // A first miss records fields_.size(), so the next lookup indexes every key.
+    std::size_t first_field_{0};
+    std::size_t group_count_{0};
+    std::unique_ptr<group_type[]> groups_;
     std::vector<std::string_view> values_;
 
-    void index_values();
+    void index_remaining_values();
 };
 
 // Owns every request-local context value that is not a borrowed pointer: lazy

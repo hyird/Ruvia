@@ -354,6 +354,35 @@ TEST(Ruvia, context_request_encoded_query_duplicates_never_select_a_unique_value
     });
 }
 
+TEST(Ruvia, context_request_queries_keep_a_middle_group_when_reading_both_neighbors) {
+    const auto request = make_request("/?a=first&%62=one&b=two&c=last");
+    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
+        const auto query = context_value.request();
+        const auto middle = query.queries("b");
+        const auto last = query.queries("c");
+        const auto first = query.queries("a");
+        const auto again = query.queries("b");
+        EXPECT_TRUE(first.size() == 1 && first.front() == "first");
+        EXPECT_TRUE(last.size() == 1 && last.front() == "last");
+        EXPECT_TRUE(middle.size() == 2 && middle[0] == "one" && middle[1] == "two");
+        EXPECT_TRUE(again.size() == 2 && again[0] == "one" && again[1] == "two");
+        co_return;
+    });
+}
+
+TEST(Ruvia, context_request_queries_find_interleaved_values_after_a_miss) {
+    const auto request = make_request("/?z=first&=unnamed&%7a=last");
+    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
+        const auto query = context_value.request();
+        EXPECT_TRUE(query.queries("absent").empty());
+        const auto values = query.queries("z");
+        const auto unnamed = query.queries("");
+        EXPECT_TRUE(unnamed.size() == 1 && unnamed.front() == "unnamed");
+        EXPECT_TRUE(values.size() == 2 && values[0] == "first" && values[1] == "last");
+        co_return;
+    });
+}
+
 TEST(Ruvia, context_request_queries_use_empty_span_only_for_missing_name) {
     auto request = make_request("/?empty=&flag&value=x");
 
