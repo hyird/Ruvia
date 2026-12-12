@@ -128,11 +128,12 @@ public:
     // from its owner, a stop notification, or the stack holding an unfinished
     // admission for this worker throws logic_error instead of waiting on itself.
     void join();
-    // Requests stop, drains a cold runtime on an owner thread if needed, waits
-    // asynchronously for the owner run to complete, and joins the owner thread
-    // before resuming on caller. Rejects non-caller threads and join-dependency
-    // violations with std::logic_error without blocking caller's event loop.
-    [[nodiscard]] task<void> async_join(const worker_ref& caller) & RUVIA_LIFETIMEBOUND;
+    // Snapshots the target and caller before returning the cold task. Starting
+    // it after target destruction observes the completed join. Otherwise requests
+    // stop and joins the owner thread (draining a cold runtime if needed) without
+    // blocking caller's event loop. Wrong caller or join dependencies throw
+    // std::logic_error at task start.
+    [[nodiscard]] task<void> async_join(const worker_ref& caller) &;
     task<void> async_join(const worker_ref&) && = delete;
     // Takes reporting ownership of the first failure, if any: destruction no
     // longer reports a failure observed here. Later calls return the same failure.

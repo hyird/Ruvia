@@ -3274,7 +3274,6 @@ concept can_async_join = requires(runtime_type&& runtime, const worker_ref& work
 
 static_assert(can_async_join<worker_runtime&>);
 static_assert(!can_async_join<worker_runtime&&>);
-static_assert(std::is_invocable_r_v<task<void>, task<void> (worker_runtime::*)(const worker_ref&) &, worker_runtime&, const worker_ref&>);
 
 }  // namespace ruvia::test::runtime_worker_tests
 
@@ -3312,6 +3311,24 @@ TEST(Ruvia, worker_runtime_async_join_rejects_wrong_caller_and_reserved_post) {
     EXPECT_THROW(std::rethrow_exception(failure), std::logic_error);
 
     target.join();
+    pool.join();
+}
+
+TEST(Ruvia, worker_runtime_cold_join_does_not_stop_a_replacement_at_the_same_address) {
+    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    pool.start();
+    const auto caller = pool.loop(0);
+    std::optional<ruvia::worker_runtime> target(std::in_place);
+    auto lifetime = std::make_shared<int>(1);
+    const std::weak_ptr<int> observed = lifetime;
+    target->configure({.startup_ = [owned = std::move(lifetime)] {}});
+    auto pending = target->async_join(caller.worker());
+    EXPECT_TRUE(target->worker().accepting());
+    target.emplace();
+    EXPECT_TRUE(observed.expired());
+    caller.submit(std::move(pending)).take_value().take_value();
+    EXPECT_TRUE(target->worker().accepting());
+    target->join();
     pool.join();
 }
 

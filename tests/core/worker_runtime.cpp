@@ -602,6 +602,24 @@ TEST(Ruvia, worker_runtime_first_failure_wakes_waiters_and_reaches_hook_once) {
     EXPECT_EQ(runtime.state(), state::stopped);
 }
 
+TEST(Ruvia, worker_runtime_failure_hook_keeps_its_capture_through_reentrant_destruction) {
+    auto runtime = std::make_unique<ruvia::worker_runtime>();
+    auto lifetime = std::make_shared<int>(1);
+    const std::weak_ptr<int> observed = lifetime;
+    bool survived = false;
+    runtime->configure({.failure_ = [&runtime, &survived, &observed, owned = std::move(lifetime)](std::exception_ptr) noexcept {
+        // Snapshot the observers so the check itself never depends on a retired closure.
+        auto& result = survived;
+        const auto& witness = observed;
+        runtime.reset();
+        result = !witness.expired();
+    }});
+    const bool first = runtime->fail(std::make_exception_ptr(std::runtime_error("external failure")));
+    EXPECT_TRUE(first);
+    EXPECT_TRUE(survived);
+    EXPECT_TRUE(observed.expired());
+}
+
 TEST(Ruvia, worker_runtime_serve_failure_fails_the_runtime) {
     ruvia::worker_runtime runtime;
     runtime.configure({

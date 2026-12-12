@@ -775,7 +775,7 @@ flowchart LR
 | `move_only_function<void()> serve_` | 就绪后 `request_serve()` 时在拥有线程调用一次；返回即发布服务态，抛出使运行时失败 |
 | `move_only_function<void() noexcept> stop_admission_` | 派发准入与停机通知关闭后在拥有线程运行；自定义策略须在外部生产者静默后调用 `finalize()`；为空时停止即 finalize |
 | `move_only_function<void() noexcept> finalize_` | finalize 释放工作守卫时在拥有线程调用一次，退役领域资源；之后在途 I/O 与续体仍会排空；目标移动与析构可重入 `finalize()` |
-| `move_only_function<void(std::exception_ptr) noexcept> failure_` | 只为首个失败调用一次，在报告线程上（逃逸失败为拥有线程，`fail()` 为调用方线程）锁外同步执行；**配置非空 `failure_` 时，首个失败在记录时即标记为已观察，`~worker_runtime()` 析构不再重复上报至 `report_unhandled_failure`** |
+| `move_only_function<void(std::exception_ptr) noexcept> failure_` | 只为首个失败调用一次，在报告线程上（逃逸失败为拥有线程，`fail()` 为调用方线程）锁外同步执行。回调捕获保活至调用结束；在非 Worker 线程中重入析构仍须满足 `join()` 的依赖约束。配置非空 `failure_` 时，首个失败在记录时即标记为已观察，析构不再重复上报 |
 | `move_only_function<void() noexcept> shutdown_` | 在拥有线程执行终止清理：I/O 和已接收的完成处理器已排空，派发端点已分离。此时 `worker().is_current()` 仍为真，但 `worker().valid()` 已为假，不再接收完成投递 |
 
 **`class worker_runtime final`**：Worker 线程、`io_context`、派发器与生命周期的唯一所有者；必须存活到 `join()`。
@@ -797,7 +797,7 @@ flowchart LR
 | `[[nodiscard]] bool post_control(move_only_function<void()> control) noexcept;` | 冷路径生命周期控制，与 finalize 串行；仅在 `running` 态且工作守卫未释放时接受并返回 `true`，**启动前的 `ready` 态与停止开始后均返回 `false`**；接受后若 `control` 为空触发 `std::terminate()`，执行抛异常使运行时失败 |
 | `void finalize() noexcept;` | 可靠的拥有线程二阶段控制，首次调用生效；不停止 `io_context` |
 | `void join();` | 建立线程屏障：启动前即被停止时，先等待外部停止派发，再完成拥有者亲和的排空；并发 join 等待同一屏障；不重抛运行失败，所有者全部 join 后再检查或重抛；从拥有线程、`worker_shutdown_observer` 通知栈、正在当前线程执行的本运行时 `request_stop()` 派发栈（含通知所属 `worker_group` 期间重入）或持有本 Worker 未完成投递预留的调用栈调用时抛 `std::logic_error` |
-| `[[nodiscard]] task<void> async_join(const worker_ref& caller) & RUVIA_LIFETIMEBOUND;` | 跨平台异步 join：创建冷任务时不校验亲和，**在 `co_await` 启动时**校验 `caller.is_current()` 与 `join()` 同套依赖冲突（违约均抛 `std::logic_error`）；不阻塞 `caller` 事件循环，请求停机（冷运行时按需建排空线程）、由共享保活内部状态的后台 join 线程完成原生线程汇合并在释放运行时状态后再经 `caller.defer_resume` 恢复（与其他线程并发同步 `join()` 及随后的 `~worker_runtime()` 安全交错）；并发异步等待者共享同一 join 线程 |
+| `[[nodiscard]] task<void> async_join(const worker_ref& caller) &;` | 创建冷任务时固定目标并复制 `caller`，不延长宿主寿命。**在 `co_await` 启动时**校验 `caller.is_current()`，原目标已析构则汇合已完成；否则检查与 `join()` 相同的依赖冲突（违约均抛 `std::logic_error`）。请求停机后由共享的后台线程完成原生汇合（冷运行时按需建排空线程），释放保活状态后经 `caller.defer_resume` 恢复；不阻塞 `caller` 事件循环，可与同步 `join()` 及随后的宿主析构并发 |
 | `task<void> async_join(const worker_ref&) && = delete;` | 拒绝临时运行时 |
 | `[[nodiscard]] std::exception_ptr observe_failure() noexcept;` | 接管首个失败的上报责任，析构不再上报；重复调用返回同一失败 |
 | `[[nodiscard]] worker_runtime_state state() const noexcept;` | 当前状态 |

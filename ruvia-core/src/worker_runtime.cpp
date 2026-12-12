@@ -42,86 +42,19 @@ namespace {
     throw std::invalid_argument("invalid worker I/O policy");
 }
 
-class runtime_lifecycle final {
-public:
-    [[nodiscard]] bool start() noexcept {
-        auto expected = worker_runtime_state::ready;
-        return state_.compare_exchange_strong(expected, worker_runtime_state::running, std::memory_order_acq_rel, std::memory_order_acquire);
-    }
-
-    [[nodiscard]] bool request_stop() noexcept {
-        auto observed_value = state_.load(std::memory_order_acquire);
-        while (observed_value == worker_runtime_state::ready || observed_value == worker_runtime_state::running) {
-            if (state_.compare_exchange_weak(observed_value, worker_runtime_state::stopping, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void complete_stop() noexcept {
-        auto expected = worker_runtime_state::stopping;
-        (void)state_.compare_exchange_strong(expected, worker_runtime_state::stopped, std::memory_order_acq_rel, std::memory_order_acquire);
-    }
-
-    [[nodiscard]] worker_runtime_state state() const noexcept {
-        return state_.load(std::memory_order_acquire);
-    }
-
-private:
-    std::atomic<worker_runtime_state> state_{worker_runtime_state::ready};
-};
-
-// The first failure of a runtime owner, kept until the owner rethrows it or
-// hands it to the unhandled-failure diagnostic. Later failures lose. The owner
-// guards it with its own lifecycle lock so recording and waking its waiters
-// stay one critical section.
-class first_failure final {
-public:
-    // Returns true for the winning failure. `observed` records that a consumer
-    // (such as a failure hook) already owns it.
-    [[nodiscard]] bool record(std::exception_ptr failure, bool observed) noexcept {
-        if (failure == nullptr || first_ != nullptr) {
-            return false;
-        }
-        first_ = std::move(failure);
-        observed_ = observed;
-        return true;
-    }
-
-    [[nodiscard]] const std::exception_ptr& first() const noexcept {
-        return first_;
-    }
-
-    [[nodiscard]] bool failed() const noexcept {
-        return first_ != nullptr;
-    }
-
-    // Returns the first failure, if any, for the caller to rethrow.
-    [[nodiscard]] std::exception_ptr observe() noexcept {
-        observed_ = true;
-        return first_;
-    }
-
-    // Releases a first failure nobody observed; the caller must rethrow or
-    // report it. A later failure may then become the next first one.
-    [[nodiscard]] std::exception_ptr take_unobserved() noexcept {
-        if (observed_) {
-            return {};
-        }
-        return std::exchange(first_, nullptr);
-    }
-
-private:
-    std::exception_ptr first_;
-    bool observed_{false};
-};
 }  // namespace
+
 class worker_runtime::impl_type final {
 public:
     enum class phase_type : std::uint8_t { pending,
         reached,
         aborted };
+
+    enum class failure_delivery : std::uint8_t {
+        unobserved,
+        rethrown,
+        notify_hook,
+    };
 
     impl_type(detail::worker_queue_capacity capacity, worker_io_policy policy, blocking_pool* pool) :
         io_context_(asio::config_from_concurrency_hint(concurrency_hint(policy))),
@@ -148,15 +81,15 @@ public:
     }
 
     // Returns true for the winning failure.
-    [[nodiscard]] bool record_failure(std::exception_ptr failure, bool observed) noexcept {
+    [[nodiscard]] bool record_failure(std::exception_ptr failure, failure_delivery delivery) noexcept {
         {
             const std::lock_guard lock(mutex_);
-            if (group_ != nullptr && group_->failure_admission_closed_.load(std::memory_order_acquire)) {
+            if (failure_ || (group_ != nullptr && group_->failure_admission_closed_.load(std::memory_order_acquire))) {
                 return false;
             }
-            if (!failure_.record(failure, observed)) {
-                return false;
-            }
+            // Only the winner reads the hook; it can then move the target unlocked.
+            failure_observed_ = delivery == failure_delivery::rethrown || (delivery == failure_delivery::notify_hook && hooks_.failure_);
+            failure_ = failure;
         }
         // Publish the cause before stopping another member wakes a group phase
         // waiter. The user's failure hook remains a separate notification.
@@ -167,7 +100,7 @@ public:
 
     void bind_group(worker_group& group, worker_runtime& member) {
         const std::lock_guard lock(mutex_);
-        if (group_ != nullptr || group_notifications_ != 0 || failure_.failed() || lifecycle_.state() != worker_runtime_state::ready) {
+        if (group_ != nullptr || group_notifications_ != 0 || failure_ || state() != worker_runtime_state::ready) {
             throw std::logic_error("worker group member must be cold and belong to one group");
         }
         group_ = &group;
@@ -211,25 +144,33 @@ public:
     }
 
     bool fail(std::exception_ptr failure) noexcept {
-        const bool first = record_failure(failure, static_cast<bool>(hooks_.failure_));
-        if (failure != nullptr) {
-            request_stop();
+        if (!failure) {
+            return false;
         }
-        if (first && hooks_.failure_) {
-            hooks_.failure_(std::move(failure));
+        const bool first = record_failure(failure, failure_delivery::notify_hook);
+        request_stop();
+        if (first) {
+            // The reporting thread can destroy the runtime from inside the hook.
+            if (auto hook = std::move(hooks_.failure_)) {
+                hook(std::move(failure));
+            }
         }
         return first;
     }
 
     [[nodiscard]] std::exception_ptr unobserved_failure() noexcept {
         const std::lock_guard lock(mutex_);
-        return failure_.take_unobserved();
+        return failure_observed_ ? nullptr : std::exchange(failure_, nullptr);
+    }
+
+    [[nodiscard]] worker_runtime_state state() const noexcept {
+        return state_.load(std::memory_order_acquire);
     }
 
     void configure(worker_runtime_hooks hooks) {
         {
             const std::lock_guard lock(mutex_);
-            if (configured_ || lifecycle_.state() != worker_runtime_state::ready) {
+            if (configured_ || state() != worker_runtime_state::ready) {
                 throw std::logic_error("worker runtime hooks must be configured once before launch");
             }
             configured_ = true;
@@ -267,8 +208,8 @@ public:
     }
 
     void run_stop_admission() noexcept {
-        if (hooks_.stop_admission_) {
-            hooks_.stop_admission_();
+        if (auto hook = std::move(hooks_.stop_admission_)) {
+            hook();
         } else {
             finalize();
         }
@@ -306,17 +247,18 @@ public:
             throw std::logic_error("worker runtime can only be started once");
         }
         start_called_ = true;
-        if (!lifecycle_.start()) {
+        if (state() != worker_runtime_state::ready) {
             return false;
         }
+        state_.store(worker_runtime_state::running, std::memory_order_release);
         try {
             thread_ = detail::runtime_thread(run_on_thread<true>, this);
         } catch (...) {
             const auto failure = std::current_exception();
             lock.unlock();
-            (void)record_failure(failure, true);
+            (void)record_failure(failure, failure_delivery::rethrown);
             request_stop();
-            std::rethrow_exception(failure);
+            throw;
         }
         return true;
     }
@@ -324,7 +266,7 @@ public:
     void mark_ready() noexcept {
         {
             const std::lock_guard lock(mutex_);
-            if (ready_ != phase_type::pending || lifecycle_.state() != worker_runtime_state::running) {
+            if (ready_ != phase_type::pending || state() != worker_runtime_state::running) {
                 return;
             }
             ready_ = phase_type::reached;
@@ -334,11 +276,11 @@ public:
 
     [[nodiscard]] bool wait_for(const phase_type& phase) {
         std::unique_lock lock(mutex_);
-        if (lifecycle_.state() == worker_runtime_state::ready) {
+        if (state() == worker_runtime_state::ready) {
             throw std::logic_error("worker runtime has not been launched");
         }
         const auto resolved = [&] {
-            return phase != phase_type::pending || failure_.failed();
+            return phase != phase_type::pending || failure_ != nullptr;
         };
         if (!resolved()) {
             if (worker_.is_current()) {
@@ -347,7 +289,8 @@ public:
             }
             phase_changed_.wait(lock, resolved);
         }
-        if (const auto failure = failure_.observe()) {
+        if (const auto failure = failure_) {
+            failure_observed_ = true;
             lock.unlock();
             std::rethrow_exception(failure);
         }
@@ -372,12 +315,12 @@ public:
     }
 
     void apply_serve() noexcept {
-        if (lifecycle_.state() != worker_runtime_state::running) {
+        if (state() != worker_runtime_state::running) {
             return;
         }
         try {
-            if (hooks_.serve_) {
-                hooks_.serve_();
+            if (auto hook = std::move(hooks_.serve_)) {
+                hook();
             }
         } catch (...) {
             (void)fail(std::current_exception());
@@ -385,7 +328,7 @@ public:
         }
         {
             const std::lock_guard lock(mutex_);
-            if (serving_ != phase_type::pending || lifecycle_.state() != worker_runtime_state::running) {
+            if (serving_ != phase_type::pending || state() != worker_runtime_state::running) {
                 return;
             }
             serving_ = phase_type::reached;
@@ -406,8 +349,10 @@ public:
         bool dispatch = false;
         {
             const std::lock_guard lock(mutex_);
-            dispatch = lifecycle_.request_stop();
+            const auto current = state();
+            dispatch = current == worker_runtime_state::ready || current == worker_runtime_state::running;
             if (dispatch) {
+                state_.store(worker_runtime_state::stopping, std::memory_order_release);
                 // Stop notifications can query the barriers synchronously,
                 // even when another caller closes the dispatcher first.
                 abort_pending_phases_locked();
@@ -439,7 +384,7 @@ public:
     }
 
     [[nodiscard]] bool post_control(move_only_function<void()> control) noexcept {
-        if (lifecycle_.state() != worker_runtime_state::running) {
+        if (state() != worker_runtime_state::running) {
             return false;
         }
         return stop_.post_control(std::move(control));
@@ -456,25 +401,26 @@ public:
         };
         try {
             dispatcher_->run_context([this, launch_startup] {
-                if (launch_startup && hooks_.startup_) {
-                    hooks_.startup_();
+                if (launch_startup) {
+                    if (auto hook = std::move(hooks_.startup_)) {
+                        hook();
+                    }
                 }
             }, report_failure, [this]() noexcept {
-                if (hooks_.shutdown_) {
-                    hooks_.shutdown_();
+                if (auto hook = std::move(hooks_.shutdown_)) {
+                    hook();
                 }
             });
         } catch (...) {
-            (void)record_failure(std::current_exception(), false);
+            (void)record_failure(std::current_exception(), failure_delivery::unobserved);
             dispatcher_->detach_context();
         }
         {
             const std::lock_guard lock(mutex_);
-            (void)lifecycle_.request_stop();
             abort_pending_phases_locked();
+            state_.store(worker_runtime_state::stopped, std::memory_order_release);
         }
         phase_changed_.notify_all();
-        lifecycle_.complete_stop();
     }
 
     template <bool launch_startup>
@@ -522,8 +468,7 @@ public:
                 // post-join drain takes this same mutex before finishing, and
                 // shared ownership keeps impl_type alive across concurrent
                 // synchronous join() + ~worker_runtime().
-                auto pinned = owner_;
-                detail::runtime_thread([pinned = std::move(pinned)]() mutable noexcept {
+                detail::runtime_thread([pinned = owner_]() mutable noexcept {
                     join_on_thread(std::move(pinned));
                 }).detach();
                 owner_->async_join_running_ = true;
@@ -569,13 +514,16 @@ public:
         }
     }
 
-    [[nodiscard]] static task<void> async_join(worker_runtime& owner, worker_ref caller) {
+    [[nodiscard]] static task<void> async_join(std::weak_ptr<impl_type> target, worker_ref caller) {
         if (!caller.is_current()) {
             throw std::logic_error("worker async join must run on its caller worker");
         }
-        auto impl = owner.impl_;
-        impl->check_join_dependencies();
-        co_await async_join_awaiter{std::move(impl), std::move(caller)};
+        // Destruction joins before releasing the runtime's reference. A cold
+        // task must neither keep its hooks alive nor follow a reused address.
+        if (auto impl = target.lock()) {
+            impl->check_join_dependencies();
+            co_await async_join_awaiter{std::move(impl), std::move(caller)};
+        }
     }
 
     void check_join_dependencies() const {
@@ -645,7 +593,7 @@ public:
             } catch (...) {
                 // Thread creation failure does not waive accepted work or
                 // owner-affine cleanup. Establish owner identity synchronously.
-                (void)record_failure(std::current_exception(), false);
+                (void)record_failure(std::current_exception(), failure_delivery::unobserved);
                 run(false);
             }
         }
@@ -665,13 +613,14 @@ public:
     std::shared_ptr<detail::worker_dispatcher> dispatcher_;
     worker_ref worker_;
     detail::worker_stop_chain stop_;
-    runtime_lifecycle lifecycle_;
-    worker_runtime_hooks hooks_;
+    // All transitions hold mutex_; state() also serves lock-free observers.
     mutable std::mutex mutex_;
+    std::atomic<worker_runtime_state> state_{worker_runtime_state::ready};
     std::condition_variable condition_;
     std::condition_variable phase_changed_;
     detail::runtime_thread thread_;
-    first_failure failure_;
+    std::exception_ptr failure_;
+    bool failure_observed_{};
     phase_type ready_{phase_type::pending};
     phase_type serving_{phase_type::pending};
     bool serve_requested_{};
@@ -688,6 +637,7 @@ public:
     std::size_t group_notifications_{0};
     std::shared_ptr<detail::event_loop_state> loop_;
     bool stop_admission_delegated_{false};
+    worker_runtime_hooks hooks_;
 };
 
 worker_runtime::worker_runtime(worker_runtime_options options) :
@@ -759,21 +709,22 @@ void worker_runtime::join() {
 }
 
 task<void> worker_runtime::async_join(const worker_ref& caller) & {
-    return impl_type::async_join(*this, caller);
+    return impl_type::async_join(impl_, caller);
 }
 
 std::exception_ptr worker_runtime::observe_failure() noexcept {
     const std::lock_guard lock(impl_->mutex_);
-    return impl_->failure_.observe();
+    impl_->failure_observed_ = true;
+    return impl_->failure_;
 }
 
 std::exception_ptr worker_runtime::recorded_failure() const noexcept {
     const std::lock_guard lock(impl_->mutex_);
-    return impl_->failure_.first();
+    return impl_->failure_;
 }
 
 worker_runtime_state worker_runtime::state() const noexcept {
-    return impl_->lifecycle_.state();
+    return impl_->state();
 }
 
 asio::io_context& asio_context(worker_runtime& runtime) noexcept {
@@ -904,8 +855,8 @@ void worker_stop_chain::post_stop_control() noexcept {
 void worker_stop_chain::apply_stop() noexcept {
     if (!stop_applied_) {
         stop_applied_ = true;
-        if (hooks_.stop_admission_) {
-            hooks_.stop_admission_();
+        if (auto hook = std::move(hooks_.stop_admission_)) {
+            hook();
         } else {
             finalize();
         }
