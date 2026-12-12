@@ -33,7 +33,7 @@ class redis_registry;
 
 class db_registry final {
 public:
-    db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& default_config);
+    db_registry(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config);
     db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const db_definition> databases, redis_registry* redis = nullptr);
     db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, std::shared_ptr<db_query_cache_store> store, const db_cache_config& policy);
 #ifdef RUVIA_ENABLE_REDIS

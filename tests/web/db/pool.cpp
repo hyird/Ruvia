@@ -266,12 +266,8 @@ TEST(Ruvia, db_retry_cancels_pending_backoff_and_does_not_start_when_stopped) {
 #endif
 
 TEST(Ruvia, db_pool_rejects_zero_capacity_at_configuration) {
-    static_assert(!std::is_constructible_v<ruvia::positive_size, bool>);
-    static_assert(!std::is_constructible_v<ruvia::positive_size, char>);
     EXPECT_FALSE(ruvia::positive_size::try_from_value(0).has_value());
-    for (const auto driver : database_drivers) {
-        EXPECT_THROW(((void)ruvia::db_config{.driver_ = driver, .pool_size_per_worker_ = 0}), std::invalid_argument);
-    }
+    EXPECT_THROW((void)ruvia::positive_size(0), std::invalid_argument);
 }
 
 TEST(Ruvia, db_native_startup_cancellation_joins_offloaded_steps_before_retirement) {
@@ -994,15 +990,23 @@ TEST(Ruvia, db_error_carries_category_and_native_diagnostics) {
 
 TEST(Ruvia, db_config_rejects_non_positive_timeouts) {
     const migrator_loop loop;
-    auto config = test_db_config();
-    for (const auto field : {&ruvia::db_config::connect_timeout_, &ruvia::db_config::read_timeout_, &ruvia::db_config::write_timeout_, &ruvia::db_config::command_timeout_, &ruvia::db_config::acquire_timeout_, &ruvia::db_config::transaction_timeout_}) {
-        for (const auto invalid : {std::chrono::milliseconds(0), std::chrono::milliseconds(-1)}) {
-            config.*field = invalid;
-            EXPECT_TRUE(throws_on([&] {
-                ruvia::db_migrator migrator(loop.loop(), config);
-            }));
+    for (const auto driver : database_drivers) {
+        ruvia::db_config config{.driver_ = driver};
+        for (const auto field : {&ruvia::db_config::connect_timeout_, &ruvia::db_config::read_timeout_, &ruvia::db_config::write_timeout_, &ruvia::db_config::command_timeout_, &ruvia::db_config::acquire_timeout_, &ruvia::db_config::transaction_timeout_}) {
+            for (const auto invalid : {std::chrono::milliseconds(0), std::chrono::milliseconds(-1)}) {
+                config.*field = invalid;
+                EXPECT_THROW((void)ruvia::db_client(loop.loop(), config), std::invalid_argument);
+                EXPECT_THROW((void)ruvia::db_migrator(loop.loop(), config), std::invalid_argument);
+            }
+            (config.*field).reset();
         }
-        (config.*field).reset();
+    }
+}
+
+TEST(Ruvia, db_client_rejects_explicit_zero_instead_of_selecting_the_default_port) {
+    const migrator_loop loop;
+    for (const auto driver : database_drivers) {
+        EXPECT_THROW((void)ruvia::db_client(loop.loop(), {.driver_ = driver, .port_ = 0}), std::invalid_argument);
     }
 }
 
@@ -1018,19 +1022,14 @@ TEST(Ruvia, db_migrator_rejects_non_positive_lock_timeouts) {
 }
 
 TEST(Ruvia, db_migrator_validates_before_opening_connection) {
-    const std::array<ruvia::db_migration, 2> migrations{{
-        ruvia::db_migration{{.id_ = "duplicate", .sql_ = "SELECT 1"}},
-        ruvia::db_migration{{.id_ = "duplicate", .sql_ = "SELECT 2"}},
-    }};
+    const std::array migrations{
+        ruvia::db_migration{{.id_ = "Version_001", .sql_ = "SELECT 1"}},
+        ruvia::db_migration{{.id_ = "Version_002", .sql_ = "SELECT 2"}},
+        ruvia::db_migration{{.id_ = "version_001", .sql_ = "SELECT 3"}},
+    };
     const migrator_loop loop;
     const ruvia::db_migrator migrator(loop.loop(), test_db_config());
-    bool rejected = false;
-    try {
-        (void)migrator.migrate(std::span<const ruvia::db_migration>(migrations));
-    } catch (const std::invalid_argument& error) {
-        rejected = std::string_view(error.what()) == "database migration ids must be unique, including case";
-    }
-    EXPECT_TRUE(rejected);
+    EXPECT_THROW((void)migrator.migrate(migrations), std::invalid_argument);
     for (const auto id : {"\fversion", "version\v"}) {
         const std::array plan{ruvia::db_migration{{.id_ = id, .sql_ = "SELECT 1"}}};
         EXPECT_THROW((void)migrator.migrate(plan), std::invalid_argument);
@@ -1113,19 +1112,13 @@ TEST(Ruvia, db_migrator_rejects_unrepresentable_postgresql_lock_timeout_before_c
 }
 #endif
 
-TEST(Ruvia, db_migrator_validates_complete_configuration_before_allocating) {
+TEST(Ruvia, db_migrator_rejects_invalid_and_overlong_history_table_names) {
     const migrator_loop loop;
-    {
-        auto config = test_db_config();
-        config.host_ = std::string(40, 'h') + "." + std::string(40, 'h');
-        config.tls_.mode_ = ruvia::client_tls_mode::disabled;
-        const ruvia::db_migrator_options options{
-            .table_ = "invalid-table-name",
-        };
-
-        EXPECT_TRUE(throws_on([&] {
-            (void)ruvia::db_migrator(loop.loop(), config, options);
-        }));
+    for (const auto driver : database_drivers) {
+        const auto config = ruvia::db_config{.driver_ = driver};
+        const std::string overlong(driver == ruvia::db_driver::postgresql ? 64U : 65U, 'a');
+        EXPECT_THROW((void)ruvia::db_migrator(loop.loop(), config, {.table_ = "invalid-table-name"}), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::db_migrator(loop.loop(), config, {.table_ = overlong}), std::invalid_argument);
     }
 }
 

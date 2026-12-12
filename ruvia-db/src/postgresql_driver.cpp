@@ -2287,7 +2287,7 @@ task<void> postgresql_driver::connect(pool_type& pool, std::size_t index, const 
     auto& slot = pool.slot(index);
     slot.session_.statements_.clear();
 
-    std::string_view tls_host = config.tls_host();
+    auto tls_host = config.tls_.tls_host(config.host_);
     if (tls_host.ends_with('.') && !is_client_ip_address(tls_host)) {
         tls_host.remove_suffix(1);
     }

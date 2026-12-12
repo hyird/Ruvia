@@ -19,13 +19,13 @@ struct redisReader;
 #include <asio/io_context.hpp>
 #include <asio/ssl/context.hpp>
 
-#include "config_validation.h"
 #include "redis_codec.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/ip_address.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_orm.h"
@@ -43,30 +43,11 @@ struct redisReader;
 
 namespace ruvia::detail {
 
-inline void validate_redis_config(const redis_config& config) {
-    validate_client_tls_config(config.tls_);
-    validate_client_origin_host(config.host_, "redis host must not be empty", "redis host is invalid");
-    detail::ensure_non_zero_port(config.port_.value(), "redis port must not be zero");
-    detail::ensure_positive_size(config.pool_size_per_worker_.value(), "redis pool size must be greater than zero");
-    detail::ensure_positive_size(config.blocking_pool_size_per_worker_.value(), "redis blocking pool size must be greater than zero");
-    detail::ensure_positive_optional_durations("configured redis timeouts must be greater than zero", config.connect_timeout_, config.command_timeout_, config.acquire_timeout_);
-    detail::ensure_positive_size(config.max_array_depth_.value(), "redis max array depth must be greater than zero");
-    const std::optional<std::size_t> max_reply_bytes = config.max_reply_bytes_ ? std::optional<std::size_t>(config.max_reply_bytes_->value()) : std::nullopt;
-    detail::ensure_positive_optional_size(max_reply_bytes, "configured redis reply byte limit must be greater than zero");
-    validate_client_tcp_config(config.tcp_);
-    detail::ensure_positive_optional_duration(config.subscription_ping_interval_, "redis subscription ping interval must be greater than zero");
-    if (config.protocol_version_.has_value() && *config.protocol_version_ != redis_protocol_version::resp2 && *config.protocol_version_ != redis_protocol_version::resp3) {
-        throw std::invalid_argument("redis protocol version is invalid");
-    }
-}
-
-// Owning runtime form of the ordinary public redis_config value.
 struct redis_config_storage final {
-    redis_config_storage(const redis_config& source_value) :
-        redis_config_storage(validated_config_tag_type{}, validate(source_value)) {}
+    explicit redis_config_storage(const redis_config& config);
 
     std::string host_;
-    std::uint16_t port_;
+    port_number port_;
     std::string username_;
     std::string password_;
     client_tls_config_storage tls_;
@@ -81,32 +62,6 @@ struct redis_config_storage final {
     client_tcp_config tcp_;
     std::optional<timeout_duration> subscription_ping_interval_;
     std::optional<redis_protocol_version> protocol_version_;
-
-private:
-    struct validated_config_tag_type final {};
-
-    [[nodiscard]] static const redis_config& validate(const redis_config& source_value) {
-        validate_redis_config(source_value);
-        return source_value;
-    }
-
-    redis_config_storage(validated_config_tag_type, const redis_config& source_value) :
-        host_(source_value.host_),
-        port_(source_value.port_.value()),
-        username_(source_value.username_),
-        password_(source_value.password_),
-        tls_(source_value.tls_),
-        database_(source_value.database_),
-        pool_size_per_worker_(source_value.pool_size_per_worker_.value()),
-        blocking_pool_size_per_worker_(source_value.blocking_pool_size_per_worker_.value()),
-        connect_timeout_(source_value.connect_timeout_),
-        command_timeout_(source_value.command_timeout_),
-        acquire_timeout_(source_value.acquire_timeout_),
-        max_reply_bytes_(source_value.max_reply_bytes_ ? std::optional<std::size_t>(source_value.max_reply_bytes_->value()) : std::nullopt),
-        max_array_depth_(source_value.max_array_depth_.value()),
-        tcp_(source_value.tcp_),
-        subscription_ping_interval_(source_value.subscription_ping_interval_),
-        protocol_version_(source_value.protocol_version_) {}
 };
 
 using redis_definition_type = named_capability_definition<redis_config_storage>;

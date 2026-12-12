@@ -4,10 +4,12 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
 
+#include "config_validation.h"
 #include "db_config_storage.h"
 #include "db_pool.h"
 #include "db_query_cache.h"
@@ -15,6 +17,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/client_lifecycle.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/worker_capability.h"
 #ifdef RUVIA_ENABLE_REDIS
@@ -23,6 +26,54 @@
 #endif
 
 namespace ruvia::detail {
+
+db_config_storage::db_config_storage(const db_config& config) :
+    driver_(config.driver_),
+    tls_(config.tls_),
+    pool_size_per_worker_(config.pool_size_per_worker_.value()),
+    connect_timeout_(config.connect_timeout_),
+    read_timeout_(config.read_timeout_),
+    write_timeout_(config.write_timeout_),
+    command_timeout_(config.command_timeout_),
+    acquire_timeout_(config.acquire_timeout_),
+    transaction_timeout_(config.transaction_timeout_),
+    statement_policy_(config.statement_policy_) {
+    switch (driver_) {
+        case db_driver::mariadb:
+#ifdef RUVIA_ENABLE_MARIADB
+            port_ = 3306;
+            break;
+#else
+            throw std::invalid_argument("MariaDB support is not enabled");
+#endif
+        case db_driver::postgresql:
+#ifdef RUVIA_ENABLE_POSTGRESQL
+            port_ = 5432;
+            break;
+#else
+            throw std::invalid_argument("PostgreSQL support is not enabled");
+#endif
+        default:
+            throw std::invalid_argument("database driver must be selected");
+    }
+    if (config.port_) {
+        port_ = config.port_->value();
+        ensure_non_zero_port(port_, "database port must not be zero");
+    }
+    if (statement_policy_ != db_statement_policy::cached && statement_policy_ != db_statement_policy::unnamed_one_shot) {
+        throw std::invalid_argument("database statement policy is invalid");
+    }
+    validate_client_origin_host(config.host_, "database host must not be empty", "database host is invalid");
+    // Both drivers pass these to C APIs as NUL-terminated strings.
+    if (config.username_.find('\0') != std::string::npos || config.password_.find('\0') != std::string::npos || config.database_.find('\0') != std::string::npos) {
+        throw std::invalid_argument("database credentials must not contain NUL bytes");
+    }
+    ensure_positive_optional_durations("configured database timeouts must be greater than zero", connect_timeout_, read_timeout_, write_timeout_, command_timeout_, acquire_timeout_, transaction_timeout_);
+    host_ = config.host_;
+    username_ = config.username_;
+    password_ = config.password_;
+    database_ = config.database_;
+}
 
 class db_client_state final : public std::enable_shared_from_this<db_client_state> {
 public:
@@ -73,7 +124,7 @@ private:
 db_client_state::db_client_state(event_loop loop, const db_config& config) :
     loop_(client_lifecycle<db_client_state>::require_loop(std::move(loop))),
     worker_(loop_.worker()),
-    databases_(asio_context(loop_), worker_, config) {}
+    databases_(asio_context(loop_), worker_, db_config_storage(config)) {}
 
 db_client_state::db_client_state(event_loop loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy) :
     loop_(client_lifecycle<db_client_state>::require_loop(std::move(loop))),
@@ -161,7 +212,7 @@ namespace {
 
 }  // namespace
 
-detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& default_config) :
+detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config) :
     entries_(),
     alias_index_()
 #ifdef RUVIA_ENABLE_REDIS
@@ -171,7 +222,7 @@ detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref&
 {
     alias_index_.build({default_capability_alias});
     entries_.reserve(1);
-    add(io_context, worker_value, db_config_storage(default_config));
+    add(io_context, worker_value, std::move(config));
 }
 
 detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const detail::db_definition> databases, redis_registry* redis) :
@@ -186,7 +237,7 @@ detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref&
     alias_index_.build(databases);
     entries_.reserve(databases.size());
     for (const auto& definition : databases) {
-        add(io_context, worker_value, db_config_storage(definition.config_));
+        add(io_context, worker_value, definition.config_);
         if (definition.query_cache_) {
             if (definition.query_cache_->store_) {
                 attach_cache(entries_.size() - 1, worker_value, definition.query_cache_->store_, definition.query_cache_->policy_, definition.config_, definition.alias_);
@@ -211,7 +262,7 @@ detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref&
 }
 
 detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, std::shared_ptr<db_query_cache_store> store, const db_cache_config& policy) :
-    db_registry(io_context, worker_value, config) {
+    db_registry(io_context, worker_value, db_config_storage(config)) {
     attach_cache(0, worker_value, std::move(store), db_cache_config_storage(policy), pool_config(entries_[0].pool_), default_capability_alias);
 }
 
@@ -225,7 +276,7 @@ void detail::db_registry::attach_cache(std::size_t index, const worker_ref& work
 
 #ifdef RUVIA_ENABLE_REDIS
 detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, const redis_executor& redis, const db_cache_config& policy) :
-    db_registry(io_context, worker_value, config) {
+    db_registry(io_context, worker_value, db_config_storage(config)) {
     attach_cache(0, worker_value, redis, db_cache_config_storage(policy), pool_config(entries_[0].pool_), default_capability_alias);
 }
 

@@ -30,7 +30,6 @@
 #include "ruvia/db_entity.h"
 #include "ruvia/db_entity_codec.h"
 #include "ruvia/db_executor.h"
-#include "ruvia/db_migration.h"
 #include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
@@ -1872,31 +1871,6 @@ TEST(Ruvia, db_transaction_operation_views_tighten_inherited_budgets_on_every_ex
             });
         }
     }
-}
-
-TEST(Ruvia, db_config_transaction_timeout_rejects_non_positive_values) {
-    using namespace ruvia;
-    event_loop_pool pool({.loop_count_ = 1});
-    for (const auto driver : drivers) {
-        for (const auto value : {std::chrono::milliseconds(0), std::chrono::milliseconds(-1)}) {
-            const db_config config{.driver_ = driver, .transaction_timeout_ = value};
-            bool client_rejected = false;
-            bool migrator_rejected = false;
-            try {
-                db_client client(pool.loop(0), config);
-            } catch (const std::invalid_argument&) {
-                client_rejected = true;
-            }
-            try {
-                db_migrator migrator(pool.loop(0), config);
-            } catch (const std::invalid_argument&) {
-                migrator_rejected = true;
-            }
-            EXPECT_TRUE(client_rejected);
-            EXPECT_TRUE(migrator_rejected);
-        }
-    }
-    pool.join();
 }
 
 // The holder keeps the transaction while it awaits something else, such as a

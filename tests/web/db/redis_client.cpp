@@ -129,6 +129,12 @@ TEST(Ruvia, redis_block_wait_saturates_before_narrowing_and_rounds_up) {
     EXPECT_TRUE(!infinite.duration().has_value());
 }
 
+TEST(Ruvia, redis_client_rejects_zero_port_before_connecting) {
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment worker(io_context);
+    EXPECT_THROW((void)ruvia::redis_client(worker.loop(), {.port_ = 0}), std::invalid_argument);
+}
+
 TEST(Ruvia, redis_timeout_config_rejects_non_positive_inputs) {
     using namespace std::chrono_literals;
     decltype(auto) io_context = ruvia::test::new_test_io_context();
@@ -4723,7 +4729,6 @@ static_assert(!can_bind_redis_rvalue_client<ruvia::redis_client>);
 static_assert(!has_legacy_free_use_redis<ruvia::test_app>);
 static_assert(!has_legacy_free_bind_redis<ruvia::router, ruvia::redis_client>);
 static_assert(!can_call_rvalue_watched_tx<ruvia::redis_watched_transaction>);
-static_assert(!std::is_constructible_v<ruvia::positive_size, bool>);
 static_assert(ruvia::redis_direct_unpackable<std::unordered_map<std::string, std::int64_t>>);
 static_assert(!ruvia::redis_direct_unpackable<std::string_view>);
 

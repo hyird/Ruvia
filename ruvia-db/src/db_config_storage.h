@@ -7,89 +7,16 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 
-#include "config_validation.h"
 #include "ruvia/client_tls.h"
-#include "ruvia/db_executor.h"
+#include "ruvia/db_config.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_capability.h"
 
 namespace ruvia::detail {
 
-class validated_db_config_view final {
-public:
-    [[nodiscard]] const db_config& get() const noexcept {
-        return *config_;
-    }
-
-private:
-    friend validated_db_config_view validated_db_config(const db_config& config);
-
-    explicit validated_db_config_view(const db_config& config) noexcept :
-        config_(&config) {}
-
-    const db_config* config_;
-};
-
-[[nodiscard]] inline constexpr std::uint16_t default_db_port(db_driver driver) noexcept {
-    switch (driver) {
-        case db_driver::mariadb:
-            return 3306;
-        case db_driver::postgresql:
-            return 5432;
-        default:
-            return 0;
-    }
-}
-
-[[nodiscard]] inline std::uint16_t configured_db_port(const db_config& config) noexcept {
-    return config.port_.has_value() ? config.port_->value() : default_db_port(config.driver_);
-}
-
-inline void validate_db_config(const db_config& config) {
-    validate_client_tls_config(config.tls_);
-    const auto driver = config.driver_;
-    if (driver != db_driver::mariadb && driver != db_driver::postgresql) {
-        throw std::invalid_argument("database driver must be selected");
-    }
-    if (config.statement_policy_ != db_statement_policy::cached && config.statement_policy_ != db_statement_policy::unnamed_one_shot) {
-        throw std::invalid_argument("database statement policy is invalid");
-    }
-#ifndef RUVIA_ENABLE_MARIADB
-    if (driver == db_driver::mariadb) {
-        throw std::invalid_argument("MariaDB support is not enabled");
-    }
-#endif
-#ifndef RUVIA_ENABLE_POSTGRESQL
-    if (driver == db_driver::postgresql) {
-        throw std::invalid_argument("PostgreSQL support is not enabled");
-    }
-#endif
-
-    validate_client_origin_host(config.host_, "database host must not be empty", "database host is invalid");
-    // Both drivers pass these to C APIs as NUL-terminated strings.
-    for (const std::string_view value : {std::string_view{config.username_}, std::string_view{config.password_}, std::string_view{config.database_}}) {
-        if (value.find('\0') != std::string_view::npos) {
-            throw std::invalid_argument("database credentials must not contain NUL bytes");
-        }
-    }
-    detail::ensure_non_zero_port(configured_db_port(config), "database port must not be zero");
-    detail::ensure_positive_size(config.pool_size_per_worker_.value(), "database pool size must be greater than zero");
-    detail::ensure_positive_optional_durations("configured database timeouts must be greater than zero", config.connect_timeout_, config.read_timeout_, config.write_timeout_, config.command_timeout_, config.acquire_timeout_, config.transaction_timeout_);
-}
-
-[[nodiscard]] inline validated_db_config_view validated_db_config(const db_config& config) {
-    validate_db_config(config);
-    return validated_db_config_view(config);
-}
-
-validated_db_config_view validated_db_config(db_config&&) = delete;
-validated_db_config_view validated_db_config(const db_config&&) = delete;
-
 struct db_cache_config_storage final {
-    template <typename config_type>
-    db_cache_config_storage(const config_type& source_value) :
+    explicit db_cache_config_storage(const db_cache_config& source_value) :
         duration_(ceil_milliseconds(source_value.duration_.value())),
         ignore_errors_(source_value.ignore_errors_),
         key_prefix_(source_value.key_prefix_) {
@@ -104,11 +31,7 @@ struct db_cache_config_storage final {
 
 // Worker/app-owned copy of the public startup configuration.
 struct db_config_storage final {
-    db_config_storage(const db_config& source_value) :
-        db_config_storage(validated_db_config(source_value)) {}
-
-    db_config_storage(validated_db_config_view source_value) :
-        db_config_storage(validated_config_tag_type{}, source_value.get()) {}
+    explicit db_config_storage(const db_config& config);
 
     db_driver driver_{db_driver::unspecified};
     std::string host_;
@@ -130,37 +53,10 @@ struct db_config_storage final {
     // on a new one that lacks the old one's session-scoped state.
     bool reconnect_{true};
     db_statement_policy statement_policy_{db_statement_policy::cached};
-
-    [[nodiscard]] std::string_view tls_host() const noexcept {
-        if (tls_.server_name_.has_value() && !tls_.server_name_->empty()) {
-            return *tls_.server_name_;
-        }
-        return host_;
-    }
-
-private:
-    struct validated_config_tag_type final {};
-
-    db_config_storage(validated_config_tag_type, const db_config& source_value) :
-        driver_(source_value.driver_),
-        host_(source_value.host_),
-        port_(configured_db_port(source_value)),
-        username_(source_value.username_),
-        password_(source_value.password_),
-        tls_(source_value.tls_),
-        database_(source_value.database_),
-        pool_size_per_worker_(source_value.pool_size_per_worker_.value()),
-        connect_timeout_(source_value.connect_timeout_),
-        read_timeout_(source_value.read_timeout_),
-        write_timeout_(source_value.write_timeout_),
-        command_timeout_(source_value.command_timeout_),
-        acquire_timeout_(source_value.acquire_timeout_),
-        transaction_timeout_(source_value.transaction_timeout_),
-        statement_policy_(source_value.statement_policy_) {}
 };
 
 struct db_query_cache_registration_storage final {
-    db_query_cache_registration_storage(const db_query_cache_registration& source_value) :
+    explicit db_query_cache_registration_storage(const db_query_cache_registration& source_value) :
         redis_alias_(source_value.redis_alias_),
         policy_(source_value.policy_),
         store_(source_value.store_) {

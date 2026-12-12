@@ -1,4 +1,6 @@
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -6,34 +8,56 @@
 
 #include <asio/ssl/context.hpp>
 
+#include "config_validation.h"
 #include "redis_pool.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/client_lifecycle.h"
 #include "ruvia/client_tls.h"
+#include "ruvia/client_transport_config.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/worker_capability.h"
 
 namespace ruvia::detail {
 
-namespace {
-
-void validate_redis_registry(const worker_ref& worker_value, std::span<const redis_definition_type> redis) {
-    if (!worker_value.valid()) {
-        throw std::invalid_argument("redis registry requires a valid worker");
+redis_config_storage::redis_config_storage(const redis_config& config) :
+    port_(config.port_),
+    tls_(config.tls_),
+    database_(config.database_),
+    pool_size_per_worker_(config.pool_size_per_worker_.value()),
+    blocking_pool_size_per_worker_(config.blocking_pool_size_per_worker_.value()),
+    connect_timeout_(config.connect_timeout_),
+    command_timeout_(config.command_timeout_),
+    acquire_timeout_(config.acquire_timeout_),
+    max_reply_bytes_(config.max_reply_bytes_ ? std::optional<std::size_t>(config.max_reply_bytes_->value()) : std::nullopt),
+    max_array_depth_(config.max_array_depth_.value()),
+    tcp_(config.tcp_),
+    subscription_ping_interval_(config.subscription_ping_interval_),
+    protocol_version_(config.protocol_version_) {
+    validate_client_origin_host(config.host_, "redis host must not be empty", "redis host is invalid");
+    ensure_non_zero_port(port_.value(), "redis port must not be zero");
+    ensure_positive_optional_durations("configured redis timeouts must be greater than zero", connect_timeout_, command_timeout_, acquire_timeout_);
+    validate_client_tcp_config(tcp_);
+    ensure_positive_optional_duration(subscription_ping_interval_, "redis subscription ping interval must be greater than zero");
+    if (protocol_version_ && *protocol_version_ != redis_protocol_version::resp2 && *protocol_version_ != redis_protocol_version::resp3) {
+        throw std::invalid_argument("redis protocol version is invalid");
     }
-    validate_capability_aliases(redis, "redis alias must not be empty", "duplicate redis alias");
+    host_ = config.host_;
+    username_ = config.username_;
+    password_ = config.password_;
 }
-
-}  // namespace
 
 redis_registry::redis_registry(asio::io_context& io_context, std::span<const redis_definition_type> redis, worker_ref worker_value) :
     runtimes_(),
     alias_index_() {
-    validate_redis_registry(worker_value, redis);
+    if (!worker_value.valid()) {
+        throw std::invalid_argument("redis registry requires a valid worker");
+    }
+    validate_capability_aliases(redis, "redis alias must not be empty", "duplicate redis alias");
     alias_index_.build(redis);
     runtimes_.reserve(redis.size());
     for (const auto& definition : redis) {
-        runtimes_.push_back(std::make_unique<redis_client_runtime>(io_context, worker_value, redis_config_storage(definition.config_)));
+        runtimes_.push_back(std::make_unique<redis_client_runtime>(io_context, worker_value, definition.config_));
     }
 }
 

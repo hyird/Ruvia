@@ -1,5 +1,6 @@
 #include "ruvia/db_migration.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -15,7 +16,6 @@
 #include <utility>
 #include <vector>
 
-#include "config_validation.h"
 #include "db_config_storage.h"
 #include "db_registry.h"
 #include "db_sql_dialect.h"
@@ -49,20 +49,6 @@ namespace {
     return std::string_view::npos;
 }
 
-// PostgreSQL's lock_timeout is an int32 millisecond setting. Keep the
-// backend range check before connecting rather than narrowing or silently
-// shortening a configured migration lock wait.
-[[nodiscard]] std::uint64_t postgres_lock_timeout_milliseconds(timeout_duration timeout) {
-    if (timeout.value().count() <= 0) {
-        throw std::invalid_argument("database migration lock timeout must be greater than zero");
-    }
-    const auto milliseconds = ceil_milliseconds(timeout.value()).count();
-    if (milliseconds > (std::numeric_limits<std::int32_t>::max)()) {
-        throw std::invalid_argument("database migration lock timeout cannot be represented as PostgreSQL milliseconds");
-    }
-    return static_cast<std::uint64_t>(milliseconds);
-}
-
 // A migration table name is a SQL identifier that cannot be parameterized, so
 // it is restricted to [A-Za-z0-9_] before being quoted -- a configuration
 // policy on top of the dialect's quoting rule, which owns the length limit.
@@ -90,17 +76,6 @@ namespace {
 // rather than quietly folded.
 [[nodiscard]] bool has_surrounding_whitespace(std::string_view id) noexcept {
     return !id.empty() && (is_migration_whitespace(id.front()) || is_migration_whitespace(id.back()));
-}
-
-// Two migration ids are the same id to the schema table if they differ only in
-// ASCII letter case. The applied-migration lookup compares them with the
-// column's collation, and MariaDB's default (utf8mb4_general_ci) is
-// case-insensitive: "v1" and "V1" collide there while PostgreSQL keeps them
-// apart, so one list would produce two different schemas. New tables pin a
-// binary collation, but a table created before that still compares loosely, so
-// the ambiguity is refused at the source instead.
-[[nodiscard]] bool migration_ids_collide(std::string_view left, std::string_view right) noexcept {
-    return http_ascii_equals_ignore_case(left, right);
 }
 
 // A migration is one statement. Both backends enforce that anyway -- libpq's
@@ -165,24 +140,8 @@ namespace {
     return false;
 }
 
-[[nodiscard]] std::size_t find_migration_statement_separator(std::string_view sql, db_driver driver) {
-    switch (driver) {
-        case db_driver::mariadb:
-            return find_sql_syntax_byte(sql, ';', true);
-        case db_driver::postgresql:
-            return find_postgresql_syntax_byte(sql, ';');
-        default:
-            throw std::invalid_argument("database driver is invalid");
-    }
-}
-
-// Validates a developer-supplied migration list before it is applied: every id
-// must be non-empty, at most 190 bytes (the indexed schema column width), have
-// non-empty single-statement SQL, and be unique -- a duplicate id would run the
-// wrong migration.
 void validate_migration_list(std::span<const db_migration> migrations, db_driver driver) {
-    for (std::size_t i = 0; i < migrations.size(); ++i) {
-        const auto& migration = migrations[i];
+    for (const auto& migration : migrations) {
         switch (migration.atomicity()) {
             case db_migration_atomicity::transactional:
             case db_migration_atomicity::unwrapped:
@@ -208,15 +167,30 @@ void validate_migration_list(std::span<const db_migration> migrations, db_driver
         if (migration.sql().find('\0') != std::string_view::npos) {
             throw std::invalid_argument("database migration SQL must not contain NUL bytes");
         }
-        const auto separator = find_migration_statement_separator(migration.sql(), driver);
+        const auto separator = driver == db_driver::postgresql ? find_postgresql_syntax_byte(migration.sql(), ';') : find_sql_syntax_byte(migration.sql(), ';', true);
         if (separator != std::string_view::npos && !has_trailing_sql_only(migration.sql(), separator + 1, driver)) {
             throw std::invalid_argument("database migration must contain exactly one SQL statement");
         }
-        for (std::size_t j = i + 1; j < migrations.size(); ++j) {
-            if (migration_ids_collide(migrations[j].id(), migration.id())) {
-                throw std::invalid_argument("database migration ids must be unique, including case");
-            }
-        }
+    }
+    if (migrations.size() < 2) {
+        return;
+    }
+
+    // Sort borrowed ids only: the execution plan must keep the caller's order.
+    // Older MariaDB history tables may compare ids case-insensitively.
+    std::vector<std::string_view> ids;
+    ids.reserve(migrations.size());
+    for (const auto& migration : migrations) {
+        ids.push_back(migration.id());
+    }
+    const auto lower = [](char ch) noexcept {
+        return http_ascii_to_lower(static_cast<unsigned char>(ch));
+    };
+    std::ranges::sort(ids, [lower](std::string_view left, std::string_view right) {
+        return std::ranges::lexicographical_compare(left, right, {}, lower, lower);
+    });
+    if (std::ranges::adjacent_find(ids, http_ascii_equals_ignore_case) != ids.end()) {
+        throw std::invalid_argument("database migration ids must be unique, including case");
     }
 }
 
@@ -226,27 +200,24 @@ void validate_migration_list(std::span<const db_migration> migrations, db_driver
 namespace {
 
 struct db_migrator_options_storage final {
-    db_migrator_options_storage(const db_migrator_options& source_value) :
-        table_(source_value.table_),
-        lock_timeout_(source_value.lock_timeout_) {}
+    db_migrator_options_storage(const db_migrator_options& options, db_driver driver) :
+        lock_timeout_(ceil_milliseconds(options.lock_timeout_.value())) {
+        const auto table = options.table_.view();
+        if (table.size() > detail::db_identifier_length_limit(driver) || !detail::is_valid_migration_table_name(table)) {
+            throw std::invalid_argument("database migration table has an invalid backend identifier");
+        }
+        if (lock_timeout_.count() <= 0) {
+            throw std::invalid_argument("database migration lock timeout must be greater than zero");
+        }
+        if (driver == db_driver::postgresql && lock_timeout_.count() > (std::numeric_limits<std::int32_t>::max)()) {
+            throw std::invalid_argument("database migration lock timeout cannot be represented as PostgreSQL milliseconds");
+        }
+        table_ = table;
+    }
 
     std::string table_;
-    timeout_duration lock_timeout_;
+    std::chrono::milliseconds lock_timeout_;
 };
-
-void validate_db_migrator_options(const db_migrator_options& options, db_driver driver) {
-    if (!detail::is_valid_migration_table_name(options.table_)) {
-        throw std::invalid_argument("database migration table has an invalid backend identifier");
-    }
-    detail::validate_db_identifier(options.table_, detail::sql_dialect_policy(driver));
-    if (options.lock_timeout_.value().count() <= 0) {
-        throw std::invalid_argument("database migration lock timeout must be greater than zero");
-    }
-    if (driver == db_driver::postgresql) {
-        // Check the backend's millisecond range before opening a connection.
-        (void)detail::postgres_lock_timeout_milliseconds(options.lock_timeout_);
-    }
-}
 
 constexpr std::string_view migration_lock_prefix = "ruvia:migrations:";
 
@@ -268,7 +239,7 @@ constexpr std::string_view migration_lock_prefix = "ruvia:migrations:";
     std::string sql;
     sql.reserve(table_value.size() + 260);
     sql.append("CREATE TABLE IF NOT EXISTS ");
-    detail::append_db_identifier(sql, table_value, driver);
+    detail::append_db_quoted_identifier(sql, table_value, detail::sql_dialect_policy(driver));
     if (driver == db_driver::postgresql) {
         // timestamptz records the instant; PostgreSQL's plain timestamp would
         // record a wall-clock reading whose zone nobody wrote down.
@@ -303,7 +274,7 @@ constexpr std::string_view migration_lock_prefix = "ruvia:migrations:";
     std::string sql;
     sql.reserve(table_value.size() + 50);
     sql.append("SELECT checksum FROM ");
-    detail::append_db_identifier(sql, table_value, driver);
+    detail::append_db_quoted_identifier(sql, table_value, detail::sql_dialect_policy(driver));
     sql.append(driver == db_driver::postgresql ? " WHERE migration_id = $1 LIMIT 1" : " WHERE migration_id = ? LIMIT 1");
     return sql;
 }
@@ -313,7 +284,7 @@ constexpr std::string_view migration_lock_prefix = "ruvia:migrations:";
     std::string sql;
     sql.reserve(prefix.size() + table_value.size() + 2);
     sql.append(prefix);
-    detail::append_db_identifier(sql, table_value, driver);
+    detail::append_db_quoted_identifier(sql, table_value, detail::sql_dialect_policy(driver));
     return sql;
 }
 
@@ -321,14 +292,9 @@ constexpr std::string_view migration_lock_prefix = "ruvia:migrations:";
     std::string sql;
     sql.reserve(table_value.size() + 40);
     sql.append("INSERT INTO ");
-    detail::append_db_identifier(sql, table_value, driver);
+    detail::append_db_quoted_identifier(sql, table_value, detail::sql_dialect_policy(driver));
     sql.append(driver == db_driver::postgresql ? " (migration_id, checksum) VALUES ($1, $2)" : " (migration_id, checksum) VALUES (?, ?)");
     return sql;
-}
-
-void append_migration_id(std::vector<std::string>& ids, std::string_view id) {
-    ids.emplace_back();
-    ids.back().assign(id.data(), id.size());
 }
 
 [[nodiscard]] std::runtime_error migration_drift(std::string_view id) {
@@ -339,15 +305,14 @@ void append_migration_id(std::vector<std::string>& ids, std::string_view id) {
     message.append(prefix);
     message.append(id);
     message.append(suffix);
-    return std::runtime_error(message.c_str());
+    return std::runtime_error(message);
 }
 
 }  // namespace
 
 class detail::db_migration_runner final {
 public:
-    // Every input is owned by this frame, so the run outlives neither the
-    // migrator nor the caller's migration list.
+    // The cold task may outlive both the migrator and the caller's plan.
     [[nodiscard]] static task<db_migration_report> run(event_loop loop, db_config_storage config, std::vector<db_migration> migrations, db_migrator_options_storage options, operation_options operation) {
         if (!loop.worker().is_current()) {
             throw std::logic_error("database migration must run on its bound event loop");
@@ -371,8 +336,7 @@ public:
 
         const auto mariadb_lock_name = driver == db_driver::mariadb ? build_mariadb_migration_lock_name(config) : std::string{};
         const auto lock_name = driver == db_driver::mariadb ? std::string_view(mariadb_lock_name) : migration_lock_prefix;
-        const detail::db_definition databases[] = {detail::db_definition{std::string(default_capability_alias), std::move(config)}};
-        detail::db_registry registry(asio_context(loop), loop.worker(), databases);
+        detail::db_registry registry(asio_context(loop), loop.worker(), std::move(config));
         // One bound for the whole run, connection included: its expiry or stop
         // request closes the dedicated connection, which also releases the lock.
         operation_interrupt_source interrupts;
@@ -441,14 +405,14 @@ private:
     // Serializes concurrent deployers. Both locks are held by the session, so
     // losing the connection releases them -- including the migration's own
     // failure path, which closes it.
-    [[nodiscard]] static task<void> acquire_lock(db_executor& executor, db_driver driver, std::string_view lock_name, timeout_duration lock_timeout) {
+    [[nodiscard]] static task<void> acquire_lock(db_executor& executor, db_driver driver, std::string_view lock_name, std::chrono::milliseconds lock_timeout) {
         if (driver == db_driver::mariadb) {
             // Each statement relinquishes its lease. A session that inherits
             // autocommit=0 would be closed by the pool and lose the lock.
             (void)co_await executor.execute("SET SESSION autocommit = 1");
             // Milliseconds are already bounded by int64; rounding after
             // division by 1000 keeps the SQL integer safely in range.
-            const auto lock_seconds = std::chrono::ceil<std::chrono::seconds>(lock_timeout.value()).count();
+            const auto lock_seconds = std::chrono::ceil<std::chrono::seconds>(lock_timeout).count();
             std::array<db_value, 2> lock_params{db_value{lock_name}, db_value{lock_seconds}};
             auto lock_result = co_await executor.query("SELECT GET_LOCK(?, ?)", std::span<const db_value>(lock_params));
             // GET_LOCK answers 0 on timeout and NULL on error rather than
@@ -467,7 +431,7 @@ private:
             std::string timeout_sql;
             timeout_sql.reserve(48);
             timeout_sql.append("SET lock_timeout TO '");
-            detail::append_db_number(timeout_sql, detail::postgres_lock_timeout_milliseconds(lock_timeout));
+            detail::append_db_number(timeout_sql, static_cast<std::uint64_t>(lock_timeout.count()));
             timeout_sql.append("ms'");
             return executor.execute(timeout_sql);
         }();
@@ -518,9 +482,9 @@ private:
                 message.append("' precedes already-applied migration '");
                 message.append(migration.id());
                 message.append("'; migrations are append-only");
-                throw std::runtime_error(message.c_str());
+                throw std::runtime_error(message);
             }
-            append_migration_id(report.skipped_, migration.id());
+            report.skipped_.emplace_back(migration.id());
         }
 
         // Looking up only the supplied ids cannot detect rows that the plan
@@ -557,7 +521,7 @@ private:
                 (void)co_await executor.execute(migration.sql());
                 (void)co_await executor.execute(insert_sql, std::span<const db_value>(insert_params));
             }
-            append_migration_id(report.applied_, migration.id());
+            report.applied_.emplace_back(migration.id());
         }
     }
 };
@@ -587,10 +551,10 @@ bool db_migration_report::changed() const noexcept {
 
 class db_migrator::storage_type final {
 public:
-    storage_type(event_loop loop, detail::validated_db_config_view config_source_value, const db_migrator_options& options_source) :
+    storage_type(event_loop loop, detail::db_config_storage config, db_migrator_options_storage options) :
         loop_(std::move(loop)),
-        config_(config_source_value),
-        options_(options_source) {}
+        config_(std::move(config)),
+        options_(std::move(options)) {}
 
     event_loop loop_;
     detail::db_config_storage config_;
@@ -601,10 +565,10 @@ db_migrator::storage_owner_type db_migrator::make_storage(event_loop loop, const
     if (!loop.valid()) {
         throw std::invalid_argument("database migrator requires a valid event loop");
     }
-    const auto validated_config = detail::validated_db_config(config);
-    validate_db_migrator_options(options, validated_config.get().driver_);
-    require_client_host_lookup(validated_config.get().host_, loop.worker());
-    return std::make_unique<storage_type>(std::move(loop), validated_config, options);
+    db_migrator_options_storage stored_options(options, config.driver_);
+    detail::db_config_storage stored_config(config);
+    require_client_host_lookup(stored_config.host_, loop.worker());
+    return std::make_unique<storage_type>(std::move(loop), std::move(stored_config), std::move(stored_options));
 }
 
 db_migrator::db_migrator(event_loop loop, const db_config& config, const db_migrator_options& options) :
@@ -621,7 +585,7 @@ task<db_migration_report> db_migrator::migrate(std::span<const db_migration> mig
         throw std::logic_error("database migrator has been moved from");
     }
     detail::validate_migration_list(migrations, storage_->config_.driver_);
-    return detail::db_migration_runner::run(storage_->loop_, detail::db_config_storage(storage_->config_), std::vector<db_migration>(migrations.begin(), migrations.end()), db_migrator_options_storage(storage_->options_), std::move(operation));
+    return detail::db_migration_runner::run(storage_->loop_, storage_->config_, std::vector<db_migration>(migrations.begin(), migrations.end()), storage_->options_, std::move(operation));
 }
 
 db_migration_report db_migrator::run(const db_config& config, std::span<const db_migration> migrations, const db_migrator_options& options, operation_options operation) {
