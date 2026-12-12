@@ -907,22 +907,42 @@ struct model_move_guard final {
     }
 };
 
-template <typename value_type, typename container_type, typename... args_type>
-[[nodiscard]] value_type make_model_element(container_type& container, args_type&&... args) {
-    if constexpr (sizeof...(args_type) == 1 && ((!std::is_lvalue_reference_v<args_type> && !std::is_const_v<args_type> && adopts_model_argument<value_type, args_type>) && ...)) {
-        if constexpr ((!model_move_leaf<args_type> && ...)) {
-            const auto* destination = std::addressof(container);
-            if (((address_within_range(destination, std::addressof(args), sizeof(args_type)) || model_move_guard::owns(args, destination)) || ...)) {
-                throw_model_move_source_owns_destination();
-            }
-        }
-        if constexpr (contains_borrowable_json<value_type>) {
-            // A sibling may borrow inline text or a decoded key released by the move.
-            if ((model_move_guard::owns(container, std::addressof(args)) || ...)) {
-                retain_model_text(container);
-            }
+// Pass the borrow through emplace_back/make_unique, not the aliased element
+// as an rvalue. Only construction in the allocated slot consumes the source.
+template <typename value_type, typename source_type>
+struct pending_element_move final {
+    source_type& source_;
+
+    operator value_type() && noexcept(std::is_nothrow_constructible_v<value_type, source_type&&>) {
+        return value_type(std::move(source_));
+    }
+};
+
+template <typename value_type, typename container_type, typename source_type>
+    requires(!std::is_lvalue_reference_v<source_type> && !std::is_const_v<source_type> && !std::is_scalar_v<source_type> &&
+        (adopts_model_argument<value_type, source_type> ||
+            (std::same_as<value_type, string> && std::same_as<source_type, std::string>) ||
+            (std::same_as<value_type, bytes> && std::same_as<source_type, std::vector<std::byte>>)))
+[[nodiscard]] pending_element_move<value_type, source_type> prepare_model_element(container_type& container, source_type&& source) {
+    if constexpr (!model_move_leaf<value_type> && !model_move_leaf<source_type>) {
+        const auto* destination = std::addressof(container);
+        if (address_within_range(destination, std::addressof(source), sizeof(source_type)) || model_move_guard::owns(source, destination)) {
+            throw_model_move_source_owns_destination();
         }
     }
+    if constexpr (contains_borrowable_json<value_type>) {
+        // A sibling may borrow inline text or a decoded key released by the move.
+        if (model_move_guard::owns(container, std::addressof(source))) {
+            retain_model_text(container);
+        } else {
+            retain_model_text(source);
+        }
+    }
+    return {source};
+}
+
+template <typename value_type, typename container_type, typename... args_type>
+[[nodiscard]] value_type prepare_model_element(container_type&, args_type&&... args) {
     return make_model_value<value_type>(std::forward<args_type>(args)...);
 }
 
@@ -1102,7 +1122,7 @@ public:
 
     template <typename... args_type>
     reference emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
-        t_type prepared = detail::make_model_element<t_type>(*this, std::forward<args_type>(args)...);
+        auto prepared = detail::prepare_model_element<t_type>(*this, std::forward<args_type>(args)...);
         if (size() == capacity()) {
             retain_before_relocation();
         }
@@ -1546,7 +1566,7 @@ public:
 
     template <typename... args_type>
     t_type& emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
-        return emplace_parsed(detail::make_model_element<t_type>(*this, std::forward<args_type>(args)...));
+        return emplace_parsed(detail::prepare_model_element<t_type>(*this, std::forward<args_type>(args)...));
     }
     template <typename... args_type>
     t_type& emplace_back(args_type&&...) && = delete;
@@ -1885,14 +1905,14 @@ public:
     v_type& insert_or_assign(std::string_view key, args_type&&... args) & RUVIA_LIFETIMEBOUND {
         const auto position = locate_key(key);
         if (position.index_ < entries_.size()) {
-            v_type prepared = detail::make_model_element<v_type>(*this, std::forward<args_type>(args)...);
+            auto prepared = detail::prepare_model_element<v_type>(*this, std::forward<args_type>(args)...);
             auto& existing = entries_[position.index_].value_;
             retain_survivors(existing);
             existing = std::move(prepared);
             return existing;
         }
         string owned_key(key);
-        v_type prepared = detail::make_model_element<v_type>(*this, std::forward<args_type>(args)...);
+        auto prepared = detail::prepare_model_element<v_type>(*this, std::forward<args_type>(args)...);
         if (entries_.size() == entries_.capacity()) {
             detail::retain_model_text(*this);
         }
@@ -2071,12 +2091,13 @@ private:
         buckets_[slot] = index;
     }
 
-    v_type& append_unique(string&& key, v_type&& value, std::uint64_t hash) {
+    template <typename input_type>
+    v_type& append_unique(string&& key, input_type&& value, std::uint64_t hash) {
         ensure_bucket_capacity_for_insert(entries_.size() + 1);
         if (!buckets_.empty() && hash == 0) {
             hash = detail::hash_map_key(key.view());
         }
-        entries_.emplace_back(std::move(key), std::move(value));
+        entries_.emplace_back(std::move(key), std::forward<input_type>(value));
         if (!buckets_.empty()) {
             insert_bucket_for_index(static_cast<std::uint32_t>(entries_.size() - 1), hash);
         }

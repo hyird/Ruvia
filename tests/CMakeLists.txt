@@ -139,6 +139,11 @@ if(RUVIA_BUILD_HTTP)
 endif()
 
 if(RUVIA_BUILD_WEB)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        ruvia_add_web_test(ruvia_model_insert_allocation_tests 30 web/model_insert_allocation.cpp)
+        target_link_options(ruvia_model_insert_allocation_tests PRIVATE "LINKER:--wrap=_Znwm")
+    endif()
+
     add_library(ruvia_web_controller_model_signature_test OBJECT web/http/controller_model_signature.cpp)
     target_link_libraries(ruvia_web_controller_model_signature_test PRIVATE ruvia::web)
     ruvia_configure_development_target(ruvia_web_controller_model_signature_test)
