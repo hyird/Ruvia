@@ -1086,7 +1086,7 @@ public:
     void set_prefix_not_found_handlers(std::span<const std::pair<std::string, callback_registration<http_not_found_handler>>> handlers);
     // Application-wide middleware, prepended to every route's chain. Each
     // descriptor becomes exactly one instance per worker, serving all routes.
-    void set_global_middlewares(std::span<const controller_middleware_descriptor> descriptors);
+    void set_global_middlewares(std::span<const owned_middleware_descriptor> registrations);
 
     // Runs every registrar against its controller instance, in slot order.
     void declare_controllers(std::span<const controller_registrar> registrars, const controller_store& controllers);
@@ -1110,7 +1110,7 @@ private:
 
     void validate_route_target(http_known_method method, std::string_view method_token, std::string_view path, const route_endpoint& endpoint) const;
     void validate_no_dynamic_route_conflict() const;
-    [[nodiscard]] std::size_t append_route_middlewares(route_endpoint& endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
+    [[nodiscard]] std::size_t append_route_middlewares(std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
     void build_middleware_frames();
     void build_static_index();
     void build_extension_index();
@@ -1126,7 +1126,6 @@ private:
     std::vector<std::uint64_t> route_hashes_;
     std::vector<controller_middleware_descriptor> route_middleware_descriptors_;
     std::vector<route_middleware_range_type> route_middleware_ranges_;
-    std::vector<controller_middleware_descriptor> global_middleware_descriptors_;
     std::size_t controller_slot_{0};
     void* controller_target_{nullptr};
 };

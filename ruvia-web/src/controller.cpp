@@ -361,14 +361,7 @@ void app_configuration::apply(router& routes_value) const {
     routes_value.set_not_found_handler(not_found_handler_ ? http_not_found_handler_ref(*not_found_handler_) : http_not_found_handler_ref{});
     routes_value.set_prefix_error_handlers(prefix_error_handlers_);
     routes_value.set_prefix_not_found_handlers(prefix_not_found_handlers_);
-    if (!middlewares_.empty()) {
-        std::vector<controller_middleware_descriptor> descriptors;
-        descriptors.reserve(middlewares_.size());
-        for (const auto& middleware_value : middlewares_) {
-            descriptors.push_back(middleware_value.descriptor());
-        }
-        routes_value.set_global_middlewares(descriptors);
-    }
+    routes_value.set_global_middlewares(middlewares_);
 }
 
 }  // namespace ruvia::detail

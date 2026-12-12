@@ -915,6 +915,30 @@ TEST(Ruvia, testing_facade_retains_pre_worker_startup_failure_without_retrying) 
     EXPECT_TRUE(sealed);
 }
 
+TEST(Ruvia, testing_facade_copies_empty_middleware_values_instead_of_default_constructing) {
+    struct stamp final {
+        stamp() {
+            throw testing_facade_startup_error("unexpected default construction");
+        }
+        explicit stamp(std::in_place_t) noexcept {}
+
+        ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) const {
+            co_await next_value();
+            c.edit_response().header("X-Test-Value", "copied");
+        }
+    };
+
+    ruvia::test_app app;
+    app.controllers<testing_facade_controller>();
+    app.use_at({.prefix_ = "/t/hello"}, stamp(std::in_place));
+    app.use<testing_facade_stamp>();
+    const auto response = app.dispatch(ruvia::test_request::get("/t/hello"));
+    EXPECT_EQ(response.header("X-Test-Value").value_or(""), "copied");
+    const auto other = app.dispatch(ruvia::test_request::get("/t/users/42"));
+    EXPECT_FALSE(other.header("X-Test-Value").has_value());
+    EXPECT_EQ(other.header("X-Test-Stamp").value_or(""), "on");
+}
+
 TEST(Ruvia, testing_facade_constructs_middleware_from_registration_arguments) {
     ruvia::test_app app;
     app.controllers<testing_facade_controller>();

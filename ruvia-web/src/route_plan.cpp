@@ -105,8 +105,7 @@ detail::router::router() :
     plan_(std::make_unique<compiled_route_plan>()),
     route_hashes_(),
     route_middleware_descriptors_(),
-    route_middleware_ranges_(),
-    global_middleware_descriptors_() {}
+    route_middleware_ranges_() {}
 
 detail::router::~router() = default;
 
@@ -126,14 +125,20 @@ void detail::router::set_prefix_not_found_handlers(std::span<const std::pair<std
     replace_prefix_handlers(plan_->prefix_not_found_handlers_, handlers);
 }
 
-void detail::router::set_global_middlewares(std::span<const controller_middleware_descriptor> descriptors) {
-    for (const auto& descriptor : descriptors) {
-        plan_->has_route_rate_limit_ = plan_->has_route_rate_limit_ || descriptor.uses_route_rate_limit();
+void detail::router::set_global_middlewares(std::span<const owned_middleware_descriptor> registrations) {
+    if (registrations.empty()) {
+        return;
     }
-    global_middleware_descriptors_.assign(descriptors.begin(), descriptors.end());
+    auto& plan = *plan_;
+    plan.middleware_instances_.reserve(registrations.size() + route_middleware_descriptors_.size());
+    for (const auto& registration : registrations) {
+        const auto& descriptor = registration.descriptor();
+        plan.has_route_rate_limit_ = plan.has_route_rate_limit_ || descriptor.uses_route_rate_limit();
+        plan.middleware_instances_.push_back(descriptor);
+    }
 }
 
-std::size_t detail::router::append_route_middlewares(route_endpoint&, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
+std::size_t detail::router::append_route_middlewares(std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
     const auto offset = route_middleware_descriptors_.size();
     std::size_t body_limit = 0;
     for (const auto middlewares : {controller_middlewares, route_middlewares}) {
@@ -280,7 +285,7 @@ void detail::router::register_owned_endpoint(std::size_t slot, http_known_method
 
     const bool dynamic = (tunnel == nullptr || !tunnel->protocol().empty()) && is_dynamic_path(path);
     const auto index = routes.size();
-    const auto max_request_body_bytes = append_route_middlewares(endpoint, controller_middlewares, route_middlewares);
+    const auto max_request_body_bytes = append_route_middlewares(controller_middlewares, route_middlewares);
     routes.emplace_back(route_entry::init_type{.index_ = index, .controller_ = slot, .method_ = method, .method_token_ = method_token, .path_ = path, .endpoint_ = std::move(endpoint), .dynamic_ = dynamic, .max_request_body_bytes_ = max_request_body_bytes});
     route_hashes_.push_back(hash);
 }
@@ -448,12 +453,16 @@ void detail::router::build_middleware_frames() {
     // Instances: the app-wide middlewares first (one each, shared by every
     // route of a worker), then every route's own middlewares in registration
     // order (one instance per route registration).
-    const auto global_count = global_middleware_descriptors_.size();
-    plan.middleware_instances_.reserve(global_count + route_middleware_descriptors_.size());
-    plan.middleware_instances_.assign(global_middleware_descriptors_.begin(), global_middleware_descriptors_.end());
-    plan.middleware_instances_.insert(plan.middleware_instances_.end(), route_middleware_descriptors_.begin(), route_middleware_descriptors_.end());
+    const auto global_count = plan.middleware_instances_.size();
+    if (global_count == 0) {
+        plan.middleware_instances_ = std::move(route_middleware_descriptors_);
+    } else {
+        for (auto& descriptor : route_middleware_descriptors_) {
+            plan.middleware_instances_.push_back(std::move(descriptor));
+        }
+    }
 
-    const auto frame_capacity = plan.routes_.size() * global_count + route_middleware_descriptors_.size() + global_count;
+    const auto frame_capacity = plan.routes_.size() * global_count + plan.middleware_instances_.size();
     plan.middleware_frame_instances_.reserve(frame_capacity);
     plan.middleware_scopes_.reserve(frame_capacity);
     for (auto& route : plan.routes_) {
@@ -470,7 +479,7 @@ void detail::router::build_middleware_frames() {
         const auto offset = plan.middleware_frame_instances_.size();
         bool conditional_middleware = false;
         for (std::size_t i = 0; i < global_count; ++i) {
-            const auto scope = global_middleware_descriptors_[i].prefix();
+            const auto scope = plan.middleware_instances_[i].prefix();
             const auto coverage = route_scope_coverage(route.path(), route.dynamic(), scope);
             if (coverage == middleware_scope_coverage::none) {
                 continue;
@@ -494,7 +503,7 @@ void detail::router::build_middleware_frames() {
     // it stays contiguous and no route can accidentally include it.
     plan.unmatched_middleware_offset_ = plan.middleware_frame_instances_.size();
     for (std::size_t i = 0; i < global_count; ++i) {
-        if (global_middleware_descriptors_[i].runs_on_unmatched_requests()) {
+        if (plan.middleware_instances_[i].runs_on_unmatched_requests()) {
             plan.middleware_frame_instances_.push_back(i);
             plan.middleware_scopes_.emplace_back();
         }

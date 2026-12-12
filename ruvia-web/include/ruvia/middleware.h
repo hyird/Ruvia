@@ -365,7 +365,6 @@ public:
     // retained middleware snapshot, or is null when default-constructed.
     using create_type = void* (*)(const void* args);
     using destroy_type = void (*)(void*) noexcept;
-    using restore_type = void (*)(const void* args, void* target) noexcept;
 
     [[nodiscard]] invoke_type invoke() const noexcept {
         return invoke_;
@@ -383,10 +382,6 @@ public:
         return destroy_;
     }
 
-    [[nodiscard]] restore_type restore() const noexcept {
-        return restore_;
-    }
-
     [[nodiscard]] const void* validated_model_type_key() const noexcept {
         return validated_model_type_key_;
     }
@@ -395,12 +390,6 @@ public:
     // whose path is under this prefix.
     [[nodiscard]] std::string_view prefix() const noexcept {
         return prefix_;
-    }
-
-    [[nodiscard]] controller_middleware_descriptor scoped_to(std::string_view prefix) const {
-        auto scoped = *this;
-        scoped.prefix_ = prefix;
-        return scoped;
     }
 
     // See middleware_runs_on_unmatched_requests(): true means this middleware also
@@ -419,6 +408,7 @@ public:
     }
 
 private:
+    friend class owned_middleware_descriptor;
     template <middleware middleware_type, typename args_type>
     friend controller_middleware_descriptor describe_middleware(const void* args) noexcept;
     template <typename modifier_type>
@@ -436,22 +426,9 @@ private:
         request_body_limit_(request_body_limit),
         runs_on_unmatched_requests_(runs_on_unmatched_requests) {}
 
-    controller_middleware_descriptor(invoke_type invoke, create_type create, destroy_type destroy, restore_type restore, const void* args, const void* validated_model_type_key, bool uses_route_rate_limit, bool runs_on_unmatched_requests, std::size_t request_body_limit, std::shared_ptr<const void> retained_state) noexcept :
-        invoke_(invoke),
-        create_(create),
-        destroy_(destroy),
-        restore_(restore),
-        args_(args),
-        validated_model_type_key_(validated_model_type_key),
-        uses_route_rate_limit_(uses_route_rate_limit),
-        request_body_limit_(request_body_limit),
-        runs_on_unmatched_requests_(runs_on_unmatched_requests),
-        retained_state_(std::move(retained_state)) {}
-
     invoke_type invoke_{nullptr};
     create_type create_{nullptr};
     destroy_type destroy_{nullptr};
-    restore_type restore_{nullptr};
     const void* args_{nullptr};
     const void* validated_model_type_key_{nullptr};
     std::string_view prefix_{};
@@ -471,7 +448,7 @@ public:
     using release_args_type = void (*)(const void* args) noexcept;
 
     owned_middleware_descriptor(controller_middleware_descriptor descriptor, release_args_type release_args) noexcept :
-        descriptor_(descriptor),
+        descriptor_(std::move(descriptor)),
         release_args_(release_args) {}
 
     owned_middleware_descriptor(const owned_middleware_descriptor&) = delete;
@@ -479,8 +456,11 @@ public:
 
     owned_middleware_descriptor(owned_middleware_descriptor&& other) noexcept :
         prefix_(std::move(other.prefix_)),
-        descriptor_(other.descriptor_.scoped_to(prefix_)),
-        release_args_(std::exchange(other.release_args_, nullptr)) {}
+        descriptor_(std::move(other.descriptor_)),
+        release_args_(std::exchange(other.release_args_, nullptr)) {
+        // A short prefix may have moved into a different inline buffer.
+        descriptor_.prefix_ = prefix_;
+    }
     owned_middleware_descriptor& operator=(owned_middleware_descriptor&&) = delete;
 
     ~owned_middleware_descriptor() {
@@ -496,7 +476,6 @@ public:
 
     [[nodiscard]] owned_middleware_descriptor scoped_to(std::string_view prefix) && {
         prefix_.assign(prefix);
-        descriptor_ = descriptor_.scoped_to(prefix_);
         return std::move(*this);
     }
 
@@ -523,12 +502,8 @@ template <middleware middleware_type>
     }
 }
 
-// Constructs the middleware from the arguments use<T>(args...) captured. The
-// tuple is owned by the app configuration's owned_middleware_descriptor, so it
-// is still readable every time a worker's route table materializes an instance
-// -- including across a stop()/run() cycle, which rebuilds instances from the
-// same descriptors. Registering without arguments stores no tuple at all: the
-// descriptor's args are null and the default constructor runs.
+// Each worker reads the same immutable argument tuple, including on restart.
+// Value registrations supply one argument: the middleware prototype.
 template <typename middleware_type, typename args_type>
 [[nodiscard]] void* create_middleware(const void* args) {
     if constexpr (std::tuple_size_v<args_type> == 0) {
@@ -538,11 +513,6 @@ template <typename middleware_type, typename args_type>
             return static_cast<void*>(std::make_unique<middleware_type>(values...).release());
         }, *static_cast<const args_type*>(args));
     }
-}
-
-template <middleware middleware_type>
-[[nodiscard]] void* create_middleware_from_copy(const void* source) {
-    return static_cast<void*>(std::make_unique<middleware_type>(*static_cast<const middleware_type*>(source)).release());
 }
 
 template <typename middleware_type>
@@ -637,13 +607,19 @@ template <typename modifier_type>
     static_assert(route_modifier<raw_type>, "route modifier value must satisfy middleware or route_policy");
     if constexpr (route_policy<raw_type>) {
         return describe_route_policy<raw_type>();
-    } else if constexpr (std::is_empty_v<raw_type> && std::is_default_constructible_v<raw_type>) {
+    } else if constexpr (std::is_empty_v<raw_type> &&
+        std::is_trivially_default_constructible_v<raw_type> &&
+        std::is_trivially_constructible_v<raw_type, modifier_type&&> &&
+        std::is_trivially_copy_constructible_v<raw_type> &&
+        std::is_trivially_destructible_v<raw_type>) {
+        // Only elide a snapshot when neither registration nor worker construction is observable.
         return make_middleware_descriptor<raw_type>();
     } else {
-        static_assert(std::copy_constructible<raw_type>, "stateful middleware value must be copy constructible for per-worker instantiation");
-        auto snapshot = std::make_shared<const raw_type>(std::forward<modifier_type>(value));
-        const void* raw = snapshot.get();
-        return controller_middleware_descriptor(&invoke_middleware<raw_type>, &create_middleware_from_copy<raw_type>, &destroy_middleware<raw_type>, nullptr, raw, middleware_validated_model_type_key<raw_type>(), middleware_uses_route_rate_limit<raw_type>(), middleware_runs_on_unmatched_requests<raw_type>(), middleware_request_body_limit<raw_type>(), std::move(snapshot));
+        using args_type = std::tuple<raw_type>;
+        auto snapshot = std::make_shared<const args_type>(std::forward<modifier_type>(value));
+        auto descriptor = describe_middleware<raw_type, args_type>(snapshot.get());
+        descriptor.retained_state_ = std::move(snapshot);
+        return descriptor;
     }
 }
 

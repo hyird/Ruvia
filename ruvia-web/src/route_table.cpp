@@ -100,21 +100,10 @@ void detail::route_table::build_middleware_instances() {
 
     middleware_instances_.reserve(plan.middleware_instances_.size());
     middleware_frames_.reserve(plan.middleware_frame_instances_.size());
-    try {
-        for (const auto& descriptor : plan.middleware_instances_) {
-            middleware_instances_.push_back(descriptor.create()(descriptor.args()));
-        }
-    } catch (...) {
-        for (std::size_t i = middleware_instances_.size(); i != 0; --i) {
-            const auto& descriptor = plan.middleware_instances_[i - 1];
-            if (auto* const restore = descriptor.restore()) {
-                restore(descriptor.args(), middleware_instances_[i - 1]);
-            } else {
-                descriptor.destroy()(middleware_instances_[i - 1]);
-            }
-        }
-        middleware_instances_.clear();
-        throw;
+    // Both callers delegate to route_table(plan) first. On a constructor
+    // failure ~route_table() therefore retires the completed prefix in reverse.
+    for (const auto& descriptor : plan.middleware_instances_) {
+        middleware_instances_.push_back(descriptor.create()(descriptor.args()));
     }
 
     for (const auto instance : plan.middleware_frame_instances_) {

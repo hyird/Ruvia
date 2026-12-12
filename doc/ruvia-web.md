@@ -2276,7 +2276,7 @@ app.on_error({.prefix_ = "/api", .handler_ = &api_error});
 
 - **中间件**：任何 `final` 类，带公开成员 `task<void> invoke(context&, next&)`（可为 `const`），不继承任何基类。框架通过每类型入口组合它，并从静态成员读取路由属性。
 - **单一响应路径**：自行产生响应的中间件在返回前调用 `c.respond(...)`；否则必须 `co_await next_value()`。两者都没做时，分发以 `std::logic_error`（“context is not finalized”）失败。
-- **每 Worker 独立实例与可拷贝性契约**：每个 Worker 的路由表各自持有独立的中间件实例——① `use<T>(args...)` / `use_at<T>(opts, args...)` 在注册时衰减复制实参元组一次，每个 Worker 启动时以 `const&` 构造自己的 `T`（无参 `use<T>()` 与控制器/路由类型修饰列表要求 `std::is_default_constructible_v<T>`）；② **按值传入有状态中间件实例（`use(mw)`、`use_at(opts, mw)` 或 `router`/`route_group` 路由值修饰符）编译期强制要求 `std::copy_constructible<M>`**，由配置阶段持有不可变原型并在每个 Worker 启动时拷贝构造独立副本（`csrf_middleware`、`security_headers_middleware` 等专为此设计为可复制且删除移动，杜绝移后空壳）；③ 不可拷贝的中间件（如 `session_middleware`）不能按值传给 `use(mw)`，必须使用模板构造形式 `host.use<ruvia::session_middleware>(store_or_factory, cfg)`。
+- **每 Worker 独立实例与可拷贝性契约**：每个 Worker 的路由表各自持有独立的中间件实例——① `use<T>(args...)` / `use_at<T>(opts, args...)` 在注册时衰减复制实参元组一次，每个 Worker 启动时以 `const&` 构造自己的 `T`（无参 `use<T>()` 与控制器/路由类型修饰列表要求 `std::is_default_constructible_v<T>`）；② **按值传入中间件（`use(mw)`、`use_at(opts, mw)` 或 `router`/`route_group` 路由值修饰符）要求 `std::copy_constructible<M>`**。注册时保存不可变原型，每个 Worker 启动时拷贝构造独立副本。即使类型没有数据成员，也不会改调用户定义的默认构造函数；③ 不可拷贝的中间件（如 `session_middleware`）不能按值传给 `use(mw)`，必须使用模板构造形式 `host.use<ruvia::session_middleware>(store_or_factory, cfg)`。
 - **包含要求**：本头只前向声明 `context`。自定义中间件的 `use<T>()` 调用处需包含 `controller.h`（`application` / `router`）或 `app.h`（`test_app`）；内置中间件头已带齐。
 
 #### 8.1.2 `next` 的调用状态
