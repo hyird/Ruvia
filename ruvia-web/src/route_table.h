@@ -945,91 +945,21 @@ private:
 // order, which is the order the route plan's controller slots use.
 class controller_store final {
 public:
-    controller_store();
+    controller_store() = default;
     explicit controller_store(std::span<const controller_registrar> registrars);
     ~controller_store();
 
     controller_store(const controller_store&) = delete;
     controller_store& operator=(const controller_store&) = delete;
-    controller_store(controller_store&&) noexcept;
-    controller_store& operator=(controller_store&&) noexcept;
+    controller_store(controller_store&&) noexcept = default;
+    controller_store& operator=(controller_store&& other) noexcept;
 
-    [[nodiscard]] std::size_t size() const noexcept;
-    [[nodiscard]] void* instance(std::size_t slot) const noexcept;
+    [[nodiscard]] void* instance(std::size_t slot) const noexcept {
+        return instances_[slot].get();
+    }
 
 private:
-    using destroy_type = void (*)(void*) noexcept;
-
-    struct controller_lifetime final {
-        void* target_{nullptr};
-        destroy_type destroy_{nullptr};
-
-        controller_lifetime(void* target_value, destroy_type destroy_value) noexcept :
-            target_(target_value),
-            destroy_(destroy_value) {}
-        controller_lifetime(const controller_lifetime&) = delete;
-        controller_lifetime& operator=(const controller_lifetime&) = delete;
-        controller_lifetime(controller_lifetime&& other) noexcept :
-            target_(std::exchange(other.target_, nullptr)),
-            destroy_(std::exchange(other.destroy_, nullptr)) {}
-        void reset() noexcept {
-            auto* const target = std::exchange(target_, nullptr);
-            auto* const destroy = std::exchange(destroy_, nullptr);
-            if (target != nullptr && destroy != nullptr) {
-                destroy(target);
-            }
-        }
-        controller_lifetime& operator=(controller_lifetime&& other) noexcept {
-            if (this != &other) {
-                reset();
-                target_ = std::exchange(other.target_, nullptr);
-                destroy_ = std::exchange(other.destroy_, nullptr);
-            }
-            return *this;
-        }
-        ~controller_lifetime() {
-            reset();
-        }
-    };
-
-    struct controller_lifetime_list final {
-        std::vector<controller_lifetime> items_{};
-
-        controller_lifetime_list() = default;
-        controller_lifetime_list(const controller_lifetime_list&) = delete;
-        controller_lifetime_list& operator=(const controller_lifetime_list&) = delete;
-        controller_lifetime_list(controller_lifetime_list&&) noexcept = default;
-        controller_lifetime_list& operator=(controller_lifetime_list&& other) noexcept {
-            if (this != &other) {
-                clear_reverse();
-                items_ = std::move(other.items_);
-            }
-            return *this;
-        }
-        ~controller_lifetime_list() {
-            clear_reverse();
-        }
-        void clear_reverse() noexcept {
-            while (!items_.empty()) {
-                items_.pop_back();
-            }
-        }
-        void reserve(std::size_t count) {
-            items_.reserve(count);
-        }
-        [[nodiscard]] std::size_t size() const noexcept {
-            return items_.size();
-        }
-        [[nodiscard]] const controller_lifetime& operator[](std::size_t index) const noexcept {
-            return items_[index];
-        }
-        template <typename... args_type>
-        void emplace_back(args_type&&... args) {
-            items_.emplace_back(std::forward<args_type>(args)...);
-        }
-    };
-
-    controller_lifetime_list lifetimes_{};
+    std::vector<worker_instance> instances_;
 };
 
 // Builds the process route plan once per run: every controller instance in

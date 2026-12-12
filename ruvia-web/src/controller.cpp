@@ -161,28 +161,25 @@ controller_registry_state& controller_registry() {
     return state;
 }
 
-controller_store::controller_store() = default;
-
-controller_store::controller_store(std::span<const controller_registrar> registrars) {
-    lifetimes_.reserve(registrars.size());
+controller_store::controller_store(std::span<const controller_registrar> registrars) :
+    controller_store() {
+    // Delegation also runs ~controller_store() if a later constructor throws.
+    instances_.reserve(registrars.size());
     for (const auto& registrar : registrars) {
-        // Capacity is reserved, so adopting a created instance cannot throw.
-        lifetimes_.emplace_back(registrar.create_(), registrar.destroy_);
+        instances_.emplace_back(registrar.create_(), registrar.destroy_);
     }
 }
 
-controller_store::~controller_store() = default;
-
-controller_store::controller_store(controller_store&&) noexcept = default;
-
-controller_store& controller_store::operator=(controller_store&&) noexcept = default;
-
-std::size_t controller_store::size() const noexcept {
-    return lifetimes_.size();
+controller_store::~controller_store() {
+    retire_worker_instances(instances_);
 }
 
-void* controller_store::instance(std::size_t slot) const noexcept {
-    return lifetimes_[slot].target_;
+controller_store& controller_store::operator=(controller_store&& other) noexcept {
+    if (this != &other) {
+        retire_worker_instances(instances_);
+        instances_ = std::move(other.instances_);
+    }
+    return *this;
 }
 
 bool add_controller_registrar(controller_registrar registrar_value) {

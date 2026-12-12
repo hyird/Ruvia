@@ -54,11 +54,22 @@ struct test_app::impl_type final {
         event_loop_pool event_loop_pool_{{.loop_count_ = 1, .blocking_pool_ = &blocking_pool_}};
     };
 
+    // The table borrows both the plan and controller instances. Retire them
+    // as one unit if startup fails after route compilation.
+    struct dispatch_routes final {
+        dispatch_routes(std::span<const detail::controller_registrar> registrars, const detail::app_configuration& configuration) :
+            controllers_(registrars),
+            plan_(detail::compile_route_plan(registrars, controllers_, configuration)),
+            table_(*plan_, controllers_) {}
+
+        detail::controller_store controllers_;
+        detail::compiled_route_plan_ptr_type plan_;
+        detail::route_table table_;
+    };
+
     detail::app_configuration configuration_;
     std::vector<detail::controller_registrar> registrars_{};
-    detail::controller_store controllers_;
-    detail::compiled_route_plan_ptr_type route_plan_;
-    std::optional<detail::route_table> routes_;
+    std::optional<dispatch_routes> routes_;
     env env_{env::from_process()};
     detail::worker_codecs codecs_;
     // The defaults a server starts from: no listener-specific policy applies.
@@ -170,9 +181,7 @@ struct test_app::impl_type final {
         lifecycle_ = lifecycle_type::initializing;
 
         try {
-            controllers_ = detail::controller_store(registrars_);
-            route_plan_ = detail::compile_route_plan(registrars_, controllers_, configuration_);
-            routes_.emplace(*route_plan_, controllers_);
+            routes_.emplace(registrars_, configuration_);
             if (owned_runtime_.has_value()) {
                 owned_runtime_->event_loop_pool_.start();
             }
@@ -185,7 +194,7 @@ struct test_app::impl_type final {
             };
             detail::worker_capability_options capability_options{
                 .default_rate_limit_ = host_rate_limit ? std::optional<rate_limit_rule>(host_rate_limit->rule_) : std::nullopt,
-                .route_rate_limits_ = routes_->has_route_rate_limit() ? detail::route_rate_limit_presence::present : detail::route_rate_limit_presence::absent,
+                .route_rate_limits_ = routes_->table_.has_route_rate_limit() ? detail::route_rate_limit_presence::present : detail::route_rate_limit_presence::absent,
                 .rate_limit_capacity_ = host_rate_limit ? host_rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker,
                 .max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_,
                 .request_target_policy_ = options_.server_.request_target_policy_,
@@ -205,6 +214,7 @@ struct test_app::impl_type final {
             lifecycle_ = lifecycle_type::ready;
         } catch (...) {
             startup_failure_ = std::current_exception();
+            routes_.reset();
             lifecycle_ = lifecycle_type::failed;
             throw;
         }
@@ -237,7 +247,7 @@ struct test_app::impl_type final {
         }
         auto& parsed_value = *parsed;
 
-        const auto& routes_value = *routes_;
+        const auto& routes_value = routes_->table_;
         const auto resolution = routes_value.resolve(parsed_value);
         // A test request has no transport connection, hence connection id zero.
         auto services = capabilities_->make_context_services(stop_token_).with_plain_transport(0, request.remote_address_, request.remote_port_ ? request.remote_port_->value() : std::uint16_t{0});

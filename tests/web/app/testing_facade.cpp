@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -70,7 +71,7 @@ struct testing_facade_startup_failure_state final {};
 template <std::size_t index>
 class testing_facade_startup_state final {
 public:
-    testing_facade_startup_state(std::array<int, 2>& retirement_order, int& retired) noexcept :
+    testing_facade_startup_state(std::array<int, 3>& retirement_order, int& retired) noexcept :
         retirement_order_(&retirement_order),
         retired_(retired) {}
 
@@ -88,7 +89,7 @@ public:
     }
 
 private:
-    std::array<int, 2>* retirement_order_;
+    std::array<int, 3>* retirement_order_;
     int& retired_;
 };
 
@@ -847,11 +848,23 @@ TEST(Ruvia, testing_facade_applies_app_level_configuration) {
 }
 
 TEST(Ruvia, testing_facade_retains_startup_failure_without_retrying) {
+    struct startup_middleware final {
+        startup_middleware(std::array<int, 3>& order, int& retired) noexcept :
+            lifetime_(order, retired) {}
+
+        ruvia::task<void> invoke(ruvia::context&, ruvia::next& next_value) {
+            co_await next_value();
+        }
+
+        testing_facade_startup_state<2> lifetime_;
+    };
+
     int factory_calls = 0;
     int retired = 0;
-    std::array<int, 2> retirement_order{};
+    std::array<int, 3> retirement_order{};
     ruvia::test_app app;
     app.controllers<testing_facade_controller>();
+    app.use<startup_middleware>(std::ref(retirement_order), std::ref(retired));
     app.use_worker_state<testing_facade_startup_state<0>>([&retirement_order, &retired] {
         return testing_facade_startup_state<0>(retirement_order, retired);
     });
@@ -874,10 +887,10 @@ TEST(Ruvia, testing_facade_retains_startup_failure_without_retrying) {
             EXPECT_EQ(std::string_view(error.what()), std::string_view("testing facade startup failed"));
         }
         EXPECT_TRUE(threw);
+        EXPECT_EQ(retired, 3);
+        EXPECT_EQ(retirement_order, (std::array{2, 1, 3}));
     }
     EXPECT_EQ(factory_calls, 1);
-    EXPECT_EQ(retired, 2);
-    EXPECT_EQ(retirement_order, (std::array{2, 1}));
 
     bool sealed = false;
     try {

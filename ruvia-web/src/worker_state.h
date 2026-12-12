@@ -11,6 +11,17 @@
 
 namespace ruvia::detail {
 
+using worker_instance = std::unique_ptr<void, void (*)(void*) noexcept>;
+
+// Controllers and worker states can depend on earlier registrations. Detach
+// each slot before running user code, including on partial construction.
+inline void retire_worker_instances(std::vector<worker_instance>& instances) noexcept {
+    while (!instances.empty()) {
+        auto retiring = std::move(instances.back());
+        instances.pop_back();
+    }
+}
+
 // Factories run on the owning worker before dispatch. A failed factory
 // unwinds the instances already created, on that same worker.
 // Registration order remains the lifetime order (destruction is reversed),
@@ -19,20 +30,16 @@ namespace ruvia::detail {
 class worker_state_registry final {
 public:
     explicit worker_state_registry(std::span<const worker_state_definition> definitions, const worker_state_registry* parent = nullptr) :
-        parent_(parent) {
+        worker_state_registry() {
+        parent_ = parent;
         entries_.reserve(definitions.size());
         type_index_.reserve(definitions.size());
-        try {
-            for (const auto& definition : definitions) {
-                instance_owner instance(definition.create_instance_(definition.factory_), definition.destroy_instance_);
-                type_index_.push_back({definition.type_key_, instance.get()});
-                entries_.push_back(std::move(instance));
-            }
-            std::ranges::sort(type_index_, std::less<const void*>{}, &type_index_entry_type::type_key_);
-        } catch (...) {
-            destroy_entries();
-            throw;
+        for (const auto& definition : definitions) {
+            // Borrowed definitions supply a no-op deleter.
+            auto& instance = entries_.emplace_back(definition.create_instance_(definition.factory_), definition.destroy_instance_);
+            type_index_.push_back({definition.type_key_, instance.get()});
         }
+        std::ranges::sort(type_index_, std::less<const void*>{}, &type_index_entry_type::type_key_);
     }
 
     worker_state_registry(const worker_state_registry&) = delete;
@@ -41,7 +48,8 @@ public:
     worker_state_registry& operator=(worker_state_registry&&) = delete;
 
     ~worker_state_registry() {
-        destroy_entries();
+        type_index_.clear();
+        retire_worker_instances(entries_);
     }
 
     void set_parent(const worker_state_registry* parent) noexcept {
@@ -63,22 +71,15 @@ public:
     }
 
 private:
-    // Borrowed definitions supply a no-op deleter.
-    using instance_owner = std::unique_ptr<void, worker_state_definition::destroy_instance_type>;
+    // Delegation makes the destructor responsible for factory failures too.
+    worker_state_registry() = default;
 
     struct type_index_entry_type final {
         const void* type_key_{nullptr};
         void* instance_{nullptr};
     };
 
-    void destroy_entries() noexcept {
-        type_index_.clear();
-        while (!entries_.empty()) {
-            entries_.pop_back();
-        }
-    }
-
-    std::vector<instance_owner> entries_;
+    std::vector<worker_instance> entries_;
     std::vector<type_index_entry_type> type_index_;
     const worker_state_registry* parent_{nullptr};
 };

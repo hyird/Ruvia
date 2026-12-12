@@ -4913,6 +4913,7 @@ if (const auto bearer = ruvia::extract_bearer_token(authorization)) {
 - **默认服务器配置**：未调用 `server()` 时使用默认 [`server_config`](#api-http-server-h)。
 - **范围**：仅缓冲响应路由（含 404/405/501/`OPTIONS` 兜底）；流式/SSE/WebSocket 路由请改用真实回环服务器测试。测试需要访问出站 HTTP、数据库或 Redis 时，可在 `app.loop()` 上构造独立的 `http_client` / `db_client` / `redis_client` 并经 `bind_http_client` 或 [`ruvia::bind_db`](ruvia-db.md#api-db-executor-h) / [`ruvia::bind_redis`](ruvia-db.md#api-redis-executor-h) 借入 `test_app`。
 - **配置时机**：控制器在首次 `dispatch()` 时实例化、路由表随之定型，此前配置调用顺序任意；首次 `dispatch()` 后再配置抛 `std::logic_error`。
+- **启动失败**：首次 `dispatch()` 启动失败时，先逆序销毁已构造的 Worker 状态、中间件和控制器实例，再把异常交给调用方。后续 `dispatch()` 重抛原异常，不重试启动。
 - **线程**：非线程安全；由一个线程驱动，如同它所代表的单线程 worker。
 - **隔离**：同一进程内各 `test_app` 的控制器集合互不影响；同一控制器列出两次时首次 `dispatch()` 失败，消息为 `duplicate route registration`。`application` 仍收集进程内全部注册的控制器。
 - **连接 ID**：`test_app` 请求没有传输连接，`connection().connection_id()` 为 0，本端为空、端口为 0。
