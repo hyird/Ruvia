@@ -9,6 +9,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -24,6 +25,8 @@
 
 #include <asio/error_code.hpp>
 #endif
+
+#include "failure_description.h"
 
 namespace ruvia {
 
@@ -78,8 +81,7 @@ namespace {
     return text;
 }
 
-[[nodiscard]] std::string windows_system_error_text(const std::system_error& error) {
-    const auto what = exception_what_view(error);
+[[nodiscard]] std::string windows_system_error_text(const std::system_error& error, std::string_view what) {
     const auto native = error.code().message();
     auto text = windows_error_code_text(error.code());
     if (!what.ends_with(native)) {
@@ -145,28 +147,29 @@ void invoke_sink(unhandled_failure_sink sink, std::string_view context_value, st
     sink(context_value, detail);
 }
 
-// Borrow what() while its exception is caught. Only Windows system-category
-// messages need conversion; if it fails, deliver the original text.
+// Both direct reporting and worker aggregation must consume what() inside
+// the catch. The virtual call can reenter the runtime; read it only once.
 template <typename deliver_type>
-void describe_failure(const std::exception_ptr& exception, deliver_type deliver) noexcept {
+void describe_failure(const std::exception_ptr& exception, deliver_type deliver) {
     try {
         std::rethrow_exception(exception);
 #ifdef _WIN32
     } catch (const std::system_error& error) {
+        const auto what = exception_what_view(error);
+        std::optional<std::string> utf8;
         if (is_windows_system_category(error.code().category())) {
             try {
-                deliver(std::string_view(windows_system_error_text(error)));
-                return;
+                utf8.emplace(windows_system_error_text(error, what));
             } catch (...) {
                 // Keep the original diagnostic if conversion cannot allocate.
             }
         }
-        deliver(exception_what_view(error));
+        deliver(&error, what, utf8 ? &*utf8 : nullptr);
 #endif
     } catch (const std::exception& error) {
-        deliver(exception_what_view(error));
+        deliver(&error, exception_what_view(error), nullptr);
     } catch (...) {
-        deliver(std::string_view("unknown exception"));
+        deliver(nullptr, "unknown exception", nullptr);
     }
 }
 
@@ -304,7 +307,7 @@ std::string error_code_text(const std::error_code& error) {
 std::string system_error_text(const std::system_error& error) {
 #ifdef _WIN32
     if (is_windows_system_category(error.code().category())) {
-        return windows_system_error_text(error);
+        return windows_system_error_text(error, exception_what_view(error));
     }
 #endif
     return error.what();
@@ -318,6 +321,23 @@ unhandled_failure_sink get_unhandled_failure_sink() noexcept {
 }
 
 namespace detail {
+
+std::optional<failure_description> classify_failure(const std::exception_ptr& failure) {
+    std::optional<failure_description> result;
+    describe_failure(failure, [&](const std::exception* error, std::string_view what, [[maybe_unused]] std::string* utf8) {
+        if (error == nullptr) {
+            return;
+        }
+        result.emplace(failure_description{.type_ = typeid(*error), .what_ = std::string(what)});
+#ifdef _WIN32
+        if (utf8 != nullptr) {
+            result->utf8_.emplace(std::move(*utf8));
+        }
+#endif
+    });
+    return result;
+}
+
 void report_unhandled_failure_detail(std::string_view context_value, std::string_view detail, std::size_t occurrences) noexcept {
     if (occurrences == 0) {
         return;
@@ -330,8 +350,8 @@ void report_unhandled_failure(std::string_view context_value, std::exception_ptr
     if (exception == nullptr || occurrences == 0) {
         return;
     }
-    describe_failure(exception, [&](std::string_view detail) noexcept {
-        report_unhandled_failure_message(context_value, detail, occurrences);
+    describe_failure(exception, [&](const std::exception*, std::string_view what, const std::string* utf8) noexcept {
+        report_unhandled_failure_message(context_value, utf8 != nullptr ? std::string_view(*utf8) : what, occurrences);
     });
 }
 

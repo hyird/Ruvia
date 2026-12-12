@@ -1482,6 +1482,42 @@ TEST(Ruvia, unhandled_failure_sink_installs_delivers_all_and_restores_default) {
     EXPECT_EQ(ruvia::get_unhandled_failure_sink(), nullptr);
 }
 
+TEST(Ruvia, worker_group_collapses_equivalent_failures_without_reporting_the_primary_twice) {
+    {
+        const std::lock_guard lock(captured_failures_mutex());
+        captured_failures().clear();
+    }
+    const scoped_failure_sink_guard guard(&record_test_unhandled_failure);
+    const std::string message(256, 'x');
+    const auto primary = std::make_exception_ptr(std::logic_error(message));
+    const auto unknown = std::make_exception_ptr(42);
+    const std::system_error upstream(std::error_code(1, std::system_category()), "upstream");
+    std::array<ruvia::worker_runtime, 7> workers;
+    ruvia::worker_group group;
+    for (auto& worker : workers) {
+        group.add(worker);
+    }
+    ASSERT_TRUE(workers[0].fail(std::make_exception_ptr(std::logic_error(message))));
+    ASSERT_TRUE(workers[1].fail(std::make_exception_ptr(std::runtime_error(message))));
+    ASSERT_TRUE(workers[2].fail(unknown));
+    ASSERT_TRUE(workers[3].fail(std::make_exception_ptr(upstream)));
+    ASSERT_TRUE(workers[4].fail(std::make_exception_ptr(std::runtime_error(message))));
+    ASSERT_TRUE(workers[5].fail(unknown));
+    ASSERT_TRUE(workers[6].fail(std::make_exception_ptr(upstream)));
+    EXPECT_EQ(group.join(primary), primary);
+    EXPECT_EQ(group.join(), primary);
+
+    const std::lock_guard lock(captured_failures_mutex());
+    const auto& reports = captured_failures();
+    ASSERT_EQ(reports.size(), 3U);
+    for (const auto& report : reports) {
+        EXPECT_EQ(report.context_, "additional worker");
+    }
+    EXPECT_EQ(std::ranges::count(reports, message + " (x2)", &captured_failure_record::detail_), 1);
+    EXPECT_EQ(std::ranges::count(reports, "unknown exception (x2)", &captured_failure_record::detail_), 1);
+    EXPECT_EQ(std::ranges::count(reports, ruvia::system_error_text(upstream) + " (x2)", &captured_failure_record::detail_), 1);
+}
+
 TEST(Ruvia, slot_pool_rejects_off_worker_deadline_changes_without_disarming) {
     using core_public_surface_test::slot_driver;
     using clock = std::chrono::steady_clock;
