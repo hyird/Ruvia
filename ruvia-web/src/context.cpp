@@ -1083,9 +1083,10 @@ namespace {
         return fields;
     }
     fields.reserve(pair_count);
-    // Two bulk searches amortize across many components. For a couple
-    // of pairs, inspect the components directly instead.
-    const bool measure_components = pair_count <= 2 || raw_query.find('%') != std::string_view::npos || raw_query.find('+') != std::string_view::npos;
+    // For short lists, inspecting components directly is cheaper than
+    // probing the whole query before splitting it.
+    constexpr std::size_t probe_threshold = 4;
+    const bool measure_components = pair_count < probe_threshold || raw_query.find('%') != std::string_view::npos || raw_query.find('+') != std::string_view::npos;
     std::size_t capacity = 0;
     std::size_t first_encoded = 0;
     std::size_t end_encoded = 0;
