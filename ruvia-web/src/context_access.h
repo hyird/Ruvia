@@ -376,7 +376,7 @@ public:
 
 private:
     std::string decoded_bytes_;
-    request_name_value_list fields_{request_name_value_list_access::make()};
+    request_name_value_list fields_;
     // Keep the first requested group at the front. Later lookups append the
     // other groups in key order without reallocating any published views.
     struct group_type final {

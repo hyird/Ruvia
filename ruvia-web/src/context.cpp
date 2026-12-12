@@ -1031,36 +1031,82 @@ std::optional<bool> parse_request_bool(std::string_view decoded) noexcept {
     return std::nullopt;
 }
 
-request_query_cache::request_query_cache(std::string_view raw_query) {
-    std::size_t pair_count = 0;
-    std::size_t decoded_capacity = 0;
-    (void)visit_url_encoded_pairs(raw_query, [&](std::string_view key, std::string_view value) {
-        ++pair_count;
-        if (has_url_encoding(key, url_decode_mode::form)) {
-            decoded_capacity += key.size();
-        }
-        if (has_url_encoding(value, url_decode_mode::form)) {
-            decoded_capacity += value.size();
-        }
-    });
+namespace {
 
-    request_name_value_list_access::reserve(fields_, pair_count);
-    decoded_bytes_.resize(decoded_capacity);
-    std::size_t cursor = 0;
-    const auto decode_form = [&](std::string_view input) noexcept -> std::string_view {
-        if (decoded_capacity == 0 || !has_url_encoding(input, url_decode_mode::form)) {
-            return input;
+[[nodiscard]] std::size_t query_field_count(std::string_view raw_query) noexcept {
+    // Count nonempty segments, not separators: "&&" cannot inflate the reservation.
+    std::size_t pair_count = !raw_query.empty() && raw_query.front() != '&';
+    // Skip long runs of text with find; count nearby separators in one pass.
+    constexpr std::size_t scan_window = 64;
+    auto remaining = raw_query;
+    while (remaining.size() > 1) {
+        const auto first = remaining.find('&');
+        if (first == std::string_view::npos) {
+            break;
         }
-        // Form decoding never rejects or expands its input.
-        auto output = std::span<char>(decoded_bytes_).subspan(cursor);
-        const auto size = *decode_url_bytes(input, output, url_decode_mode::form);
-        cursor += size;
-        return {output.data(), size};
+        remaining.remove_prefix(first);
+        const auto count = (std::min)(remaining.size() - 1, scan_window);
+        for (std::size_t i = 0; i < count; ++i) {
+            pair_count += static_cast<std::size_t>(remaining[i] == '&') & static_cast<std::size_t>(remaining[i + 1] != '&');
+        }
+        remaining.remove_prefix(count);
+    }
+    return pair_count;
+}
+
+[[nodiscard]] std::vector<http_header_view> collect_query_fields(std::string_view raw_query, std::string& decoded_bytes) {
+    std::vector<http_header_view> fields;
+    const auto pair_count = query_field_count(raw_query);
+    if (pair_count == 0) {
+        return fields;
+    }
+    fields.reserve(pair_count);
+    std::size_t capacity = 0;
+    std::size_t first_encoded = 0;
+    std::size_t end_encoded = 0;
+    const auto measure = [&](std::string_view input) noexcept {
+        if (has_url_encoding(input, url_decode_mode::form)) {
+            if (capacity == 0) {
+                first_encoded = fields.size();
+            }
+            end_encoded = fields.size() + 1;
+            // HTTP has validated each percent triplet. Only these shrink; '+' keeps its width.
+            const auto escapes = static_cast<std::size_t>(std::ranges::count(input, '%'));
+            capacity += input.size() - 2 * escapes;
+        }
     };
     (void)visit_url_encoded_pairs(raw_query, [&](std::string_view key, std::string_view value) {
-        request_name_value_list_access::push_back(fields_, http_header_view{decode_form(key), decode_form(value)});
+        measure(key);
+        measure(value);
+        fields.emplace_back(key, value);
     });
+    if (capacity == 0) {
+        return fields;
+    }
+
+    // Publish views only after the backing string has reached its final size.
+    decoded_bytes.resize(capacity);
+    auto* cursor = decoded_bytes.data();
+    const auto decode_form = [&](std::string_view input) noexcept -> std::string_view {
+        if (!has_url_encoding(input, url_decode_mode::form)) {
+            return input;
+        }
+        const auto* begin = cursor;
+        while (!input.empty()) {
+            *cursor++ = *consume_url_decoded_byte(input, url_decode_mode::form);
+        }
+        return {begin, cursor};
+    };
+    for (auto& field : std::span(fields).subspan(first_encoded, end_encoded - first_encoded)) {
+        field = http_header_view{decode_form(field.name()), decode_form(field.value())};
+    }
+    return fields;
 }
+
+}  // namespace
+
+request_query_cache::request_query_cache(std::string_view raw_query) :
+    fields_(request_name_value_list_access::make(collect_query_fields(raw_query, decoded_bytes_))) {}
 
 void request_query_cache::index_remaining_values() {
     const auto fields = fields_.entries();
