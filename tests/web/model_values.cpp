@@ -778,14 +778,16 @@ TEST(Ruvia, model_owned_default_is_normalized_to_the_model_resource) {
     {
         owned_default_model retained;
         {
-            auto parsed_value = ruvia::parse_json<owned_default_model>("{}").value();
+            auto parsed_value = ruvia::parse_json<owned_default_model>("{}");
+            ASSERT_TRUE(parsed_value);
             EXPECT_EQ(evaluations, std::size_t{1});
-            retained = std::move(parsed_value);
+            retained = std::move(*parsed_value);
         }
         EXPECT_EQ(evaluations, std::size_t{1});
         EXPECT_EQ(retained.get<"value">().view(), std::string_view(std::string(128, 'd')));
         EXPECT_TRUE(!retained.is_present<"value">());
         retained.reset<"value">();
+        EXPECT_FALSE(retained.has_value<"value">());
     }
     EXPECT_EQ(evaluations, std::size_t{1});
 }

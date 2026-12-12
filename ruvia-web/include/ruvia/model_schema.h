@@ -2844,10 +2844,11 @@ private:
     static void reset_moved_field(model_storage& target) noexcept {
         using slot_type = std::tuple_element_t<index, field_tuple>;
         using value_type = typename slot_type::value_type;
-        if constexpr (slot_type::raw_storage) {
-            std::get<index>(target.fields_).value_ = init_empty_raw_field<value_type>();
-        } else {
+        if constexpr (!slot_type::raw_storage) {
             std::get<index>(target.fields_).value_.reset();
+        } else if constexpr (!detail::is_model<value_type>) {
+            // A nested model's move constructor already reset its own fields.
+            std::get<index>(target.fields_).value_ = init_empty_raw_field<value_type>();
         }
     }
 

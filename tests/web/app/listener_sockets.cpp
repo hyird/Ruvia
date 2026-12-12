@@ -597,9 +597,14 @@ TEST(Ruvia, application_rejected_handoff_preserves_all_staged_inherited_sockets)
     const int first = listening_socket(0, false);
     const int second = listening_socket(0, false);
     const int new_socket = listening_socket(0, false);
-    const ruvia::listen_config one{.address_ = "127.0.0.1", .http_ = local_port(first), .inherited_sockets_ = ruvia::listener_sockets{.http_ = {first}}};
-    const ruvia::listen_config two{.address_ = "127.0.0.1", .http_ = local_port(second), .inherited_sockets_ = ruvia::listener_sockets{.http_ = {second}}};
-    const ruvia::listen_config invalid{.address_ = "", .http_ = local_port(new_socket), .inherited_sockets_ = ruvia::listener_sockets{.http_ = {new_socket}}};
+    const auto inherited = [](int socket, ruvia::borrowed_text address) {
+        ruvia::listen_config config{.address_ = address, .http_ = local_port(socket)};
+        config.inherited_sockets_ = ruvia::listener_sockets{.http_ = {socket}};
+        return config;
+    };
+    const auto one = inherited(first, "127.0.0.1");
+    const auto two = inherited(second, "127.0.0.1");
+    const auto invalid = inherited(new_socket, "");
     app.set_listeners({one}).listen(two);
 
     EXPECT_THROW(app.listen(one), std::invalid_argument);

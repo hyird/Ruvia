@@ -336,15 +336,19 @@ TEST(Ruvia, http1_active_request_heads_share_the_worker_inbound_budget) {
         client->send("GET /inbound-hold HTTP/1.1\r\nHost: localhost\r\n\r\n");
         ASSERT_TRUE(client->read_until("holding\r\n"));
     }
-    test_client third(io, server.endpoint());
     overload_duration().store(no_overload_log);
+    test_client third(io, server.endpoint());
     const auto requested_at = std::chrono::steady_clock::now();
     third.send(small_request);
     const auto rejected = third.read_to_end();
     EXPECT_TRUE(rejected.starts_with("HTTP/1.1 503 "));
     EXPECT_NE(rejected.find("inbound_buffer_limit"), std::string::npos);
-    const auto round_trip = std::chrono::ceil<std::chrono::microseconds>(std::chrono::steady_clock::now() - requested_at);
-    EXPECT_LE(overload_duration().load(), static_cast<std::uint64_t>(round_trip.count()));
+    // Client EOF does not synchronize with the worker's access callback.
+    ruvia::test::wait_until([] {
+        return overload_duration().load() != no_overload_log;
+    }, std::chrono::seconds(5));
+    const auto elapsed = std::chrono::ceil<std::chrono::microseconds>(std::chrono::steady_clock::now() - requested_at);
+    EXPECT_LE(overload_duration().load(), static_cast<std::uint64_t>(elapsed.count()));
 
     holding.front()->finish_sending();
     (void)holding.front()->read_to_end();

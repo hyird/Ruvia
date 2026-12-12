@@ -329,7 +329,10 @@ private:
     template <blocking_callable callable_type>
     [[nodiscard]] static task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking_combined(worker_ref worker_value, ::ruvia::stop_token worker_token, callable_type callable, operation_options options, bool join_started) {
         const linked_operation_options linked(options, worker_token);
-        co_return co_await (join_started ? ruvia::run_blocking_joined(std::move(worker_value), std::move(callable), linked.options()) : ruvia::run_blocking(std::move(worker_value), std::move(callable), linked.options()));
+        if (join_started) {
+            co_return co_await ruvia::run_blocking_joined(std::move(worker_value), std::move(callable), linked.options());
+        }
+        co_return co_await ruvia::run_blocking(std::move(worker_value), std::move(callable), linked.options());
     }
 
     [[nodiscard]] void* worker_state_instance(const void* type_key) const;

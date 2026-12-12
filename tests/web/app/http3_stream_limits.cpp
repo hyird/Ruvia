@@ -99,8 +99,11 @@ ruvia::task<void> hold_off(const auto& context) {
 ruvia::task<void> await_release(const auto& context) {
     const auto deadline = std::chrono::steady_clock::now() + client_timeout;
     while (!observed().release_held_.load()) {
-        if (std::chrono::steady_clock::now() >= deadline || co_await ruvia::sleep_for(context.worker(), 1ms, context.stop_token()) != ruvia::sleep_status::elapsed) {
+        if (std::chrono::steady_clock::now() >= deadline) {
             throw std::runtime_error("held handler was not released");
+        }
+        if (co_await ruvia::sleep_for(context.worker(), 1ms, context.stop_token()) != ruvia::sleep_status::elapsed) {
+            throw std::runtime_error("held handler interrupted");
         }
     }
 }
@@ -178,7 +181,10 @@ public:
     // this one parked so the test can check when its unread budget returns.
     ruvia::task<void> held_tunnel(ruvia::upgraded_context& context, ruvia::http_tunnel&) {
         const auto deadline = std::chrono::steady_clock::now() + client_timeout;
-        while (!observed().release_held_.load() && std::chrono::steady_clock::now() < deadline && co_await ruvia::sleep_for(context.worker(), 1ms) == ruvia::sleep_status::elapsed) {
+        while (!observed().release_held_.load() && std::chrono::steady_clock::now() < deadline) {
+            if (co_await ruvia::sleep_for(context.worker(), 1ms) != ruvia::sleep_status::elapsed) {
+                break;
+            }
         }
     }
     // Reads its UDP packets only once the test has sent them all.

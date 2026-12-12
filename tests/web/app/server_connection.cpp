@@ -252,7 +252,8 @@ TEST(Ruvia, connection_listeners_serve_byte_streams_beside_routes) {
     const ruvia::tls_identity_config server_identity{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()};
     auto raw_listener = connection_listener(raw_endpoint);
     raw_listener.https_ = raw_tls_endpoint.port();
-    raw_listener.tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = server_identity}, .alpn_ = {"echo/1", "h2"}};
+    raw_listener.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = server_identity};
+    raw_listener.tls_.alpn_ = {"echo/1", "h2"};
     const ruvia::listen_config routes_listener{.address_ = "127.0.0.1", .http_ = routes_endpoint.port(), .https_ = routes_tls_endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = server_identity}}};
 
     observed().clear();

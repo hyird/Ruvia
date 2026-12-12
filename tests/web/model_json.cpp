@@ -1539,35 +1539,30 @@ TEST(Ruvia, model_json_parser_dispatches_decoded_keys) {
 }
 
 TEST(Ruvia, model_public_parsers_own_string_fields) {
-    auto json = ruvia::parse_json<accessor_surface_request>(std::string(R"({"message":"json-owned"})")).value();
+    const auto json = ruvia::parse_json<accessor_surface_request>(std::string(R"({"message":"json-owned"})"));
     std::string form_input("message=form-owned");
-    auto form = ruvia::parse_form<accessor_surface_request>(form_input).value();
+    const auto form = ruvia::parse_form<accessor_surface_request>(form_input);
     form_input.assign(form_input.size(), 'x');
 
-    if (!json.get<"message">() || !form.get<"message">()) {
-        return;
-    }
-    EXPECT_EQ(json.get<"message">()->view(), std::string_view("json-owned"));
-    EXPECT_EQ(form.get<"message">()->view(), std::string_view("form-owned"));
+    ASSERT_TRUE(json && json->get<"message">());
+    ASSERT_TRUE(form && form->get<"message">());
+    EXPECT_EQ(json->get<"message">()->view(), std::string_view("json-owned"));
+    EXPECT_EQ(form->get<"message">()->view(), std::string_view("form-owned"));
 }
 
 TEST(Ruvia, model_form_parser_keeps_malformed_percent_sequences_literally) {
     for (const std::string_view invalid : {"%", "%G0", "%0G"}) {
         for (const auto& body : {std::move(std::string("message=ready&unknown=").append(invalid)), std::move(std::string("unknown=").append(invalid)) + "&message=ready", std::move(std::string("message=ready&").append(invalid)) + "=ignored"}) {
-            const auto parsed = ruvia::parse_form<accessor_surface_request>(body).value();
-            EXPECT_TRUE(parsed.get<"message">().has_value());
+            const auto parsed = ruvia::parse_form<accessor_surface_request>(body);
+            EXPECT_TRUE(parsed && parsed->get<"message">().has_value());
         }
     }
-    const auto literal = ruvia::parse_form<accessor_surface_request>("message=100%").value();
-    EXPECT_TRUE(literal.get<"message">().has_value());
-    if (literal.get<"message">()) {
-        EXPECT_EQ(literal.get<"message">()->view(), std::string_view("100%"));
-    }
-    const auto valid = ruvia::parse_form<accessor_surface_request>("message=hello+world&unknown=%00%26%3D%FF&%75nknown=value").value();
-    EXPECT_TRUE(valid.get<"message">().has_value());
-    if (valid.get<"message">()) {
-        EXPECT_EQ(valid.get<"message">()->view(), std::string_view("hello world"));
-    }
+    const auto literal = ruvia::parse_form<accessor_surface_request>("message=100%");
+    ASSERT_TRUE(literal && literal->get<"message">());
+    EXPECT_EQ(literal->get<"message">()->view(), std::string_view("100%"));
+    const auto valid = ruvia::parse_form<accessor_surface_request>("message=hello+world&unknown=%00%26%3D%FF&%75nknown=value");
+    ASSERT_TRUE(valid && valid->get<"message">());
+    EXPECT_EQ(valid->get<"message">()->view(), std::string_view("hello world"));
 }
 
 TEST(Ruvia, model_json_parser_fully_validates_unknown_and_duplicate_values) {

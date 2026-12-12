@@ -255,15 +255,16 @@ ruvia::task<void> serve(ruvia::request_stream& request, observation& observed) {
             request.response_policy().header(std::string("X-Scatter-").append(std::to_string(index)), "owned-handshake-field");
         }
     }
-    ruvia::websocket_route_config config{.subprotocols_ = {"standalone.v1"}, .require_subprotocol_ = true, .lifecycle_ = {.close_handshake_timeout_ = 40ms}, .deflate_ = {.context_takeover_ = true}};
+    ruvia::websocket_route_config config{.subprotocols_ = {"standalone.v1"}, .require_subprotocol_ = true, .deflate_ = {.context_takeover_ = true}};
+    // Only the silent peers test a short deadline. A normal close may
+    // still be waiting for the peer to consume fragmented messages.
     if (path == "/heartbeat") {
         config.lifecycle_.heartbeat_ = {.ping_interval_ = 20ms, .pong_timeout_ = 40ms};
+    } else if (path == "/close") {
+        config.lifecycle_.close_handshake_timeout_ = 40ms;
     }
     if (path == "/limit") {
         config.max_message_bytes_ = ruvia::protocol_byte_limit::limited(256);
-    }
-    if (path == "/graceful") {
-        config.lifecycle_.close_handshake_timeout_ = 5s;
     }
     {
         auto discarded = request.accept_websocket(config);

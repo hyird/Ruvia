@@ -50,15 +50,15 @@ using reply = peer_type::maria_reply;
     if (error != std::errc{} || end != port_string.data() + port_string.size() || port == 0) {
         throw std::invalid_argument("RUVIA_MARIA_PREPARED_PORT must be a nonzero TCP port");
     }
-    return ruvia::db_config{
-        .driver_ = ruvia::db_driver::mariadb,
-        .port_ = ruvia::port_number(port),
-        .username_ = "ruvia",
-        .password_ = "ruvia",
-        .tls_ = {.mode_ = ruvia::client_tls_mode::disabled},
-        .database_ = "ruvia",
-        .pool_size_per_worker_ = 1,
-    };
+    std::optional<ruvia::db_config> value(std::in_place);
+    value->driver_ = ruvia::db_driver::mariadb;
+    value->port_ = ruvia::port_number(port);
+    value->username_ = "ruvia";
+    value->password_ = "ruvia";
+    value->tls_.mode_ = ruvia::client_tls_mode::disabled;
+    value->database_ = "ruvia";
+    value->pool_size_per_worker_ = 1;
+    return value;
 }
 
 inline ruvia::task<void> query_with(ruvia::db_executor executor, std::string_view sql, std::string_view param, pipeline_test::outcome& result) {

@@ -1276,16 +1276,20 @@ TEST(Ruvia, http2_client_waits_for_trailers_after_consuming_the_declared_body_wi
         final.header("Trailer", "ETag");
         if (connection.submit_interim_response_head(stream_id, ruvia::http_interim_response_head(ruvia::http_status::early_hints, hints)) != ruvia::http_submit_status::accepted ||
             !connection.submit_streaming_response_head(stream_id, std::move(final), ruvia::http_response_trailer_intent::present) ||
-            connection.submit_data(stream_id, "x", ruvia::http_stream_end::keep_open, 1).status_ != ruvia::http_data_submit_status::complete ||
-            !co_await peer.flush()) {
+            connection.submit_data(stream_id, "x", ruvia::http_stream_end::keep_open, 1).status_ != ruvia::http_data_submit_status::complete) {
             throw std::runtime_error("scripted HTTP/2 response rejected");
+        }
+        if (!co_await peer.flush()) {
+            throw std::runtime_error("failed to flush scripted HTTP/2 response");
         }
 
         co_await origin.wait_for_release();
         constexpr std::array trailers{ruvia::http_header_view{"ETag", "\"finished\""}};
-        if (connection.finish_response(stream_id, ruvia::validate_http_response_trailers(trailers)) != ruvia::http_finish_status::accepted ||
-            !co_await peer.flush()) {
+        if (connection.finish_response(stream_id, ruvia::validate_http_response_trailers(trailers)) != ruvia::http_finish_status::accepted) {
             throw std::runtime_error("scripted HTTP/2 trailers rejected");
+        }
+        if (!co_await peer.flush()) {
+            throw std::runtime_error("failed to flush scripted HTTP/2 trailers");
         }
         co_await peer.read_until_end();
     };

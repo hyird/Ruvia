@@ -1408,7 +1408,7 @@ TEST(Ruvia, transfer_coding_scratch_storage_scales_with_stack_depth) {
         // The native codec allocator is explicitly aligned; count only
         // the default-aligned C++ storage owned by the transfer stack.
         const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
-        const ruvia::http_transfer_coding_stack_decoder decoder(std::span(codings).first(layers), ruvia::protocol_byte_limit::unlimited());
+        const ruvia::http_transfer_coding_stack_decoder decoder{std::span(codings).first(layers), ruvia::protocol_byte_limit::unlimited()};
         const auto bytes_value = default_aligned_allocation_bytes;
         EXPECT_EQ(decoder.state(), ruvia::codec_state::active);
         return bytes_value;

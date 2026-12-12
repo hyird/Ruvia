@@ -699,7 +699,8 @@ struct redis_map_hmget final {
             });
         }
 
-        entity_type entity;
+        std::optional<entity_type> result(std::in_place);
+        auto& entity = *result;
         for_each_descriptor<typename entity_type::columns_type>([&]<typename field_type, std::size_t index> {
             if (!projected_mask_[index]) {
                 return;
@@ -728,7 +729,7 @@ struct redis_map_hmget final {
             throw redis_error(backend_error_code::protocol_error, "invalid stored entity ID");
         }
         entity.clear_dirty();
-        return entity;
+        return result;
     }
 };
 
