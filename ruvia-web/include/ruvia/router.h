@@ -288,8 +288,7 @@ template <typename... template_modifiers, typename tuple_type, std::size_t... in
     result.reserve(group_descriptors.size() + sizeof...(template_modifiers) + sizeof...(indices));
     result.insert(result.end(), group_descriptors.begin(), group_descriptors.end());
     (result.push_back(make_route_modifier_descriptor<template_modifiers>()), ...);
-    // Forward only the modifier prefix. The handler and any configuration
-    // remain available to the caller in the same tuple of references.
+    // Only the modifier prefix is consumed here.
     (result.push_back(make_route_modifier_descriptor_value(std::forward<std::tuple_element_t<indices, tuple_type>>(std::get<indices>(args)))), ...);
     return result;
 }
@@ -687,18 +686,34 @@ private:
 
     detail::router_state& editable_state();
 
+    // User-defined copies, moves and destructors can re-enter the router,
+    // including while registrations are being relocated.
+    class registration_guard final {
+    public:
+        explicit registration_guard(router& owner);
+        registration_guard(const registration_guard&) = delete;
+        registration_guard& operator=(const registration_guard&) = delete;
+        ~registration_guard();
+
+    private:
+        detail::router_state& state_;
+    };
+
     template <typename child_type, route_modifier... modifiers, typename tuple_type, std::size_t... indices>
     auto make_group(descriptor_view inherited, std::string_view parent, std::string_view prefix, tuple_type& args, std::index_sequence<indices...> sequence) {
-        editable_state();
         constexpr auto count = sizeof...(indices);
         constexpr bool has_callback = count != std::tuple_size_v<tuple_type>;
-        if constexpr (has_callback) {
-            if (detail::is_null_callable(std::get<count>(args))) {
-                throw std::invalid_argument("route group callback must not be empty");
+        auto child = [&] {
+            registration_guard guard(*this);
+            if constexpr (has_callback) {
+                if (detail::is_null_callable(std::get<count>(args))) {
+                    throw std::invalid_argument("route group callback must not be empty");
+                }
             }
-        }
-        auto joined = detail::join_route_group_path(parent, prefix);
-        child_type child(*this, std::move(joined), detail::build_route_descriptors<modifiers...>(inherited, args, sequence));
+            auto joined = detail::join_route_group_path(parent, prefix);
+            return child_type(*this, std::move(joined), detail::build_route_descriptors<modifiers...>(inherited, args, sequence));
+        }();
+        // The callback itself must be free to register nested routes.
         if constexpr (has_callback) {
             std::invoke(std::get<count>(args), child);
         } else {
@@ -706,10 +721,11 @@ private:
         }
     }
 
-    // Own all route text before moving a modifier or callable: its storage
-    // may also back the caller's method, path or protocol view.
+    // Route text and a trailing config may refer to members of a modifier
+    // or handler. Own both before binding either.
     template <typename prefix_models, route_modifier... template_modifiers, typename... args_types>
     router& register_http(descriptor_view prefix_descriptors, std::string method, std::string path, args_types&&... args) {
+        registration_guard guard(*this);
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
         constexpr auto mod_count = sizeof...(args_types) - 1;
         constexpr auto indices = std::make_index_sequence<mod_count>{};
@@ -722,26 +738,30 @@ private:
 
     template <typename prefix_models, route_modifier... template_modifiers, typename... args_types>
     router& register_websocket(descriptor_view prefix_descriptors, std::string path, args_types&&... args) {
+        registration_guard guard(*this);
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
+        auto config = detail::take_upgrade_config<websocket_route_config>(tuple);
         constexpr auto mod_count = detail::upgrade_modifier_count<websocket_route_config, decltype(tuple)>();
         constexpr auto indices = std::make_index_sequence<mod_count>{};
         auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, indices);
         const auto models = prefix_models{} + detail::merged_route_models<decltype(tuple), template_modifiers...>(indices);
         using handler_type = std::tuple_element_t<mod_count, decltype(tuple)>;
         auto bound = detail::bind_router_websocket_callback(std::forward<handler_type>(std::get<mod_count>(tuple)), models);
-        return add_websocket(std::move(path), std::move(bound), detail::take_upgrade_config<websocket_route_config>(tuple), std::move(descriptors));
+        return add_websocket(std::move(path), std::move(bound), std::move(config), std::move(descriptors));
     }
 
     template <typename prefix_models, route_modifier... template_modifiers, typename... args_types>
     router& register_tunnel(descriptor_view prefix_descriptors, std::string protocol, std::string target, args_types&&... args) {
+        registration_guard guard(*this);
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
+        const auto config = detail::take_upgrade_config<http_tunnel_route_config>(tuple);
         constexpr auto mod_count = detail::upgrade_modifier_count<http_tunnel_route_config, decltype(tuple)>();
         constexpr auto indices = std::make_index_sequence<mod_count>{};
         auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, indices);
         const auto models = prefix_models{} + detail::merged_route_models<decltype(tuple), template_modifiers...>(indices);
         using handler_type = std::tuple_element_t<mod_count, decltype(tuple)>;
         auto bound = detail::bind_router_tunnel_callback(std::forward<handler_type>(std::get<mod_count>(tuple)), models);
-        return add_tunnel(std::move(protocol), std::move(target), std::move(bound), detail::take_upgrade_config<http_tunnel_route_config>(tuple), std::move(descriptors));
+        return add_tunnel(std::move(protocol), std::move(target), std::move(bound), config, std::move(descriptors));
     }
 
     router& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
@@ -786,7 +806,7 @@ public:
             std::copy_constructible<std::remove_cvref_t<modifier_type>> &&
             !detail::is_model_validator_modifier<modifier_type>)
     route_group& use(modifier_type&& modifier) & RUVIA_LIFETIMEBOUND {
-        router_.editable_state();
+        router::registration_guard guard(router_);
         descriptors_.push_back(detail::make_route_modifier_descriptor_value(std::forward<modifier_type>(modifier)));
         return *this;
     }

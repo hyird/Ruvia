@@ -405,6 +405,22 @@ TEST(Ruvia, public_router_freeze_rejects_ambiguity_and_rolls_back_middleware_lif
         second->fail_ = true;
         {
             ruvia::router routes(worker);
+            struct freeze_on_copy final {
+                ruvia::router& routes_;
+
+                explicit freeze_on_copy(ruvia::router& owner) :
+                    routes_(owner) {}
+                freeze_on_copy(const freeze_on_copy& other) :
+                    routes_(other.routes_) {
+                    routes_.freeze();
+                }
+
+                ruvia::task<ruvia::http_response> operator()(ruvia::context& context) const {
+                    return parameter(context);
+                }
+            };
+            const freeze_on_copy handler(routes);
+            EXPECT_THROW(routes.get("/items/:id", handler), std::logic_error);
             routes.use<counted_middleware>(first);
             routes.use<counted_middleware>(second);
             routes.add("GET", "/items/:id", &parameter);
@@ -583,10 +599,34 @@ TEST(Ruvia, public_router_routes_websocket_and_connect_upgrades_over_http1_and_h
             co_return context.text("router error", {.status_ = error.status()});
         });
         upgrade_marker marker{calls, 'W'};
-        ruvia::websocket_route_config config{.subprotocols_ = {"room.messaging.v2", "room.v1"}, .require_subprotocol_ = true};
-        routes.websocket("/ws/:room", marker, &echo_websocket, std::move(config));
+        // Both trailing configurations are members of the handler being moved.
+        struct room_route final {
+            ruvia::websocket_route_config config_{.subprotocols_ = {"room.messaging.v2", "room.v1"}, .require_subprotocol_ = true};
+
+            ruvia::task<void> operator()(ruvia::upgraded_context& context, ruvia::websocket& socket) const {
+                return echo_websocket(context, socket);
+            }
+        };
+        room_route room;
+        const auto& protocols = room.config_;
+        routes.websocket("/ws/:room", marker, std::move(room), protocols);
         marker.tag_ = 'T';
-        routes.connect("echo.test:443", marker, &echo_tunnel);
+        struct plain_route final {
+            ruvia::http_tunnel_route_config config_{};
+
+            plain_route() = default;
+            plain_route(plain_route&& other) noexcept :
+                config_(other.config_) {
+                other.config_.datagrams_ = true;
+            }
+
+            ruvia::task<void> operator()(ruvia::upgraded_context& context, ruvia::http_tunnel& tunnel) const {
+                return echo_tunnel(context, tunnel);
+            }
+        };
+        plain_route tunnel_handler;
+        const auto& tunnel_options = tunnel_handler.config_;
+        routes.connect("echo.test:443", marker, std::move(tunnel_handler), tunnel_options);
         routes.group("/.well-known", upgrade_marker{calls, 'G'}, [&calls](auto& group) {
             group.group("/masque", upgrade_marker{calls, 'M'}, [&calls](auto& nested) {
                 nested.connect_protocol("connect-udp", "/udp/:host/:port/", upgrade_marker{calls, 'U'}, &echo_udp);

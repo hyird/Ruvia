@@ -203,7 +203,7 @@ public:
     void require_editable() const {
         require_current();
         if (phase_ != phase::editable) {
-            throw std::logic_error("router configuration is sealed or being frozen");
+            throw std::logic_error("router configuration is sealed or being modified");
         }
     }
 
@@ -469,7 +469,9 @@ private:
         return current_document_root_ == nullptr ? document_root_binding::none() : document_root_binding::configured(*current_document_root_);
     }
 
+    friend class ::ruvia::router;
     enum class phase : std::uint8_t { editable,
+        registering,
         freezing,
         frozen };
 
@@ -563,6 +565,15 @@ detail::router_state& router::editable_state() {
     return *state_;
 }
 
+router::registration_guard::registration_guard(router& owner) :
+    state_(owner.editable_state()) {
+    state_.phase_ = detail::router_state::phase::registering;
+}
+
+router::registration_guard::~registration_guard() {
+    state_.phase_ = detail::router_state::phase::editable;
+}
+
 ::ruvia::router& ::ruvia::router::add_controllers(std::span<const detail::controller_registrar> registrars) {
     auto& controllers = editable_state().controller_registrars_;
     controllers.insert(controllers.end(), registrars.begin(), registrars.end());
@@ -570,22 +581,22 @@ detail::router_state& router::editable_state() {
 }
 
 ::ruvia::router& ::ruvia::router::add_http(std::string&& method, std::string&& path, router_handler&& handler, descriptor_list&& modifiers) {
-    editable_state().registrations_.emplace_back(std::move(method), std::move(path), std::move(handler), std::move(modifiers));
+    state_->registrations_.emplace_back(std::move(method), std::move(path), std::move(handler), std::move(modifiers));
     return *this;
 }
 
 ::ruvia::router& ::ruvia::router::add_http(std::string&& method, std::string&& path, router_stream_handler&& handler, descriptor_list&& modifiers) {
-    editable_state().registrations_.emplace_back(std::move(method), std::move(path), std::move(handler), std::move(modifiers));
+    state_->registrations_.emplace_back(std::move(method), std::move(path), std::move(handler), std::move(modifiers));
     return *this;
 }
 
 ::ruvia::router& ::ruvia::router::add_websocket(std::string&& path, router_stream_handler&& handler, websocket_route_config&& config, descriptor_list&& modifiers) {
-    editable_state().registrations_.emplace_back("GET", std::move(path), std::move(handler), std::move(modifiers), std::move(config));
+    state_->registrations_.emplace_back("GET", std::move(path), std::move(handler), std::move(modifiers), std::move(config));
     return *this;
 }
 
 ::ruvia::router& ::ruvia::router::add_tunnel(std::string&& protocol, std::string&& target, router_stream_handler&& handler, http_tunnel_route_config config, descriptor_list&& modifiers) {
-    editable_state().registrations_.emplace_back("CONNECT", std::move(target), std::move(handler), std::move(modifiers), detail::router_state::tunnel_upgrade{std::move(protocol), config});
+    state_->registrations_.emplace_back("CONNECT", std::move(target), std::move(handler), std::move(modifiers), detail::router_state::tunnel_upgrade{std::move(protocol), config});
     return *this;
 }
 
