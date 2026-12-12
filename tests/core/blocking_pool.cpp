@@ -1954,6 +1954,26 @@ TEST(Ruvia, blocking_pool_joined_waits_for_job_and_capture_destruction_during_wo
     EXPECT_TRUE(resumed_after_destruction);
 }
 
+TEST(Ruvia, blocking_pool_cold_offloads_never_follow_a_reused_pool_address) {
+    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    loops.start();
+    const auto loop = loops.loop(0);
+    const ruvia::blocking_pool_options options{.thread_count_ = 1, .queue_capacity_ = 1};
+    std::optional<ruvia::blocking_pool> pool(std::in_place, options);
+    auto detached = ruvia::run_blocking(*pool, loop.worker(), [] {
+        return 1;
+    });
+    auto joined = ruvia::run_blocking_joined(*pool, loop.worker(), [] {
+        return 2;
+    });
+    pool.emplace(options);
+    const auto first = loop.submit(std::move(detached)).take_value().take_value();
+    const auto second = loop.submit(std::move(joined)).take_value().take_value();
+    EXPECT_EQ(first.status(), ruvia::blocking_status::pool_stopped);
+    EXPECT_EQ(second.status(), ruvia::blocking_status::pool_stopped);
+    loops.join();
+}
+
 TEST(Ruvia, run_blocking_and_run_blocking_joined_reject_null_callables_and_support_explicit_pool_isolation) {
     static_assert(ruvia::blocking_result_value<void>);
     static_assert(ruvia::blocking_result_value<int>);

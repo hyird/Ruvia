@@ -20,6 +20,7 @@
 #include "join_dependency.h"
 #include "runtime_thread.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
 #include "worker_capacity.h"
@@ -396,9 +397,8 @@ post_result<> blocking_pool::post(move_only_function<void()> work) {
     });
 }
 
-post_status detail::blocking_pool_access::post_factory(blocking_pool& pool, move_only_function<move_only_function<void()>()> factory) {
-    const auto owner = pool.impl_;
-    return owner->post([&factory](move_only_function<void()>& slot) {
+post_status detail::blocking_pool_access::post_factory(std::shared_ptr<state_type> owner, function_ref<move_only_function<void()>()> factory) {
+    return owner->post([factory](move_only_function<void()>& slot) {
         slot = factory();
     }, [](post_status status, move_only_function<void()>* rejected) noexcept {
         if (rejected != nullptr) {

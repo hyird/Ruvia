@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -91,24 +90,18 @@ native_file_descriptor open_native_file_beneath(int directory, const http_native
     constexpr std::uint64_t native_resolve_no_magiclinks = 0x02;
     constexpr std::uint64_t native_resolve_no_symlinks = 0x04;
     constexpr std::uint64_t native_resolve_beneath = 0x08;
-    // ENOSYS disables later probes; this is only a hint, not a publication
-    // barrier for any other data. Both paths enforce the same restrictions.
-    static constinit std::atomic<bool> native_openat2_available{true};
-    if (native_openat2_available.load(std::memory_order_relaxed)) {
-        const native_open_how how{.flags_ = static_cast<std::uint64_t>(native_file_open_flags | O_NOFOLLOW), .mode_ = 0, .resolve_ = native_resolve_beneath | native_resolve_no_symlinks | native_resolve_no_magiclinks};
-        const auto opened = ::syscall(SYS_openat2, directory, relative, &how, sizeof(how));
-        if (opened >= 0) {
-            ec = {};
-            return native_file_descriptor(static_cast<int>(opened));
-        }
-        // ENOSYS: kernel before 5.6; EPERM: a seccomp filter that refuses the
-        // syscall.
-        if (errno == ENOSYS) {
-            native_openat2_available.store(false, std::memory_order_relaxed);
-        } else if (errno != EPERM) {
-            ec = last_native_file_error();
-            return native_file_descriptor();
-        }
+    constexpr native_open_how how{.flags_ = static_cast<std::uint64_t>(native_file_open_flags | O_NOFOLLOW), .mode_ = 0, .resolve_ = native_resolve_beneath | native_resolve_no_symlinks | native_resolve_no_magiclinks};
+    const auto opened = ::syscall(SYS_openat2, directory, relative, &how, sizeof(how));
+    if (opened >= 0) {
+        ec = {};
+        return native_file_descriptor(static_cast<int>(opened));
+    }
+    // Syscall availability can differ between pool threads. Fall back only
+    // for this open, never for a path resolution error.
+    const int error = errno;
+    if (error != ENOSYS && error != EPERM) {
+        ec = std::error_code(error, std::system_category());
+        return native_file_descriptor();
     }
 #endif
     return open_native_file_beneath_by_components(directory, relative, ec);
@@ -158,10 +151,6 @@ void response_file_source::read_buffer::reset() noexcept {
     buffer_.reset();
     capacity_ = 0;
 }
-
-// The path travels with the state to the pool thread, so it lives in the
-// synchronized process resource.
-response_file_source::read_state::read_state() = default;
 
 response_file_source::response_file_source(const http_response& response, response_file_io io) :
     response_(response),

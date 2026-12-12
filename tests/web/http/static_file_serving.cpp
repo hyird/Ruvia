@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http_cache.h"
@@ -401,6 +402,28 @@ TEST(Ruvia, static_file_cold_task_completes_safely_after_local_root_is_moved_or_
             }
         });
     }
+}
+
+TEST(Ruvia, static_root_open_async_reports_retired_explicit_pool_at_await) {
+    const ruvia::test::scoped_temp_directory directory("ruvia_static_retired_pool");
+    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    loops.start();
+    const auto loop = loops.loop(0);
+    const auto prepare = [](ruvia::blocking_pool& pool, std::filesystem::path path) -> ruvia::task<ruvia::task<ruvia::static_root>> {
+        co_return ruvia::static_root::open_async(pool, std::move(path));
+    };
+    const ruvia::blocking_pool_options options{.thread_count_ = 1, .queue_capacity_ = 1};
+    std::optional<ruvia::blocking_pool> pool(std::in_place, options);
+    auto pending = loop.submit(prepare(*pool, directory.path())).take_value().take_value();
+    pool.emplace(options);
+    auto opening = loop.submit(std::move(pending)).take_value();
+    try {
+        (void)std::move(opening).take_value();
+        FAIL() << "the replacement pool must not index the directory";
+    } catch (const ruvia::blocking_operation_rejected& error) {
+        EXPECT_EQ(error.status(), ruvia::blocking_status::pool_stopped);
+    }
+    loops.join();
 }
 
 TEST(Ruvia, static_root_open_async_owns_borrowed_options_before_await) {

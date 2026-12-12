@@ -569,43 +569,45 @@ static_root::~static_root() = default;
 
 namespace {
 
-[[nodiscard]] task<static_root> open_static_root_offloaded(blocking_pool* pool, worker_ref worker, std::filesystem::path root, detail::static_root_config_storage config, detail::static_root_resident_options resident, operation_options operation) {
-    auto work = [root_path = std::move(root), cfg = std::move(config), resident]() mutable {
+[[nodiscard]] task<static_root> take_static_root(task<blocking_result<static_root>> opening) {
+    auto result = co_await std::move(opening);
+    co_return std::move(result).take_value();
+}
+
+// Bind the pool and own all borrowed options before returning a cold task.
+[[nodiscard]] task<static_root> open_static_root_offloaded(blocking_pool* pool, worker_ref worker, std::filesystem::path root, const static_root_options& options, operation_options operation) {
+    detail::static_root_config_storage config(root, options);
+    auto work = [root_path = std::move(root), cfg = std::move(config), resident = detail::make_static_root_resident_options(options)]() mutable {
         auto built = detail::static_root_access::make(root_path, std::move(cfg));
         detail::static_root_access::prepare_bodies(built, nullptr, resident, {});
         return built;
     };
-    auto result = pool != nullptr ? co_await ruvia::run_blocking(*pool, std::move(worker), std::move(work), std::move(operation)) : co_await ruvia::run_blocking(std::move(worker), std::move(work), std::move(operation));
-    co_return std::move(result).take_value();
+    return take_static_root(pool != nullptr ? run_blocking(*pool, std::move(worker), std::move(work), std::move(operation)) : run_blocking(std::move(worker), std::move(work), std::move(operation)));
 }
 
 }  // namespace
 
 task<static_root> static_root::open_async(blocking_pool& pool, std::filesystem::path root, static_root_options options, operation_options operation) {
-    const auto worker = worker_ref::current();
+    auto worker = worker_ref::current();
     if (!worker.valid()) {
         throw std::logic_error("static_root::open_async requires an active worker context");
     }
-    detail::static_root_config_storage config(root, options);
-    const auto resident = detail::make_static_root_resident_options(options);
-    return open_static_root_offloaded(&pool, worker, std::move(root), std::move(config), resident, std::move(operation));
+    return open_static_root_offloaded(&pool, std::move(worker), std::move(root), options, std::move(operation));
 }
 
 task<static_root> static_root::open_async(worker_ref worker, std::filesystem::path root, static_root_options options, operation_options operation) {
     if (!worker.valid()) {
         throw std::invalid_argument("static_root::open_async requires a valid worker");
     }
-    detail::static_root_config_storage config(root, options);
-    const auto resident = detail::make_static_root_resident_options(options);
-    return open_static_root_offloaded(nullptr, std::move(worker), std::move(root), std::move(config), resident, std::move(operation));
+    return open_static_root_offloaded(nullptr, std::move(worker), std::move(root), options, std::move(operation));
 }
 
 task<static_root> static_root::open_async(std::filesystem::path root, static_root_options options, operation_options operation) {
-    const auto worker = worker_ref::current();
+    auto worker = worker_ref::current();
     if (!worker.valid()) {
         throw std::logic_error("static_root::open_async without worker_ref must run on an active worker");
     }
-    return open_async(worker, std::move(root), std::move(options), std::move(operation));
+    return open_static_root_offloaded(nullptr, std::move(worker), std::move(root), options, std::move(operation));
 }
 
 std::filesystem::path static_root::path() const {

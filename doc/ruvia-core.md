@@ -260,7 +260,6 @@ flowchart LR
 | `operation_lane_lease(bool&)` / `acquire_operation_lane(bool&, ...)` | 调用方 `bool& active` 互斥状态位，覆盖租约寿命 | — |
 | `operation_interrupt` | `operation_interrupt_source`、`worker_ref`、`target` 与 `operation_name` | 右值 `source`、`worker_ref` 与 `target` 构造/`bind` 重载 |
 | `function_ref` | 左值可调用对象、函数指针/引用或 `move_only_function` | 右值可调用对象与右值 `move_only_function` |
-| `run_blocking(blocking_pool&, ...)` / `run_blocking_joined(blocking_pool&, ...)` | 显式传入的 `blocking_pool`，覆盖卸载寿命 | — |
 
 - **左值限定宿主**：`task_scope`、`worker_runtime`、`delivery_result`、`wait_result`、`blocking_result`、`root_task` 等以 `&` / `const&` 暴露借用访问，并删除右值重载；右值只经 `take_*()` 提取。各节“已删除重载”列出完整清单。
 
@@ -1810,11 +1809,11 @@ flowchart LR
 
 **`template <blocking_callable fn_type> [[nodiscard]] auto run_blocking(worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>>;`**
 
-**`template <blocking_callable fn_type> [[nodiscard]] auto run_blocking(blocking_pool& pool RUVIA_LIFETIMEBOUND, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>>;`**
+**`template <blocking_callable fn_type> [[nodiscard]] auto run_blocking(blocking_pool& pool, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>>;`**
 
 **`template <blocking_callable fn_type> [[nodiscard]] auto run_blocking_joined(worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>>;`**
 
-**`template <blocking_callable fn_type> [[nodiscard]] auto run_blocking_joined(blocking_pool& pool RUVIA_LIFETIMEBOUND, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>>;`**
+**`template <blocking_callable fn_type> [[nodiscard]] auto run_blocking_joined(blocking_pool& pool, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>>;`**
 
 - **校验时机切分（调用期同步判空 vs `co_await` 启动期亲和校验）**：全部四个重载在**调用创建冷 `task` 前**同步判空可空可调用对象（`move_only_function`、`function_ref`、`std::function`、函数指针、成员指针），为空时立即同步抛 `std::invalid_argument`（不分配协程帧）；而 `!worker_value.is_current()` 推迟到 **`co_await` 启动返回的 `task` 时**校验，不在目标 Worker 线程启动时在投递 `fn` 前抛 `std::logic_error`。
 - **预判**：启动后依次判定，命中即返回且不投递 `fn`：无池 → `unavailable`；令牌已停止 → `cancelled`；截止期已过 → `timed_out`；Worker 不再接收 → `worker_stopping`。
@@ -1822,7 +1821,7 @@ flowchart LR
 - **认领前**：池线程使用与等待端相同的停止令牌和绝对截止期。已取消、已到期或 Worker 已停止接收时不执行 `fn`，无需等待调用方先恢复。相对期限从任务启动时计。
 - **认领后与 `run_blocking_joined` 返回契约**：无法中断已开始执行的 `fn`。`run_blocking` 在取消、超时或 Worker 停机后立即停止等待并以相应状态返回，迟到结果在池线程丢弃；**`run_blocking_joined` 中 `options.timeout_`、`options.stop_token_` 与 `worker_value` 停机仅在池线程认领 `fn` 之前能以 `timed_out` / `cancelled` / `worker_stopping` 结束调用——一旦池线程已认领开始执行 `fn`，即使等待期间发生超时、取消或 Worker 停机，调用方仍挂起等待 `fn` 执行完毕且其闭包捕获在池线程完全析构后再返回 `fn` 的实际执行结果（`completed` 持值或 `failed` 持异常），而非 `timed_out` / `cancelled` / `worker_stopping`**（仅当等待基础设施如定时器分配抛异常时，在排空已启动的 `fn` 及闭包析构后重抛该基础设施异常），从而防止调用方清理路径与运行中的 `fn` 并发访问独占文件、缓冲或租约。
 - **结果**：从不为拒绝抛出，状态说明发生了什么；`fn` 的异常保存在结果中；结果在接收 Worker 上移动失败时以 `from_error` 返回。用 `std::move(result).take_value()` 把拒绝转为异常并重抛 `fn` 自身的异常。
-- **池来源**：默认重载使用 `worker_ref::blocking_pool()`（事件循环的池选择见 [`event_loop_pool_options`](#api-event-loop-h)，底层运行时见 [`worker_runtime_options`](#api-worker-runtime-h)）；带显式 `blocking_pool& pool` 参数的 `run_blocking` 与 `run_blocking_joined` 直接向调用方指定的池卸载（`pool` 须存活至卸载完成），不依赖 Worker 绑定池，不会返回 `unavailable`。
+- **池来源**：默认重载在任务启动时使用 `worker_ref::blocking_pool()`（见 [`event_loop_pool_options`](#api-event-loop-h)）。显式传入 `blocking_pool&` 时，创建冷任务即固定目标，不延长池寿命；通过上述预判后，原池已停止或析构则返回 `pool_stopped`，不改投 Worker 绑定池或同址新池。
 
 ---
 

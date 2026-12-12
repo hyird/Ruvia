@@ -43,6 +43,7 @@
 #include "ruvia/blocking_pool_options.h"
 #include "ruvia/delivery_result.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/one_shot.h"
@@ -91,7 +92,7 @@ struct blocking_pool_stats final {
 // thread to finish. Self-locking join() throws std::logic_error when called on
 // a pool thread, during a reserved post, or on a worker currently bound to
 // this pool; destroying the pool from those contexts terminates.
-// Copy and move are deleted: posters hold a reference.
+// A cold offload observes the original pool state without retaining its queue.
 class blocking_pool final {
 public:
     explicit blocking_pool(blocking_pool_options options = {});
@@ -627,7 +628,13 @@ private:
 namespace detail {
 
 struct blocking_pool_access final {
-    [[nodiscard]] static post_status post_factory(blocking_pool& pool, move_only_function<move_only_function<void()>()> factory);
+    using state_type = blocking_pool::impl_type;
+
+    [[nodiscard]] static const std::shared_ptr<state_type>& state(blocking_pool& pool RUVIA_LIFETIMEBOUND) noexcept {
+        return pool.impl_;
+    }
+
+    [[nodiscard]] static post_status post_factory(std::shared_ptr<state_type> owner, function_ref<move_only_function<void()>()> factory);
     [[nodiscard]] static const char* join_rejection(const blocking_pool& pool) noexcept;
 };
 
@@ -655,7 +662,7 @@ enum class blocking_wait_mode : std::uint8_t {
 [[nodiscard]] bool retained_io_available(const worker_ref& worker) noexcept;
 
 template <blocking_callable fn_type>
-[[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, blocking_wait_mode mode, blocking_pool* explicit_pool = nullptr) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+[[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, blocking_wait_mode mode, std::optional<std::weak_ptr<blocking_pool_access::state_type>> explicit_pool = std::nullopt) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
     using result_type = std::invoke_result_t<fn_type&>;
     using payload = blocking_payload<result_type>;
     using outcome_type = blocking_result<result_type>;
@@ -668,8 +675,10 @@ template <blocking_callable fn_type>
     if (!worker_value.is_current()) {
         throw std::logic_error("blocking work must be awaited on its bound worker");
     }
-    auto* const pool = explicit_pool != nullptr ? explicit_pool : worker_value.blocking_pool();
-    if (pool == nullptr) {
+    // Only an omitted pool selects the worker's pool. Expiry is a stopped
+    // explicit destination, not permission to post elsewhere.
+    auto* const bound_pool = explicit_pool ? nullptr : worker_value.blocking_pool();
+    if (!explicit_pool && bound_pool == nullptr) {
         co_return outcome_type::from_status(blocking_status::unavailable);
     }
     if (stop_token_value.stop_requested()) {
@@ -687,6 +696,10 @@ template <blocking_callable fn_type>
         co_return outcome_type::from_status(blocking_status::worker_stopping);
     }
 
+    auto pool = explicit_pool ? explicit_pool->lock() : blocking_pool_access::state(*bound_pool);
+    if (!pool) {
+        co_return outcome_type::from_status(blocking_status::pool_stopped);
+    }
     const bool join_started = mode == blocking_wait_mode::join;
     auto state = std::make_shared<blocking_offload_state<result_type>>(std::move(worker_value), deadline, std::move(stop_token_value), join_started, retain_io);
     // Retained waits instead stop with their I/O timer or caller token. A
@@ -698,9 +711,10 @@ template <blocking_callable fn_type>
     // the pool. The two sides use the same absolute deadline and stop state.
     auto& execution = *state;
     auto receiver = one_shot_access::receiver<payload>(state);
-    const auto posted = blocking_pool_access::post_factory(*pool, [&] {
+    auto prepare = [&state, &fn] {
         return function_access::make<void(), blocking_job<fn_type>>(std::move(state), std::move(fn));
-    });
+    };
+    const auto posted = blocking_pool_access::post_factory(std::move(pool), prepare);
     if (posted != post_status::accepted) {
         co_return outcome_type::from_status(posted == post_status::queue_full ? blocking_status::queue_full : blocking_status::pool_stopped);
     }
@@ -811,11 +825,13 @@ template <blocking_callable fn_type>
 }
 
 template <blocking_callable fn_type>
-[[nodiscard]] auto run_blocking(blocking_pool& pool RUVIA_LIFETIMEBOUND, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+[[nodiscard]] auto run_blocking(blocking_pool& pool, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
     if (detail::is_null_callable(fn)) {
         throw std::invalid_argument("blocking operation requires a callable");
     }
-    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::detach, &pool);
+    // Snapshot before moving fn: its move constructor may retire the pool.
+    std::weak_ptr target = detail::blocking_pool_access::state(pool);
+    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::detach, std::move(target));
 }
 
 // Like run_blocking(), except options.timeout_, options.stop_token_, and
@@ -834,11 +850,12 @@ template <blocking_callable fn_type>
 }
 
 template <blocking_callable fn_type>
-[[nodiscard]] auto run_blocking_joined(blocking_pool& pool RUVIA_LIFETIMEBOUND, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+[[nodiscard]] auto run_blocking_joined(blocking_pool& pool, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
     if (detail::is_null_callable(fn)) {
         throw std::invalid_argument("blocking operation requires a callable");
     }
-    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::join, &pool);
+    std::weak_ptr target = detail::blocking_pool_access::state(pool);
+    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::join, std::move(target));
 }
 
 }  // namespace ruvia

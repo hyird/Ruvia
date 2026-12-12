@@ -639,8 +639,7 @@ public:
 
 private:
     // Owned by exactly one thread at a time: it moves into the blocking
-    // callable and back, so an abandoned read frees it on the pool thread
-    // through the synchronized process resource.
+    // callable and back, so an abandoned read frees it on the pool thread.
     class read_buffer final {
     public:
         read_buffer() noexcept = default;
@@ -658,8 +657,6 @@ private:
     };
 
     struct read_state final {
-        read_state();
-
         http_native_path_string path_;
         std::uint64_t size_{};
         http_response_file_identity identity_{http_response_file_identity::unchecked()};

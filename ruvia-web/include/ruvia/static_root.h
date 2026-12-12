@@ -134,8 +134,9 @@ public:
 
     // Offloads directory traversal, identity capture, ETag computation, and
     // resident preloading onto `pool` (or the current/explicit worker's pool)
-    // and resumes on the calling worker.
-    [[nodiscard]] static task<static_root> open_async(blocking_pool& pool RUVIA_LIFETIMEBOUND, std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
+    // and resumes on the calling worker. If the explicit pool retires before
+    // submission, awaiting the task throws blocking_operation_rejected.
+    [[nodiscard]] static task<static_root> open_async(blocking_pool& pool, std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
     static task<static_root> open_async(blocking_pool&&, std::filesystem::path, static_root_options = {}, operation_options = {}) = delete;
     [[nodiscard]] static task<static_root> open_async(worker_ref worker, std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
     [[nodiscard]] static task<static_root> open_async(std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
