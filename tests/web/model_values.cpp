@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -1461,6 +1462,70 @@ TEST(Ruvia, model_container_replacement_owns_nested_borrows_before_releasing_des
     first = std::move(second);
     ASSERT_NE(reinterpret_cast<std::uintptr_t>(result(first.get<resource_json_node>()).view().data()), original_name);
     EXPECT_EQ(result(first.get<resource_json_node>()).view(), text);
+}
+
+TEST(Ruvia, model_map_keeps_json_borrowed_from_keys_and_sibling_values) {
+    for (const int count : {3, 15}) {
+        ruvia::map<ruvia::json_value> values;
+        for (int i = 0; i < count; ++i) {
+            values.insert_or_assign(std::to_string(100 + i));
+        }
+        values.at("101") = ruvia::json_value::parse(values.begin()->key_.view()).value();
+        ASSERT_TRUE(values.erase("100"));
+        EXPECT_EQ(values.at("101").get<int>(), 100);
+        EXPECT_EQ(values.begin()->key_.view(), "101");
+
+        values.at("102") = ruvia::json_value::parse(values.at("101").view()).value();
+        values.insert_or_assign("101", ruvia::json_value::parse("42").value());
+        EXPECT_EQ(values.at("102").get<int>(), 100);
+        EXPECT_EQ(values.at("101").get<int>(), 42);
+    }
+}
+
+TEST(Ruvia, model_map_retains_nested_tokens_before_relocating_or_erasing_their_owner) {
+    ruvia::map<resource_json_node> values;
+    values.insert_or_assign("first");
+    values.insert_or_assign(R"({"n":7})").set<"text">(R"({"n":8})");
+    values.at("first").ensure<"tokens">().emplace_back() = ruvia::json_object::parse((values.begin() + 1)->key_.view()).value();
+    values.reserve(64);
+    auto& retained = values.at("first").ensure<"tokens">();
+    EXPECT_EQ(retained.front().get<int>("n").take_value(), 7);
+    retained.emplace_back() = ruvia::json_object::parse(values.at(R"({"n":7})").get<"text">()->view()).value();
+    ASSERT_TRUE(values.erase(R"({"n":7})"));
+    EXPECT_EQ(values.at("first").get<"tokens">()->back().get<int>("n").take_value(), 8);
+}
+
+TEST(Ruvia, model_map_failed_erase_keeps_keys_and_index_in_sync) {
+    struct item final {
+        explicit item(int value) noexcept :
+            value_(value) {}
+        item(item&&) noexcept = default;
+        item& operator=(item&& source) {
+            if (this == &source) {
+                return *this;
+            }
+            if (source.value_ == 2) {
+                throw std::runtime_error("cannot shift item");
+            }
+            value_ = source.value_;
+            return *this;
+        }
+        int value_;
+    };
+    ruvia::map<item> values;
+    for (int i = 0; i < 12; ++i) {
+        values.insert_or_assign(std::to_string(i), i);
+    }
+    EXPECT_THROW(values.erase("0"), std::runtime_error);
+    int index = 0;
+    for (const auto& entry : values) {
+        EXPECT_EQ(entry.key_.view(), std::to_string(index));
+        EXPECT_EQ(values.find(entry.key_.view()), std::addressof(entry.value_));
+        ++index;
+    }
+    EXPECT_EQ(index, 12);
+    ASSERT_TRUE(values.erase("2"));
+    EXPECT_EQ(values.at("3").value_, 3);
 }
 
 TEST(Ruvia, model_indexed_map_iteration_keeps_keys_read_only_and_values_writable) {

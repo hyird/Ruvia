@@ -966,9 +966,7 @@ public:
                     }
                 }
             } else if constexpr (is_ruvia_map<value_type>) {
-                for (auto& entry : value) {
-                    visit(entry.value_);
-                }
+                visit_map(value);
             } else if constexpr (is_ruvia_array<value_type> || is_ruvia_boxed_array<value_type>) {
                 for (auto& item : value) {
                     visit(item);
@@ -981,6 +979,15 @@ public:
                 visit_model_fields(value, [this](const auto&, auto& slot) {
                     this->visit_slot(slot);
                 });
+            }
+        }
+    }
+
+    template <typename mapped_type>
+    void visit_map(map<mapped_type>& values, const mapped_type* removed = nullptr) {
+        for (auto& entry : values) {
+            if (std::addressof(entry.value_) != removed) {
+                visit(entry.value_);
             }
         }
     }
@@ -1015,6 +1022,14 @@ struct model_text_retention<value_type> final {
     static void own(value_type& value) {
         json_retention retention;
         retention.visit(value);
+        retention.finish();
+    }
+
+    static void own(value_type& values, const auto& removed)
+        requires is_ruvia_map<value_type>
+    {
+        json_retention retention;
+        retention.visit_map(values, std::addressof(removed));
         retention.finish();
     }
 };
@@ -1174,7 +1189,7 @@ template <typename map_type>
         const model::model_path entry_path(budget.path(), key);
         const json_parse_budget::path_scope scope(budget, entry_path);
         const auto prepared_key = model_value_factory::prepare_map_key(value, key);
-        if (!prepared_key.unique_) {
+        if (prepared_key.index_ != value.size()) {
             if (!budget.has_issue_sink()) {
                 return false;
             }
