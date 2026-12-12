@@ -336,7 +336,7 @@ private:
     };
 
     void ensure_initialized();
-    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk_unlocked(operation_options operation, const operation_steps& steps);
+    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk_unlocked(const operation_steps& steps);
     void commit_decoded_body(std::string decoded_value);
     void clear_staged_buffers() noexcept;
     void note_failure(const operation_steps& steps) noexcept;

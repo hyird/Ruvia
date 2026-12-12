@@ -335,7 +335,7 @@ enum class empty_coded_input {
 // a separate allocation. There is exactly one incremental decode loop.
 class http_content_decoder_stream final {
 public:
-    // The caller has already validated the coding.
+    // The caller has already validated the coding and the native memory budget.
     http_content_decoder_stream(http_content_coding coding, http_content_decode_options options);
     ~http_content_decoder_stream() = default;
     http_content_decoder_stream(const http_content_decoder_stream&) = delete;

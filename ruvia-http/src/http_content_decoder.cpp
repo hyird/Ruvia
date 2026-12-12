@@ -77,9 +77,6 @@ namespace detail {
 http_content_decoder_stream::http_content_decoder_stream(http_content_coding coding, http_content_decode_options options) :
     coding_(coding),
     options_(options) {
-    if (options_.max_memory_bytes_ == 0) {
-        throw std::invalid_argument("HTTP content decoder memory budget must be positive");
-    }
     initialize();
 }
 
@@ -219,17 +216,14 @@ http_content_decode_result http_content_decoder_stream::finish_input(empty_coded
 
 void http_content_decoder_stream::reset() {
     phase_ = codec_state::failed;
-    if (stream_.has_value() && !stream_->valueless_by_exception()) {
-        if (auto* stream = std::get_if<zlib_inflate_stream>(&*stream_)) {
-            if (!stream->reset()) {
-                throw http_content_codec_error("failed to reset HTTP content decoder");
-            }
-        } else if (auto* decoder = std::get_if<zstd_decoder_stream>(&*stream_)) {
-            if (!decoder->reset()) {
-                throw http_content_codec_error("failed to reset HTTP content decoder");
-            }
-        } else {
-            initialize();
+    auto* const native = stream_ ? &*stream_ : nullptr;
+    if (auto* zlib = std::get_if<zlib_inflate_stream>(native)) {
+        if (!zlib->reset()) {
+            throw http_content_codec_error("failed to reset HTTP content decoder");
+        }
+    } else if (auto* zstd = std::get_if<zstd_decoder_stream>(native)) {
+        if (!zstd->reset()) {
+            throw http_content_codec_error("failed to reset HTTP content decoder");
         }
     } else {
         initialize();
@@ -252,6 +246,9 @@ struct http_content_decoder::impl_type final {
 http_content_decoder::http_content_decoder(http_content_coding coding, http_content_decode_options options) {
     if (http_content_coding_token(coding).empty()) {
         throw std::invalid_argument("unsupported HTTP content coding");
+    }
+    if (options.max_memory_bytes_ == 0) {
+        throw std::invalid_argument("HTTP content decoder memory budget must be positive");
     }
     impl_ = std::make_unique<impl_type>(coding, options);
 }

@@ -1666,6 +1666,39 @@ TEST(Ruvia, web_request_decode_accepts_gzip_content) {
     }
 }
 
+TEST(Ruvia, stopped_request_read_preserves_pending_decoder_output_and_does_not_report_eof) {
+    const std::string plain(96 * 1024, 'x');
+    const auto encoded = gzip_compress(plain);
+    const auto response = with_context(ruvia::test_request::post("/").set_header("Content-Encoding", "gzip").body(encoded), [](ruvia::context& c) -> ruvia::task<void> {
+        auto& reader = c.body_stream();
+        const auto first = co_await reader.read_text();
+        if (!first) {
+            ADD_FAILURE() << "missing first decoded chunk";
+            co_return;
+        }
+        std::string body(*first);
+        ruvia::stop_source stopped;
+        stopped.request_stop();
+        try {
+            (void)co_await reader.read_text({.stop_token_ = stopped.token()});
+            ADD_FAILURE() << "a stopped read consumed pending output";
+        } catch (const std::system_error& error) {
+            EXPECT_EQ(error.code(), std::errc::operation_canceled);
+        }
+        body.append(co_await c.read_body_text());
+        try {
+            (void)co_await reader.read({.stop_token_ = stopped.token()});
+            ADD_FAILURE() << "a stopped read reported EOF";
+        } catch (const std::system_error& error) {
+            EXPECT_EQ(error.code(), std::errc::operation_canceled);
+        }
+        EXPECT_FALSE((co_await reader.read()).has_value());
+        c.respond(c.text(std::move(body)));
+    });
+    EXPECT_EQ(response.status(), ruvia::http_status::ok);
+    EXPECT_EQ(response.body(), plain);
+}
+
 TEST(Ruvia, buffering_after_decoded_body_eof_returns_the_unread_remainder) {
     const auto encoded = gzip_compress("already consumed");
     const auto response = with_context(ruvia::test_request::post("/").set_header("Content-Encoding", "gzip").body(encoded), [](ruvia::context& c) -> ruvia::task<void> {

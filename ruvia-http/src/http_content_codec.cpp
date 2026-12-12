@@ -132,12 +132,11 @@ struct http_content_encoder::impl_type final {
     impl_type(http_content_coding coding, encoder_stream_options options) :
         coding_(coding),
         options_(options) {
-        ensure_stream();
+        emplace_encoder_stream(stream_, coding_, options_);
     }
 
     // False means output would exceed `max_output_bytes` in total.
     [[nodiscard]] bool encode(std::string_view input, std::string& output, content_encode_step step, std::size_t max_output_bytes) {
-        ensure_stream();
         if (auto* deflater = std::get_if<detail::zlib_deflate_stream>(&stream_)) {
             return encode_stream(*deflater, input, output, step, max_output_bytes);
         }
@@ -165,15 +164,7 @@ struct http_content_encoder::impl_type final {
             }
             return;
         }
-        // libbrotli has no native state reset; rebuild a fresh stream.
-        stream_.emplace<std::monostate>();
-        ensure_stream();
-    }
-
-    void ensure_stream() {
-        if (!std::holds_alternative<std::monostate>(stream_) && !stream_.valueless_by_exception()) {
-            return;
-        }
+        // Brotli has no native reset. A failed prior reset also needs a fresh stream.
         emplace_encoder_stream(stream_, coding_, options_);
     }
 
