@@ -294,11 +294,6 @@ template <typename... template_modifiers, typename tuple_type, std::size_t... in
     return result;
 }
 
-template <typename modifier_type>
-inline constexpr bool is_model_validator_modifier = requires {
-    typename std::remove_cvref_t<modifier_type>::ruvia_validation_body_type;
-};
-
 template <typename config_type, typename tuple_type>
 consteval std::size_t upgrade_modifier_count() noexcept {
     constexpr auto count = std::tuple_size_v<tuple_type>;

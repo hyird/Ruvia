@@ -125,19 +125,6 @@ void detail::router::set_prefix_not_found_handlers(std::span<const std::pair<std
     replace_prefix_handlers(plan_->prefix_not_found_handlers_, handlers);
 }
 
-void detail::router::set_global_middlewares(std::span<const owned_middleware_descriptor> registrations) {
-    if (registrations.empty()) {
-        return;
-    }
-    auto& plan = *plan_;
-    plan.middleware_instances_.reserve(registrations.size() + route_middleware_descriptors_.size());
-    for (const auto& registration : registrations) {
-        const auto& descriptor = registration.descriptor();
-        plan.has_route_rate_limit_ = plan.has_route_rate_limit_ || descriptor.uses_route_rate_limit();
-        plan.middleware_instances_.push_back(descriptor);
-    }
-}
-
 std::size_t detail::router::append_route_middlewares(std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
     const auto offset = route_middleware_descriptors_.size();
     std::size_t body_limit = 0;
@@ -212,9 +199,9 @@ void detail::router::validate_route_target(http_known_method method, std::string
     }
 }
 
-detail::compiled_route_plan_ptr_type detail::router::compile() {
+detail::compiled_route_plan_ptr_type detail::router::compile(std::span<const owned_middleware_descriptor> registrations) {
     validate_no_dynamic_route_conflict();
-    build_middleware_frames();
+    build_middleware_frames(registrations);
     auto& plan = *plan_;
     for (const auto& route : plan.routes_) {
         if (route.endpoint().tunnel() != nullptr) {
@@ -234,8 +221,7 @@ detail::compiled_route_plan_ptr_type detail::router::compile() {
 detail::compiled_route_plan_ptr_type detail::compile_route_plan(std::span<const controller_registrar> registrars, const controller_store& controllers, const app_configuration& configuration) {
     router routes_value;
     routes_value.declare_controllers(registrars, controllers);
-    configuration.apply(routes_value);
-    return routes_value.compile();
+    return configuration.compile(routes_value);
 }
 
 void detail::router::register_endpoint(http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, void* handler_target, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
@@ -448,15 +434,21 @@ void detail::router::validate_no_dynamic_route_conflict() const {
     }
 }
 
-void detail::router::build_middleware_frames() {
+void detail::router::build_middleware_frames(std::span<const owned_middleware_descriptor> registrations) {
     auto& plan = *plan_;
     // Instances: the app-wide middlewares first (one each, shared by every
     // route of a worker), then every route's own middlewares in registration
     // order (one instance per route registration).
-    const auto global_count = plan.middleware_instances_.size();
-    if (global_count == 0) {
+    const auto global_count = registrations.size();
+    if (registrations.empty()) {
         plan.middleware_instances_ = std::move(route_middleware_descriptors_);
     } else {
+        plan.middleware_instances_.reserve(global_count + route_middleware_descriptors_.size());
+        for (const auto& registration : registrations) {
+            const auto& descriptor = registration.descriptor_;
+            plan.has_route_rate_limit_ = plan.has_route_rate_limit_ || descriptor.uses_route_rate_limit();
+            plan.middleware_instances_.push_back(descriptor);
+        }
         for (auto& descriptor : route_middleware_descriptors_) {
             plan.middleware_instances_.push_back(std::move(descriptor));
         }
@@ -479,7 +471,7 @@ void detail::router::build_middleware_frames() {
         const auto offset = plan.middleware_frame_instances_.size();
         bool conditional_middleware = false;
         for (std::size_t i = 0; i < global_count; ++i) {
-            const auto scope = plan.middleware_instances_[i].prefix();
+            const std::string_view scope = registrations[i].prefix_;
             const auto coverage = route_scope_coverage(route.path(), route.dynamic(), scope);
             if (coverage == middleware_scope_coverage::none) {
                 continue;

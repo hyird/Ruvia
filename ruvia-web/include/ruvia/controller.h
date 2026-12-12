@@ -46,15 +46,6 @@ namespace ruvia::detail {
 class router;
 class app_configuration;
 
-template <middleware middleware_type, typename... args_types>
-[[nodiscard]] owned_middleware_descriptor make_scoped_app_middleware(const middleware_scope_options& options, args_types&&... args) {
-    static_assert(!middleware_runs_on_unmatched_requests<middleware_type>(),
-        "a middleware declaring ruvia_runs_on_unmatched_requests cannot be path-scoped with "
-        "use_at(); register it app-wide with use<T>()");
-    const auto normalized = normalize_fallback_prefix(options.prefix_.view());
-    return make_owned_middleware_descriptor<middleware_type>(std::forward<args_types>(args)...).scoped_to(normalized);
-}
-
 template <typename state_type>
 [[nodiscard]] worker_state_definition make_default_worker_state() {
     static_assert(std::is_default_constructible_v<state_type>,
@@ -99,7 +90,7 @@ public:
     // registration; route model validators must be declared on their route.
     template <middleware middleware_type, typename... args_types>
     host_type& use(args_types&&... args) & RUVIA_LIFETIMEBOUND {
-        return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>(std::forward<args_types>(args)...));
+        return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>({}, std::forward<args_types>(args)...));
     }
     template <middleware middleware_type, typename... args_types>
     host_type& use(args_types&&...) && = delete;
@@ -109,7 +100,7 @@ public:
     template <int = 0, typename modifier_type>
         requires(middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
     host_type& use(modifier_type&& modifier) & RUVIA_LIFETIMEBOUND {
-        return add_middleware(detail::make_owned_value_middleware_descriptor(std::forward<modifier_type>(modifier)));
+        return add_middleware(detail::make_owned_value_middleware_descriptor({}, std::forward<modifier_type>(modifier)));
     }
     template <int = 0, typename modifier_type>
     host_type& use(modifier_type&&) && = delete;
@@ -124,21 +115,17 @@ public:
     // path at dispatch. Middleware constructor arguments cannot be confused
     // with the separately named scope. A "/" prefix throws
     // std::invalid_argument: use<T>() is the only host-wide spelling.
-    template <middleware middleware_type, typename... args_types>
+    template <detail::scoped_middleware middleware_type, typename... args_types>
     host_type& use_at(const middleware_scope_options& options, args_types&&... args) & RUVIA_LIFETIMEBOUND {
-        return add_middleware(detail::make_scoped_app_middleware<middleware_type>(options, std::forward<args_types>(args)...));
+        return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>(std::string(detail::normalize_fallback_prefix(options.prefix_.view())), std::forward<args_types>(args)...));
     }
-    template <middleware middleware_type, typename... args_types>
+    template <detail::scoped_middleware middleware_type, typename... args_types>
     host_type& use_at(const middleware_scope_options&, args_types&&...) && = delete;
 
     template <int = 0, typename modifier_type>
-        requires(middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
+        requires(detail::scoped_middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
     host_type& use_at(const middleware_scope_options& options, modifier_type&& modifier) & RUVIA_LIFETIMEBOUND {
-        static_assert(!detail::middleware_runs_on_unmatched_requests<std::remove_cvref_t<modifier_type>>(),
-            "a middleware declaring ruvia_runs_on_unmatched_requests cannot be path-scoped with "
-            "use_at(); register it app-wide with use()");
-        const auto normalized = detail::normalize_fallback_prefix(options.prefix_.view());
-        return add_middleware(detail::make_owned_value_middleware_descriptor(std::forward<modifier_type>(modifier)).scoped_to(normalized));
+        return add_middleware(detail::make_owned_value_middleware_descriptor(std::string(detail::normalize_fallback_prefix(options.prefix_.view())), std::forward<modifier_type>(modifier)));
     }
     template <int = 0, typename modifier_type>
     host_type& use_at(const middleware_scope_options&, modifier_type&&) && = delete;
@@ -357,8 +344,8 @@ struct route_model_arguments final {
 
 template <typename modifier_type>
 constexpr auto modifier_models(std::type_identity<modifier_type>) noexcept {
-    if constexpr (requires { typename modifier_type::ruvia_validation_body_type; }) {
-        return route_model_arguments<typename modifier_type::ruvia_validation_body_type>{};
+    if constexpr (is_model_validator_modifier<modifier_type>) {
+        return route_model_arguments<typename std::remove_cvref_t<modifier_type>::ruvia_validation_body_type>{};
     } else {
         return route_model_arguments<>{};
     }

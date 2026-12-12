@@ -10,7 +10,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -386,12 +385,6 @@ public:
         return validated_model_type_key_;
     }
 
-    // Empty means app-wide. Otherwise the middleware runs exactly on requests
-    // whose path is under this prefix.
-    [[nodiscard]] std::string_view prefix() const noexcept {
-        return prefix_;
-    }
-
     // See middleware_runs_on_unmatched_requests(): true means this middleware also
     // wraps the 404/405/501 terminal, not just matched routes.
     [[nodiscard]] bool runs_on_unmatched_requests() const noexcept {
@@ -408,7 +401,6 @@ public:
     }
 
 private:
-    friend class owned_middleware_descriptor;
     template <middleware middleware_type, typename args_type>
     friend controller_middleware_descriptor describe_middleware(const void* args) noexcept;
     template <typename modifier_type>
@@ -422,8 +414,8 @@ private:
         destroy_(destroy),
         args_(args),
         validated_model_type_key_(validated_model_type_key),
-        uses_route_rate_limit_(uses_route_rate_limit),
         request_body_limit_(request_body_limit),
+        uses_route_rate_limit_(uses_route_rate_limit),
         runs_on_unmatched_requests_(runs_on_unmatched_requests) {}
 
     invoke_type invoke_{nullptr};
@@ -431,58 +423,18 @@ private:
     destroy_type destroy_{nullptr};
     const void* args_{nullptr};
     const void* validated_model_type_key_{nullptr};
-    std::string_view prefix_{};
-    bool uses_route_rate_limit_{false};
     std::size_t request_body_limit_{0};
+    bool uses_route_rate_limit_{false};
     bool runs_on_unmatched_requests_{false};
     std::shared_ptr<const void> retained_state_{};
 };
 
-// An app-level use<T>(args...) registration: the descriptor plus ownership of
-// the argument tuple it points at. The app configuration holds it for its own
-// lifetime, which spans every route plan compiled from it; descriptors copied
-// into plans and route tables only borrow the tuple. A registration without
-// arguments owns nothing.
-class owned_middleware_descriptor final {
-public:
-    using release_args_type = void (*)(const void* args) noexcept;
-
-    owned_middleware_descriptor(controller_middleware_descriptor descriptor, release_args_type release_args) noexcept :
-        descriptor_(std::move(descriptor)),
-        release_args_(release_args) {}
-
-    owned_middleware_descriptor(const owned_middleware_descriptor&) = delete;
-    owned_middleware_descriptor& operator=(const owned_middleware_descriptor&) = delete;
-
-    owned_middleware_descriptor(owned_middleware_descriptor&& other) noexcept :
-        prefix_(std::move(other.prefix_)),
-        descriptor_(std::move(other.descriptor_)),
-        release_args_(std::exchange(other.release_args_, nullptr)) {
-        // A short prefix may have moved into a different inline buffer.
-        descriptor_.prefix_ = prefix_;
-    }
-    owned_middleware_descriptor& operator=(owned_middleware_descriptor&&) = delete;
-
-    ~owned_middleware_descriptor() {
-        if (auto* const release = std::exchange(release_args_, nullptr)) {
-            release(descriptor_.args());
-        }
-    }
-
-    [[nodiscard]] const controller_middleware_descriptor& descriptor() const& noexcept RUVIA_LIFETIMEBOUND {
-        return descriptor_;
-    }
-    const controller_middleware_descriptor& descriptor() const&& = delete;
-
-    [[nodiscard]] owned_middleware_descriptor scoped_to(std::string_view prefix) && {
-        prefix_.assign(prefix);
-        return std::move(*this);
-    }
-
-private:
-    std::string prefix_{};
+// Only host registrations have a path scope. The configuration outlives all
+// plans borrowing its prefix and constructor arguments.
+struct owned_middleware_descriptor final {
+    std::string prefix_;
     controller_middleware_descriptor descriptor_;
-    release_args_type release_args_{nullptr};
+    std::unique_ptr<const void, void (*)(const void*) noexcept> args_{nullptr, nullptr};
 };
 
 }  // namespace detail
@@ -520,14 +472,14 @@ void destroy_middleware(void* target) noexcept {
     std::default_delete<middleware_type>{}(static_cast<middleware_type*>(target));
 }
 
-template <typename args_type>
-void release_middleware_args(const void* args) noexcept {
-    std::default_delete<const args_type>{}(static_cast<const args_type*>(args));
-}
+template <typename modifier_type>
+inline constexpr bool is_model_validator_modifier = requires {
+    typename std::remove_cvref_t<modifier_type>::ruvia_validation_body_type;
+};
 
 template <typename middleware_type>
 [[nodiscard]] const void* middleware_validated_model_type_key() noexcept {
-    if constexpr (requires { typename middleware_type::ruvia_validation_body_type; }) {
+    if constexpr (is_model_validator_modifier<middleware_type>) {
         return type_key<typename middleware_type::ruvia_validation_body_type>();
     } else {
         return nullptr;
@@ -556,6 +508,9 @@ template <typename middleware_type>
         return false;
     }
 }
+
+template <typename middleware_type>
+concept scoped_middleware = middleware<middleware_type> && !is_model_validator_modifier<middleware_type> && !middleware_runs_on_unmatched_requests<middleware_type>();
 
 // A request-body ceiling this middleware declares for the routes it is on, or 0
 // for none. Read by the server BEFORE the body is accepted, which is why it
@@ -601,18 +556,24 @@ template <route_modifier modifier_type>
     }
 }
 
+// Only elide a snapshot when neither registration nor worker construction is observable.
+template <typename modifier_type>
+consteval bool elide_middleware_snapshot() noexcept {
+    using raw_type = std::remove_cvref_t<modifier_type>;
+    return std::is_empty_v<raw_type> &&
+        std::is_trivially_default_constructible_v<raw_type> &&
+        std::is_trivially_constructible_v<raw_type, modifier_type&&> &&
+        std::is_trivially_copy_constructible_v<raw_type> &&
+        std::is_trivially_destructible_v<raw_type>;
+}
+
 template <typename modifier_type>
 [[nodiscard]] controller_middleware_descriptor make_route_modifier_descriptor_value(modifier_type&& value) {
     using raw_type = std::remove_cvref_t<modifier_type>;
     static_assert(route_modifier<raw_type>, "route modifier value must satisfy middleware or route_policy");
     if constexpr (route_policy<raw_type>) {
         return describe_route_policy<raw_type>();
-    } else if constexpr (std::is_empty_v<raw_type> &&
-        std::is_trivially_default_constructible_v<raw_type> &&
-        std::is_trivially_constructible_v<raw_type, modifier_type&&> &&
-        std::is_trivially_copy_constructible_v<raw_type> &&
-        std::is_trivially_destructible_v<raw_type>) {
-        // Only elide a snapshot when neither registration nor worker construction is observable.
+    } else if constexpr (elide_middleware_snapshot<modifier_type>()) {
         return make_middleware_descriptor<raw_type>();
     } else {
         using args_type = std::tuple<raw_type>;
@@ -623,29 +584,33 @@ template <typename modifier_type>
     }
 }
 
-template <typename modifier_type>
-[[nodiscard]] owned_middleware_descriptor make_owned_value_middleware_descriptor(modifier_type&& value) {
-    return owned_middleware_descriptor(make_route_modifier_descriptor_value(std::forward<modifier_type>(value)), nullptr);
-}
-
-// Registers one app-level middleware type together with the arguments every
-// instance of it is constructed from. Arguments are decayed and copied once,
-// at registration; a middleware is built per worker route table, so they must
-// stay readable for the app configuration's lifetime rather than the caller's
-// scope. The returned owner destroys them. Registering without arguments
-// stores no tuple.
+// The prefix must already own its bytes: moving an argument into the tuple
+// can change the storage from which the caller borrowed the scope.
 template <middleware middleware_type, typename... args_types>
-[[nodiscard]] owned_middleware_descriptor make_owned_middleware_descriptor(args_types&&... args) {
+[[nodiscard]] owned_middleware_descriptor make_owned_middleware_descriptor(std::string prefix, args_types&&... args) {
     static_assert(std::is_constructible_v<middleware_type, const std::decay_t<args_types>&...>,
         "middleware is not constructible from the arguments passed to use<T>(); a middleware "
         "registered without arguments must be default constructible");
 
     if constexpr (sizeof...(args_types) == 0) {
-        return owned_middleware_descriptor(make_middleware_descriptor<middleware_type>(), nullptr);
+        return {std::move(prefix), make_middleware_descriptor<middleware_type>()};
     } else {
-        using args_tuple_type = std::tuple<std::decay_t<args_types>...>;
-        auto stored = std::make_unique<args_tuple_type>(std::forward<args_types>(args)...);
-        return owned_middleware_descriptor(describe_middleware<middleware_type, args_tuple_type>(stored.release()), &release_middleware_args<args_tuple_type>);
+        using args_type = std::tuple<std::decay_t<args_types>...>;
+        auto stored = std::make_unique<const args_type>(std::forward<args_types>(args)...);
+        const auto destroy = [](const void* tuple) noexcept {
+            std::default_delete<const args_type>{}(static_cast<const args_type*>(tuple));
+        };
+        return {std::move(prefix), describe_middleware<middleware_type, args_type>(stored.get()), {stored.release(), destroy}};
+    }
+}
+
+template <typename modifier_type>
+[[nodiscard]] owned_middleware_descriptor make_owned_value_middleware_descriptor(std::string prefix, modifier_type&& value) {
+    using raw_type = std::remove_cvref_t<modifier_type>;
+    if constexpr (elide_middleware_snapshot<modifier_type>()) {
+        return make_owned_middleware_descriptor<raw_type>(std::move(prefix));
+    } else {
+        return make_owned_middleware_descriptor<raw_type>(std::move(prefix), std::forward<modifier_type>(value));
     }
 }
 

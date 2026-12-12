@@ -929,7 +929,7 @@ public:
     }
     const std::optional<rate_limit_config>& rate_limit() const&& = delete;
 
-    void apply(router& routes) const;
+    [[nodiscard]] compiled_route_plan_ptr_type compile(router& routes) const;
 
 private:
     callback_registration<http_error_handler> error_handler_;
@@ -1084,9 +1084,6 @@ public:
     // Callback views borrow their app_configuration owners until the plan retires.
     void set_prefix_error_handlers(std::span<const std::pair<std::string, callback_registration<http_error_handler>>> handlers);
     void set_prefix_not_found_handlers(std::span<const std::pair<std::string, callback_registration<http_not_found_handler>>> handlers);
-    // Application-wide middleware, prepended to every route's chain. Each
-    // descriptor becomes exactly one instance per worker, serving all routes.
-    void set_global_middlewares(std::span<const owned_middleware_descriptor> registrations);
 
     // Runs every registrar against its controller instance, in slot order.
     void declare_controllers(std::span<const controller_registrar> registrars, const controller_store& controllers);
@@ -1098,7 +1095,7 @@ public:
     // path without a controller declaration in progress.
     void register_owned_endpoint(std::size_t slot, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
 
-    [[nodiscard]] compiled_route_plan_ptr_type compile();
+    [[nodiscard]] compiled_route_plan_ptr_type compile(std::span<const owned_middleware_descriptor> registrations);
 
 private:
     // A route's own (controller + route) middleware descriptors, as a slice of
@@ -1111,7 +1108,7 @@ private:
     void validate_route_target(http_known_method method, std::string_view method_token, std::string_view path, const route_endpoint& endpoint) const;
     void validate_no_dynamic_route_conflict() const;
     [[nodiscard]] std::size_t append_route_middlewares(std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
-    void build_middleware_frames();
+    void build_middleware_frames(std::span<const owned_middleware_descriptor> registrations);
     void build_static_index();
     void build_extension_index();
     void build_dynamic_routes();

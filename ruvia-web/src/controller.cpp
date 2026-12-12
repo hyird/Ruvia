@@ -292,7 +292,7 @@ void append_prefix_handler(handlers_type& handlers, std::string_view prefix, han
 app_configuration::app_configuration() = default;
 
 void app_configuration::add_middleware(owned_middleware_descriptor&& descriptor) {
-    const auto& value = descriptor.descriptor();
+    const auto& value = descriptor.descriptor_;
     if (value.validated_model_type_key() != nullptr) {
         throw std::invalid_argument("validator middleware binds to a route and cannot be app-wide");
     }
@@ -356,12 +356,12 @@ void app_configuration::rate_limit(std::nullptr_t) noexcept {
     rate_limit_.reset();
 }
 
-void app_configuration::apply(router& routes_value) const {
+compiled_route_plan_ptr_type app_configuration::compile(router& routes_value) const {
     routes_value.set_error_handler(error_handler_ ? http_error_handler_ref(*error_handler_) : http_error_handler_ref{});
     routes_value.set_not_found_handler(not_found_handler_ ? http_not_found_handler_ref(*not_found_handler_) : http_not_found_handler_ref{});
     routes_value.set_prefix_error_handlers(prefix_error_handlers_);
     routes_value.set_prefix_not_found_handlers(prefix_not_found_handlers_);
-    routes_value.set_global_middlewares(middlewares_);
+    return routes_value.compile(middlewares_);
 }
 
 }  // namespace ruvia::detail

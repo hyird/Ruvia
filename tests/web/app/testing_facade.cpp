@@ -1182,15 +1182,52 @@ TEST(Ruvia, testing_facade_builds_a_runtime_sized_response_model) {
     EXPECT_EQ(*content_type_value, std::string_view("application/json"));
 }
 
-TEST(Ruvia, testing_facade_path_scope_normalizes_a_trailing_slash) {
-    ruvia::test_app app;
-    app.controllers<testing_facade_controller>();
-    app.use_at<testing_facade_scoped>({.prefix_ = "/t/users/"}, "trailing");
+template <typename middleware_type>
+concept can_scope_type = requires(ruvia::test_app& app) { app.use_at<middleware_type>({.prefix_ = "/t"}); };
 
-    const auto response = app.dispatch(ruvia::test_request::get("/t/users/42"));
-    const auto header_value = response.header("X-Test-Scope");
-    EXPECT_TRUE(header_value.has_value());
-    EXPECT_EQ(*header_value, std::string_view("trailing"));
+template <typename middleware_type>
+concept can_scope_value = requires(ruvia::test_app& app, middleware_type value) { app.use_at({.prefix_ = "/t"}, value); };
+
+static_assert(!can_scope_type<testing_facade_always> && !can_scope_value<testing_facade_always>);
+static_assert(!can_scope_type<ruvia::json_body<testing_facade_echo>> && !can_scope_value<ruvia::json_body<testing_facade_echo>>);
+
+TEST(Ruvia, testing_facade_path_scope_is_normalized_before_moving_aliased_inputs) {
+    struct stamp final {
+        std::array<char, sizeof("/t/users/42/")> path_ = std::to_array("/t/users/42/");
+
+        stamp() = default;
+        stamp(const stamp&) = default;
+        stamp(stamp&& other) noexcept :
+            path_(other.path_) {
+            other.path_[sizeof("/t/users/") - 1] = '5';
+        }
+
+        ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) const {
+            co_await next_value();
+            c.edit_response().header("X-Test-Scope", "matched");
+        }
+    };
+
+    for (const bool by_value : {false, true}) {
+        SCOPED_TRACE(by_value);
+        ruvia::test_app app;
+        app.controllers<testing_facade_controller>();
+        {
+            stamp source;
+            const ruvia::middleware_scope_options scope{.prefix_ = source.path_.data()};
+            if (by_value) {
+                app.use_at(scope, std::move(source));
+            } else {
+                app.use_at<stamp>(scope, std::move(source));
+            }
+        }
+        app.use<testing_facade_stamp>();
+        const auto matched = app.dispatch(ruvia::test_request::get("/t/users/42"));
+        EXPECT_EQ(matched.header("X-Test-Scope").value_or(""), "matched");
+        const auto other = app.dispatch(ruvia::test_request::get("/t/users/52"));
+        EXPECT_FALSE(other.header("X-Test-Scope").has_value());
+        EXPECT_EQ(other.header("X-Test-Stamp").value_or(""), "on");
+    }
 }
 
 TEST(Ruvia, testing_facade_unmatched_middleware_wraps_the_404_terminal) {
