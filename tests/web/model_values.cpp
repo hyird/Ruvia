@@ -1274,6 +1274,27 @@ TEST(Ruvia, model_assignment_recursively_outlives_source_owner) {
     verify(target.get<"boxed">()->front());
 }
 
+TEST(Ruvia, model_take_separates_borrowed_json_from_its_sibling_in_both_directions) {
+    owned_values model;
+    model.set<"note">(R"({"n":7})");
+    model.ensure<"object">() = ruvia::json_object::parse(model.get<"note">().view()).value();
+    const auto object = std::move(model).take<"object">();
+    ASSERT_TRUE(object.has_value());
+    EXPECT_FALSE(model.has_value<"object">());
+    ASSERT_NE(object->view().data(), model.get<"note">().data());
+    model.set<"note">(R"({"n":9})");
+    EXPECT_EQ(object->get<int>("n").take_value(), 7);
+
+    model.ensure<"object">() = ruvia::json_object::parse(model.get<"note">().view()).value();
+    const auto original = reinterpret_cast<std::uintptr_t>(model.get<"note">().data());
+    const auto note = std::move(model).take<"note">();
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(model.get<"object">()->view().data()), original);
+    EXPECT_EQ(note.view(), R"({"n":9})");
+    EXPECT_THROW((void)std::move(model).take<"note">(), std::logic_error);
+    model.set<"note">(R"({"n":1})");
+    EXPECT_EQ(model.get<"object">()->get<int>("n").take_value(), 9);
+}
+
 TEST(Ruvia, model_array_construction_and_mutable_assignment_keep_values) {
     const std::string text(160, 'b');
     ruvia::array<ruvia::string> strings;

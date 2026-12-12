@@ -2604,15 +2604,7 @@ public:
     model_storage& operator=(model_storage&& other) {
         if (this != &other) {
             detail::model_move_guard::reject_owned(other, this);
-            if constexpr ((detail::contains_borrowable_json<typename descriptor_types::value_type> || ...)) {
-                // Any source field may borrow storage owned by a different
-                // destination field. Stage the entire tuple before replacing it.
-                [&]<std::size_t... indices>(std::index_sequence<indices...>) {
-                    detail::json_retention retention;
-                    (retention.visit_slot(other.template slot<indices>()), ...);
-                    retention.finish();
-                }(std::index_sequence_for<descriptor_types...>{});
-            }
+            other.retain_borrowed_json();
             model_storage moved(std::move(other));
             fields_ = std::move(moved.fields_);
             bitsets_ = moved.bitsets_;
@@ -2665,29 +2657,27 @@ public:
         constexpr auto index = model_field_index<field, descriptor_types...>();
         using slot_type = std::tuple_element_t<index, field_tuple>;
         using value_type = typename slot_type::value_type;
-        auto& stored = std::get<index>(fields_);
-        if constexpr (slot_type::raw_storage) {
-            if (!bitsets_.state_[index]) {
+        auto source = slot<index>();
+        if (!source.has_value()) {
+            if constexpr (slot_type::guaranteed_value) {
                 throw std::logic_error("model field has no value");
-            }
-            value_type taken(std::move(stored.value_));
-            bitsets_.state_[index] = false;
-            stored.value_ = init_empty_raw_field<value_type>();
-            return taken;
-        } else if constexpr (slot_type::guaranteed_value) {
-            if (!stored.value_) {
-                throw std::logic_error("model field has no value");
-            }
-            value_type taken(std::move(*stored.value_));
-            stored.value_.reset();
-            return taken;
-        } else {
-            if (!stored.value_) {
-                slot<index>().reset();
+            } else {
+                source.reset();
                 return std::optional<value_type>{};
             }
-            std::optional<value_type> taken(std::move(*stored.value_));
-            slot<index>().reset();
+        }
+        if constexpr (!std::is_scalar_v<value_type>) {
+            // Either side of the split may borrow text or decoded keys from the other.
+            retain_borrowed_json();
+        }
+        auto& stored = std::get<index>(fields_).value_;
+        if constexpr (slot_type::guaranteed_value && !slot_type::raw_storage) {
+            value_type taken(std::move(*stored));
+            source.reset();
+            return taken;
+        } else {
+            auto taken = std::move(stored);
+            source.reset();
             return taken;
         }
     }
@@ -2773,6 +2763,16 @@ public:
 
 private:
     friend struct detail::model_move_guard;
+
+    void retain_borrowed_json() {
+        if constexpr ((detail::contains_borrowable_json<typename descriptor_types::value_type> || ...)) {
+            [&]<std::size_t... indices>(std::index_sequence<indices...>) {
+                detail::json_retention retention;
+                (retention.visit_slot(slot<indices>()), ...);
+                retention.finish();
+            }(std::index_sequence_for<descriptor_types...>{});
+        }
+    }
 
     [[nodiscard]] bool owns_model_address(const void* address) const noexcept
         requires((detail::model_move_guard::can_own<typename descriptor_types::value_type> || ...))

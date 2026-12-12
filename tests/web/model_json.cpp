@@ -690,6 +690,26 @@ TEST(Ruvia, model_set_retains_array_tokens_borrowing_a_siblings_decoded_key) {
     EXPECT_EQ(items.back().view(), "[12,34]");
 }
 
+TEST(Ruvia, model_take_retains_nested_tokens_before_releasing_a_sibling_decoded_key) {
+    codec_dynamic_sequences model;
+    auto& owner = model.ensure<"dense">().emplace_back();
+    owner = ruvia::json_value::parse(R"({"\u005b12,34]":0})").value();
+    auto& boxed = model.ensure<"boxed">();
+    ASSERT_TRUE(owner.for_each_field([&](std::string_view key, const ruvia::json_value&) {
+        boxed.emplace_back() = ruvia::json_value::parse(key).value();
+        return true;
+    }));
+    boxed.emplace_back() = ruvia::json_value::parse(std::string(R"({"owned":true})")).value();
+    const auto* owned = boxed.back().view().data();
+    const auto key_address = reinterpret_cast<std::uintptr_t>(boxed.front().view().data());
+    const auto items = std::move(model).take<"boxed">();
+    EXPECT_FALSE(model.has_value<"boxed">());
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(items.front().view().data()), key_address);
+    EXPECT_EQ(items.back().view().data(), owned);
+    model.ensure<"dense">().clear();
+    EXPECT_EQ(items.front().view(), "[12,34]");
+}
+
 TEST(Ruvia, model_set_retains_borrowed_json_inside_map_variant_model_and_boxed_array) {
     std::string input = R"("before")";
     ruvia::map<dynamic_sequence_case> entries;
