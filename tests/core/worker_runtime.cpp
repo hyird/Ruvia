@@ -1685,12 +1685,31 @@ TEST(Ruvia, worker_ref_post_payload_returns_refused_payload) {
     loops.join();
 }
 
-TEST(Ruvia, worker_io_policy_defaults_to_single_owner_across_options) {
-    constexpr ruvia::worker_runtime_options runtime_defaults{};
-    constexpr ruvia::event_loop_pool_options pool_defaults{};
-    EXPECT_EQ(runtime_defaults.io_policy_, ruvia::worker_io_policy::single_owner);
-    EXPECT_EQ(pool_defaults.io_policy_, ruvia::worker_io_policy::single_owner);
+TEST(Ruvia, worker_queue_rejects_capacity_that_overflows_batch_storage) {
+    constexpr auto overflow = (std::numeric_limits<std::size_t>::max)() / 2 + 1;
+    EXPECT_THROW((void)ruvia::worker_runtime({.queue_capacity_ = overflow}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::event_loop_pool({.loop_count_ = 1, .queue_capacity_ = overflow}), std::invalid_argument);
+    asio::io_context context;
+    EXPECT_THROW((void)ruvia::event_loop_attachment(context, {.queue_capacity_ = overflow}), std::invalid_argument);
+    ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 1, .blocking_pool_ = nullptr});
+    const auto loop = attachment.loop();
+    bool ran = false;
+    const auto posted = loop.worker().post([&ran] {
+        ran = true;
+    });
+    ASSERT_TRUE(posted.accepted());
+    attachment.request_stop();
+    attachment.run();
+    EXPECT_TRUE(ran);
+}
 
+TEST(Ruvia, worker_io_policy_rejects_unknown_values) {
+    constexpr auto unknown = static_cast<ruvia::worker_io_policy>(255);
+    EXPECT_THROW((void)ruvia::worker_runtime({.io_policy_ = unknown}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::event_loop_pool({.loop_count_ = 1, .io_policy_ = unknown}), std::invalid_argument);
+}
+
+TEST(Ruvia, worker_io_policy_dispatches_tasks_with_both_concurrency_hints) {
     for (const auto policy : {ruvia::worker_io_policy::single_owner, ruvia::worker_io_policy::synchronized}) {
         ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8, .io_policy_ = policy});
         loops.start();

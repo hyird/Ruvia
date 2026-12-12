@@ -25,11 +25,22 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
+#include "worker_capacity.h"
 #include "worker_dispatcher.h"
 
 namespace ruvia {
 
 namespace {
+
+[[nodiscard]] int concurrency_hint(worker_io_policy policy) {
+    switch (policy) {
+        case worker_io_policy::single_owner:
+            return ASIO_CONCURRENCY_HINT_UNSAFE_IO;
+        case worker_io_policy::synchronized:
+            return ASIO_CONCURRENCY_HINT_DEFAULT;
+    }
+    throw std::invalid_argument("invalid worker I/O policy");
+}
 
 class runtime_lifecycle final {
 public:
@@ -112,9 +123,9 @@ public:
         reached,
         aborted };
 
-    explicit impl_type(worker_runtime_options options) :
-        io_context_(asio::config_from_concurrency_hint(options.io_policy_ == worker_io_policy::single_owner ? ASIO_CONCURRENCY_HINT_UNSAFE_IO : ASIO_CONCURRENCY_HINT_DEFAULT)),
-        dispatcher_(std::make_shared<detail::worker_dispatcher>(io_context_, options.queue_capacity_, options.blocking_pool_)),
+    impl_type(detail::worker_queue_capacity capacity, worker_io_policy policy, blocking_pool* pool) :
+        io_context_(asio::config_from_concurrency_hint(concurrency_hint(policy))),
+        dispatcher_(std::make_shared<detail::worker_dispatcher>(io_context_, capacity, pool)),
         worker_(detail::worker_dispatcher::make_ref(dispatcher_)),
         stop_(*dispatcher_) {
         stop_.configure({
@@ -680,7 +691,7 @@ public:
 };
 
 worker_runtime::worker_runtime(worker_runtime_options options) :
-    impl_(std::make_shared<impl_type>(options)) {}
+    impl_(std::make_shared<impl_type>(detail::worker_queue_capacity(options.queue_capacity_), options.io_policy_, options.blocking_pool_)) {}
 
 worker_runtime::~worker_runtime() {
     impl_->request_stop();

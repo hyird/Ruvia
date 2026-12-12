@@ -757,7 +757,7 @@ flowchart LR
 | 声明 | 成员 |
 | --- | --- |
 | `enum class worker_runtime_state : std::uint8_t` | `ready`（已构造未启动）、`running`、`stopping`、`stopped` |
-| `enum class worker_io_policy : std::uint8_t` | `synchronized`（`ASIO_CONCURRENCY_HINT_DEFAULT`）、`single_owner`（`ASIO_CONCURRENCY_HINT_UNSAFE_IO`：I/O 对象只由拥有线程访问） |
+| `enum class worker_io_policy : std::uint8_t` | `synchronized`（`ASIO_CONCURRENCY_HINT_DEFAULT`）、`single_owner`（`ASIO_CONCURRENCY_HINT_UNSAFE_IO`：I/O 对象只由拥有线程访问）；其他值在构造 `worker_runtime` 或 `event_loop_pool` 时抛 `std::invalid_argument` |
 
 **`struct worker_runtime_options final`**
 

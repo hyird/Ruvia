@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,6 +33,7 @@
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
 #include "web_worker_runtime.h"
+#include "worker_capacity.h"
 #if defined(_WIN32)
 #include "windows_acceptor.h"
 #endif
@@ -47,12 +47,9 @@ void set_worker_config(app_state& state_value, const application_worker_config& 
     if (config.process_signal_handlers_ != process_signal_handler_policy::external_owner && config.process_signal_handlers_ != process_signal_handler_policy::install) {
         throw std::invalid_argument("process signal handler policy is invalid");
     }
-    ensure_positive_size(config.worker_queue_capacity_, "worker queue capacity must be greater than zero");
-    if (config.worker_queue_capacity_ == (std::numeric_limits<std::size_t>::max)()) {
-        throw std::invalid_argument("worker queue capacity must leave a reserved execution slot");
-    }
+    const worker_queue_capacity capacity(config.worker_queue_capacity_);
     state_value.options_.worker_count_ = config.worker_count_;
-    state_value.options_.worker_queue_capacity_ = config.worker_queue_capacity_;
+    state_value.options_.worker_queue_capacity_ = capacity.value();
     state_value.process_signal_handlers_ = config.process_signal_handlers_;
 }
 
@@ -238,7 +235,7 @@ void application::edit_configuration(function_ref<void(detail::app_configuration
 
 application& application::blocking_pool(blocking_pool_options config) & {
     return detail::mutate_stopped_app(*this, *state_, "cannot change the blocking pool while app is running", [&config](detail::app_state& state_value) {
-        state_value.blocking_pool_ = config;
+        state_value.blocking_pool_ = detail::resolve_blocking_pool_options(config);
     });
 }
 

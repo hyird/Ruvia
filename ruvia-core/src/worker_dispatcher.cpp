@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -27,6 +26,7 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "worker_capacity.h"
 #include "worker_io_timer.h"
 
 namespace ruvia {
@@ -104,23 +104,19 @@ void worker_dispatcher::leave_worker(const worker_dispatcher* previous) const no
     }
 }
 
-worker_dispatcher::worker_dispatcher(asio::io_context& io_context, std::size_t capacity, ruvia::blocking_pool* pool) :
+worker_dispatcher::worker_dispatcher(asio::io_context& io_context, worker_queue_capacity capacity, ruvia::blocking_pool* pool) :
     io_context_(io_context),
     timer_(std::in_place, io_context),
-    capacity_(checked_queue_capacity(capacity)),
+    capacity_(capacity.value()),
     blocking_pool_(pool),
+    nodes_(capacity.storage_size()),
     worker_id_(g_next_worker_id.fetch_add(1, std::memory_order_relaxed)),
-    resumes_(capacity_ * 2) {
-    // At most `capacity_` nodes are pending (reserved or ready) and at most
-    // `capacity_` belong to the batch drain() is running, since a batch is
-    // the ready list it spliced. Twice the capacity therefore keeps the
-    // free list non-empty whenever admission has room.
-    nodes_.resize(capacity_ * 2);
+    resumes_(capacity.storage_size()) {
     for (std::size_t index = 0; index + 1 < nodes_.size(); ++index) {
         nodes_[index].next_ = index + 1;
     }
     free_head_ = 0;
-    timers_.reserve(capacity);
+    timers_.reserve(capacity_);
     // Timer slots are address-stable (deque); they grow on demand.
 }
 
@@ -135,7 +131,7 @@ void worker_dispatcher::post_drain_unlocked(bool track_defer, std::size_t rollba
         asio::post(
             io_context_,
             asio::bind_allocator(
-                single_slot_allocator<std::byte>(&drain_wakeup_slot_),
+                single_slot_allocator<std::byte>(drain_wakeup_slot_),
                 [self = shared_from_this()] {
             self->drain();
         }));
@@ -641,7 +637,7 @@ void worker_dispatcher::release_task_worker() noexcept {
         // outstanding. Use its own storage and do not overtake the native
         // handler by joining a completion drain already queued before it.
         try {
-            asio::post(io_context_, asio::bind_allocator(single_slot_allocator<std::byte>(&task_release_slot_), [self = shared_from_this()] {
+            asio::post(io_context_, asio::bind_allocator(single_slot_allocator<std::byte>(task_release_slot_), [self = shared_from_this()] {
                 if (--self->started_tasks_ == 0) {
                     self->task_work_.reset();
                     self->try_finish_retirement(retirement_check::after_completion);
@@ -1012,7 +1008,7 @@ void worker_dispatcher::post_completion_wakeup_unlocked(bool track_defer) noexce
         asio::post(
             io_context_,
             asio::bind_allocator(
-                single_slot_allocator<std::byte>(&completion_wakeup_slot_),
+                single_slot_allocator<std::byte>(completion_wakeup_slot_),
                 [self = shared_from_this()] {
             self->drain_completions();
         }));

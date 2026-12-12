@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -63,6 +64,18 @@ TEST(Ruvia, client_tls_rejects_in_memory_pem_identity) {
     EXPECT_TRUE(throws_invalid([] {
         ruvia::app().http_client({.alias_ = "tls-pem-identity", .base_url_ = "https://example.com", .tls_ = {.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem", .private_key_file_ = "client.key", .certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}});
     }));
+}
+
+TEST(Ruvia, app_workers_rejects_invalid_queue_capacity_at_configuration) {
+    constexpr auto overflow = (std::numeric_limits<std::size_t>::max)() / 2 + 1;
+    EXPECT_THROW(ruvia::app().workers({.worker_queue_capacity_ = 0}), std::invalid_argument);
+    EXPECT_THROW(ruvia::app().workers({.worker_queue_capacity_ = overflow}), std::invalid_argument);
+}
+
+TEST(Ruvia, app_blocking_pool_rejects_overflow_at_configuration) {
+    constexpr auto maximum = (std::numeric_limits<std::size_t>::max)();
+    EXPECT_THROW(ruvia::app().blocking_pool({.thread_count_ = maximum / 64 + 1}), std::invalid_argument);
+    EXPECT_THROW(ruvia::app().blocking_pool({.thread_count_ = 1, .queue_capacity_ = maximum}), std::invalid_argument);
 }
 
 TEST(Ruvia, app_document_root_rejects_invalid_static_options_at_configuration) {

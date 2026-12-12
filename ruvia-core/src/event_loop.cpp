@@ -28,6 +28,7 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
+#include "worker_capacity.h"
 #include "worker_dispatcher.h"
 
 namespace ruvia {
@@ -79,16 +80,14 @@ struct event_loop_pool::impl_type final {
 
 event_loop_pool::impl_type::impl_type(event_loop_pool_options options) {
     const auto count = options.loop_count_ == 0 ? default_loop_count() : options.loop_count_;
-    if (options.queue_capacity_ == 0) {
-        throw std::invalid_argument("event loop queue capacity must be greater than zero");
-    }
+    const detail::worker_queue_capacity capacity(options.queue_capacity_);
     const auto pool = resolve_blocking_pool(options.blocking_pool_);
     if (const auto* const owner = std::get_if<std::shared_ptr<blocking_pool>>(&pool)) {
         owned_blocking_pool_ = *owner;
     }
     loops_.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-        loops_.push_back(std::make_shared<detail::event_loop_state>(options.queue_capacity_, options.io_policy_, pool));
+        loops_.push_back(std::make_shared<detail::event_loop_state>(capacity.value(), options.io_policy_, pool));
         loops_.back()->install_shutdown_registration();
     }
 }
@@ -179,7 +178,6 @@ event_loop_pool::~event_loop_pool() {
     impl_->request_stop();
     const auto failure = impl_->join();
     if (impl_->owned_blocking_pool_) {
-        impl_->owned_blocking_pool_->request_stop();
         impl_->owned_blocking_pool_->join();
     }
     if (failure) {
@@ -329,7 +327,7 @@ void external_context_claim::release(event_loop_state* state_value) noexcept {
     service_->release_state(state_value);
 }
 
-attached_context::attached_context(asio::io_context& io_context, std::size_t queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr) noexcept> failure) :
+attached_context::attached_context(asio::io_context& io_context, worker_queue_capacity queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr) noexcept> failure) :
     claim_(io_context),
     dispatcher_(std::make_shared<worker_dispatcher>(io_context, queue_capacity, pool)),
     worker_(worker_dispatcher::make_ref(dispatcher_)),
@@ -470,7 +468,7 @@ event_loop_state::event_loop_state(worker_runtime& runtime) :
     dispatcher_(runtime.dispatcher()),
     worker_(runtime.worker()) {}
 
-event_loop_state::event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr) noexcept> failure) :
+event_loop_state::event_loop_state(asio::io_context& external_context, worker_queue_capacity queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr) noexcept> failure) :
     blocking_pool_(std::move(pool)),
     context_ownership_(std::in_place_type<attached_context>, external_context, queue_capacity, observe_blocking_pool(blocking_pool_), std::move(failure)),
     io_context_(external_context),
@@ -814,7 +812,8 @@ event_loop_stop_registration event_loop::register_stop_callback(move_only_functi
 }
 
 event_loop_attachment::event_loop_attachment(asio::io_context& io_context, event_loop_attachment_options options) {
-    auto state_value = std::make_shared<detail::event_loop_state>(io_context, options.queue_capacity_, resolve_blocking_pool(options.blocking_pool_), std::move(options.failure_));
+    const detail::worker_queue_capacity capacity(options.queue_capacity_);
+    auto state_value = std::make_shared<detail::event_loop_state>(io_context, capacity, resolve_blocking_pool(options.blocking_pool_), std::move(options.failure_));
     state_value->install_shutdown_registration();
     state_value->attach(state_value);
     state_ = std::move(state_value);

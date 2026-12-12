@@ -304,7 +304,7 @@ int main() {
 | --- | --- | --- | --- |
 | `worker_count_` | `std::size_t` | `(std::max)(1U, std::thread::hardware_concurrency())` | 业务 worker 数，各有事件循环，连接固定在接收它的 worker。POSIX：每个 worker 以 `SO_REUSEPORT` 绑定每个 TCP 监听并在自身循环 accept；Windows：每个应用一个 acceptor 线程独占全部监听（`SO_EXCLUSIVEADDRUSE`），把 socket 交给连接最少的 worker，队列放不下则关闭并计入 `connections_refused_` |
 | `process_signal_handlers_` | `process_signal_handler_policy` | `process_signal_handler_policy::external_owner` | 见上 |
-| `worker_queue_capacity_` | `std::size_t` | `1024` | 每个 worker 跨线程任务队列上限 |
+| `worker_queue_capacity_` | `std::size_t` | `1024` | 每个 worker 跨线程任务队列上限；`0` 或超过 `SIZE_MAX / 2` 时，`workers()` 抛 `std::invalid_argument` |
 
 **`document_root_config`**（定义于 [`"ruvia/static_root.h"`](#api-static-root-h)）—— `application::document_root` 与独立 `document_root_publisher` 共用的文档根配置；默认按 `refresh_interval_` 后台周期性重建索引并向所有 worker 发布共享快照，设为 `std::nullopt` 时关闭定时刷新（独立 [`static_root`](#api-static-root-h) 无刷新器，保持不可变）。
 
@@ -348,7 +348,7 @@ int main() {
 | `application& document_root(document_root_config config) && = delete` | 禁止对右值应用配置 |
 | `application& document_root(std::nullptr_t) & RUVIA_LIFETIMEBOUND` | 禁用文档根 |
 | `application& document_root(std::nullptr_t) && = delete` | 禁止对右值应用配置 |
-| `application& blocking_pool(blocking_pool_options config) & RUVIA_LIFETIMEBOUND` | 配置进程级普通线程池（[`blocking_pool_options`](ruvia-core.md#api-blocking-pool-options-h)）；各 worker 借用它执行 `run_blocking()`、文件读取、大缓冲响应压缩、文档根刷新、注册客户端的 DNS 查询、TLS 准备与数据库原生启动步骤。默认启用、按 CPU 有界定额；`run()` 在首个请求前启动线程；普通 `run_blocking()` 可调用对象在 worker 停止后不等待；客户端已启动的不可抢占准备必须 join 后才结束取消 |
+| `application& blocking_pool(blocking_pool_options config) & RUVIA_LIFETIMEBOUND` | 配置进程级普通线程池（[`blocking_pool_options`](ruvia-core.md#api-blocking-pool-options-h)），容量计算溢出时在配置阶段抛 `std::invalid_argument`；各 worker 借用它执行 `run_blocking()`、文件读取、大缓冲响应压缩、文档根刷新、注册客户端的 DNS 查询、TLS 准备与数据库原生启动步骤。默认启用、按 CPU 有界定额；`run()` 在首个请求前启动线程；普通 `run_blocking()` 可调用对象在 worker 停止后不等待；客户端已启动的不可抢占准备必须 join 后才结束取消 |
 | `application& blocking_pool(blocking_pool_options config) && = delete` | 禁止对右值应用配置 |
 | `application& blocking_pool(std::nullptr_t) & RUVIA_LIFETIMEBOUND` | 显式禁用：`run_blocking()` 报告 `blocking_status::unavailable`；超过 `sync_bytes_` 的缓冲响应保持 identity（拒绝 identity 则 406）；文件响应在响应头前回 503；配置了文档根或主机不是 IP 字面量的注册客户端时 `run()` 失败。TLS 凭据／默认 CA 准备及数据库原生启动也需要池，缺池在对应异步准备中失败，不同步回退（[11.1](#api-client-transport-config-h)、[`ruvia-db.md`](ruvia-db.md#api-db-executor-h)）。Windows 明文 TCP 上大于 16 KiB 的单范围文件仍走 `TransmitFile` |
 | `application& blocking_pool(std::nullptr_t) && = delete` | 禁止对右值应用配置 |

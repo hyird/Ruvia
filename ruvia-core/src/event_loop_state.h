@@ -14,6 +14,7 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
+#include "worker_capacity.h"
 #include "worker_dispatcher.h"
 
 namespace ruvia::detail {
@@ -191,7 +192,7 @@ private:
 // A caller-owned io_context bound to one loop: its claim, the worker endpoint,
 // and the same worker stop chain that a pool loop's worker_runtime owns.
 struct attached_context final {
-    attached_context(asio::io_context& io_context, std::size_t queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr) noexcept> failure);
+    attached_context(asio::io_context& io_context, worker_queue_capacity queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr) noexcept> failure);
     ~attached_context();
 
     attached_context(const attached_context&) = delete;
@@ -223,7 +224,7 @@ struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
 
     event_loop_state(std::size_t queue_capacity, worker_io_policy io_policy, event_loop_blocking_pool pool);
     explicit event_loop_state(worker_runtime& runtime);
-    event_loop_state(asio::io_context& external_context, std::size_t queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr) noexcept> failure);
+    event_loop_state(asio::io_context& external_context, worker_queue_capacity queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr) noexcept> failure);
 
     [[nodiscard]] worker_runtime& owned_runtime() noexcept {
         return *std::get_if<worker_runtime>(&context_ownership_);

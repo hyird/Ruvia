@@ -22,6 +22,7 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
+#include "worker_capacity.h"
 
 namespace ruvia {
 
@@ -32,20 +33,8 @@ namespace {
         return requested;
     }
     const auto hardware_threads = std::size_t{std::thread::hardware_concurrency()};
-    const auto half_hardware_threads = (hardware_threads + 1) / 2;
+    const auto half_hardware_threads = hardware_threads / 2 + hardware_threads % 2;
     return std::clamp(half_hardware_threads, std::size_t{2}, std::size_t{8});
-}
-
-[[nodiscard]] std::size_t resolve_queue_capacity(std::size_t requested, std::size_t thread_count) {
-    constexpr std::size_t default_per_thread_capacity = 64;
-    if (requested == 0 && thread_count > (std::numeric_limits<std::size_t>::max)() / default_per_thread_capacity) {
-        throw std::invalid_argument("blocking pool storage capacity is out of range");
-    }
-    const auto capacity = requested != 0 ? requested : thread_count * default_per_thread_capacity;
-    if (thread_count > (std::numeric_limits<std::size_t>::max)() - capacity) {
-        throw std::invalid_argument("blocking pool storage capacity is out of range");
-    }
-    return capacity;
 }
 
 thread_local const void* g_current_blocking_pool = nullptr;
@@ -74,6 +63,22 @@ thread_local const void* g_current_blocking_pool = nullptr;
 
 }  // namespace
 
+blocking_pool_options detail::resolve_blocking_pool_options(blocking_pool_options options) {
+    constexpr std::size_t default_per_thread_capacity = 64;
+    constexpr auto maximum = (std::numeric_limits<std::size_t>::max)();
+    options.thread_count_ = resolve_thread_count(options.thread_count_);
+    if (options.queue_capacity_ == 0) {
+        if (options.thread_count_ > maximum / default_per_thread_capacity) {
+            throw std::invalid_argument("blocking pool storage capacity is out of range");
+        }
+        options.queue_capacity_ = options.thread_count_ * default_per_thread_capacity;
+    }
+    if (options.thread_count_ > maximum - options.queue_capacity_) {
+        throw std::invalid_argument("blocking pool storage capacity is out of range");
+    }
+    return options;
+}
+
 std::string_view describe_blocking_status(blocking_status status) noexcept {
     return blocking_status_message(status);
 }
@@ -97,12 +102,11 @@ struct blocking_pool::impl_type final {
         joined,
     };
 
-    explicit impl_type(const blocking_pool_options& options) :
-        thread_count_(resolve_thread_count(options.thread_count_)),
-        queue_capacity_(resolve_queue_capacity(options.queue_capacity_, thread_count_)) {
-        // Reserved/queued posts occupy at most queue_capacity_ nodes;
-        // each thread may also hold one node while moving its callable out.
-        nodes_.resize(queue_capacity_ + thread_count_);
+    explicit impl_type(blocking_pool_options options) :
+        thread_count_(options.thread_count_),
+        queue_capacity_(options.queue_capacity_),
+        // Each running task keeps its node until its callable is destroyed.
+        nodes_(queue_capacity_ + thread_count_) {
         for (auto& node : nodes_) {
             node.next_ = free_head_;
             free_head_ = &node;
@@ -223,9 +227,6 @@ struct blocking_pool::impl_type final {
     }
 
     void join() noexcept {
-        if (join_rejection() != nullptr) {
-            std::terminate();
-        }
         request_stop();
         std::vector<detail::runtime_thread> joining_threads;
         std::unique_lock lock(mutex_);
@@ -271,8 +272,8 @@ struct blocking_pool::impl_type final {
         }
     }
 
-    std::size_t thread_count_;
-    std::size_t queue_capacity_;
+    const std::size_t thread_count_;
+    const std::size_t queue_capacity_;
     mutable std::mutex mutex_;
     std::condition_variable condition_;
     // Queue operations move only pointers under mutex_. A claimed node stays
@@ -294,7 +295,7 @@ struct blocking_pool::impl_type final {
 };
 
 blocking_pool::blocking_pool(blocking_pool_options options) :
-    impl_(std::make_shared<impl_type>(options)) {
+    impl_(std::make_shared<impl_type>(detail::resolve_blocking_pool_options(options))) {
     impl_->start(impl_);
 }
 
@@ -303,7 +304,6 @@ blocking_pool::~blocking_pool() {
         std::terminate();
     }
     const auto owner = impl_;
-    owner->request_stop();
     owner->join();
 }
 

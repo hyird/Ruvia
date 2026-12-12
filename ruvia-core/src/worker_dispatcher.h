@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -30,6 +29,7 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "worker_capacity.h"
 
 namespace ruvia::detail {
 
@@ -86,7 +86,8 @@ struct dispatcher_node final {
 };
 
 struct single_slot_storage final {
-    alignas(64) std::array<std::byte, 256> buffer_{};
+    static constexpr std::size_t alignment = 64;
+    alignas(alignment) std::array<std::byte, 256> buffer_{};
     std::atomic_bool in_use_{false};
 };
 
@@ -99,40 +100,32 @@ public:
         using other = single_slot_allocator<other_type>;
     };
 
-    explicit single_slot_allocator(single_slot_storage* storage) noexcept :
-        storage_(storage) {}
+    explicit single_slot_allocator(single_slot_storage& storage) noexcept :
+        storage_(&storage) {}
     template <typename other_type>
     single_slot_allocator(const single_slot_allocator<other_type>& other) noexcept :
         storage_(other.storage_) {}
 
     [[nodiscard]] value_type* allocate(std::size_t count) {
-        const std::size_t bytes = count * sizeof(value_type);
-        if (storage_ != nullptr && bytes <= storage_->buffer_.size() && alignof(value_type) <= 64 && !storage_->in_use_.exchange(true, std::memory_order_acq_rel)) {
-            return reinterpret_cast<value_type*>(storage_->buffer_.data());
+        if constexpr (alignof(value_type) <= single_slot_storage::alignment) {
+            if (count <= storage_->buffer_.size() / sizeof(value_type) && !storage_->in_use_.exchange(true, std::memory_order_acq_rel)) {
+                return static_cast<value_type*>(static_cast<void*>(storage_->buffer_.data()));
+            }
         }
-        if constexpr (alignof(value_type) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
-            return static_cast<value_type*>(::operator new(bytes, std::align_val_t{alignof(value_type)}));
-        } else {
-            return static_cast<value_type*>(::operator new(bytes));
-        }
+        return std::allocator<value_type>{}.allocate(count);
     }
 
     void deallocate(value_type* pointer, std::size_t count) noexcept {
-        if (storage_ != nullptr && static_cast<const void*>(pointer) == static_cast<const void*>(storage_->buffer_.data())) {
+        if (static_cast<const void*>(pointer) == static_cast<const void*>(storage_->buffer_.data())) {
             storage_->in_use_.store(false, std::memory_order_release);
             return;
         }
-        const std::size_t bytes = count * sizeof(value_type);
-        if constexpr (alignof(value_type) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
-            ::operator delete(pointer, bytes, std::align_val_t{alignof(value_type)});
-        } else {
-            ::operator delete(pointer, bytes);
-        }
+        std::allocator<value_type>{}.deallocate(pointer, count);
     }
 
     template <typename other_type>
-    [[nodiscard]] friend bool operator==(const single_slot_allocator& left, const single_slot_allocator<other_type>& right) noexcept {
-        return left.storage_ == right.storage_;
+    [[nodiscard]] bool operator==(const single_slot_allocator<other_type>& other) const noexcept {
+        return storage_ == other.storage_;
     }
 
 private:
@@ -193,7 +186,7 @@ class worker_dispatcher final : public std::enable_shared_from_this<worker_dispa
 public:
     // The blocking pool is borrowed until context detachment. Null leaves the
     // worker without one; detached dispatcher endpoints may outlive the pool.
-    worker_dispatcher(asio::io_context& io_context, std::size_t capacity, ruvia::blocking_pool* pool);
+    worker_dispatcher(asio::io_context& io_context, worker_queue_capacity capacity, ruvia::blocking_pool* pool);
     ~worker_dispatcher();
 
     worker_dispatcher(const worker_dispatcher&) = delete;
@@ -297,8 +290,6 @@ private:
         std::size_t tail_{no_node};
     };
 
-    [[nodiscard]] static std::size_t checked_queue_capacity(std::size_t capacity);
-
     // True only inside this worker's run_context(), where the io_context is
     // alive and detach_context() cannot run concurrently (see its contract).
     [[nodiscard]] bool running_on_worker() const noexcept;
@@ -370,7 +361,7 @@ private:
 
     asio::io_context& io_context_;
     std::optional<asio::steady_timer> timer_;
-    std::size_t capacity_;
+    const std::size_t capacity_;
     ruvia::blocking_pool* const blocking_pool_;
     std::vector<node_type> nodes_;
     mutable std::mutex mutex_;
@@ -479,13 +470,6 @@ inline bool worker_dispatcher::timers_stopping() const noexcept {
 
 inline ruvia::blocking_pool* worker_dispatcher::blocking_pool() const noexcept {
     return attached() ? blocking_pool_ : nullptr;
-}
-
-inline std::size_t worker_dispatcher::checked_queue_capacity(std::size_t capacity) {
-    if (capacity == 0 || capacity > (std::numeric_limits<std::size_t>::max)() / 2) {
-        throw std::invalid_argument("worker queue capacity is out of range");
-    }
-    return capacity;
 }
 
 inline bool worker_dispatcher::running_on_worker() const noexcept {

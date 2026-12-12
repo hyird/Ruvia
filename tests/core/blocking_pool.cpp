@@ -1226,21 +1226,10 @@ TEST(Ruvia, blocking_pool_join_waits_for_discard_cleanup_and_allows_reentrant_jo
 
 TEST(Ruvia, blocking_pool_rejects_overflowing_capacity_options) {
     using namespace ruvia::test::blocking_pool_tests;
-    constexpr std::size_t wrapped_threads = std::size_t{1} << (std::numeric_limits<std::size_t>::digits - 6);
-    for (const blocking_pool_options options : {
-             blocking_pool_options{.thread_count_ = wrapped_threads, .queue_capacity_ = 0},
-             blocking_pool_options{.thread_count_ = (std::numeric_limits<std::size_t>::max() / 64) + 1, .queue_capacity_ = 0},
-             blocking_pool_options{.thread_count_ = std::numeric_limits<std::size_t>::max(), .queue_capacity_ = 1},
-         }) {
-        bool rejected = false;
-        try {
-            blocking_pool pool(options);
-            static_cast<void>(pool);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        EXPECT_TRUE(rejected);
-    }
+    constexpr auto maximum = (std::numeric_limits<std::size_t>::max)();
+    EXPECT_THROW((void)blocking_pool({.thread_count_ = maximum / 64 + 1}), std::invalid_argument);
+    EXPECT_THROW((void)blocking_pool({.thread_count_ = maximum / 64}), std::invalid_argument);
+    EXPECT_THROW((void)blocking_pool({.thread_count_ = maximum, .queue_capacity_ = 1}), std::invalid_argument);
 }
 
 TEST(Ruvia, blocking_pool_post_returns_rejected_callable) {
