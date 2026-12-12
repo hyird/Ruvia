@@ -222,13 +222,13 @@ public:
         std::vector<controller_middleware_descriptor> modifiers_;
 
         template <typename handler_type, typename upgrade_type = std::monostate>
-        registration(std::string_view method, std::string_view path, handler_type handler, std::span<const controller_middleware_descriptor> modifiers, upgrade_type upgrade = {}) :
-            method_(method),
-            path_(path),
-            handler_(std::move(handler)),
-            upgrade_(std::move(upgrade)),
-            modifiers_(modifiers.begin(), modifiers.end()) {
-            if (!is_valid_http_method_token(method)) {
+        registration(std::string&& method, std::string&& path, handler_type&& handler, std::vector<controller_middleware_descriptor>&& modifiers, upgrade_type&& upgrade = {}) :
+            method_(std::move(method)),
+            path_(std::move(path)),
+            handler_(std::forward<handler_type>(handler)),
+            upgrade_(std::forward<upgrade_type>(upgrade)),
+            modifiers_(std::move(modifiers)) {
+            if (!is_valid_http_method_token(method_)) {
                 throw std::invalid_argument("route method must be a valid HTTP token");
             }
             if (!std::visit([](const auto& value) {
@@ -559,67 +559,66 @@ namespace ruvia {
     state_(std::make_shared<detail::router_state>(std::move(worker))) {}
 ::ruvia::router::~router() = default;
 
+detail::router_state& router::editable_state() {
+    state_->require_editable();
+    return *state_;
+}
+
 ::ruvia::router& ::ruvia::router::add_controllers(std::span<const detail::controller_registrar> registrars) {
-    state_->require_editable();
-    state_->controller_registrars_.insert(state_->controller_registrars_.end(), registrars.begin(), registrars.end());
+    auto& controllers = editable_state().controller_registrars_;
+    controllers.insert(controllers.end(), registrars.begin(), registrars.end());
     return *this;
 }
 
-::ruvia::router& ::ruvia::router::add_buffered(std::string_view method, std::string_view path, router_handler handler, std::span<const detail::controller_middleware_descriptor> modifiers) {
-    state_->require_editable();
-    state_->registrations_.emplace_back(method, path, std::move(handler), modifiers);
+::ruvia::router& ::ruvia::router::add_http(std::string&& method, std::string&& path, router_handler&& handler, descriptor_list&& modifiers) {
+    editable_state().registrations_.emplace_back(std::move(method), std::move(path), std::move(handler), std::move(modifiers));
     return *this;
 }
 
-::ruvia::router& ::ruvia::router::add_stream(std::string_view method, std::string_view path, router_stream_handler handler, std::span<const detail::controller_middleware_descriptor> modifiers) {
-    state_->require_editable();
-    state_->registrations_.emplace_back(method, path, std::move(handler), modifiers);
+::ruvia::router& ::ruvia::router::add_http(std::string&& method, std::string&& path, router_stream_handler&& handler, descriptor_list&& modifiers) {
+    editable_state().registrations_.emplace_back(std::move(method), std::move(path), std::move(handler), std::move(modifiers));
     return *this;
 }
 
-::ruvia::router& ::ruvia::router::add_websocket(std::string_view path, router_stream_handler handler, websocket_route_config config, std::span<const detail::controller_middleware_descriptor> modifiers) {
-    state_->require_editable();
-    state_->registrations_.emplace_back("GET", path, std::move(handler), modifiers, std::move(config));
+::ruvia::router& ::ruvia::router::add_websocket(std::string&& path, router_stream_handler&& handler, websocket_route_config&& config, descriptor_list&& modifiers) {
+    editable_state().registrations_.emplace_back("GET", std::move(path), std::move(handler), std::move(modifiers), std::move(config));
     return *this;
 }
 
-::ruvia::router& ::ruvia::router::add_tunnel(std::string_view protocol, std::string_view target, router_stream_handler handler, http_tunnel_route_config config, std::span<const detail::controller_middleware_descriptor> modifiers) {
-    state_->require_editable();
-    state_->registrations_.emplace_back("CONNECT", target, std::move(handler), modifiers, detail::router_state::tunnel_upgrade{std::string(protocol), config});
+::ruvia::router& ::ruvia::router::add_tunnel(std::string&& protocol, std::string&& target, router_stream_handler&& handler, http_tunnel_route_config config, descriptor_list&& modifiers) {
+    editable_state().registrations_.emplace_back("CONNECT", std::move(target), std::move(handler), std::move(modifiers), detail::router_state::tunnel_upgrade{std::move(protocol), config});
     return *this;
 }
 
 ::ruvia::router& ::ruvia::router::bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & {
-    state_->require_editable();
-    state_->clients_.bind_extension(kind_key, state_->worker_, client_worker, alias, client);
+    auto& state = editable_state();
+    state.clients_.bind_extension(kind_key, state.worker_, client_worker, alias, client);
     return *this;
 }
 
 ::ruvia::router& ::ruvia::router::bind_http_client(std::string_view alias, const http_client& clients) & {
-    state_->require_editable();
-    state_->clients_.bind_http_client(state_->worker_, alias, clients);
+    auto& state = editable_state();
+    state.clients_.bind_http_client(state.worker_, alias, clients);
     return *this;
 }
 
 ::ruvia::router& ::ruvia::router::set_document_root(document_root_publisher publisher) & {
-    state_->require_editable();
+    auto& state = editable_state();
     auto publisher_state = detail::document_root_publisher_access::state(publisher);
     if (!publisher_state) {
         throw std::invalid_argument("document root publisher must be valid");
     }
-    state_->document_root_ = std::move(publisher_state);
+    state.document_root_ = std::move(publisher_state);
     return *this;
 }
 
 ::ruvia::router& ::ruvia::router::set_document_root(std::nullptr_t) & {
-    state_->require_editable();
-    state_->document_root_.reset();
+    editable_state().document_root_.reset();
     return *this;
 }
 
 void ::ruvia::router::edit_configuration(function_ref<void(detail::app_configuration&)> edit) {
-    state_->require_editable();
-    edit(state_->configuration_);
+    edit(editable_state().configuration_);
 }
 
 void ::ruvia::router::freeze() & {

@@ -176,9 +176,22 @@ TEST(Ruvia, public_router_dispatches_parameters_bodies_streams_methods_and_middl
             co_return context.text("router error", {.status_ = error.status()});
         });
         routes.add("GET", "/api/:id", &parameter);
-        routes.add("GET", "/api/literal", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
-            co_return context.text("literal");
-        });
+        // The path borrows the same inline buffer that moving the handler changes.
+        struct literal_route final {
+            std::array<char, sizeof("/api/literal")> path_ = std::to_array("/api/literal");
+
+            literal_route() = default;
+            literal_route(literal_route&& other) noexcept :
+                path_(other.path_) {
+                other.path_.front() = 'x';
+            }
+
+            ruvia::http_response operator()(ruvia::context& context) const {
+                return context.text("literal");
+            }
+        };
+        literal_route literal;
+        routes.get(literal.path_.data(), std::move(literal));
         routes.add("GET", "/api/files/*", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
             co_return context.text(context.request().param("*").value());
         });
@@ -234,8 +247,19 @@ TEST(Ruvia, public_router_dispatches_parameters_bodies_streams_methods_and_middl
         routes.add<limited_stream_body>("POST", "/outer-body", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
             co_return context.text("left for the outer handler");
         });
+        void (*empty_group)(ruvia::route_group<>&) = nullptr;
+        EXPECT_THROW(routes.group("/empty", empty_group), std::invalid_argument);
         routes.freeze();
         EXPECT_THROW(routes.add("GET", "/late", &parameter), std::logic_error);
+        EXPECT_THROW(api_group.use<scoped_header>(), std::logic_error);
+        EXPECT_THROW(url_group.use(scoped_header{}), std::logic_error);
+        EXPECT_THROW((void)api_group.group("/late"), std::logic_error);
+        bool called = false;
+        EXPECT_THROW(routes.group("/late", [&called](auto&) {
+            called = true;
+        }),
+            std::logic_error);
+        EXPECT_FALSE(called);
 
         ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
             co_await routes.dispatch(stream);
