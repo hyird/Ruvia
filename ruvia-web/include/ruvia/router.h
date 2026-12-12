@@ -296,11 +296,13 @@ constexpr auto merged_route_models(std::index_sequence<indices...>) noexcept {
 }
 
 template <typename... template_modifiers, typename tuple_type, std::size_t... indices>
-[[nodiscard]] std::vector<controller_middleware_descriptor> build_route_descriptors(std::span<const controller_middleware_descriptor> group_descriptors, tuple_type&& args, std::index_sequence<indices...>) {
+[[nodiscard]] std::vector<controller_middleware_descriptor> build_route_descriptors(std::span<const controller_middleware_descriptor> group_descriptors, tuple_type& args, std::index_sequence<indices...>) {
     std::vector<controller_middleware_descriptor> result;
     result.reserve(group_descriptors.size() + sizeof...(template_modifiers) + sizeof...(indices));
     result.insert(result.end(), group_descriptors.begin(), group_descriptors.end());
     (result.push_back(make_route_modifier_descriptor<template_modifiers>()), ...);
+    // Forward only the modifier prefix. The handler and any configuration
+    // remain available to the caller in the same tuple of references.
     (result.push_back(make_route_modifier_descriptor_value(std::forward<std::tuple_element_t<indices, tuple_type>>(std::get<indices>(args)))), ...);
     return result;
 }
@@ -310,8 +312,22 @@ inline constexpr bool is_model_validator_modifier = requires {
     typename std::remove_cvref_t<modifier_type>::ruvia_validation_body_type;
 };
 
-template <typename config_type, typename arg_type>
-concept route_trailing_config = std::same_as<std::remove_cvref_t<arg_type>, config_type>;
+template <typename config_type, typename tuple_type>
+consteval std::size_t upgrade_modifier_count() noexcept {
+    constexpr auto count = std::tuple_size_v<tuple_type>;
+    using last_type = std::remove_cvref_t<std::tuple_element_t<count - 1, tuple_type>>;
+    return std::same_as<last_type, config_type> ? count - 2 : count - 1;
+}
+
+template <typename config_type, typename tuple_type>
+[[nodiscard]] config_type take_upgrade_config(tuple_type& args) {
+    constexpr auto index = upgrade_modifier_count<config_type, tuple_type>() + 1;
+    if constexpr (index < std::tuple_size_v<tuple_type>) {
+        return std::forward<std::tuple_element_t<index, tuple_type>>(std::get<index>(args));
+    } else {
+        return {};
+    }
+}
 
 template <typename... args_types>
 concept http_route_args = sizeof...(args_types) >= 1 && all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types) - 1>{});
@@ -349,52 +365,25 @@ struct route_arg_checker<route_model_arguments<prefix_model_types...>, route_arg
         }
     }
 
-    static constexpr bool websocket_variadic() noexcept {
+    template <typename config_type>
+    static constexpr bool upgrade() noexcept {
         if constexpr (sizeof...(args_types) < 2) {
             return false;
         } else {
             using tuple_type = std::tuple<args_types&&...>;
-            constexpr std::size_t n = sizeof...(args_types);
-            using last_type = std::tuple_element_t<n - 1, tuple_type>;
-            constexpr bool has_cfg = route_trailing_config<websocket_route_config, last_type>;
-            if constexpr (has_cfg && n < 3) {
+            constexpr auto mod_count = upgrade_modifier_count<config_type, tuple_type>();
+            if constexpr (mod_count == 0 || !all_tuple_copyable_route_modifiers<tuple_type>(std::make_index_sequence<mod_count>{})) {
                 return false;
             } else {
-                constexpr std::size_t mod_count = has_cfg ? (n - 2) : (n - 1);
-                if constexpr (!all_tuple_copyable_route_modifiers<tuple_type>(std::make_index_sequence<mod_count>{})) {
-                    return false;
-                } else {
-                    using models_type = decltype(route_model_arguments<prefix_model_types...>{} + merged_route_models<tuple_type, template_modifiers...>(std::make_index_sequence<mod_count>{}));
-                    using handler_type = std::tuple_element_t<mod_count, tuple_type>;
-                    return !route_modifier<std::remove_cvref_t<handler_type>> && []<typename... model_types>(route_model_arguments<model_types...>) {
+                using models_type = decltype(route_model_arguments<prefix_model_types...>{} + merged_route_models<tuple_type, template_modifiers...>(std::make_index_sequence<mod_count>{}));
+                using handler_type = std::tuple_element_t<mod_count, tuple_type>;
+                return !route_modifier<std::remove_cvref_t<handler_type>> && []<typename... model_types>(route_model_arguments<model_types...>) {
+                    if constexpr (std::same_as<config_type, websocket_route_config>) {
                         return router_websocket_callback<handler_type, model_types...>;
-                    }(models_type{});
-                }
-            }
-        }
-    }
-
-    static constexpr bool tunnel_variadic() noexcept {
-        if constexpr (sizeof...(args_types) < 2) {
-            return false;
-        } else {
-            using tuple_type = std::tuple<args_types&&...>;
-            constexpr std::size_t n = sizeof...(args_types);
-            using last_type = std::tuple_element_t<n - 1, tuple_type>;
-            constexpr bool has_cfg = route_trailing_config<http_tunnel_route_config, last_type>;
-            if constexpr (has_cfg && n < 3) {
-                return false;
-            } else {
-                constexpr std::size_t mod_count = has_cfg ? (n - 2) : (n - 1);
-                if constexpr (!all_tuple_copyable_route_modifiers<tuple_type>(std::make_index_sequence<mod_count>{})) {
-                    return false;
-                } else {
-                    using models_type = decltype(route_model_arguments<prefix_model_types...>{} + merged_route_models<tuple_type, template_modifiers...>(std::make_index_sequence<mod_count>{}));
-                    using handler_type = std::tuple_element_t<mod_count, tuple_type>;
-                    return !route_modifier<std::remove_cvref_t<handler_type>> && []<typename... model_types>(route_model_arguments<model_types...>) {
+                    } else {
                         return router_tunnel_callback<handler_type, model_types...>;
-                    }(models_type{});
-                }
+                    }
+                }(models_type{});
             }
         }
     }
@@ -412,12 +401,12 @@ constexpr bool check_stream_http_route_args() noexcept {
 
 template <typename prefix_models, typename args_pack, typename... template_modifiers>
 constexpr bool check_websocket_variadic_args() noexcept {
-    return route_arg_checker<prefix_models, args_pack, template_modifiers...>::websocket_variadic();
+    return route_arg_checker<prefix_models, args_pack, template_modifiers...>::template upgrade<websocket_route_config>();
 }
 
 template <typename prefix_models, typename args_pack, typename... template_modifiers>
 constexpr bool check_tunnel_variadic_args() noexcept {
-    return route_arg_checker<prefix_models, args_pack, template_modifiers...>::tunnel_variadic();
+    return route_arg_checker<prefix_models, args_pack, template_modifiers...>::template upgrade<http_tunnel_route_config>();
 }
 
 template <typename models_arg>
@@ -476,7 +465,7 @@ public:
     router& add(std::string_view method, std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
         constexpr std::size_t mod_count = sizeof...(args_types) - 1;
-        auto descriptors = detail::build_route_descriptors<modifiers...>({}, std::move(tuple), std::make_index_sequence<mod_count>{});
+        auto descriptors = detail::build_route_descriptors<modifiers...>({}, tuple, std::make_index_sequence<mod_count>{});
         auto models = detail::merged_route_models<decltype(tuple), modifiers...>(std::make_index_sequence<mod_count>{});
         auto bound = detail::bind_router_http_callback(std::forward<std::tuple_element_t<mod_count, decltype(tuple)>>(std::get<mod_count>(tuple)), models);
         if constexpr (std::same_as<decltype(bound), router_stream_handler>) {
@@ -549,7 +538,7 @@ public:
     router& stream(std::string_view method, std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
         constexpr std::size_t mod_count = sizeof...(args_types) - 1;
-        auto descriptors = detail::build_route_descriptors<modifiers...>({}, std::move(tuple), std::make_index_sequence<mod_count>{});
+        auto descriptors = detail::build_route_descriptors<modifiers...>({}, tuple, std::make_index_sequence<mod_count>{});
         auto models = detail::merged_route_models<decltype(tuple), modifiers...>(std::make_index_sequence<mod_count>{});
         return add_stream(method, path, detail::bind_router_http_callback(std::forward<std::tuple_element_t<mod_count, decltype(tuple)>>(std::get<mod_count>(tuple)), models), descriptors);
     }
@@ -632,7 +621,7 @@ public:
     [[nodiscard]] child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...> group(std::string_view prefix, args_types&&... group_modifiers) & RUVIA_LIFETIMEBOUND {
         using child_type = child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...>;
         auto tuple = std::forward_as_tuple(std::forward<args_types>(group_modifiers)...);
-        return child_type(*this, detail::join_route_group_path({}, prefix), detail::build_route_descriptors<modifiers...>({}, std::move(tuple), std::make_index_sequence<sizeof...(args_types)>{}));
+        return child_type(*this, detail::join_route_group_path({}, prefix), detail::build_route_descriptors<modifiers...>({}, tuple, std::make_index_sequence<sizeof...(args_types)>{}));
     }
     template <route_modifier... modifiers, typename... args_types>
         requires(detail::all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types)>{}))
@@ -731,57 +720,25 @@ private:
     template <typename prefix_models, route_modifier... template_modifiers, typename... args_types>
     router& dispatch_websocket_variadic(std::span<const detail::controller_middleware_descriptor> prefix_descriptors, std::string_view path, args_types&&... args) {
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
-        constexpr std::size_t n = sizeof...(args_types);
-        using last_type = std::tuple_element_t<n - 1, decltype(tuple)>;
-        if constexpr (n >= 2 && detail::route_trailing_config<websocket_route_config, last_type>) {
-            constexpr std::size_t mod_count = n - 2;
-            static_assert(detail::all_tuple_copyable_route_modifiers<decltype(tuple)>(std::make_index_sequence<mod_count>{}), "leading route arguments must be copy-constructible route modifiers");
-            auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, std::make_index_sequence<mod_count>{});
-            auto models = prefix_models{} + detail::merged_route_models<decltype(tuple), template_modifiers...>(std::make_index_sequence<mod_count>{});
-            using handler_type = std::tuple_element_t<mod_count, decltype(tuple)>;
-            static_assert([]<typename... model_types>(detail::route_model_arguments<model_types...>) {
-                return detail::router_websocket_callback<handler_type, model_types...>;
-            }(models), "WebSocket handler must take (upgraded_context&, websocket&, const Models&...) -> task<void>");
-            return add_websocket(path, detail::bind_router_websocket_callback(std::forward<handler_type>(std::get<mod_count>(tuple)), models), std::get<n - 1>(tuple), descriptors);
-        } else {
-            constexpr std::size_t mod_count = n - 1;
-            static_assert(detail::all_tuple_copyable_route_modifiers<decltype(tuple)>(std::make_index_sequence<mod_count>{}), "leading route arguments must be copy-constructible route modifiers");
-            auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, std::make_index_sequence<mod_count>{});
-            auto models = prefix_models{} + detail::merged_route_models<decltype(tuple), template_modifiers...>(std::make_index_sequence<mod_count>{});
-            using handler_type = std::tuple_element_t<mod_count, decltype(tuple)>;
-            static_assert([]<typename... model_types>(detail::route_model_arguments<model_types...>) {
-                return detail::router_websocket_callback<handler_type, model_types...>;
-            }(models), "WebSocket handler must take (upgraded_context&, websocket&, const Models&...) -> task<void>");
-            return add_websocket(path, detail::bind_router_websocket_callback(std::forward<handler_type>(std::get<mod_count>(tuple)), models), {}, descriptors);
-        }
+        constexpr auto mod_count = detail::upgrade_modifier_count<websocket_route_config, decltype(tuple)>();
+        constexpr auto indices = std::make_index_sequence<mod_count>{};
+        auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, indices);
+        const auto models = prefix_models{} + detail::merged_route_models<decltype(tuple), template_modifiers...>(indices);
+        using handler_type = std::tuple_element_t<mod_count, decltype(tuple)>;
+        auto bound = detail::bind_router_websocket_callback(std::forward<handler_type>(std::get<mod_count>(tuple)), models);
+        return add_websocket(path, std::move(bound), detail::take_upgrade_config<websocket_route_config>(tuple), descriptors);
     }
 
     template <typename prefix_models, route_modifier... template_modifiers, typename... args_types>
     router& dispatch_tunnel_variadic(std::span<const detail::controller_middleware_descriptor> prefix_descriptors, std::string_view protocol, std::string_view target, args_types&&... args) {
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
-        constexpr std::size_t n = sizeof...(args_types);
-        using last_type = std::tuple_element_t<n - 1, decltype(tuple)>;
-        if constexpr (n >= 2 && detail::route_trailing_config<http_tunnel_route_config, last_type>) {
-            constexpr std::size_t mod_count = n - 2;
-            static_assert(detail::all_tuple_copyable_route_modifiers<decltype(tuple)>(std::make_index_sequence<mod_count>{}), "leading route arguments must be copy-constructible route modifiers");
-            auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, std::make_index_sequence<mod_count>{});
-            auto models = prefix_models{} + detail::merged_route_models<decltype(tuple), template_modifiers...>(std::make_index_sequence<mod_count>{});
-            using handler_type = std::tuple_element_t<mod_count, decltype(tuple)>;
-            static_assert([]<typename... model_types>(detail::route_model_arguments<model_types...>) {
-                return detail::router_tunnel_callback<handler_type, model_types...>;
-            }(models), "tunnel handler must take (upgraded_context&, http_tunnel&, const Models&...) -> task<void>");
-            return add_tunnel(protocol, target, detail::bind_router_tunnel_callback(std::forward<handler_type>(std::get<mod_count>(tuple)), models), std::get<n - 1>(tuple), descriptors);
-        } else {
-            constexpr std::size_t mod_count = n - 1;
-            static_assert(detail::all_tuple_copyable_route_modifiers<decltype(tuple)>(std::make_index_sequence<mod_count>{}), "leading route arguments must be copy-constructible route modifiers");
-            auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, std::make_index_sequence<mod_count>{});
-            auto models = prefix_models{} + detail::merged_route_models<decltype(tuple), template_modifiers...>(std::make_index_sequence<mod_count>{});
-            using handler_type = std::tuple_element_t<mod_count, decltype(tuple)>;
-            static_assert([]<typename... model_types>(detail::route_model_arguments<model_types...>) {
-                return detail::router_tunnel_callback<handler_type, model_types...>;
-            }(models), "tunnel handler must take (upgraded_context&, http_tunnel&, const Models&...) -> task<void>");
-            return add_tunnel(protocol, target, detail::bind_router_tunnel_callback(std::forward<handler_type>(std::get<mod_count>(tuple)), models), {}, descriptors);
-        }
+        constexpr auto mod_count = detail::upgrade_modifier_count<http_tunnel_route_config, decltype(tuple)>();
+        constexpr auto indices = std::make_index_sequence<mod_count>{};
+        auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, indices);
+        const auto models = prefix_models{} + detail::merged_route_models<decltype(tuple), template_modifiers...>(indices);
+        using handler_type = std::tuple_element_t<mod_count, decltype(tuple)>;
+        auto bound = detail::bind_router_tunnel_callback(std::forward<handler_type>(std::get<mod_count>(tuple)), models);
+        return add_tunnel(protocol, target, std::move(bound), detail::take_upgrade_config<http_tunnel_route_config>(tuple), descriptors);
     }
 
     router& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
@@ -833,7 +790,7 @@ public:
     route_group& add(std::string_view method, std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
         constexpr std::size_t mod_count = sizeof...(args_types) - 1;
-        auto descriptors = detail::build_route_descriptors<modifiers...>(descriptors_, std::move(tuple), std::make_index_sequence<mod_count>{});
+        auto descriptors = detail::build_route_descriptors<modifiers...>(descriptors_, tuple, std::make_index_sequence<mod_count>{});
         auto models = prefix_models_type{} + detail::merged_route_models<decltype(tuple), modifiers...>(std::make_index_sequence<mod_count>{});
         const auto joined = detail::join_route_group_path(prefix_, path);
         auto bound = detail::bind_router_http_callback(std::forward<std::tuple_element_t<mod_count, decltype(tuple)>>(std::get<mod_count>(tuple)), models);
@@ -908,7 +865,7 @@ public:
     route_group& stream(std::string_view method, std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
         constexpr std::size_t mod_count = sizeof...(args_types) - 1;
-        auto descriptors = detail::build_route_descriptors<modifiers...>(descriptors_, std::move(tuple), std::make_index_sequence<mod_count>{});
+        auto descriptors = detail::build_route_descriptors<modifiers...>(descriptors_, tuple, std::make_index_sequence<mod_count>{});
         auto models = prefix_models_type{} + detail::merged_route_models<decltype(tuple), modifiers...>(std::make_index_sequence<mod_count>{});
         const auto joined = detail::join_route_group_path(prefix_, path);
         router_.add_stream(method, joined, detail::bind_router_http_callback(std::forward<std::tuple_element_t<mod_count, decltype(tuple)>>(std::get<mod_count>(tuple)), models), descriptors);
@@ -1003,7 +960,7 @@ public:
     [[nodiscard]] child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...> group(std::string_view prefix, args_types&&... group_modifiers) & RUVIA_LIFETIMEBOUND {
         using child_type = child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...>;
         auto tuple = std::forward_as_tuple(std::forward<args_types>(group_modifiers)...);
-        return child_type(router_, detail::join_route_group_path(prefix_, prefix), detail::build_route_descriptors<modifiers...>(descriptors_, std::move(tuple), std::make_index_sequence<sizeof...(args_types)>{}));
+        return child_type(router_, detail::join_route_group_path(prefix_, prefix), detail::build_route_descriptors<modifiers...>(descriptors_, tuple, std::make_index_sequence<sizeof...(args_types)>{}));
     }
     template <route_modifier... modifiers, typename... args_types>
         requires(detail::all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types)>{}))

@@ -103,9 +103,11 @@ ruvia::task<ruvia::http_response> parameter(ruvia::context& context) {
 }
 
 struct upgrade_marker final {
-    static inline unsigned calls_{};
+    std::string& calls_;
+    char tag_;
+
     ruvia::task<void> invoke(ruvia::context& context, ruvia::next& next) {
-        ++calls_;
+        calls_.push_back(tag_);
         context.response_policy().header("X-Upgrade-Middleware", "ran");
         co_await next();
     }
@@ -549,15 +551,23 @@ TEST(Ruvia, public_router_routes_websocket_and_connect_upgrades_over_http1_and_h
     ruvia::test::tcp_port_reservation port(io);
     const auto run = [&]() -> ruvia::task<void> {
         const auto loop = attachment.loop();
-        ruvia::router routes(loop.worker());
+        std::string calls;
         unsigned errors = 0;
-        routes.on_error([&](ruvia::context& context, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
+        ruvia::router routes(loop.worker());
+        routes.on_error([&errors](ruvia::context& context, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
             ++errors;
             co_return context.text("router error", {.status_ = error.status()});
         });
-        routes.websocket<upgrade_marker>("/ws/:room", &echo_websocket, {.subprotocols_ = {"room.messaging.v2", "room.v1"}, .require_subprotocol_ = true});
-        routes.connect<upgrade_marker>("echo.test:443", &echo_tunnel);
-        routes.connect_protocol<upgrade_marker>("connect-udp", "/.well-known/masque/udp/:host/:port/", &echo_udp);
+        upgrade_marker marker{calls, 'W'};
+        ruvia::websocket_route_config config{.subprotocols_ = {"room.messaging.v2", "room.v1"}, .require_subprotocol_ = true};
+        routes.websocket("/ws/:room", marker, &echo_websocket, std::move(config));
+        marker.tag_ = 'T';
+        routes.connect("echo.test:443", marker, &echo_tunnel);
+        routes.group("/.well-known", upgrade_marker{calls, 'G'}, [&calls](auto& group) {
+            group.group("/masque", upgrade_marker{calls, 'M'}, [&calls](auto& nested) {
+                nested.connect_protocol("connect-udp", "/udp/:host/:port/", upgrade_marker{calls, 'U'}, &echo_udp);
+            });
+        });
         routes.freeze();
 
         ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
@@ -578,7 +588,7 @@ TEST(Ruvia, public_router_routes_websocket_and_connect_upgrades_over_http1_and_h
                 ruvia::http_client client(attachment.loop(), {.base_url_ = origin, .versions_ = protocol});
                 std::exception_ptr exchange_failure;
                 try {
-                    upgrade_marker::calls_ = 0;
+                    calls.clear();
                     {
                         auto session_result = co_await client.ref().websocket("/ws/lobby").subprotocol("room.v1").subprotocol("room.messaging.v2").connect();
                         EXPECT_TRUE(session_result.has_value()) << label;
@@ -628,7 +638,7 @@ TEST(Ruvia, public_router_routes_websocket_and_connect_upgrades_over_http1_and_h
                             EXPECT_FALSE((co_await channel.read()).has_value()) << label;
                         }
                     }
-                    EXPECT_EQ(upgrade_marker::calls_, 3U) << label;
+                    EXPECT_EQ(calls, "WTGMU") << label;
                     {
                         auto refused = co_await client.ref().connect("other.test:443").open();
                         EXPECT_TRUE(refused.has_value()) << label;
@@ -1749,6 +1759,12 @@ TEST(Ruvia, router_rejects_invalid_connect_protocol_and_charges_interrupted_body
         const auto noop_tunnel = [](ruvia::upgraded_context&, ruvia::http_tunnel&) -> ruvia::task<void> {
             co_return;
         };
+        {
+            ruvia::router plain(loop.worker());
+            const ruvia::http_tunnel_route_config datagrams{.datagrams_ = true};
+            plain.connect("echo.test:443", public_router_test::scoped_header{}, noop_tunnel, datagrams);
+            EXPECT_THROW(plain.freeze(), std::invalid_argument);
+        }
         EXPECT_THROW(routes.connect_protocol("", "/tunnel", noop_tunnel), std::invalid_argument);
         EXPECT_THROW(routes.connect_protocol("websocket", "/ws", noop_tunnel), std::invalid_argument);
         EXPECT_THROW(routes.connect_protocol("WebSocket", "/ws2", noop_tunnel), std::invalid_argument);
