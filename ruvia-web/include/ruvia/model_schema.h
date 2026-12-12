@@ -1918,13 +1918,13 @@ struct json_member_key_buffer final {
 template <fixed_string wire_name>
 [[nodiscard]] consteval std::size_t json_member_key_size() {
     json_member_key_size_sink sink;
-    return append_json_member_key(sink, wire_name.view()) ? sink.size_ : 0;
+    return append_quoted_json_string<json_string_role::member_key>(sink, wire_name.view()) ? sink.size_ : 0;
 }
 
 template <fixed_string wire_name>
 [[nodiscard]] consteval std::array<char, json_member_key_size<wire_name>()> make_json_member_key() {
     json_member_key_buffer<json_member_key_size<wire_name>()> key;
-    (void)append_json_member_key(key, wire_name.view());
+    (void)append_quoted_json_string<json_string_role::member_key>(key, wire_name.view());
     return key.bytes_;
 }
 

@@ -247,6 +247,31 @@ TEST(Ruvia, json_member_key_rejection_restores_output_after_escaping_prefix) {
     EXPECT_EQ(output, R"({"saved":1)");
 }
 
+TEST(Ruvia, json_member_key_rejection_never_publishes_a_partial_key_to_an_append_only_sink) {
+    struct writer {
+        std::string text_{"prefix"};
+        void append(std::string_view text) {
+            text_.append(text);
+        }
+        void push_back(char ch) {
+            text_.push_back(ch);
+        }
+    };
+    struct resizable_writer final : writer {
+        void resize(std::size_t size) {
+            text_.resize(size);
+        }
+    };
+    const auto check = [](auto output) {
+        EXPECT_FALSE(ruvia::append_json_member_key(output, "part\n\xE2\x82"));
+        ASSERT_EQ(output.text_, "prefix");
+        ASSERT_TRUE(ruvia::append_json_member_key(output, "part\n\""));
+        EXPECT_EQ(output.text_, R"(prefix,"part\n\"":)");
+    };
+    check(writer{});
+    check(resizable_writer{});
+}
+
 TEST(Ruvia, model_json_codec_rejects_nested_wrong_null_and_duplicate_fields) {
     EXPECT_FALSE(ruvia::parse_json<codec_root_types>(R"({"child":{"name":null,"values":[]},"flag":true})").has_value());
     EXPECT_FALSE(ruvia::parse_json<codec_root_types>(R"({"child":{"name":"x","values":[1]},"flag":true})").has_value());
@@ -2177,6 +2202,13 @@ TEST(Ruvia, json_append_preserves_self_aliasing_output_across_reallocation) {
     const auto decoded_str = decoded.value().get<ruvia::string>();
     ASSERT_TRUE(decoded_str.has_value());
     EXPECT_EQ(decoded_str->view(), expected_source);
+
+    std::string key(128, 'x');
+    key[9] = '\t';
+    key.shrink_to_fit();
+    const auto prefix = key;
+    ASSERT_TRUE(ruvia::append_json_member_key(key, std::string_view(key).substr(9)));
+    EXPECT_EQ(key, prefix + R"(,"\t)" + prefix.substr(10) + R"(":)");
 
     email_rule_model model;
     model.set<"mail">(std::string(180, 'm') + "@example.com");

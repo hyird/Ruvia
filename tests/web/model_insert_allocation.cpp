@@ -2,10 +2,12 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <gtest/gtest.h>
 
+#include "ruvia/json_codec.h"
 #include "ruvia/model_value.h"
 
 namespace {
@@ -28,7 +30,7 @@ namespace {
 
 // Recreate the container for each failure: a failed insert may have grown its index.
 template <typename create_type, typename append_type, typename verify_type>
-void check_retry(create_type create, append_type append, verify_type verify) {
+void check_retry(create_type create, append_type append, verify_type verify, std::size_t added = 1) {
     for (std::size_t index = 0;; ++index) {
         auto values = create();
         const auto original_size = values.size();
@@ -45,13 +47,37 @@ void check_retry(create_type create, append_type append, verify_type verify) {
             ASSERT_TRUE(verify(values, false));
             append(values);
         }
-        ASSERT_EQ(values.size(), original_size + 1);
+        ASSERT_EQ(values.size(), original_size + added);
         EXPECT_TRUE(verify(values, true));
         if (!failed) {
             EXPECT_GT(index, 0U);
             return;
         }
     }
+}
+
+TEST(Ruvia, json_text_allocation_failure_restores_the_prefix_for_retry) {
+    const std::string text(120, '\t');
+    std::string escaped;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        escaped += "\\t";
+    }
+    const auto check = [](auto append, const std::string& expected) {
+        constexpr std::string_view prefix = "prefix";
+        const auto create = [prefix] {
+            return std::string(prefix);
+        };
+        const auto verify = [&](const std::string& output, bool inserted) {
+            return inserted ? output == expected : output == prefix;
+        };
+        check_retry(create, append, verify, expected.size() - prefix.size());
+    };
+    check([&](std::string& output) {
+        ruvia::append_json_string(output, text);
+    }, "prefix\"" + escaped + "\"");
+    check([&](std::string& output) {
+        (void)ruvia::append_json_member_key(output, text);
+    }, "prefix,\"" + escaped + "\":");
 }
 
 TEST(Ruvia, model_array_failed_append_preserves_the_source_element_for_retry) {

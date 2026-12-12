@@ -163,13 +163,17 @@ constexpr void append_json_escape(output_type& output, unsigned char byte) {
 
 namespace detail {
 
-enum class json_invalid_utf8 : bool {
-    replace,
-    reject,
+enum class json_string_role : bool {
+    value,
+    member_key,
 };
 
-template <json_invalid_utf8 invalid_utf8, typename output_type>
+// Caller provides independent input and can discard partial output on failure.
+template <json_string_role role, typename output_type>
 constexpr bool append_quoted_json_string(output_type& output, std::string_view value) {
+    if constexpr (role == json_string_role::member_key) {
+        output.push_back(',');
+    }
     output.push_back('"');
     std::size_t chunk_begin = 0;
     const auto append_unchanged = [&output, value, &chunk_begin](std::size_t i) {
@@ -178,7 +182,7 @@ constexpr bool append_quoted_json_string(output_type& output, std::string_view v
         }
     };
     const auto on_invalid_utf8 = [&] {
-        if constexpr (invalid_utf8 == json_invalid_utf8::reject) {
+        if constexpr (role == json_string_role::member_key) {
             return [](std::size_t, std::size_t) noexcept {
                 return false;
             };
@@ -201,6 +205,40 @@ constexpr bool append_quoted_json_string(output_type& output, std::string_view v
     }
     append_unchanged(value.size());
     output.push_back('"');
+    if constexpr (role == json_string_role::member_key) {
+        output.push_back(':');
+    }
+    return true;
+}
+
+template <json_string_role role, typename output_type>
+constexpr bool append_json_text(output_type& output, std::string_view value) {
+    if constexpr (std::same_as<output_type, std::string>) {
+        if (value.empty() || (!std::is_constant_evaluated() && !address_within_closed_range(value.data(), output.data(), output.size()))) {
+            const auto initial_size = output.size();
+            try {
+                if (append_quoted_json_string<role>(output, value)) {
+                    return true;
+                }
+            } catch (...) {
+                output.resize(initial_size);
+                throw;
+            }
+            output.resize(initial_size);
+            return false;
+        }
+    } else if constexpr (role == json_string_role::value) {
+        return append_quoted_json_string<role>(output, value);
+    }
+
+    // Stage aliased input and keys for sinks that cannot retract a rejected prefix.
+    std::string staged;
+    constexpr std::size_t punctuation = role == json_string_role::member_key ? 2 : 0;
+    staged.reserve(json_string_size_hint(value) + punctuation);
+    if (!append_quoted_json_string<role>(staged, value)) {
+        return false;
+    }
+    output.append(std::string_view(staged));
     return true;
 }
 
@@ -210,51 +248,12 @@ constexpr bool append_quoted_json_string(output_type& output, std::string_view v
 // each maximal ill-formed UTF-8 subpart (Unicode 3.9 D93b).
 template <typename output_type>
 inline void append_json_string(output_type& output, std::string_view value) {
-    if constexpr (std::same_as<output_type, std::string>) {
-        if (!value.empty() && detail::address_within_closed_range(value.data(), output.data(), output.size())) {
-            std::string staged;
-            staged.reserve(value.size() + 2);
-            (void)detail::append_quoted_json_string<detail::json_invalid_utf8::replace>(staged, value);
-            output.append(staged);
-            return;
-        }
-    }
-    (void)detail::append_quoted_json_string<detail::json_invalid_utf8::replace>(output, value);
+    (void)detail::append_json_text<detail::json_string_role::value>(output, value);
 }
-
-namespace detail {
-
-template <typename output_type>
-[[nodiscard]] constexpr bool append_unaliased_json_member_key(output_type& output, std::string_view name) {
-    [[maybe_unused]] const auto initial_size = [&]() constexpr {
-        if constexpr (requires { output.size(); }) {
-            return output.size();
-        } else {
-            return std::size_t{0};
-        }
-    }();
-    output.push_back(',');
-    if (!append_quoted_json_string<json_invalid_utf8::reject>(output, name)) {
-        if constexpr (requires { output.resize(initial_size); }) {
-            output.resize(initial_size);
-        }
-        return false;
-    }
-    output.push_back(':');
-    return true;
-}
-
-}  // namespace detail
 
 template <typename output_type>
 [[nodiscard]] constexpr bool append_json_member_key(output_type& output, std::string_view name) {
-    if constexpr (std::same_as<output_type, std::string>) {
-        if (!name.empty() && (std::is_constant_evaluated() || detail::address_within_closed_range(name.data(), output.data(), output.size()))) {
-            const std::string stable_name(name);
-            return detail::append_unaliased_json_member_key(output, stable_name);
-        }
-    }
-    return detail::append_unaliased_json_member_key(output, name);
+    return detail::append_json_text<detail::json_string_role::member_key>(output, name);
 }
 
 [[nodiscard]] bool read_json_hex4(std::string_view input, std::uint32_t& value) noexcept;
