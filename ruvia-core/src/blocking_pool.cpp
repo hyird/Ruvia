@@ -128,16 +128,10 @@ struct blocking_pool::impl_type final {
     }
 
     void run() noexcept {
-        struct current_pool_guard final {
-            explicit current_pool_guard(const impl_type* pool) noexcept :
-                previous_(std::exchange(g_current_blocking_pool, pool)) {}
-            current_pool_guard(const current_pool_guard&) = delete;
-            current_pool_guard& operator=(const current_pool_guard&) = delete;
-            ~current_pool_guard() {
-                g_current_blocking_pool = previous_;
-            }
-            const void* previous_;
-        } current_guard(this);
+        // Native thread-local destructors run after this entry point returns.
+        // Keep the marker set until then so a TLS destructor still sees a
+        // self-join as a pool-thread call.
+        g_current_blocking_pool = this;
         std::unique_lock lock(mutex_);
         for (;;) {
             condition_.wait(lock, [this] {

@@ -140,6 +140,20 @@ task<void> exercise_completion_during_suspend(worker_ref worker, bool& success) 
 
 using ruvia::blocking_pool;
 using ruvia::blocking_pool_options;
+// The destructor runs after blocking_pool::impl_type::run() returns, while
+// the native thread is still the pool thread for join-rejection purposes.
+struct blocking_pool_tls_join_probe final {
+    blocking_pool* pool_{nullptr};
+    std::atomic<bool>* rejected_{nullptr};
+
+    ~blocking_pool_tls_join_probe() noexcept {
+        try {
+            pool_->join();
+        } catch (const std::logic_error&) {
+            rejected_->store(true, std::memory_order_release);
+        }
+    }
+};
 
 [[nodiscard]] bool blocking_pool_defaults_are_bounded_by_cpu_policy() {
     blocking_pool pool;
@@ -1077,6 +1091,38 @@ TEST(RuviaDeathTest, blocking_pool_destroy_terminates_on_forbidden_threads) {
                 attachment.run();
             }
             std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+TEST(RuviaDeathTest, blocking_pool_join_rejects_from_thread_local_destructor) {
+    using namespace ruvia::test::blocking_pool_tests;
+    ASSERT_EXIT(
+        {
+            blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 1});
+            std::atomic<bool> rejected{false};
+            std::promise<void> initialized_promise;
+            auto initialized = initialized_promise.get_future();
+            const auto posted = pool.post([&pool, &rejected, &initialized_promise] {
+                thread_local blocking_pool_tls_join_probe probe;
+                probe.pool_ = &pool;
+                probe.rejected_ = &rejected;
+                initialized_promise.set_value();
+            });
+            if (posted != post_status::accepted) {
+                std::_Exit(EXIT_FAILURE);
+            }
+            initialized.wait();
+            pool.request_stop();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!rejected.load(std::memory_order_acquire)) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    std::_Exit(EXIT_FAILURE);
+                }
+                std::this_thread::yield();
+            }
+            pool.join();
+            std::_Exit(EXIT_SUCCESS);
         },
         ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
