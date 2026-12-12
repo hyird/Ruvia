@@ -1,13 +1,8 @@
 #include "ruvia/request_stream.h"
 
 #include <exception>
-#include <optional>
-#include <span>
 #include <stdexcept>
-#include <string>
-#include <string_view>
 #include <utility>
-#include <vector>
 
 #include "context_access.h"
 #include "route_table.h"
@@ -194,10 +189,9 @@ task<websocket_accept_result> request_stream::accept_websocket(websocket_route_c
 
 task<websocket_accept_result> request_stream::accept_websocket_impl(websocket_route_config config) {
     // Validated before any state check so an invalid configuration selects nothing.
-    const auto endpoint = detail::route_endpoint::websocket(nullptr, config);
-    std::vector<std::string>().swap(config.subprotocols_);
+    const detail::websocket_route_endpoint endpoint(nullptr, std::move(config));
     auto lease = claim_websocket_accept();
-    co_return co_await (*accept_websocket_)(*endpoint.websocket());
+    co_return co_await (*accept_websocket_)(endpoint);
 }
 
 operation_lane_lease request_stream::claim_websocket_accept() {

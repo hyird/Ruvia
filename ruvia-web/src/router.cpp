@@ -301,6 +301,11 @@ public:
             limiter_ = std::move(limiter);
             current_document_root_ = std::move(initial_document_root);
             adopted_document_root_generation_ = initial_document_root_generation;
+            // Keep the staged options for retries until the plan owns them and
+            // every fallible step has succeeded. Handler addresses stay bound.
+            for (auto& route : registrations_) {
+                route.upgrade_ = std::monostate{};
+            }
             phase_ = phase::frozen;
         } catch (...) {
             worker_states_.reset();

@@ -8,6 +8,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,6 +27,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/http_tunnel.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/streaming.h"
@@ -33,7 +35,6 @@
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_handshake.h"
 #include "static_root_index.h"
-#include "websocket_session.h"
 #include "worker_state.h"
 
 namespace ruvia::detail {
@@ -97,15 +98,17 @@ public:
     [[nodiscard]] route_stream_handler::invoke_type invoke() const noexcept {
         return invoke_;
     }
-    [[nodiscard]] std::string_view protocol() const noexcept {
+    [[nodiscard]] std::string_view protocol() const& noexcept RUVIA_LIFETIMEBOUND {
         return protocol_;
     }
+    std::string_view protocol() const&& = delete;
     [[nodiscard]] tunnel_request_kind kind() const noexcept {
         return kind_;
     }
-    [[nodiscard]] const http_tunnel_route_config& config() const noexcept {
+    [[nodiscard]] const http_tunnel_route_config& config() const& noexcept RUVIA_LIFETIMEBOUND {
         return config_;
     }
+    const http_tunnel_route_config& config() const&& = delete;
 
 private:
     friend class route_endpoint;
@@ -122,61 +125,48 @@ private:
 
 class websocket_route_endpoint final {
 public:
+    websocket_route_endpoint(route_stream_handler::invoke_type invoke, websocket_route_config&& config);
+    ~websocket_route_endpoint() = default;
+    websocket_route_endpoint(const websocket_route_endpoint&) = delete;
+    websocket_route_endpoint& operator=(const websocket_route_endpoint&) = delete;
+    websocket_route_endpoint(websocket_route_endpoint&&) noexcept = default;
+    websocket_route_endpoint& operator=(websocket_route_endpoint&&) = delete;
+
     [[nodiscard]] route_stream_handler::invoke_type invoke() const noexcept {
         return invoke_;
     }
 
-    [[nodiscard]] std::span<const std::string_view> subprotocols() const noexcept {
+    [[nodiscard]] std::span<const std::string_view> subprotocols() const& noexcept RUVIA_LIFETIMEBOUND {
         return subprotocols_;
     }
+    std::span<const std::string_view> subprotocols() const&& = delete;
 
-    [[nodiscard]] websocket_handshake_validation_options handshake_validation() const noexcept {
-        return {.supported_subprotocols_ = subprotocols_, .require_subprotocol_ = require_subprotocol_};
+    [[nodiscard]] websocket_handshake_validation_options handshake_validation() const& noexcept RUVIA_LIFETIMEBOUND {
+        return {.supported_subprotocols_ = subprotocols_, .require_subprotocol_ = config_.require_subprotocol_};
     }
+    websocket_handshake_validation_options handshake_validation() const&& = delete;
 
-    [[nodiscard]] const websocket_lifecycle_options& lifecycle() const noexcept {
-        return lifecycle_;
+    [[nodiscard]] const websocket_lifecycle_options& lifecycle() const& noexcept RUVIA_LIFETIMEBOUND {
+        return config_.lifecycle_;
     }
+    const websocket_lifecycle_options& lifecycle() const&& = delete;
 
-    [[nodiscard]] const websocket_server_deflate_options& deflate() const noexcept {
-        return deflate_;
+    [[nodiscard]] const websocket_server_deflate_options& deflate() const& noexcept RUVIA_LIFETIMEBOUND {
+        return config_.deflate_;
     }
+    const websocket_server_deflate_options& deflate() const&& = delete;
+
     [[nodiscard]] protocol_byte_limit message_limit(std::size_t server_limit) const {
-        const auto local = max_message_bytes_.maximum();
+        const auto local = config_.max_message_bytes_.maximum();
         return protocol_byte_limit::limited(local && *local < server_limit ? *local : server_limit);
     }
 
 private:
-    friend class route_endpoint;
-
-    websocket_route_endpoint(route_stream_handler::invoke_type invoke, const websocket_route_config& options, const websocket_lifecycle_options& lifecycle) :
-        invoke_(invoke),
-        require_subprotocol_(options.require_subprotocol_),
-        lifecycle_(lifecycle),
-        deflate_(options.deflate_),
-        max_message_bytes_(options.max_message_bytes_) {
-        if (!options.subprotocols_.empty()) {
-            std::size_t total_bytes = 0;
-            for (const auto& subprotocol : options.subprotocols_) {
-                total_bytes += subprotocol.size();
-            }
-            subprotocol_storage_.reserve(total_bytes);
-            subprotocols_.reserve(options.subprotocols_.size());
-            for (const auto& subprotocol : options.subprotocols_) {
-                const auto offset = subprotocol_storage_.size();
-                subprotocol_storage_.insert(subprotocol_storage_.end(), subprotocol.begin(), subprotocol.end());
-                subprotocols_.emplace_back(subprotocol_storage_.data() + offset, subprotocol.size());
-            }
-        }
-    }
-
     route_stream_handler::invoke_type invoke_;
-    std::vector<char> subprotocol_storage_;
+    websocket_route_config config_;
+    // Moving the vector preserves its string elements, including inline text.
+    // Copying the views would instead leave them pointing into the source.
     std::vector<std::string_view> subprotocols_;
-    bool require_subprotocol_;
-    websocket_lifecycle_options lifecycle_;
-    websocket_server_deflate_options deflate_;
-    protocol_byte_limit max_message_bytes_;
 };
 
 // Startup-built endpoint contract, validated once when the process route plan
@@ -197,19 +187,8 @@ public:
         return route_endpoint(response_stream_route_endpoint(invoke));
     }
 
-    [[nodiscard]] static route_endpoint websocket(route_stream_handler::invoke_type invoke, const websocket_route_config& options) {
-        const auto lifecycle = normalize_websocket_lifecycle_options(options.lifecycle_);
-        validate_websocket_zlib_options(options.deflate_.deflater_);
-        ruvia::websocket_subprotocol_set subprotocols;
-        for (const auto& subprotocol : options.subprotocols_) {
-            if (!subprotocols.append(subprotocol)) {
-                throw std::invalid_argument("websocket subprotocols must contain at most 64 unique HTTP tokens");
-            }
-        }
-        if (options.require_subprotocol_ && options.subprotocols_.empty()) {
-            throw std::invalid_argument("a websocket route requiring a subprotocol must list subprotocols");
-        }
-        return route_endpoint(websocket_route_endpoint(invoke, options, lifecycle));
+    [[nodiscard]] static route_endpoint websocket(route_stream_handler::invoke_type invoke, websocket_route_config config) {
+        return route_endpoint(websocket_route_endpoint(invoke, std::move(config)));
     }
 
     [[nodiscard]] static http_tunnel_route_config validate_tunnel_config(tunnel_request_kind kind, http_tunnel_route_config config) {

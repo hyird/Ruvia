@@ -21,6 +21,10 @@
 #include "ruvia/http_request.h"
 #include "ruvia/middleware.h"
 #include "ruvia/url_encoding.h"
+#include "ruvia/websocket.h"
+#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_handshake.h"
+#include "websocket_session.h"
 
 namespace ruvia::detail {
 namespace {
@@ -50,6 +54,29 @@ namespace {
 }
 
 }  // namespace
+
+websocket_route_endpoint::websocket_route_endpoint(route_stream_handler::invoke_type invoke, websocket_route_config&& config) :
+    invoke_(invoke),
+    config_(std::move(config)) {
+    config_.lifecycle_ = normalize_websocket_lifecycle_options(config_.lifecycle_);
+    validate_websocket_zlib_options(config_.deflate_.deflater_);
+    if (config_.subprotocols_.empty()) {
+        if (config_.require_subprotocol_) {
+            throw std::invalid_argument("a websocket route requiring a subprotocol must list subprotocols");
+        }
+        return;
+    }
+
+    websocket_subprotocol_set protocols;
+    subprotocols_.reserve((std::min)(config_.subprotocols_.size(), max_websocket_subprotocols));
+    for (const std::string_view protocol : config_.subprotocols_) {
+        if (!protocols.append(protocol)) {
+            throw std::invalid_argument("websocket subprotocols must contain at most 64 unique HTTP tokens");
+        }
+        subprotocols_.push_back(protocol);
+    }
+}
+
 }  // namespace ruvia::detail
 
 namespace ruvia {

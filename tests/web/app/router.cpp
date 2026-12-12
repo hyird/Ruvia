@@ -555,7 +555,7 @@ TEST(Ruvia, public_router_routes_websocket_and_connect_upgrades_over_http1_and_h
             ++errors;
             co_return context.text("router error", {.status_ = error.status()});
         });
-        routes.websocket<upgrade_marker>("/ws/:room", &echo_websocket);
+        routes.websocket<upgrade_marker>("/ws/:room", &echo_websocket, {.subprotocols_ = {"room.messaging.v2", "room.v1"}, .require_subprotocol_ = true});
         routes.connect<upgrade_marker>("echo.test:443", &echo_tunnel);
         routes.connect_protocol<upgrade_marker>("connect-udp", "/.well-known/masque/udp/:host/:port/", &echo_udp);
         routes.freeze();
@@ -580,10 +580,11 @@ TEST(Ruvia, public_router_routes_websocket_and_connect_upgrades_over_http1_and_h
                 try {
                     upgrade_marker::calls_ = 0;
                     {
-                        auto session_result = co_await client.ref().websocket("/ws/lobby").connect();
+                        auto session_result = co_await client.ref().websocket("/ws/lobby").subprotocol("room.v1").subprotocol("room.messaging.v2").connect();
                         EXPECT_TRUE(session_result.has_value()) << label;
                         if (session_result) {
                             auto& session = *session_result;
+                            EXPECT_EQ(session.subprotocol(), "room.messaging.v2") << label;
                             co_await session.text("hello");
                             const auto message = co_await session.read();
                             EXPECT_TRUE(message.has_value()) << label;
@@ -1424,6 +1425,8 @@ TEST(Ruvia, router_rejects_move_only_group_or_app_middleware_and_rolls_back_rout
             co_return context.text("second");
         });
 
+        routes.websocket("/retry", &echo_websocket, {.subprotocols_ = {"retry.v1"}, .require_subprotocol_ = true});
+
         // 1. First freeze fails in worker_states_; route middleware slots must stay intact.
         EXPECT_THROW(routes.freeze(), std::runtime_error);
         *fail_worker_state = false;
@@ -1455,6 +1458,13 @@ TEST(Ruvia, router_rejects_move_only_group_or_app_middleware_and_rolls_back_rout
                 if (body) {
                     EXPECT_EQ(body->text(), "ok");
                 }
+            }
+            auto session = co_await client.ref().websocket("/retry").subprotocol("retry.v1").connect();
+            EXPECT_TRUE(session.has_value());
+            if (session) {
+                EXPECT_EQ(session->subprotocol(), "retry.v1");
+                co_await session->close();
+                EXPECT_FALSE(co_await session->read());
             }
         } catch (...) {
             failure = std::current_exception();

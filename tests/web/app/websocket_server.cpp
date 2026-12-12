@@ -255,6 +255,17 @@ ruvia::task<void> serve(ruvia::request_stream& request, observation& observed) {
             request.response_policy().header(std::string("X-Scatter-").append(std::to_string(index)), "owned-handshake-field");
         }
     }
+    if (path == "/exchange") {
+        // Starting a misconfigured accept must leave this handshake available.
+        auto invalid = request.accept_websocket({.subprotocols_ = {"duplicate", "duplicate"}});
+        bool rejected = false;
+        try {
+            (void)co_await std::move(invalid);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        EXPECT_TRUE(rejected);
+    }
     ruvia::websocket_route_config config{.subprotocols_ = {"standalone.v1"}, .require_subprotocol_ = true, .deflate_ = {.context_takeover_ = true}};
     // Only the silent peers test a short deadline. A normal close may
     // still be waiting for the peer to consume fragmented messages.
