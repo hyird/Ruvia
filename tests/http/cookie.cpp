@@ -552,6 +552,22 @@ TEST(RuviaHttpPublicApi, cookie_jar_preserves_configured_values_that_share_the_n
     EXPECT_EQ(jar.format_cookie_header("/shop/checkout", false, now), "dark-theme=dark; locale=locale");
 }
 
+TEST(RuviaHttpPublicApi, cookie_pair_visitor_skips_empty_runs_and_stops_at_the_first_rejected_pair) {
+    constexpr std::string_view field = ";;;ignored;;\t sid = v=1\t;;; = ;;;sid=last";
+    std::size_t visited = 0;
+    ruvia::http_visit_cookie_pairs(field, [&](std::string_view name, std::string_view value) {
+        if (visited == 0) {
+            EXPECT_EQ(name, "sid");
+            EXPECT_EQ(value, "v=1");
+        } else {
+            EXPECT_TRUE(name.empty());
+            EXPECT_TRUE(value.empty());
+        }
+        return ++visited < 2;
+    });
+    EXPECT_EQ(visited, 2U);
+}
+
 TEST(RuviaHttpPublicApi, cookie_round_trip_preserves_quotes_delimiters_and_name_case) {
     const auto now = std::chrono::sys_days{std::chrono::year{2024} / 1 / 1};
     const ruvia::cookie_options options{.path_ = "/account"};

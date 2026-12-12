@@ -92,14 +92,12 @@ namespace {
 template <typename visitor_type>
 void visit_named_cookies(const http_request& request, std::string_view name, visitor_type&& visitor) {
     (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::cookie, [name, &visitor](std::string_view field) {
-        bool more = true;
-        http_visit_cookie_pairs(field, [&](std::string_view key, std::string_view value) {
-            if (key == name) {
-                more = visitor(value);
+        while (const auto pair = detail::next_cookie_pair(field)) {
+            if (pair->name() == name && !visitor(pair->value())) {
+                return false;
             }
-            return more;
-        });
-        return more;
+        }
+        return true;
     });
 }
 
@@ -125,19 +123,27 @@ http_unique_field_lookup detail::unique_request_cookie(const http_request& reque
 
 std::vector<http_header_view> detail::request_cookie_fields(const http_request& request) {
     std::vector<http_header_view> fields;
-    (void)http_request_access::visit_known_headers(request, http_field_kind::cookie, [&fields](std::string_view field) {
-        http_visit_cookie_pairs(field, [&](std::string_view key, std::string_view value) {
-            if (fields.empty()) {
-                // Estimate once, from received bytes outside the first pair.
-                // Don't count separators in large values or reserve for ignored-only lines.
-                const auto remaining = field.size() - cookie_request_pair_size(key, value);
-                if (remaining != 0) {
-                    fields.reserve((std::max)(std::size_t{4}, remaining / sizeof(http_header_view)));
-                }
+    (void)http_request_access::visit_known_headers(request, http_field_kind::cookie, [&request, &fields](std::string_view field) {
+        if (fields.empty()) {
+            const auto first = next_cookie_pair(field);
+            if (!first) {
+                return true;
             }
-            fields.emplace_back(key, value);
-            return true;
-        });
+            // Size short lists exactly; only the unparsed tail contributes to the growth estimate.
+            const auto second = next_cookie_pair(field);
+            if (!field.empty() || http_request_access::has_repeated_known_header(request, http_field_kind::cookie)) {
+                fields.reserve((std::max)(std::size_t{4}, field.size() / sizeof(http_header_view)));
+            } else if (second) {
+                fields.reserve(2);
+            }
+            fields.push_back(*first);
+            if (second) {
+                fields.push_back(*second);
+            }
+        }
+        while (const auto pair = next_cookie_pair(field)) {
+            fields.push_back(*pair);
+        }
         return true;
     });
     return fields;

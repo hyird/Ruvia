@@ -136,32 +136,48 @@ struct cookie_options final {
     cookie_attribute_policy partitioned_{cookie_attribute_policy::omit};
 };
 
+namespace detail {
+
+// Consume up to the next pair, skipping bare segments without rescanning them.
+[[nodiscard]] inline std::optional<http_header_view> next_cookie_pair(std::string_view& field) noexcept {
+    while (!field.empty()) {
+        const auto separator = field.find_first_of("=;");
+        if (separator == std::string_view::npos) {
+            field = {};
+            break;
+        }
+        if (field[separator] == ';') {
+            std::size_t next = separator + 1;
+            while (next < field.size() && field[next] == ';') {
+                ++next;
+            }
+            field.remove_prefix(next);
+            continue;
+        }
+        const auto name = http_trim_ows(field.substr(0, separator));
+        field.remove_prefix(separator + 1);
+        const auto end = field.find(';');
+        const auto value = http_trim_ows(field.substr(0, end));
+        field.remove_prefix(end == std::string_view::npos ? field.size() : end + 1);
+        return http_header_view{name, value};
+    }
+    return std::nullopt;
+}
+
+}  // namespace detail
+
 // Visits literal semicolon-separated Cookie name/value pairs. A quote has no
 // special meaning in a Cookie field. Segments without '=' are skipped, names
 // and values are OWS-trimmed, and returning false stops traversal. Views borrow
 // the input field.
 template <typename visitor_type>
 inline void http_visit_cookie_pairs(std::string_view value, visitor_type&& visitor) {
-    while (!value.empty()) {
-        const auto separator = value.find_first_of("=;");
-        if (separator == std::string_view::npos) {
-            return;
-        }
-        if (value[separator] == ';') {
-            value.remove_prefix(separator + 1);
-            continue;
-        }
-        const auto name = http_trim_ows(value.substr(0, separator));
-        value.remove_prefix(separator + 1);
-        const auto semicolon = value.find(';');
-        const auto cookie_value = http_trim_ows(value.substr(0, semicolon));
+    while (const auto pair = detail::next_cookie_pair(value)) {
+        const auto name = pair->name();
+        const auto cookie_value = pair->value();
         if (!visitor(name, cookie_value)) {
             return;
         }
-        if (semicolon == std::string_view::npos) {
-            return;
-        }
-        value.remove_prefix(semicolon + 1);
     }
 }
 
