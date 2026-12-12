@@ -2041,10 +2041,11 @@ TEST(Ruvia, url_visit_pairs_skips_empty_segments) {
     }
     // A key with an empty value ("k=") is still a real field and must be kept.
     std::vector<std::pair<std::string, std::string>> kept;
-    (void)ruvia::visit_url_encoded_pairs("k=&=v", [&](std::string_view n, std::string_view v) {
+    (void)ruvia::visit_url_encoded_pairs("k=&&=v&&=&&", [&](std::string_view n, std::string_view v) {
         kept.emplace_back(std::string(n), std::string(v));
     });
-    EXPECT_EQ(kept.size(), std::size_t(2));  // "k=" (name k, empty value) and "=v" (empty name, value v)
+    const std::vector<std::pair<std::string, std::string>> expected{{"k", ""}, {"", "v"}, {"", ""}};
+    EXPECT_EQ(kept, expected);
 }
 
 TEST(Ruvia, url_visit_pairs_preserves_empty_segments_including_empty_input) {

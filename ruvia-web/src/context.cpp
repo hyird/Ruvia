@@ -1064,36 +1064,18 @@ request_query_cache::request_query_cache(std::string_view raw_query) {
 
 void request_query_cache::index_values() {
     const auto fields = fields_.entries();
-    // Already sorted names need neither a permutation nor a sort.
-    constexpr std::size_t inline_capacity = 32;
-    std::array<std::size_t, inline_capacity> local;
-    std::vector<std::size_t> overflow;
-    std::span<std::size_t> order;
-    if (!std::ranges::is_sorted(fields, {}, &http_header_view::name)) {
-        if (fields.size() <= local.size()) {
-            order = std::span(local).first(fields.size());
-        } else {
-            overflow.resize(fields.size());
-            order = overflow;
-        }
-        std::iota(order.begin(), order.end(), std::size_t{0});
-        std::ranges::sort(order, [fields](std::size_t left, std::size_t right) noexcept {
-            const auto comparison = fields[left].name().compare(fields[right].name());
-            return comparison == 0 ? left < right : comparison < 0;
-        });
-    }
-    const auto field_at = [fields, order](std::size_t i) noexcept -> const http_header_view& {
-        return fields[order.empty() ? i : order[i]];
-    };
+    // Count adjacent groups while checking whether wire order is usable.
     std::size_t group_count = 1;
     for (std::size_t i = 1; i < fields.size(); ++i) {
-        if (field_at(i - 1).name() != field_at(i).name()) {
+        const auto comparison = fields[i - 1].name().compare(fields[i].name());
+        if (comparison > 0) {
+            group_count = 0;
+            break;
+        }
+        if (comparison != 0) {
             ++group_count;
         }
     }
-
-    // Reserve both arrays before publishing any group so a failed lookup
-    // can be retried without invalidating the decoded fields.
     values_.reserve(fields.size());
     if (group_count == 1) {
         for (const auto& field : fields) {
@@ -1101,11 +1083,39 @@ void request_query_cache::index_values() {
         }
         return;
     }
+    constexpr std::size_t inline_capacity = 32;
+    std::array<std::size_t, inline_capacity> local;
+    std::unique_ptr<std::size_t[]> overflow;
+    std::span<std::size_t> order;
+    if (group_count == 0) {
+        if (fields.size() <= local.size()) {
+            order = std::span(local).first(fields.size());
+        } else {
+            overflow = std::make_unique_for_overwrite<std::size_t[]>(fields.size());
+            order = {overflow.get(), fields.size()};
+        }
+        std::iota(order.begin(), order.end(), std::size_t{0});
+        std::ranges::sort(order, [fields](std::size_t left, std::size_t right) noexcept {
+            const auto comparison = fields[left].name().compare(fields[right].name());
+            return comparison == 0 ? left < right : comparison < 0;
+        });
+        group_count = 1;
+        for (std::size_t i = 1; i < order.size(); ++i) {
+            if (fields[order[i - 1]].name() != fields[order[i]].name()) {
+                ++group_count;
+            }
+        }
+    }
+
+    // Finish both allocations before publishing values so a failed lookup can retry.
     groups_.reserve(group_count);
+    std::string_view previous;
     for (std::size_t i = 0; i < fields.size(); ++i) {
-        const auto& field = field_at(i);
-        if (groups_.empty() || groups_.back().name_ != field.name()) {
-            groups_.push_back({field.name(), i});
+        const auto index = order.empty() ? i : order[i];
+        const auto& field = fields[index];
+        if (i == 0 || previous != field.name()) {
+            groups_.push_back({index, i});
+            previous = field.name();
         }
         values_.push_back(field.value());
     }
@@ -1121,8 +1131,11 @@ std::span<const std::string_view> request_query_cache::values(std::string_view n
     if (groups_.empty()) {
         return fields_[0].name() == name ? std::span<const std::string_view>(values_) : std::span<const std::string_view>{};
     }
-    const auto group = std::ranges::lower_bound(groups_, name, {}, &group_type::name_);
-    if (group == groups_.end() || group->name_ != name) {
+    const auto group_name = [this](const group_type& group) noexcept {
+        return fields_[group.first_field_].name();
+    };
+    const auto group = std::ranges::lower_bound(groups_, name, {}, group_name);
+    if (group == groups_.end() || group_name(*group) != name) {
         return {};
     }
     const auto next = group + 1;
@@ -1146,9 +1159,6 @@ namespace {
 [[nodiscard]] bool form_query_name_matches(std::string_view raw_name, std::string_view name) noexcept {
     if (raw_name.size() < name.size()) {
         return false;
-    }
-    if (!has_url_encoding(raw_name, url_decode_mode::form)) {
-        return raw_name == name;
     }
     for (const char byte : name) {
         if (raw_name.empty() || *detail::consume_url_decoded_byte(raw_name, url_decode_mode::form) != byte) {

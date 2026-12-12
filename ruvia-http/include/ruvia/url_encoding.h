@@ -37,7 +37,8 @@ enum class url_decode_mode : std::uint8_t { percent,
     constexpr std::size_t scalar_scan_limit = 64;
     constexpr std::size_t scalar_prefix_size = 32;
     const auto prefix = value.substr(0, value.size() <= scalar_scan_limit ? value.size() : scalar_prefix_size);
-    const bool encoded = (mode == url_decode_mode::form || mode == url_decode_mode::strict_form)
+    const bool form = mode == url_decode_mode::form || mode == url_decode_mode::strict_form;
+    const bool encoded = form
         ? std::ranges::any_of(prefix, [](char c) noexcept {
         return c == '%' || c == '+';
     })
@@ -51,7 +52,7 @@ enum class url_decode_mode : std::uint8_t { percent,
         return false;
     }
     value.remove_prefix(prefix.size());
-    return ((mode == url_decode_mode::form || mode == url_decode_mode::strict_form) ? value.find_first_of("%+") : value.find('%')) != std::string_view::npos;
+    return value.find('%') != std::string_view::npos || (form && value.find('+') != std::string_view::npos);
 }
 
 // Decodes the pct-encoded triplet starting at input[index] (RFC 3986 2.1):
@@ -298,24 +299,34 @@ template <typename visitor_type>
 [[nodiscard]] bool visit_url_encoded_pairs(std::string_view input, visitor_type&& visitor, url_empty_pair_policy empty_pairs = url_empty_pair_policy::skip) {
     auto& visitor_ref = visitor;
     for (;;) {
-        // Find the first separator, then scan only the remaining value.
-        const auto separator = input.find_first_of("=&");
-        const bool has_value = separator != std::string_view::npos && input[separator] == '=';
-        const auto pair_end = has_value ? input.find('&', separator + 1) : separator;
-        const auto pair = input.substr(0, pair_end);
-
-        if (!pair.empty() || empty_pairs == url_empty_pair_policy::preserve) {
-            const auto name = has_value ? pair.substr(0, separator) : pair;
-            const auto value = has_value ? pair.substr(separator + 1) : std::string_view{};
-            if (!detail::dispatch_url_encoded_pair_visitor(visitor_ref, name, value)) {
-                return false;
+        if (empty_pairs == url_empty_pair_policy::skip) {
+            while (!input.empty() && input.front() == '&') {
+                input.remove_prefix(1);
+            }
+            if (input.empty()) {
+                return true;
             }
         }
-
-        if (pair_end == std::string_view::npos) {
+        // Only the first '=' separates the name; later ones belong to the value.
+        std::size_t length = 0;
+        while (length < input.size() && input[length] != '=' && input[length] != '&') {
+            ++length;
+        }
+        const auto name = input.substr(0, length);
+        input.remove_prefix(length);
+        std::string_view value;
+        if (!input.empty() && input.front() == '=') {
+            input.remove_prefix(1);
+            value = input.substr(0, input.find('&'));
+            input.remove_prefix(value.size());
+        }
+        if (!detail::dispatch_url_encoded_pair_visitor(visitor_ref, name, value)) {
+            return false;
+        }
+        if (input.empty()) {
             return true;
         }
-        input.remove_prefix(pair_end + 1);
+        input.remove_prefix(1);
     }
 }
 

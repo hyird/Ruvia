@@ -380,7 +380,7 @@ private:
     // The first multi-value lookup populates values_ without reordering
     // fields_. Only distinct keys need an index; the next start gives the end.
     struct group_type final {
-        std::string_view name_;
+        std::size_t first_field_;
         std::size_t begin_;
     };
     std::vector<group_type> groups_;
