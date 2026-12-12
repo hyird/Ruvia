@@ -23,9 +23,6 @@
 #include "ruvia/task.h"
 
 namespace ruvia {
-
-using namespace detail;
-
 namespace {
 
 void store_next_misuse_error(context& context_value, const char* message, std::string_view code) {

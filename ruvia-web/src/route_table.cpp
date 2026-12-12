@@ -33,9 +33,6 @@
 #include "static_root_index.h"
 
 namespace ruvia {
-
-using namespace detail;
-
 namespace {
 
 [[nodiscard]] task<http_response> return_moved_response(http_response response) {
@@ -43,8 +40,8 @@ namespace {
 }
 
 [[nodiscard]] task<void> invoke_bound_stream_terminal(bool check_before_commit, bool& handler_invoked, route_stream_handler handler, context& terminal_context) {
-    if (check_before_commit && !context_access::try_before_commit_sync(terminal_context)) {
-        co_await context_access::run_before_commit(terminal_context);
+    if (check_before_commit && !detail::context_access::try_before_commit_sync(terminal_context)) {
+        co_await detail::context_access::run_before_commit(terminal_context);
     }
     handler_invoked = true;
     co_await handler(terminal_context);

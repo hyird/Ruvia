@@ -310,7 +310,7 @@ int main() {
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `root_` | `std::filesystem::path` | `{}` | 根目录 |
+| `root_` | `std::filesystem::path` | `{}` | 根目录，不能为空；与 `static_root` 一样，路径含 NUL 时同步抛 `std::invalid_argument` |
 | `static_options_` | `static_root_options`（[`"ruvia/static_root.h"`](#api-static-root-h)） | `{}` | 索引选项 |
 | `refresh_interval_` | `std::optional<timeout_duration>` | `std::chrono::seconds(1)` | 刷新间隔（`std::nullopt` 禁用周期刷新）；失败计入 `http_server_stats::document_root_refresh_failures_`，旧快照保持生效 |
 | `precompress_gzip_` | `bool` | `false` | 预生成 gzip 变体 |
@@ -3415,7 +3415,7 @@ ruvia::task<ruvia::http_response> serve_asset(ruvia::context& c) {
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `cache_control_` | `borrowed_text` | `{}` | 响应 `Cache-Control`；空不发送 |
-| `index_file_` | `borrowed_text` | `"index.html"` | 目录索引文件名 |
+| `index_file_` | `borrowed_text` | `"index.html"` | 目录索引文件名；空值禁用，拒绝 `.`、`..`、路径分隔符和 NUL |
 | `default_content_type_` | `borrowed_text` | `"application/octet-stream"` | 无法识别扩展名时的类型 |
 | `mime_types_` | `std::vector<static_mime_type>` | `{}` | 扩展名到类型的覆盖表 |
 | `file_types_` | `static_file_type_policy` | `{}` | 允许的文件类型 |

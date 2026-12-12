@@ -75,6 +75,13 @@ TEST(Ruvia, app_document_root_rejects_invalid_static_options_at_configuration) {
     }));
 }
 
+TEST(Ruvia, app_document_root_rejects_embedded_null_before_startup) {
+    using namespace std::string_literals;
+    ruvia::document_root_config config;
+    config.root_ = "public\0other"s;
+    EXPECT_THROW(ruvia::app().document_root(std::move(config)), std::invalid_argument);
+}
+
 TEST(Ruvia, app_document_root_rejects_disabled_refresh) {
     ruvia::document_root_config disabled_refresh;
     disabled_refresh.root_ = "public";

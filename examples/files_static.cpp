@@ -8,20 +8,23 @@
 // Try Range: bytes=0-4 (206), If-None-Match with the returned ETag (304), and
 // Accept-Encoding: gzip. Compression depends on type, size, and negotiation.
 // The document root refreshes; the explicitly constructed static_root is a
-// snapshot. Keep it alive until application::run() returns and all file responses retire.
+// snapshot shared by both workers.
 
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <utility>
 
 #include "ruvia/app.h"
 #include "ruvia/controller.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
+#include "ruvia/static_root.h"
+
 namespace {
 
-std::unique_ptr<ruvia::static_root> assets;
+using asset_snapshot = std::shared_ptr<const ruvia::static_root>;
 
 std::filesystem::path examples_root() {
     return std::filesystem::path(RUVIA_EXAMPLES_SOURCE_DIR);
@@ -53,13 +56,13 @@ private:
     }
 
     ruvia::task<ruvia::http_response> asset(ruvia::context& c) {
-        return c.static_file(*assets, {.relative_path_ = c.request().param("*").value_or("index.html")});
+        return c.static_file(*c.worker_state<asset_snapshot>(), {.relative_path_ = c.request().param("*").value_or("index.html")});
     }
 };
 
 int main() {
     try {
-        assets = std::make_unique<ruvia::static_root>(examples_root() / "public",
+        auto assets = std::make_shared<const ruvia::static_root>(examples_root() / "public",
             ruvia::static_root_options{
                 .cache_control_ = "public, max-age=3600",
                 .index_file_ = "index.html",
@@ -87,7 +90,15 @@ int main() {
         // The application blocking pool is enabled by default; file opens and
         // reads run on it.
 
-        ruvia::app().listen({.address_ = "0.0.0.0", .http_ = 8083}).workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).server({.compression_ = ruvia::compression_config{}}).document_root(std::move(document_root)).run();
+        ruvia::app().use_worker_state<asset_snapshot>([assets = std::move(assets)] {
+            return assets;
+        });
+        ruvia::app()
+            .listen({.address_ = "0.0.0.0", .http_ = 8083})
+            .workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .server({.compression_ = ruvia::compression_config{}})
+            .document_root(std::move(document_root))
+            .run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

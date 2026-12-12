@@ -34,9 +34,9 @@ namespace ruvia {
 // endpoint its route kind runs and hands it, with the scope's prefix and
 // middlewares, to the router's single registration path.
 
-using namespace detail;
-
 namespace {
+
+using detail::controller_middleware_descriptor;
 
 [[nodiscard]] std::size_t write_joined_controller_path(char* destination, std::string_view prefix, std::string_view path) noexcept {
     std::size_t length = 0;

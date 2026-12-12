@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,7 +22,6 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/controller.h"
 #include "ruvia/env.h"
-#include "ruvia/http_response_body.h"
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
@@ -29,7 +29,6 @@
 #include "ruvia/worker_runtime.h"
 #include "server_listener.h"
 #include "server_options.h"
-#include "static_root_index.h"
 #include "web_worker_runtime.h"
 #include "worker_capabilities.h"
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -133,17 +132,6 @@ private:
 
 struct app_runtime_graph;
 
-struct app_document_root_config final {
-    explicit app_document_root_config(static_root_config_storage configured_static_options) :
-        static_options_(std::move(configured_static_options)) {}
-
-    http_native_path_string root_;
-    static_root_config_storage static_options_;
-    std::optional<timeout_duration> refresh_interval_{std::chrono::seconds(1)};
-    static_root_precompression_options precompression_;
-    static_root_resident_options resident_;
-};
-
 struct app_state final {
     app_state();
     ~app_state();
@@ -156,7 +144,7 @@ struct app_state final {
     callback_registration<http_server_callbacks> callbacks_;
     http_server_options options_{};
     process_signal_handler_policy process_signal_handlers_{process_signal_handler_policy::external_owner};
-    std::optional<app_document_root_config> document_root_config_;
+    std::optional<document_root_config_storage> document_root_config_;
     app_configuration configuration_;
     std::optional<blocking_pool_options> blocking_pool_{std::in_place};
     std::vector<callback_registration<app_hook>> on_start_hooks_;

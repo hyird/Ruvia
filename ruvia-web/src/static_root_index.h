@@ -9,7 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
-#include <stdexcept>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -101,7 +101,7 @@ struct static_root_mime_type_storage final {
 
 // Validated, normalized, owning static-root policy.
 struct static_root_config_storage final {
-    static_root_config_storage() = default;
+    static_root_config_storage(const std::filesystem::path& root, const static_root_options& options);
     static_root_config_storage(const static_root_config_storage&) = default;
     static_root_config_storage(static_root_config_storage&&) noexcept = default;
     static_root_config_storage& operator=(const static_root_config_storage&) = delete;
@@ -111,7 +111,7 @@ struct static_root_config_storage final {
 
     std::string cache_control_;
     std::string index_file_;
-    std::string default_content_type_{"application/octet-stream"};
+    std::string default_content_type_;
     std::vector<static_root_mime_type_storage> mime_types_;
     static_file_type_policy::kind file_type_kind_{static_file_type_policy::kind::defaults};
     std::vector<std::string> file_type_extensions_;
@@ -119,10 +119,6 @@ struct static_root_config_storage final {
     static_response_validator_policy response_validators_{static_response_validator_policy::emit};
     static_dotfile_policy dotfiles_{static_dotfile_policy::deny};
 };
-
-[[nodiscard]] static_root_config_storage store_validated_static_root_config(const static_root_options& source_value);
-
-[[nodiscard]] bool is_valid_static_file_extension(std::string_view extension) noexcept;
 
 [[nodiscard]] bool file_type_allowed(std::string_view extension, const static_root_config_storage& config);
 
@@ -420,8 +416,7 @@ struct static_file_version;
 
 class static_root_access final {
 public:
-    [[nodiscard]] static std::unique_ptr<static_root> make(const std::filesystem::path& root, const static_root_config_storage& config);
-    [[nodiscard]] static std::unique_ptr<static_root> make(const std::filesystem::path& root, static_root_config_storage&& config);
+    [[nodiscard]] static static_root make(const std::filesystem::path& root, static_root_config_storage config);
     [[nodiscard]] static static_root_config_storage copy_config(const static_root& root);
     [[nodiscard]] static std::string_view index_file(const static_root& root) noexcept;
     [[nodiscard]] static bool has_directory_index(const static_root& root) noexcept;
@@ -701,92 +696,6 @@ inline constexpr std::size_t static_file_etag_size = 2U + 2U * sizeof(std::uint6
 [[nodiscard]] inline std::string make_static_file_snapshot_etag(std::uint64_t size, std::uint64_t modified_token, http_response_file_identity identity, http_content_coding coding = http_content_coding::identity) {
     const auto formatted = format_static_file_snapshot_etag(size, modified_token, identity, coding);
     return std::string(formatted.data(), formatted.size());
-}
-
-[[nodiscard]] inline bool static_file_extensions_equivalent(std::string_view left, std::string_view right) noexcept {
-    if (left.starts_with('.')) {
-        left.remove_prefix(1);
-    }
-    if (right.starts_with('.')) {
-        right.remove_prefix(1);
-    }
-    return http_ascii_equals_ignore_case(left, right);
-}
-
-[[nodiscard]] inline bool static_root_serves_dotfiles(static_dotfile_policy policy) {
-    switch (policy) {
-        case static_dotfile_policy::deny:
-            return false;
-        case static_dotfile_policy::serve:
-            return true;
-        default:
-            throw std::invalid_argument("invalid static dotfile policy");
-    }
-}
-
-inline void validate_static_root_options(const static_root_options& options) {
-    (void)static_root_serves_dotfiles(options.dotfiles_);
-    switch (options.range_requests_) {
-        case static_range_request_policy::ignore:
-        case static_range_request_policy::honor:
-            break;
-        default:
-            throw std::invalid_argument("invalid static range request policy");
-    }
-    switch (options.response_validators_) {
-        case static_response_validator_policy::omit:
-        case static_response_validator_policy::emit:
-            break;
-        default:
-            throw std::invalid_argument("invalid static response validator policy");
-    }
-    if (!ruvia::is_valid_http_header_value(options.cache_control_.view()) || (!options.default_content_type_.view().empty() && !ruvia::is_valid_http_content_type_field_value(options.default_content_type_.view()))) {
-        throw std::invalid_argument("invalid static file header value");
-    }
-    for (std::size_t i = 0; i < options.mime_types_.size(); ++i) {
-        const auto& mime = options.mime_types_[i];
-        if (!ruvia::detail::is_valid_static_file_extension(mime.extension_.view()) || mime.content_type_.view().empty() || !ruvia::is_valid_http_content_type_field_value(mime.content_type_.view())) {
-            throw std::invalid_argument("invalid static file mime type");
-        }
-        for (std::size_t previous = 0; previous < i; ++previous) {
-            if (static_file_extensions_equivalent(options.mime_types_[previous].extension_.view(), mime.extension_.view())) {
-                throw std::invalid_argument("duplicate static file mime extension");
-            }
-        }
-    }
-    switch (options.file_types_.kind_) {
-        case static_file_type_policy::kind::defaults:
-        case static_file_type_policy::kind::all:
-            if (!options.file_types_.extensions_.empty()) {
-                throw std::invalid_argument("static file type extensions require only mode");
-            }
-            break;
-        case static_file_type_policy::kind::only:
-            if (options.file_types_.extensions_.empty()) {
-                throw std::invalid_argument("static file type allow-list must not be empty");
-            }
-            for (const auto& extension : options.file_types_.extensions_) {
-                if (!is_valid_static_file_extension(extension)) {
-                    throw std::invalid_argument("invalid static file type");
-                }
-            }
-            break;
-        default:
-            throw std::invalid_argument("invalid static file type mode");
-    }
-    const auto index_file = options.index_file_.view();
-    if ((index_file.find('/') != std::string_view::npos) || (index_file.find('\\') != std::string_view::npos) || index_file == "." || index_file == "..") {
-        throw std::invalid_argument("invalid static file index name");
-    }
-    if (options.resident_max_bytes_.has_value() && *options.resident_max_bytes_ == 0) {
-        throw std::invalid_argument("static file resident max bytes must be greater than zero; use std::nullopt to disable residency");
-    }
-    if (options.resident_budget_bytes_.has_value() && *options.resident_budget_bytes_ == 0) {
-        throw std::invalid_argument("static file resident budget bytes must be greater than zero; use std::nullopt to disable residency");
-    }
-    if (options.resident_max_bytes_.has_value() && options.resident_budget_bytes_.has_value() && *options.resident_max_bytes_ > *options.resident_budget_bytes_) {
-        throw std::invalid_argument("static file resident max bytes must not exceed total resident budget");
-    }
 }
 
 [[nodiscard]] constexpr static_root_resident_options make_static_root_resident_options(const static_root_options& options) noexcept {

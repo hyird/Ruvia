@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "connection_lifecycle.h"
@@ -23,6 +24,16 @@
 namespace ruvia::detail {
 
 struct http_server_options;
+
+struct document_root_config_storage final {
+    explicit document_root_config_storage(document_root_config&& config);
+
+    static_root_config_storage static_options_;
+    std::filesystem::path root_;
+    std::optional<timeout_duration> refresh_interval_;
+    static_root_precompression_options precompression_;
+    static_root_resident_options resident_;
+};
 
 // The application's one document-root refresher. The first registered worker
 // walks the root, reads small files into the snapshot and precompresses changed files
@@ -130,12 +141,12 @@ private:
 };
 
 // Shared state backing the public ruvia::document_root_publisher handle.
-// Decoupled from application(), supporting zero-interval on-demand refresh,
+// Decoupled from application(), supporting on-demand refresh without polling,
 // synchronous/async refresh_now(), direct snapshot() consumption and
 // standalone router mounting.
 class standalone_document_root_publisher_state final {
 public:
-    explicit standalone_document_root_publisher_state(const document_root_config& config);
+    explicit standalone_document_root_publisher_state(document_root_config_storage config);
 
     standalone_document_root_publisher_state(const standalone_document_root_publisher_state&) = delete;
     standalone_document_root_publisher_state& operator=(const standalone_document_root_publisher_state&) = delete;

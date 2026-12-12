@@ -470,6 +470,11 @@ TEST(Ruvia, static_root_open_async_owns_borrowed_options_before_await) {
         ruvia::static_root_options invalid_options;
         invalid_options.cache_control_ = "public\r\nX-Injected: 1";
         EXPECT_THROW((void)ruvia::static_root::open_async(dir, std::move(invalid_options)), std::invalid_argument);
+
+        auto path_with_null = dir.native();
+        path_with_null.push_back(std::filesystem::path::value_type{});
+        path_with_null.push_back('x');
+        EXPECT_THROW((void)ruvia::static_root::open_async(path_with_null), std::invalid_argument);
     });
 }
 
@@ -1741,6 +1746,12 @@ TEST(Ruvia, static_root_rejects_invalid_static_options_at_construction) {
         mime.extension_ = ".custom";
         mime.content_type_ = "text plain";
         options.mime_types_.push_back(std::move(mime));
+        rejects(std::move(options));
+    }
+    {
+        using namespace std::string_view_literals;
+        static_root_options options;
+        options.index_file_ = "data.custom\0suffix"sv;
         rejects(std::move(options));
     }
     for (const std::string_view invalid_extension : {"", ".", "..", "nested/custom", "nested\\custom"}) {

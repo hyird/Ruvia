@@ -53,9 +53,6 @@ namespace {
 }  // namespace ruvia::detail
 
 namespace ruvia {
-
-using namespace detail;
-
 namespace {
 
 // app_configuration already normalized, null-checked and de-duplicated the prefixes.

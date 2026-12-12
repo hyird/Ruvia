@@ -33,7 +33,6 @@
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
-#include "static_root_index.h"
 #include "web_worker_runtime.h"
 #if defined(_WIN32)
 #include "windows_acceptor.h"
@@ -174,20 +173,6 @@ namespace ruvia {
 
 namespace {
 
-[[nodiscard]] detail::static_root_precompression_options make_static_root_precompression_options(const document_root_config& config) {
-    detail::ensure_positive_size(config.precompress_min_bytes_, "document root precompression minimum size must be greater than zero");
-    if (config.precompress_max_bytes_ < config.precompress_min_bytes_) {
-        throw std::invalid_argument("document root precompression maximum size must not be smaller than the minimum size");
-    }
-    return detail::static_root_precompression_options{
-        .gzip_ = config.precompress_gzip_,
-        .brotli_ = config.precompress_brotli_,
-        .zstd_ = config.precompress_zstd_,
-        .min_bytes_ = config.precompress_min_bytes_,
-        .max_bytes_ = config.precompress_max_bytes_,
-    };
-}
-
 using app_hook_vector_member = std::vector<detail::callback_registration<app_hook>> detail::app_state::*;
 
 application& append_app_hook_stopped(application& app, detail::app_state& state_value, app_hook_vector_member member, app_hook hook, const char* running_message, const char* null_message) {
@@ -229,29 +214,15 @@ application& append_app_hook_stopped(application& app, detail::app_state& state_
 }  // namespace
 
 application& application::document_root(document_root_config config) & {
-    if (config.root_.empty()) {
-        throw std::invalid_argument("document root must not be empty");
-    }
-    if (config.refresh_interval_.has_value()) {
-        detail::ensure_positive_duration(*config.refresh_interval_, "document root refresh interval must be greater than zero");
-    }
-    detail::validate_static_root_options(config.static_options_);
-    const auto precompression = make_static_root_precompression_options(config);
-
-    detail::app_document_root_config replacement(detail::store_validated_static_root_config(config.static_options_));
-    http_assign_native_path(replacement.root_, config.root_);
-    replacement.refresh_interval_ = config.refresh_interval_;
-    replacement.precompression_ = precompression;
-    replacement.resident_ = detail::make_static_root_resident_options(config.static_options_);
-
-    std::optional<detail::app_document_root_config> retired;
+    detail::document_root_config_storage replacement(std::move(config));
+    std::optional<detail::document_root_config_storage> retired;
     return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&replacement, &retired](detail::app_state& state_value) {
         retired = std::exchange(state_value.document_root_config_, std::move(replacement));
     });
 }
 
 application& application::document_root(std::nullptr_t) & {
-    std::optional<detail::app_document_root_config> retired;
+    std::optional<detail::document_root_config_storage> retired;
     return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&retired](detail::app_state& state_value) {
         retired = std::exchange(state_value.document_root_config_, std::nullopt);
     });

@@ -22,7 +22,6 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/controller.h"
 #include "ruvia/failure_report.h"
-#include "ruvia/http_response_body.h"
 #include "ruvia/http_server.h"
 #include "ruvia/worker_runtime.h"
 #include "server_listener.h"
@@ -262,13 +261,13 @@ private:
         if (state_.document_root_config_.has_value()) {
             const auto& document_root = *state_.document_root_config_;
             // Periodic refresh reads the filesystem on the blocking pool.
-            if (document_root.refresh_interval_.has_value() && document_root.refresh_interval_->value().count() > 0 && !state_.blocking_pool_.has_value()) {
+            if (document_root.refresh_interval_.has_value() && !state_.blocking_pool_.has_value()) {
                 throw std::invalid_argument("document root refresh cannot run while the blocking pool is disabled");
             }
             // Precompressed variants are negotiated by the compression policy,
             // so without it the refresher never builds them.
             const auto precompression = prepared_options.compression_.has_value() ? document_root.precompression_ : detail::static_root_precompression_options{};
-            runtime->document_root_ = std::make_unique<detail::document_root_publisher>(http_make_path_from_native_path(document_root.root_), document_root.static_options_, document_root.refresh_interval_, precompression, document_root.resident_, state_.options_.worker_count_);
+            runtime->document_root_ = std::make_unique<detail::document_root_publisher>(document_root.root_, document_root.static_options_, document_root.refresh_interval_, precompression, document_root.resident_, state_.options_.worker_count_);
             prepared_options.document_root_ = detail::http_server_options::document_root_state::refreshing(*runtime->document_root_);
         }
         if (state_.blocking_pool_.has_value()) {
