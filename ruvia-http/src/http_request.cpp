@@ -15,6 +15,7 @@
 #include "http_field_text.h"
 #include "http_field_validation.h"
 #include "http_message_access.h"
+#include "request_cookie.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"
 #include "ruvia/url_encoding.h"
@@ -86,20 +87,60 @@ std::optional<std::string_view> http_request::last_raw_query_value(std::string_v
     return result;
 }
 
-std::optional<std::string_view> http_request::cookie(std::string_view name) const& noexcept {
-    // The first matching pair across field lines, in wire order, wins.
-    std::optional<std::string_view> result;
-    (void)detail::http_request_access::visit_known_headers(*this, detail::http_field_kind::cookie, [name, &result](std::string_view field_value) noexcept {
-        http_visit_cookie_pairs(field_value, [name, &result](std::string_view key, std::string_view value) noexcept {
+namespace {
+
+template <typename visitor_type>
+void visit_named_cookies(const http_request& request, std::string_view name, visitor_type&& visitor) {
+    (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::cookie, [name, &visitor](std::string_view field) {
+        bool more = true;
+        http_visit_cookie_pairs(field, [&](std::string_view key, std::string_view value) {
             if (key == name) {
-                result = value;
-                return false;
+                more = visitor(value);
             }
-            return true;
+            return more;
         });
-        return !result.has_value();
+        return more;
+    });
+}
+
+}  // namespace
+
+std::optional<std::string_view> http_request::cookie(std::string_view name) const& noexcept {
+    std::optional<std::string_view> result;
+    visit_named_cookies(*this, name, [&result](std::string_view value) noexcept {
+        result = value;
+        return false;
     });
     return result;
+}
+
+http_unique_field_lookup detail::unique_request_cookie(const http_request& request, std::string_view name) noexcept {
+    http_unique_field_lookup result;
+    visit_named_cookies(request, name, [&result](std::string_view value) noexcept {
+        result.add_occurrence(value);
+        return result.status_ != unique_lookup_status::repeated;
+    });
+    return result;
+}
+
+std::vector<http_header_view> detail::request_cookie_fields(const http_request& request) {
+    std::vector<http_header_view> fields;
+    (void)http_request_access::visit_known_headers(request, http_field_kind::cookie, [&fields](std::string_view field) {
+        http_visit_cookie_pairs(field, [&](std::string_view key, std::string_view value) {
+            if (fields.empty()) {
+                // Estimate once, from received bytes outside the first pair.
+                // Don't count separators in large values or reserve for ignored-only lines.
+                const auto remaining = field.size() - cookie_request_pair_size(key, value);
+                if (remaining != 0) {
+                    fields.reserve((std::max)(std::size_t{4}, remaining / sizeof(http_header_view)));
+                }
+            }
+            fields.emplace_back(key, value);
+            return true;
+        });
+        return true;
+    });
+    return fields;
 }
 
 namespace {

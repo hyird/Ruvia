@@ -30,6 +30,7 @@
 #include "context_access.h"
 #include "http_request_admission.h"
 #include "inline_storage.h"
+#include "request_cookie.h"
 #include "response_coding_policy.h"
 #include "route_table.h"
 #include "ruvia/blocking_pool.h"
@@ -2132,23 +2133,7 @@ http_unique_field_lookup context_request::unique_cookie(std::string_view name) c
     if (const auto& cache = context_->request_storage().cookies_) {
         return cache->unique(name);
     }
-    // Scan every Cookie field in place; materializing cookie_fields() would allocate.
-    http_unique_field_lookup result;
-    for (const auto& header_field : context_->request_.headers()) {
-        if (header_field.name().size() != 6U || !http_ascii_equals_ignore_case(header_field.name(), "Cookie")) {
-            continue;
-        }
-        http_visit_cookie_pairs(header_field.value(), [name, &result](std::string_view key, std::string_view value) noexcept {
-            if (key == name) {
-                result.add_occurrence(value);
-            }
-            return result.status_ != unique_lookup_status::repeated;
-        });
-        if (result.status_ == unique_lookup_status::repeated) {
-            break;
-        }
-    }
-    return result;
+    return detail::unique_request_cookie(context_->request_, name);
 }
 
 http_unique_field_lookup context_request::unique_header(std::string_view name) const {
@@ -2160,26 +2145,7 @@ const request_name_value_list& context_request::cookie_fields() const {
     if (cache) {
         return *cache;
     }
-    // Pool-backed growth returns replaced descriptor blocks immediately.
-    // Keep the candidate private until every Cookie field has been visited.
-    std::optional<request_name_value_list> cookies;
-    for (const auto& header_field : context_->request_.headers()) {
-        if (header_field.name().size() != 6U || !http_ascii_equals_ignore_case(header_field.name(), "Cookie")) {
-            continue;
-        }
-        if (!cookies) {
-            cookies.emplace(detail::request_name_value_list_access::make());
-        }
-        http_visit_cookie_pairs(header_field.value(), [&cookies](std::string_view key, std::string_view value) {
-            detail::request_name_value_list_access::push_back(*cookies, http_header_view{key, value});
-            return true;
-        });
-    }
-    if (!cookies) {
-        return empty_request_fields();
-    }
-    cache.emplace(std::move(*cookies));
-    return *cache;
+    return cache.emplace(detail::request_name_value_list_access::make(detail::request_cookie_fields(context_->request_)));
 }
 
 const request_name_value_list& context_request::param_fields() const {

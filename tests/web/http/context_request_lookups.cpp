@@ -131,6 +131,11 @@ TEST(Ruvia, context_request_cookie_fields_preserve_literal_syntax_and_case_sensi
     const auto response = ruvia::test::with_context(request, [](ruvia::context& context) -> ruvia::task<void> {
         EXPECT_EQ(context.request().cookie("x").value_or("missing"), "first");
         EXPECT_EQ(context.request().cookie("X").value_or("missing"), "upper");
+        const auto duplicate = context.request().unique_cookie("x");
+        EXPECT_EQ(duplicate.status_, ruvia::unique_lookup_status::repeated);
+        EXPECT_TRUE(duplicate.value_.empty());
+        EXPECT_EQ(context.request().unique_cookie("X").value_, "upper");
+        EXPECT_EQ(context.request().unique_cookie("empty").status_, ruvia::unique_lookup_status::found);
         const auto& fields = context.request().cookie_fields();
         const http_header_view expected[] = {{"x", "first"}, {"", "unnamed"}, {"q", "\"a"}, {"X", "upper"}, {"x", "last"}, {"empty", ""}, {"token", "a=b=c"}};
         EXPECT_EQ(fields.size(), std::size(expected));
@@ -141,6 +146,7 @@ TEST(Ruvia, context_request_cookie_fields_preserve_literal_syntax_and_case_sensi
             }
         }
         EXPECT_EQ(fields.count("x"), std::size_t{2});
+        EXPECT_EQ(context.request().unique_cookie("x").status_, ruvia::unique_lookup_status::repeated);
         EXPECT_EQ(fields.get("x").value_or("missing"), "first");
         EXPECT_EQ(fields.get("X").value_or("missing"), "upper");
         EXPECT_EQ(fields.get("").value_or("missing"), "unnamed");

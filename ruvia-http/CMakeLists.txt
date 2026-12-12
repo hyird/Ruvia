@@ -77,6 +77,7 @@ endif()
 add_library(ruvia-http STATIC ${ruvia_http_sources})
 
 ruvia_configure_library(ruvia-http http)
+target_include_directories(ruvia-http PRIVATE "${PROJECT_SOURCE_DIR}/internal")
 
 target_link_libraries(ruvia-http
     PUBLIC

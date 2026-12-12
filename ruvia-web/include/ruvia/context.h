@@ -398,9 +398,9 @@ public:
 private:
     friend struct detail::request_name_value_list_access;
 
-    explicit request_name_value_list(bool case_insensitive = false) noexcept :
-        items_(owned_),
-        case_insensitive_(case_insensitive) {}
+    explicit request_name_value_list(std::vector<http_header_view> fields) noexcept :
+        owned_(std::move(fields)),
+        items_(owned_) {}
     explicit request_name_value_list(std::span<const http_header_view> headers) noexcept :
         items_(headers),
         case_insensitive_(true) {}
@@ -426,8 +426,8 @@ private:
 
 namespace detail {
 struct request_name_value_list_access final {
-    [[nodiscard]] static request_name_value_list make() noexcept {
-        return request_name_value_list();
+    [[nodiscard]] static request_name_value_list make(std::vector<http_header_view> fields = {}) noexcept {
+        return request_name_value_list(std::move(fields));
     }
     [[nodiscard]] static request_name_value_list borrow_headers(std::span<const http_header_view> headers) noexcept {
         return request_name_value_list(headers);
