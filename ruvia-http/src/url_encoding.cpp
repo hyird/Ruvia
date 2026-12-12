@@ -36,22 +36,23 @@ struct uri_reference_layout final {
 
 [[nodiscard]] uri_reference_layout find_uri_reference_layout(std::string_view reference) noexcept {
     uri_reference_layout layout;
-    const auto first_delimiter = reference.find_first_of("/?#");
-    const auto colon = reference.find(':');
-    std::size_t authority_begin = npos;
-    if (colon < first_delimiter && detail::is_valid_uri_scheme(reference.substr(0, colon))) {
-        if (reference.substr(colon + 1).starts_with("//")) {
-            authority_begin = colon + 3;
+    std::size_t authority_begin = 0;
+    if (!reference.starts_with("//")) {
+        const auto delimiter = reference.find_first_of(":/?#");
+        if (delimiter == npos || reference[delimiter] != ':') {
+            return layout;
         }
-    } else {
-        layout.colon_free_end_ = first_delimiter == npos ? reference.size() : first_delimiter;
-        if (reference.starts_with("//")) {
-            authority_begin = 2;
+        if (!detail::is_valid_uri_scheme(reference.substr(0, delimiter))) {
+            const auto end = reference.find_first_of("/?#", delimiter + 1);
+            layout.colon_free_end_ = end == npos ? reference.size() : end;
+            return layout;
         }
+        if (!reference.substr(delimiter + 1).starts_with("//")) {
+            return layout;
+        }
+        authority_begin = delimiter + 1;
     }
-    if (authority_begin == npos) {
-        return layout;
-    }
+    authority_begin += 2;
 
     const auto authority_end_index = reference.find_first_of("/?#", authority_begin);
     const auto authority_end = authority_end_index == npos ? reference.size() : authority_end_index;
@@ -65,15 +66,18 @@ struct uri_reference_layout final {
     if (host_begin >= authority_end || reference[host_begin] != '[') {
         return layout;
     }
-    const auto close = reference.find(']', host_begin + 1);
-    if (close < authority_end) {
+    const auto close = authority.find(']', host_begin - authority_begin + 1);
+    if (close != npos) {
         layout.ip_literal_open_ = host_begin;
-        layout.ip_literal_close_ = close;
+        layout.ip_literal_close_ = authority_begin + close;
     }
     return layout;
 }
 
 [[nodiscard]] bool uri_reference_keeps_literal(unsigned char byte, std::size_t index, const uri_reference_layout& layout, bool& fragment_seen) noexcept {
+    if ((detail::uri_component_mask_table[byte] & detail::uri_mask_reg_name) != 0) {
+        return true;
+    }
     switch (byte) {
         case '[':
         case ']':
@@ -91,65 +95,58 @@ struct uri_reference_layout final {
         case '?':
             return true;
         default:
-            return detail::is_uri_pchar(byte);
+            return false;
     }
 }
 
 template <typename literal_width_type>
 [[nodiscard]] std::string_view percent_encode_text(std::string_view input, std::string& storage, literal_width_type literal_width) {
-    const bool initially_empty = storage.empty();
-    std::string staged;
-    std::string* encoded = nullptr;
-    try {
-        for (std::size_t cursor = 0; cursor < input.size();) {
-            const auto start = cursor;
-            while (cursor < input.size()) {
-                const auto width = literal_width(cursor);
-                if (width == 0) {
-                    break;
-                }
-                cursor += width;
+    const auto next_escape = [&](std::size_t cursor) noexcept {
+        while (cursor < input.size()) {
+            const auto width = literal_width(cursor);
+            if (width == 0) {
+                break;
             }
-            const auto literal_bytes = cursor - start;
-            const bool escaped = cursor != input.size();
-            if (encoded == nullptr) {
-                if (!escaped) {
-                    return input;
-                }
-                // Preserve nonempty storage through every throwing path.
-                // Aliased input always needs independent storage.
-                const bool can_reuse = (initially_empty || input.size() <= storage.capacity() / 3) && !detail::http_text_aliases_string(input, storage);
-                encoded = can_reuse ? &storage : &staged;
-                if (input.size() > encoded->max_size() - 2) {
-                    throw std::length_error("percent-encoded text exceeds string capacity");
-                }
-                detail::reserve_geometric(*encoded, input.size() + 2);
-                encoded->clear();
-            } else {
-                const std::size_t escape_bytes = escaped ? 3U : 0U;
-                const auto remaining = encoded->max_size() - encoded->size();
-                if (literal_bytes > remaining || escape_bytes > remaining - literal_bytes) {
-                    throw std::length_error("percent-encoded text exceeds string capacity");
-                }
-                detail::reserve_geometric(*encoded, encoded->size() + literal_bytes + escape_bytes);
-            }
-            if (literal_bytes != 0) {
-                encoded->append(input.substr(start, literal_bytes));
-            }
-            if (escaped) {
-                append_percent_byte(*encoded, static_cast<unsigned char>(input[cursor++]));
-            }
+            cursor += width;
         }
-    } catch (...) {
-        if (initially_empty && encoded == &storage) {
-            storage.clear();
-        }
-        throw;
-    }
-    if (encoded == nullptr) {
+        return cursor;
+    };
+    auto cursor = next_escape(0);
+    if (cursor == input.size()) {
         return input;
     }
-    if (encoded == &staged) {
+    if (input.size() > storage.max_size() - 2) {
+        throw std::length_error("percent-encoded text exceeds string capacity");
+    }
+
+    // Only the suffix can expand. Never overwrite a nonempty destination
+    // unless even the worst case fits, or a source that aliases it.
+    const auto capacity = storage.capacity();
+    const bool fits = input.size() <= capacity && input.size() - cursor <= (capacity - input.size()) / 2;
+    const bool reuse = (fits || storage.empty()) && !detail::http_text_aliases_string(input, storage);
+    std::string staged;
+    auto& output = reuse ? storage : staged;
+    detail::reserve_geometric(output, input.size() + 2);
+    output.clear();
+    try {
+        std::size_t start = 0;
+        for (;;) {
+            if (cursor != start) {
+                output.append(input.substr(start, cursor - start));
+            }
+            if (cursor == input.size()) {
+                break;
+            }
+            append_percent_byte(output, static_cast<unsigned char>(input[cursor]));
+            start = cursor + 1;
+            cursor = next_escape(start);
+        }
+    } catch (...) {
+        // Only initially empty storage or the unpublished candidate can grow.
+        output.clear();
+        throw;
+    }
+    if (!reuse) {
         storage = std::move(staged);
     }
     return storage;
@@ -173,7 +170,7 @@ std::string_view percent_encode_uri_reference(borrowed_text text, std::string& s
 std::string_view percent_encode_url_component(borrowed_text text, std::string& storage) {
     const auto input = text.view();
     return percent_encode_text(input, storage, [input](std::size_t i) noexcept -> std::size_t {
-        return is_uri_unreserved_byte(static_cast<unsigned char>(input[i])) ? 1 : 0;
+        return (detail::uri_component_mask_table[static_cast<unsigned char>(input[i])] & detail::uri_mask_unreserved) != 0 ? 1 : 0;
     });
 }
 

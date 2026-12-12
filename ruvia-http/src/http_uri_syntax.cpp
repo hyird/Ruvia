@@ -15,36 +15,43 @@ namespace ruvia::detail {
 
 namespace {
 
-[[nodiscard]] constexpr bool is_uri_sub_delimiter(unsigned char byte) noexcept {
-    switch (byte) {
-        case '!':
-        case '$':
-        case '&':
-        case '\'':
-        case '(':
-        case ')':
-        case '*':
-        case '+':
-        case ',':
-        case ';':
-        case '=':
-            return true;
-        default:
-            return false;
-    }
-}
+inline constexpr std::uint8_t uri_mask_strict_path = 1U << 2;
+inline constexpr std::uint8_t uri_mask_strict_query_or_fragment = 1U << 3;
+inline constexpr std::uint8_t uri_mask_proxy_path = 1U << 4;
+inline constexpr std::uint8_t uri_mask_proxy_query_or_fragment = 1U << 5;
 
-inline constexpr std::array<bool, 256> reg_name_char_table = [] {
-    std::array<bool, 256> table_value{};
-    for (std::size_t value = 0; value < table_value.size(); ++value) {
+}  // namespace
+
+constexpr std::array<std::uint8_t, 256> uri_component_mask_table = [] {
+    constexpr std::string_view sub_delimiters = "!$&'()*+,;=";
+    std::array<std::uint8_t, 256> table{};
+    for (std::size_t value = 0; value < table.size(); ++value) {
         const auto byte = static_cast<unsigned char>(value);
-        table_value[value] = is_uri_unreserved_byte(byte) || is_uri_sub_delimiter(byte);
+        auto& bits = table[value];
+        if (is_uri_unreserved_byte(byte)) {
+            bits |= uri_mask_unreserved | uri_mask_reg_name;
+        } else if (sub_delimiters.find(static_cast<char>(byte)) != std::string_view::npos) {
+            bits |= uri_mask_reg_name;
+        }
+        if ((bits & uri_mask_reg_name) != 0 || byte == ':' || byte == '@' || byte == '/') {
+            bits |= uri_mask_strict_path | uri_mask_strict_query_or_fragment;
+        } else if (byte == '?') {
+            bits |= uri_mask_strict_query_or_fragment;
+        }
+        if (byte > 0x20 && byte < 0x7f && byte != '%' && byte != '#' && byte != '\\') {
+            bits |= uri_mask_proxy_query_or_fragment;
+            if (byte != '?') {
+                bits |= uri_mask_proxy_path;
+            }
+        }
     }
-    return table_value;
+    return table;
 }();
 
+namespace {
+
 [[nodiscard]] constexpr bool is_uri_userinfo_literal(unsigned char byte) noexcept {
-    return reg_name_char_table[byte] || byte == ':';
+    return (uri_component_mask_table[byte] & uri_mask_reg_name) != 0 || byte == ':';
 }
 
 [[nodiscard]] bool parse_ipv6_hex_group(std::string_view literal, std::size_t& offset, std::uint16_t& group) noexcept {
@@ -82,9 +89,7 @@ template <typename is_allowed_type>
 }  // namespace
 
 [[nodiscard]] bool is_valid_uri_userinfo(std::string_view value) noexcept {
-    return is_valid_percent_encoded(value, [](unsigned char byte) noexcept {
-        return is_uri_userinfo_literal(byte);
-    });
+    return is_valid_percent_encoded(value, is_uri_userinfo_literal);
 }
 
 bool is_valid_uri_port(std::string_view value) noexcept {
@@ -133,44 +138,6 @@ bool split_uri_host_port(borrowed_text value_text, std::string_view& host, std::
 }  // namespace ruvia
 
 namespace ruvia::detail {
-
-namespace {
-
-inline constexpr std::uint8_t uri_mask_strict_pchar = 1U << 0;
-inline constexpr std::uint8_t uri_mask_strict_path = 1U << 1;
-inline constexpr std::uint8_t uri_mask_strict_query_or_fragment = 1U << 2;
-inline constexpr std::uint8_t uri_mask_proxy_path = 1U << 3;
-inline constexpr std::uint8_t uri_mask_proxy_query_or_fragment = 1U << 4;
-
-inline constexpr std::array<std::uint8_t, 256> uri_component_mask_table = [] {
-    std::array<std::uint8_t, 256> table_value{};
-    for (std::size_t value = 0; value < table_value.size(); ++value) {
-        const auto byte = static_cast<unsigned char>(value);
-        std::uint8_t bits = 0;
-        const bool pchar = reg_name_char_table[value] || byte == ':' || byte == '@';
-        if (pchar) {
-            bits |= uri_mask_strict_pchar | uri_mask_strict_path | uri_mask_strict_query_or_fragment;
-        } else if (byte == '/') {
-            bits |= uri_mask_strict_path | uri_mask_strict_query_or_fragment;
-        } else if (byte == '?') {
-            bits |= uri_mask_strict_query_or_fragment;
-        }
-        if (byte > 0x20 && byte < 0x7f && byte != '%' && byte != '#' && byte != '\\') {
-            bits |= uri_mask_proxy_query_or_fragment;
-            if (byte != '?') {
-                bits |= uri_mask_proxy_path;
-            }
-        }
-        table_value[value] = bits;
-    }
-    return table_value;
-}();
-
-}  // namespace
-
-[[nodiscard]] bool is_uri_pchar(unsigned char byte) noexcept {
-    return (uri_component_mask_table[byte] & uri_mask_strict_pchar) != 0;
-}
 
 [[nodiscard]] bool is_valid_uri_component(std::string_view value, uri_component_kind kind, uri_encoded_nul encoded_nul, http_request_target_policy target_policy) noexcept {
     const bool is_path = kind == uri_component_kind::path;
@@ -352,7 +319,7 @@ std::optional<std::array<std::uint16_t, 8>> parse_ipv6_address(std::string_view 
 
 [[nodiscard]] bool is_valid_reg_name(std::string_view value) noexcept {
     return !value.empty() && is_valid_percent_encoded(value, [](unsigned char byte) noexcept {
-        return reg_name_char_table[byte];
+        return (uri_component_mask_table[byte] & uri_mask_reg_name) != 0;
     });
 }
 

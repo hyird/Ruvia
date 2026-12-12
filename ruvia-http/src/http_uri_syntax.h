@@ -32,10 +32,14 @@ namespace ruvia::detail {
     return is_uri_lower_alpha(byte) || (byte >= 'A' && byte <= 'Z');
 }
 
-// Literal pchar bytes. The caller validates percent-encoded triplets separately.
+// RFC 3986 literal bytes shared by validation and percent encoding.
+// Percent triplets and position-dependent delimiters are handled separately.
+inline constexpr std::uint8_t uri_mask_unreserved = 1U << 0;
+inline constexpr std::uint8_t uri_mask_reg_name = 1U << 1;
+extern const std::array<std::uint8_t, 256> uri_component_mask_table;
+
 [[nodiscard]] bool is_valid_uri_userinfo(std::string_view value) noexcept;
 [[nodiscard]] bool is_valid_uri_port(std::string_view value) noexcept;
-[[nodiscard]] bool is_uri_pchar(unsigned char byte) noexcept;
 
 [[nodiscard]] constexpr bool is_valid_http_request_target_policy(http_request_target_policy policy) noexcept {
     switch (policy) {
@@ -63,12 +67,6 @@ enum class uri_encoded_nul : std::uint8_t { allow,
 [[nodiscard]] std::optional<std::array<std::uint16_t, 8>> parse_ipv6_address(std::string_view literal) noexcept;
 [[nodiscard]] bool is_valid_ipv_future(std::string_view literal) noexcept;
 [[nodiscard]] bool is_valid_reg_name(std::string_view value) noexcept;
-
-// Validates the byte repertoire shared by the four HTTP request-target forms.
-// Component-specific rules (for example, '[' and ']' being legal only in an
-// IP-literal authority) are applied by parse_request_target /
-// is_valid_http_origin_form_target.
-[[nodiscard]] bool is_valid_request_target_bytes(std::string_view target) noexcept;
 
 // RFC 3986 scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 [[nodiscard]] bool is_valid_uri_scheme(std::string_view value) noexcept;

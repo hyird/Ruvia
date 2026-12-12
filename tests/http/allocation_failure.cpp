@@ -923,6 +923,32 @@ TEST(Ruvia, sse_append_with_aliased_fields_uses_available_capacity) {
     EXPECT_EQ(output, expected);
 }
 
+TEST(Ruvia, url_encoding_reuses_storage_when_only_the_suffix_can_expand) {
+    std::string storage("previous");
+    storage.reserve(512);
+    std::string input(storage.capacity() - 6, 'x');
+    std::string expected(input);
+    input.append(" +");
+    expected.append("%20%2B");
+    {
+        const allocation_scope scope(0);
+        (void)ruvia::percent_encode_url_component(input, storage);
+    }
+    EXPECT_EQ(storage, expected);
+}
+
+TEST(Ruvia, uri_reference_encoding_preserves_aliased_input_on_allocation_failure) {
+    std::string storage(256, ' ');
+    storage.resize(storage.capacity(), ' ');
+    const auto original = storage;
+    const auto encode = [&] {
+        const allocation_scope scope(0);
+        (void)ruvia::percent_encode_uri_reference(storage, storage);
+    };
+    EXPECT_THROW(encode(), std::bad_alloc);
+    EXPECT_EQ(storage, original);
+}
+
 TEST(Ruvia, url_decode_form_compacts_borrowed_storage_without_allocating) {
     for (const std::string_view discarded_prefix : {std::string_view{}, std::string_view("discard/")}) {
         std::string storage(discarded_prefix);

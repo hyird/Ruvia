@@ -4,7 +4,6 @@
 #include "http_uri_syntax.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_request.h"
-#include "ruvia/url_encoding.h"
 
 namespace ruvia::detail {
 namespace {
@@ -22,31 +21,6 @@ namespace {
 bool split_origin_form_target(borrowed_text target_text, std::string_view& path, std::string_view& query, http_request_target_policy policy) noexcept {
     const auto target = target_text.view();
     return target.starts_with('/') && split_request_path(target, path, query, policy);
-}
-
-bool is_valid_request_target_bytes(std::string_view target) noexcept {
-    if (target.empty()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < target.size(); ++i) {
-        const auto byte = static_cast<unsigned char>(target[i]);
-        if (byte == '%') {
-            if (!decode_percent_byte(target, i)) {
-                return false;
-            }
-            i += 2;
-            continue;
-        }
-        // RFC 3986 URI-reference is ASCII and consists only of unreserved or
-        // reserved characters. A fragment delimiter is never part of an HTTP
-        // request target. Brackets are admitted here because this low-level
-        // union also covers an IP-literal authority; component validation below
-        // rejects them from path and query.
-        if (!is_uri_pchar(byte) && byte != '/' && byte != '?' && byte != '[' && byte != ']') {
-            return false;
-        }
-    }
-    return true;
 }
 
 bool is_valid_origin_or_asterisk_form_target(http_known_method method, std::string_view target, http_request_target_policy policy) noexcept {
