@@ -837,8 +837,8 @@ template <typename t_type>
 inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || std::same_as<t_type, string> || std::same_as<t_type, bytes> ||
     std::same_as<t_type, uuid> || std::same_as<t_type, decimal> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
 
-// Assigning containers of scalar/text/dynamic-JSON values never needs to inspect
-// elements for self-containment.
+// Moving a leaf cannot move a containing model. Its address can still be
+// the source of an insertion back into its own container.
 template <typename t_type>
 inline constexpr bool model_move_leaf = nothrow_model_move_leaf<t_type>;
 
@@ -874,7 +874,7 @@ struct model_move_guard final {
 
     template <typename t_type>
     [[nodiscard]] static bool owns(const std::vector<t_type>& items, const void* address) noexcept {
-        if constexpr (!model_move_leaf<t_type>) {
+        if constexpr (!nothrow_model_move_leaf<t_type>) {
             if (address_within_range(address, items.data(), items.size() * sizeof(t_type))) {
                 return true;
             }
@@ -907,16 +907,30 @@ struct model_move_guard final {
     }
 };
 
-template <typename value_type, typename... args_type>
-[[nodiscard]] value_type make_model_element(const void* container, args_type&&... args) {
-    if constexpr (sizeof...(args_type) == 1 && ((!std::is_lvalue_reference_v<args_type> && !std::is_const_v<args_type> && !model_move_leaf<args_type> && adopts_model_argument<value_type, args_type>) && ...)) {
-        // The container may be an inline field of the source itself, or live
-        // in a separately allocated descendant. Check before staging the move.
-        if (((address_within_range(container, std::addressof(args), sizeof(args_type)) || model_move_guard::owns(args, container)) || ...)) {
-            throw_model_move_source_owns_destination();
+template <typename value_type, typename container_type, typename... args_type>
+[[nodiscard]] value_type make_model_element(container_type& container, args_type&&... args) {
+    if constexpr (sizeof...(args_type) == 1 && ((!std::is_lvalue_reference_v<args_type> && !std::is_const_v<args_type> && adopts_model_argument<value_type, args_type>) && ...)) {
+        if constexpr ((!model_move_leaf<args_type> && ...)) {
+            const auto* destination = std::addressof(container);
+            if (((address_within_range(destination, std::addressof(args), sizeof(args_type)) || model_move_guard::owns(args, destination)) || ...)) {
+                throw_model_move_source_owns_destination();
+            }
+        }
+        if constexpr (contains_borrowable_json<value_type>) {
+            // A sibling may borrow inline text or a decoded key released by the move.
+            if ((model_move_guard::owns(container, std::addressof(args)) || ...)) {
+                retain_model_text(container);
+            }
         }
     }
     return make_model_value<value_type>(std::forward<args_type>(args)...);
+}
+
+template <typename sequence_type>
+void retain_model_prefix(sequence_type& values, std::size_t count) {
+    if constexpr (contains_borrowable_json<sequence_type>) {
+        model_text_retention<sequence_type>::own_prefix(values, count);
+    }
 }
 
 }  // namespace detail
@@ -1019,7 +1033,10 @@ public:
     iterator end() const&& = delete;
 
     void reserve(size_type count) & {
-        items_.reserve(count);
+        if (count > capacity()) {
+            retain_before_relocation();
+            items_.reserve(count);
+        }
     }
     void reserve(size_type) && = delete;
 
@@ -1029,20 +1046,14 @@ public:
     void clear() && = delete;
 
     void resize(size_type count) & {
-        const auto old_size = size();
-        if (count < old_size) {
-            items_.resize(count);
+        if (count < size()) {
+            truncate(count);
             return;
         }
-        reserve(count);
-        try {
-            while (size() < count) {
-                emplace_back();
-            }
-        } catch (...) {
-            items_.resize(old_size);
-            throw;
+        if (count > capacity()) {
+            retain_before_relocation();
         }
+        items_.resize(count);
     }
     void resize(size_type) && = delete;
 
@@ -1050,18 +1061,21 @@ public:
         const auto old_size = size();
         if (count <= old_size) {
             if (count < old_size) {
-                items_.resize(count);
+                truncate(count);
             }
             return;
         }
         t_type stable = detail::clone_model_value(value);
         reserve(count);
         try {
-            while (size() < count) {
-                push_back(stable);
+            while (size() < count - 1) {
+                items_.emplace_back(detail::clone_model_value(std::as_const(stable)));
             }
+            items_.emplace_back(std::move(stable));
         } catch (...) {
-            items_.resize(old_size);
+            while (size() > old_size) {
+                items_.pop_back();
+            }
             throw;
         }
     }
@@ -1088,7 +1102,10 @@ public:
 
     template <typename... args_type>
     reference emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
-        t_type prepared = detail::make_model_element<t_type>(this, std::forward<args_type>(args)...);
+        t_type prepared = detail::make_model_element<t_type>(*this, std::forward<args_type>(args)...);
+        if (size() == capacity()) {
+            retain_before_relocation();
+        }
         return items_.emplace_back(std::move(prepared));
     }
     template <typename... args_type>
@@ -1112,8 +1129,22 @@ private:
     friend struct detail::model_value_factory;
     friend struct detail::model_move_guard;
 
+    void truncate(size_type count) {
+        detail::retain_model_prefix(*this, count);
+        while (size() > count) {
+            items_.pop_back();
+        }
+    }
+
+    void retain_before_relocation() {
+        // JSON leaf documents live outside the vector; a model's short text does not.
+        if constexpr (!detail::model_move_leaf<t_type> && detail::contains_borrowable_json<t_type>) {
+            detail::retain_model_text(*this);
+        }
+    }
+
     [[nodiscard]] bool owns_model_address(const void* address) const noexcept
-        requires(!detail::model_move_leaf<t_type>)
+        requires(!detail::nothrow_model_move_leaf<t_type>)
     {
         return detail::model_move_guard::owns(items_, address);
     }
@@ -1497,6 +1528,7 @@ public:
     void resize(std::size_t count) & {
         const auto old_size = size();
         if (count < old_size) {
+            detail::retain_model_prefix(*this, count);
             items_.resize(count);
             return;
         }
@@ -1514,7 +1546,7 @@ public:
 
     template <typename... args_type>
     t_type& emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
-        return emplace_parsed(detail::make_model_element<t_type>(this, std::forward<args_type>(args)...));
+        return emplace_parsed(detail::make_model_element<t_type>(*this, std::forward<args_type>(args)...));
     }
     template <typename... args_type>
     t_type& emplace_back(args_type&&...) && = delete;
@@ -1546,7 +1578,7 @@ private:
     friend struct detail::model_move_guard;
 
     [[nodiscard]] bool owns_model_address(const void* address) const noexcept
-        requires(!detail::model_move_leaf<t_type>)
+        requires(!detail::nothrow_model_move_leaf<t_type>)
     {
         for (const auto& item : items_) {
             if (detail::address_within_range(address, item.get(), sizeof(t_type)) || detail::model_move_guard::owns(*item, address)) {
@@ -1853,14 +1885,14 @@ public:
     v_type& insert_or_assign(std::string_view key, args_type&&... args) & RUVIA_LIFETIMEBOUND {
         const auto position = locate_key(key);
         if (position.index_ < entries_.size()) {
-            v_type prepared = detail::make_model_element<v_type>(this, std::forward<args_type>(args)...);
+            v_type prepared = detail::make_model_element<v_type>(*this, std::forward<args_type>(args)...);
             auto& existing = entries_[position.index_].value_;
             retain_survivors(existing);
             existing = std::move(prepared);
             return existing;
         }
         string owned_key(key);
-        v_type prepared = detail::make_model_element<v_type>(this, std::forward<args_type>(args)...);
+        v_type prepared = detail::make_model_element<v_type>(*this, std::forward<args_type>(args)...);
         if (entries_.size() == entries_.capacity()) {
             detail::retain_model_text(*this);
         }
@@ -1925,7 +1957,7 @@ private:
     friend struct detail::model_move_guard;
 
     [[nodiscard]] bool owns_model_address(const void* address) const noexcept
-        requires(!detail::model_move_leaf<v_type>)
+        requires(!detail::nothrow_model_move_leaf<v_type>)
     {
         if (detail::address_within_range(address, entries_.data(), entries_.size() * sizeof(stored_entry))) {
             return true;

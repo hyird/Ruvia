@@ -4450,7 +4450,7 @@ co_await client.shutdown();
 | `ruvia::array<T>`、`ruvia::boxed_array<T>` | 仅移动（提供 `.clone()` 与事务性移动赋值，检测到源树拥有目标节点自包含移动时**同步抛 `std::invalid_argument("model move source owns its destination")`** 防 UB）：非 `bool` `array<T>` 支持 `std::vector<T>&&` O(1) 零拷贝接管与 `take_items() &&`；`array<bool>` 显式全特化为 `std::unique_ptr<bool[]>` 真实连续存储（提供真实 `bool&` / `const bool&` 与 `std::span<const bool>`，无位代理引用泄露；从 `std::vector<bool>&&` 构造/`assign` 逐元素复制并清空源向量，`take_items() &&` 重新打包返回 `std::vector<bool>`）。`boxed_array<T>` 支持未完成类型的自引用递归模型并提供随机访问 `iterator` / `const_iterator`；Form / Query / Header / Cookie 中标量 `array<T>` 自动按出现顺序聚合同名重复键 |
 | `ruvia::map<V>` | 保留插入顺序的唯一键映射，仅移动，提供 `.clone()`（自包含移动同样抛 `std::invalid_argument`）。公开嵌套只读键包装 `entry_key` 与元素 `entry_type`（`entry_key key_`、`V value_`）及按插入顺序遍历的随机访问 `iterator` / `const_iterator`；增删键用 `insert_or_assign(key, args...) &`、`erase(key) &`，查找用 `find(key)`、`at(key)`（未命中抛 `std::out_of_range`）、`contains(key)`，支持 `reserve()`、`clear()`（修改器与借用访问器的右值宿主重载均 `= delete`）；**`operator==` 按键值集合相等比较（与插入顺序无关）** |
 
-`map` 扩容、替换值或删除条目时，先保留其余值中借用的动态 JSON，包括借用其他键或值的嵌套令牌。保留失败时不删除键。扩容后须重新获取迭代器、引用和视图；删除后须重新获取删除位置及其后的借用。
+`array` 和 `boxed_array` 缩短时，先复制保留元素所借用的动态 JSON，再销毁尾部。`array` 或 `map` 扩容、`map` 替换或删除条目、把元素移回同一容器时，也会在搬移可能使借用失效前保留相关令牌。保留失败时不截短数组或删除键。连续存储扩容后须重新获取迭代器、引用和视图；`map` 删除后须重新获取删除位置及其后的借用。
 
 <a id="api-json-codec-h"></a>
 

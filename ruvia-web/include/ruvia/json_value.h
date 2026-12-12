@@ -1025,6 +1025,16 @@ struct model_text_retention<value_type> final {
         retention.finish();
     }
 
+    static void own_prefix(value_type& values, std::size_t count)
+        requires(is_ruvia_array<value_type> || is_ruvia_boxed_array<value_type>)
+    {
+        json_retention retention;
+        for (std::size_t i = 0; i < count; ++i) {
+            retention.visit(values[i]);
+        }
+        retention.finish();
+    }
+
     static void own(value_type& values, const auto& removed)
         requires is_ruvia_map<value_type>
     {

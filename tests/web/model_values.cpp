@@ -1297,6 +1297,65 @@ TEST(Ruvia, model_array_construction_and_mutable_assignment_keep_values) {
     EXPECT_EQ(boxed.front().view(), std::string_view(text));
 }
 
+TEST(Ruvia, model_arrays_keep_borrows_when_the_tail_is_removed_or_moved) {
+    const auto check = []<typename sequence_type>() {
+        sequence_type values;
+        values.reserve(4);
+        values.emplace_back();
+        values.emplace_back().template set<"text">(R"({"n":7})");
+        auto& tokens = values.front().template ensure<"tokens">();
+        tokens.emplace_back() = ruvia::json_object::parse(values.back().template get<"text">()->view()).value();
+        values.push_back(std::move(values.back()));
+        EXPECT_EQ(tokens.front().template get<int>("n").take_value(), 7);
+        tokens.emplace_back() = ruvia::json_object::parse(values.back().template get<"text">()->view()).value();
+        values.resize(1);
+        values.emplace_back().template set<"text">(R"({"n":9})");
+        EXPECT_EQ(tokens.back().template get<int>("n").take_value(), 7);
+    };
+    check.template operator()<ruvia::array<resource_json_node>>();
+    check.template operator()<ruvia::boxed_array<resource_json_node>>();
+}
+
+TEST(Ruvia, model_array_reinsertion_keeps_borrowed_decoded_keys) {
+    ruvia::array<ruvia::json_value> values;
+    values.reserve(3);
+    values.resize(2);
+    values.back() = ruvia::json_value::parse(R"({"\u005b23]":1})").value();
+    ASSERT_TRUE(values.back().for_each_field([&](std::string_view name, const auto&) {
+        values.front() = ruvia::json_value::parse(name).value();
+        return true;
+    }));
+    values.push_back(std::move(values.back()));
+    EXPECT_EQ(values.front().view(), "[23]");
+    EXPECT_EQ(values.back().get<int>("[23]").take_value(), 1);
+}
+
+TEST(Ruvia, model_array_growth_and_fill_resize_preserve_sibling_text) {
+    ruvia::array<resource_json_node> values;
+    values.resize(2);
+    values.back().set<"text">(R"({"n":7})");
+    values.front().ensure<"tokens">().emplace_back() = ruvia::json_object::parse(values.back().get<"text">()->view()).value();
+    values.resize(values.capacity() + 1, values.front());
+    EXPECT_EQ(values.front().get<"tokens">()->front().get<int>("n").take_value(), 7);
+    EXPECT_EQ(values.back().get<"tokens">()->front().get<int>("n").take_value(), 7);
+    values.front().ensure<"tokens">().back() = ruvia::json_object::parse(values[1].get<"text">()->view()).value();
+    values.resize(1, values[1]);
+    values.emplace_back().set<"text">(R"({"n":9})");
+    EXPECT_EQ(values.front().get<"tokens">()->back().get<int>("n").take_value(), 7);
+}
+
+TEST(Ruvia, model_map_move_between_keys_preserves_sibling_borrows) {
+    ruvia::map<resource_json_node> values;
+    values.reserve(4);
+    values.insert_or_assign("reader");
+    values.insert_or_assign("source").set<"text">(R"({"n":7})");
+    auto& tokens = values.at("reader").ensure<"tokens">();
+    tokens.emplace_back() = ruvia::json_object::parse(values.at("source").get<"text">()->view()).value();
+    values.insert_or_assign("target", std::move(values.at("source")));
+    EXPECT_EQ(tokens.front().get<int>("n").take_value(), 7);
+    EXPECT_EQ(values.at("target").get<"text">()->view(), R"({"n":7})");
+}
+
 TEST(Ruvia, model_array_resize_accepts_its_own_fill_element) {
     const std::string text(160, 'd');
     ruvia::array<ruvia::string> values;
