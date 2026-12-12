@@ -44,13 +44,15 @@ using one_shot_complete_result = delivery_result<t_type, one_shot_complete_statu
 
 namespace detail {
 
-struct one_shot_pending final {};
-struct one_shot_completing final {};
-struct one_shot_consumed final {};
-struct one_shot_receiver_closed final {};
-struct one_shot_worker_stopping final {};
+enum class one_shot_phase : std::uint8_t {
+    pending,
+    completing,
+    ready,
+    consumed,
+    receiver_closed,
+    worker_stopping,
+};
 
-struct one_shot_ready final {};
 struct one_shot_access;
 
 // Closing a receiver must not require the payload type to be complete.
@@ -85,9 +87,45 @@ struct one_shot_state : one_shot_receiver_state {
     [[nodiscard]] bool retains_io() const noexcept {
         return retain_io_;
     }
+    // Under mutex_: a joined job that won the claim must still deliver its
+    // result during shutdown. This does not extend its original I/O timer.
     [[nodiscard]] bool accepts_completion() const noexcept {
-        return retain_io_ || worker_.accepting();
+        return completion_required_ || retain_io_ || worker_.accepting();
     }
+
+    [[nodiscard]] std::optional<one_shot_complete_status> completion_rejection() const noexcept {
+        switch (lifecycle_) {
+            case one_shot_phase::pending:
+                if (accepts_completion()) {
+                    return std::nullopt;
+                }
+                return one_shot_complete_status::worker_stopping;
+            case one_shot_phase::completing:
+                return one_shot_complete_status::in_progress;
+            case one_shot_phase::ready:
+            case one_shot_phase::consumed:
+                return one_shot_complete_status::already_completed;
+            case one_shot_phase::receiver_closed:
+                return one_shot_complete_status::receiver_closed;
+            case one_shot_phase::worker_stopping:
+                return one_shot_complete_status::worker_stopping;
+        }
+        std::terminate();
+    }
+
+    using deferred_wake = typename worker_wait_slot<std::monostate, one_shot_state>::deferred_wake;
+
+    [[nodiscard]] deferred_wake publish_ready() {
+        // A late publication still belongs to the next wait.
+        auto wake = wait_slot_.complete_ended_wait();
+        if (!wait_slot_.occupied()) {
+            lifecycle_ = one_shot_phase::ready;
+            return wake;
+        }
+        lifecycle_ = one_shot_phase::consumed;
+        return wait_slot_.complete(wait_result<std::monostate>::from_value(std::monostate{}));
+    }
+
     [[nodiscard]] worker_wait_slot<std::monostate, one_shot_state>& wait_slot() noexcept {
         return wait_slot_;
     }
@@ -109,12 +147,9 @@ struct one_shot_state : one_shot_receiver_state {
         return std::forward<consume_type>(consume)(std::move(*ready_value_));
     }
 
-    [[nodiscard]] typename worker_wait_slot<std::monostate, one_shot_state>::deferred_wake complete_wait_terminal(wait_status status) noexcept {
-        try {
-            return wait_slot_.complete(status);
-        } catch (...) {
-            std::terminate();
-        }
+    [[nodiscard]] deferred_wake stop_exchange() noexcept {
+        lifecycle_ = one_shot_phase::worker_stopping;
+        return wait_slot_.complete(wait_status::worker_stopping);
     }
 
     // First member: unlinks from the worker registry after every other member is gone.
@@ -122,8 +157,8 @@ struct one_shot_state : one_shot_receiver_state {
     worker_ref worker_;
     const bool retain_io_;
     std::mutex mutex_;
-    using lifecycle_type = std::variant<one_shot_pending, one_shot_completing, one_shot_ready, one_shot_consumed, one_shot_receiver_closed, one_shot_worker_stopping>;
-    lifecycle_type lifecycle_;
+    one_shot_phase lifecycle_{one_shot_phase::pending};
+    bool completion_required_{false};
     // After publishing consumed/closed, the thread that claimed ready owns this
     // stable slot until its value has been moved or destroyed outside mutex_.
     [[no_unique_address]] std::optional<ready_storage_type> ready_value_;
@@ -132,15 +167,13 @@ struct one_shot_state : one_shot_receiver_state {
 
 template <one_shot_payload t_type>
 void one_shot_state<t_type>::worker_stopping() noexcept {
-    typename worker_wait_slot<std::monostate, one_shot_state<t_type>>::deferred_wake wake_waiter;
+    deferred_wake wake_waiter;
     {
-        std::lock_guard lock(mutex_);
-        // Delivered, consumed and closed outcomes stay terminal; only an
-        // unresolved exchange is ended by worker shutdown.
-        if (std::holds_alternative<one_shot_pending>(lifecycle_) || std::holds_alternative<one_shot_completing>(lifecycle_)) {
-            lifecycle_.template emplace<one_shot_worker_stopping>();
+        std::scoped_lock lock(mutex_);
+        if (completion_required_ || (lifecycle_ != one_shot_phase::pending && lifecycle_ != one_shot_phase::completing)) {
+            return;
         }
-        wake_waiter = complete_wait_terminal(wait_status::worker_stopping);
+        wake_waiter = stop_exchange();
     }
     wake_waiter.wake();
 }
@@ -148,18 +181,18 @@ void one_shot_state<t_type>::worker_stopping() noexcept {
 template <one_shot_payload t_type>
 void one_shot_state<t_type>::close_receiver() noexcept {
     bool discard = false;
-    typename worker_wait_slot<std::monostate, one_shot_state>::deferred_wake wake_waiter;
+    deferred_wake wake_waiter;
     {
-        std::lock_guard lock(mutex_);
-        discard = std::holds_alternative<one_shot_ready>(lifecycle_);
-        if (!discard && !std::holds_alternative<one_shot_pending>(lifecycle_) && !std::holds_alternative<one_shot_completing>(lifecycle_)) {
+        std::scoped_lock lock(mutex_);
+        discard = lifecycle_ == one_shot_phase::ready;
+        if (!discard && lifecycle_ != one_shot_phase::pending && lifecycle_ != one_shot_phase::completing) {
             return;
         }
-        lifecycle_.template emplace<one_shot_receiver_closed>();
+        lifecycle_ = one_shot_phase::receiver_closed;
         // Closing the receiver does not override an already-ended wait.
         wake_waiter = wait_slot_.complete_ended_wait();
         if (wait_slot_.occupied()) {
-            wake_waiter = complete_wait_terminal(wait_status::closed);
+            wake_waiter = wait_slot_.complete(wait_status::closed);
         }
     }
     wake_waiter.wake();
@@ -209,29 +242,14 @@ public:
             return detail::delivery_access::reject<one_shot_complete_result<void>>(one_shot_complete_status::receiver_closed);
         }
         std::optional<one_shot_complete_status> rejection;
-        typename worker_wait_slot<std::monostate, detail::one_shot_state<void>>::deferred_wake wake_waiter;
+        typename detail::one_shot_state<t_type>::deferred_wake wake_waiter;
         {
-            std::lock_guard lock(state->mutex_);
-            if (std::holds_alternative<detail::one_shot_ready>(state->lifecycle_) || std::holds_alternative<detail::one_shot_consumed>(state->lifecycle_)) {
-                rejection = one_shot_complete_status::already_completed;
-            } else if (std::holds_alternative<detail::one_shot_completing>(state->lifecycle_)) {
-                rejection = one_shot_complete_status::in_progress;
-            } else if (std::holds_alternative<detail::one_shot_worker_stopping>(state->lifecycle_)) {
-                rejection = one_shot_complete_status::worker_stopping;
-            } else if (std::holds_alternative<detail::one_shot_receiver_closed>(state->lifecycle_)) {
-                rejection = one_shot_complete_status::receiver_closed;
-            } else if (!state->accepts_completion()) {
-                state->lifecycle_.template emplace<detail::one_shot_worker_stopping>();
-                wake_waiter = state->complete_wait_terminal(wait_status::worker_stopping);
-                rejection = one_shot_complete_status::worker_stopping;
-            } else {
-                wake_waiter = state->wait_slot_.complete_ended_wait();
-                if (state->wait_slot_.occupied()) {
-                    state->lifecycle_.template emplace<detail::one_shot_consumed>();
-                    wake_waiter = state->wait_slot_.complete(wait_result<std::monostate>::from_value(std::monostate{}));
-                } else {
-                    state->lifecycle_.template emplace<detail::one_shot_ready>();
-                }
+            auto lock = state->lock_state();
+            rejection = state->completion_rejection();
+            if (!rejection) {
+                wake_waiter = state->publish_ready();
+            } else if (*rejection == one_shot_complete_status::worker_stopping) {
+                wake_waiter = state->stop_exchange();
             }
         }
         wake_waiter.wake();
@@ -255,20 +273,10 @@ private:
         }
         std::optional<one_shot_complete_status> rejection;
         {
-            std::lock_guard lock(state->mutex_);
-            if (std::holds_alternative<detail::one_shot_ready>(state->lifecycle_) || std::holds_alternative<detail::one_shot_consumed>(state->lifecycle_)) {
-                rejection = one_shot_complete_status::already_completed;
-            } else if (std::holds_alternative<detail::one_shot_completing>(state->lifecycle_)) {
-                rejection = one_shot_complete_status::in_progress;
-            } else if (std::holds_alternative<detail::one_shot_worker_stopping>(state->lifecycle_)) {
-                rejection = one_shot_complete_status::worker_stopping;
-            } else if (std::holds_alternative<detail::one_shot_receiver_closed>(state->lifecycle_)) {
-                rejection = one_shot_complete_status::receiver_closed;
-            } else if (!state->accepts_completion()) {
-                rejection = one_shot_complete_status::worker_stopping;
-            } else {
-                assert(std::holds_alternative<detail::one_shot_pending>(state->lifecycle_));
-                state->lifecycle_.template emplace<detail::one_shot_completing>();
+            auto lock = state->lock_state();
+            rejection = state->completion_rejection();
+            if (!rejection) {
+                state->lifecycle_ = detail::one_shot_phase::completing;
             }
         }
         if (rejection) {
@@ -277,30 +285,22 @@ private:
         try {
             state->ready_value_.emplace(std::forward<arg_type>(value));
         } catch (...) {
-            std::lock_guard lock(state->mutex_);
-            if (std::holds_alternative<detail::one_shot_completing>(state->lifecycle_)) {
-                state->lifecycle_.template emplace<detail::one_shot_pending>();
+            auto lock = state->lock_state();
+            if (state->lifecycle_ == detail::one_shot_phase::completing) {
+                state->lifecycle_ = detail::one_shot_phase::pending;
             }
             throw;
         }
-        typename worker_wait_slot<std::monostate, detail::one_shot_state<t_type>>::deferred_wake wake_waiter;
+        typename detail::one_shot_state<t_type>::deferred_wake wake_waiter;
         {
-            std::lock_guard lock(state->mutex_);
-            if (std::holds_alternative<detail::one_shot_receiver_closed>(state->lifecycle_)) {
+            auto lock = state->lock_state();
+            if (state->lifecycle_ == detail::one_shot_phase::receiver_closed) {
                 rejection = one_shot_complete_status::receiver_closed;
-            } else if (std::holds_alternative<detail::one_shot_worker_stopping>(state->lifecycle_) || !state->accepts_completion()) {
-                state->lifecycle_.template emplace<detail::one_shot_worker_stopping>();
-                wake_waiter = state->complete_wait_terminal(wait_status::worker_stopping);
+            } else if (state->lifecycle_ == detail::one_shot_phase::worker_stopping || !state->accepts_completion()) {
+                wake_waiter = state->stop_exchange();
                 rejection = one_shot_complete_status::worker_stopping;
             } else {
-                // A late publication still belongs to the next wait.
-                wake_waiter = state->wait_slot_.complete_ended_wait();
-                if (state->wait_slot_.occupied()) {
-                    state->lifecycle_.template emplace<detail::one_shot_consumed>();
-                    wake_waiter = state->wait_slot_.complete(wait_result<std::monostate>::from_value(std::monostate{}));
-                } else {
-                    state->lifecycle_.template emplace<detail::one_shot_ready>();
-                }
+                wake_waiter = state->publish_ready();
             }
         }
         wake_waiter.wake();
@@ -353,20 +353,20 @@ public:
             wait_.start("one-shot wait must run on its bound worker");
             auto& owner_value = wait_.state();
             auto lock = owner_value.lock_state();
-            if (std::holds_alternative<detail::one_shot_ready>(owner_value.lifecycle_)) {
-                owner_value.lifecycle_.template emplace<detail::one_shot_consumed>();
+            if (owner_value.lifecycle_ == detail::one_shot_phase::ready) {
+                owner_value.lifecycle_ = detail::one_shot_phase::consumed;
                 wait_.complete_ready(wait_result<std::monostate>::from_value(std::monostate{}));
                 return true;
             }
-            if (std::holds_alternative<detail::one_shot_worker_stopping>(owner_value.lifecycle_)) {
+            if (owner_value.lifecycle_ == detail::one_shot_phase::worker_stopping) {
                 wait_.complete_ready(wait_status::worker_stopping);
                 return true;
             }
-            if (std::holds_alternative<detail::one_shot_receiver_closed>(owner_value.lifecycle_) || std::holds_alternative<detail::one_shot_consumed>(owner_value.lifecycle_)) {
+            if (owner_value.lifecycle_ == detail::one_shot_phase::receiver_closed || owner_value.lifecycle_ == detail::one_shot_phase::consumed) {
                 wait_.complete_ready(wait_status::closed);
                 return true;
             }
-            assert(std::holds_alternative<detail::one_shot_pending>(owner_value.lifecycle_) || std::holds_alternative<detail::one_shot_completing>(owner_value.lifecycle_));
+            assert(owner_value.lifecycle_ == detail::one_shot_phase::pending || owner_value.lifecycle_ == detail::one_shot_phase::completing);
             return wait_.complete_or_publish("one-shot supports one pending receiver");
         }
 

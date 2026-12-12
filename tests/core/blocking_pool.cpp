@@ -1925,10 +1925,11 @@ TEST(Ruvia, blocking_pool_joined_waits_for_job_and_capture_destruction_during_wo
             }
         }
     };
-    auto owned_probe = std::shared_ptr<capture_probe>(new capture_probe{&captures_destroyed});
+    auto owned_probe = std::make_unique<capture_probe>();
+    owned_probe->destroyed_ = &captures_destroyed;
     bool resumed_after_destruction = false;
     bool completed = false;
-    const auto joined_fn = [&](std::shared_ptr<capture_probe> probe) -> ruvia::task<void> {
+    const auto joined_fn = [&driver, &job_started, &allow_job_finish, &captures_destroyed, &resumed_after_destruction, &completed](std::unique_ptr<capture_probe> probe) -> ruvia::task<void> {
         auto result = co_await ruvia::run_blocking_joined(driver.loop_.worker(), [&job_started, &allow_job_finish, probe_inner = std::move(probe)] {
             job_started.release();
             EXPECT_TRUE(allow_job_finish.try_acquire_for(offload_test_wait));
@@ -1952,6 +1953,28 @@ TEST(Ruvia, blocking_pool_joined_waits_for_job_and_capture_destruction_during_wo
     }));
     EXPECT_TRUE(completed);
     EXPECT_TRUE(resumed_after_destruction);
+}
+
+TEST(Ruvia, blocking_pool_joined_reports_receiver_move_failure_during_worker_stop) {
+    using namespace ruvia::test::blocking_pool_tests;
+    offload_test_driver driver;
+    auto root = driver.loop_.submit(ruvia::run_blocking_joined(driver.loop_.worker(), [&driver, receiver = std::this_thread::get_id()] {
+        EXPECT_TRUE(driver.hold_pool_thread());
+        return receiver_move_failure(receiver);
+    })).take_value();
+    driver.poll();
+    ASSERT_TRUE(driver.gate_.started_.try_acquire_for(offload_test_wait));
+    driver.attachment_.request_stop();
+    driver.poll();
+    EXPECT_FALSE(root.ready());
+
+    driver.release_pool();
+    ASSERT_TRUE(driver.drive_until([&root] {
+        return root.ready();
+    }));
+    auto result = std::move(root).take_value();
+    ASSERT_EQ(result.status(), blocking_status::failed);
+    EXPECT_THROW((void)std::move(result).take_value(), std::runtime_error);
 }
 
 TEST(Ruvia, blocking_pool_cold_offloads_never_follow_a_reused_pool_address) {
