@@ -291,6 +291,37 @@ TEST(Ruvia, context_request_scalar_query_matches_decoded_names_in_wire_order) {
     });
 }
 
+TEST(Ruvia, context_request_missing_query_preserves_encoded_and_unnamed_keys) {
+    std::string target = "/?";
+    for (unsigned i = 0; i < 128; ++i) {
+        target.append("a&");
+    }
+    target.append("a+=first&+b=second&=unnamed");
+    const auto request = make_request(target);
+    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
+        const auto query = context_value.request();
+        EXPECT_FALSE(query.query("away"));
+        EXPECT_EQ(query.unique_query("missing").status_, ruvia::unique_lookup_status::absent);
+        EXPECT_TRUE(query.queries("away").empty());
+        EXPECT_EQ(query.query("a "), "first");
+        EXPECT_EQ(query.unique_query(" b").value_, "second");
+        EXPECT_EQ(query.query(""), "unnamed");
+        const auto values = query.queries("a ");
+        EXPECT_TRUE(values.size() == 1 && values.front() == "first");
+        EXPECT_EQ(query.queries("a").size(), 128U);
+        co_return;
+    });
+}
+
+TEST(Ruvia, context_request_query_matches_escaped_key_bytes_absent_from_raw_text) {
+    const auto request = make_request("/?a=1&%7A=first&%7a=second");
+    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
+        const auto values = context_value.request().queries("z");
+        EXPECT_TRUE(values.size() == 2 && values[0] == "first" && values[1] == "second");
+        co_return;
+    });
+}
+
 TEST(Ruvia, context_request_encoded_query_duplicates_never_select_a_unique_value) {
     const auto request = make_request("/?&&z&%74ag=first+value&&tag=second%2Bvalue&a=last&");
     (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {

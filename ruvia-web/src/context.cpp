@@ -1152,10 +1152,6 @@ namespace {
     return empty;
 }
 
-[[nodiscard]] detail::request_query_cache& ensure_request_query(std::string_view raw_query, detail::context_request_storage& storage) {
-    return storage.query_ ? *storage.query_ : storage.query_.emplace(raw_query);
-}
-
 [[nodiscard]] bool form_query_name_matches(std::string_view raw_name, std::string_view name) noexcept {
     if (raw_name.size() < name.size()) {
         return false;
@@ -1168,6 +1164,16 @@ namespace {
     return raw_name.empty();
 }
 
+// A missing literal byte rules out the key only if it cannot be encoded.
+// When the first byte already matches, probe the other end of the key.
+[[nodiscard]] bool query_may_contain(std::string_view raw_query, std::string_view name) noexcept {
+    if (name.empty() || raw_query.front() == '%') {
+        return true;
+    }
+    const char probe = raw_query.front() == name.front() ? name.back() : name.front();
+    return raw_query.find(probe) != std::string_view::npos || raw_query.find('%') != std::string_view::npos || (probe == ' ' && raw_query.find('+') != std::string_view::npos);
+}
+
 enum class query_lookup { first,
     unique };
 
@@ -1175,6 +1181,11 @@ enum class query_lookup { first,
 // returns a value. The cache uses the same pair traversal and skips empty
 // segments identically, so the matching ordinal survives materialization.
 [[nodiscard]] http_unique_field_lookup lookup_raw_query(std::string_view raw_query, std::string_view name, detail::context_request_storage& storage, query_lookup lookup) {
+    // For short queries a direct scan is cheaper than a separate probe.
+    constexpr std::size_t probe_threshold = 64;
+    if (raw_query.size() >= probe_threshold && !query_may_contain(raw_query, name)) {
+        return {};
+    }
     http_unique_field_lookup result;
     std::size_t index = 0;
     std::size_t matched = 0;
@@ -2065,10 +2076,12 @@ const request_name_value_list& context_request::header_fields() const {
 }
 
 const request_name_value_list& context_request::query_fields() const {
-    if (context_->request_.query_string().empty()) {
+    const auto raw_query = context_->request_.query_string();
+    if (raw_query.empty()) {
         return empty_request_fields();
     }
-    return ensure_request_query(context_->request_.query_string(), context_->request_storage()).fields();
+    auto& cache = context_->request_storage().query_;
+    return (cache ? *cache : cache.emplace(raw_query)).fields();
 }
 
 std::optional<std::string_view> context_request::query(std::string_view name) const {
@@ -2085,10 +2098,15 @@ std::optional<std::string_view> context_request::query(std::string_view name) co
 }
 
 std::span<const std::string_view> context_request::queries(std::string_view name) const {
-    if (context_->request_.query_string().empty()) {
+    auto& cache = context_->request_storage().query_;
+    if (cache) {
+        return cache->values(name);
+    }
+    const auto raw_query = context_->request_.query_string();
+    if (raw_query.empty() || !query_may_contain(raw_query, name)) {
         return {};
     }
-    return ensure_request_query(context_->request_.query_string(), context_->request_storage()).values(name);
+    return cache.emplace(raw_query).values(name);
 }
 
 http_unique_field_lookup context_request::unique_query(std::string_view name) const {
