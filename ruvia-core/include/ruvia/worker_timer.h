@@ -73,9 +73,9 @@ public:
 
     // Destruction quietly cancels a still-pending timer. Shutdown is a normal
     // state, not a failure: once that worker's timer queue has stopped (even
-    // while the completion is being moved in), returns false, stores nothing,
-    // never invokes the completion, and leaves the registration unbound -- the
-    // corresponding pending timers receive worker_timer_status::cancelled.
+    // while the completion is being moved in), returns false and stores
+    // nothing. Destroying the registration during that move also withdraws
+    // the attempt; a replacement at the same address is independent.
     // Rescheduling a still-pending registration throws std::logic_error;
     // an empty worker_ref or empty completion throws std::invalid_argument.
     [[nodiscard]] bool schedule(const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) &;
@@ -105,7 +105,8 @@ private:
     std::weak_ptr<detail::worker_dispatcher> dispatcher_{};
     std::size_t slot_{0};
     std::uint64_t generation_{0};
-    bool scheduling_{false};
+    struct scheduling_guard;
+    scheduling_guard* scheduling_{nullptr};
 
     friend class detail::worker_dispatcher;
 };

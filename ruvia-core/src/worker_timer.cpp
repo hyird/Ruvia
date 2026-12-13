@@ -40,7 +40,30 @@ void worker_timer_cancellation::cancel() const noexcept {
     }
 }
 
+// An inline completion can destroy its registration while moving into a
+// reserved slot. Whichever lifetime ends first unlinks the other.
+struct worker_timer_registration::scheduling_guard final {
+    explicit scheduling_guard(worker_timer_registration& registration) noexcept :
+        registration_(&registration) {
+        registration.scheduling_ = this;
+    }
+
+    scheduling_guard(const scheduling_guard&) = delete;
+    scheduling_guard& operator=(const scheduling_guard&) = delete;
+
+    ~scheduling_guard() {
+        if (registration_) {
+            registration_->scheduling_ = nullptr;
+        }
+    }
+
+    worker_timer_registration* registration_;
+};
+
 worker_timer_registration::~worker_timer_registration() {
+    if (scheduling_) {
+        scheduling_->registration_ = nullptr;
+    }
     unregister(false);
 }
 
@@ -234,17 +257,7 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     if (registration.scheduling_) {
         throw std::logic_error("worker timer registration is already active");
     }
-    registration.scheduling_ = true;
-    struct scheduling_guard final {
-        explicit scheduling_guard(bool& scheduling) noexcept :
-            scheduling_(scheduling) {}
-        scheduling_guard(const scheduling_guard&) = delete;
-        scheduling_guard& operator=(const scheduling_guard&) = delete;
-        ~scheduling_guard() {
-            scheduling_ = false;
-        }
-        bool& scheduling_;
-    } guard{registration.scheduling_};
+    worker_timer_registration::scheduling_guard guard(registration);
     if (registration.generation_ != 0 || !registration.dispatcher_.expired()) {
         if (registration.pending()) {
             throw std::logic_error("worker timer registration is already active");
@@ -288,7 +301,7 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     // unpublished until the move completes so stop_timers() cannot retire it
     // while its callback is still being constructed.
     timer_slots_[slot_index].completion_ = std::move(completion);
-    if (stopped()) {
+    if (!guard.registration_ || stopped()) {
         return false;
     }
     // Assign in publication order: moving the callback can schedule a peer.

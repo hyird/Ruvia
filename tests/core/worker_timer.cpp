@@ -1075,6 +1075,50 @@ TEST(Ruvia, timer_callback_move_can_clear_the_supplied_worker) {
     io_context.run();
 }
 
+TEST(Ruvia, timer_callback_move_replacing_registration_withdraws_original_schedule) {
+    using registration = ruvia::worker_timer_registration;
+    using status_type = ruvia::worker_timer_status;
+    using clock_type = std::chrono::steady_clock;
+
+    struct replace_on_move final {
+        std::optional<registration>* timer_;
+        const ruvia::worker_ref& worker_;
+
+        replace_on_move(std::optional<registration>& timer, const ruvia::worker_ref& worker) noexcept :
+            timer_(&timer),
+            worker_(worker) {}
+        replace_on_move(const replace_on_move&) noexcept = default;
+        replace_on_move(replace_on_move&& other) noexcept :
+            timer_(nullptr),
+            worker_(other.worker_) {
+            if (other.timer_) {
+                auto& replacement = other.timer_->emplace();
+                EXPECT_TRUE(replacement.schedule(worker_, clock_type::time_point::max(), [](status_type) noexcept {
+                    ADD_FAILURE() << "destroyed replacement still received a notification";
+                }));
+            }
+        }
+        void operator()(status_type) const noexcept {
+            ADD_FAILURE() << "withdrawn schedule delivered its completion";
+        }
+    };
+
+    asio::io_context context;
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    asio::post(context, [&worker, &attachment] {
+        std::optional<registration> timer(std::in_place);
+        // Copy into the public parameter so the first move occurs inside schedule.
+        const replace_on_move completion(timer, worker);
+        EXPECT_FALSE(timer->schedule(worker, clock_type::time_point::max(), completion));
+        EXPECT_TRUE(timer->registered());
+        timer.reset();
+        attachment.request_stop();
+    });
+    attachment.run();
+}
+
 TEST(Ruvia, timer_reentrant_cancellation_preserves_later_expiration) {
     struct cancel_on_move final {
         explicit cancel_on_move(ruvia::worker_timer_registration*& target) noexcept :
