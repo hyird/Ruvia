@@ -1340,7 +1340,7 @@ flowchart LR
 | `std::add_lvalue_reference_t<const T> value() const&& requires(!std::is_void_v<T>) = delete;`<br>`void value() const&& requires std::is_void_v<T> = delete;` | 右值只能提取 |
 | `[[nodiscard]] T take_value() && requires(!std::is_void_v<T>);`<br>`void take_value() && requires std::is_void_v<T>;` | 提取负载（`T = void` 时不带 `[[nodiscard]]`，校验完成并返回 `void`）；无值抛 `std::logic_error`；不改变源的类别 |
 | `template <typename u_type> requires(!std::is_void_v<T> && std::constructible_from<T, u_type&&>) [[nodiscard]] static wait_result from_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<T, u_type&&>);`<br>`[[nodiscard]] static wait_result from_value() noexcept requires std::is_void_v<T>;` | 供组合等待产生同类结果（统一主模板支持 `T` 与 `void`） |
-| `[[nodiscard]] static wait_result from_status(wait_status status);` | `status == wait_status::value` 抛 `std::invalid_argument` |
+| `[[nodiscard]] static wait_result from_status(wait_status status);` | 仅接受 `closed`、`worker_stopping`、`timed_out`、`cancelled`；`value` 或未定义的枚举值抛 `std::invalid_argument` |
 
 - **异常安全**：负载构造或提取抛出不会使已有结果失去类别；通道与单次交付支持可抛异常的负载，不要求其移动为 `noexcept`。
 
@@ -1659,7 +1659,7 @@ flowchart LR
 | `worker_wait_slot(const worker_wait_slot&) = delete;`、`worker_wait_slot& operator=(const worker_wait_slot&) = delete;`<br>`worker_wait_slot(worker_wait_slot&&) = delete;`、`worker_wait_slot& operator=(worker_wait_slot&&) = delete;` | 地址固定 |
 | `[[nodiscard]] bool occupied() const noexcept;` | 有挂起等待者 |
 | `[[nodiscard]] deferred_wake complete(wait_result<T>&& result_value);` | 把结果转给等待者并摘链，返回待锁外调用的 `deferred_wake`；无等待者抛 `std::logic_error` |
-| `[[nodiscard]] deferred_wake complete(wait_status status);` | 以终止状态完成等待者并返回 `deferred_wake`；`status == wait_status::value` 抛 `std::invalid_argument`（不摘除等待者）；无等待者时返回空凭证 |
+| `[[nodiscard]] deferred_wake complete(wait_status status);` | 按 `wait_result::from_status` 校验，非法状态抛 `std::invalid_argument`，不摘除等待者。合法终止状态完成等待者并返回 `deferred_wake`；无等待者时返回空凭证 |
 | `[[nodiscard]] deferred_wake complete_ended_wait() noexcept;` | 以 `wait_bounds::ended()` 报告的取消或超时状态完成已结束等待并返回 `deferred_wake`；未占用或不处于已结束状态时返回空凭证 |
 
 **`class [[nodiscard]] worker_wait_slot<T, state_type>::deferred_wake final`**：移动唯一的线性唤醒凭证。
@@ -1683,7 +1683,7 @@ flowchart LR
 | `~worker_single_wait_awaiter();` | 已进入真挂起但尚未调用 `take_value()` 消费结果（含已入恢复队列尚未恢复的窗口）时销毁触发 `std::terminate()`；挂起前则注销停止回调并持锁从 `wait_slot()` 安全摘除 |
 | `void start(const char* affinity_message) &;`、`void start(const char*) && = delete;` | 每个领域 `await_ready` 的第一步；被移动后抛 `std::logic_error`；其余同 `wait_bounds::start`（`affinity_message` 为空指针时回落默认消息） |
 | `[[nodiscard]] state_type& state() const& noexcept RUVIA_LIFETIMEBOUND;`、`state_type& state() const&& = delete;` | 从非空左值等待物借用领域状态（前置条件：持有非空状态，未移出） |
-| `void complete_ready(wait_result<T>&& result_value) & noexcept;`、`void complete_ready(wait_result<T>&&) && = delete;`<br>`void complete_ready(wait_status status) &;`、`void complete_ready(wait_status) && = delete;` | 在挂起前以领域已有结果完成（`status == wait_status::value` 抛 `std::invalid_argument`） |
+| `void complete_ready(wait_result<T>&& result_value) & noexcept;`、`void complete_ready(wait_result<T>&&) && = delete;`<br>`void complete_ready(wait_status status) &;`、`void complete_ready(wait_status) && = delete;` | 在挂起前以领域已有结果完成；状态重载按 `wait_result::from_status` 校验，非法状态抛 `std::invalid_argument` |
 | `[[nodiscard]] bool complete_or_publish(const char* occupied_message) &;`、`bool complete_or_publish(const char*) && = delete;` | 持锁调用：已取消或已过期时完成并返回 `true`；槽位已占用抛 `std::logic_error`（`occupied_message` 为空指针时回落默认消息）；否则发布为挂起等待者并返回 `false` |
 | `[[nodiscard]] bool suspend(std::coroutine_handle<> continuation) &;`、`bool suspend(std::coroutine_handle<>) && = delete;` | 锁外布置截止期定时器，再持锁发布续体；布置失败只在等待尚未完成时抛出；定时器队列已停止时以 `worker_stopping` 完成；确实挂起后才注册停止回调 |
 | `[[nodiscard]] wait_result<T> take_value() & noexcept;`、`wait_result<T> take_value() && = delete;` | 从左值等待物取得结果 |
@@ -1800,7 +1800,7 @@ flowchart LR
 | `template <typename u_type> requires(!std::is_void_v<T> && std::constructible_from<T, u_type&&>) [[nodiscard]] static blocking_result from_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<T, u_type&&>);` | 构造成功结果 |
 | `[[nodiscard]] static blocking_result from_value() noexcept requires std::is_void_v<T>;` | 仅 `void` |
 | `[[nodiscard]] static blocking_result from_error(std::exception_ptr error);` | 空异常抛 `std::invalid_argument` |
-| `[[nodiscard]] static blocking_result from_status(blocking_status status);` | `completed`、`failed` 抛 `std::invalid_argument` |
+| `[[nodiscard]] static blocking_result from_status(blocking_status status);` | 仅接受拒绝状态；`completed`、`failed` 或未定义的枚举值抛 `std::invalid_argument` |
 
 - **一致性**：`completed()`、`failed()` 与 `value()` 不会因结果替换或异常被移走而出现“成功但无值”；不要求负载移动为 `noexcept`。
 - **组合**：`from_*` 构造与 `run_blocking` 相同的结果，供组合式卸载复用。

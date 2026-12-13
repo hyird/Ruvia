@@ -121,25 +121,16 @@ public:
     // Transfers result_value to the attached waiter, which must exist. The
     // caller must release its domain lock before invoking the returned wake().
     [[nodiscard]] deferred_wake complete(wait_result<t_type>&& result_value) {
-        auto* waiter = waiter_;
-        if (waiter == nullptr) {
+        if (!occupied()) {
             throw std::logic_error("worker wait slot has no pending waiter");
         }
-        const bool should_wake = waiter->complete_result(std::move(result_value));
-        waiter_ = nullptr;
-        return deferred_wake(should_wake ? waiter : nullptr);
+        return complete_attached(std::move(result_value));
     }
 
-    // Completes the attached waiter, if any, with a terminal status. Passing
-    // wait_status::value throws std::invalid_argument. The caller must release
-    // its domain lock before invoking wake() on the returned token.
+    // Reject invalid statuses before detaching, even when the slot is empty.
     [[nodiscard]] deferred_wake complete(wait_status status) {
         auto outcome = wait_result<t_type>::from_status(status);
-        auto* waiter = std::exchange(waiter_, nullptr);
-        if (waiter != nullptr && waiter->complete_result(std::move(outcome))) {
-            return deferred_wake(waiter);
-        }
-        return {};
+        return occupied() ? complete_attached(std::move(outcome)) : deferred_wake{};
     }
 
     // Before delivering a new value, recognize bounds that have already
@@ -148,7 +139,7 @@ public:
     [[nodiscard]] deferred_wake complete_ended_wait() noexcept {
         if (waiter_ != nullptr) {
             if (const auto ended = waiter_->bounds_.ended()) {
-                return complete_terminal(*ended);
+                return complete_attached(wait_result<t_type>::from_status(*ended));
             }
         }
         return {};
@@ -157,12 +148,9 @@ public:
 private:
     friend awaiter_type;
 
-    [[nodiscard]] deferred_wake complete_terminal(wait_status status) noexcept {
-        auto* waiter = std::exchange(waiter_, nullptr);
-        if (waiter != nullptr && waiter->complete_terminal_status(status)) {
-            return deferred_wake(waiter);
-        }
-        return {};
+    [[nodiscard]] deferred_wake complete_attached(wait_result<t_type>&& outcome) noexcept {
+        auto* const waiter = std::exchange(waiter_, nullptr);
+        return deferred_wake(waiter->complete_result(std::move(outcome)) ? waiter : nullptr);
     }
 
     void publish(awaiter_type& waiter) noexcept {
@@ -244,7 +232,7 @@ public:
     void complete_ready(wait_result<t_type>&&) && = delete;
 
     void complete_ready(wait_status status) & {
-        (void)complete_result(wait_result<t_type>::from_status(status));
+        complete_ready(wait_result<t_type>::from_status(status));
     }
     void complete_ready(wait_status) && = delete;
 
@@ -297,7 +285,7 @@ public:
             auto& slot = owner_value.wait_slot();
             if (!armed) {
                 if (slot.detach(waiter)) {
-                    (void)complete_terminal_status(wait_status::worker_stopping);
+                    complete_ready(wait_status::worker_stopping);
                 }
             } else if (!slot.holds(waiter)) {
                 cancel_timer = true;
@@ -368,18 +356,6 @@ private:
         return completion_.complete(std::move(result_value));
     }
 
-    [[nodiscard]] bool complete_status(wait_status status) {
-        return completion_.complete(wait_result<t_type>::from_status(status));
-    }
-
-    [[nodiscard]] bool complete_terminal_status(wait_status status) noexcept {
-        try {
-            return complete_status(status);
-        } catch (...) {
-            std::terminate();
-        }
-    }
-
     // Completion has already detached the intrusive waiter and released the
     // domain lock before wake() runs. A failed completion dispatch is therefore
     // unrecoverable and shares the same explicit terminate boundary as
@@ -398,7 +374,7 @@ private:
             auto lock = owner.lock_state();
             auto& slot = owner.wait_slot();
             if (slot.holds(this)) {
-                wake_waiter = slot.complete_terminal(status);
+                wake_waiter = slot.complete_attached(wait_result<t_type>::from_status(status));
             }
         }
         wake_waiter.wake();

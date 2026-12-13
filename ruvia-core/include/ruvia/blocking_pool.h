@@ -435,10 +435,19 @@ public:
 
     // The operation produced no result of its own; rejection statuses only.
     [[nodiscard]] static blocking_result from_status(blocking_status status) {
-        if (status == blocking_status::completed || status == blocking_status::failed) {
-            throw std::invalid_argument("blocking status result requires a rejection status");
+        switch (status) {
+            case blocking_status::queue_full:
+            case blocking_status::pool_stopped:
+            case blocking_status::worker_stopping:
+            case blocking_status::cancelled:
+            case blocking_status::timed_out:
+            case blocking_status::unavailable:
+                return blocking_result(std::in_place_index<2>, status);
+            case blocking_status::completed:
+            case blocking_status::failed:
+                break;
         }
-        return blocking_result(std::in_place_index<2>, status);
+        throw std::invalid_argument("blocking status result requires a rejection status");
     }
 
 private:

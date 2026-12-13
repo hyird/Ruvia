@@ -1887,6 +1887,7 @@ TEST(Ruvia, blocking_result_variant_handles_special_types_and_preserves_moved_er
     EXPECT_THROW(rejected.value(), ruvia::blocking_operation_rejected);
     EXPECT_THROW(static_cast<void>(ruvia::blocking_result<int>::from_status(blocking_status::completed)), std::invalid_argument);
     EXPECT_THROW(static_cast<void>(ruvia::blocking_result<int>::from_status(blocking_status::failed)), std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(ruvia::blocking_result<int>::from_status(blocking_status{255})), std::invalid_argument);
     EXPECT_THROW(static_cast<void>(ruvia::blocking_result<int>::from_error(nullptr)), std::invalid_argument);
 }
 

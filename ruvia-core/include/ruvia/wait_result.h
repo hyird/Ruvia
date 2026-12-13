@@ -118,12 +118,17 @@ public:
         return wait_result(std::in_place_type<detail::wait_value<void>>);
     }
 
-    // Every status except value; value outcomes come only from from_value().
     [[nodiscard]] static wait_result from_status(wait_status status) {
-        if (status == wait_status::value) {
-            throw std::invalid_argument("worker wait status result requires a non-value status");
+        switch (status) {
+            case wait_status::closed:
+            case wait_status::worker_stopping:
+            case wait_status::timed_out:
+            case wait_status::cancelled:
+                return wait_result(status);
+            case wait_status::value:
+                break;
         }
-        return wait_result(status);
+        throw std::invalid_argument("worker wait status result requires a non-value status");
     }
 
 private:

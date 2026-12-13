@@ -2329,11 +2329,15 @@ TEST(Ruvia, deferred_wake_linear_move_status_validation_and_typed_on_leave) {
     const auto exercise = [&]() -> ruvia::task<void> {
         auto state = ruvia::make_worker_wait_state<semaphore_state>(worker, 0);
 
-        // complete_ready(wait_status::value) throws std::invalid_argument.
+        // An invalid completion must leave a published wait available for delivery.
         {
             awaiter_type direct_wait(state, {});
             direct_wait.start(nullptr);
             EXPECT_THROW(direct_wait.complete_ready(ruvia::wait_status::value), std::invalid_argument);
+            auto lock = state->lock_state();
+            EXPECT_FALSE(direct_wait.complete_or_publish(nullptr));
+            EXPECT_THROW((void)state->wait_slot().complete(ruvia::wait_status{255}), std::invalid_argument);
+            EXPECT_TRUE(state->wait_slot().occupied());
         }
 
         struct custom_awaiter final {
