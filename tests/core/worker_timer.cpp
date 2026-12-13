@@ -860,6 +860,23 @@ TEST(Ruvia, timer_duration_conversion_with_both_ratio_products_oversized) {
     EXPECT_EQ(ruvia::saturating_duration_cast<smaller_ticks>((larger_ticks::max)()), (smaller_ticks::max)());
 }
 
+TEST(Ruvia, timer_whole_floating_counts_preserve_the_last_fractional_tick) {
+    using clock_type = std::chrono::steady_clock;
+    using ticks = clock_type::duration;
+    using period = std::ratio_multiply<ticks::period, std::ratio<7, 9>>;
+    constexpr std::chrono::duration<double, period> delay{0x1p63};
+    // 2^63 * 7 / 9 has a remainder of 2. Rounding the quotient to the
+    // nearest floating value can discard it even with a 64-bit significand.
+    constexpr ticks rounded{7'173'733'806'442'603'407LL};
+    static_assert(ruvia::timeout_duration(delay).value() == rounded);
+    EXPECT_EQ(ruvia::operation_timeout(delay).duration(), rounded);
+    EXPECT_EQ(ruvia::deadline_after(clock_type::time_point{}, delay), clock_type::time_point{rounded});
+
+    using quarters = std::chrono::duration<double, std::ratio<1, 4>>;
+    static_assert(ruvia::saturating_duration_cast<std::chrono::seconds>(quarters{0x1p64}) == std::chrono::seconds{1LL << 62});
+    static_assert(ruvia::saturating_duration_cast<std::chrono::seconds>(quarters{-0x1p64}) == std::chrono::seconds{-(1LL << 62)});
+}
+
 TEST(Ruvia, timer_floating_duration_conversion_with_oversized_ratio) {
     constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
     using quarters = std::chrono::duration<std::intmax_t, std::ratio<1, 4>>;
@@ -867,6 +884,11 @@ TEST(Ruvia, timer_floating_duration_conversion_with_oversized_ratio) {
     using larger_ticks = std::chrono::duration<std::intmax_t, std::ratio<max, max - 2>>;
     using floating_ticks = std::chrono::duration<long double, larger_ticks::period>;
     using floating_near_seconds = std::chrono::duration<long double, std::ratio<max - 1, max - 3>>;
+    using smaller = std::chrono::duration<std::intmax_t, std::ratio<max, max - 1>>;
+    using larger = std::chrono::duration<std::intmax_t, std::ratio<max - 1, max - 2>>;
+    // The two products in the reduced ratio differ by exactly one.
+    static_assert(ruvia::saturating_duration_cast<smaller>(std::chrono::duration<double, larger::period>{1}) == smaller{2});
+    static_assert(ruvia::saturating_duration_cast<larger>(std::chrono::duration<double, smaller::period>{-1}) == larger{0});
     static_assert(ruvia::saturating_duration_cast<quarters>((floating_ticks::max)()) == (quarters::max)());
     static_assert(ruvia::saturating_duration_cast<quarters>((floating_ticks::min)()) == (quarters::min)());
     static_assert(ruvia::saturating_duration_cast<larger_ticks>(floating_near_seconds{1.25L}) == larger_ticks{2});

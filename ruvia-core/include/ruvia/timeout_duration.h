@@ -146,9 +146,8 @@ template <std::uintmax_t numerator, std::uintmax_t denominator>
 }
 
 // Converts directly from the original count domain to the requested tick type.
-// Integral counts up to uintmax_t width stay exact, rounding positive fractions
-// upward and saturating at both bounds. Other conversions use long double;
-// NaN maps to zero, infinities saturate.
+// Whole counts whose magnitude fits uintmax_t use exact ratio arithmetic,
+// even when supplied in a floating-point duration.
 template <typename target_type, typename rep_type, typename period_type>
 [[nodiscard]] constexpr target_type saturating_tick_cast(std::chrono::duration<rep_type, period_type> value) noexcept {
     using target_rep = typename target_type::rep;
@@ -168,13 +167,7 @@ template <typename target_type, typename rep_type, typename period_type>
     constexpr auto den_right = static_cast<std::uintmax_t>(target_period::num / num_gcd);
     constexpr auto ratio_limit = static_cast<std::uintmax_t>((std::numeric_limits<std::intmax_t>::max)());
     constexpr bool narrow_ratio = num_left <= ratio_limit / num_right && den_left <= ratio_limit / den_right;
-    if constexpr (std::is_integral_v<rep_type> && std::numeric_limits<rep_type>::digits <= std::numeric_limits<std::uintmax_t>::digits) {
-        bool negative = false;
-        if constexpr (std::is_signed_v<rep_type>) {
-            negative = value.count() < 0;
-        }
-        const auto raw = static_cast<std::uintmax_t>(value.count());
-        const auto magnitude = negative ? std::uintmax_t{0} - raw : raw;
+    const auto from_whole = [&](std::uintmax_t magnitude, bool negative) noexcept -> target_type {
         const auto limit = negative ? std::uintmax_t{0} - static_cast<std::uintmax_t>((target_type::min)().count()) : static_cast<std::uintmax_t>((target_type::max)().count());
         std::uintmax_t magnitude_ticks;
         if constexpr (narrow_ratio) {
@@ -194,14 +187,30 @@ template <typename target_type, typename rep_type, typename period_type>
             }
         }
         return target_type(ticks);
+    };
+    if constexpr (std::is_integral_v<rep_type> && std::numeric_limits<rep_type>::digits <= std::numeric_limits<std::uintmax_t>::digits) {
+        bool negative = false;
+        if constexpr (std::is_signed_v<rep_type>) {
+            negative = value.count() < 0;
+        }
+        const auto raw = static_cast<std::uintmax_t>(value.count());
+        return from_whole(negative ? std::uintmax_t{0} - raw : raw, negative);
     } else {
-        // Discard this alternative for integral conversions so MSVC /WX does
-        // not reject an emitted unreachable fallback.
         const auto input = static_cast<long double>(value.count());
         // Classify NaN before scaling: arithmetic that produces NaN is not
         // reliably usable in C++20 constant expressions.
         if (input != input) {
             return target_type::zero();
+        }
+        // Scaling first can round away the remainder before ceil. Compare
+        // against the exclusive power of two: UINTMAX_MAX itself may round up.
+        constexpr auto word_end = static_cast<long double>(std::bit_floor((std::numeric_limits<std::uintmax_t>::max)())) * 2;
+        const auto magnitude = input < 0 ? -input : input;
+        if (magnitude < word_end) {
+            const auto whole = static_cast<std::uintmax_t>(magnitude);
+            if (static_cast<long double>(whole) == magnitude) {
+                return from_whole(whole, input < 0);
+            }
         }
         constexpr auto numerator = narrow_ratio ? static_cast<long double>(num_left * num_right) : static_cast<long double>(num_left) * static_cast<long double>(num_right);
         constexpr auto denominator = narrow_ratio ? static_cast<long double>(den_left * den_right) : static_cast<long double>(den_left) * static_cast<long double>(den_right);
