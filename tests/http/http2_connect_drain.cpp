@@ -1360,6 +1360,34 @@ TEST(Ruvia, hpack_public_callback_exception_propagates_across_remaining_fields) 
 }
 #endif
 
+TEST(Ruvia, hpack_callback_failure_poisons_the_moved_implementation_not_its_replacement) {
+    using end = ruvia::hpack_header_block_end;
+    for (const auto block_end : {end::more_fragments, end::end_headers}) {
+        ruvia::hpack_decoder source;
+        ruvia::hpack_decoder active;
+        ruvia::hpack_decoder replacement;
+        const auto accept = [](auto, auto) {
+            return true;
+        };
+        ASSERT_EQ(replacement.decode(indexed_literal("x-kept", "value"), accept), ruvia::hpack_decode_status::accepted);
+        struct callback_failure final {};
+        std::size_t calls = 0;
+        const auto transfer = [&](auto, auto) -> bool {
+            ++calls;
+            active = std::move(source);
+            source = std::move(replacement);
+            throw callback_failure{};
+        };
+        EXPECT_THROW((void)source.decode("\x82\x84", block_end, transfer), callback_failure);
+        EXPECT_EQ(calls, 1U);
+        EXPECT_TRUE(decoder_is_poisoned(active));
+        EXPECT_THROW(active.set_max_dynamic_table_size(0), std::logic_error);
+        check_newest(source, 62, "x-kept", "value");
+        active.reset();
+        EXPECT_EQ(active.decode("\x82", accept), ruvia::hpack_decode_status::accepted);
+    }
+}
+
 TEST(Ruvia, hpack_public_callback_cannot_replace_the_active_block_or_its_capacity) {
     for (const bool resize : {false, true}) {
         ruvia::hpack_decoder decoder;

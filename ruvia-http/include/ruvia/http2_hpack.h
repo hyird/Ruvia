@@ -2,7 +2,6 @@
 
 #include <concepts>
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -75,7 +74,10 @@ enum class hpack_decode_status : std::uint8_t {
 // forms is called with two arguments.
 // Callback rejection stops further callbacks for the current header block while
 // still decoding the remaining bytes so the dynamic table stays synchronized.
-// A compression error or allocation failure poisons the decoder until `reset()`.
+// The callback and field views are borrowed only for synchronous delivery.
+// Keep the active implementation alive until decode() returns, even if moved.
+// Compression, allocation and callback failures poison that implementation
+// until reset(). A callback exception takes precedence over later decode errors.
 class hpack_decoder final {
 public:
     hpack_decoder();
@@ -96,39 +98,15 @@ public:
     template <typename callback>
         requires hpack_field_callback<callback>
     [[nodiscard]] hpack_decode_status decode(byte_view fragment, hpack_header_block_end block_end, callback&& callback_value) {
-        std::exception_ptr callback_failure;
-        auto invocation = [&callback_value, &callback_failure](std::string_view name, std::string_view value, [[maybe_unused]] hpack_indexing_policy indexing) {
-            if (callback_failure) {
-                return true;
+        auto borrowed = std::ref(callback_value);
+        return decode_with_callback(fragment, block_end, &borrowed, [](void* target, std::string_view name, std::string_view value, [[maybe_unused]] hpack_indexing_policy indexing) {
+            auto& invoke = static_cast<decltype(borrowed)*>(target)->get();
+            if constexpr (std::predicate<callback&, std::string_view, std::string_view>) {
+                return static_cast<bool>(std::invoke(invoke, std::move(name), std::move(value)));
+            } else {
+                return static_cast<bool>(std::invoke(invoke, std::move(name), std::move(value), std::move(indexing)));
             }
-            try {
-                if constexpr (std::predicate<callback&, std::string_view, std::string_view>) {
-                    return static_cast<bool>(std::invoke(callback_value, std::move(name), std::move(value)));
-                } else {
-                    return static_cast<bool>(std::invoke(callback_value, std::move(name), std::move(value), std::move(indexing)));
-                }
-            } catch (...) {
-                callback_failure = std::current_exception();
-                return true;
-            }
-        };
-        using invocation_type = decltype(invocation);
-        try {
-            auto result_value = decode_with_callback(fragment, block_end, std::addressof(invocation), [](void* target, std::string_view name, std::string_view value, hpack_indexing_policy indexing) {
-                return std::invoke(*static_cast<invocation_type*>(target), name, value, indexing);
-            });
-            if (callback_failure) {
-                poison();
-                std::rethrow_exception(callback_failure);
-            }
-            return result_value;
-        } catch (...) {
-            if (callback_failure) {
-                poison();
-                std::rethrow_exception(callback_failure);
-            }
-            throw;
-        }
+        });
     }
 
     template <typename callback>
@@ -152,7 +130,6 @@ public:
 private:
     using header_callback_type = bool (*)(void*, std::string_view, std::string_view, hpack_indexing_policy);
     [[nodiscard]] hpack_decode_status decode_with_callback(byte_view fragment, hpack_header_block_end block_end, void* target, header_callback_type callback);
-    void poison() noexcept;
 
     std::unique_ptr<detail::hpack_decoder> impl_;
 };

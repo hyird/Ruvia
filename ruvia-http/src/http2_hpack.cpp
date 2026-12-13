@@ -2,8 +2,8 @@
 
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <memory>
-#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -29,36 +29,28 @@ public:
     hpack_decoder(const hpack_decoder&) = delete;
     hpack_decoder& operator=(const hpack_decoder&) = delete;
 
-    void poison() noexcept {
-        poisoned_ = true;
-        in_fragment_sequence_ = false;
-        current_block_rejected_ = false;
-    }
-
     void reset() {
-        if (decoding_) {
+        if (phase_ == phase::decoding) {
             throw std::logic_error("HPACK decoder cannot reset during decoding");
         }
+        memory_.clear_allocation_failure();
         inflater_ = create_inflater();
-        poisoned_ = false;
-        in_fragment_sequence_ = false;
-        current_block_rejected_ = false;
+        phase_ = phase::ready;
     }
 
     void set_max_dynamic_table_size(std::uint32_t bytes) {
-        if (decoding_ || in_fragment_sequence_) {
-            throw std::logic_error("HPACK table size cannot change during decoding");
-        }
-        if (poisoned_) {
+        if (phase_ == phase::poisoned) {
             throw std::logic_error("HPACK decoder is poisoned until reset");
         }
-        const int result = nghttp2_hd_inflate_change_table_size(inflater_.get(), bytes);
-        if (result == NGHTTP2_ERR_NOMEM) {
-            poisoned_ = true;
-            memory_.rethrow_allocation_failure();
+        if (phase_ != phase::ready) {
+            throw std::logic_error("HPACK table size cannot change during decoding");
         }
+        const int result = nghttp2_hd_inflate_change_table_size(inflater_.get(), bytes);
         if (result != 0) {
-            poisoned_ = true;
+            phase_ = phase::poisoned;
+            if (result == NGHTTP2_ERR_NOMEM) {
+                memory_.rethrow_allocation_failure();
+            }
             throw std::invalid_argument("invalid HPACK dynamic table size");
         }
     }
@@ -68,26 +60,16 @@ public:
             throw std::invalid_argument("invalid HPACK header block end");
         }
         const bool end_headers = block_end == hpack_header_block_end::end_headers;
-        if (decoding_) {
+        if (phase_ == phase::decoding) {
             throw std::logic_error("nested HPACK decode on the same decoder");
         }
-        if (poisoned_) {
+        if (phase_ == phase::poisoned) {
             return hpack_decode_status::compression_error;
         }
-        struct decoding_guard final {
-            bool& decoding_;
-            explicit decoding_guard(bool& decoding) noexcept :
-                decoding_(decoding) {
-                decoding_ = true;
-            }
-            ~decoding_guard() {
-                decoding_ = false;
-            }
-            decoding_guard(const decoding_guard&) = delete;
-            decoding_guard& operator=(const decoding_guard&) = delete;
-        } guard(decoding_);
 
-        in_fragment_sequence_ = !end_headers;
+        bool rejected = phase_ == phase::rejected;
+        phase_ = phase::decoding;
+        std::exception_ptr callback_failure;
         const auto* cursor = reinterpret_cast<const std::uint8_t*>(fragment.data());
         auto remaining = fragment.size();
         for (;;) {
@@ -95,9 +77,10 @@ public:
             int flags = 0;
             const auto consumed = nghttp2_hd_inflate_hd3(inflater_.get(), &field, &flags, cursor, remaining, end_headers ? 1 : 0);
             if (consumed < 0) {
-                poisoned_ = true;
-                in_fragment_sequence_ = false;
-                current_block_rejected_ = false;
+                if (callback_failure) {
+                    break;
+                }
+                phase_ = phase::poisoned;
                 if (consumed == NGHTTP2_ERR_NOMEM) {
                     memory_.rethrow_allocation_failure();
                 }
@@ -105,22 +88,51 @@ public:
             }
             cursor += consumed;
             remaining -= static_cast<std::size_t>(consumed);
-            if ((flags & NGHTTP2_HD_INFLATE_EMIT) != 0 && !current_block_rejected_ && !callback(target, std::string_view(reinterpret_cast<const char*>(field.name), field.namelen), std::string_view(reinterpret_cast<const char*>(field.value), field.valuelen), (field.flags & NGHTTP2_NV_FLAG_NO_INDEX) != 0 ? hpack_indexing_policy::never_indexed : hpack_indexing_policy::allow_indexing)) {
-                current_block_rejected_ = true;
+            const bool emitted = (flags & NGHTTP2_HD_INFLATE_EMIT) != 0;
+            if (emitted && !rejected) {
+                const auto indexing = (field.flags & NGHTTP2_NV_FLAG_NO_INDEX) != 0 ? hpack_indexing_policy::never_indexed : hpack_indexing_policy::allow_indexing;
+                try {
+                    rejected = !callback(target, field_text(field.name, field.namelen), field_text(field.value, field.valuelen), indexing);
+                } catch (...) {
+                    // Drain without calling user code again. The wrapper may now
+                    // own a different inflater, so settle on this state alone.
+                    callback_failure = std::current_exception();
+                    rejected = true;
+                }
             }
             if ((flags & NGHTTP2_HD_INFLATE_FINAL) != 0) {
                 nghttp2_hd_inflate_end_headers(inflater_.get());
-                const bool rejected = std::exchange(current_block_rejected_, false);
-                in_fragment_sequence_ = false;
-                return rejected ? hpack_decode_status::callback_rejected : hpack_decode_status::accepted;
+                break;
             }
-            if (!end_headers && remaining == 0 && (flags & NGHTTP2_HD_INFLATE_EMIT) == 0) {
-                return current_block_rejected_ ? hpack_decode_status::callback_rejected : hpack_decode_status::accepted;
+            if (!end_headers && remaining == 0 && !emitted) {
+                break;
             }
         }
+        if (callback_failure) {
+            phase_ = phase::poisoned;
+            std::rethrow_exception(callback_failure);
+        }
+        if (end_headers) {
+            phase_ = phase::ready;
+        } else {
+            phase_ = rejected ? phase::rejected : phase::continuing;
+        }
+        return rejected ? hpack_decode_status::callback_rejected : hpack_decode_status::accepted;
     }
 
 private:
+    enum class phase : std::uint8_t {
+        ready,
+        decoding,
+        continuing,
+        rejected,
+        poisoned,
+    };
+
+    [[nodiscard]] static std::string_view field_text(const std::uint8_t* bytes, std::size_t size) noexcept {
+        return size == 0 ? std::string_view{} : std::string_view(reinterpret_cast<const char*>(bytes), size);
+    }
+
     struct inflater_deleter final {
         void operator()(nghttp2_hd_inflater* inflater) const noexcept {
             nghttp2_hd_inflate_del(inflater);
@@ -143,10 +155,7 @@ private:
     http_c_library_memory memory_;
     nghttp2_mem memory_table_;
     inflater_owner inflater_;
-    bool decoding_{false};
-    bool poisoned_{false};
-    bool in_fragment_sequence_{false};
-    bool current_block_rejected_{false};
+    phase phase_{phase::ready};
 };
 
 class hpack_encoder final {
@@ -160,6 +169,7 @@ public:
     hpack_encoder& operator=(const hpack_encoder&) = delete;
 
     void reset(std::uint32_t max_dynamic_table_bytes) {
+        memory_.clear_allocation_failure();
         deflater_ = create_deflater(max_dynamic_table_bytes, false);
         poisoned_ = false;
     }
@@ -321,12 +331,6 @@ void hpack_decoder::set_max_dynamic_table_size(hpack_table_size bytes_value) {
 
 hpack_decode_status hpack_decoder::decode_with_callback(byte_view fragment, hpack_header_block_end block_end, void* target, header_callback_type callback_value) {
     return impl_->decode(fragment, block_end, target, callback_value);
-}
-
-void hpack_decoder::poison() noexcept {
-    if (impl_) {
-        impl_->poison();
-    }
 }
 
 hpack_encoder::hpack_encoder(hpack_table_size max_dynamic_table_bytes) :

@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -453,6 +454,37 @@ TEST(Ruvia, http2_omitted_framing_hint_does_not_grow_warmed_response_fields) {
     const auto hinted = exercise_warmed_outbound_compression(reference.allocations_, "chunked");
     EXPECT_FALSE(hinted.failed_);
     EXPECT_FALSE(hinted.terminal_);
+}
+
+TEST(Ruvia, hpack_decoder_preserves_callback_failure_when_draining_runs_out_of_memory) {
+    constexpr std::string_view block = "\x82\x40\x01x\x01y";
+    struct callback_failure final {};
+    for (const bool fail_callback : {false, true}) {
+        ruvia::hpack_decoder decoder;
+        const auto decode = [&] {
+            // Only the second field needs literal storage. Arm the fault
+            // after the static index has reached the application.
+            std::optional<allocation_scope> fault;
+            (void)decoder.decode(block, [&](auto, auto) {
+                fault.emplace(0);
+                if (fail_callback) {
+                    throw callback_failure{};
+                }
+                return true;
+            });
+        };
+        if (fail_callback) {
+            EXPECT_THROW(decode(), callback_failure);
+        } else {
+            EXPECT_THROW(decode(), std::bad_alloc);
+        }
+        const auto accept = [](auto, auto) {
+            return true;
+        };
+        EXPECT_EQ(decoder.decode("\x82", accept), ruvia::hpack_decode_status::compression_error);
+        decoder.reset();
+        EXPECT_EQ(decoder.decode(block, accept), ruvia::hpack_decode_status::accepted);
+    }
 }
 
 TEST(Ruvia, hpack_bulk_encoding_of_one_field_needs_no_extra_allocation) {
