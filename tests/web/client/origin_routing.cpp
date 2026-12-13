@@ -7,6 +7,7 @@
 #include <exception>
 #include <future>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -1138,6 +1139,91 @@ TEST(Ruvia, http_client_worker_idle_bound_spans_aliases) {
     });
     ASSERT_EQ(first_peer.connections_.size(), 1U);
     EXPECT_TRUE(first_peer.connections_[0].closed_);
+}
+
+TEST(Ruvia, http_client_redirect_ranks_equivalent_ipv6_origins_by_tls_then_registration) {
+    using namespace origin_routing_tests;
+    ruvia::test::tls_identity identity("source.example", "DNS:source.example,DNS:fallback.example");
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    routing_peer source(io, &identity.context_);
+    routing_peer destination(io, &identity.context_);
+    source.redirect_location_ = "https://[2001:0db8:0:0:0:0:0:1]:443/landing";
+    const auto config = [&identity](std::string_view alias, std::string_view url, const routing_peer& peer, std::string_view name) {
+        return ruvia::http_client_config{.alias_ = alias, .base_url_ = url, .dial_host_ = "127.0.0.1", .dial_port_ = peer.port(), .versions_ = {.http2_ = false}, .tls_ = {.ca_file_ = identity.ca_file_, .server_name_ = std::string(name)}};
+    };
+    // The first TLS match is neither the first alias lexically nor the literal
+    // spelling in Location. The earliest registration is a different profile.
+    const std::array configs{
+        config("default", "https://source.example", source, "source.example"),
+        config("fallback", "https://[2001:0db8:0:0:0:0:0:1]", destination, "fallback.example"),
+        config("z-first", "https://[2001:db8::1]", destination, "source.example"),
+        config("a-second", "https://[2001:0db8:0:0:0:0:0:1]", destination, "source.example"),
+    };
+    run_clients(attachment, {&source, &destination}, configs, {}, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        for (const auto alias : {"a-second", "z-first", "fallback"}) {
+            auto response = unwrap_client(co_await client.ref().get("/redirect").send());
+            EXPECT_TRUE(response.ok());
+            const auto body = unwrap_client(co_await response.bytes());
+            EXPECT_EQ(body.text(), "/landing");
+            EXPECT_TRUE(client.remove(alias));
+        }
+    });
+    ASSERT_EQ(destination.connections_.size(), 2U);
+    EXPECT_EQ(destination.connections_[0].server_name_, "source.example");
+    EXPECT_EQ(destination.connections_[0].authorities_, (std::deque<std::string>{"[2001:db8::1]", "[2001:db8::1]"}));
+    EXPECT_EQ(destination.connections_[1].server_name_, "fallback.example");
+    EXPECT_EQ(destination.connections_[1].authorities_, (std::deque<std::string>{"[2001:0db8:0:0:0:0:0:1]"}));
+}
+
+TEST(Ruvia, http_client_redirect_tracks_registered_uri_hosts_across_alias_updates) {
+    using namespace origin_routing_tests;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io);
+    routing_peer source(io, nullptr);
+    routing_peer destination(io, nullptr);
+    const auto source_url = "http://127.0.0.1:" + std::to_string(source.port());
+    const ruvia::http_client_config initial{.base_url_ = source_url};
+    run_client(io, attachment, {&source, &destination}, initial, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        const auto check = [&](std::string_view location, ruvia::http_status_code status) -> ruvia::task<void> {
+            source.redirect_location_ = location;
+            auto response = unwrap_client(co_await client.ref().get("/redirect").send());
+            EXPECT_EQ(response.status(), status) << location;
+            (void)unwrap_client(co_await response.bytes());
+        };
+        ruvia::http_client_config target{.alias_ = "target", .base_url_ = "http://v1.example", .dial_host_ = "127.0.0.1", .dial_port_ = destination.port()};
+        co_await client.upsert(target);
+        co_await check("http://[v1.example]/ip-literal", ruvia::http_status::found);
+        co_await check("http://%56%31.Example:80/hit", ruvia::http_status::ok);
+        co_await check("http://v1.example:0/wrong-port", ruvia::http_status::found);
+        ruvia::http_client_config other{.alias_ = "before", .base_url_ = "http://other.example", .dial_host_ = "127.0.0.1", .dial_port_ = destination.port()};
+        co_await client.upsert(other);
+        target.base_url_ = "http://new.example:8080";
+        co_await client.upsert(target);
+        co_await check("http://v1.example/old", ruvia::http_status::found);
+        co_await check("http://New.Example:8080/new", ruvia::http_status::ok);
+        EXPECT_TRUE(client.remove("before"));
+        co_await check("http://new.example:8080/rebased", ruvia::http_status::ok);
+        target.base_url_ = "http://";
+        target.address_validator_ = std::make_shared<const ruvia::http_client_address_validator>([](const ruvia::ip_address& ip, ruvia::port_number) {
+            return ip.is_loopback();
+        });
+        co_await client.upsert(target);
+        co_await check("http://new.example:8080/removed", ruvia::http_status::found);
+        other.base_url_ = "http://AGAIN.example";
+        co_await client.upsert(other);
+        target.base_url_ = "http://again.example";
+        co_await client.upsert(target);
+        co_await check("http://again.example/restored", ruvia::http_status::ok);
+        EXPECT_TRUE(client.remove("target"));
+        co_await client.upsert(target);
+        co_await check("http://again.example/readded", ruvia::http_status::ok);
+    });
+    ASSERT_EQ(destination.connections_.size(), 4U);
+    EXPECT_EQ(destination.connections_[0].authorities_, (std::deque<std::string>{"v1.example"}));
+    EXPECT_EQ(destination.connections_[1].authorities_, (std::deque<std::string>{"new.example:8080", "new.example:8080"}));
+    EXPECT_EQ(destination.connections_[2].authorities_, (std::deque<std::string>{"again.example"}));
+    EXPECT_EQ(destination.connections_[3].authorities_, (std::deque<std::string>{"AGAIN.example"}));
 }
 
 TEST(Ruvia, http_client_alias_without_a_fixed_origin_routes_each_request_to_its_authority) {

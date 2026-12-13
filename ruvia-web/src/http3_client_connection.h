@@ -12,7 +12,6 @@
 #include <asio/ip/udp.hpp>
 #include <asio/ssl/context.hpp>
 
-#include "http_client_config_storage.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
 #include "ruvia/http_priority.h"
@@ -86,9 +85,6 @@ public:
     [[nodiscard]] const http3_client_route& route() const noexcept {
         return route_;
     }
-    [[nodiscard]] const http_origin_pool_key& origin_key() const noexcept {
-        return origin_key_;
-    }
     // The current QUIC peer while a session is open.
     [[nodiscard]] std::optional<asio::ip::udp::endpoint> peer_endpoint() const noexcept;
     [[nodiscard]] bool serves(std::string_view host, std::uint16_t port, std::string_view server_name) const noexcept;
@@ -101,7 +97,6 @@ public:
     // Nothing runs on or borrows this owner any longer; the pool may destroy it.
     [[nodiscard]] bool reclaimable() const noexcept;
 
-    bool fresh_{false};
     // Requests the pool routed here that have not released it yet.
     std::size_t users_{0};
     // Order in which the owner last turned idle (larger is newer); 0 in use.
@@ -113,7 +108,6 @@ private:
     [[nodiscard]] task<void> select_endpoint(bool allow_early, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& response);
     http3_client_tls& tls_;
     http3_client_route route_;
-    http_origin_pool_key origin_key_;
     std::size_t index_;
     std::uint64_t serial_;
     std::unique_ptr<session> session_;

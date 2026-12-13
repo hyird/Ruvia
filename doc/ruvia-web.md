@@ -3912,6 +3912,7 @@ co_return c.text(std::move(*body).take_text());
 | `body().pipe_to(writer)`、`pipe_to(c)` / `pipe_to(stream)` | 约束整次转发，返回 `http_client_failure`。全文转发已提交头后中止下游；仅转发正文时，若只是本次等待上游被中断且上游仍可读，可续传，若下游写入被中断则中止下游 |
 
 - **重定向**：默认最多 5 跳，只跟随同一 origin 或当前拥有者已注册的其他 origin，未知 origin 或 HTTPS → HTTP 降级返回原响应。`OPTIONS *` 的相对 `Location` 以 origin 根路径解析（RFC 9112 §3.3）。`on_redirect` 可在每一跳观察并停止；后续跳的期限与首跳共用同一绝对截止期。
+- **跨源选池**：按 scheme、URI 主机和有效端口匹配固定 origin；IPv6 按地址比较，主机名忽略 ASCII 大小写，未保留字符的百分号编码与原字符等价。多个 alias 匹配时，HTTPS 优先沿用当前 TLS 配置，再按注册先后选择；原地替换保留顺序，删除后重新注册排在末尾。
 - **全文转发**：`response.pipe_to(c)` 与 `response.pipe_to(request_stream)` 共用提交、正文消费与结束主链；转发状态、端到端字段、未读正文与 Trailer，移除逐跳与 `Connection` 命名字段。
 - **透明中继**：完整 `pipe_to()` 拒绝转发已启用自动解码且带 `Cache-Control: no-transform` 的上游正文（RFC 9110 §7.7），在提交下游前抛 `std::logic_error`，即使已取出响应头亦然。为原样转发，在上游请求设置 `decode_content_ = false`；普通客户端读取仍按配置解码。
 - **转发校验元数据**：`pipe_to()` 按实际发出的内容与选定表示处理头、尾字段和 `Trailer` 声明。解码时丢弃原摘要并弱化强 `ETag`；调用方已消费部分或全部正文时丢弃原正文和表示的摘要及 `ETag`。把上游正文响应转发给 HEAD 时仅移除不再适用的正文摘要；把上游 HEAD 转发成空正文时，不把原表示的摘要或 `ETag` 用于空正文（RFC 9110 §8.8.3.3、RFC 9530 §§2–3）。

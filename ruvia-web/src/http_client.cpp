@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -16,14 +18,16 @@
 
 #include <asio/io_context.hpp>
 
+#include "fnv1a.h"
 #include "http_client_config_storage.h"
 #include "http_client_pool.h"
 #include "http_client_registry.h"
+#include "http_uri_host.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/client_lifecycle.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/event_loop.h"
-#include "ruvia/http_authority.h"
+#include "ruvia/http_client_redirect.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_message.h"
 #include "ruvia/operation_options.h"
@@ -37,10 +41,10 @@
 namespace ruvia::detail {
 namespace {
 
-// Reject invalid aliases before any pool or alias-index storage is allocated.
-template <typename config_type>
-void validate_http_client_configs(std::span<const config_type> definitions) {
-    validate_capability_aliases(definitions, "HTTP client alias must not be empty", "duplicate HTTP client alias");
+[[nodiscard]] std::uint64_t origin_hash(http_scheme scheme, std::string_view host, std::uint16_t port) noexcept {
+    auto hash = fnv1a_accumulate_byte(http_uri_host_hash(host), static_cast<unsigned char>(scheme));
+    hash = fnv1a_accumulate_byte(hash, static_cast<unsigned char>(port >> 8));
+    return fnv1a_accumulate_byte(hash, static_cast<unsigned char>(port));
 }
 
 }  // namespace
@@ -63,7 +67,6 @@ http_client_registry::http_client_registry(asio::io_context& io_context, const w
     services_(services),
     retirements_(worker_),
     preparations_(worker_) {
-    validate_http_client_configs(definitions);
     initialize(definitions);
 }
 
@@ -73,20 +76,30 @@ http_client_registry::http_client_registry(asio::io_context& io_context, const w
     services_(services),
     retirements_(worker_),
     preparations_(worker_) {
-    validate_http_client_configs(configs);
     initialize(configs);
 }
 
 template <typename config_type>
 void http_client_registry::initialize(std::span<const config_type> configs) {
+    validate_capability_aliases(configs, "HTTP client alias must not be empty", "duplicate HTTP client alias");
     aliases_.reserve(configs.size());
+    std::size_t fixed = 0;
     for (const auto& config : configs) {
         auto pool = std::make_shared<http_client_pool>(io_context_, worker_, startup_config(config), services_);
-        const std::string_view alias_view(config.alias_);
-        const auto pos = std::ranges::lower_bound(aliases_, alias_view, std::less<>{}, &alias_binding::alias_);
-        aliases_.insert(pos, alias_binding{std::string(alias_view), std::move(pool), next_origin_order_++});
+        if (pool->config().fixed_origin_) {
+            ++fixed;
+        }
+        aliases_.push_back({std::string(std::string_view(config.alias_)), std::move(pool), next_origin_order_++});
     }
-    commit_origin_index(build_origin_index());
+    std::ranges::sort(aliases_, {}, &alias_binding::alias_);
+    origins_.reserve(fixed);
+    for (std::size_t i = 0; i < aliases_.size(); ++i) {
+        const auto& cfg = aliases_[i].pool_->config();
+        if (cfg.fixed_origin_) {
+            origins_.push_back({origin_hash(cfg.scheme_, cfg.uri_host_, cfg.port_), i});
+        }
+    }
+    std::ranges::sort(origins_, {}, &origin_slot::hash_);
 }
 
 http_client_registry::~http_client_registry() = default;
@@ -151,22 +164,41 @@ task<void> http_client_registry::prepare_origin(preparation_owner_type input, op
 
 void http_client_registry::publish(std::string alias, pool_owner_type replacement) {
     const auto position = std::ranges::lower_bound(aliases_, std::string_view(alias), std::less<>{}, &alias_binding::alias_);
-    if (position != aliases_.end() && position->alias_ == alias) {
-        auto next_index = build_origin_index(&*position, &replacement, nullptr);
+    const auto index = static_cast<std::size_t>(position - aliases_.begin());
+    const bool replacing = position != aliases_.end() && position->alias_ == alias;
+    std::optional<origin_slot> next;
+    if (const auto& cfg = replacement->config(); cfg.fixed_origin_) {
+        next.emplace(origin_slot{origin_hash(cfg.scheme_, cfg.uri_host_, cfg.port_), index});
+        // Prepare the only potentially throwing part of index publication.
+        const auto count = origins_.size();
+        if (count == origins_.capacity() && (!replacing || !position->pool_->config().fixed_origin_)) {
+            if (count == origins_.max_size()) {
+                throw std::length_error("HTTP client origin index is full");
+            }
+            origins_.reserve(count + (std::min)(count + 1, origins_.max_size() - count));
+        }
+    }
+    if (replacing) {
         auto joining = position->pool_->join();
-        retirements_.spawn(retire_origin(position, std::move(replacement), std::move(next_index), std::move(joining)));
+        retirements_.spawn(retire_origin(index, std::move(replacement), next, std::move(joining)));
         return;
     }
     if (next_origin_order_ == (std::numeric_limits<std::size_t>::max)()) {
         throw std::length_error("HTTP client origin registration order is exhausted");
     }
-    alias_binding binding{std::move(alias), std::move(replacement), next_origin_order_};
-    auto next_index = build_origin_index(nullptr, nullptr, &binding);
-    const auto insert_offset = static_cast<std::ptrdiff_t>(position - aliases_.begin());
-    aliases_.reserve(aliases_.size() + 1);
-    aliases_.insert(aliases_.begin() + insert_offset, std::move(binding));
+    const bool appending = position == aliases_.end();
+    aliases_.insert(position, alias_binding{std::move(alias), std::move(replacement), next_origin_order_});
     ++next_origin_order_;
-    commit_origin_index(std::move(next_index));
+    if (!appending) {
+        for (auto& slot : origins_) {
+            if (slot.alias_index_ >= index) {
+                ++slot.alias_index_;
+            }
+        }
+    }
+    if (next) {
+        insert_origin(*next);
+    }
 }
 
 bool http_client_registry::remove(std::string_view alias) {
@@ -176,59 +208,44 @@ bool http_client_registry::remove(std::string_view alias) {
     if (position == aliases_.end() || position->alias_ != alias) {
         return false;
     }
-    const pool_owner_type empty_pool;
-    auto next_index = build_origin_index(&*position, &empty_pool, nullptr);
+    const auto index = static_cast<std::size_t>(position - aliases_.begin());
     auto joining = position->pool_->join();
-    retirements_.spawn(retire_origin(position, {}, std::move(next_index), std::move(joining)));
+    retirements_.spawn(retire_origin(index, {}, std::nullopt, std::move(joining)));
     return true;
 }
 
-task<void> http_client_registry::retire_origin(alias_map_type::iterator position, pool_owner_type replacement, origin_index next_index, task<void> joining) {
-    // task_scope allocates its child before starting this coroutine, and
-    // next_index is built ahead of time. Everything through publication is
-    // then noexcept: a failed admission changes nothing.
-    auto retired = std::exchange(position->pool_, std::move(replacement));
-    if (!position->pool_) {
-        aliases_.erase(position);
+void http_client_registry::insert_origin(origin_slot slot) noexcept {
+    const auto position = std::ranges::lower_bound(origins_, slot.hash_, {}, &origin_slot::hash_);
+    origins_.insert(position, slot);
+}
+
+task<void> http_client_registry::retire_origin(std::size_t index, pool_owner_type replacement, std::optional<origin_slot> next, task<void> joining) {
+    // task_scope admits the child before starting it. Publish without allocating
+    // or suspending, then let close callbacks observe the new bindings.
+    auto retired = std::exchange(aliases_[index].pool_, std::move(replacement));
+    if (retired->config().fixed_origin_) {
+        const auto old = std::ranges::find(origins_, index, &origin_slot::alias_index_);
+        if (!next || next->hash_ != old->hash_) {
+            origins_.erase(old);
+        } else {
+            next.reset();
+        }
     }
-    commit_origin_index(std::move(next_index));
+    if (next) {
+        insert_origin(*next);
+    }
+    if (!aliases_[index].pool_) {
+        aliases_.erase(aliases_.begin() + static_cast<std::ptrdiff_t>(index));
+        if (index != aliases_.size()) {
+            for (auto& slot : origins_) {
+                if (slot.alias_index_ > index) {
+                    --slot.alias_index_;
+                }
+            }
+        }
+    }
     retired->close_now();
     co_await std::move(joining);
-}
-
-http_client_registry::origin_index http_client_registry::build_origin_index(const alias_binding* replaced, const pool_owner_type* replacement, const alias_binding* added) const {
-    origin_index index;
-    const auto record = [](origin_pool_map_type& target, http_origin_pool_key key, std::size_t order, const pool_owner_type& pool) {
-        auto [it, inserted] = target.try_emplace(std::move(key), origin_pool_entry{order, pool});
-        if (!inserted && order < it->second.order_) {
-            it->second.order_ = order;
-            it->second.pool_ = pool;
-        }
-    };
-    const auto record_pool = [&record, &index](std::size_t order, const pool_owner_type& pool) {
-        if (!pool || !pool->config().fixed_origin_) {
-            return;
-        }
-        const auto& cfg = pool->config();
-        const auto host_view = origin_pool_key_host(cfg.uri_host_, cfg.dial_host_);
-        record(index.pools_, make_http_origin_pool_key(cfg.scheme_, host_view, cfg.port_, cfg.tls_profile_id()), order, pool);
-        record(index.fallback_pools_, http_origin_pool_key{.scheme_ = cfg.scheme_, .host_ = canonicalize_origin_host(host_view), .port_ = cfg.port_, .tls_profile_id_ = 0}, order, pool);
-    };
-    for (const auto& binding : aliases_) {
-        const auto& pool = (&binding == replaced) ? *replacement : binding.pool_;
-        record_pool(binding.order_, pool);
-    }
-    if (added != nullptr) {
-        record_pool(added->order_, added->pool_);
-    }
-    return index;
-}
-
-void http_client_registry::commit_origin_index(origin_index&& next) noexcept {
-    origin_pools_.swap(next.pools_);
-    origin_fallback_pools_.swap(next.fallback_pools_);
-    next.pools_.clear();
-    next.fallback_pools_.clear();
 }
 
 void http_client_registry::close_now() noexcept {
@@ -267,23 +284,22 @@ task<void> http_client_registry::join() {
     }
 }
 
-http_client_ref http_client_registry::get_single_or_default(operation_scope& scope, stop_token host_stop) const {
-    if (aliases_.size() == 1) {
-        if (closing_) {
-            throw http_client_error(make_error_code(http_client_errc::closing), "http client registry is closing", std::nullopt, nullptr, false);
-        }
-        const auto& binding = aliases_.front();
-        http_client_ref result(*binding.pool_, scope);
-        result.pool_owner_ = binding.pool_;
-        result.registry_ = this;
-        result.host_stop_token_ = std::move(host_stop);
-        return result;
-    }
-    return get(scope, std::move(host_stop));
+http_client_ref http_client_registry::bind(const alias_binding& binding, operation_scope& scope, stop_token host_stop) const {
+    http_client_ref result(*binding.pool_, scope);
+    result.pool_owner_ = binding.pool_;
+    result.registry_ = this;
+    result.host_stop_token_ = std::move(host_stop);
+    return result;
 }
 
-http_client_ref http_client_registry::get(operation_scope& scope, stop_token host_stop) const {
-    return get(default_capability_alias, scope, std::move(host_stop));
+http_client_ref http_client_registry::get_single_or_default(operation_scope& scope, stop_token host_stop) const {
+    if (aliases_.size() != 1) {
+        return get(default_capability_alias, scope, std::move(host_stop));
+    }
+    if (closing_) {
+        throw http_client_error(make_error_code(http_client_errc::closing), "http client registry is closing", std::nullopt, nullptr, false);
+    }
+    return bind(aliases_.front(), scope, std::move(host_stop));
 }
 
 http_client_ref http_client_registry::get(std::string_view alias, operation_scope& scope, stop_token host_stop) const {
@@ -294,65 +310,30 @@ http_client_ref http_client_registry::get(std::string_view alias, operation_scop
     if (found == aliases_.end() || found->alias_ != alias) {
         throw http_client_error(make_error_code(http_client_errc::not_configured), "named HTTP client is not configured", std::nullopt, nullptr, false);
     }
-    http_client_ref result(*found->pool_, scope);
-    result.pool_owner_ = found->pool_;
-    result.registry_ = this;
-    result.host_stop_token_ = std::move(host_stop);
-    return result;
+    return bind(*found, scope, std::move(host_stop));
 }
 
-std::shared_ptr<http_client_pool> http_client_registry::find_origin(http_scheme scheme, std::string_view authority, std::uint64_t preferred_tls_profile_id) const {
+std::shared_ptr<http_client_pool> http_client_registry::find_origin(const http_client_resolved_redirect& target, std::uint64_t preferred_tls_profile_id) const {
     if (closing_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client registry is closing", std::nullopt, nullptr, false);
     }
-    const auto parsed = parse_http_authority(authority);
-    if (!parsed || parsed->host().empty() || parsed->port_kind() == http_authority_port_kind::empty) {
-        return {};
-    }
-    const std::uint16_t default_port = scheme == http_scheme::https ? 443 : 80;
-    const std::uint16_t port = parsed->effective_port(port_number(default_port)).value();
-    if (port == 0) {
-        return {};
-    }
-    if (scheme != http_scheme::https || preferred_tls_profile_id != 0) {
-        const auto exact_key = make_http_origin_pool_key_view(scheme, parsed->host(), port, preferred_tls_profile_id);
-        if (const auto exact_it = origin_pools_.find(exact_key); exact_it != origin_pools_.end()) {
-            return exact_it->second.pool_;
+    const auto hash = origin_hash(target.scheme(), target.host(), target.port().value());
+    const alias_binding* exact = nullptr;
+    const alias_binding* fallback = nullptr;
+    auto slot = std::ranges::lower_bound(origins_, hash, {}, &origin_slot::hash_);
+    for (; slot != origins_.end() && slot->hash_ == hash; ++slot) {
+        const auto& binding = aliases_[slot->alias_index_];
+        const auto& cfg = binding.pool_->config();
+        if (cfg.scheme_ != target.scheme() || cfg.port_ != target.port().value() || !http_uri_host_equals(cfg.uri_host_, target.host())) {
+            continue;
+        }
+        auto*& match = cfg.tls_profile_id() == preferred_tls_profile_id ? exact : fallback;
+        if (match == nullptr || binding.order_ < match->order_) {
+            match = &binding;
         }
     }
-    if (scheme == http_scheme::https) {
-        const auto fallback_key = http_origin_pool_key_view{.scheme_ = scheme, .host_ = strip_ipv6_brackets(parsed->host()), .port_ = port, .tls_profile_id_ = 0};
-        if (const auto fallback_it = origin_fallback_pools_.find(fallback_key); fallback_it != origin_fallback_pools_.end()) {
-            return fallback_it->second.pool_;
-        }
-    }
-    if (!parsed->host().empty() && (parsed->host().front() == '[' || parsed->host().find('%') != std::string_view::npos)) {
-        std::optional<origin_pool_entry> exact_match;
-        std::optional<origin_pool_entry> fallback_match;
-        for (const auto& binding : aliases_) {
-            if (!binding.pool_ || !binding.pool_->config().fixed_origin_) {
-                continue;
-            }
-            const auto& cfg = binding.pool_->config();
-            if (cfg.scheme_ != scheme || !http_authorities_equal(borrowed_text(std::string_view(cfg.authority_)), borrowed_text(authority), port_number(default_port))) {
-                continue;
-            }
-            if (scheme != http_scheme::https || (preferred_tls_profile_id != 0 && cfg.tls_profile_id() == preferred_tls_profile_id)) {
-                if (!exact_match || binding.order_ < exact_match->order_) {
-                    exact_match.emplace(origin_pool_entry{binding.order_, binding.pool_});
-                }
-            } else if (!fallback_match || binding.order_ < fallback_match->order_) {
-                fallback_match.emplace(origin_pool_entry{binding.order_, binding.pool_});
-            }
-        }
-        if (exact_match) {
-            return exact_match->pool_;
-        }
-        if (fallback_match) {
-            return fallback_match->pool_;
-        }
-    }
-    return {};
+    const auto* selected = exact != nullptr ? exact : fallback;
+    return selected != nullptr ? selected->pool_ : nullptr;
 }
 
 class http_client_state final : public std::enable_shared_from_this<http_client_state> {

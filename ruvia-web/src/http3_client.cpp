@@ -1602,14 +1602,13 @@ bool http3_client_connection::active() const noexcept {
 http3_client_connection::http3_client_connection(http_client_pool& pool, http3_client_tls& tls, std::size_t index, std::uint64_t serial, std::string_view host, std::uint16_t port, std::string_view server_name) :
     tls_(tls),
     route_{.host_ = std::string(host), .port_ = port, .server_name_ = std::string(server_name)},
-    origin_key_(make_http_origin_pool_key(http_scheme::https, origin_pool_key_host(server_name, host), port, pool.config().tls_profile_id())),
     index_(index),
     serial_(serial),
     session_(std::make_unique<session>(pool, tls_, route_, index)),
     race_(std::make_unique<address_race>(pool, tls_, route_, index)) {}
 http3_client_connection::~http3_client_connection() = default;
 bool http3_client_connection::serves(std::string_view host, std::uint16_t port, std::string_view server_name) const noexcept {
-    return !fresh_ && !race_->retired_ && route_.port_ == port && http_ascii_equals_ignore_case(route_.host_, host) && http_ascii_equals_ignore_case(route_.server_name_, server_name);
+    return !race_->retired_ && route_.port_ == port && http_ascii_equals_ignore_case(route_.host_, host) && http_ascii_equals_ignore_case(route_.server_name_, server_name);
 }
 std::optional<asio::ip::udp::endpoint> http3_client_connection::peer_endpoint() const noexcept {
     if (!session_ || !session_->open_) {

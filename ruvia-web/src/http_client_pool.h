@@ -13,7 +13,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unordered_map>
 #include <vector>
 
 #include <asio/io_context.hpp>
@@ -398,7 +397,18 @@ private:
 #ifdef RUVIA_ENABLE_HTTP2
     struct http2_push_driver;
 #endif
-    using connection_owner_type = std::unique_ptr<http_client_connection>;
+    struct route_slot final {
+        std::uint64_t hash_;
+        std::size_t index_;
+    };
+    template <typename connection_type>
+    struct connection_slots final {
+        // Responses identify an owner by position and serial. Only the reuse
+        // index is sorted; fresh connections never enter it.
+        std::vector<std::unique_ptr<connection_type>> owners_;
+        std::vector<route_slot> routes_;
+        std::size_t first_free_{};
+    };
 
 #ifdef RUVIA_ENABLE_HTTP2
     [[nodiscard]] task<void> run_http2_push(std::unique_ptr<http2_push_driver> driver);
@@ -411,17 +421,13 @@ private:
     [[nodiscard]] task<void> execute_tcp_request(const http_client_request_storage& request, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
     // Unified connection-slot lifecycle helpers across TCP and HTTP/3 pools.
     template <typename callback_type>
-    void for_each_connection(callback_type&& callback);
-    template <typename callback_type>
     void for_each_connection(callback_type&& callback) const;
     template <typename predicate_type>
     [[nodiscard]] bool any_connection(predicate_type&& predicate) noexcept;
-    template <typename predicate_type>
-    [[nodiscard]] bool any_connection(predicate_type&& predicate) const noexcept;
-    template <typename owner_type>
-    [[nodiscard]] bool reclaim_connection_slots(std::vector<owner_type>& owners) noexcept;
-    template <typename owner_type, typename factory_type>
-    [[nodiscard]] auto* emplace_connection_slot(std::vector<owner_type>& owners, bool fresh, factory_type&& factory);
+    template <typename connection_type>
+    [[nodiscard]] bool reclaim_connection_slots(connection_slots<connection_type>& slots) noexcept;
+    template <typename connection_type, typename factory_type>
+    [[nodiscard]] connection_type* emplace_connection_slot(connection_slots<connection_type>& slots, std::optional<std::uint64_t> reuse_hash, factory_type&& factory);
     template <typename connection_type>
     void claim_connection(connection_type& connection, request_admission& admission) noexcept;
     template <typename connection_type>
@@ -437,8 +443,6 @@ private:
     // recently used idle connection (reclaimed later).
     [[nodiscard]] bool admits_new_connection() noexcept;
     void mark_idle(std::uint64_t& idle_order, bool multiplexed) noexcept;
-    void register_origin_slot(const http_origin_pool_key& key, bool http3, std::size_t index);
-    void unregister_origin_slot(const http_origin_pool_key& key, bool http3, std::size_t index) noexcept;
     void enforce_idle_limits() noexcept;
     void start_reclaimer();
     [[nodiscard]] task<void> run_reclaimer();
@@ -493,28 +497,13 @@ private:
     bool tls_ready_{};
     std::shared_ptr<http_client_cancellation_target> cancellation_target_;
     task_scope background_tasks_;
-    struct origin_connection_bucket final {
-        // Construct the first slot with the map node: if it cannot be
-        // allocated, try_emplace publishes neither the key nor an empty bucket.
-        origin_connection_bucket(bool http3, std::size_t index) {
-            slots(http3).push_back(index);
-        }
-        [[nodiscard]] std::vector<std::size_t>& slots(bool http3) noexcept {
-            return http3 ? http3_slots_ : tcp_slots_;
-        }
-
-        std::vector<std::size_t> tcp_slots_;
-        std::vector<std::size_t> http3_slots_;
-    };
-    using origin_bucket_map_type = std::unordered_map<http_origin_pool_key, origin_connection_bucket, http_origin_pool_key_hash, http_origin_pool_key_equal>;
     struct idle_slot final {
         std::size_t index_;
         std::uint64_t order_;
         bool http3_;
     };
     [[nodiscard]] std::optional<idle_slot> oldest_idle_slot(std::optional<bool> multiplexed) const noexcept;
-    // Owners stay at one address; a null entry is a free position.
-    std::vector<connection_owner_type> connections_;
+    connection_slots<http_client_connection> connections_;
 #ifdef RUVIA_ENABLE_HTTP3
     // Bounded by http3_.max_alt_svc_entries_ across routes, least recently
     // used first out.
@@ -522,9 +511,8 @@ private:
     std::uint64_t alternative_clock_{};
     // Created with the first HTTP/3 connection.
     std::unique_ptr<http3_client_tls> http3_tls_{};
-    std::vector<std::unique_ptr<http3_client_connection>> http3_connections_{};
+    connection_slots<http3_client_connection> http3_connections_;
 #endif
-    origin_bucket_map_type origin_buckets_;
     worker_signal admission_signal_;
     worker_signal reclaim_signal_;
     admission_waiter* admission_waiters_{};

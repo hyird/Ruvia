@@ -29,6 +29,7 @@
 #include <asio/ssl/context.hpp>
 #include <tl/expected.hpp>
 
+#include "fnv1a.h"
 #include "http1_client_exchange.h"
 #include "http3_client_connection.h"
 #include "http_client_config_storage.h"
@@ -36,6 +37,7 @@
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
 #include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
@@ -76,16 +78,15 @@ void throw_if_abandoned(const http_client_response_state& state_value) {
     }
 }
 
-// Position for a new connection owner: the first free entry, else appended.
-// Existing owners never move; only the vector of owner pointers may grow.
-template <typename owner_type>
-[[nodiscard]] std::size_t free_connection_position(std::vector<owner_type>& owners) {
-    const auto free = std::ranges::find(owners, nullptr, &owner_type::get);
-    if (free != owners.end()) {
-        return static_cast<std::size_t>(free - owners.begin());
+// Scheme and TLS profile are fixed for the pool. The hash only narrows the
+// candidates; serves() still checks both transport names, port and protocol.
+[[nodiscard]] std::uint64_t transport_route_hash(std::string_view dial_host, std::uint16_t port, std::string_view server_name) noexcept {
+    auto hash = fnv1a_offset_basis;
+    for (const char ch : server_name.empty() ? dial_host : server_name) {
+        hash = fnv1a_accumulate_byte(hash, http_ascii_to_lower(static_cast<unsigned char>(ch)));
     }
-    owners.emplace_back(nullptr, typename owner_type::deleter_type{});
-    return owners.size() - 1;
+    hash = fnv1a_accumulate_byte(hash, static_cast<unsigned char>(port >> 8));
+    return fnv1a_accumulate_byte(hash, static_cast<unsigned char>(port));
 }
 
 template <typename owner_type>
@@ -673,7 +674,7 @@ task<void> http_client_pool::join() {
         co_await dns_changed_.wait();
     }
 #ifdef RUVIA_ENABLE_HTTP3
-    for (auto& connection_value : http3_connections_) {
+    for (auto& connection_value : http3_connections_.owners_) {
         if (connection_value) {
             co_await connection_value->join();
         }
@@ -686,11 +687,9 @@ task<void> http_client_pool::join() {
     advertisements_.retire();
     response_memory_.reset();
     {
-        decltype(connections_) retired_connections;
-        retired_connections.swap(connections_);
+        auto retired_connections = std::exchange(connections_, {});
 #ifdef RUVIA_ENABLE_HTTP3
-        decltype(http3_connections_) retired_http3;
-        retired_http3.swap(http3_connections_);
+        auto retired_http3 = std::exchange(http3_connections_, {});
         decltype(alternative_services_) retired_alternatives;
         retired_alternatives.swap(alternative_services_);
 #endif
@@ -941,30 +940,14 @@ void http_client_pool::require_open() const {
 }
 
 template <typename callback_type>
-void http_client_pool::for_each_connection(callback_type&& callback) {
-    for (auto& owner : connections_) {
-        if (owner) {
-            callback(*owner);
-        }
-    }
-#ifdef RUVIA_ENABLE_HTTP3
-    for (auto& owner : http3_connections_) {
-        if (owner) {
-            callback(*owner);
-        }
-    }
-#endif
-}
-
-template <typename callback_type>
 void http_client_pool::for_each_connection(callback_type&& callback) const {
-    for (const auto& owner : connections_) {
+    for (const auto& owner : connections_.owners_) {
         if (owner) {
             callback(*owner);
         }
     }
 #ifdef RUVIA_ENABLE_HTTP3
-    for (const auto& owner : http3_connections_) {
+    for (const auto& owner : http3_connections_.owners_) {
         if (owner) {
             callback(*owner);
         }
@@ -974,13 +957,13 @@ void http_client_pool::for_each_connection(callback_type&& callback) const {
 
 template <typename predicate_type>
 bool http_client_pool::any_connection(predicate_type&& predicate) noexcept {
-    for (auto& owner : connections_) {
+    for (const auto& owner : connections_.owners_) {
         if (owner && predicate(*owner)) {
             return true;
         }
     }
 #ifdef RUVIA_ENABLE_HTTP3
-    for (auto& owner : http3_connections_) {
+    for (const auto& owner : http3_connections_.owners_) {
         if (owner && predicate(*owner)) {
             return true;
         }
@@ -989,35 +972,24 @@ bool http_client_pool::any_connection(predicate_type&& predicate) noexcept {
     return false;
 }
 
-template <typename predicate_type>
-bool http_client_pool::any_connection(predicate_type&& predicate) const noexcept {
-    for (const auto& owner : connections_) {
-        if (owner && predicate(*owner)) {
-            return true;
-        }
-    }
-#ifdef RUVIA_ENABLE_HTTP3
-    for (const auto& owner : http3_connections_) {
-        if (owner && predicate(*owner)) {
-            return true;
-        }
-    }
-#endif
-    return false;
-}
-
-template <typename owner_type>
-bool http_client_pool::reclaim_connection_slots(std::vector<owner_type>& owners) noexcept {
+template <typename connection_type>
+bool http_client_pool::reclaim_connection_slots(connection_slots<connection_type>& slots) noexcept {
+    auto& owners = slots.owners_;
     bool reclaimed = false;
-    constexpr bool is_http3 = !std::is_same_v<typename owner_type::element_type, http_client_connection>;
     for (std::size_t index = 0; index < owners.size(); ++index) {
         auto& owner = owners[index];
         if (owner && owner->reclaimable()) {
-            unregister_origin_slot(owner->origin_key(), is_http3, index);
             owner.reset();
+            slots.first_free_ = (std::min)(slots.first_free_, index);
             --open_connections_;
             reclaimed = true;
         }
+    }
+    // Compact once per worker turn, before releasing the trailing positions.
+    if (reclaimed) {
+        std::erase_if(slots.routes_, [&owners](const route_slot& slot) noexcept {
+            return !owners[slot.index_];
+        });
     }
     while (!owners.empty() && !owners.back()) {
         owners.pop_back();
@@ -1025,16 +997,25 @@ bool http_client_pool::reclaim_connection_slots(std::vector<owner_type>& owners)
     return reclaimed;
 }
 
-template <typename owner_type, typename factory_type>
-auto* http_client_pool::emplace_connection_slot(std::vector<owner_type>& owners, bool fresh, factory_type&& factory) {
+template <typename connection_type, typename factory_type>
+connection_type* http_client_pool::emplace_connection_slot(connection_slots<connection_type>& slots, std::optional<std::uint64_t> reuse_hash, factory_type&& factory) {
     start_reclaimer();
-    const auto index = free_connection_position(owners);
+    auto& owners = slots.owners_;
+    auto index = slots.first_free_;
+    while (index < owners.size() && owners[index]) {
+        ++index;
+    }
+    if (index == owners.size()) {
+        owners.emplace_back();
+    }
     auto owner = factory(index, ++next_connection_serial_);
-    constexpr bool is_http3 = !std::is_same_v<typename owner_type::element_type, http_client_connection>;
-    register_origin_slot(owner->origin_key(), is_http3, index);
+    if (reuse_hash) {
+        const auto position = std::ranges::upper_bound(slots.routes_, *reuse_hash, {}, &route_slot::hash_);
+        slots.routes_.insert(position, route_slot{*reuse_hash, index});
+    }
     // Once indexed, installing the owner and charging its quota cannot throw.
-    owner->fresh_ = fresh;
     owners[index] = std::move(owner);
+    slots.first_free_ = index + 1;
     ++open_connections_;
     return owners[index].get();
 }
@@ -1068,7 +1049,7 @@ void http_client_pool::release_connection(connection_type& connection_value) noe
 }
 
 http_client_connection* http_client_pool::find_connection(const http_client_response_state& state_value) noexcept {
-    return find_connection_slot(connections_, state_value);
+    return find_connection_slot(connections_.owners_, state_value);
 }
 
 void http_client_pool::admission_changed() noexcept {
@@ -1113,24 +1094,6 @@ void http_client_pool::reclaim_connections() noexcept {
 #endif
     if (reclaimed) {
         admission_signal_.notify();
-    }
-}
-
-void http_client_pool::register_origin_slot(const http_origin_pool_key& key, bool http3, std::size_t index) {
-    auto [it, inserted] = origin_buckets_.try_emplace(key, http3, index);
-    if (!inserted) {
-        it->second.slots(http3).push_back(index);
-    }
-}
-
-void http_client_pool::unregister_origin_slot(const http_origin_pool_key& key, bool http3, std::size_t index) noexcept {
-    const auto it = origin_buckets_.find(key);
-    if (it == origin_buckets_.end()) {
-        return;
-    }
-    std::erase(it->second.slots(http3), index);
-    if (it->second.tcp_slots_.empty() && it->second.http3_slots_.empty()) {
-        origin_buckets_.erase(it);
     }
 }
 
@@ -1211,11 +1174,11 @@ bool http_client_pool::close_least_recent_idle(std::optional<bool> multiplexed) 
     };
 #ifdef RUVIA_ENABLE_HTTP3
     if (slot->http3_) {
-        evict(*http3_connections_[slot->index_]);
+        evict(*http3_connections_.owners_[slot->index_]);
         return true;
     }
 #endif
-    evict(*connections_[slot->index_]);
+    evict(*connections_.owners_[slot->index_]);
     return true;
 }
 
@@ -1278,6 +1241,7 @@ task<http_client_connection*> http_client_pool::acquire_tcp_connection(const htt
     const auto& route = request.route();
     const auto offer = tcp_offer(request);
     const bool fresh = request.options_.fresh_connection_;
+    const auto reuse_hash = fresh ? std::nullopt : std::optional(transport_route_hash(route.dial_host_, route.dial_port_, route.server_name_));
 #ifdef RUVIA_ENABLE_HTTP2
     const bool may_multiplex = offer == client_alpn::http2 || offer == client_alpn::negotiate;
 #endif
@@ -1293,43 +1257,34 @@ task<http_client_connection*> http_client_pool::acquire_tcp_connection(const htt
         http_client_connection* selected = nullptr;
         http_client_connection* reconnectable = nullptr;
         bool negotiating = false;
-        // A fresh_connection request reuses nothing.
-        if (!fresh) {
-            const auto bucket_key = make_http_origin_pool_key_view(config_.scheme_, origin_pool_key_host(route.server_name_, route.dial_host_), route.dial_port_, config_.tls_profile_id());
-            if (const auto bucket_it = origin_buckets_.find(bucket_key); bucket_it != origin_buckets_.end()) {
-                for (const std::size_t slot_index : bucket_it->second.tcp_slots_) {
-                    auto* const candidate = connections_[slot_index].get();
-                    if (candidate == nullptr) {
-                        continue;
+        if (reuse_hash) {
+            for (const auto& slot : std::ranges::equal_range(connections_.routes_, *reuse_hash, {}, &route_slot::hash_)) {
+                auto* const candidate = connections_.owners_[slot.index_].get();
+                if (candidate->users_ == 0 && candidate->idle_unconnected()) {
+                    if (reconnectable == nullptr && serves_route(*candidate)) {
+                        reconnectable = candidate;
                     }
-                    if (candidate->users_ == 0 && candidate->idle_unconnected()) {
-                        if (reconnectable == nullptr && serves_route(*candidate)) {
-                            reconnectable = candidate;
-                        }
-                        continue;
-                    }
+                    continue;
+                }
 #ifdef RUVIA_ENABLE_HTTP2
-                    if (candidate->protocol_ == http_client_connection::protocol_type::http2) {
-                        if (candidate->available_http2_request_streams() != 0 && serves_route(*candidate)) {
-                            selected = candidate;
-                            break;
-                        }
-                        continue;
-                    }
-                    if (candidate->users_ != 0) {
-                        // A connection of this route still negotiating may offer h2.
-                        negotiating = negotiating || (may_multiplex && candidate->protocol_ == http_client_connection::protocol_type::unknown && serves_route(*candidate));
-                        continue;
-                    }
-#else
-                    if (candidate->users_ != 0) {
-                        continue;
-                    }
-#endif
-                    // The most recently used idle HTTP/1 connection, so the others age out.
-                    if (candidate->protocol_ == http_client_connection::protocol_type::http1 && candidate->connected_ && candidate->http1_operations_ == 0 && (selected == nullptr || candidate->idle_order_ > selected->idle_order_) && serves_route(*candidate)) {
+                if (candidate->protocol_ == http_client_connection::protocol_type::http2) {
+                    if (candidate->available_http2_request_streams() != 0 && serves_route(*candidate)) {
                         selected = candidate;
+                        break;
                     }
+                    continue;
+                }
+#endif
+                if (candidate->users_ != 0) {
+#ifdef RUVIA_ENABLE_HTTP2
+                    // A connection of this route still negotiating may offer h2.
+                    negotiating = negotiating || (may_multiplex && candidate->protocol_ == http_client_connection::protocol_type::unknown && serves_route(*candidate));
+#endif
+                    continue;
+                }
+                // The most recently used idle HTTP/1 connection, so the others age out.
+                if (candidate->protocol_ == http_client_connection::protocol_type::http1 && candidate->connected_ && candidate->http1_operations_ == 0 && (selected == nullptr || candidate->idle_order_ > selected->idle_order_) && serves_route(*candidate)) {
+                    selected = candidate;
                 }
             }
         }
@@ -1337,9 +1292,10 @@ task<http_client_connection*> http_client_pool::acquire_tcp_connection(const htt
             selected = reconnectable;
         }
         if (selected == nullptr && !negotiating && admits_new_connection()) {
-            selected = emplace_connection_slot(connections_, fresh, [&](std::size_t index, std::uint64_t serial) {
+            selected = emplace_connection_slot(connections_, reuse_hash, [&](std::size_t index, std::uint64_t serial) {
                 return std::make_unique<http_client_connection>(*this, index, serial, route.dial_host_, route.dial_port_, route.server_name_, route.alias_transport_, offer);
             });
+            selected->fresh_ = fresh;
         }
         if (selected != nullptr) {
             claim_connection(*selected, admission);
@@ -1737,7 +1693,7 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
 
 #ifdef RUVIA_ENABLE_HTTP3
 http3_client_connection* http_client_pool::find_http3_connection(const http_client_response_state& state_value) noexcept {
-    return find_connection_slot(http3_connections_, state_value);
+    return find_connection_slot(http3_connections_.owners_, state_value);
 }
 
 task<bool> http_client_pool::execute_http3(const http_client_request_storage& request, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission) {
@@ -1792,20 +1748,18 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
         }
     }
     const bool fresh = request.options_.fresh_connection_;
+    const auto reuse_hash = fresh ? std::nullopt : std::optional(transport_route_hash(host, port, route.server_name_));
     http3_client_connection* selected = nullptr;
     {
         admission_waiter waiter(*this, state, stop);
         for (;;) {
             throw_if_admission_ended(stop, state);
-            if (!fresh) {
-                const auto bucket_key = make_http_origin_pool_key_view(http_scheme::https, origin_pool_key_host(route.server_name_, host), port, config_.tls_profile_id());
-                if (const auto bucket_it = origin_buckets_.find(bucket_key); bucket_it != origin_buckets_.end()) {
-                    for (const std::size_t slot_index : bucket_it->second.http3_slots_) {
-                        auto* const owner = http3_connections_[slot_index].get();
-                        if (owner != nullptr && owner->serves(host, port, route.server_name_) && (owner->available() != 0 || owner->connecting())) {
-                            selected = owner;
-                            break;
-                        }
+            if (reuse_hash) {
+                for (const auto& slot : std::ranges::equal_range(http3_connections_.routes_, *reuse_hash, {}, &route_slot::hash_)) {
+                    auto* const owner = http3_connections_.owners_[slot.index_].get();
+                    if (owner->serves(host, port, route.server_name_) && (owner->available() != 0 || owner->connecting())) {
+                        selected = owner;
+                        break;
                     }
                 }
             }
@@ -1813,7 +1767,7 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
                 if (!http3_tls_) {
                     http3_tls_ = std::make_unique<http3_client_tls>(*this);
                 }
-                selected = emplace_connection_slot(http3_connections_, fresh, [&](std::size_t index, std::uint64_t serial) {
+                selected = emplace_connection_slot(http3_connections_, reuse_hash, [&](std::size_t index, std::uint64_t serial) {
                     return std::make_unique<http3_client_connection>(*this, *http3_tls_, index, serial, host, port, route.server_name_);
                 });
             }
@@ -1927,15 +1881,16 @@ task<tl::expected<void, http_client_failure>> http_client_pool::migrate_http3(st
         // Connections may be created or reclaimed while one migrates: each is
         // found again by position and serial.
         std::vector<std::pair<std::size_t, std::uint64_t>> active;
-        for (std::size_t index = 0; index != self->http3_connections_.size(); ++index) {
-            if (self->http3_connections_[index] && self->http3_connections_[index]->active()) {
-                active.emplace_back(index, self->http3_connections_[index]->serial());
+        const auto& owners = self->http3_connections_.owners_;
+        for (std::size_t index = 0; index != owners.size(); ++index) {
+            if (owners[index] && owners[index]->active()) {
+                active.emplace_back(index, owners[index]->serial());
             }
         }
         bool migrated = false;
         for (const auto& [index, serial] : active) {
-            if (index < self->http3_connections_.size() && self->http3_connections_[index] && self->http3_connections_[index]->serial() == serial && self->http3_connections_[index]->active()) {
-                co_await self->http3_connections_[index]->migrate(local_address, port, timeout, cancellation);
+            if (index < owners.size() && owners[index] && owners[index]->serial() == serial && owners[index]->active()) {
+                co_await owners[index]->migrate(local_address, port, timeout, cancellation);
                 migrated = true;
             }
         }

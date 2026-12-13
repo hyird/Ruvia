@@ -7,7 +7,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include <asio/io_context.hpp>
@@ -15,8 +14,8 @@
 #include "http_client_config_storage.h"
 #include "http_client_pool.h"
 #include "ruvia/http_client.h"
+#include "ruvia/http_client_redirect.h"
 #include "ruvia/http_client_types.h"
-#include "ruvia/http_message.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
@@ -48,10 +47,9 @@ public:
 
     void close_now() noexcept;
     [[nodiscard]] task<void> join();
-    [[nodiscard]] http_client_ref get(operation_scope& scope, stop_token host_stop = {}) const;
     [[nodiscard]] http_client_ref get(std::string_view alias, operation_scope& scope, stop_token host_stop = {}) const;
     [[nodiscard]] http_client_ref get_single_or_default(operation_scope& scope, stop_token host_stop = {}) const;
-    [[nodiscard]] std::shared_ptr<http_client_pool> find_origin(http_scheme scheme, std::string_view authority, std::uint64_t preferred_tls_profile_id = 0) const;
+    [[nodiscard]] std::shared_ptr<http_client_pool> find_origin(const http_client_resolved_redirect& target, std::uint64_t preferred_tls_profile_id) const;
 
 private:
     using pool_owner_type = std::shared_ptr<http_client_pool>;
@@ -60,18 +58,12 @@ private:
         pool_owner_type pool_;
         std::size_t order_;
     };
-    using alias_map_type = std::vector<alias_binding>;
-    struct origin_pool_entry final {
-        std::size_t order_{0};
-        pool_owner_type pool_;
+    struct origin_slot final {
+        std::uint64_t hash_;
+        std::size_t alias_index_;
     };
-    using origin_pool_map_type = std::unordered_map<http_origin_pool_key, origin_pool_entry, http_origin_pool_key_hash, http_origin_pool_key_equal>;
-    struct origin_index final {
-        origin_pool_map_type pools_;
-        origin_pool_map_type fallback_pools_;
-    };
-    [[nodiscard]] origin_index build_origin_index(const alias_binding* replaced = nullptr, const pool_owner_type* replacement = nullptr, const alias_binding* added = nullptr) const;
-    void commit_origin_index(origin_index&& next) noexcept;
+    [[nodiscard]] http_client_ref bind(const alias_binding& binding, operation_scope& scope, stop_token host_stop) const;
+    void insert_origin(origin_slot slot) noexcept;
     struct origin_preparation;
     [[nodiscard]] http_client_config_storage startup_config(const http_client_definition_type& definition);
     [[nodiscard]] http_client_config_storage startup_config(const http_client_config& config);
@@ -82,16 +74,17 @@ private:
     void publish(std::string alias, pool_owner_type replacement);
 
     void require_mutable() const;
-    [[nodiscard]] task<void> retire_origin(alias_map_type::iterator position, pool_owner_type replacement, origin_index next_index, task<void> joining);
+    [[nodiscard]] task<void> retire_origin(std::size_t index, pool_owner_type replacement, std::optional<origin_slot> next, task<void> joining);
 
     template <typename config_type>
     void initialize(std::span<const config_type> configs);
     asio::io_context& io_context_;
     const worker_ref& worker_;
     http_client_worker_services services_;
-    alias_map_type aliases_;
-    origin_pool_map_type origin_pools_;
-    origin_pool_map_type origin_fallback_pools_;
+    std::vector<alias_binding> aliases_;
+    // Sorted by origin hash. Only aliases_ owns pools; insertion and removal
+    // rebase the affected indices before any user callback can run.
+    std::vector<origin_slot> origins_;
     task_scope retirements_;
     stop_source preparation_stop_;
     std::size_t next_origin_order_{};

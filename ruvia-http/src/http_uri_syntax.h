@@ -104,7 +104,6 @@ struct http_serialized_origin final {
 // standard bracketed form; IPv6 zone identifiers are not URI syntax (RFC 9844
 // reverted RFC 6874), while IPvFuture remains valid.
 [[nodiscard]] bool is_valid_http_host(std::string_view value) noexcept;
-[[nodiscard]] bool http_uri_host_equals(std::string_view left, std::string_view right) noexcept;
 [[nodiscard]] bool parse_request_target(http_known_method method, borrowed_text target, http_request_target_view& output, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
 [[nodiscard]] bool parsed_http_authorities_equal(const http_authority_view& left, const http_authority_view& right, std::optional<port_number> default_port) noexcept;
 [[nodiscard]] bool authority_matches_host(std::string_view authority, std::string_view host, std::uint16_t default_port) noexcept;

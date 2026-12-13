@@ -228,12 +228,12 @@ struct http_client_config_storage final {
     // configured entry replaces an earlier one of the same name in place.
     std::vector<http_header> cookies_;
 
-    // Validating factory for the fixed origin. Owners that are never moved
-    // cache the returned view, which borrows uri_host_. Requires fixed_origin_.
     [[nodiscard]] std::uint64_t tls_profile_id() const noexcept {
         return scheme_ == http_scheme::https ? tls_.tls_profile_id() : 0;
     }
 
+    // Validating factory for the fixed origin. Owners that are never moved
+    // cache the returned view, which borrows uri_host_. Requires fixed_origin_.
     [[nodiscard]] http_origin_view origin() const {
         const http_origin_options options{.host_ = uri_host_, .port_ = port_};
         return http_origin_view(scheme_, options);
@@ -335,121 +335,6 @@ private:
         if constexpr (std::same_as<source_type, http_client_config>) {
             validate_http_client_configured_cookie_capacity(cookies_, max_cookies_, max_cookie_bytes_);
         }
-    }
-};
-
-[[nodiscard]] inline std::string_view strip_ipv6_brackets(std::string_view host) noexcept {
-    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
-        host.remove_prefix(1);
-        host.remove_suffix(1);
-    }
-    return host;
-}
-
-[[nodiscard]] inline std::string_view origin_pool_key_host(std::string_view server_name, std::string_view dial_host) noexcept {
-    return server_name.empty() ? dial_host : server_name;
-}
-
-[[nodiscard]] inline char ascii_lower_origin_char(char ch) noexcept {
-    const auto byte = static_cast<unsigned char>(ch);
-    return (byte >= 'A' && byte <= 'Z') ? static_cast<char>(byte + ('a' - 'A')) : ch;
-}
-
-[[nodiscard]] inline std::string canonicalize_origin_host(std::string_view host) {
-    const auto trimmed = strip_ipv6_brackets(host);
-    std::string out;
-    out.reserve(trimmed.size());
-    for (const char ch : trimmed) {
-        out.push_back(ascii_lower_origin_char(ch));
-    }
-    return out;
-}
-
-struct http_origin_pool_key_view final {
-    http_scheme scheme_{http_scheme::http};
-    std::string_view host_;
-    std::uint16_t port_{80};
-    std::uint64_t tls_profile_id_{0};
-};
-
-struct http_origin_pool_key final {
-    http_scheme scheme_{http_scheme::http};
-    std::string host_;
-    std::uint16_t port_{80};
-    std::uint64_t tls_profile_id_{0};
-
-    [[nodiscard]] bool operator==(const http_origin_pool_key&) const noexcept = default;
-};
-
-[[nodiscard]] inline http_origin_pool_key make_http_origin_pool_key(http_scheme scheme, std::string_view host, std::uint16_t port, std::uint64_t tls_profile_id) {
-    return http_origin_pool_key{
-        .scheme_ = scheme,
-        .host_ = canonicalize_origin_host(host),
-        .port_ = port,
-        .tls_profile_id_ = scheme == http_scheme::https ? tls_profile_id : 0,
-    };
-}
-
-[[nodiscard]] inline http_origin_pool_key_view make_http_origin_pool_key_view(http_scheme scheme, std::string_view host, std::uint16_t port, std::uint64_t tls_profile_id) noexcept {
-    return http_origin_pool_key_view{
-        .scheme_ = scheme,
-        .host_ = strip_ipv6_brackets(host),
-        .port_ = port,
-        .tls_profile_id_ = scheme == http_scheme::https ? tls_profile_id : 0,
-    };
-}
-
-struct http_origin_pool_key_hash final {
-    using is_transparent = void;
-
-    [[nodiscard]] std::size_t operator()(const http_origin_pool_key& key) const noexcept {
-        return hash_parts(key.scheme_, key.host_, key.port_, key.tls_profile_id_);
-    }
-
-    [[nodiscard]] std::size_t operator()(const http_origin_pool_key_view& key) const noexcept {
-        return hash_parts(key.scheme_, key.host_, key.port_, key.tls_profile_id_);
-    }
-
-private:
-    static void mix(std::uint64_t& state, std::uint64_t value) noexcept {
-        state ^= value;
-        state *= 1099511628211ULL;
-    }
-
-    [[nodiscard]] static std::size_t hash_parts(http_scheme scheme, std::string_view host, std::uint16_t port, std::uint64_t tls_profile_id) noexcept {
-        std::uint64_t state = 14695981039346656037ULL;
-        mix(state, static_cast<std::uint64_t>(scheme));
-        const auto trimmed = strip_ipv6_brackets(host);
-        for (const char ch : trimmed) {
-            mix(state, static_cast<unsigned char>(ascii_lower_origin_char(ch)));
-        }
-        mix(state, port);
-        mix(state, tls_profile_id);
-        return static_cast<std::size_t>(state);
-    }
-};
-
-struct http_origin_pool_key_equal final {
-    using is_transparent = void;
-
-    template <typename left_type, typename right_type>
-    [[nodiscard]] bool operator()(const left_type& left, const right_type& right) const noexcept {
-        const std::uint64_t left_tls = left.scheme_ == http_scheme::https ? left.tls_profile_id_ : 0;
-        const std::uint64_t right_tls = right.scheme_ == http_scheme::https ? right.tls_profile_id_ : 0;
-        if (left.scheme_ != right.scheme_ || left.port_ != right.port_ || left_tls != right_tls) {
-            return false;
-        }
-        const auto lhs = strip_ipv6_brackets(left.host_);
-        const auto rhs = strip_ipv6_brackets(right.host_);
-        if (lhs.size() != rhs.size()) {
-            return false;
-        }
-        for (std::size_t i = 0; i < lhs.size(); ++i) {
-            if (ascii_lower_origin_char(lhs[i]) != ascii_lower_origin_char(rhs[i])) {
-                return false;
-            }
-        }
-        return true;
     }
 };
 

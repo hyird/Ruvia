@@ -9,6 +9,8 @@
 #include <string>
 #include <string_view>
 
+#include "fnv1a.h"
+#include "http_uri_host.h"
 #include "http_uri_syntax.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
@@ -322,8 +324,30 @@ struct normalized_host_unit final {
 
 }  // namespace
 
+std::uint64_t http_uri_host_hash(std::string_view host) noexcept {
+    auto hash = fnv1a_offset_basis;
+    if (host.starts_with('[')) {
+        if (const auto address = parse_ipv6_address(host.substr(1, host.size() - 2))) {
+            for (const auto group : *address) {
+                hash = fnv1a_accumulate_byte(hash, static_cast<unsigned char>(group >> 8));
+                hash = fnv1a_accumulate_byte(hash, static_cast<unsigned char>(group));
+            }
+            return hash;
+        }
+    }
+    std::size_t cursor = 0;
+    normalized_host_unit unit;
+    while (next_normalized_host_unit(host, cursor, unit)) {
+        if (unit.encoded_reserved_) {
+            hash = fnv1a_accumulate_byte(hash, '%');
+        }
+        hash = fnv1a_accumulate_byte(hash, unit.byte_);
+    }
+    return hash;
+}
+
 bool http_uri_host_equals(std::string_view left, std::string_view right) noexcept {
-    if (left == right) {
+    if (http_ascii_equals_ignore_case(left, right)) {
         return true;
     }
     if (left.size() > 2 && right.size() > 2 && left.front() == '[' && right.front() == '[') {

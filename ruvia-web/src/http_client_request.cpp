@@ -643,8 +643,9 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 const auto source_url = format_origin_target_url(current_origin, source_asterisk ? std::string_view{} : source_target, fragment_suffix);
                 // The leading slash for an empty URI path belongs only to origin-form.
                 const auto target_path_and_query = inherit_empty_path ? next->target().substr(1) : next->target();
-                const auto target_url = format_origin_target_url(next->origin(), target_path_and_query, location_fragment_suffix.empty() ? std::string_view(fragment_suffix) : location_fragment_suffix);
-                const http_client_redirect_hop hop_event(redirects, current_origin, source_target, source_url, response.connection_info(), status, location, next->origin(), target, target_url, cross_origin);
+                const auto target_origin = next->origin();
+                const auto target_url = format_origin_target_url(target_origin, target_path_and_query, location_fragment_suffix.empty() ? std::string_view(fragment_suffix) : location_fragment_suffix);
+                const http_client_redirect_hop hop_event(redirects, current_origin, source_target, source_url, response.connection_info(), status, location, target_origin, target, target_url, cross_origin);
                 if (request.redirect_observer_) {
                     if (!request.redirect_observer_(hop_event)) {
                         co_return response;
@@ -680,22 +681,21 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 }
             }
 
-            auto next_pool = request.client_.pool_owner_;
+            std::shared_ptr<detail::http_client_pool> next_pool;
             if (cross_origin) {
                 if (!has_custom_policy && request.client_.scheme() == http_scheme::https && next->scheme() != http_scheme::https) {
                     co_return response;
                 }
-                auto authority = format_http_origin_authority(next->origin());
                 // Route overrides belong to the origin that set them.
                 clear_route_overrides(request.request_options_);
                 if (!request.client_.pool_->config().fixed_origin_ && has_custom_policy && next->scheme() == request.client_.scheme()) {
                     // An alias without a fixed origin reaches the accepted origin itself.
-                    request.request_options_.authority_.emplace(std::move(authority));
+                    request.request_options_.authority_.emplace(format_http_origin_authority(next->origin()));
                 } else {
                     if (request.client_.registry_ == nullptr) {
                         co_return response;
                     }
-                    next_pool = request.client_.registry_->find_origin(next->scheme(), authority, request.client_.pool_->config().tls_profile_id());
+                    next_pool = request.client_.registry_->find_origin(*next, request.client_.pool_->config().tls_profile_id());
                     if (next_pool == nullptr) {
                         co_return response;
                     }
@@ -728,8 +728,10 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 replay_body.reset();
                 std::string(request.body_.get_allocator()).swap(request.body_);
             }
-            request.client_.pool_owner_ = std::move(next_pool);
-            request.client_.pool_ = request.client_.pool_owner_.get();
+            if (next_pool) {
+                request.client_.pool_owner_ = std::move(next_pool);
+                request.client_.pool_ = request.client_.pool_owner_.get();
+            }
         }
     } catch (const http_client_error& error) {
         co_return tl::unexpected(http_client_failure::from_error(error));

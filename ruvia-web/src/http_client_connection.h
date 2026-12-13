@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "http2_client_session.h"
-#include "http_client_config_storage.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
 #include "ruvia/client_tcp_transport.h"
@@ -116,9 +115,6 @@ public:
         return alias_route_;
     }
     [[nodiscard]] bool serves(std::string_view dial_host, std::uint16_t dial_port, std::string_view server_name, client_alpn alpn) const noexcept;
-    [[nodiscard]] const http_origin_pool_key& origin_key() const noexcept {
-        return origin_key_;
-    }
     // Kept between uses: an HTTP/1 connection between exchanges, or an HTTP/2
     // session admitting streams without any.
     [[nodiscard]] bool idle() const noexcept;
@@ -213,7 +209,6 @@ private:
     // The route's transport names; transport_ borrows them, so they precede it.
     std::string dial_host_;
     std::string server_name_;
-    http_origin_pool_key origin_key_;
 
 public:
     client_tcp_transport transport_;
