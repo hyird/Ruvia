@@ -21,6 +21,7 @@
 #include "ruvia/one_shot.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/wait_result.h"
@@ -250,6 +251,40 @@ task<void> verify_channel_send_failed_deadline_arm(const worker_ref& worker) {
     }
 }
 
+task<void> verify_lease_failed_deadline_arm(const worker_ref& worker) {
+    pool_lease_scheduler scheduler(1, worker);
+    for (const bool committed : {false, true}) {
+        const auto held = scheduler.try_acquire().value();
+        stop_source fallback_stop;
+        int departures = 0;
+        auto wait = scheduler.acquire(with_failure_fallback(fallback_stop));
+        wait.set_on_leave([](void* count) noexcept {
+            ++*static_cast<int*>(count);
+        }, &departures);
+        const auto release = [&scheduler, held] {
+            scheduler.release(held);
+        };
+        const auto result = co_await try_failing_deadline_arm(wait, fallback_stop, committed ? function_ref<void()>(release) : nullptr);
+        EXPECT_EQ(result.has_value(), committed);
+        EXPECT_EQ(departures, committed ? 1 : 0);
+        if (result) {
+            EXPECT_TRUE(result->has_value());
+            if (result->has_value()) {
+                EXPECT_EQ(result->value(), held);
+                scheduler.release(result->value());
+            }
+        } else if (!committed) {
+            release();
+        }
+        fallback_stop.request_stop();
+        const auto reused = scheduler.try_acquire();
+        EXPECT_EQ(reused, held);
+        if (reused) {
+            scheduler.release(*reused);
+        }
+    }
+}
+
 task<void> with_pending_timer(const worker_ref& worker, task<void> exercise) {
     // Occupy the timer heap's one pre-reserved entry. Arming the next timed
     // wait must allocate even if Asio's native timer initiation does not.
@@ -342,6 +377,10 @@ TEST(Ruvia, channel_receive_prefers_committed_result_over_timer_arm_failure) {
 
 TEST(Ruvia, channel_send_prefers_committed_reservation_over_timer_arm_failure) {
     ruvia::test::scoped_spawn_allocation_tests::run_deadline_arm_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_channel_send_failed_deadline_arm);
+}
+
+TEST(Ruvia, pool_lease_prefers_committed_handoff_over_timer_arm_failure) {
+    ruvia::test::scoped_spawn_allocation_tests::run_deadline_arm_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_failed_deadline_arm);
 }
 
 TEST(Ruvia, channel_receive_preserves_publication_order_during_stalled_wake) {

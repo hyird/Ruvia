@@ -1828,10 +1828,14 @@ task<void> exercise_release_at_wait_deadline(const worker_ref& worker) {
     std::optional<wait_status> handed_off;
     worker_timer_registration release_timer;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    auto pending = scheduler.acquire({.timeout_ = operation_timeout(deadline)});
+    EXPECT_FALSE(pending.await_ready());
     // Register the release first so it runs at the shared deadline while the
     // expiring acquire's timer callback still has not run.
-    EXPECT_TRUE(release_timer.schedule(worker, deadline, [&](worker_timer_status status) noexcept {
+    EXPECT_TRUE(release_timer.schedule(worker, deadline, [&pending, &expired, &handed_off, &scheduler, held](worker_timer_status status) noexcept {
         EXPECT_EQ(status, worker_timer_status::expired);
+        EXPECT_FALSE(pending.await_suspend(std::noop_coroutine()));
+        EXPECT_EQ(pending.await_resume().status(), wait_status::timed_out);
         EXPECT_FALSE(expired.has_value());
         scheduler.release(held);
         EXPECT_FALSE(expired.has_value());
@@ -1933,6 +1937,76 @@ task<void> exercise_handoff_after_cancelling_queue_ends(const worker_ref& worker
     }
 }
 
+task<void> exercise_pre_suspend_changes(const worker_ref& worker) {
+    pool_lease_scheduler scheduler(1, worker);
+    int departures = 0;
+    for (const auto expected : {wait_status::value, wait_status::cancelled, wait_status::closed}) {
+        const auto held = scheduler.try_acquire().value();
+        stop_source cancellation;
+        auto pending = scheduler.acquire({.stop_token_ = cancellation.token()});
+        pending.set_on_leave([](void* count) noexcept {
+            ++*static_cast<int*>(count);
+        }, &departures);
+        EXPECT_FALSE(pending.await_ready());
+        if (expected == wait_status::closed) {
+            EXPECT_TRUE(scheduler.close());
+        }
+        if (expected != wait_status::value) {
+            cancellation.request_stop();
+        }
+        scheduler.release(held);
+
+        EXPECT_FALSE(pending.await_suspend(std::noop_coroutine()));
+        const auto result = pending.await_resume();
+        EXPECT_EQ(result.status(), expected);
+        if (result.has_value()) {
+            EXPECT_EQ(result.value(), held);
+            scheduler.release(result.value());
+        }
+        EXPECT_EQ(departures, 0);
+    }
+    co_return;
+}
+
+task<void> exercise_remote_cancellation(const worker_ref& worker) {
+    pool_lease_scheduler scheduler(1, worker);
+    const auto held = scheduler.try_acquire().value();
+    stop_source remote;
+    std::optional<wait_result<std::size_t>> head;
+    std::optional<wait_result<std::size_t>> next;
+    std::optional<wait_result<std::size_t>> tail;
+    int departures = 0;
+    task_scope scope(worker);
+    scope.spawn(record_handoff(scheduler, remote.token(), head, &departures));
+    scope.spawn(record_handoff(scheduler, {}, next));
+    scope.spawn(record_handoff(scheduler, remote.token(), tail, &departures));
+    std::jthread requester([&remote] {
+        remote.request_stop();
+    });
+    requester.join();
+    EXPECT_EQ(departures, 0);
+
+    // The release observes the head's stop before its posted id arrives.
+    // Only the tail still needs the remote notification.
+    scheduler.release(held);
+    EXPECT_EQ(departures, 1);
+    co_await scope.join();
+    EXPECT_EQ(departures, 2);
+    EXPECT_EQ(head->status(), wait_status::cancelled);
+    EXPECT_EQ(tail->status(), wait_status::cancelled);
+    EXPECT_EQ(next->status(), wait_status::value);
+    if (next->has_value()) {
+        EXPECT_EQ(next->value(), held);
+        scheduler.release(next->value());
+    }
+}
+
+task<void> cancel_peer_on_leave(pool_lease_scheduler& scheduler, stop_source& peer, std::optional<wait_status>& status) {
+    auto acquire = scheduler.acquire();
+    acquire.set_on_leave<&stop_source::request_stop>(peer);
+    status = (co_await acquire).status();
+}
+
 task<void> exercise_close_with_outstanding_lease(const worker_ref& worker) {
     pool_lease_scheduler scheduler(1, worker);
     const auto held = scheduler.try_acquire();
@@ -1945,14 +2019,14 @@ task<void> exercise_close_with_outstanding_lease(const worker_ref& worker) {
     std::optional<wait_status> first;
     std::optional<wait_status> second;
     task_scope scope(worker);
-    scope.spawn(observe_waiter(scheduler, std::nullopt, cancellation.token(), first));
+    scope.spawn(cancel_peer_on_leave(scheduler, cancellation, first));
     scope.spawn(observe_waiter(scheduler, std::nullopt, cancellation.token(), second));
     EXPECT_FALSE(first.has_value());
     EXPECT_FALSE(second.has_value());
 
     EXPECT_TRUE(scheduler.close());
+    EXPECT_TRUE(cancellation.stop_requested());
     scheduler.release(*held);
-    cancellation.request_stop();
     EXPECT_TRUE(scheduler.closed());
     EXPECT_FALSE(scheduler.try_acquire().has_value());
     const auto late = co_await scheduler.acquire({.timeout_ = operation_timeout(std::chrono::steady_clock::time_point::min()), .stop_token_ = cancellation.token()});
@@ -1981,15 +2055,21 @@ ruvia::task<void> exercise_acquire_observes_worker_stop(ruvia::event_loop_attach
     if (!held.has_value()) {
         co_return;
     }
-    auto queued = ruvia::wait_status::value;
+    std::optional<ruvia::wait_status> queued;
     auto timed = ruvia::wait_status::value;
+    ruvia::stop_source cancellation;
     ruvia::task_scope scope(worker_value);
-    scope.spawn(record_acquire_status(scheduler, {}, queued));
-    scope.spawn(record_acquire_status(scheduler, {.timeout_ = std::chrono::seconds(30)}, timed));
+    scope.spawn(lease_handoff::cancel_peer_on_leave(scheduler, cancellation, queued));
+    scope.spawn(record_acquire_status(scheduler, {.timeout_ = std::chrono::seconds(30), .stop_token_ = cancellation.token()}, timed));
+    auto pending = scheduler.acquire();
+    EXPECT_FALSE(pending.await_ready());
     static_cast<void>(worker_value.post([&attachment] {
         attachment.request_stop();
     }));
     co_await scope.join();
+    EXPECT_TRUE(cancellation.stop_requested());
+    EXPECT_FALSE(pending.await_suspend(std::noop_coroutine()));
+    EXPECT_EQ(pending.await_resume().status(), ruvia::wait_status::worker_stopping);
     const auto saturated = co_await scheduler.acquire({.timeout_ = std::chrono::seconds(30)});
     scheduler.release(held.value());
     const auto free_slot = co_await scheduler.acquire();
@@ -2056,6 +2136,20 @@ TEST(Ruvia, scheduler_owns_timeout_for_lazy_acquires) {
 TEST(Ruvia, scheduler_retains_worker_binding_for_lazy_acquires) {
     using namespace ruvia::test::worker_wait_lease_tests;
     EXPECT_TRUE(test_scheduler_retains_worker_binding_for_lazy_acquires());
+}
+
+TEST(Ruvia, pool_lease_rechecks_admission_before_suspending) {
+    asio::io_context io_context;
+    ruvia::event_loop_attachment attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::lease_handoff::exercise_pre_suspend_changes(loop.worker()));
+}
+
+TEST(Ruvia, pool_lease_remote_stop_only_completes_still_queued_waiters) {
+    asio::io_context io_context;
+    ruvia::event_loop_attachment attachment(io_context, {.queue_capacity_ = 8});
+    const auto loop = attachment.loop();
+    ruvia::test::run_worker_tasks(attachment, ruvia::test::lease_handoff::exercise_remote_cancellation(loop.worker()));
 }
 
 TEST(Ruvia, pool_lease_handoff_drains_after_cancelling_queue_ends) {

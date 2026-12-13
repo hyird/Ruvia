@@ -7,7 +7,6 @@
 #include <memory>
 #include <optional>
 #include <type_traits>
-#include <vector>
 
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
@@ -60,12 +59,17 @@ private:
     static constexpr std::size_t no_free_slot = static_cast<std::size_t>(-1);
     static constexpr std::size_t slot_leased = static_cast<std::size_t>(-2);
 
+    [[nodiscard]] std::size_t& slot_link(std::size_t slot) noexcept {
+        return slot == 0 ? first_link_ : remaining_links_[slot - 1];
+    }
     [[nodiscard]] std::optional<std::size_t> take_free_slot() noexcept;
-    [[nodiscard]] std::optional<wait_result<std::size_t>> try_acquire_wait(const wait_bounds& bounds);
 
     worker_ref worker_;
-    std::vector<std::size_t> next_free_;
-    std::size_t free_head_{no_free_slot};
+    // The one-slot connection lanes need neither an array nor a queue until contended.
+    std::size_t slot_count_;
+    std::size_t first_link_{no_free_slot};
+    std::unique_ptr<std::size_t[]> remaining_links_;
+    std::size_t free_head_;
     std::shared_ptr<waiter_state_type> waiter_state_;
     std::size_t reserved_acquires_{0};
     std::size_t leased_count_{0};
@@ -112,6 +116,7 @@ private:
     static void run_completion(worker_completion_node* node) noexcept;
 
     pool_lease_acquire_operation(pool_lease_scheduler& owner_value, operation_options options) noexcept;
+    [[nodiscard]] bool try_complete() noexcept;
     void cancel_registrations() noexcept;
     void notify_leave() noexcept;
     void resolve(wait_result<std::size_t> result_value) noexcept;

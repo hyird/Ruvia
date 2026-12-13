@@ -9,6 +9,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -271,21 +272,17 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
         return false;
     }
 
-    std::size_t slot_index = no_timer_slot;
-    {
-        std::lock_guard lock(mutex_);
-        slot_index = free_timer_slot_;
-        if (slot_index == no_timer_slot) {
-            slot_index = timer_slots_.size();
-            timer_slots_.emplace_back();
-        } else {
-            free_timer_slot_ = timer_slots_[slot_index].next_free_;
-        }
-        auto& slot = timer_slots_[slot_index];
-        slot.kind_ = kind;
-        slot.next_free_ = no_timer_slot;
-        ++timer_slots_in_use_;
+    auto slot_index = free_timer_slot_;
+    if (slot_index == no_timer_slot) {
+        slot_index = timer_slots_.size();
+        const std::scoped_lock lock(mutex_);
+        timer_slots_.emplace_back();
+    } else {
+        free_timer_slot_ = timer_slots_[slot_index].next_free_;
     }
+    auto& slot = timer_slots_[slot_index];
+    slot.kind_ = kind;
+    ++timer_slots_in_use_;
     bool committed = false;
     struct slot_reservation_guard final {
         worker_dispatcher& dispatcher_;
@@ -300,7 +297,7 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     // The target's move may stop timers reentrantly. Keep this reserved slot
     // unpublished until the move completes so stop_timers() cannot retire it
     // while its callback is still being constructed.
-    timer_slots_[slot_index].completion_ = std::move(completion);
+    slot.completion_ = std::move(completion);
     if (!guard.registration_ || stopped()) {
         return false;
     }
@@ -318,8 +315,8 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     sift_timer_up(heap_index, timers_.back());
     committed = true;
     {
-        std::lock_guard lock(mutex_);
-        timer_slots_[slot_index].generation_ = generation;
+        const std::scoped_lock lock(mutex_);
+        slot.generation_ = generation;
     }
     registration.bind(*this, slot_index, generation);
     // The armed wait already covers every deadline at or after it.
@@ -484,8 +481,10 @@ void worker_dispatcher::release_drained_timer_heap() noexcept {
     if (timer_slots_.size() <= capacity_ || timer_slots_in_use_ != 0) {
         return;
     }
-    std::lock_guard lock(mutex_);
-    timer_slots_.resize(capacity_);
+    {
+        const std::scoped_lock lock(mutex_);
+        timer_slots_.resize(capacity_);
+    }
     free_timer_slot_ = no_timer_slot;
     for (std::size_t index = capacity_; index-- > 0;) {
         timer_slots_[index].next_free_ = free_timer_slot_;
@@ -595,29 +594,22 @@ bool worker_dispatcher::has_occupied_timer(std::size_t slot, std::uint64_t gener
 void worker_dispatcher::release_timer_slot(std::size_t slot_index, std::optional<worker_timer_status> outcome) noexcept {
     erase_timer_heap_entry(slot_index);
     auto& slot = timer_slots_[slot_index];
+    std::optional<timer_cancel_delivery> request;
     {
-        std::lock_guard lock(mutex_);
+        const std::scoped_lock lock(mutex_);
         slot.generation_ = 0;
-        if (const auto request = std::exchange(slot.remote_cancel_, std::nullopt)) {
-            if (*request == timer_cancel_delivery::discard) {
-                outcome.reset();
-            } else if (outcome) {
-                outcome = worker_timer_status::cancelled;
-            }
-        }
+        request = std::exchange(slot.remote_cancel_, std::nullopt);
     }
     // A callback move can rearm its registration, but cannot reuse this slot
     // until the slot returns to the free list after the move finishes.
     auto completion = std::move(slot.completion_);
-    {
-        std::lock_guard lock(mutex_);
-        slot.next_free_ = free_timer_slot_;
-        free_timer_slot_ = slot_index;
-        --timer_slots_in_use_;
-    }
+    slot.next_free_ = free_timer_slot_;
+    free_timer_slot_ = slot_index;
+    --timer_slots_in_use_;
     release_drained_timer_heap();
-    if (outcome) {
-        completion(*outcome);
+    // Either side can withdraw delivery. Otherwise a remote stop beats expiry.
+    if (outcome && request != timer_cancel_delivery::discard) {
+        completion(request ? worker_timer_status::cancelled : *outcome);
     }
 }
 

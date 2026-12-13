@@ -63,9 +63,9 @@ struct timer_slot final {
     // same mutex, never with the callback move or invocation.
     std::uint64_t generation_{0};
     std::optional<timer_cancel_delivery> remote_cancel_;
+    timer_kind kind_{timer_kind::regular};
     std::size_t next_free_{no_timer_slot};
     std::size_t heap_index_{no_timer_slot};
-    timer_kind kind_{timer_kind::regular};
     move_only_function<void(worker_timer_status) noexcept> completion_;
 };
 
@@ -412,6 +412,8 @@ private:
     worker_shutdown_registration* hooks_tail_{nullptr};
     // Worker-affine timer heap state isolated from cross-thread admission fields.
     alignas(64) std::vector<timer_entry> timers_;
+    // Foreign readers need mutex_ for deque growth/shrink and the two shared
+    // slot fields. Only the worker touches the free list and reservation count.
     std::deque<timer_slot> timer_slots_;
     std::size_t free_timer_slot_{no_timer_slot};
     // Includes reservations and callbacks being moved out, until slot reuse is safe.

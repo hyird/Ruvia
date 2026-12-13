@@ -1560,7 +1560,7 @@ flowchart LR
 | `[[nodiscard]] bool closed() const noexcept;` | 单 Worker 无锁：查询是否已关闭 |
 
 - **交接**：`release()` 先以 `timed_out` 完成已到期的队首等待者，再把槽位提交给首个仍有效的等待者；无人等待时归还空闲槽位。协程在后续轮次恢复，之后的取消或 `close()` 不撤销已提交的获取。
-- **关闭**：`close()` 先提交全部 `closed` 结果，再在后续轮次恢复等待者，调用方的关闭序列先于任何等待者观察到关闭。
+- **关闭**：`close()` 先为全部排队者确定 `closed`，再同步通知离队、于后续轮次恢复等待者。离队回调中请求取消不会改写同批其他等待者的结果。Worker 停机以 `worker_stopping` 完成队列时同理。
 - **销毁前**：不得把 `release()` 或 `close()` 的返回视为排队协程已完成；销毁调度器前须等待全部存活获取（含冷态与已启动）结束。
 
 **`class pool_lease_acquire_operation final`**：冷构造起即占用调度器（见 [2.2](#22-惰性任务与冷操作)）。
@@ -1572,7 +1572,7 @@ flowchart LR
 | `void operator&() const = delete;` | 不可取址 |
 | `~pool_lease_acquire_operation();` | 挂起后未消费即析构触发 `std::terminate()`；否则释放对调度器的占用，排队中时撤销等待，挂起前已就绪未消费的槽位自动归还 |
 | `[[nodiscard]] bool await_ready();` | 须在调度器 Worker（否则 `std::logic_error`）；依次检查 `closed`、`cancelled`、空闲槽位（同步租出）、`worker_stopping`、`timed_out` |
-| `[[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);` | 池饱和时排队并布置截止期与取消 |
+| `[[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);` | 以原截止期再次按 `await_ready()` 的顺序检查；期间归还槽位或关闭池可直接完成，不排队、不触发离队通知。仍须等待时排队并布置截止期与取消 |
 | `[[nodiscard]] wait_result<std::size_t> await_resume() noexcept;` | 槽位下标，或 `closed` / `worker_stopping` / `timed_out` / `cancelled` |
 | `void set_on_leave(void (*callback)(void*) noexcept, void* context) noexcept;`<br>`template <auto fn, typename target_type> requires(std::is_object_v<target_type> && std::is_nothrow_invocable_v<decltype(fn), target_type&>) void set_on_leave(target_type& target RUVIA_LIFETIME_CAPTURE_BY_THIS) noexcept;`<br>`template <auto fn, typename target_type> requires(!std::is_lvalue_reference_v<target_type>) void set_on_leave(target_type&&) = delete;` | 回调三要素：由操作无分配持有函数指针与 `target` 地址，排队的等待者正常离队（成功交接、取消、超时、关闭或停机；外线程取消/停机先投递回绑定 Worker）时**始终在绑定 Worker 线程**上于投递协程恢复前同步调用至多一次（`noexcept`）；未排队直接完成、冷丢弃或建立等待时抛异常不通知 |
 
@@ -1580,7 +1580,7 @@ flowchart LR
 
 - **停机**：Worker 停机通知到达或定时器队列停止后，排队中与新到的饱和获取以 `worker_stopping` 完成；空闲槽位仍同步租出；不为此抛异常。
 - **超时**：超时的等待者不影响其他排队者；已过的截止期使饱和获取立即超时。
-- **取消**：停止请求按等待者 id 经 [`worker_cancellation_post`](#api-worker-cancellation-h) 送达 Worker；在该 Worker 上请求时在 `request_stop()` 返回前提交 `cancelled`，跨线程请求在后续轮次提交；恢复总在后续轮次。
+- **取消**：在绑定 Worker 上请求停止时直接摘下对应等待者，`request_stop()` 返回前提交 `cancelled`；跨线程请求仅投递队列和等待者 id，在 Worker 后续轮次匹配仍在等待的操作。已挂起的协程总在后续轮次恢复。
 
 <a id="api-slot-pool-h"></a>
 ### 7.6 `slot_pool.h`

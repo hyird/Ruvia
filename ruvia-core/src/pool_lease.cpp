@@ -8,9 +8,9 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
-#include <vector>
 
 #include "ruvia/failure_report.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
@@ -30,23 +30,20 @@ void detail::raise_slot_error(function_ref<void()> raise, const char* returned_m
 
 struct pool_lease_scheduler::waiter_state_type final : std::enable_shared_from_this<waiter_state_type> {
     using acquire_result_type = wait_result<std::size_t>;
-    using cancellation_target_type = worker_cancellation_target<waiter_state_type>;
 
-    explicit waiter_state_type(worker_ref worker_value) :
-        worker_(std::move(worker_value)),
-        cancellation_target_(make_worker_cancellation_target(*this, worker_)) {}
-    waiter_state_type(const waiter_state_type&) = delete;
-    waiter_state_type& operator=(const waiter_state_type&) = delete;
-    ~waiter_state_type() {
-        cancellation_target_->detach(*this);
+    explicit waiter_state_type(worker_ref worker_value) noexcept :
+        worker_(std::move(worker_value)) {}
+
+    [[nodiscard]] const worker_ref& worker() const noexcept {
+        return worker_;
     }
 
     // First member: unlinks from the worker registry after every other member is gone.
     worker_shutdown_registration shutdown_registration_;
     worker_ref worker_;
     intrusive_waiter_fifo<pool_lease_acquire_operation> waiters_;
-    std::shared_ptr<worker_cancellation_target<waiter_state_type>> cancellation_target_;
-    bool stopping_{false};
+    std::uint64_t next_waiter_id_{0};
+    bool finished_{false};
 
     [[nodiscard]] bool hand_off(std::size_t index) noexcept {
         while (auto* waiter = waiters_.front()) {
@@ -62,24 +59,24 @@ struct pool_lease_scheduler::waiter_state_type final : std::enable_shared_from_t
     }
 
     void complete_all(wait_status status) noexcept {
+        // Commit the whole queue before the first leave callback can cancel
+        // another waiter, release a slot or initiate the other shutdown path.
+        if (std::exchange(finished_, true)) {
+            return;
+        }
         while (auto* waiter = waiters_.front()) {
             waiter->resolve(acquire_result_type::from_status(status));
         }
     }
 
-    void stop_waiters() noexcept {
-        stopping_ = true;
-        complete_all(wait_status::worker_stopping);
-    }
-
     void worker_stopping() noexcept {
         if (worker_.is_current()) {
-            stop_waiters();
+            complete_all(wait_status::worker_stopping);
             return;
         }
         try {
             (void)worker_.defer_completion([retained = shared_from_this()] {
-                retained->stop_waiters();
+                retained->complete_all(wait_status::worker_stopping);
             });
         } catch (...) {
             report_unhandled_failure("pool_lease_scheduler::worker_stopping", std::current_exception());
@@ -87,10 +84,10 @@ struct pool_lease_scheduler::waiter_state_type final : std::enable_shared_from_t
         }
     }
 
-    void cancel_operation_by_id(std::uint64_t waiter_id) noexcept {
+    void dispatch(std::uint64_t waiter_id) noexcept {
         for (auto* waiter = waiters_.front(); waiter != nullptr; waiter = waiter->next_) {
             if (waiter->waiter_id_ == waiter_id) {
-                waiter->resolve(acquire_result_type::from_status(wait_status::cancelled));
+                waiter->on_end(wait_status::cancelled);
                 return;
             }
         }
@@ -99,14 +96,11 @@ struct pool_lease_scheduler::waiter_state_type final : std::enable_shared_from_t
 
 pool_lease_scheduler::pool_lease_scheduler(std::size_t pool_size, worker_ref worker_value) :
     worker_(worker_value.valid() ? std::move(worker_value) : throw std::invalid_argument("pool lease scheduler requires a valid worker")),
-    next_free_(pool_size != 0 ? pool_size : throw std::invalid_argument("pool lease scheduler capacity must be nonzero"), no_free_slot),
-    waiter_state_(std::make_shared<waiter_state_type>(worker_)) {
-    for (std::size_t i = 0; i < pool_size; ++i) {
-        next_free_[i] = free_head_;
-        free_head_ = i;
-    }
-    if (!worker_.register_shutdown(waiter_state_, &waiter_state_type::shutdown_registration_)) {
-        waiter_state_->stopping_ = true;
+    slot_count_(pool_size != 0 ? pool_size : throw std::invalid_argument("pool lease scheduler capacity must be nonzero")),
+    remaining_links_(slot_count_ > 1 ? std::make_unique_for_overwrite<std::size_t[]>(slot_count_ - 1) : nullptr),
+    free_head_(slot_count_ - 1) {
+    for (std::size_t i = 0; i < free_head_; ++i) {
+        remaining_links_[i] = i;
     }
 }
 
@@ -125,29 +119,9 @@ std::optional<std::size_t> pool_lease_scheduler::take_free_slot() noexcept {
         return std::nullopt;
     }
     const auto slot = free_head_;
-    free_head_ = std::exchange(next_free_[slot], slot_leased);
+    free_head_ = std::exchange(slot_link(slot), slot_leased);
     ++leased_count_;
     return slot;
-}
-
-std::optional<wait_result<std::size_t>> pool_lease_scheduler::try_acquire_wait(const wait_bounds& bounds) {
-    if (closing_) {
-        return wait_result<std::size_t>::from_status(wait_status::closed);
-    }
-    if (bounds.stop_requested()) {
-        return wait_result<std::size_t>::from_status(wait_status::cancelled);
-    }
-    if (const auto slot = take_free_slot()) {
-        return wait_result<std::size_t>::from_value(*slot);
-    }
-    const auto& dispatcher = *detail::worker_dispatcher::of(worker_);
-    if (waiter_state_->stopping_ || !dispatcher.accepting() || dispatcher.timers_stopping()) {
-        return wait_result<std::size_t>::from_status(wait_status::worker_stopping);
-    }
-    if (bounds.deadline_passed()) {
-        return wait_result<std::size_t>::from_status(wait_status::timed_out);
-    }
-    return std::nullopt;
 }
 
 std::optional<std::size_t> pool_lease_scheduler::try_acquire() noexcept {
@@ -155,13 +129,13 @@ std::optional<std::size_t> pool_lease_scheduler::try_acquire() noexcept {
 }
 
 void pool_lease_scheduler::release(std::size_t slot) noexcept {
-    if (slot >= next_free_.size() || next_free_[slot] != slot_leased) {
+    if (slot >= slot_count_ || slot_link(slot) != slot_leased) {
         std::terminate();
     }
-    if (!closing_ && waiter_state_->hand_off(slot)) {
+    if (waiter_state_ && !waiter_state_->finished_ && waiter_state_->hand_off(slot)) {
         return;
     }
-    next_free_[slot] = free_head_;
+    slot_link(slot) = free_head_;
     free_head_ = slot;
     --leased_count_;
 }
@@ -171,7 +145,9 @@ bool pool_lease_scheduler::close() noexcept {
         return false;
     }
     closing_ = true;
-    waiter_state_->complete_all(wait_status::closed);
+    if (waiter_state_) {
+        waiter_state_->complete_all(wait_status::closed);
+    }
     return true;
 }
 
@@ -203,7 +179,6 @@ pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_acquire_op
 }
 
 pool_lease_acquire_operation::~pool_lease_acquire_operation() {
-    stop_registration_.reset();
     if (completion_.unconsumed_after_suspend()) {
         std::terminate();
     }
@@ -214,18 +189,17 @@ pool_lease_acquire_operation::~pool_lease_acquire_operation() {
         if (auto unconsumed = completion_.take_ready_before_suspend(); unconsumed && unconsumed->has_value()) {
             owner_->release(unconsumed->value());
         }
-        on_leave_ = nullptr;
-        on_leave_context_ = nullptr;
         --owner_->reserved_acquires_;
     }
 }
 
 void pool_lease_acquire_operation::cancel_registrations() noexcept {
-    if (owner_ != nullptr) {
-        (void)owner_->waiter_state_->waiters_.remove(*this);
-    }
+    (void)owner_->waiter_state_->waiters_.remove(*this);
     bounds_.cancel_deadline();
-    stop_registration_.reset();
+    if (waiter_id_ != 0) {
+        stop_registration_.reset();
+        waiter_id_ = 0;
+    }
 }
 
 void pool_lease_acquire_operation::notify_leave() noexcept {
@@ -236,19 +210,38 @@ void pool_lease_acquire_operation::notify_leave() noexcept {
 }
 
 void pool_lease_acquire_operation::resolve(wait_result<std::size_t> result_value) noexcept {
-    const auto worker = owner_->worker_;
     cancel_registrations();
-    const bool should_wake = completion_.complete(std::move(result_value));
+    // A suspended operation keeps both its node and its scheduler alive.
+    const auto& worker = owner_->worker_;
+    worker_completion_node* const wake = completion_.complete(std::move(result_value)) ? this : nullptr;
     notify_leave();
-    if (should_wake) {
-        worker.enqueue_completion_or_terminate(*this);
+    if (wake != nullptr) {
+        worker.enqueue_completion_or_terminate(*wake);
     }
 }
 
 void pool_lease_acquire_operation::on_end(wait_status status) noexcept {
-    if (queued_) {
+    if (queued_ && !owner_->waiter_state_->finished_) {
         resolve(wait_result<std::size_t>::from_status(status));
     }
+}
+
+bool pool_lease_acquire_operation::try_complete() noexcept {
+    using result_type = wait_result<std::size_t>;
+    if (owner_->closing_) {
+        (void)completion_.complete(result_type::from_status(wait_status::closed));
+    } else if (bounds_.stop_requested()) {
+        (void)completion_.complete(result_type::from_status(wait_status::cancelled));
+    } else if (const auto slot = owner_->take_free_slot()) {
+        (void)completion_.complete(result_type::from_value(*slot));
+    } else if (!owner_->worker_.accepting() || detail::worker_dispatcher::of(owner_->worker_)->timers_stopping()) {
+        (void)completion_.complete(result_type::from_status(wait_status::worker_stopping));
+    } else if (bounds_.deadline_passed()) {
+        (void)completion_.complete(result_type::from_status(wait_status::timed_out));
+    } else {
+        return false;
+    }
+    return true;
 }
 
 bool pool_lease_acquire_operation::await_ready() {
@@ -257,15 +250,31 @@ bool pool_lease_acquire_operation::await_ready() {
     }
     awaited_ = true;
     bounds_.start(owner_->worker_, "pool lease acquire must run on its bound worker");
-    auto acquired = owner_->try_acquire_wait(bounds_);
-    if (!acquired) {
+    if (try_complete()) {
+        return true;
+    }
+    auto& state = owner_->waiter_state_;
+    if (state) {
         return false;
     }
-    (void)completion_.complete(std::move(*acquired));
-    return true;
+    using state_type = pool_lease_scheduler::waiter_state_type;
+    auto pending = std::make_shared<state_type>(owner_->worker_);
+    // Allocation can reenter the scheduler and publish a queue of its own.
+    if (!state) {
+        if (!owner_->worker_.register_shutdown(pending, &state_type::shutdown_registration_)) {
+            return try_complete();
+        }
+        state = std::move(pending);
+    }
+    return false;
 }
 
 bool pool_lease_acquire_operation::await_suspend(std::coroutine_handle<> continuation) {
+    // A composing awaiter can return a lease or close the pool between the
+    // two calls. Reuse the original absolute deadline, not a new timeout.
+    if (try_complete()) {
+        return false;
+    }
     auto& waiter_state = *owner_->waiter_state_;
     waiter_state.waiters_.push_back(*this);
 
@@ -273,18 +282,34 @@ bool pool_lease_acquire_operation::await_suspend(std::coroutine_handle<> continu
     try {
         armed = bounds_.arm_deadline<pool_lease_acquire_operation, &pool_lease_acquire_operation::on_end>(*this);
     } catch (...) {
+        if (!queued_) {
+            return false;  // A reentrant handoff already committed the result.
+        }
         cancel_registrations();
-        on_leave_ = nullptr;
-        on_leave_context_ = nullptr;
         throw;
+    }
+    if (!queued_) {
+        bounds_.cancel_deadline();
+        return false;
     }
     if (!armed) {
         resolve(wait_result<std::size_t>::from_status(wait_status::worker_stopping));
     } else if (bounds_.token().stoppable()) {
-        using target_type = pool_lease_scheduler::waiter_state_type::cancellation_target_type;
-        static_assert(worker_cancellation_post_is_inline<target_type>);
-        waiter_id_ = waiter_state.cancellation_target_->next_operation_id();
-        bounds_.token().register_callback(stop_registration_, worker_cancellation_post<target_type>(waiter_state.cancellation_target_.get(), waiter_id_));
+        if (++waiter_state.next_waiter_id_ == 0) {
+            ++waiter_state.next_waiter_id_;
+        }
+        waiter_id_ = waiter_state.next_waiter_id_;
+        // Unregistration joins this callback. Only the shared queue and id
+        // may escape it; on the worker the linked waiter is already known.
+        auto cancel = [this]() noexcept {
+            if (owner_->worker_.is_current()) {
+                on_end(wait_status::cancelled);
+                return;
+            }
+            detail::defer_worker_cancellation(owner_->waiter_state_, waiter_id_);
+        };
+        static_assert(move_only_function_fits_inline<decltype(cancel)>);
+        bounds_.token().register_callback(stop_registration_, std::move(cancel));
     }
     return completion_.suspend(continuation);
 }

@@ -107,6 +107,23 @@ private:
     std::uint64_t operation_id_;
 };
 
+namespace detail {
+
+// Only an owned target and its operation id may outlive a stop callback.
+// Already admitted operations bypass the bounded user queue.
+template <typename target_type>
+inline void defer_worker_cancellation(std::shared_ptr<target_type> retained, std::uint64_t operation_id) noexcept {
+    const auto worker = retained->worker();
+    try {
+        (void)worker.defer_completion(worker_cancellation_dispatch<target_type>(std::move(retained), operation_id));
+    } catch (...) {
+        report_unhandled_failure("worker cancellation dispatch", std::current_exception());
+        std::terminate();
+    }
+}
+
+}  // namespace detail
+
 template <typename target_type>
 class worker_cancellation_post final {
 public:
@@ -122,17 +139,7 @@ public:
             target_->dispatch(operation_id_);
             return;
         }
-        auto retained = target_->retain();
-        // Cancellation belongs to an already admitted operation. Use the
-        // dispatcher completion lane so a full user queue cannot reject it.
-        // Detached endpoints have already retired their owners and operations.
-        const auto worker = retained->worker();
-        try {
-            (void)worker.defer_completion(worker_cancellation_dispatch<target_type>(std::move(retained), operation_id_));
-        } catch (...) {
-            report_unhandled_failure("worker cancellation dispatch", std::current_exception());
-            std::terminate();
-        }
+        detail::defer_worker_cancellation<target_type>(target_->retain(), operation_id_);
     }
 
 private:
