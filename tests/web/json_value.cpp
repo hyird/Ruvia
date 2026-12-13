@@ -158,7 +158,9 @@ TEST(Ruvia, json_value_accepts_numeric_boundaries) {
 }
 
 TEST(Ruvia, json_value_cursor_retries_split_unicode_and_number) {
-    constexpr std::string_view wire = R"(["雪\uD834\uDD1E",1E+002,{"ok":true}] false)";
+    constexpr std::string_view wire =
+        " \r\n\t"
+        R"(["雪\uD834\uDD1E",1E+002,{"ok":true}] false)";
     const auto array_end = wire.find(']') + 1;
     for (std::size_t split = 1; split < array_end; ++split) {
         auto input = wire.substr(0, split);

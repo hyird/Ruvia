@@ -465,6 +465,25 @@ bool allow_short_escape(std::size_t bytes) {
 
 }  // namespace
 
+TEST(Ruvia, json_cursor_retries_alternatives_after_whitespace) {
+    std::string_view input = " \tfalse \n, null";
+    EXPECT_FALSE(ruvia::consume_json_literal(input, "true"));
+    EXPECT_EQ(input, " \tfalse \n, null");
+    ASSERT_TRUE(ruvia::consume_json_literal(input, "false"));
+    EXPECT_FALSE(ruvia::consume_json_char(input, ']'));
+    EXPECT_EQ(input, " \n, null");
+    ASSERT_TRUE(ruvia::consume_json_char(input, ','));
+    EXPECT_EQ(input, " null");
+    ASSERT_TRUE(ruvia::skip_json_value(input, 0));
+    EXPECT_TRUE(input.empty());
+
+    for (const std::string_view wire : {" \ttru", " \r-1e+", "  \"unfinished", " \n{\"k\":false"}) {
+        auto cursor = wire;
+        EXPECT_FALSE(ruvia::skip_json_value(cursor, 0));
+        EXPECT_EQ(cursor, wire);
+    }
+}
+
 TEST(Ruvia, json_budget_functions_reject_nested_elements_and_escaped_text_without_consuming_input) {
     std::string_view array = "[0] tail";
     EXPECT_FALSE(ruvia::skip_json_array(array, 0, reject_json_element));
@@ -500,12 +519,13 @@ TEST(Ruvia, json_skip_uses_the_nothrow_implicit_budget_conversion) {
         --remaining;
         return decision{true};
     };
-    std::string_view input = "[1,[2]]";
+    std::string_view input = " \t[1,[2]] tail";
     EXPECT_FALSE(ruvia::skip_json_value(input, 0, consume));
-    EXPECT_EQ(input, "[1,[2]]");
+    EXPECT_EQ(input, " \t[1,[2]] tail");
+    EXPECT_EQ(remaining, 0U);
     remaining = 3;
     EXPECT_TRUE(ruvia::skip_json_value(input, 0, consume));
-    EXPECT_TRUE(input.empty());
+    EXPECT_EQ(input, " tail");
     EXPECT_EQ(remaining, 0U);
 }
 

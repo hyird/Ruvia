@@ -118,20 +118,16 @@ void skip_json_whitespace(std::string_view& input) noexcept {
 }
 
 bool consume_json_char(std::string_view& input, char expected) noexcept {
-    skip_json_whitespace(input);
-    if (input.empty() || input.front() != expected) {
-        return false;
-    }
-    input.remove_prefix(1);
-    return true;
+    return consume_json_literal(input, {&expected, 1});
 }
 
 bool consume_json_literal(std::string_view& input, std::string_view literal) noexcept {
-    skip_json_whitespace(input);
-    if (!input.starts_with(literal)) {
+    auto remaining = input;
+    skip_json_whitespace(remaining);
+    if (!remaining.starts_with(literal)) {
         return false;
     }
-    input.remove_prefix(literal.size());
+    input = remaining.substr(literal.size());
     return true;
 }
 
@@ -389,30 +385,40 @@ bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*con
     if (depth > max_json_depth) {
         return false;
     }
-    skip_json_whitespace(input);
-    if (input.empty()) {
-        return false;
-    }
-    if (consume_token != nullptr && !consume_token(context)) {
+    // Charge attempted work, but publish the cursor only for a complete value.
+    auto remaining = input;
+    skip_json_whitespace(remaining);
+    if (remaining.empty() || (consume_token != nullptr && !consume_token(context))) {
         return false;
     }
 
-    switch (input.front()) {
+    bool consumed = false;
+    switch (remaining.front()) {
         case '"':
-            return parse_json_string_impl(input, nullptr, nullptr, nullptr).has_value();
+            consumed = parse_json_string_impl(remaining, nullptr, nullptr, nullptr).has_value();
+            break;
         case '{':
-            return skip_json_object_impl(input, depth, consume_element, consume_token, context);
+            consumed = skip_json_object_impl(remaining, depth, consume_element, consume_token, context);
+            break;
         case '[':
-            return skip_json_array_impl(input, depth, consume_element, consume_token, context);
+            consumed = skip_json_array_impl(remaining, depth, consume_element, consume_token, context);
+            break;
         case 't':
-            return consume_json_literal(input, "true");
+            consumed = consume_json_literal(remaining, "true");
+            break;
         case 'f':
-            return consume_json_literal(input, "false");
+            consumed = consume_json_literal(remaining, "false");
+            break;
         case 'n':
-            return consume_json_literal(input, "null");
+            consumed = consume_json_literal(remaining, "null");
+            break;
         default:
-            return skip_json_number_token(input);
+            consumed = skip_json_number_token(remaining);
     }
+    if (consumed) {
+        input = remaining;
+    }
+    return consumed;
 }
 
 }  // namespace detail
