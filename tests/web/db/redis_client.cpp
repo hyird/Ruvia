@@ -1173,6 +1173,37 @@ TEST(Ruvia, redis_eval_preserves_error_values_alongside_typed_batch_replies) {
     });
 }
 
+TEST(Ruvia, redis_direct_pairs_distinguish_flat_nested_and_nullable_replies) {
+    with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.executor();
+        using pairs = std::vector<std::pair<std::string, std::optional<bool>>>;
+        const pairs expected{{"missing", std::nullopt}, {"off", false}, {"on", true}};
+        const auto flat = co_await redis.command<pairs>("EVAL", "return {'missing',false,'off',0,'on',1}", "0");
+        const auto nested = co_await redis.command<pairs>("EVAL", "return {{'missing',false},{'off',0},{'on',1}}", "0");
+        EXPECT_EQ(flat, expected);
+        EXPECT_EQ(nested, expected);
+        EXPECT_FALSE(co_await redis.command<std::optional<pairs>>("EVAL", "return false", "0"));
+
+        for (const auto script : {"return {'x',1,'y'}", "return {{'x',1},'y',0}", "return {'x',1,{'y',0},0}"}) {
+            try {
+                (void)co_await redis.command<pairs>("EVAL", script, "0");
+                ADD_FAILURE() << "accepted malformed pair layout: " << script;
+            } catch (const ruvia::redis_error& error) {
+                EXPECT_EQ(error.code(), ruvia::backend_error_code::protocol_error);
+            }
+        }
+        try {
+            (void)co_await redis.command<pairs>("EVAL", "return {{'bad',2},{'later',1}}", "0");
+            ADD_FAILURE() << "accepted a non-boolean integer";
+        } catch (const ruvia::conversion_error& error) {
+            EXPECT_EQ(error.code(), ruvia::conversion_error::code_type::invalid_format);
+        }
+        const auto scored = co_await redis.command<ruvia::redis_scored_value>("EVAL", "return {'member','-inf'}", "0");
+        EXPECT_EQ(scored.value(), "member");
+        EXPECT_EQ(scored.score(), -std::numeric_limits<double>::infinity());
+    });
+}
+
 TEST(Ruvia, redis_transaction_converts_mixed_nested_replies_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected) -> ruvia::task<void> {
@@ -4731,6 +4762,8 @@ static_assert(!has_legacy_free_bind_redis<ruvia::router, ruvia::redis_client>);
 static_assert(!can_call_rvalue_watched_tx<ruvia::redis_watched_transaction>);
 static_assert(ruvia::redis_direct_unpackable<std::unordered_map<std::string, std::int64_t>>);
 static_assert(!ruvia::redis_direct_unpackable<std::string_view>);
+static_assert(!ruvia::redis_direct_unpackable<int&>);
+static_assert(!ruvia::redis_direct_unpackable<std::pair<const std::int64_t&, std::string>>);
 
 class contract_redis_install_controller final {
 public:

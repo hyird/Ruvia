@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -95,72 +94,12 @@ void append_resp_count(std::string& output, char marker, std::size_t count) {
     return *static_cast<redis_reply_builder*>(task_value->privdata);
 }
 
-// Unique non-null sentinel returned to hiredis while streaming directly into
-// redis_direct_sink or discarding an abandoned/errored reply without node allocations.
-constinit char redis_direct_reply_sentinel = 0;
-
-[[nodiscard]] redis_wire_token_kind token_kind_from_hiredis(int hiredis_type) noexcept {
-    switch (hiredis_type) {
-        case REDIS_REPLY_NIL:
-            return redis_wire_token_kind::nil;
-        case REDIS_REPLY_BOOL:
-            return redis_wire_token_kind::boolean;
-        case REDIS_REPLY_INTEGER:
-            return redis_wire_token_kind::integer;
-        case REDIS_REPLY_DOUBLE:
-            return redis_wire_token_kind::double_;
-        case REDIS_REPLY_BIGNUM:
-            return redis_wire_token_kind::big_number;
-        case REDIS_REPLY_STATUS:
-            return redis_wire_token_kind::simple_string;
-        case REDIS_REPLY_VERB:
-            return redis_wire_token_kind::verbatim_string;
-        case REDIS_REPLY_ERROR:
-            return redis_wire_token_kind::error_reply;
-        case REDIS_REPLY_MAP:
-        case REDIS_REPLY_ATTR:
-            return redis_wire_token_kind::map;
-        case REDIS_REPLY_SET:
-            return redis_wire_token_kind::set;
-        case REDIS_REPLY_PUSH:
-            return redis_wire_token_kind::pushed;
-        case REDIS_REPLY_ARRAY:
-            return redis_wire_token_kind::array;
-        case REDIS_REPLY_STRING:
-        default:
-            return redis_wire_token_kind::bulk_string;
-    }
-}
-
 [[nodiscard]] std::size_t hiredis_task_depth(const redisReadTask* task_value) noexcept {
     std::size_t depth = 0;
     for (auto* parent_value = task_value->parent; parent_value != nullptr; parent_value = parent_value->parent) {
         ++depth;
     }
     return depth;
-}
-
-[[nodiscard]] redis_direct_token_parent hiredis_parent_info(const redisReadTask* task_value) noexcept {
-    if (task_value->parent == nullptr) {
-        return {};
-    }
-    return {
-        .kind_ = token_kind_from_hiredis(task_value->parent->type),
-        .count_ = task_value->parent->elements > 0 ? static_cast<std::size_t>(task_value->parent->elements) : std::size_t{0},
-    };
-}
-
-[[nodiscard]] double resolve_hiredis_double(double value, std::string_view raw) noexcept {
-    if (raw == "inf" || raw == "+inf") {
-        return std::numeric_limits<double>::infinity();
-    }
-    if (raw == "-inf") {
-        return -std::numeric_limits<double>::infinity();
-    }
-    if (raw == "nan") {
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-    return value;
 }
 
 }  // namespace
@@ -347,12 +286,8 @@ void redis_reply_builder::begin() noexcept {
 
 void redis_reply_builder::begin_direct(redis_direct_sink* sink) noexcept {
     begin();
-    if (sink != nullptr) {
-        sink->reset();
-        direct_sink_ = sink;
-    } else {
-        direct_discarding_ = true;
-    }
+    direct_sink_ = sink;
+    direct_discarding_ = sink == nullptr;
 }
 
 void redis_reply_builder::detach_direct_sink() noexcept {
@@ -402,10 +337,9 @@ void redis_reply_builder::clear() noexcept {
 }
 
 redis_value redis_reply_builder::take(void* reply) noexcept {
-    auto* root = static_cast<root_slot*>(reply);
-    auto& owner = root->owner_;
-    redis_value value(std::move(root->value_));
-    owner.root_.reset();
+    auto& root = static_cast<redis_reply_builder*>(reply)->root_;
+    redis_value value(std::move(*root));
+    root.reset();
     return value;
 }
 
@@ -418,7 +352,7 @@ template <typename factory_type>
 void* redis_reply_builder::place(const redisReadTask* task_value, factory_type&& factory) noexcept {
     try {
         if (task_value->parent != nullptr) {
-            auto* parent = task_value->parent->parent == nullptr ? &static_cast<root_slot*>(task_value->parent->obj)->value_ : static_cast<redis_value*>(task_value->parent->obj);
+            auto* parent = task_value->parent->parent == nullptr ? &*root_ : static_cast<redis_value*>(task_value->parent->obj);
             if (parent->is_map()) {
                 auto& entries = redis_types_access::map_entries(*parent);
                 if ((task_value->idx % 2) == 0) {
@@ -435,8 +369,8 @@ void* redis_reply_builder::place(const redisReadTask* task_value, factory_type&&
             siblings.push_back(factory());
             return &siblings.back();
         }
-        root_.emplace(*this, factory());
-        return &*root_;
+        root_.emplace(factory());
+        return this;
     } catch (...) {
         rejection_ = rejection_type::failed;
         failure_ = std::current_exception();
@@ -444,20 +378,20 @@ void* redis_reply_builder::place(const redisReadTask* task_value, factory_type&&
     }
 }
 
-template <typename fn_type>
-void* redis_reply_builder::dispatch_direct(const redisReadTask* task_value, fn_type&& fn) noexcept {
-    if (!direct_discarding_ && direct_sink_ != nullptr) {
+void* redis_reply_builder::dispatch_direct(const redisReadTask* task_value, const redis_direct_token& token) noexcept {
+    if (direct_sink_ != nullptr) {
         try {
-            fn(*direct_sink_, hiredis_task_depth(task_value), static_cast<std::size_t>(task_value->idx), hiredis_parent_info(task_value));
-        } catch (...) {
-            if (direct_failure_ == nullptr) {
-                direct_failure_ = std::current_exception();
+            if (task_value->type == REDIS_REPLY_ERROR) {
+                throw redis_error(backend_error_code::command_failed, std::get<std::string_view>(token));
             }
-            direct_discarding_ = true;
-            direct_sink_ = nullptr;
+            const auto index = task_value->parent == nullptr ? std::size_t{0} : static_cast<std::size_t>(task_value->idx);
+            (*direct_sink_)(token, hiredis_task_depth(task_value), index);
+        } catch (...) {
+            direct_failure_ = std::current_exception();
+            detach_direct_sink();
         }
     }
-    return &redis_direct_reply_sentinel;
+    return this;
 }
 
 void* redis_reply_builder::create_string(const redisReadTask* task_value, char* data, std::size_t size) noexcept {
@@ -470,10 +404,7 @@ void* redis_reply_builder::create_string(const redisReadTask* task_value, char* 
         text.remove_prefix(4);
     }
     if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
-        const auto kind = token_kind_from_hiredis(task_value->type);
-        return builder.dispatch_direct(task_value, [&](redis_direct_sink& sink, std::size_t depth, std::size_t idx, redis_direct_token_parent parent) {
-            sink.on_string(kind, text, depth, idx, parent);
-        });
+        return builder.dispatch_direct(task_value, text);
     }
     return builder.place(task_value, [&]() -> redis_value {
         switch (task_value->type) {
@@ -505,19 +436,20 @@ void* redis_reply_builder::create_array(const redisReadTask* task_value, std::si
         builder.rejection_ = rejection_type::elements;
         return nullptr;
     }
-    if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
-        const auto kind = token_kind_from_hiredis(task_value->type);
-        auto* const node = builder.dispatch_direct(task_value, [&](redis_direct_sink& sink, std::size_t token_depth, std::size_t idx, redis_direct_token_parent parent) {
-            sink.on_container_begin(kind, elements, token_depth, idx, parent);
-        });
-        builder.remaining_elements_ -= elements;
-        return node;
-    }
-    // Reserve only what the buffered bytes can already describe; a header
-    // announcing more elements grows the array as they actually arrive.
+    // The shortest RESP element occupies three bytes. A declaration alone
+    // never warrants reserving the entire destination.
     const auto buffered = builder.reader_->len - builder.reader_->pos;
     const auto capacity = (std::min)(elements, buffered / 3);
-    auto* node = builder.place(task_value, [&]() -> redis_value {
+    builder.remaining_elements_ -= elements;
+    if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
+        const redis_direct_container container{
+            .count_ = elements,
+            .buffered_elements_ = capacity,
+            .map_ = task_value->type == REDIS_REPLY_MAP || task_value->type == REDIS_REPLY_ATTR,
+        };
+        return builder.dispatch_direct(task_value, container);
+    }
+    return builder.place(task_value, [&]() -> redis_value {
         switch (task_value->type) {
             case REDIS_REPLY_MAP:
             case REDIS_REPLY_ATTR:
@@ -531,18 +463,12 @@ void* redis_reply_builder::create_array(const redisReadTask* task_value, std::si
                 return redis_types_access::array_value(capacity);
         }
     });
-    if (node != nullptr) {
-        builder.remaining_elements_ -= elements;
-    }
-    return node;
 }
 
 void* redis_reply_builder::create_integer(const redisReadTask* task_value, long long value) noexcept {
     auto& builder = builder_of(task_value);
     if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
-        return builder.dispatch_direct(task_value, [&](redis_direct_sink& sink, std::size_t depth, std::size_t idx, redis_direct_token_parent parent) {
-            sink.on_integer(static_cast<std::int64_t>(value), depth, idx, parent);
-        });
+        return builder.dispatch_direct(task_value, static_cast<std::int64_t>(value));
     }
     return builder.place(task_value, [&] {
         return redis_types_access::integer_value(static_cast<std::int64_t>(value));
@@ -552,11 +478,9 @@ void* redis_reply_builder::create_integer(const redisReadTask* task_value, long 
 void* redis_reply_builder::create_double(const redisReadTask* task_value, double value, char* data, std::size_t size) noexcept {
     auto& builder = builder_of(task_value);
     const std::string_view raw(data, size);
-    const double parsed = resolve_hiredis_double(value, raw);
+    const double parsed = redis_special_float<double>(raw).value_or(value);
     if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
-        return builder.dispatch_direct(task_value, [&](redis_direct_sink& sink, std::size_t depth, std::size_t idx, redis_direct_token_parent parent) {
-            sink.on_double(parsed, raw, depth, idx, parent);
-        });
+        return builder.dispatch_direct(task_value, parsed);
     }
     return builder.place(task_value, [&] {
         return redis_types_access::double_value(parsed);
@@ -566,9 +490,7 @@ void* redis_reply_builder::create_double(const redisReadTask* task_value, double
 void* redis_reply_builder::create_nil(const redisReadTask* task_value) noexcept {
     auto& builder = builder_of(task_value);
     if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
-        return builder.dispatch_direct(task_value, [&](redis_direct_sink& sink, std::size_t depth, std::size_t idx, redis_direct_token_parent parent) {
-            sink.on_nil(depth, idx, parent);
-        });
+        return builder.dispatch_direct(task_value, std::monostate{});
     }
     return builder.place(task_value, [&] {
         return redis_types_access::null_value();
@@ -578,9 +500,7 @@ void* redis_reply_builder::create_nil(const redisReadTask* task_value) noexcept 
 void* redis_reply_builder::create_bool(const redisReadTask* task_value, int value) noexcept {
     auto& builder = builder_of(task_value);
     if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
-        return builder.dispatch_direct(task_value, [&](redis_direct_sink& sink, std::size_t depth, std::size_t idx, redis_direct_token_parent parent) {
-            sink.on_boolean(value != 0, depth, idx, parent);
-        });
+        return builder.dispatch_direct(task_value, value != 0);
     }
     return builder.place(task_value, [&] {
         return redis_types_access::boolean_value(value != 0);
@@ -588,12 +508,9 @@ void* redis_reply_builder::create_bool(const redisReadTask* task_value, int valu
 }
 
 void redis_reply_builder::free_object(void* reply) noexcept {
-    if (reply == nullptr || reply == &redis_direct_reply_sentinel) {
-        return;
+    if (reply != nullptr) {
+        static_cast<redis_reply_builder*>(reply)->root_.reset();
     }
-    auto* root = static_cast<root_slot*>(reply);
-    auto& owner = root->owner_;
-    owner.root_.reset();
 }
 
 std::vector<redis_value>& redis_types_access::elements(redis_value& value) noexcept {
@@ -847,17 +764,11 @@ redis_ttl decode_redis_ttl(redis_value&& value, bool seconds_precision) {
 // back as "inf"/"-inf", and RESP3-style doubles may also be "nan". Every other
 // spelling must be a plain finite decimal.
 double decode_redis_double(std::string_view value, std::string_view context_value) {
-    if (value == "inf" || value == "+inf") {
-        return std::numeric_limits<double>::infinity();
-    }
-    if (value == "-inf") {
-        return -std::numeric_limits<double>::infinity();
-    }
-    if (value == "nan") {
-        return std::numeric_limits<double>::quiet_NaN();
+    if (const auto special = redis_special_float<double>(value)) {
+        return *special;
     }
     const auto output = detail::parse_decimal_number(value);
-    if (!output || !std::isfinite(*output)) {
+    if (!output) {
         throw redis_error(backend_error_code::protocol_error, context_value);
     }
     return *output;

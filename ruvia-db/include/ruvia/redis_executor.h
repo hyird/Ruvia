@@ -514,6 +514,57 @@ namespace detail {
 
 class redis_pool;
 
+template <std::floating_point t_type>
+[[nodiscard]] constexpr std::optional<t_type> redis_special_float(std::string_view text) noexcept {
+    if (text == "inf" || text == "+inf") {
+        return std::numeric_limits<t_type>::infinity();
+    }
+    if (text == "-inf") {
+        return -std::numeric_limits<t_type>::infinity();
+    }
+    if (text == "nan") {
+        return std::numeric_limits<t_type>::quiet_NaN();
+    }
+    return std::nullopt;
+}
+
+template <text_scalar t_type, typename number_type>
+[[nodiscard]] tl::expected<t_type, conversion_error> try_redis_number(number_type value) {
+    using enum conversion_error::code_type;
+    if constexpr (std::same_as<number_type, bool>) {
+        if constexpr (std::same_as<t_type, bool>) {
+            return value;
+        } else {
+            return tl::unexpected(conversion_error(invalid_format, "redis boolean cannot convert to requested scalar"));
+        }
+    } else if constexpr (std::same_as<number_type, std::int64_t>) {
+        if constexpr (std::same_as<t_type, bool>) {
+            if (value != 0 && value != 1) {
+                return tl::unexpected(conversion_error(invalid_format, "redis integer is not a boolean"));
+            }
+            return value != 0;
+        } else if constexpr (standard_integer<t_type>) {
+            if (!std::in_range<t_type>(value)) {
+                return tl::unexpected(conversion_error(out_of_range, "redis integer is out of range"));
+            }
+            return static_cast<t_type>(value);
+        } else if constexpr (std::floating_point<t_type>) {
+            return static_cast<t_type>(value);
+        } else {
+            return tl::unexpected(conversion_error(invalid_format, "redis integer cannot convert to requested scalar"));
+        }
+    } else if constexpr (std::floating_point<t_type>) {
+        if constexpr (std::same_as<t_type, float>) {
+            if (std::isfinite(value) && (value < std::numeric_limits<float>::lowest() || value > (std::numeric_limits<float>::max)())) {
+                return tl::unexpected(conversion_error(out_of_range, "redis double is out of float range"));
+            }
+        }
+        return static_cast<t_type>(value);
+    } else {
+        return tl::unexpected(conversion_error(invalid_format, "redis double cannot convert to non-floating scalar"));
+    }
+}
+
 }  // namespace detail
 
 class redis_error final : public std::system_error {
@@ -625,62 +676,26 @@ public:
         if (is_null()) {
             return expected_type(tl::in_place, std::nullopt);
         }
-        if (is_boolean()) {
-            if constexpr (std::is_same_v<t_type, bool>) {
-                return expected_type(tl::in_place, boolean());
-            } else {
-                return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "redis boolean cannot convert to requested scalar"));
+        const auto convert = [this]() -> tl::expected<t_type, conversion_error> {
+            if (is_boolean()) {
+                return detail::try_redis_number<t_type>(boolean());
             }
-        }
-        if (is_integer()) {
-            const auto value = integer();
-            if constexpr (std::is_same_v<t_type, bool>) {
-                if (value == 0) {
-                    return expected_type(tl::in_place, false);
-                }
-                if (value == 1) {
-                    return expected_type(tl::in_place, true);
-                }
-                return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "redis integer is not a boolean"));
-            } else if constexpr (detail::is_model_integer<t_type>) {
-                if (!std::in_range<t_type>(value)) {
-                    return tl::unexpected(conversion_error(conversion_error::code_type::out_of_range, "redis integer is out of range"));
-                }
-                return expected_type(tl::in_place, static_cast<t_type>(value));
-            } else if constexpr (std::is_floating_point_v<t_type>) {
-                return expected_type(tl::in_place, static_cast<t_type>(value));
-            } else {
-                return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "redis integer cannot convert to requested scalar"));
+            if (is_integer()) {
+                return detail::try_redis_number<t_type>(integer());
             }
-        }
-        if (is_double()) {
-            if constexpr (std::is_floating_point_v<t_type>) {
-                const double value = double_value();
-                if constexpr (std::is_same_v<t_type, float>) {
-                    if (std::isfinite(value) && (value < static_cast<double>(std::numeric_limits<float>::lowest()) || value > static_cast<double>((std::numeric_limits<float>::max)()))) {
-                        return tl::unexpected(conversion_error(conversion_error::code_type::out_of_range, "redis double is out of float range"));
-                    }
-                }
-                return expected_type(tl::in_place, static_cast<t_type>(value));
-            } else {
-                return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "redis double cannot convert to non-floating scalar"));
+            if (is_double()) {
+                return detail::try_redis_number<t_type>(double_value());
             }
-        }
-        if (is_big_number()) {
-            auto parsed = detail::try_convert_text<t_type>(big_number());
-            if (!parsed) {
-                return tl::unexpected(std::move(parsed).error());
+            if (is_big_number() || is_string()) {
+                return detail::try_convert_text<t_type>(is_big_number() ? big_number() : string());
             }
-            return expected_type(tl::in_place, std::move(*parsed));
+            return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "redis reply kind cannot convert to requested scalar"));
+        };
+        auto parsed = convert();
+        if (!parsed) {
+            return tl::unexpected(std::move(parsed).error());
         }
-        if (is_string()) {
-            auto parsed = detail::try_convert_text<t_type>(string());
-            if (!parsed) {
-                return tl::unexpected(std::move(parsed).error());
-            }
-            return expected_type(tl::in_place, std::move(*parsed));
-        }
-        return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "redis reply kind cannot convert to requested scalar"));
+        return expected_type(tl::in_place, std::move(*parsed));
     }
     template <std::same_as<std::string_view> t_type>
     [[nodiscard]] tl::expected<std::optional<t_type>, conversion_error> try_as() const& RUVIA_LIFETIMEBOUND {
@@ -952,47 +967,16 @@ struct redis_command_payload final {
     std::vector<redis_owned_command> commands_;
 };
 
-enum class redis_wire_token_kind : std::uint8_t {
-    nil,
-    boolean,
-    integer,
-    double_,
-    big_number,
-    simple_string,
-    bulk_string,
-    verbatim_string,
-    error_reply,
-    array,
-    map,
-    set,
-    pushed,
+struct redis_direct_container final {
+    std::size_t count_;
+    std::size_t buffered_elements_;
+    bool map_;
 };
 
-struct redis_direct_token_parent final {
-    redis_wire_token_kind kind_{redis_wire_token_kind::nil};
-    std::size_t count_{0};
-};
-
-// Streaming reply consumer that unpacks RESP2/RESP3 tokens directly into a
-// typed destination without allocating an intermediate redis_value tree.
-class redis_direct_sink {
-public:
-    virtual ~redis_direct_sink() = default;
-    virtual void reset() noexcept = 0;
-    virtual void on_nil(std::size_t depth, std::size_t index, redis_direct_token_parent parent) = 0;
-    virtual void on_boolean(bool value, std::size_t depth, std::size_t index, redis_direct_token_parent parent) = 0;
-    virtual void on_integer(std::int64_t value, std::size_t depth, std::size_t index, redis_direct_token_parent parent) = 0;
-    virtual void on_double(double value, std::string_view raw, std::size_t depth, std::size_t index, redis_direct_token_parent parent) = 0;
-    virtual void on_string(redis_wire_token_kind kind, std::string_view text, std::size_t depth, std::size_t index, redis_direct_token_parent parent) = 0;
-    virtual void on_container_begin(redis_wire_token_kind kind, std::size_t count, std::size_t depth, std::size_t index, redis_direct_token_parent parent) = 0;
-};
-
-template <typename t_type>
-struct is_redis_optional : std::false_type {};
-template <typename inner_type>
-struct is_redis_optional<std::optional<inner_type>> : std::true_type {};
-template <typename t_type>
-inline constexpr bool is_redis_optional_v = is_redis_optional<t_type>::value;
+// The command coroutine owns the decoder. The connection's worker calls it
+// synchronously per token until completion or detachment; text borrows the reader.
+using redis_direct_token = std::variant<std::monostate, bool, std::int64_t, double, std::string_view, redis_direct_container>;
+using redis_direct_sink = function_ref<void(const redis_direct_token&, std::size_t, std::size_t)>;
 
 template <typename t_type>
 struct unwrap_redis_optional {
@@ -1006,57 +990,27 @@ template <typename t_type>
 using unwrap_redis_optional_t = typename unwrap_redis_optional<t_type>::type;
 
 template <typename t_type>
-struct is_redis_pair : std::false_type {};
-template <typename first_type, typename second_type>
-struct is_redis_pair<std::pair<first_type, second_type>> : std::true_type {};
-template <>
-struct is_redis_pair<redis_key_value> : std::true_type {};
-template <typename t_type>
-inline constexpr bool is_redis_pair_v = is_redis_pair<t_type>::value;
-
-template <typename t_type>
 struct redis_pair_traits;
-template <typename first_type, typename second_type>
-struct redis_pair_traits<std::pair<first_type, second_type>> final {
-    using first_t = first_type;
-    using second_t = second_type;
-    [[nodiscard]] static std::pair<first_type, second_type> make(first_type&& first, second_type&& second) {
-        return {std::move(first), std::move(second)};
-    }
+template <typename key_type, typename value_type>
+struct redis_pair_traits<std::pair<key_type, value_type>> {
+    using first_t = key_type;
+    using second_t = value_type;
 };
 template <>
-struct redis_pair_traits<redis_key_value> final {
-    using first_t = std::string;
-    using second_t = std::string;
-    template <typename sink_access_type = redis_typed_direct_sink<redis_key_value>>
-    [[nodiscard]] static redis_key_value make(std::string&& first, std::string&& second) {
-        return sink_access_type::make_key_value(std::move(first), std::move(second));
-    }
-};
+struct redis_pair_traits<redis_key_value> : redis_pair_traits<std::pair<std::string, std::string>> {};
+template <>
+struct redis_pair_traits<redis_scored_value> : redis_pair_traits<std::pair<std::string, double>> {};
 
 template <typename t_type>
-concept redis_direct_scalar =
-    (!std::is_void_v<t_type>) &&
-    (!std::same_as<t_type, redis_value>) &&
-    (!std::same_as<t_type, std::string_view>) &&
-    (!std::same_as<t_type, borrowed_text>) &&
-    (std::same_as<t_type, bool> ||
-        is_model_integer<t_type> ||
-        std::is_floating_point_v<t_type> ||
-        std::same_as<t_type, std::string> ||
-        text_scalar<t_type>);
+concept redis_direct_scalar = std::same_as<t_type, std::remove_cvref_t<t_type>> && text_scalar<t_type> && !std::same_as<t_type, std::string_view>;
 
 template <typename t_type>
-concept redis_direct_element =
-    redis_direct_scalar<t_type> ||
-    (is_redis_optional_v<t_type> && redis_direct_scalar<unwrap_redis_optional_t<t_type>>);
+concept redis_direct_element = redis_direct_scalar<unwrap_redis_optional_t<t_type>>;
 
 template <typename t_type>
-concept redis_direct_pair_or_scored =
-    (is_redis_pair_v<t_type> &&
-        redis_direct_element<typename redis_pair_traits<t_type>::first_t> &&
-        redis_direct_element<typename redis_pair_traits<t_type>::second_t>) ||
-    std::same_as<t_type, redis_scored_value>;
+concept redis_direct_pair =
+    redis_direct_element<typename redis_pair_traits<t_type>::first_t> &&
+    redis_direct_element<typename redis_pair_traits<t_type>::second_t>;
 
 template <typename t_type>
 struct is_redis_vector : std::false_type {};
@@ -1068,7 +1022,7 @@ inline constexpr bool is_redis_vector_v = is_redis_vector<t_type>::value;
 template <typename t_type>
 concept redis_direct_vector =
     is_redis_vector_v<t_type> &&
-    (redis_direct_element<typename t_type::value_type> || redis_direct_pair_or_scored<typename t_type::value_type>);
+    (redis_direct_element<typename t_type::value_type> || redis_direct_pair<typename t_type::value_type>);
 
 template <typename t_type>
 concept redis_direct_associative_map =
@@ -1084,350 +1038,89 @@ concept redis_direct_associative_map =
 template <typename t_type>
 concept redis_direct_result_inner =
     redis_direct_scalar<t_type> ||
-    redis_direct_pair_or_scored<t_type> ||
+    redis_direct_pair<t_type> ||
     redis_direct_vector<t_type> ||
     redis_direct_associative_map<t_type>;
 
 template <typename t_type>
 concept redis_direct_unpackable =
-    std::is_void_v<t_type> ||
-    redis_direct_result_inner<t_type> ||
-    (is_redis_optional_v<t_type> && redis_direct_result_inner<unwrap_redis_optional_t<t_type>>);
+    std::same_as<t_type, void> || redis_direct_result_inner<unwrap_redis_optional_t<t_type>>;
 
-template <typename t_type>
-[[nodiscard]] tl::expected<t_type, text_scalar_parse_error> parse_direct_floating(std::string_view raw) {
-    if (raw == "inf" || raw == "+inf") {
-        return std::numeric_limits<t_type>::infinity();
-    }
-    if (raw == "-inf") {
-        return -std::numeric_limits<t_type>::infinity();
-    }
-    if (raw == "nan") {
-        return std::numeric_limits<t_type>::quiet_NaN();
-    }
-    return parse_text_scalar<t_type>(raw);
-}
-
-[[nodiscard]] inline bool is_direct_string_kind(redis_wire_token_kind kind) noexcept {
-    return kind == redis_wire_token_kind::simple_string || kind == redis_wire_token_kind::bulk_string || kind == redis_wire_token_kind::verbatim_string;
-}
-
-template <typename element_type>
-auto decode_direct_nil_element() {
-    if constexpr (is_redis_optional_v<element_type>) {
-        return element_type(std::nullopt);
-    } else {
-        throw redis_error(backend_error_code::protocol_error, "unexpected nil redis reply");
-    }
-}
-
-template <typename element_type>
-auto decode_direct_boolean_element(bool value) {
+template <redis_direct_element element_type>
+[[nodiscard]] element_type decode_direct_element(const redis_direct_token& token) {
     using scalar_type = unwrap_redis_optional_t<element_type>;
-    if constexpr (std::is_same_v<scalar_type, bool>) {
-        return element_type(value);
-    } else {
-        throw conversion_error(conversion_error::code_type::invalid_format, "redis boolean cannot convert to requested scalar");
+    if (std::holds_alternative<std::monostate>(token)) {
+        if constexpr (is_optional<element_type>::value) {
+            return std::nullopt;
+        } else {
+            throw redis_error(backend_error_code::protocol_error, "unexpected nil redis reply");
+        }
     }
-}
-
-template <typename element_type>
-auto decode_direct_integer_element(std::int64_t value) {
-    using scalar_type = unwrap_redis_optional_t<element_type>;
-    if constexpr (std::is_same_v<scalar_type, bool>) {
-        if (value == 0) {
-            return element_type(false);
-        }
-        if (value == 1) {
-            return element_type(true);
-        }
-        throw conversion_error(conversion_error::code_type::invalid_format, "redis integer is not a boolean");
-    } else if constexpr (is_model_integer<scalar_type>) {
-        if (!std::in_range<scalar_type>(value)) {
-            throw conversion_error(conversion_error::code_type::out_of_range, "redis integer is out of range");
-        }
-        return element_type(static_cast<scalar_type>(value));
-    } else if constexpr (std::is_floating_point_v<scalar_type>) {
-        return element_type(static_cast<scalar_type>(value));
-    } else {
-        throw redis_error(backend_error_code::protocol_error, "unexpected integer redis reply");
-    }
-}
-
-template <typename element_type>
-auto decode_direct_double_element(double value, std::string_view raw) {
-    using scalar_type = unwrap_redis_optional_t<element_type>;
-    if constexpr (std::is_floating_point_v<scalar_type>) {
-        if (!raw.empty() && !std::isfinite(value)) {
-            const auto parsed = parse_direct_floating<scalar_type>(raw);
-            if (!parsed) {
-                throw redis_error(backend_error_code::protocol_error, "invalid redis floating-point reply");
-            }
-            return element_type(*parsed);
-        }
-        if constexpr (std::is_same_v<scalar_type, float>) {
-            if (std::isfinite(value) && (value < static_cast<double>(std::numeric_limits<float>::lowest()) || value > static_cast<double>((std::numeric_limits<float>::max)()))) {
-                throw conversion_error(conversion_error::code_type::out_of_range, "redis double is out of float range");
+    if (const auto* text = std::get_if<std::string_view>(&token)) {
+        if constexpr (std::same_as<scalar_type, std::string>) {
+            return element_type(*text);
+        } else if constexpr (std::floating_point<scalar_type>) {
+            if (const auto special = redis_special_float<scalar_type>(*text)) {
+                return element_type(*special);
             }
         }
-        return element_type(static_cast<scalar_type>(value));
-    } else {
-        throw conversion_error(conversion_error::code_type::invalid_format, "redis double cannot convert to non-floating scalar");
+        return element_type(convert_text<scalar_type>(*text));
     }
-}
-
-template <typename element_type>
-[[nodiscard]] element_type decode_direct_string_element(redis_wire_token_kind kind, std::string_view text) {
-    if (kind == redis_wire_token_kind::error_reply) {
-        throw redis_error(backend_error_code::command_failed, text);
+    const auto convert = [](auto number) -> element_type {
+        auto parsed = try_redis_number<scalar_type>(number);
+        if (!parsed) {
+            throw std::move(parsed).error();
+        }
+        return element_type(std::move(*parsed));
+    };
+    if (const auto* integer = std::get_if<std::int64_t>(&token)) {
+        if constexpr (std::is_arithmetic_v<scalar_type>) {
+            return convert(*integer);
+        } else {
+            throw redis_error(backend_error_code::protocol_error, "unexpected integer redis reply");
+        }
     }
-    using scalar_type = unwrap_redis_optional_t<element_type>;
-    if constexpr (std::is_same_v<scalar_type, std::string>) {
-        if (is_direct_string_kind(kind) || kind == redis_wire_token_kind::big_number) {
-            return element_type(std::string(text.data(), text.size()));
-        }
-        throw redis_error(backend_error_code::protocol_error, "redis reply is not a string");
-    } else if constexpr (std::is_floating_point_v<scalar_type>) {
-        if (is_direct_string_kind(kind) || kind == redis_wire_token_kind::big_number) {
-            const auto parsed = parse_direct_floating<scalar_type>(text);
-            if (!parsed) {
-                throw make_text_scalar_conversion_error<scalar_type>(parsed.error());
-            }
-            return element_type(*parsed);
-        }
-        throw redis_error(backend_error_code::protocol_error, "redis reply is not numeric");
-    } else {
-        if (is_direct_string_kind(kind) || kind == redis_wire_token_kind::big_number) {
-            return element_type(convert_text<scalar_type>(text));
-        }
-        throw redis_error(backend_error_code::protocol_error, "redis reply is not convertible to requested scalar");
+    if (const auto* boolean = std::get_if<bool>(&token)) {
+        return convert(*boolean);
     }
+    return convert(std::get<double>(token));
 }
 
 template <typename result_type>
-class redis_typed_direct_sink final : public redis_direct_sink {
-public:
+class redis_typed_direct_sink final {
     using unwrapped_type = unwrap_redis_optional_t<result_type>;
-    static constexpr bool is_optional_result = is_redis_optional_v<result_type>;
-    static constexpr std::size_t safe_reserve_limit = 4096;
 
-    [[nodiscard]] static redis_key_value make_key_value(std::string&& key, std::string&& value) noexcept {
-        return redis_key_value(std::move(key), std::move(value));
-    }
-    [[nodiscard]] static redis_scored_value make_scored_value(std::string&& value, double score) noexcept {
-        return redis_scored_value(std::move(value), score);
-    }
-
-    void reset() noexcept override {
+public:
+    void operator()(const redis_direct_token& token, std::size_t depth, std::size_t index) {
         if constexpr (!std::is_void_v<result_type>) {
-            value_.reset();
-        }
-        received_root_ = false;
-        completed_ = false;
-        expected_top_count_ = 0;
-        seen_top_count_ = 0;
-        if constexpr (is_redis_vector_v<unwrapped_type>) {
-            if constexpr (redis_direct_pair_or_scored<typename unwrapped_type::value_type>) {
-                nested_pair_mode_ = false;
-                pending_key_.reset();
-            }
-        } else if constexpr (redis_direct_pair_or_scored<unwrapped_type> || redis_direct_associative_map<unwrapped_type>) {
-            pending_key_.reset();
-        }
-    }
-
-    void on_nil(std::size_t depth, std::size_t index, redis_direct_token_parent) override {
-        if (depth == 0) {
-            received_root_ = true;
-            if constexpr (is_optional_result) {
-                value_.emplace(std::nullopt);
-                completed_ = true;
-                return;
-            } else if constexpr (std::is_void_v<result_type>) {
-                completed_ = true;
-                return;
-            } else {
-                throw redis_error(backend_error_code::protocol_error, "unexpected nil redis reply");
-            }
-        }
-        if constexpr (!std::is_void_v<result_type>) {
-            accept_vector_element_or_pair(depth, index, []<typename element_type> {
-                return decode_direct_nil_element<element_type>();
-            });
-        }
-    }
-
-    void on_boolean(bool value, std::size_t depth, std::size_t index, redis_direct_token_parent) override {
-        const auto decode = [value]<typename element_type> {
-            return decode_direct_boolean_element<element_type>(value);
-        };
-        if (depth == 0) {
-            received_root_ = true;
-            if constexpr (std::is_void_v<result_type>) {
-                completed_ = true;
-                return;
-            } else if constexpr (redis_direct_scalar<unwrapped_type>) {
-                accept_root_element(decode);
-                return;
-            } else {
-                throw redis_error(backend_error_code::protocol_error, "unexpected boolean redis reply");
-            }
-        }
-        if constexpr (!std::is_void_v<result_type>) {
-            accept_vector_element_or_pair(depth, index, decode);
-        }
-    }
-
-    void on_integer(std::int64_t value, std::size_t depth, std::size_t index, redis_direct_token_parent) override {
-        const auto decode = [value]<typename element_type> {
-            return decode_direct_integer_element<element_type>(value);
-        };
-        if (depth == 0) {
-            received_root_ = true;
-            if constexpr (std::is_void_v<result_type>) {
-                completed_ = true;
-                return;
-            } else if constexpr (redis_direct_scalar<unwrapped_type>) {
-                accept_root_element(decode);
-                return;
-            } else {
-                throw redis_error(backend_error_code::protocol_error, "unexpected integer redis reply");
-            }
-        }
-        if constexpr (!std::is_void_v<result_type>) {
-            accept_vector_element_or_pair(depth, index, decode);
-        }
-    }
-
-    void on_double(double value, std::string_view raw, std::size_t depth, std::size_t index, redis_direct_token_parent) override {
-        const auto decode = [value, raw]<typename element_type> {
-            return decode_direct_double_element<element_type>(value, raw);
-        };
-        if (depth == 0) {
-            received_root_ = true;
-            if constexpr (std::is_void_v<result_type>) {
-                completed_ = true;
-                return;
-            } else if constexpr (redis_direct_scalar<unwrapped_type>) {
-                accept_root_element(decode);
-                return;
-            } else {
-                throw redis_error(backend_error_code::protocol_error, "unexpected double redis reply");
-            }
-        }
-        if constexpr (!std::is_void_v<result_type>) {
-            accept_vector_element_or_pair(depth, index, decode);
-        }
-    }
-
-    void on_string(redis_wire_token_kind kind, std::string_view text, std::size_t depth, std::size_t index, redis_direct_token_parent) override {
-        if (kind == redis_wire_token_kind::error_reply) {
-            throw redis_error(backend_error_code::command_failed, text);
-        }
-        const auto decode = [kind, text]<typename element_type> {
-            return decode_direct_string_element<element_type>(kind, text);
-        };
-        if (depth == 0) {
-            received_root_ = true;
-            if constexpr (std::is_void_v<result_type>) {
-                completed_ = true;
-                return;
-            } else if constexpr (redis_direct_scalar<unwrapped_type>) {
-                accept_root_element(decode);
-                return;
-            } else {
-                throw redis_error(backend_error_code::protocol_error, "unexpected string redis reply");
-            }
-        }
-        if constexpr (!std::is_void_v<result_type>) {
-            accept_vector_element_or_pair(depth, index, decode);
-        }
-    }
-
-    void on_container_begin(redis_wire_token_kind kind, std::size_t count, std::size_t depth, std::size_t, redis_direct_token_parent) override {
-        if (depth == 0) {
-            received_root_ = true;
-            if constexpr (std::is_void_v<result_type>) {
-                completed_ = true;
-                return;
-            } else if constexpr (redis_direct_scalar<unwrapped_type>) {
-                throw redis_error(backend_error_code::protocol_error, "unexpected container for scalar redis reply");
-            } else if constexpr (is_redis_vector_v<unwrapped_type>) {
-                using item_type = typename unwrapped_type::value_type;
-                if constexpr (redis_direct_pair_or_scored<item_type>) {
-                    if (kind != redis_wire_token_kind::array && kind != redis_wire_token_kind::map && kind != redis_wire_token_kind::set && kind != redis_wire_token_kind::pushed) {
-                        throw redis_error(backend_error_code::protocol_error, "unexpected redis reply container");
-                    }
-                    if (kind == redis_wire_token_kind::map && (count % 2) != 0) {
-                        throw redis_error(backend_error_code::protocol_error, "unexpected redis map entry count");
-                    }
+            if (const auto* container = std::get_if<redis_direct_container>(&token)) {
+                begin_container(*container, depth, index);
+            } else if (depth == 0) {
+                if constexpr (redis_direct_scalar<unwrapped_type>) {
+                    value_.emplace(decode_direct_element<result_type>(token));
                 } else {
-                    if (kind != redis_wire_token_kind::array && kind != redis_wire_token_kind::set && kind != redis_wire_token_kind::pushed) {
-                        throw redis_error(backend_error_code::protocol_error, "unexpected redis array reply");
-                    }
-                }
-                value_.emplace(unwrapped_type{});
-                unwrap_storage().reserve((std::min)(count, safe_reserve_limit));
-                expected_top_count_ = count;
-                seen_top_count_ = 0;
-                completed_ = (count == 0);
-                return;
-            } else if constexpr (redis_direct_pair_or_scored<unwrapped_type>) {
-                if (count != 2 || (kind != redis_wire_token_kind::array && kind != redis_wire_token_kind::map && kind != redis_wire_token_kind::set && kind != redis_wire_token_kind::pushed)) {
-                    throw redis_error(backend_error_code::protocol_error, "unexpected redis pair reply");
-                }
-                expected_top_count_ = 2;
-                seen_top_count_ = 0;
-                return;
-            } else if constexpr (redis_direct_associative_map<unwrapped_type>) {
-                if ((count % 2) != 0 || (kind != redis_wire_token_kind::map && kind != redis_wire_token_kind::array && kind != redis_wire_token_kind::pushed && kind != redis_wire_token_kind::set)) {
-                    throw redis_error(backend_error_code::protocol_error, "unexpected redis map reply");
-                }
-                value_.emplace(unwrapped_type{});
-                expected_top_count_ = count;
-                seen_top_count_ = 0;
-                completed_ = (count == 0);
-                return;
-            }
-        }
-        if constexpr (!std::is_void_v<result_type>) {
-            if constexpr (is_redis_vector_v<unwrapped_type>) {
-                using item_type = typename unwrapped_type::value_type;
-                if constexpr (redis_direct_pair_or_scored<item_type>) {
-                    if (depth == 1 && count == 2 && (kind == redis_wire_token_kind::array || kind == redis_wire_token_kind::set || kind == redis_wire_token_kind::pushed)) {
-                        if (seen_top_count_ == 0) {
-                            nested_pair_mode_ = true;
+                    if constexpr (is_optional<result_type>::value) {
+                        if (std::holds_alternative<std::monostate>(token)) {
+                            value_.emplace(std::nullopt);
+                            return;
                         }
-                        if (!nested_pair_mode_) {
-                            throw redis_error(backend_error_code::protocol_error, "unexpected nested pair inside flat redis reply");
-                        }
-                        ++seen_top_count_;
-                        return;
                     }
+                    throw redis_error(backend_error_code::protocol_error, "expected a redis container reply");
                 }
+            } else {
+                accept_element(token, depth, index);
             }
-            throw redis_error(backend_error_code::protocol_error, "unexpected nested container in redis reply");
         }
     }
 
     [[nodiscard]] result_type take_result() {
-        if (!received_root_ || !completed_) {
-            throw redis_error(backend_error_code::protocol_error, "incomplete redis reply for typed command");
-        }
-        if constexpr (!std::is_void_v<result_type>) {
-            if (!value_.has_value()) {
-                throw redis_error(backend_error_code::protocol_error, "missing decoded redis reply");
-            }
-            return std::move(*value_);
-        }
+        // hiredis publishes only a complete frame, after all child callbacks.
+        return std::move(*value_);
     }
 
 private:
-    struct empty_slot final {};
-    struct empty_pair_key final {};
-
-    [[nodiscard]] auto& unwrap_storage() noexcept {
-        if constexpr (is_optional_result) {
+    [[nodiscard]] auto& storage() noexcept {
+        if constexpr (is_optional<result_type>::value) {
             return **value_;
         } else {
             return *value_;
@@ -1435,212 +1128,104 @@ private:
     }
 
     static auto make_pending_key_slot() {
-        if constexpr (is_redis_vector_v<unwrapped_type>) {
+        if constexpr (redis_direct_vector<unwrapped_type>) {
             using item_type = typename unwrapped_type::value_type;
-            if constexpr (std::same_as<item_type, redis_scored_value>) {
-                return std::optional<std::string>{};
-            } else if constexpr (redis_direct_pair_or_scored<item_type>) {
+            if constexpr (redis_direct_pair<item_type>) {
                 return std::optional<typename redis_pair_traits<item_type>::first_t>{};
             } else {
-                return empty_pair_key{};
+                return std::monostate{};
             }
-        } else if constexpr (std::same_as<unwrapped_type, redis_scored_value>) {
-            return std::optional<std::string>{};
-        } else if constexpr (redis_direct_pair_or_scored<unwrapped_type>) {
+        } else if constexpr (redis_direct_pair<unwrapped_type>) {
             return std::optional<typename redis_pair_traits<unwrapped_type>::first_t>{};
         } else if constexpr (redis_direct_associative_map<unwrapped_type>) {
             return std::optional<typename unwrapped_type::key_type>{};
         } else {
-            return empty_pair_key{};
+            return std::monostate{};
         }
     }
 
-    template <typename element_type>
-    static void accept_decoded_element(const auto& decode, auto&& accept) {
-        // Unsupported token/type combinations only throw and deduce void.
-        if constexpr (std::is_void_v<decltype(decode.template operator()<element_type>())>) {
-            decode.template operator()<element_type>();
-        } else {
-            accept(decode.template operator()<element_type>());
+    void begin_container(const redis_direct_container& container, std::size_t depth, std::size_t index) {
+        if (depth != 0) {
+            if constexpr (redis_direct_vector<unwrapped_type>) {
+                if constexpr (redis_direct_pair<typename unwrapped_type::value_type>) {
+                    if (depth == 1 && !container.map_ && container.count_ == 2 && (index == 0 || nested_pairs_)) {
+                        nested_pairs_ = true;
+                        return;
+                    }
+                }
+            }
+            throw redis_error(backend_error_code::protocol_error, "unexpected nested container in redis reply");
         }
-    }
-
-    void accept_root_element(const auto& decode) {
-        accept_decoded_element<unwrapped_type>(decode, [this](auto&& element) {
-            value_.emplace(std::move(element));
-            completed_ = true;
-        });
-    }
-
-    void advance_top_element() noexcept {
-        ++seen_top_count_;
-        if (seen_top_count_ == expected_top_count_) {
-            completed_ = true;
-        }
-    }
-
-    void accept_vector_element_or_pair(std::size_t depth, std::size_t index, const auto& decode) {
-        if constexpr (is_redis_vector_v<unwrapped_type>) {
+        if constexpr (redis_direct_vector<unwrapped_type>) {
             using item_type = typename unwrapped_type::value_type;
-            if constexpr (redis_direct_element<item_type>) {
-                if (depth != 1) {
-                    throw redis_error(backend_error_code::protocol_error, "unexpected nesting in redis vector reply");
-                }
-                accept_decoded_element<item_type>(decode, [this](item_type&& element) {
-                    unwrap_storage().push_back(std::move(element));
-                    advance_top_element();
-                });
-                return;
-            } else if constexpr (std::same_as<item_type, redis_scored_value>) {
-                if (depth == 1) {
-                    if (nested_pair_mode_) {
-                        throw redis_error(backend_error_code::protocol_error, "unexpected scalar inside nested scored pair reply");
-                    }
-                    if ((expected_top_count_ % 2) != 0) {
-                        throw redis_error(backend_error_code::protocol_error, "unexpected odd element count in redis scored reply");
-                    }
-                    if ((index % 2) == 0) {
-                        accept_decoded_element<std::string>(decode, [this](std::string&& key) {
-                            pending_key_.emplace(std::move(key));
-                            advance_top_element();
-                        });
-                    } else {
-                        accept_decoded_element<double>(decode, [this](double score) {
-                            unwrap_storage().push_back(make_scored_value(std::move(*pending_key_), score));
-                            pending_key_.reset();
-                            advance_top_element();
-                        });
-                    }
-                } else if (depth == 2 && nested_pair_mode_) {
-                    if (index == 0) {
-                        accept_decoded_element<std::string>(decode, [this](std::string&& key) {
-                            pending_key_.emplace(std::move(key));
-                        });
-                    } else if (index == 1) {
-                        accept_decoded_element<double>(decode, [this](double score) {
-                            unwrap_storage().push_back(make_scored_value(std::move(*pending_key_), score));
-                            pending_key_.reset();
-                            if (seen_top_count_ == expected_top_count_) {
-                                completed_ = true;
-                            }
-                        });
-                    } else {
-                        throw redis_error(backend_error_code::protocol_error, "unexpected extra field in scored pair");
-                    }
-                } else {
-                    throw redis_error(backend_error_code::protocol_error, "unexpected nesting in scored redis reply");
-                }
-                return;
-            } else if constexpr (redis_direct_pair_or_scored<item_type>) {
-                using key_t = typename redis_pair_traits<item_type>::first_t;
-                using val_t = typename redis_pair_traits<item_type>::second_t;
-                if (depth == 1) {
-                    if (nested_pair_mode_) {
-                        throw redis_error(backend_error_code::protocol_error, "unexpected scalar inside nested pair reply");
-                    }
-                    if ((expected_top_count_ % 2) != 0) {
-                        throw redis_error(backend_error_code::protocol_error, "unexpected odd element count in redis key-value reply");
-                    }
-                    if ((index % 2) == 0) {
-                        accept_decoded_element<key_t>(decode, [this](key_t&& key) {
-                            pending_key_.emplace(std::move(key));
-                            advance_top_element();
-                        });
-                    } else {
-                        accept_decoded_element<val_t>(decode, [this](val_t&& val) {
-                            unwrap_storage().push_back(redis_pair_traits<item_type>::make(std::move(*pending_key_), std::move(val)));
-                            pending_key_.reset();
-                            advance_top_element();
-                        });
-                    }
-                } else if (depth == 2 && nested_pair_mode_) {
-                    if (index == 0) {
-                        accept_decoded_element<key_t>(decode, [this](key_t&& key) {
-                            pending_key_.emplace(std::move(key));
-                        });
-                    } else if (index == 1) {
-                        accept_decoded_element<val_t>(decode, [this](val_t&& val) {
-                            unwrap_storage().push_back(redis_pair_traits<item_type>::make(std::move(*pending_key_), std::move(val)));
-                            pending_key_.reset();
-                            if (seen_top_count_ == expected_top_count_) {
-                                completed_ = true;
-                            }
-                        });
-                    } else {
-                        throw redis_error(backend_error_code::protocol_error, "unexpected extra field in pair");
-                    }
-                } else {
-                    throw redis_error(backend_error_code::protocol_error, "unexpected nesting in pair redis reply");
-                }
-                return;
+            if constexpr (redis_direct_pair<item_type>) {
+                odd_count_ = container.count_ % 2 != 0;
+            } else if (container.map_) {
+                throw redis_error(backend_error_code::protocol_error, "unexpected redis map for scalar vector");
             }
-        } else if constexpr (std::same_as<unwrapped_type, redis_scored_value>) {
-            if (depth != 1 || index > 1) {
-                throw redis_error(backend_error_code::protocol_error, "unexpected scored reply layout");
-            }
-            if (index == 0) {
-                accept_decoded_element<std::string>(decode, [this](std::string&& key) {
-                    pending_key_.emplace(std::move(key));
-                    ++seen_top_count_;
-                });
-            } else {
-                accept_decoded_element<double>(decode, [this](double score) {
-                    value_.emplace(make_scored_value(std::move(*pending_key_), score));
-                    pending_key_.reset();
-                    ++seen_top_count_;
-                    completed_ = true;
-                });
-            }
-        } else if constexpr (redis_direct_pair_or_scored<unwrapped_type>) {
-            using key_t = typename redis_pair_traits<unwrapped_type>::first_t;
-            using val_t = typename redis_pair_traits<unwrapped_type>::second_t;
-            if (depth != 1 || index > 1) {
-                throw redis_error(backend_error_code::protocol_error, "unexpected pair reply layout");
-            }
-            if (index == 0) {
-                accept_decoded_element<key_t>(decode, [this](key_t&& key) {
-                    pending_key_.emplace(std::move(key));
-                    ++seen_top_count_;
-                });
-            } else {
-                accept_decoded_element<val_t>(decode, [this](val_t&& val) {
-                    value_.emplace(redis_pair_traits<unwrapped_type>::make(std::move(*pending_key_), std::move(val)));
-                    pending_key_.reset();
-                    ++seen_top_count_;
-                    completed_ = true;
-                });
+            value_.emplace(unwrapped_type{});
+            constexpr std::size_t initial_bytes = 64U * 1024U;
+            const auto items = container.map_ ? container.buffered_elements_ / 2 : container.buffered_elements_;
+            storage().reserve((std::min)(items, initial_bytes / sizeof(item_type)));
+        } else if constexpr (redis_direct_pair<unwrapped_type>) {
+            if (container.count_ != 2) {
+                throw redis_error(backend_error_code::protocol_error, "unexpected redis pair reply");
             }
         } else if constexpr (redis_direct_associative_map<unwrapped_type>) {
-            using key_t = typename unwrapped_type::key_type;
-            using val_t = typename unwrapped_type::mapped_type;
-            if (depth != 1) {
-                throw redis_error(backend_error_code::protocol_error, "unexpected nesting in redis map reply");
+            if (container.count_ % 2 != 0) {
+                throw redis_error(backend_error_code::protocol_error, "unexpected redis map reply");
             }
-            if ((index % 2) == 0) {
-                accept_decoded_element<key_t>(decode, [this](key_t&& key) {
-                    pending_key_.emplace(std::move(key));
-                    advance_top_element();
-                });
-            } else {
-                accept_decoded_element<val_t>(decode, [this](val_t&& val) {
-                    unwrap_storage().emplace(std::move(*pending_key_), std::move(val));
-                    pending_key_.reset();
-                    advance_top_element();
-                });
-            }
+            value_.emplace(unwrapped_type{});
         } else {
-            throw redis_error(backend_error_code::protocol_error, "unexpected item in redis reply");
+            throw redis_error(backend_error_code::protocol_error, "unexpected container for scalar redis reply");
         }
     }
 
-    using slot_storage_type = std::conditional_t<std::is_void_v<result_type>, empty_slot, std::optional<result_type>>;
-    slot_storage_type value_{};
-    bool received_root_{false};
-    bool completed_{false};
-    std::size_t expected_top_count_{0};
-    std::size_t seen_top_count_{0};
-    bool nested_pair_mode_{false};
-    decltype(make_pending_key_slot()) pending_key_{};
+    template <redis_direct_pair pair_type>
+    void accept_pair(const redis_direct_token& token, std::size_t index) {
+        using traits = redis_pair_traits<pair_type>;
+        if (index % 2 == 0) {
+            pending_key_.emplace(decode_direct_element<typename traits::first_t>(token));
+            return;
+        }
+        auto second = decode_direct_element<typename traits::second_t>(token);
+        pair_type pair(std::move(*pending_key_), std::move(second));
+        pending_key_.reset();
+        if constexpr (redis_direct_vector<unwrapped_type>) {
+            storage().push_back(std::move(pair));
+        } else {
+            value_.emplace(std::move(pair));
+        }
+    }
+
+    void accept_element(const redis_direct_token& token, std::size_t depth, std::size_t index) {
+        if constexpr (redis_direct_vector<unwrapped_type>) {
+            using item_type = typename unwrapped_type::value_type;
+            if constexpr (redis_direct_pair<item_type>) {
+                if (nested_pairs_ ? depth != 2 : odd_count_) {
+                    throw redis_error(backend_error_code::protocol_error, "invalid redis pair sequence");
+                }
+                accept_pair<item_type>(token, index);
+            } else {
+                storage().push_back(decode_direct_element<item_type>(token));
+            }
+        } else if constexpr (redis_direct_pair<unwrapped_type>) {
+            accept_pair<unwrapped_type>(token, index);
+        } else if constexpr (redis_direct_associative_map<unwrapped_type>) {
+            if (index % 2 == 0) {
+                pending_key_.emplace(decode_direct_element<typename unwrapped_type::key_type>(token));
+            } else {
+                auto mapped = decode_direct_element<typename unwrapped_type::mapped_type>(token);
+                storage().emplace(std::move(*pending_key_), std::move(mapped));
+                pending_key_.reset();
+            }
+        }
+    }
+
+    [[no_unique_address]] std::conditional_t<std::is_void_v<result_type>, std::monostate, std::optional<result_type>> value_{};
+    [[no_unique_address]] decltype(make_pending_key_slot()) pending_key_{};
+    bool nested_pairs_{false};
+    bool odd_count_{false};
 };
 
 class redis_watched_session;
@@ -1683,19 +1268,21 @@ template <typename result_type>
     operation_options options,
     stop_token request_stop,
     request_io_metrics* io_metrics) {
-    redis_typed_direct_sink<result_type> sink;
+    redis_typed_direct_sink<result_type> decoder;
+    redis_direct_sink sink(decoder);
     co_await run_redis_direct_pool_command(pool, std::move(command), sink, std::move(options), std::move(request_stop), io_metrics);
     if constexpr (!std::is_void_v<result_type>) {
-        co_return sink.take_result();
+        co_return decoder.take_result();
     }
 }
 
 template <typename result_type>
 [[nodiscard]] task<result_type> run_direct_watched_command(redis_watched_session& session, redis_owned_command command) {
-    redis_typed_direct_sink<result_type> sink;
+    redis_typed_direct_sink<result_type> decoder;
+    redis_direct_sink sink(decoder);
     co_await run_redis_watched_session_direct(session, std::move(command), sink);
     if constexpr (!std::is_void_v<result_type>) {
-        co_return sink.take_result();
+        co_return decoder.take_result();
     }
 }
 

@@ -108,18 +108,9 @@ private:
         depth,
         failed };
 
-    struct root_slot final {
-        root_slot(redis_reply_builder& owner, redis_value&& value) noexcept :
-            owner_(owner),
-            value_(std::move(value)) {}
-        redis_reply_builder& owner_;
-        redis_value value_;
-    };
-
     template <typename factory_type>
     void* place(const redisReadTask* task_value, factory_type&& factory) noexcept;
-    template <typename fn_type>
-    void* dispatch_direct(const redisReadTask* task_value, fn_type&& fn) noexcept;
+    void* dispatch_direct(const redisReadTask* task_value, const redis_direct_token& token) noexcept;
 
     static void* create_string(const redisReadTask* task_value, char* data, std::size_t size) noexcept;
     static void* create_array(const redisReadTask* task_value, std::size_t elements) noexcept;
@@ -139,8 +130,9 @@ private:
         .freeObject = &redis_reply_builder::free_object,
     };
 
-    // One root may be under construction until hiredis completes or rejects it.
-    std::optional<root_slot> root_;
+    // hiredis holds the stable builder address as the root for both modes.
+    // Direct replies leave root_ empty, including while draining a failure.
+    std::optional<redis_value> root_;
     redisReader* reader_{nullptr};
     redis_direct_sink* direct_sink_{nullptr};
     bool direct_discarding_{false};
