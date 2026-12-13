@@ -314,10 +314,10 @@ namespace detail {
 
 template <typename escaped_budget_type>
 [[nodiscard]] std::optional<json_string_token> parse_json_string_with_budget(std::string_view& input, std::string* decoded, escaped_budget_type&& consume_escaped_bytes, std::optional<std::string>* deferred = nullptr) {
-    auto& budget_ref = consume_escaped_bytes;
+    auto budget = std::ref(consume_escaped_bytes);
     return parse_json_string_impl(input, decoded, [](void* context, std::size_t bytes_value) -> bool {
-        return static_cast<bool>((*static_cast<std::remove_reference_t<escaped_budget_type>*>(context))(bytes_value));
-    }, const_cast<void*>(static_cast<const void*>(std::addressof(budget_ref))), deferred);
+        return static_cast<bool>((*static_cast<decltype(budget)*>(context))(bytes_value));
+    }, &budget, deferred);
 }
 
 }  // namespace detail
@@ -549,28 +549,36 @@ template <typename visitor_type>
 
 [[nodiscard]] bool skip_json_value(std::string_view& input, std::size_t depth) noexcept;
 
+namespace detail {
+
+// Only the synchronous borrow crosses void*: the target may be a function.
+// The implicit return conversion is the one checked by is_nothrow_invocable_r.
+template <typename element_budget_type>
+[[nodiscard]] bool consume_json_element(void* context) noexcept {
+    return (*static_cast<std::reference_wrapper<element_budget_type>*>(context))();
+}
+
+}  // namespace detail
+
 template <typename element_budget_type>
     requires std::is_nothrow_invocable_r_v<bool, element_budget_type&>
 [[nodiscard]] bool skip_json_array(std::string_view& input, std::size_t depth, element_budget_type& consume_element) noexcept {
-    return detail::skip_json_array_impl(input, depth, [](void* context) noexcept -> bool {
-        return static_cast<bool>((*static_cast<element_budget_type*>(context))());
-    }, nullptr, const_cast<void*>(static_cast<const void*>(std::addressof(consume_element))));
+    std::reference_wrapper<element_budget_type> budget(consume_element);
+    return detail::skip_json_array_impl(input, depth, detail::consume_json_element<element_budget_type>, nullptr, &budget);
 }
 
 template <typename element_budget_type>
     requires std::is_nothrow_invocable_r_v<bool, element_budget_type&>
 [[nodiscard]] bool skip_json_object(std::string_view& input, std::size_t depth, element_budget_type& consume_element) noexcept {
-    return detail::skip_json_object_impl(input, depth, [](void* context) noexcept -> bool {
-        return static_cast<bool>((*static_cast<element_budget_type*>(context))());
-    }, nullptr, const_cast<void*>(static_cast<const void*>(std::addressof(consume_element))));
+    std::reference_wrapper<element_budget_type> budget(consume_element);
+    return detail::skip_json_object_impl(input, depth, detail::consume_json_element<element_budget_type>, nullptr, &budget);
 }
 
 template <typename element_budget_type>
     requires std::is_nothrow_invocable_r_v<bool, element_budget_type&>
 [[nodiscard]] bool skip_json_value(std::string_view& input, std::size_t depth, element_budget_type& consume_element) noexcept {
-    return detail::skip_json_value_impl(input, depth, [](void* context) noexcept -> bool {
-        return static_cast<bool>((*static_cast<element_budget_type*>(context))());
-    }, nullptr, const_cast<void*>(static_cast<const void*>(std::addressof(consume_element))));
+    std::reference_wrapper<element_budget_type> budget(consume_element);
+    return detail::skip_json_value_impl(input, depth, detail::consume_json_element<element_budget_type>, nullptr, &budget);
 }
 
 namespace detail {
@@ -624,29 +632,25 @@ template <typename visitor_type>
     });
 }
 
+// Borrow the visitor synchronously, once per field until it returns false.
+// Escaped keys borrow scratch only during the call; raw values borrow body.
 template <typename visitor_type>
     requires std::predicate<visitor_type&, std::string_view, std::string_view>
 [[nodiscard]] json_object_visit_result visit_json_object_fields(std::string_view body, visitor_type&& visitor) {
-    auto input = body;
-    auto& visitor_ref = visitor;
     bool stopped = false;
-    const bool consumed = consume_json_object_fields(input, 0, [&visitor_ref, &stopped](std::string_view key, std::string_view& value_input) {
+    const bool consumed = consume_json_object_fields(body, 0, [&visitor, &stopped](std::string_view key, std::string_view& value_input) {
         const auto value_start = value_input;
         if (!skip_json_value(value_input, 1)) {
             return false;
         }
-        const auto value = value_start.substr(0, value_start.size() - value_input.size());
-        stopped = !visitor_ref(key, value);
+        stopped = !std::invoke(visitor, std::move(key), value_start.substr(0, value_start.size() - value_input.size()));
         return !stopped;
     });
-    if (stopped) {
-        return json_object_visit_result::stopped;
-    }
     if (!consumed) {
-        return json_object_visit_result::invalid;
+        return stopped ? json_object_visit_result::stopped : json_object_visit_result::invalid;
     }
-    skip_json_whitespace(input);
-    return input.empty() ? json_object_visit_result::complete : json_object_visit_result::invalid;
+    skip_json_whitespace(body);
+    return body.empty() ? json_object_visit_result::complete : json_object_visit_result::invalid;
 }
 
 }  // namespace ruvia

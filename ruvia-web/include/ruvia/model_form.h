@@ -6,6 +6,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -143,17 +144,18 @@ struct form_decoded_scan final {
 }
 
 template <typename visitor_type>
-    requires std::invocable<visitor_type&, std::string_view, std::string_view>
+    requires std::predicate<visitor_type&, std::string_view, std::string_view>
 [[nodiscard]] bool visit_form_body_fields(std::string_view body, form_parse_budget& budget, visitor_type&& visitor) {
-    auto& visitor_ref = visitor;
     std::string decoded_name;
-    return ruvia::visit_url_encoded_pairs(body, [&](std::string_view name, std::string_view value) -> bool {
+    return ruvia::visit_url_encoded_pairs(body, [&budget, &decoded_name, &visitor](std::string_view name, std::string_view value) -> bool {
         const auto scan = scan_form_decoded(name);
         if (!budget.consume_scanned_token() || !budget.can_afford_bytes(scan.size_)) {
             return false;
         }
-        const auto decoded = scan.needs_decode_ ? *ruvia::decode_url_component(name, decoded_name, url_decode_mode::form) : name;
-        return static_cast<bool>(visitor_ref(decoded, value));
+        if (scan.needs_decode_) {
+            name = *ruvia::decode_url_component(name, decoded_name, url_decode_mode::form);
+        }
+        return std::invoke(visitor, std::move(name), std::move(value));
     });
 }
 

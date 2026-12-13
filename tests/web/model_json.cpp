@@ -443,6 +443,72 @@ TEST(Ruvia, public_json_primitives_escape_parse_and_consume_one_cursor) {
         ruvia::json_object_visit_result::complete);
 }
 
+TEST(Ruvia, json_field_visitor_can_stop_at_an_escaped_key_before_an_invalid_suffix) {
+    using result = ruvia::json_object_visit_result;
+    const auto visit = [](std::string_view&& key, std::string_view&& value) {
+        return key != "stop" || value != R"([1,{"x":2}])";
+    };
+    EXPECT_EQ(ruvia::visit_json_object_fields(R"({"go":0,"st\u006fp":[1,{"x":2}],"later":})", visit), result::stopped);
+    EXPECT_EQ(ruvia::visit_json_object_fields(R"({"stop":[1,]})", visit), result::invalid);
+    EXPECT_EQ(ruvia::visit_json_object_fields(R"({"go":0} extra)", visit), result::invalid);
+}
+
+namespace {
+
+bool reject_json_element() noexcept {
+    return false;
+}
+
+bool allow_short_escape(std::size_t bytes) {
+    return bytes <= 2;
+}
+
+}  // namespace
+
+TEST(Ruvia, json_budget_functions_reject_nested_elements_and_escaped_text_without_consuming_input) {
+    std::string_view array = "[0] tail";
+    EXPECT_FALSE(ruvia::skip_json_array(array, 0, reject_json_element));
+    EXPECT_EQ(array, "[0] tail");
+    std::string_view object = R"({"x":[0]} tail)";
+    EXPECT_FALSE(ruvia::skip_json_object(object, 0, reject_json_element));
+    EXPECT_FALSE(ruvia::skip_json_value(object, 0, reject_json_element));
+    EXPECT_EQ(object, R"({"x":[0]} tail)");
+
+    std::string decoded;
+    std::string_view text = R"("\u0061" tail)";
+    EXPECT_FALSE(ruvia::parse_json_string(text, &decoded, allow_short_escape));
+    EXPECT_EQ(text, R"("\u0061" tail)");
+    text = R"("\n" tail)";
+    ASSERT_TRUE(ruvia::parse_json_string(text, &decoded, allow_short_escape));
+    EXPECT_EQ(decoded, "\n");
+    EXPECT_EQ(text, " tail");
+}
+
+TEST(Ruvia, json_skip_uses_the_nothrow_implicit_budget_conversion) {
+    struct decision final {
+        bool allowed_;
+        operator int() const noexcept {
+            return allowed_ ? 1 : 0;
+        }
+        explicit operator bool() const = delete;
+    };
+    std::size_t remaining = 2;
+    const auto consume = [&remaining]() noexcept {
+        if (remaining == 0) {
+            return decision{false};
+        }
+        --remaining;
+        return decision{true};
+    };
+    std::string_view input = "[1,[2]]";
+    EXPECT_FALSE(ruvia::skip_json_value(input, 0, consume));
+    EXPECT_EQ(input, "[1,[2]]");
+    remaining = 3;
+    EXPECT_TRUE(ruvia::skip_json_value(input, 0, consume));
+    EXPECT_TRUE(input.empty());
+    EXPECT_EQ(remaining, 0U);
+}
+
 TEST(Ruvia, json_primitives_preserve_outputs_on_rejected_input) {
     int integer = 7;
     std::string_view number = "12.5";
