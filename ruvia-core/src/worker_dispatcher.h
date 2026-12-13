@@ -26,6 +26,7 @@
 
 #include "intrusive_fifo.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
@@ -200,9 +201,9 @@ public:
     // A worker_ref sharing `dispatcher`.
     [[nodiscard]] static worker_ref make_ref(std::shared_ptr<worker_dispatcher> dispatcher) noexcept;
 
-    // The one bounded admission; see worker_ref::post_factory(), which has
-    // already rejected an empty `factory`.
-    [[nodiscard]] post_status post_factory(move_only_function<move_only_function<void()>()> factory);
+    // Borrow prepare synchronously outside the mutex, after reserving a slot.
+    // Only the resulting task is retained.
+    [[nodiscard]] post_status post(function_ref<void(move_only_function<void()>&)> prepare);
     // Queues `task` on the io_context; false, dropping it, once the context
     // was detached. Off the worker an admitted defer delays detach_context(),
     // after which the context may be destroyed, until it is queued.

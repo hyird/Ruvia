@@ -734,7 +734,7 @@ flowchart LR
   - **持有者**：Worker 停机登记表以侵入式链表持有节点指针并仅持 `std::weak_ptr<void>`（不延长所有者寿命；节点反向持有派发器共享引用，支持任意线程析构安全摘链）。
   - **执行上下文**：**在首次触发该 Worker 停止的线程（stopping thread，可能是调用 `request_stop()` 的任意外部线程，也可能是因任务异常停机的 Worker 自身线程）上于登记表锁外同步调用**，不保证在绑定 Worker 线程运行；回调若需操作 Worker 亲和状态，须自行检查 `worker.is_current()` 或经完成通道投递。
   - **调用次数、顺序与约束**：至多一次两阶段通知——先按注册顺序对所有仍可 `weak_ptr::lock()` 的所有者执行第一遍 `worker_stopping()`，全部完成后再按注册顺序执行第二遍 `worker_stopping_complete()`；两阶段均要求 `noexcept`，且回调栈上禁止对所属 `worker_runtime` / `worker_group` / `event_loop_pool` 调用 `join()`（抛 `std::logic_error`）；若执行上下文未经正常停机直接强制脱离，节点静默解链不回调。
-- **`post_factory` 准入**：先预留准入槽位，再在调用线程同步调用 `factory`；拒绝（`queue_full`，或 `stopping`，空端点也是 `stopping`）时不调用工厂，调用方输入原样保留。
+- **`post_factory` 准入**：进入函数后不再移动 `factory`，先预留准入槽位，再在调用线程同步调用工厂；仅产出的任务进入队列。拒绝（`queue_full`，或 `stopping`，空端点也是 `stopping`）时不调用工厂，不消费待包装的负载。
 - **`post_factory` 失败**：空工厂在准入前（含空端点上）同步抛 `std::invalid_argument`；准入后工厂抛出或产出空可调用对象（`std::invalid_argument`）都会释放预留。
 - **端点保活**：投递期间固定所选端点，工厂代码重入退役运行时并清空调用方 `worker_ref` 也安全。
 - **执行保证**：`accepted` 不保证执行；运行时分离时放弃已准入回调并释放其拥有的输入。回调在 Worker 后续轮次执行，抛出异常的后果见 [2.5](#25-错误模型)。

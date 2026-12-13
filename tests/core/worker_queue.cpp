@@ -74,6 +74,40 @@ TEST(Ruvia, worker_queue_yields_to_io_context_between_batches) {
     EXPECT_EQ(runs, 2u);
 }
 
+TEST(Ruvia, worker_post_factory_cannot_lose_the_last_slot_to_its_own_move) {
+    struct factory final {
+        const ruvia::worker_ref& worker_;
+        int& delivered_;
+
+        factory(const ruvia::worker_ref& worker, int& delivered) noexcept :
+            worker_(worker),
+            delivered_(delivered) {}
+        factory(const factory&) noexcept = default;
+        factory(factory&& other) noexcept :
+            factory(other) {
+            (void)worker_.post([&value = delivered_] {
+                value = 2;
+            });
+        }
+        ruvia::move_only_function<void()> operator()() const {
+            return [&value = delivered_] {
+                value = 1;
+            };
+        }
+    };
+
+    asio::io_context context;
+    auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 1});
+    const auto loop = attachment.loop();
+    int delivered = 0;
+    // Copy into the public parameter so any move occurs inside post_factory.
+    const factory input(loop.worker(), delivered);
+    EXPECT_EQ(loop.worker().post_factory(input), ruvia::post_status::accepted);
+    attachment.request_stop();
+    attachment.run();
+    EXPECT_EQ(delivered, 1);
+}
+
 TEST(Ruvia, worker_queue_charges_factory_admission_and_reuses_it_for_retained_payload) {
     struct owned_payload final {
         int value_;

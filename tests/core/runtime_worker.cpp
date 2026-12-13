@@ -822,23 +822,22 @@ bool test_worker_ref_callable_lifetime() {
         const ruvia::worker_ref* worker_;
         ruvia::event_loop_attachment* attachment_;
         payload_tracker* resource_;
-        int moves_{0};
         bool reservation_observed_{false};
         bool ran_{false};
     };
     struct inline_reserved_move_callable final {
         explicit inline_reserved_move_callable(reserved_move_state& state_value) :
             state_(&state_value),
-            payload_(new char[16]) {
+            payload_(std::make_unique<char[]>(16)) {
             state_->resource_->record_acquire();
             std::fill_n(payload_.get(), 16, 'r');
         }
+        inline_reserved_move_callable(const inline_reserved_move_callable& other) :
+            inline_reserved_move_callable(*other.state_) {}
         inline_reserved_move_callable(inline_reserved_move_callable&& other) noexcept :
             state_(other.state_),
             payload_(std::move(other.payload_)) {
-            // This move transfers the callable into its already reserved node;
-            // abandoning that node may cause additional cleanup moves after this point.
-            if (++state_->moves_ == 3) {
+            if (!state_->reservation_observed_) {
                 state_->reservation_observed_ = state_->worker_->post([] {}) == ruvia::post_status::queue_full;
                 state_->attachment_->request_stop();
             }
@@ -867,23 +866,19 @@ bool test_worker_ref_callable_lifetime() {
         const auto loop_for_worker_value = attachment.loop();
         const auto worker_value = loop_for_worker_value.worker();
         reserved_move_state state_value{.worker_ = &worker_value, .attachment_ = &attachment, .resource_ = &reserved_resource};
-        inline_reserved_move_callable input(state_value);
-        const auto submitted = worker_value.post(std::move(input));
-        if (submitted != ruvia::post_status::accepted || !state_value.reservation_observed_ || reserved_resource.allocation_count() != 1) {
+        // Copy into post's callable so its move probes admission, not argument construction.
+        if (const inline_reserved_move_callable input(state_value); worker_value.post(input) != ruvia::post_status::accepted) {
+            return false;
+        }
+        if (!state_value.reservation_observed_ || reserved_resource.allocation_count() != reserved_resource.deallocation_count() + 1) {
             return false;
         }
         if (detach) {
             context.reset();
-            if (state_value.ran_ || worker_value.valid() || reserved_resource.deallocation_count() != 1) {
-                return false;
-            }
         } else {
             context->run();
-            if (!state_value.ran_ || worker_value.valid() || reserved_resource.deallocation_count() != 1) {
-                return false;
-            }
         }
-        return reserved_resource.allocation_count() == reserved_resource.deallocation_count();
+        return state_value.ran_ == !detach && !worker_value.valid() && reserved_resource.allocation_count() == reserved_resource.deallocation_count();
     };
     if (!exercise_reserved_move(false) || !exercise_reserved_move(true)) {
         return false;
@@ -1011,6 +1006,10 @@ bool test_post_factory_exception_releases_admission() {
     } catch (const std::system_error& error) {
         propagated = error.code() == expected;
     }
+    const auto empty_task = []() -> ruvia::move_only_function<void()> {
+        return {};
+    };
+    EXPECT_THROW((void)worker_value.post_factory(empty_task), std::invalid_argument);
     bool ran = false;
     const auto status = worker_value.post_factory([&ran]() -> ruvia::move_only_function<void()> {
         return [&ran] {

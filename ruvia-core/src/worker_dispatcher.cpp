@@ -23,6 +23,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
@@ -256,18 +257,14 @@ post_status worker_dispatcher::reserve(std::size_t& index) noexcept {
 // worker (post, close, detach). Admission and publication are therefore two
 // critical sections with that code between them, never under the mutex; the
 // reserved node counts against capacity throughout.
-post_status worker_dispatcher::post_factory(move_only_function<move_only_function<void()>()> factory) {
+post_status worker_dispatcher::post(function_ref<void(move_only_function<void()>&)> prepare) {
     std::size_t index = no_node;
     if (const auto status = reserve(index); status != post_status::accepted) {
         return status;
     }
     const join_dependency reservation(*this);
     try {
-        auto task_value = factory();
-        if (!task_value) {
-            throw std::invalid_argument("worker post factory produced an empty task");
-        }
-        nodes_[index].task_ = std::move(task_value);
+        prepare(nodes_[index].task_);
     } catch (...) {
         release_abandoned_node(index);
         throw;
@@ -377,7 +374,7 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()> task_value,
     // Off the worker, admission under the mutex orders this defer before
     // detach_context(), which waits for admitted defers before the context
     // may be destroyed. The task's move into the context runs unlocked, since
-    // its move constructor may reenter this worker (see post_factory()).
+    // its move constructor may reenter this worker (see post()).
     {
         std::lock_guard lock(mutex_);
         if (!context_attached_) {
@@ -1232,22 +1229,27 @@ post_status worker_ref::post_factory(move_only_function<move_only_function<void(
     if (!factory) {
         throw std::invalid_argument("worker post factory requires a callable");
     }
-    // The factory may release the last owner of this worker_ref.
+    // Moving an inline factory can itself post work before admission.
+    // Keep it here and pin the endpoint across its synchronous invocation.
     const auto dispatcher = dispatcher_;
-    return dispatcher ? dispatcher->post_factory(std::move(factory)) : post_status::stopping;
+    const auto prepare = [&factory](move_only_function<void()>& slot) {
+        slot = factory();
+        if (!slot) {
+            throw std::invalid_argument("worker post factory produced an empty task");
+        }
+    };
+    return dispatcher ? dispatcher->post(prepare) : post_status::stopping;
 }
 
 post_result<> worker_ref::post_task(move_only_function<void()> task_value) const {
     if (!task_value) {
         throw std::invalid_argument("worker post requires a callable task");
     }
-    // No endpoint snapshot here: post() already pinned it whenever moving the
-    // callable can run user code. The factory only hands the built callable
-    // over, so a refusal leaves it untouched for the result.
-    const auto status = dispatcher_ ? dispatcher_->post_factory([&task_value]() noexcept -> move_only_function<void()> {
-        return std::move(task_value);
-    })
-                                    : post_status::stopping;
+    // post() already pinned the endpoint if moving the callable can run user code.
+    const auto prepare = [&task_value](move_only_function<void()>& slot) noexcept {
+        slot = std::move(task_value);
+    };
+    const auto status = dispatcher_ ? dispatcher_->post(prepare) : post_status::stopping;
     if (status != post_status::accepted) {
         return detail::delivery_access::reject<post_result<>>(status, std::move(task_value));
     }
