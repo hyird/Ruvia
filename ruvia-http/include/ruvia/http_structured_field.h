@@ -303,6 +303,7 @@ private:
     };
 
     template <typename alternative_type>
+        requires(!std::same_as<std::remove_cvref_t<alternative_type>, http_structured_item>)
     explicit constexpr http_structured_item(alternative_type&& value) noexcept(std::is_nothrow_constructible_v<storage_type, alternative_type&&>) :
         value_(std::forward<alternative_type>(value)) {}
 
@@ -458,23 +459,16 @@ public:
     [[nodiscard]] bool parameters() {
         pending_dictionary_member_ = false;
         while (consume(';')) {
-            if (!consume_parameter()) {
+            parameter_type ignored;
+            if (!read_parameter(ignored, false)) {
                 return false;
-            }
-            spaces();
-            if (read_key().empty()) {
-                return false;
-            }
-            if (consume('=')) {
-                http_structured_item ignored;
-                if (!parse_item(ignored, false, false)) {
-                    return false;
-                }
             }
         }
         return true;
     }
 
+    // Visitors are borrowed synchronously. Each distinct key is delivered by
+    // value with its final read-only item; a false result stops delivery.
     template <typename visitor_type>
         requires std::invocable<visitor_type&, std::string_view, const http_structured_item&>
     [[nodiscard]] bool parameters(visitor_type&& visitor, bool retain_text = true) {
@@ -482,24 +476,8 @@ public:
         if (!consume(';')) {
             return true;
         }
-        using parameter_type = std::pair<std::string_view, http_structured_item>;
-        const auto read_parameter = [&](parameter_type& param) {
-            if (!consume_parameter()) {
-                return false;
-            }
-            spaces();
-            param.first = read_key();
-            if (param.first.empty()) {
-                return false;
-            }
-            if (consume('=')) {
-                return parse_item(param.second, retain_text, false);
-            }
-            param.second = http_structured_item::make_boolean(true);
-            return true;
-        };
         parameter_type first;
-        if (!read_parameter(first)) {
+        if (!read_parameter(first, retain_text)) {
             return false;
         }
         // §4.2.3.2: the last value wins without moving the key's first position.
@@ -507,7 +485,7 @@ public:
         std::vector<parameter_type> rest;
         while (consume(';')) {
             parameter_type next;
-            if (!read_parameter(next)) {
+            if (!read_parameter(next, retain_text)) {
                 return false;
             }
             if (next.first == first.first) {
@@ -518,15 +496,18 @@ public:
                 rest.push_back(std::move(next));
             }
         }
-        const auto visit = [&](const parameter_type& param) {
-            if constexpr (std::convertible_to<std::invoke_result_t<visitor_type&, std::string_view, const http_structured_item&>, bool>) {
-                return static_cast<bool>(std::invoke(visitor, param.first, param.second));
-            } else {
-                std::invoke(visitor, param.first, param.second);
-                return true;
-            }
+        const auto visit = [&visitor](const parameter_type& param) {
+            return visit_field(visitor, std::string_view{param.first}, param.second);
         };
-        return visit(first) && std::ranges::all_of(rest, visit);
+        if (!visit(first)) {
+            return false;
+        }
+        for (const auto& param : rest) {
+            if (!visit(param)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     template <typename element_visitor_type, typename param_visitor_type>
@@ -570,13 +551,34 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool consume_parameter() noexcept {
+    using parameter_type = std::pair<std::string_view, http_structured_item>;
+
+    [[nodiscard]] bool read_parameter(parameter_type& param, bool retain_text) {
         if (parameter_count_ >= options_.max_parameters_) {
             budget_exceeded_ = true;
             return false;
         }
         ++parameter_count_;
+        spaces();
+        param.first = read_key();
+        if (param.first.empty()) {
+            return false;
+        }
+        if (consume('=')) {
+            return parse_item(param.second, retain_text, false);
+        }
+        param.second = http_structured_item::make_boolean(true);
         return true;
+    }
+
+    template <typename visitor_type, typename... argument_types>
+    [[nodiscard]] static bool visit_field(visitor_type& visitor, argument_types&&... args) {
+        if constexpr (std::convertible_to<std::invoke_result_t<visitor_type&, argument_types...>, bool>) {
+            return static_cast<bool>(std::invoke(visitor, std::forward<argument_types>(args)...));
+        } else {
+            std::invoke(visitor, std::forward<argument_types>(args)...);
+            return true;
+        }
     }
 
     [[nodiscard]] std::string_view read_key() noexcept {
@@ -893,24 +895,11 @@ private:
                 return false;
             }
             if constexpr (std::invocable<element_visitor_type&, const http_structured_item&, http_structured_parser&>) {
-                if constexpr (std::convertible_to<std::invoke_result_t<element_visitor_type&, const http_structured_item&, http_structured_parser&>, bool>) {
-                    if (!static_cast<bool>(std::invoke(on_element, element, *this))) {
-                        return false;
-                    }
-                } else {
-                    std::invoke(on_element, element, *this);
-                }
-            } else {
-                if (!parameters()) {
+                if (!visit_field(on_element, std::as_const(element), *this)) {
                     return false;
                 }
-                if constexpr (std::convertible_to<std::invoke_result_t<element_visitor_type&, const http_structured_item&>, bool>) {
-                    if (!static_cast<bool>(std::invoke(on_element, element))) {
-                        return false;
-                    }
-                } else {
-                    std::invoke(on_element, element);
-                }
+            } else if (!parameters() || !visit_field(on_element, std::as_const(element))) {
+                return false;
             }
             if (input_.empty() || (input_.peek() != ' ' && input_.peek() != ')')) {
                 return false;

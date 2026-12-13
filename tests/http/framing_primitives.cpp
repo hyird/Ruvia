@@ -546,6 +546,18 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_date_and_decimal_parameter_s
     EXPECT_TRUE(parser.empty());
 }
 
+TEST(RuviaHttpPrimitives, structured_item_copy_keeps_decoded_bytes_after_parser_output_is_reused) {
+    ruvia::http_structured_parser parser{ruvia::http_structured_text_input{":YWJj:, :ZA==:"}};
+    ruvia::http_structured_item current;
+    ASSERT_TRUE(parser.item(current));
+    const ruvia::http_structured_item snapshot(current);
+    ASSERT_TRUE(parser.consume(','));
+    parser.ows();
+    ASSERT_TRUE(parser.item(current));
+    EXPECT_EQ(ruvia::as_chars(current.bytes()), "d");
+    EXPECT_EQ(ruvia::as_chars(snapshot.bytes()), "abc");
+}
+
 TEST(RuviaHttpPrimitives, structured_fields_rfc9651_binary_and_display_strings) {
     using namespace std::string_view_literals;
     using kind = ruvia::http_structured_item::kind_type;
@@ -683,6 +695,46 @@ TEST(RuviaHttpPrimitives, structured_fields_rfc9651_parameters_keep_first_positi
     EXPECT_EQ(params[3].second.kind(), kind::display_string);
     EXPECT_EQ(params[3].second.text(), "caf\xc3\xa9");
     EXPECT_TRUE(parser.empty());
+}
+
+TEST(RuviaHttpPrimitives, structured_parameters_stop_on_rejection_of_the_final_value) {
+    ruvia::http_structured_parser parser{ruvia::http_structured_text_input{";a;limit=2;after;limit=10"}};
+    std::vector<std::string_view> visited;
+    EXPECT_FALSE(parser.parameters([&](std::string_view&& key, const ruvia::http_structured_item& value) {
+        visited.push_back(key);
+        return key != "limit" || value.integer().value_or(0) < 5;
+    }));
+    EXPECT_EQ(visited, (std::vector<std::string_view>{"a", "limit"}));
+}
+
+TEST(RuviaHttpPrimitives, structured_inner_list_honors_read_only_visitor_rejection) {
+    using item = ruvia::http_structured_item;
+    using parser_type = ruvia::http_structured_parser<ruvia::http_structured_text_input>;
+    struct check_limit final {
+        bool operator()(const item& element) const {
+            return element.integer().value_or(0) < 5;
+        }
+        bool operator()(item&) const {
+            return true;
+        }
+    };
+    struct check_parameters final {
+        bool operator()(const item&, parser_type& parser) const {
+            return parser.parameters([](std::string_view key, const item&) {
+                return key != "blocked";
+            });
+        }
+        bool operator()(item&, parser_type& parser) const {
+            return parser.parameters();
+        }
+    };
+    parser_type values{ruvia::http_structured_text_input{"(1 8 3)"}};
+    EXPECT_FALSE(values.inner_list(check_limit{}));
+    EXPECT_EQ(values.member_count(), 3U);
+
+    parser_type flags{ruvia::http_structured_text_input{"(1;blocked 2)"}};
+    EXPECT_FALSE(flags.inner_list(check_parameters{}));
+    EXPECT_EQ(flags.member_count(), 2U);
 }
 
 TEST(RuviaHttpPrimitives, structured_list_parameters_keep_types_and_scope_across_field_lines) {
