@@ -332,12 +332,9 @@ void worker_dispatcher::release_abandoned_chain(std::size_t index) noexcept {
     }
 }
 
-bool worker_dispatcher::defer_if_attached(move_only_function<void()> task_value, bool report_attached_failure) {
-    if (!task_value) {
-        throw std::invalid_argument("worker defer requires a callable task");
-    }
-    const auto post_task = [this, &task_value, report_attached_failure] {
-        if (!report_attached_failure) {
+bool worker_dispatcher::defer_if_attached(move_only_function<void()>&& task_value, defer_kind kind) {
+    const auto post_task = [this, &task_value, kind] {
+        if (kind == defer_kind::control) {
             asio::post(io_context_, std::move(task_value));
             return;
         }
@@ -363,14 +360,8 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()> task_value,
             }
         });
     };
-    const bool local = running_on_worker();
-    if (local && !report_attached_failure) {
-        post_task();
-        if (draining_completions_) {
-            defer_posted_during_drain_ = true;
-        }
-        return true;
-    }
+    // Local controls take the direct path in defer_or_terminate().
+    const bool local = kind == defer_kind::completion && running_on_worker();
     // Off the worker, admission under the mutex orders this defer before
     // detach_context(), which waits for admitted defers before the context
     // may be destroyed. The task's move into the context runs unlocked, since
@@ -380,7 +371,7 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()> task_value,
         if (!context_attached_) {
             return false;
         }
-        if (report_attached_failure) {
+        if (kind == defer_kind::completion) {
             ++callable_completions_;
         }
         if (!local) {
@@ -391,7 +382,7 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()> task_value,
     try {
         post_task();
     } catch (...) {
-        if (report_attached_failure) {
+        if (kind == defer_kind::completion) {
             finish_callable_completion(false);
         }
         if (!local) {
@@ -1278,7 +1269,7 @@ bool worker_ref::defer_completion(move_only_function<void()> completion) const {
     }
     // The completion's move may release the last owner of this worker_ref.
     const auto dispatcher = dispatcher_;
-    return dispatcher && dispatcher->defer_if_attached(std::move(completion), /* report_attached_failure */ true);
+    return dispatcher && dispatcher->defer_if_attached(std::move(completion), detail::worker_dispatcher::defer_kind::completion);
 }
 
 void detail::worker_ref_access::retain_task_worker(const worker_ref& worker) noexcept {

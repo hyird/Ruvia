@@ -1531,6 +1531,34 @@ TEST(Ruvia, event_loop_draining_post_can_schedule_defer_cleanup_after_stop) {
     EXPECT_TRUE(cleanup_ran);
 }
 
+TEST(Ruvia, worker_runtime_control_move_can_request_stop_without_losing_delivery) {
+    struct control final {
+        ruvia::worker_runtime& runtime_;
+        int& calls_;
+        control(ruvia::worker_runtime& runtime, int& calls) noexcept :
+            runtime_(runtime),
+            calls_(calls) {}
+        control(const control&) noexcept = default;
+        control(control&& other) noexcept :
+            control(other) {
+            runtime_.request_stop();
+        }
+        void operator()() const noexcept {
+            ++calls_;
+        }
+    };
+
+    ruvia::worker_runtime runtime;
+    int calls = 0;
+    const control input(runtime, calls);
+    // Copy into the public argument. A refused control must not trigger stop.
+    EXPECT_FALSE(runtime.post_control(input));
+    ASSERT_TRUE(runtime.start());
+    EXPECT_TRUE(runtime.post_control(input));
+    runtime.join();
+    EXPECT_EQ(calls, 1);
+}
+
 TEST(Ruvia, worker_runtime_retains_control_payload_until_owner_completion) {
     ruvia::worker_runtime runtime;
     std::promise<void> initialized;

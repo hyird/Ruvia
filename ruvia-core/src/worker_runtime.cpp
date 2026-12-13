@@ -383,7 +383,7 @@ public:
         condition_.notify_all();
     }
 
-    [[nodiscard]] bool post_control(move_only_function<void()> control) noexcept {
+    [[nodiscard]] bool post_control(move_only_function<void()>&& control) noexcept {
         if (state() != worker_runtime_state::running) {
             return false;
         }
@@ -801,13 +801,18 @@ void worker_stop_chain::finalize() noexcept {
     post_stop_control();
 }
 
-bool worker_stop_chain::post_control(move_only_function<void()> control) noexcept {
+bool worker_stop_chain::post_control(move_only_function<void()>&& control) noexcept {
     {
         const std::lock_guard lock(mutex_);
         if (work_released_) {
             return false;
         }
         ++control_posts_;
+    }
+    // The first internal move may itself request stop. Keep the guard
+    // charged until the control has reached the context.
+    if (!control) {
+        std::terminate();
     }
     post_counted_control(std::move(control));
     return true;

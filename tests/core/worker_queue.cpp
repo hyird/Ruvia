@@ -168,6 +168,44 @@ TEST(Ruvia, worker_queue_charges_factory_admission_and_reuses_it_for_retained_pa
     EXPECT_EQ(destructions, 1u);
 }
 
+TEST(Ruvia, worker_completion_move_cannot_retire_the_context_before_delivery) {
+    struct state final {
+        asio::io_context& context_;
+        ruvia::event_loop_attachment& attachment_;
+        bool stopping_{false};
+        int calls_{0};
+    };
+    struct completion final {
+        state& state_;
+        explicit completion(state& value) noexcept :
+            state_(value) {}
+        completion(const completion&) noexcept = default;
+        completion(completion&& other) noexcept :
+            state_(other.state_) {
+            if (!std::exchange(state_.stopping_, true)) {
+                state_.attachment_.request_stop();
+                state_.context_.poll();
+            }
+        }
+        void operator()() const noexcept {
+            ++state_.calls_;
+        }
+    };
+
+    asio::io_context context;
+    auto attachment = ruvia::event_loop_attachment(context);
+    const auto loop = attachment.loop();
+    state current{context, attachment};
+    const completion input(current);
+    EXPECT_TRUE(loop.worker().defer_completion(input));
+    EXPECT_TRUE(loop.valid());
+    EXPECT_EQ(current.calls_, 0);
+    attachment.request_stop();
+    context.run();
+    EXPECT_EQ(current.calls_, 1);
+    EXPECT_FALSE(loop.valid());
+}
+
 TEST(Ruvia, worker_completion_lane_interleaves_reentrant_batches_and_drains_on_stop) {
     asio::io_context context;
     auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 2});

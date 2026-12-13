@@ -742,7 +742,7 @@ flowchart LR
 - **`post`**：拒绝时经 `post_result<>` 原样退回可调用对象，不在调用方线程销毁；空可调用对象在准入前（含空端点上）抛 `std::invalid_argument`。
 - **`defer_resume`**：同线程与跨线程调用统一排入恢复环，在后续轮次恢复已准入操作中挂起的协程，从不内联、不建类型擦除回调、不受队列满拒绝；**传入空 `std::coroutine_handle<>`（`!continuation`）、空端点，或执行上下文已分离后（无论在自身线程还是跨线程）调用 `defer_resume`，均立即触发 `std::terminate()`**；顺序规则见 [2.3](#23-同线程延迟唤醒)。
 - **`enqueue_completion` / `enqueue_completion_or_terminate`**：与 `defer_resume` / `defer_completion` 同属不受准入队列满拒绝的完成通道，总在后续轮次执行不内联；节点由调用方按固定地址持有，供等待原语与任务完成零分配复用。
-- **`defer_completion`**：已准入操作的取消、清理或结果交付通道；空可调用对象在任意端点状态下一律先同步抛 `std::invalid_argument`；不受队列满拒绝，自身线程调用也在后续轮次执行；不另取退役保护；执行上下文已分离或空端点时返回 `false` 并在调用线程销毁 `completion`。
+- **`defer_completion`**：已准入操作的取消、清理或结果交付通道；空可调用对象在任意端点状态下一律先同步抛 `std::invalid_argument`。不受队列满拒绝，自身线程调用也在后续轮次执行。无需另取循环级清理租约；进入函数后先登记在途完成，再移动回调，即使移动时重入停机也会等待交付。执行上下文已分离或空端点时返回 `false` 并在调用线程销毁 `completion`。
 
 <a id="api-worker-runtime-h"></a>
 ### 4.3 `worker_runtime.h`
@@ -793,7 +793,7 @@ flowchart LR
 | `[[nodiscard]] bool wait_until_serving();` | 规则同 `wait_until_ready()` |
 | `void request_stop() noexcept;` | 先中止待定阶段，再派发停止通知；每次返回前关闭派发准入；重复或重入请求不等待胜出的停止派发结束 |
 | `bool fail(std::exception_ptr failure) noexcept;` | 空 `failure` 直接返回 `false`（不请求停止也不调用 `failure_`）；非空时记录首个失败、唤醒阶段等待者并请求停止，只有胜出失败到达 `failure_` 并返回 `true`。Worker 组已开始汇总退役结果时不再接收成员失败，返回 `false` |
-| `[[nodiscard]] bool post_control(move_only_function<void()> control) noexcept;` | 冷路径生命周期控制，与 finalize 串行；仅在 `running` 态且工作守卫未释放时接受并返回 `true`，**启动前的 `ready` 态与停止开始后均返回 `false`**；接受后若 `control` 为空触发 `std::terminate()`，执行抛异常使运行时失败 |
+| `[[nodiscard]] bool post_control(move_only_function<void()> control) noexcept;` | 冷路径生命周期控制，仅在 `running` 态且工作守卫未释放时接受并返回 `true`。进入函数后先登记投递再移动回调，移动触发停机不撤销本次投递。启动前或停止开始后返回 `false`，不再移动回调。接受后若 `control` 为空触发 `std::terminate()`，执行抛异常使运行时失败。 |
 | `void finalize() noexcept;` | 可靠的拥有线程二阶段控制，首次调用生效；不停止 `io_context` |
 | `void join();` | 建立线程屏障：启动前即被停止时，先等待外部停止派发，再完成拥有者亲和的排空；并发 join 等待同一屏障；不重抛运行失败，所有者全部 join 后再检查或重抛；从拥有线程、`worker_shutdown_observer` 通知栈、正在当前线程执行的本运行时 `request_stop()` 派发栈（含通知所属 `worker_group` 期间重入）或持有本 Worker 未完成投递预留的调用栈调用时抛 `std::logic_error` |
 | `[[nodiscard]] task<void> async_join(const worker_ref& caller) &;` | 创建冷任务时固定目标并复制 `caller`，不延长宿主寿命。**在 `co_await` 启动时**校验 `caller.is_current()`，原目标已析构则汇合已完成；否则检查与 `join()` 相同的依赖冲突（违约均抛 `std::logic_error`）。请求停机后由共享的后台线程完成原生汇合（冷运行时按需建排空线程），释放保活状态后经 `caller.defer_resume` 恢复；不阻塞 `caller` 事件循环，可与同步 `join()` 及随后的宿主析构并发 |

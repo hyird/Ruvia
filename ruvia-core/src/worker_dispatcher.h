@@ -204,10 +204,13 @@ public:
     // Borrow prepare synchronously outside the mutex, after reserving a slot.
     // Only the resulting task is retained.
     [[nodiscard]] post_status post(function_ref<void(move_only_function<void()>&)> prepare);
-    // Queues `task` on the io_context; false, dropping it, once the context
-    // was detached. Off the worker an admitted defer delays detach_context(),
-    // after which the context may be destroyed, until it is queued.
-    [[nodiscard]] bool defer_if_attached(move_only_function<void()> task, bool report_attached_failure = false);
+    enum class defer_kind : std::uint8_t {
+        control,
+        completion,
+    };
+    // A target move can run stop handlers. Reserve the handoff before moving
+    // the caller's task; a detached context leaves it with the caller.
+    [[nodiscard]] bool defer_if_attached(move_only_function<void()>&& task, defer_kind kind);
     // On this worker's own run_context() thread the callable goes straight to
     // the io_context without the dispatcher mutex or type erasure; elsewhere it
     // takes defer_if_attached(). Dispatch failure is terminal.
@@ -446,7 +449,7 @@ inline void worker_dispatcher::defer_or_terminate(fn_type&& fn) noexcept {
             if (draining_completions_) {
                 defer_posted_during_drain_ = true;
             }
-        } else if (!defer_if_attached(move_only_function<void()>(std::forward<fn_type>(fn)))) {
+        } else if (!defer_if_attached(std::forward<fn_type>(fn), defer_kind::control)) {
             std::terminate();
         }
     } catch (...) {
@@ -520,7 +523,7 @@ public:
     // Cold-path owner control. Returns false once the work guard is released;
     // an accepted control is queued while the guard still keeps the context
     // running, but moves into the queue without the chain mutex.
-    [[nodiscard]] bool post_control(move_only_function<void()> control) noexcept;
+    [[nodiscard]] bool post_control(move_only_function<void()>&& control) noexcept;
     // The context is shutting down and will run no further handler: cancels
     // timers and releases the work guard without finalize_.
     void abandon() noexcept;
