@@ -1430,7 +1430,7 @@ flowchart LR
 | `~channel_receive_operation();` | 挂起后未消费即析构触发 `std::terminate()`；否则摘下等待节点并归还挂起前已就绪未消费的槽位 |
 | `[[nodiscard]] bool await_ready();` | 须在通道 Worker（否则 `std::logic_error`）；重复或移出后启动抛 `std::logic_error`；有缓冲值（且接收端未关闭）、已停机、已关闭、已取消或已过期时直接完成，否则排入多接收者 FIFO 等待队列 |
 | `[[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);` | 为已排队的 FIFO 接收者布置截止期定时器并发布挂起状态（定时器队列已停止时以 `worker_stopping` 完成）；实际挂起时注册停止回调 |
-| `[[nodiscard]] wait_result<T> await_resume();` | 取出值并归还槽位（同时按 FIFO 唤醒等待发送方），或返回终止状态 |
+| `[[nodiscard]] wait_result<T> await_resume();` | 取出值并归还槽位（同时按 FIFO 唤醒等待发送方），或返回终止状态。即使负载移动时销毁等待物，槽位也保留至结果构造成功或抛出后再回收 |
 
 - **并发 FIFO 接收**：允许多个协程在同一通道 Worker 上并发 `co_await receiver.receive(...)`；发送发布时跳过队首已取消或已超时的等待者，直接将槽位交付给首个有效队首接收者，并归还空位给等待发送方。
 - **交付状态保活**：`send()` 在移动负载前固定状态所有权；缓冲负载析构可关闭通道或销毁端点，接收端退役时以自身持有的状态完成排空。
@@ -1500,7 +1500,7 @@ flowchart LR
 | `~wait_operation();` | 已挂起但尚未进入 `await_resume()`（含已完成排入恢复队列的窗口）即被销毁时触发 `std::terminate()`；挂起前已同步认领就绪值但未恢复即析构时自动重置清理该就绪值 |
 | `[[nodiscard]] bool await_ready();` | 须在绑定 Worker（否则 `std::logic_error`）；值就绪、停机、已关闭或已消费（`closed`）、已取消或已过期时直接完成；已有挂起等待者抛 `std::logic_error("one-shot supports one pending receiver")` |
 | `[[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);` | 挂起为唯一等待者 |
-| `[[nodiscard]] wait_result<T> await_resume();` | 在锁外直接从交付槽构造最终结果；移动抛出时异常从 `co_await` 传出且值视为已消费，交付槽在成功或异常出口均清空 |
+| `[[nodiscard]] wait_result<T> await_resume();` | 在锁外直接从交付槽构造最终结果；即使负载移动时销毁等待物，交付槽也保留至结果构造结束再清空。移动抛出时异常从 `co_await` 传出且值视为已消费 |
 
 <a id="api-worker-signal-h"></a>
 ### 7.4 `worker_signal.h`

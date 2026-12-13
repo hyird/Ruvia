@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
+#include "ruvia/channel.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/one_shot.h"
@@ -1321,6 +1322,61 @@ TEST(Ruvia, one_shot_completion_pins_state_during_reentrant_rebinding) {
         EXPECT_FALSE(completion.valid());
         EXPECT_EQ(state.destroyed_, 1);
     }
+}
+
+TEST(Ruvia, receive_keeps_claimed_payload_alive_when_move_destroys_last_awaiter) {
+    using namespace ruvia::test::one_shot_tests;
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
+    const auto loop = attachment.loop();
+    asio::post(io, [&loop] {
+        const auto consume = [](auto& pending, payload_state& state, bool fail_move) {
+            state.query_on_move_ = true;
+            state.throw_on_move_ = fail_move;
+            state.reenter_ = [&pending, &state] {
+                if (state.destroyed_ == 0) {
+                    pending.reset();
+                    EXPECT_EQ(state.destroyed_, 0);
+                }
+            };
+            if (fail_move) {
+                EXPECT_THROW(static_cast<void>(pending->await_resume()), std::runtime_error);
+            } else {
+                const auto result = pending->await_resume();
+                ASSERT_TRUE(result.has_value());
+                ASSERT_NE(result.value().value_, nullptr);
+                EXPECT_EQ(*result.value().value_, 42);
+            }
+            EXPECT_FALSE(pending.has_value());
+            EXPECT_EQ(state.destroyed_, 1);
+        };
+        for (const bool fail_move : {false, true}) {
+            SCOPED_TRACE(fail_move);
+            payload_state single;
+            std::optional<ruvia::one_shot_receiver<payload>::wait_operation> wait;
+            {
+                auto [completion, receiver] = ruvia::make_one_shot<payload>(loop.worker());
+                ASSERT_TRUE(completion.complete(payload(single)).accepted());
+                wait.emplace(receiver.wait());
+                ASSERT_TRUE(wait->await_ready());
+            }
+            consume(wait, single, fail_move);
+
+            payload_state buffered;
+            std::optional<ruvia::channel_receive_operation<payload>> receive;
+            {
+                auto [sender, receiver] = ruvia::make_channel<payload>(loop.worker(), {.capacity_ = 1});
+                ASSERT_TRUE(sender.send(payload(buffered)).accepted());
+                receive.emplace(receiver.receive());
+                ASSERT_TRUE(receive->await_ready());
+            }
+            consume(receive, buffered, fail_move);
+        }
+    });
+    asio::post(io, [&attachment] {
+        attachment.request_stop();
+    });
+    attachment.run();
 }
 
 TEST(Ruvia, one_shot_delivers_payload_without_intermediate_moves) {

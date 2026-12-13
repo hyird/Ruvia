@@ -826,13 +826,15 @@ public:
         if (!result.has_value()) {
             return wait_result<t_type>::from_status(result.status());
         }
+        const auto state = detail::receive_access::pin<t_type>(*this);
         auto* item = result.value();
-        typename state_type::node_guard guard(*state_, item);
+        typename state_type::node_guard guard(*state, item);
         return wait_result<t_type>::from_value(std::move(*item->value_));
     }
 
 private:
     friend class channel_receiver<t_type>;
+    friend struct detail::receive_access;
     friend struct detail::channel_state<t_type>;
     friend struct detail::channel_wake_list<channel_receive_operation>;
     friend class intrusive_waiter_fifo<channel_receive_operation>;

@@ -33,6 +33,23 @@
 
 namespace ruvia {
 
+namespace detail {
+
+struct receive_access final {
+    // A payload move or destructor can destroy the awaiter holding the last
+    // state reference. Keep the slot alive through extraction and cleanup.
+    template <typename payload_type, typename operation_type>
+    [[nodiscard]] static auto pin(const operation_type& operation) noexcept {
+        if constexpr (std::is_trivially_move_constructible_v<payload_type> && std::is_trivially_destructible_v<payload_type>) {
+            return operation.state_.get();
+        } else {
+            return operation.state_;
+        }
+    }
+};
+
+}  // namespace detail
+
 // A status or inert token can be transferred and retired under a borrowed
 // domain lock. Store owning payloads separately and transfer only their slot
 // or pointer here, so moving or destroying the payload never runs under it.
@@ -332,6 +349,7 @@ public:
 
 private:
     friend class worker_wait_slot<t_type, state_type>;
+    friend struct detail::receive_access;
 
     // Once the callback and slot are detached, no other thread can access the
     // pre-suspend result; reclaim it without the state lock.

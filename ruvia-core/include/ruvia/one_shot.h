@@ -382,7 +382,8 @@ public:
             if constexpr (std::is_void_v<t_type>) {
                 return wait_result<void>::from_value();
             } else {
-                return wait_.state().take_ready([](t_type&& ready_value) {
+                const auto state = detail::receive_access::pin<t_type>(wait_);
+                return state->take_ready([](t_type&& ready_value) {
                     return wait_result<t_type>::from_value(std::move(ready_value));
                 });
             }
