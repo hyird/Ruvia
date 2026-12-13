@@ -541,6 +541,7 @@ struct json_document final {
     static constexpr std::uint32_t small_object_limit = 8;
 
     std::string storage_;
+    // Index offsets start at the first token, even if a borrowed view includes outer whitespace.
     const char* base_ptr_{nullptr};
     bool owns_storage_{false};
     model_parse_options options_{};
@@ -1421,8 +1422,11 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
 
 template <typename t_type>
 [[nodiscard]] std::optional<t_type> parse_complete_json_value_with_budget(std::string_view input, json_parse_budget& budget, std::vector<validation_issue>* issues = nullptr, bool* had_recorded_issues = nullptr) {
-    if (!budget.consume_bytes(sizeof(t_type))) {
-        return std::nullopt;
+    // Dynamic tokens charge their handle together with the document, before indexing.
+    if constexpr (!is_ruvia_json_value<t_type> && !is_ruvia_json_object<t_type>) {
+        if (!budget.consume_bytes(sizeof(t_type))) {
+            return std::nullopt;
+        }
     }
     bool element_had_issue = false;
     auto value = parse_json_value<t_type>(input, 0, budget, issues != nullptr ? &element_had_issue : nullptr);
@@ -1554,9 +1558,7 @@ struct json_model_codec<json_value> final {
     [[nodiscard]] static std::string serialize(const json_value& value) {
         return to_json(value);
     }
-    [[nodiscard]] static tl::expected<json_value, model_parse_error> parse(std::string_view text) {
-        return json_value::parse(std::string(text));
-    }
+    [[nodiscard]] static tl::expected<json_value, model_parse_error> parse(std::string_view text);
 };
 
 template <>
@@ -1564,9 +1566,7 @@ struct json_model_codec<json_object> final {
     [[nodiscard]] static std::string serialize(const json_object& value) {
         return to_json(value);
     }
-    [[nodiscard]] static tl::expected<json_object, model_parse_error> parse(std::string_view text) {
-        return json_object::parse(std::string(text));
-    }
+    [[nodiscard]] static tl::expected<json_object, model_parse_error> parse(std::string_view text);
 };
 
 }  // namespace ruvia

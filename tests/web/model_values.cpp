@@ -803,16 +803,17 @@ RUVIA_MODEL(emission_options, RUVIA_OPTIONAL_FIELD_NAME("p\"lain", plain, ruvia:
 
 TEST(Ruvia, json_value_model_fields_accept_any_json_token) {
     const auto parsed_value = ruvia::parse_json<json_bag_request>(R"({"payload":[1,{"k":null}],"object":{"a":true},"items":[null,"x",{"z":2}]})").value();
-    if (!parsed_value.get<"payload">() || !parsed_value.get<"object">() || !parsed_value.get<"items">()) {
-        return;
-    }
+    ASSERT_TRUE(parsed_value.get<"payload">());
+    ASSERT_TRUE(parsed_value.get<"object">());
+    ASSERT_TRUE(parsed_value.get<"items">());
     EXPECT_TRUE(parsed_value.get<"payload">()->is_array());
     EXPECT_EQ(parsed_value.get<"payload">()->view(), std::string_view(R"([1,{"k":null}])"));
     EXPECT_EQ(parsed_value.get<"object">()->view(), std::string_view(R"({"a":true})"));
     const auto& items = *parsed_value.get<"items">();
-    EXPECT_EQ(items.size(), std::size_t{3});
+    ASSERT_EQ(items.size(), std::size_t{3});
     EXPECT_TRUE(items[0].is_null());
     EXPECT_TRUE(items[1].is_string());
+    EXPECT_EQ(items[2].get<int>("z").take_value(), 2);
 }
 
 TEST(Ruvia, model_json_emission_options_write_expected_output_for_all_states) {

@@ -25,6 +25,7 @@ class json_string_token;
 namespace detail {
 
 [[nodiscard]] bool scan_decimal_number(std::string_view text, bool& saw_non_zero) noexcept;
+[[nodiscard]] std::size_t json_whitespace_prefix(std::string_view input) noexcept;
 
 template <std::floating_point t_type>
     requires std::same_as<t_type, std::remove_cv_t<t_type>>
@@ -54,9 +55,27 @@ template <std::floating_point t_type = double>
 
 inline constexpr std::size_t max_json_depth = 64;
 
-void skip_json_whitespace(std::string_view& input) noexcept;
-[[nodiscard]] bool consume_json_char(std::string_view& input, char expected) noexcept;
-[[nodiscard]] bool consume_json_literal(std::string_view& input, std::string_view literal) noexcept;
+inline void skip_json_whitespace(std::string_view& input) noexcept {
+    if (!input.empty() && static_cast<unsigned char>(input.front()) <= 0x20U) {
+        input.remove_prefix(detail::json_whitespace_prefix(input));
+    }
+}
+
+[[nodiscard]] inline bool consume_json_literal(std::string_view& input, std::string_view literal) noexcept {
+    auto remaining = input;
+    skip_json_whitespace(remaining);
+    if (!remaining.starts_with(literal)) {
+        return false;
+    }
+    remaining.remove_prefix(literal.size());
+    input = remaining;
+    return true;
+}
+
+[[nodiscard]] inline bool consume_json_char(std::string_view& input, char expected) noexcept {
+    return consume_json_literal(input, {&expected, 1});
+}
+
 [[nodiscard]] std::size_t find_json_string_token_byte(std::string_view input, std::size_t offset) noexcept;
 
 [[nodiscard]] constexpr std::size_t json_string_size_hint(std::string_view value) noexcept {
@@ -405,7 +424,6 @@ template <typename visitor_type>
 
     auto& visitor_ref = visitor;
     while (true) {
-        skip_json_whitespace(remaining);
         if (!static_cast<bool>(visitor_ref(remaining))) {
             return false;
         }
@@ -423,6 +441,7 @@ template <typename visitor_type>
             return false;
         }
         remaining.remove_prefix(1);
+        skip_json_whitespace(remaining);
     }
 }
 

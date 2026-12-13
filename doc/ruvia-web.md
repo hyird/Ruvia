@@ -4491,6 +4491,8 @@ RFC 8259 单遍词法扫描、SSE2/NEON 字符串快速跳读、Copy-on-Unescape
 | `template <model_field_type T> std::optional<T> json_value::get() const&`<br>`template <model_field_type T> json_field_lookup<T> json_value::get(std::string_view field) const&`<br>`template <model_field_type T> json_field_lookup<T> json_object::get(std::string_view field) const&` | **内联模板定义直接位于本头**（`const&& = delete`）：仅包含 `"ruvia/json_value.h"` 即可提取标量、`ruvia::string`、`bytes`、`uuid`、`decimal`、时间、`array`、`boxed_array`、`map`、`json_value`、`json_object`；仅当 `T` 含声明式 schema 类型（`RUVIA_MODEL` / `RUVIA_ENUM` / `tagged_variant`）时需同时包含 [`"ruvia/model_json.h"`](#api-model-json-h) |
 | `append_json(output, json_value \| json_object)`、`to_json(json_value \| json_object)`、`parse_json<json_value \| json_object>(std::string&&, model_parse_options = {})`<br>`struct json_model_codec<json_value>`、`struct json_model_codec<json_object>` | 动态 JSON token 的序列化、拥有型解析入口与公开 `json_model_codec` 特化（使其直接满足 `json_serializable` / `json_parsable`） |
 
+`parse_json<json_value>` 和 `parse_json<json_object>` 从文本视图复制或从右值字符串接管时，按同一份 `max_representation_bytes_` 预算判断是否接受。两者均只保留根令牌，不含首尾空白。若接管原缓冲会因多余容量超出预算，则只复制令牌。直接调用 `json_value::parse` 或 `json_object::parse` 的借用重载时，`view()` 保留原输入的首尾空白；输入须在借用期间保持有效且不变。
+
 从 Model 构造动态 JSON 时，若序列化结果超出索引的嵌套深度或偏移范围，构造函数抛出 `std::length_error`，不会返回部分可读的文档。
 
 <a id="api-model-schema-h"></a>

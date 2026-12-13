@@ -585,6 +585,31 @@ TEST(RuviaHttpModel, json_document_value_categories_preserve_the_same_token_and_
     EXPECT_EQ(ruvia::to_json(scalar.value()), "-0.0e1");
 }
 
+TEST(RuviaHttpModel, dynamic_json_ownership_modes_agree_at_the_representation_limit) {
+    const auto check = []<typename token_type>(std::string_view input) {
+        // Derive the acceptance boundary without pinning a particular STL layout.
+        std::size_t low = 1;
+        std::size_t high = 4096;
+        while (low < high) {
+            const auto mid = low + (high - low) / 2;
+            if (ruvia::parse_json<token_type>(std::string(input), {.max_representation_bytes_ = mid})) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        const ruvia::model_parse_options limit{.max_representation_bytes_ = low};
+        const auto moved = ruvia::parse_json<token_type>(std::string(input), limit);
+        const auto copied = ruvia::parse_json<token_type>(input, limit);
+        ASSERT_TRUE(moved);
+        ASSERT_TRUE(copied);
+        EXPECT_EQ(*moved, *copied);
+        EXPECT_FALSE(ruvia::parse_json<token_type>(input, {.max_representation_bytes_ = low - 1}));
+    };
+    check.template operator()<ruvia::json_value>(" \t[1,[true,2],{}] \n");
+    check.template operator()<ruvia::json_object>(R"( {"id":1,"\u0062":[false]} )");
+}
+
 namespace ruvia::test_model_ns {
 
 using short_tags_rule = ruvia::each_rule<ruvia::min_bytes_rule<2, "tag too short">>;

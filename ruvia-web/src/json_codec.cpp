@@ -98,14 +98,7 @@ bool scan_decimal_number(std::string_view text, bool& saw_non_zero) noexcept {
     return token.length_ != 0 && token.length_ == text.size();
 }
 
-}  // namespace ruvia::detail
-
-namespace ruvia {
-
-void skip_json_whitespace(std::string_view& input) noexcept {
-    if (!input.empty() && static_cast<unsigned char>(input.front()) > 0x20U) {
-        return;
-    }
+std::size_t json_whitespace_prefix(std::string_view input) noexcept {
     std::size_t i = 0;
     while (i < input.size()) {
         const auto c = static_cast<unsigned char>(input[i]);
@@ -114,22 +107,12 @@ void skip_json_whitespace(std::string_view& input) noexcept {
         }
         ++i;
     }
-    input.remove_prefix(i);
+    return i;
 }
 
-bool consume_json_char(std::string_view& input, char expected) noexcept {
-    return consume_json_literal(input, {&expected, 1});
-}
+}  // namespace ruvia::detail
 
-bool consume_json_literal(std::string_view& input, std::string_view literal) noexcept {
-    auto remaining = input;
-    skip_json_whitespace(remaining);
-    if (!remaining.starts_with(literal)) {
-        return false;
-    }
-    input = remaining.substr(literal.size());
-    return true;
-}
+namespace ruvia {
 
 std::size_t find_json_string_token_byte(std::string_view input, std::size_t offset) noexcept {
     if (offset >= input.size()) {

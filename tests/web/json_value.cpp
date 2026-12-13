@@ -196,6 +196,17 @@ TEST(Ruvia, json_value_parse_enforces_representation_byte_quota) {
     EXPECT_EQ(key_value->view(), std::string_view("value"));
 }
 
+TEST(Ruvia, json_value_does_not_retain_discarded_padding_beyond_its_budget) {
+    constexpr ruvia::model_parse_options options{.max_representation_bytes_ = 1024};
+    std::string body(64 * 1024, ' ');
+    body.append("[7]\t");
+    auto parsed = ruvia::json_value::parse(std::move(body), options);
+    ASSERT_TRUE(parsed);
+    const auto text = std::move(*parsed).take_string();
+    EXPECT_EQ(text, "[7]");
+    EXPECT_LE(text.capacity(), options.max_representation_bytes_);
+}
+
 TEST(Ruvia, json_value_budget_covers_indexes_even_when_the_wire_is_borrowed) {
     std::string array = "[0";
     std::string object = R"({"0":0)";
@@ -309,6 +320,26 @@ TEST(Ruvia, json_value_indexes_each_wide_object_in_a_sequence_independently) {
     EXPECT_EQ(i, 64);
 }
 
+TEST(Ruvia, json_codec_preserves_siblings_across_nested_wide_containers_and_escaped_keys) {
+    const auto doc = ruvia::json_model_codec<ruvia::json_value>::parse(
+        R"( [0,1,2,3,4,5,6,7,8,[9,10],{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"\u0078":{"\u0079":42},"tail":11},12] )");
+    ASSERT_TRUE(doc);
+    EXPECT_TRUE(doc->visit_pointer("/9/1", [](const auto& value) {
+        EXPECT_EQ(value.view(), "10");
+    }));
+    EXPECT_TRUE(doc->visit_pointer("/10", [](const ruvia::json_value& object) {
+        const auto copy = object.clone();
+        EXPECT_EQ(copy.get<int>("i").take_value(), 9);
+        EXPECT_TRUE(copy.visit_pointer("/x/y", [](const auto& value) {
+            EXPECT_EQ(value.view(), "42");
+        }));
+        EXPECT_EQ(copy.get<int>("tail").take_value(), 11);
+    }));
+    EXPECT_TRUE(doc->visit_pointer("/11", [](const auto& value) {
+        EXPECT_EQ(value.view(), "12");
+    }));
+}
+
 TEST(Ruvia, json_value_clones_nested_indexes_independently_of_the_parent_document) {
     constexpr std::string_view subtree = R"({"z":[],"a":{},"\u0062":[{"a\/b":{"m~n":42}},null],"c":3,"d":4,"e":5,"f":6,"x/y":7,"x\u002fy":8})";
     ruvia::json_value copy;
@@ -342,6 +373,10 @@ TEST(Ruvia, json_value_clones_nested_indexes_independently_of_the_parent_documen
 
 TEST(Ruvia, json_object_clone_rebases_a_trimmed_borrowed_root) {
     const auto value = ruvia::json_value::parse(" \n {\"a\":1,\"\\u0062\":2} \t").value();
+    const auto full = value.clone();
+    EXPECT_EQ(full.view(), value.view());
+    EXPECT_EQ(full.get<int>("a").take_value(), 1);
+    EXPECT_EQ(full.get<int>("b").take_value(), 2);
     const auto object = value.get<ruvia::json_object>();
     ASSERT_TRUE(object);
     const auto copy = object->clone();
