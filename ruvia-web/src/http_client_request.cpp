@@ -1044,9 +1044,6 @@ task<tl::expected<std::vector<ip_address>, http_client_failure>> http_client_ref
 
 task<tl::expected<std::vector<ip_address>, http_client_failure>> http_client_ref::resolve_dns(std::string_view host, operation_options options) const {
     registration_.require_active();
-    if (host.empty() || host.find('\0') != std::string_view::npos) {
-        throw std::invalid_argument("DNS host must not be empty or contain NUL");
-    }
     require_client_host_lookup(host, pool_->worker());
     auto merged = override_operation_options(options_, {.timeout_ = options.timeout_});
     if (!merged.timeout_) {
@@ -1091,9 +1088,6 @@ http_origin_view http_client_ref::origin() const& {
 task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(const worker_ref& worker, std::string_view host, operation_options options) {
     if (!worker.valid()) {
         throw std::invalid_argument("DNS resolution requires a valid worker handle");
-    }
-    if (host.empty() || host.find('\0') != std::string_view::npos) {
-        throw std::invalid_argument("DNS host must not be empty or contain NUL");
     }
     require_client_host_lookup(host, worker);
     return resolve_dns_owned(worker, std::string(host), std::move(options));

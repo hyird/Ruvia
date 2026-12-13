@@ -360,6 +360,37 @@ TEST(Ruvia, http_client_tls_matches_dns_names_only_against_dns_id_subject_alt_na
     }
 }
 
+TEST(Ruvia, dns_lookup_classifies_only_complete_literals_or_valid_hostnames) {
+    EXPECT_FALSE(ruvia::client_host_needs_lookup("127.0.0.1"));
+    EXPECT_FALSE(ruvia::client_host_needs_lookup("::1"));
+    EXPECT_TRUE(ruvia::client_host_needs_lookup("localhost."));
+    for (const auto host : std::array<std::string_view, 6>{"", "-bad.example", "server:80", "[::1]", "256.0.0.1", {"host\0name", 9}}) {
+        EXPECT_THROW((void)ruvia::client_host_needs_lookup(host), std::invalid_argument);
+    }
+}
+
+TEST(Ruvia, dns_cache_evicts_the_least_recently_used_key_after_a_hit) {
+    ruvia::blocking_pool lookups({.thread_count_ = 1});
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &lookups});
+    const auto loop = attachment.loop();
+    const auto exercise = [&loop]() -> ruvia::task<void> {
+        ruvia::dns_resolver resolver(loop.worker(), {.cache_ = {.max_entries_ = 2}});
+        for (const auto port : {80, 81, 82}) {
+            auto pending = resolver.resolve("localhost", port, {});
+            const auto result = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(pending));
+            EXPECT_FALSE(result.error_);
+            if (port == 81) {
+                EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(resolver.resolve("LOCALHOST", 80, {})));
+            }
+        }
+        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(resolver.resolve("localhost", 80, {})));
+        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(resolver.resolve("localhost", 81, {})));
+        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(resolver.resolve("localhost", 82, {})));
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise());
+}
+
 TEST(Ruvia, dns_cache_distinguishes_search_names_from_absolute_names) {
     ruvia::blocking_pool lookups({.thread_count_ = 1});
     asio::io_context io;

@@ -1445,6 +1445,9 @@ TEST(Ruvia, http_client_non_destructive_dns_resolution_preserves_active_connecti
     config.request_timeout_ = 5s;
     run_client(io, attachment, {&peer}, config, [&](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         auto origin_ref = client.ref();
+        // A configured blocking pool must not defer syntax errors to getaddrinfo.
+        EXPECT_THROW((void)origin_ref.resolve_dns("host:80"), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::resolve_dns(worker, "bad..name"), std::invalid_argument);
         const std::array pinned{ruvia::http_client_endpoint_address("127.0.0.2", peer.port())};
         origin_ref.update_dns(pinned);
 

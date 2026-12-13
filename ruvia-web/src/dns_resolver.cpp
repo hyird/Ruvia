@@ -192,48 +192,17 @@ struct dns_cache_entry final {
     dns_resolve_result result_;
     std::chrono::steady_clock::time_point inserted_at_;
     std::chrono::steady_clock::time_point expires_at_;
-    bool positive_{false};
-    std::list<dns_lookup_key>::iterator lru_it_;
+    std::list<const dns_lookup_key*>::iterator lru_it_;
 };
-
-class dns_worker_cache_service;
 
 struct dns_flight_state final {
-    dns_flight_state(dns_lookup_key key, dns_cache_config cache_options, bool update_cache, bool is_refresh) :
-        key_(std::move(key)),
-        cache_options_(cache_options),
-        update_cache_(update_cache),
-        is_refresh_(is_refresh) {}
+    explicit dns_flight_state(dns_resolve_mode mode) noexcept :
+        mode_(mode) {}
 
-    [[nodiscard]] bool settled() const noexcept {
-        return settled_;
-    }
-
-    [[nodiscard]] bool active() const noexcept {
-        return active_;
-    }
-
-    dns_lookup_key key_;
-    dns_cache_config cache_options_;
-    bool update_cache_{true};
-    bool is_refresh_{false};
-    bool active_{false};
-    bool settled_{false};
-    stop_source done_signal_{};
+    dns_resolve_mode mode_;
+    stop_source done_signal_;
     std::optional<dns_resolve_result> result_;
 };
-
-void complete_dns_flight(const std::shared_ptr<dns_flight_state>& flight, std::optional<dns_resolve_result> settled) noexcept {
-    if (!flight) {
-        return;
-    }
-    if (settled.has_value()) {
-        flight->result_ = std::move(*settled);
-        flight->settled_ = true;
-    }
-    flight->active_ = false;
-    flight->done_signal_.request_stop();
-}
 
 class dns_worker_cache_service final : public asio::execution_context::service {
 public:
@@ -246,11 +215,9 @@ public:
     void shutdown() override {
         *alive_ = false;
         for (auto& entry : flights_) {
-            complete_dns_flight(entry.second, std::nullopt);
+            entry.second->done_signal_.request_stop();
         }
-        flights_.clear();
-        entries_.clear();
-        lru_.clear();
+        clear();
     }
 
     [[nodiscard]] const std::shared_ptr<bool>& alive_token() const noexcept {
@@ -258,7 +225,7 @@ public:
     }
 
     [[nodiscard]] std::optional<dns_resolve_result> lookup(const dns_lookup_key& key, const dns_cache_config& options) {
-        if (!*alive_ || !options.enabled_ || options.max_entries_ == 0) {
+        if (!*alive_) {
             return std::nullopt;
         }
         const auto it = entries_.find(key);
@@ -271,7 +238,7 @@ public:
             entries_.erase(it);
             return std::nullopt;
         }
-        const auto ttl = it->second.positive_ ? options.positive_ttl_ : options.negative_ttl_;
+        const auto ttl = it->second.result_.error_ ? options.negative_ttl_ : options.positive_ttl_;
         if (now >= deadline_after(it->second.inserted_at_, ttl)) {
             return std::nullopt;
         }
@@ -280,32 +247,33 @@ public:
     }
 
     void store(const dns_lookup_key& key, const dns_resolve_result& result, const dns_cache_config& options) {
-        if (!*alive_ || !options.enabled_) {
-            return;
-        }
-        const bool positive = !result.error_;
-        const auto ttl = positive ? options.positive_ttl_ : options.negative_ttl_;
+        const auto ttl = result.error_ ? options.negative_ttl_ : options.positive_ttl_;
         const auto now = std::chrono::steady_clock::now();
         const auto expires_at = deadline_after(now, ttl);
         if (const auto it = entries_.find(key); it != entries_.end()) {
             it->second.result_ = result;
             it->second.inserted_at_ = now;
             it->second.expires_at_ = expires_at;
-            it->second.positive_ = positive;
             lru_.splice(lru_.begin(), lru_, it->second.lru_it_);
             return;
         }
-        purge_expired(now);
-        while (entries_.size() >= options.max_entries_ && !lru_.empty()) {
-            entries_.erase(lru_.back());
-            lru_.pop_back();
-        }
-        lru_.push_front(key);
+        // Rehash preserves key addresses. Publish both indices before evicting
+        // any live entry so an allocation failure leaves the old cache intact.
+        const auto entry = entries_.emplace(key, dns_cache_entry{result, now, expires_at, {}}).first;
         try {
-            entries_.emplace(key, dns_cache_entry{result, now, expires_at, positive, lru_.begin()});
+            lru_.push_front(&entry->first);
         } catch (...) {
-            lru_.pop_front();
+            entries_.erase(entry);
             throw;
+        }
+        entry->second.lru_it_ = lru_.begin();
+        if (entries_.size() > options.max_entries_) {
+            purge_expired(now);
+        }
+        while (entries_.size() > options.max_entries_) {
+            const auto* oldest = lru_.back();
+            lru_.pop_back();
+            entries_.erase(*oldest);
         }
     }
 
@@ -333,48 +301,29 @@ public:
     }
 
     void clear() noexcept {
-        entries_.clear();
         lru_.clear();
+        entries_.clear();
         flights_.clear();
     }
 
-    [[nodiscard]] std::pair<std::shared_ptr<dns_flight_state>, bool> acquire_or_join_flight(const dns_lookup_key& key, const dns_cache_config& cache_options, dns_resolve_mode mode) {
-        const bool is_refresh = mode == dns_resolve_mode::refresh;
+    [[nodiscard]] std::pair<std::shared_ptr<dns_flight_state>, bool> acquire_or_join_flight(const dns_lookup_key& key, dns_resolve_mode mode) {
         const auto it = flights_.find(key);
-        if (it != flights_.end() && it->second != nullptr) {
-            if (!is_refresh || it->second->is_refresh_) {
-                return {it->second, false};
-            }
-            // Supersede any stale non-refresh flight when an explicit refresh arrives.
-            auto fresh = std::make_shared<dns_flight_state>(key, cache_options, true, true);
-            fresh->active_ = true;
-            it->second = fresh;
-            return {std::move(fresh), true};
+        if (it != flights_.end() && (mode != dns_resolve_mode::refresh || it->second->mode_ == dns_resolve_mode::refresh)) {
+            return {it->second, false};
         }
-        auto created = std::make_shared<dns_flight_state>(key, cache_options, true, is_refresh);
-        created->active_ = true;
-        flights_.emplace(key, created);
-        return {std::move(created), true};
+        // A refresh replaces an ordinary flight without cancelling its waiters.
+        auto flight = std::make_shared<dns_flight_state>(mode);
+        flights_.insert_or_assign(key, flight);
+        return {std::move(flight), true};
     }
 
-    void finish_flight(const std::shared_ptr<dns_flight_state>& flight, std::optional<dns_resolve_result> settled) noexcept {
-        if (!flight) {
-            return;
+    bool retire_flight(const dns_lookup_key& key, const dns_flight_state& flight) noexcept {
+        const auto it = flights_.find(key);
+        if (it == flights_.end() || it->second.get() != &flight) {
+            return false;
         }
-        if (*alive_) {
-            const auto it = flights_.find(flight->key_);
-            if (it != flights_.end() && it->second == flight) {
-                flights_.erase(it);
-                if (settled && flight->update_cache_) {
-                    try {
-                        store(flight->key_, *settled, flight->cache_options_);
-                    } catch (...) {
-                        // Cache insertion is best-effort; callers still receive the resolved result.
-                    }
-                }
-            }
-        }
-        complete_dns_flight(flight, std::move(settled));
+        flights_.erase(it);
+        return true;
     }
 
 private:
@@ -390,49 +339,43 @@ private:
     }
 
     std::shared_ptr<bool> alive_;
-    std::list<dns_lookup_key> lru_;
+    std::list<const dns_lookup_key*> lru_;
     std::unordered_map<dns_lookup_key, dns_cache_entry, dns_lookup_key_hash> entries_;
     std::unordered_map<dns_lookup_key, std::shared_ptr<dns_flight_state>, dns_lookup_key_hash> flights_;
 };
 
+// The leader's coroutine owns the key, the service lifetime flag and a flight
+// reference until this guard has unlinked the flight and woken its followers.
 class dns_flight_lead_guard final {
 public:
-    dns_flight_lead_guard(dns_worker_cache_service& service, std::shared_ptr<bool> alive, std::shared_ptr<dns_flight_state> flight) noexcept :
+    dns_flight_lead_guard(dns_worker_cache_service& service, const bool& alive, const dns_lookup_key& key, dns_flight_state& flight) noexcept :
         service_(service),
-        alive_(std::move(alive)),
-        flight_(std::move(flight)) {}
+        alive_(alive),
+        key_(key),
+        flight_(flight) {}
 
     dns_flight_lead_guard(const dns_flight_lead_guard&) = delete;
     dns_flight_lead_guard& operator=(const dns_flight_lead_guard&) = delete;
 
     ~dns_flight_lead_guard() {
-        finish(std::nullopt);
+        if (alive_ && !flight_.result_) {
+            service_.retire_flight(key_, flight_);
+        }
+        flight_.done_signal_.request_stop();
     }
 
-    void settle(dns_resolve_result result) noexcept {
-        finish(std::move(result));
-    }
-
-    void abort() noexcept {
-        finish(std::nullopt);
+    void settle(const dns_resolve_result& result, const dns_cache_config& options) {
+        flight_.result_.emplace(result);
+        if (alive_ && service_.retire_flight(key_, flight_) && options.enabled_) {
+            service_.store(key_, result, options);
+        }
     }
 
 private:
-    void finish(std::optional<dns_resolve_result> settled) noexcept {
-        auto owned = std::move(flight_);
-        if (!owned) {
-            return;
-        }
-        if (alive_ && *alive_) {
-            service_.finish_flight(owned, std::move(settled));
-        } else {
-            complete_dns_flight(owned, std::move(settled));
-        }
-    }
-
     dns_worker_cache_service& service_;
-    std::shared_ptr<bool> alive_;
-    std::shared_ptr<dns_flight_state> flight_;
+    const bool& alive_;
+    const dns_lookup_key& key_;
+    dns_flight_state& flight_;
 };
 
 }  // namespace
@@ -447,7 +390,7 @@ struct dns_resolver::query final {
         if (host_.empty() || host_.find('\0') != std::string::npos) {
             return {.error_ = asio::error::invalid_argument};
         }
-        std::array<char, max_decimal_size + 1> digits{};
+        std::array<char, max_decimal_size + 1> digits;
         const auto service = format_decimal(std::span<char, max_decimal_size>(digits.data(), max_decimal_size), port_);
         digits[service.size()] = '\0';
 
@@ -464,10 +407,10 @@ struct dns_resolver::query final {
 #endif
         addrinfo* raw = nullptr;
         const int rc = ::getaddrinfo(host_.c_str(), digits.data(), &hints, &raw);
-        const std::unique_ptr<addrinfo, void (*)(addrinfo*)> owned(raw, &::freeaddrinfo);
         if (rc != 0) {
             return {.error_ = translate_addrinfo_error(rc)};
         }
+        const std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> owned(raw, &::freeaddrinfo);
 
         std::vector<asio::ip::tcp::endpoint> endpoints;
         for (const addrinfo* entry = owned.get(); entry != nullptr; entry = entry->ai_next) {
@@ -604,7 +547,7 @@ void dns_resolver::clear_cache() {
 
 namespace {
 
-[[nodiscard]] dns_resolve_result finish_dns_offload(blocking_result<dns_resolve_result> result) {
+[[nodiscard]] dns_resolve_result finish_dns_offload(blocking_result<dns_resolve_result>&& result) {
     switch (result.status()) {
         case blocking_status::completed:
         case blocking_status::failed:
@@ -657,22 +600,20 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
 
     auto& service = asio::use_service<dns_worker_cache_service>(asio_executor(worker_).context());
     const auto alive = service.alive_token();
-    if (!*alive) {
-        co_return dns_resolve_result{.error_ = asio::error::operation_aborted};
-    }
     const dns_lookup_key key{canonicalize_dns_host(host), port, family, preference};
-    if (mode == dns_resolve_mode::cached && cache_options.enabled_) {
-        if (auto cached = service.lookup(key, cache_options)) {
-            co_return std::move(*cached);
-        }
-    }
-
     for (;;) {
-        if (stop.stop_requested() || stop_->token().stop_requested() || !*alive) {
+        if (stop.stop_requested() || stop_->stop_requested() || !*alive) {
             co_return dns_resolve_result{.error_ = asio::error::operation_aborted};
         }
         if (timeout.expired()) {
             co_return dns_resolve_result{.error_ = asio::error::timed_out};
+        }
+        // A cold lookup may have become a cache hit while waiting to start,
+        // or while another leader was retiring without a result.
+        if (mode == dns_resolve_mode::cached && cache_options.enabled_) {
+            if (auto cached = service.lookup(key, cache_options)) {
+                co_return std::move(*cached);
+            }
         }
         if (retain_io && !worker_.accepting()) {
             // Normal flights and their follower timers stop at admission
@@ -680,56 +621,37 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
             const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
             co_return finish_dns_offload(co_await detail::run_blocking_impl(worker_, query{std::move(host), port, family, preference}, linked.options(), detail::blocking_wait_mode::retained_io));
         }
-        auto [flight, leading] = service.acquire_or_join_flight(key, cache_options, mode);
+        auto [flight, leading] = service.acquire_or_join_flight(key, mode);
         if (leading) {
-            dns_flight_lead_guard lead_guard(service, alive, flight);
+            dns_flight_lead_guard lead_guard(service, *alive, key, *flight);
             const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
-            auto result = co_await run_blocking(worker_, query{host, port, family, preference}, linked.options());
+            // Only retained I/O can resubmit after ordinary admission closes.
+            auto result = co_await run_blocking(worker_, query{retain_io ? host : std::move(host), port, family, preference}, linked.options());
             if (result.status() == blocking_status::worker_stopping && retain_io && !worker_.accepting()) {
                 continue;
             }
-            switch (result.status()) {
-                case blocking_status::completed:
-                case blocking_status::failed: {
-                    auto resolved = std::move(result).take_value();
-                    lead_guard.settle(resolved);
-                    co_return resolved;
-                }
-                case blocking_status::timed_out:
-                    lead_guard.abort();
-                    co_return dns_resolve_result{.error_ = asio::error::timed_out};
-                case blocking_status::queue_full:
-                    lead_guard.abort();
-                    co_return dns_resolve_result{.error_ = asio::error::no_buffer_space};
-                default:
-                    lead_guard.abort();
-                    co_return dns_resolve_result{.error_ = asio::error::operation_aborted};
+            if (result.completed()) {
+                lead_guard.settle(result.value(), cache_options);
             }
+            co_return finish_dns_offload(std::move(result));
         }
         sleep_status woken{};
         {
             const stop_group wake{stop, stop_->token(), flight->done_signal_.token()};
             woken = co_await sleep_until(worker_, timeout.deadline().value_or((std::chrono::steady_clock::time_point::max)()), wake.token());
         }
-        if (stop.stop_requested() || stop_->token().stop_requested()) {
+        if (stop.stop_requested() || stop_->stop_requested()) {
             co_return dns_resolve_result{.error_ = asio::error::operation_aborted};
         }
         if (timeout.expired()) {
             co_return dns_resolve_result{.error_ = asio::error::timed_out};
         }
-        if (flight->settled() && flight->result_.has_value()) {
+        if (flight->result_) {
             co_return *flight->result_;
         }
-        if (!*alive || (woken == sleep_status::worker_stopping && (!retain_io || worker_.accepting()) && !flight->done_signal_.token().stop_requested())) {
+        if (woken == sleep_status::worker_stopping && (!retain_io || worker_.accepting()) && !flight->done_signal_.stop_requested()) {
             co_return dns_resolve_result{.error_ = asio::error::operation_aborted};
         }
-        // Leader aborted or retired without settling: re-check cache or become the new leader.
-        if (mode == dns_resolve_mode::cached && cache_options.enabled_) {
-            if (auto cached = service.lookup(key, cache_options)) {
-                co_return std::move(*cached);
-            }
-        }
-        // On second iteration after a refresh flight superseded, continue without discarding refresh intent.
     }
 }
 
@@ -740,11 +662,17 @@ void dns_resolver::cancel() noexcept {
 }
 
 bool client_host_needs_lookup(std::string_view host) {
-    return !try_parse_asio_ip_address(host).has_value();
+    if (try_parse_asio_ip_address(host)) {
+        return false;
+    }
+    if (!is_valid_dns_host(host)) {
+        throw std::invalid_argument("invalid DNS host");
+    }
+    return true;
 }
 
 void require_client_host_lookup(std::string_view host, const worker_ref& worker) {
-    if (worker.blocking_pool() == nullptr && client_host_needs_lookup(host)) {
+    if (client_host_needs_lookup(host) && worker.blocking_pool() == nullptr) {
         throw std::invalid_argument("a DNS host requires an event loop with a blocking pool");
     }
 }
