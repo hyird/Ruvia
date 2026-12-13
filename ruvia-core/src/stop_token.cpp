@@ -273,10 +273,14 @@ private:
 stop_registration::~stop_registration() {
     // Adopt the registration's reference before a callback target retires.
     const detail::stop_state_ref anchor(invocation_state_.load(std::memory_order_relaxed));
-    reset();
+    unlink_and_join(retirement::destroy);
 }
 
 void stop_registration::reset() noexcept {
+    unlink_and_join(retirement::reuse);
+}
+
+void stop_registration::unlink_and_join(retirement mode) noexcept {
     auto* const actions = callback_actions::reenter(*this);
     if (actions != nullptr && actions->pending_ != nullptr) {
         actions->stage({}, {});
@@ -303,7 +307,7 @@ void stop_registration::reset() noexcept {
     }
     lock.unlock();
     if (claim == reset_claim::retire) {
-        (void)retire_callback();
+        (void)retire_callback(mode);
     }
     // Retirement can run user code that destroys or rebinds the registration.
     // Join only the invocations claimed at this reset's phase decision.
@@ -333,23 +337,29 @@ stop_registration::reset_claim stop_registration::claim_reset() noexcept {
     }
 }
 
-bool stop_registration::retire_callback() noexcept {
+bool stop_registration::retire_callback(retirement mode) noexcept {
     // Unlink (and join a foreign invocation) before touching the target.
     callback_->state_->unlink(*callback_);
-    callback_actions retirement(*this);
+    if (mode == retirement::destroy) {
+        // Keep the resetting phase through target destruction. Publishing
+        // idle here would let a capture link this dying node into another list.
+        callback_.reset();
+        return false;
+    }
+    callback_actions actions(*this);
     {
         pending_callback pending;
         auto retired = take_callback(pending);
         callback_.reset();
         phase_.store(registration_phase_type::idle, std::memory_order_release);
         if (pending.changed_) {
-            retirement.reentered_ = true;
+            actions.reentered_ = true;
             register_callback(pending.state_, std::move(pending.callback_));
         }
         // The final destructor runs with the node reusable. A rebind it
         // performs takes precedence over any earlier replacement.
     }
-    return retirement.reentered_;
+    return actions.reentered_;
 }
 
 void stop_registration::replace_callback(const detail::stop_state_ref& state, callback_type&& callback_value) noexcept {
@@ -369,7 +379,7 @@ void stop_registration::replace_callback(const detail::stop_state_ref& state, ca
     }
     switch (claim_reset()) {
         case reset_claim::retire:
-            if (retire_callback()) {
+            if (retire_callback(retirement::reuse)) {
                 break;
             }
             [[fallthrough]];

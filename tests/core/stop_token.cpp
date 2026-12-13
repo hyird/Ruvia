@@ -1219,6 +1219,35 @@ static_assert(ruvia::move_only_function_fits_inline<rebind_during_stop_callback_
 
 }  // namespace
 
+TEST(Ruvia, stop_registration_destruction_cannot_relink_the_retiring_node) {
+    for (const bool already_stopped : {false, true}) {
+        ruvia::stop_source first;
+        ruvia::stop_source next;
+        if (already_stopped) {
+            EXPECT_TRUE(next.request_stop());
+        }
+        const auto token = next.token();
+        stop_callback_rebind_state target;
+        stop_callback_counts replacement;
+        {
+            ruvia::stop_registration registration;
+            target.on_final_destroy_ = [&token, &registration, &replacement, &next, already_stopped]() noexcept {
+                token.register_callback(registration, counted_stop_callback(replacement));
+                EXPECT_FALSE(registration.registered());
+                EXPECT_EQ(replacement.releases_, 1);
+                EXPECT_EQ(replacement.calls_, static_cast<int>(already_stopped));
+                // Stop while the registration is still in its destructor.
+                EXPECT_EQ(next.request_stop(), !already_stopped);
+            };
+            first.token().register_callback(registration, rebind_during_stop_callback_transfer(target));
+        }
+        EXPECT_EQ(target.counts_.releases_, 1);
+        EXPECT_EQ(target.counts_.calls_, 0);
+        EXPECT_EQ(replacement.calls_, static_cast<int>(already_stopped));
+        EXPECT_EQ(replacement.releases_, 1);
+    }
+}
+
 TEST(Ruvia, stop_registration_foreign_reset_cancels_rebind_staged_during_registration) {
     for (const bool stop_before_commit : {false, true}) {
         ruvia::stop_source first;

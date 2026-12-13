@@ -973,7 +973,7 @@ flowchart LR
 | 声明 | 契约 |
 | --- | --- |
 | `stop_registration() noexcept = default;` | 空注册 |
-| `~stop_registration();` | 等同 `reset()` |
+| `~stop_registration();` | 与 `reset()` 一样注销并等待在途调用，但旧回调析构时不能再向本注册挂入新回调；对已停止令牌的同步调用不受影响 |
 | `stop_registration(const stop_registration&) = delete;`、`stop_registration& operator=(const stop_registration&) = delete;` | 节点地址固定 |
 | `stop_registration(stop_registration&&) = delete;`、`stop_registration& operator=(stop_registration&&) = delete;` | 同上 |
 | `void reset() noexcept;` | 注销当前注册，并等待其他线程在本次注销前已从该注册摘链的调用退出，即使注册槽已重用；回调注销自身时不等待自身或已被替换的调用；与进行中的注册竞争时标记撤销 |

@@ -197,6 +197,8 @@ private:
 class stop_registration final {
 public:
     stop_registration() noexcept = default;
+    // Unlike reset(), destruction never permits a retiring target to queue
+    // another callback in this registration.
     ~stop_registration();
 
     stop_registration(const stop_registration&) = delete;
@@ -225,6 +227,10 @@ private:
 
     struct pending_callback;
     class callback_actions;
+    enum class retirement : std::uint8_t {
+        reuse,
+        destroy,
+    };
     enum class reset_claim : std::uint8_t {
         clear,
         busy,
@@ -237,8 +243,9 @@ private:
 
     void replace_callback(const detail::stop_state_ref& state, callback_type&& callback_value) noexcept;
     void register_callback(const detail::stop_state_ref& state, callback_type&& callback_value) noexcept;
+    void unlink_and_join(retirement mode) noexcept;
     [[nodiscard]] reset_claim claim_reset() noexcept;
-    [[nodiscard]] bool retire_callback() noexcept;
+    [[nodiscard]] bool retire_callback(retirement mode) noexcept;
     [[nodiscard]] callback_type take_callback(pending_callback& pending) noexcept;
     void invoke_claimed() noexcept;
 
