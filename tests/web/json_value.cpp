@@ -307,6 +307,47 @@ TEST(Ruvia, json_value_indexes_each_wide_object_in_a_sequence_independently) {
     EXPECT_EQ(i, 64);
 }
 
+TEST(Ruvia, json_value_clones_nested_indexes_independently_of_the_parent_document) {
+    constexpr std::string_view subtree = R"({"z":[],"a":{},"\u0062":[{"a\/b":{"m~n":42}},null],"c":3,"d":4,"e":5,"f":6,"x/y":7,"x\u002fy":8})";
+    ruvia::json_value copy;
+    {
+        std::string input = R"({"before":[{"\u0061":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9}],"target":)";
+        input.append(subtree).append(R"(,"after":{"\u0061":[10]}})");
+        auto root = ruvia::json_value::parse(input).value();
+        auto selected = root.get<ruvia::json_value>("target").take_value();
+        ASSERT_TRUE(selected);
+        copy = std::move(*selected).take_owned();
+    }
+    EXPECT_EQ(copy.view(), subtree);
+    EXPECT_EQ(copy.get<int>("f").take_value(), 6);
+    EXPECT_EQ(copy.get<int>("x/y").status(), ruvia::unique_lookup_status::repeated);
+    EXPECT_FALSE(copy.visit_pointer("/x~1y", [](const auto&) {
+        ADD_FAILURE();
+    }));
+    EXPECT_TRUE(copy.visit_pointer("/b/0/a~1b/m~0n", [](const auto& number) {
+        EXPECT_EQ(number.template get<int>(), 42);
+    }));
+    EXPECT_TRUE(copy.visit_pointer("/b", [](const ruvia::json_value& items) {
+        const auto nested = items.clone();
+        EXPECT_TRUE(nested.visit_pointer("/0/a~1b/m~0n", [](const auto& number) {
+            EXPECT_EQ(number.view(), "42");
+        }));
+        EXPECT_TRUE(nested.visit_pointer("/1", [](const auto& value) {
+            EXPECT_TRUE(value.clone().is_null());
+        }));
+    }));
+}
+
+TEST(Ruvia, json_object_clone_rebases_a_trimmed_borrowed_root) {
+    const auto value = ruvia::json_value::parse(" \n {\"a\":1,\"\\u0062\":2} \t").value();
+    const auto object = value.get<ruvia::json_object>();
+    ASSERT_TRUE(object);
+    const auto copy = object->clone();
+    EXPECT_EQ(copy.view(), R"({"a":1,"\u0062":2})");
+    EXPECT_EQ(copy.get<int>("a").take_value(), 1);
+    EXPECT_EQ(copy.get<int>("b").take_value(), 2);
+}
+
 TEST(Ruvia, json_value_visit_pointer_reads_nested_and_escaped_targets_without_copy) {
     const auto parsed = ruvia::json_value::parse(R"({"user":{"count":42,"tags":["fast","zero"]},"escaped":{"a/b":{"m~n":true}}})");
     ASSERT_TRUE(parsed.has_value());
