@@ -2536,6 +2536,7 @@ if (const auto decision = limiter.decide(c.connection().client().address()); !de
 | `rate_limit_decision decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())` | 按给定规则决策；`scope` 区分同一键在不同规则声明下的独立计数；`rule` 含 `0`/非正窗口或非法溢出策略抛 `std::invalid_argument`，移后空态抛 `std::logic_error` |
 | `rate_limit_decision decide(const ip_address& address, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())` | 同上，地址键 |
 
+- **更新规则**：同一 `scope` 和键沿用已有计数，按本次传入的规则计算放行、重试时间与槽位回收期限；需要独立预算时使用不同的 `scope`。
 - **时钟**：显式传入的 `now` 使用 `steady_clock`。窗口按完整的时刻差计算，跨时钟纪元也不会提前重置计数或延长拒绝时间。
 
 `template <std::size_t max_requests = 0, std::int64_t window_ms = 0, rate_limit_overflow_policy overflow_policy = rate_limit_overflow_policy::deny> class rate_limit final`：路由级限流中间件单主链——当 `max_requests > 0 && window_ms > 0` 时可默认构造写入控制器宏/模板修饰列表；当 `max_requests == 0 && window_ms == 0` 时通过 `explicit rate_limit(rate_limit_options)` / `explicit rate_limit(rate_limit_rule)`（配 CTAD）构造值实例按值挂入 `router` / `route_group`。
@@ -2543,6 +2544,7 @@ if (const auto decision = limiter.decide(c.connection().client().address()); !de
 | 声明 | 说明 |
 | --- | --- |
 | `static_assert((max_requests == 0 && window_ms == 0) \|\| (max_requests > 0 && window_ms > 0), ...)` | 模板参数须同为正（编译期定型）或同为 0（运行期选项构造） |
+| `overflow_policy` | 仅接受 `rate_limit_overflow_policy::deny` 或 `rate_limit_overflow_policy::allow`，其他模板实参编译期拒绝 |
 | `static constexpr bool ruvia_uses_route_rate_limit = true` | 路由级限流标记 |
 | `task<void> invoke(context& context_value, next& next_value)` | 按本声明与本路由独立计数，拒绝时经 `respond_error` 返回 `429`（通过 `on_error` 格式化），否则 `co_await next_value()` |
 

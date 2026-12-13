@@ -17,48 +17,11 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
+#include "siphash.h"
 
 namespace ruvia::detail {
 
 namespace {
-
-[[nodiscard]] std::uint64_t load_little_endian(std::span<const std::byte> octets) noexcept {
-    std::uint64_t value = 0;
-    for (std::size_t index = 0; index < octets.size(); ++index) {
-        value |= std::to_integer<std::uint64_t>(octets[index]) << (8 * index);
-    }
-    return value;
-}
-
-struct map_siphash_state final {
-    std::uint64_t v0_;
-    std::uint64_t v1_;
-    std::uint64_t v2_;
-    std::uint64_t v3_;
-
-    void round() noexcept {
-        v0_ += v1_;
-        v1_ = std::rotl(v1_, 13);
-        v1_ ^= v0_;
-        v0_ = std::rotl(v0_, 32);
-        v2_ += v3_;
-        v3_ = std::rotl(v3_, 16);
-        v3_ ^= v2_;
-        v0_ += v3_;
-        v3_ = std::rotl(v3_, 21);
-        v3_ ^= v0_;
-        v2_ += v1_;
-        v1_ = std::rotl(v1_, 17);
-        v1_ ^= v2_;
-        v2_ = std::rotl(v2_, 32);
-    }
-
-    void compress(std::uint64_t word) noexcept {
-        v3_ ^= word;
-        round();
-        v0_ ^= word;
-    }
-};
 
 [[nodiscard]] std::array<std::uint64_t, 2> init_map_hash_seed() noexcept {
     std::array<std::uint64_t, 2> seed{};
@@ -86,24 +49,7 @@ void write_civil_date(std::span<char, civil_date_wire_size> out, civil_date date
 
 std::uint64_t hash_map_key(std::string_view key) noexcept {
     static const std::array<std::uint64_t, 2> seed = init_map_hash_seed();
-    map_siphash_state state{
-        .v0_ = seed[0] ^ 0x736f6d6570736575ULL,
-        .v1_ = seed[1] ^ 0x646f72616e646f6dULL,
-        .v2_ = seed[0] ^ 0x6c7967656e657261ULL,
-        .v3_ = seed[1] ^ 0x7465646279746573ULL,
-    };
-    const auto key_bytes = std::as_bytes(std::span(key));
-    const auto whole_words = key.size() - key.size() % 8;
-    for (std::size_t offset = 0; offset < whole_words; offset += 8) {
-        state.compress(load_little_endian(key_bytes.subspan(offset, 8)));
-    }
-    state.compress((static_cast<std::uint64_t>(key.size()) << 56) | load_little_endian(key_bytes.subspan(whole_words)));
-    state.v2_ ^= 0xff;
-    state.round();
-    state.round();
-    state.round();
-    const std::uint64_t hash = state.v0_ ^ state.v1_ ^ state.v2_ ^ state.v3_;
-    return hash == 0 ? 1ULL : hash;
+    return siphash_1_3(seed).finish(key);
 }
 
 std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding) {

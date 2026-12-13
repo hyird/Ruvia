@@ -480,6 +480,38 @@ TEST(Ruvia, rate_limiter_remaining_counts_admissions_with_partial_window_weight)
     EXPECT_TRUE(limiter.decide(key, start + 21s).allowed());
 }
 
+TEST(Ruvia, rate_limiter_retry_tracks_a_reduced_limit_in_the_same_scope) {
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point start{};
+    ruvia::sliding_window_rate_limiter limiter(1);
+    const ruvia::rate_limit_rule original{.max_requests_ = 4, .window_ = 4s};
+    for (std::size_t i = 0; i < original.max_requests_; ++i) {
+        ASSERT_TRUE(limiter.decide("key", original, 1, start).allowed());
+    }
+    const ruvia::rate_limit_rule reduced{.max_requests_ = 1, .window_ = 4s};
+    const auto refusal = limiter.decide("key", reduced, 1, start);
+    ASSERT_FALSE(refusal.allowed());
+    // After the first window, four admissions must fade to strictly below one.
+    EXPECT_EQ(refusal.retry_after_ms(), 7001U);
+    EXPECT_EQ(refusal.reset_after_ms(), 8000U);
+    EXPECT_FALSE(limiter.decide("key", reduced, 1, start + 7s).allowed());
+    EXPECT_TRUE(limiter.decide("key", reduced, 1, start + 7001ms).allowed());
+}
+
+TEST(Ruvia, rate_limiter_reclaims_slots_using_the_latest_window) {
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point start{};
+    const ruvia::rate_limit_rule short_rule{.max_requests_ = 2, .window_ = 1s};
+    const ruvia::rate_limit_rule long_rule{.max_requests_ = 2, .window_ = 4s};
+    ruvia::sliding_window_rate_limiter limiter(1);
+    ASSERT_TRUE(limiter.decide("key", short_rule, 1, start).allowed());
+    ASSERT_TRUE(limiter.decide("key", long_rule, 1, start).allowed());
+    EXPECT_FALSE(limiter.decide("other", long_rule, 1, start + 2s).allowed());
+    EXPECT_TRUE(limiter.decide("other", long_rule, 1, start + 8s).allowed());
+    ASSERT_TRUE(limiter.decide("other", short_rule, 1, start + 8s).allowed());
+    EXPECT_TRUE(limiter.decide("key", short_rule, 1, start + 10s).allowed());
+}
+
 TEST(Ruvia, rate_limiter_preserves_elapsed_time_across_the_clock_range) {
     using namespace std::chrono;
     const auto start = (steady_clock::time_point::min)();

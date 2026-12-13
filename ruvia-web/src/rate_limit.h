@@ -92,7 +92,7 @@ struct rate_limit_slot final {
     // Elapsed milliseconds from window_start_: two whole windows must pass
     // before another key can reclaim the slot.
     std::uint64_t stale_after_ms_{0};
-    // Admissions only; never exceeds the rule's max_requests_.
+    // Admissions only. A later rule for the same scope may lower the limit.
     std::size_t current_count_{0};
     std::size_t previous_count_{0};
     std::uint8_t key_size_{0};

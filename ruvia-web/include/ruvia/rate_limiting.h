@@ -108,6 +108,14 @@ class context_response_editor;
 void apply_rate_limit_headers(http_response& response, const rate_limit_decision& decision);
 void apply_rate_limit_headers(context_response_editor& response, const rate_limit_decision& decision);
 
+namespace detail {
+class rate_limiter;
+
+[[nodiscard]] constexpr bool valid_rate_limit_overflow_policy(rate_limit_overflow_policy policy) noexcept {
+    return policy == rate_limit_overflow_policy::deny || policy == rate_limit_overflow_policy::allow;
+}
+}  // namespace detail
+
 // Single-worker SipHash-1-3 sliding-window rate limiter table. Preallocates a
 // power-of-two slot array at construction and performs zero allocations or
 // locks on the decision path.
@@ -127,12 +135,13 @@ public:
     [[nodiscard]] rate_limit_decision decide(std::string_view key, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     [[nodiscard]] rate_limit_decision decide(const ip_address& address, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
+    // Reusing a scope keeps the key's counts. The supplied rule determines
+    // admission, retry time and how long the slot remains live.
     [[nodiscard]] rate_limit_decision decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     [[nodiscard]] rate_limit_decision decide(const ip_address& address, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 private:
-    struct impl_type;
-    std::unique_ptr<impl_type> impl_;
+    std::unique_ptr<detail::rate_limiter> impl_;
 };
 struct rate_limit_options final {
     std::size_t max_requests_{0};
@@ -164,6 +173,7 @@ template <std::size_t max_requests = 0, std::int64_t window_ms = 0, rate_limit_o
 class rate_limit final {
 public:
     static_assert((max_requests == 0 && window_ms == 0) || (max_requests > 0 && window_ms > 0), "route rate limit max_requests and window_ms must both be greater than 0");
+    static_assert(detail::valid_rate_limit_overflow_policy(overflow_policy), "invalid route rate limit overflow policy");
 
     static constexpr bool ruvia_uses_route_rate_limit = true;
 

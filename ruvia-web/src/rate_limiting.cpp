@@ -7,7 +7,6 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -25,6 +24,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/timeout_duration.h"
+#include "siphash.h"
 
 namespace ruvia::detail {
 
@@ -40,78 +40,6 @@ constexpr std::uintptr_t fallback_route_scope = 2;
         throw std::runtime_error("rate limit hash key generation failed");
     }
     return key;
-}
-
-[[nodiscard]] std::uint64_t load_little_endian(std::span<const std::byte> bytes) noexcept {
-    if constexpr (std::endian::native == std::endian::little) {
-        if (bytes.size() == 8) {
-            std::uint64_t value = 0;
-            std::memcpy(&value, bytes.data(), 8);
-            return value;
-        }
-    }
-    std::uint64_t value = 0;
-    for (std::size_t index = 0; index < bytes.size(); ++index) {
-        value |= std::to_integer<std::uint64_t>(bytes[index]) << (8 * index);
-    }
-    return value;
-}
-
-struct siphash_state final {
-    std::uint64_t v0_;
-    std::uint64_t v1_;
-    std::uint64_t v2_;
-    std::uint64_t v3_;
-
-    void round() noexcept {
-        v0_ += v1_;
-        v1_ = std::rotl(v1_, 13);
-        v1_ ^= v0_;
-        v0_ = std::rotl(v0_, 32);
-        v2_ += v3_;
-        v3_ = std::rotl(v3_, 16);
-        v3_ ^= v2_;
-        v0_ += v3_;
-        v3_ = std::rotl(v3_, 21);
-        v3_ ^= v0_;
-        v2_ += v1_;
-        v1_ = std::rotl(v1_, 17);
-        v1_ ^= v2_;
-        v2_ = std::rotl(v2_, 32);
-    }
-
-    void compress(std::uint64_t word) noexcept {
-        v3_ ^= word;
-        round();
-        v0_ ^= word;
-    }
-};
-
-// SipHash-1-3: the keyed PRF behind Rust's std hasher, the grade of keyed hash
-// pingora-limits places its counters with. Streams `(scope.route_, scope.rule_,
-// key)` directly without copying into an intermediate stack buffer.
-[[nodiscard]] std::uint64_t key_hash(const rate_limit_hash_key& hash_key, rate_limit_scope scope, std::string_view key) noexcept {
-    siphash_state state{
-        .v0_ = hash_key[0] ^ 0x736f6d6570736575ULL,
-        .v1_ = hash_key[1] ^ 0x646f72616e646f6dULL,
-        .v2_ = hash_key[0] ^ 0x6c7967656e657261ULL,
-        .v3_ = hash_key[1] ^ 0x7465646279746573ULL,
-    };
-    state.compress(static_cast<std::uint64_t>(scope.route_));
-    state.compress(static_cast<std::uint64_t>(scope.rule_));
-    const auto key_bytes = std::as_bytes(std::span(key));
-    const auto whole_words = key.size() - key.size() % 8;
-    for (std::size_t offset = 0; offset < whole_words; offset += 8) {
-        state.compress(load_little_endian(key_bytes.subspan(offset, 8)));
-    }
-    const auto total_size = 16U + key.size();
-    state.compress((static_cast<std::uint64_t>(total_size) << 56) | load_little_endian(key_bytes.subspan(whole_words)));
-    state.v2_ ^= 0xff;
-    state.round();
-    state.round();
-    state.round();
-    const auto hash = state.v0_ ^ state.v1_ ^ state.v2_ ^ state.v3_;
-    return hash == empty_hash ? 1 : hash;
 }
 
 // An unsigned 128-bit value, high word first so the defaulted ordering is the
@@ -216,18 +144,16 @@ struct wide_unsigned final {
 // reaches zero.
 [[nodiscard]] rate_limit_decision refusal(const rate_limit_rule& rule, std::uint64_t previous, std::uint64_t current, std::uint64_t window_ms, std::uint64_t remaining_ms) noexcept {
     const auto limit = static_cast<std::uint64_t>(rule.max_requests_);
-    std::uint64_t retry_after_ms = 0;
-    if (current >= limit) {
-        // The next window opens with previous == limit and passes the test
-        // once one millisecond of it has elapsed.
-        retry_after_ms = saturating_add(remaining_ms, std::uint64_t{1});
-    } else {
-        // Refused with room left means previous * remaining >= room * window,
-        // so previous > 0 and the largest passing remaining,
-        // floor((room * window - 1) / previous), lies below remaining.
-        const auto passing_remaining_ms = divide_wide(wide_predecessor(multiply_wide(limit - current, window_ms)), previous);
-        retry_after_ms = remaining_ms - passing_remaining_ms;
-    }
+    // If the current count alone blocks admission it must first roll into
+    // the previous window. A lowered limit can leave more than one unit to fade.
+    const bool next_window = current >= limit;
+    const auto room = next_window ? limit : limit - current;
+    const auto fading = next_window ? current : previous;
+    const auto until_end = next_window ? remaining_ms + window_ms : remaining_ms;
+    // Strict admission requires fading * remaining < room * window. Refusal
+    // guarantees a nonzero fading count and a quotient below one window.
+    const auto passing_remaining_ms = fading == room ? window_ms - 1 : divide_wide(wide_predecessor(multiply_wide(room, window_ms)), fading);
+    const auto retry_after_ms = until_end - passing_remaining_ms;
     // Windows are below 2^63 ms, so this sum and the retry sum above stay exact.
     const auto reset_after_ms = current == 0 ? remaining_ms : saturating_add(remaining_ms, window_ms);
     return {.allowed_ = false, .limit_ = rule.max_requests_, .retry_after_ms_ = retry_after_ms, .reset_after_ms_ = reset_after_ms};
@@ -241,24 +167,17 @@ rate_limit_decision rate_limiter::consume_decision(rate_limit_slot& slot, const 
     const auto limit = static_cast<std::uint64_t>(rule.max_requests_);
     const auto previous = static_cast<std::uint64_t>(slot.previous_count_);
     const auto current = static_cast<std::uint64_t>(slot.current_count_);
+    slot.stale_after_ms_ = saturating_add(window_ms, window_ms);
     const auto prev_weighted = multiply_wide(previous, remaining_ms);
     if (current < limit && prev_weighted < multiply_wide(limit - current, window_ms)) {
         ++slot.current_count_;
         std::size_t remaining_requests = 0;
         const bool report_counters = detail == decision_detail::full_counters;
         if (report_counters) {
-            const auto room_after_scaled = multiply_wide(limit - slot.current_count_, window_ms);
-            if (prev_weighted < room_after_scaled) {
-                // Admission needs a positive margin, not a whole request's
-                // worth: the last fractional unit admits one more request.
-                const auto room_before_last = wide_predecessor(room_after_scaled);
-                const std::uint64_t borrow = room_before_last.low_ < prev_weighted.low_ ? 1U : 0U;
-                const wide_unsigned diff{
-                    .high_ = room_before_last.high_ - prev_weighted.high_ - borrow,
-                    .low_ = room_before_last.low_ - prev_weighted.low_,
-                };
-                remaining_requests = static_cast<std::size_t>(divide_wide(diff, window_ms)) + 1U;
-            }
+            // Admission proves floor(previous weight) fits the post-admission
+            // room. A fractional unit of remaining budget admits one request.
+            const auto spent = previous == 0 ? 0 : divide_wide(prev_weighted, window_ms);
+            remaining_requests = rule.max_requests_ - slot.current_count_ - static_cast<std::size_t>(spent);
         }
         return rate_limit_decision{
             .allowed_ = true,
@@ -276,7 +195,6 @@ rate_limit_decision rate_limiter::consume_new_key_decision(rate_limit_slot& slot
     slot.key_hash_ = hash;
     slot.window_start_ = now;
     const auto window_ms = window_length_ms(rule);
-    slot.stale_after_ms_ = saturating_add(window_ms, window_ms);
     slot.current_count_ = 0;
     slot.previous_count_ = 0;
     slot.key_size_ = static_cast<std::uint8_t>(key.size());
@@ -311,22 +229,31 @@ namespace {
     }
     return decision;
 }
+
+void validate_rate_limit_capacity(std::size_t capacity) {
+    if (!std::has_single_bit(capacity)) {
+        throw std::invalid_argument("rate-limit capacity per worker must be a power of two");
+    }
+}
+
 }  // namespace
 
-void validate_rate_limit_config(const rate_limit_config& config) {
-    const auto& rule = config.rule_;
+rate_limit_rule validate_route_rate_limit_rule(const rate_limit_rule& rule) {
     if (rule.max_requests_ == 0) {
         throw std::invalid_argument("rate limit max requests must be greater than zero");
     }
     if (rule.window_.count() <= 0) {
         throw std::invalid_argument("rate limit window must be greater than zero");
     }
-    if (rule.overflow_policy_ != rate_limit_overflow_policy::deny && rule.overflow_policy_ != rate_limit_overflow_policy::allow) {
+    if (!valid_rate_limit_overflow_policy(rule.overflow_policy_)) {
         throw std::invalid_argument("rate limit overflow policy is invalid");
     }
-    if (!std::has_single_bit(config.capacity_per_worker_)) {
-        throw std::invalid_argument("rate-limit capacity per worker must be a power of two");
-    }
+    return rule;
+}
+
+void validate_rate_limit_config(const rate_limit_config& config) {
+    (void)validate_route_rate_limit_rule(config.rule_);
+    validate_rate_limit_capacity(config.capacity_per_worker_);
 }
 
 rate_limiter::rate_limiter(std::optional<rate_limit_rule> default_rule_per_worker, route_rate_limit_presence route_rules, std::size_t capacity_value) :
@@ -373,7 +300,10 @@ rate_limit_decision rate_limiter::decide_rule(rate_limit_scope scope, std::strin
     if (slots_.empty() || key.size() > rate_limit_max_key_bytes) {
         return overflow_rate_limit_decision(rule);
     }
-    const auto hash = key_hash(hash_key_, scope, key);
+    siphash_1_3 hasher(hash_key_);
+    hasher.append_word(scope.route_);
+    hasher.append_word(scope.rule_);
+    const auto hash = hasher.finish(key);
     const auto mask = slots_.size() - 1;
     const auto start = static_cast<std::size_t>(hash) & mask;
     rate_limit_slot* reclaimable = nullptr;
@@ -401,9 +331,7 @@ rate_limit_decision rate_limiter::decide_rule(rate_limit_scope scope, std::strin
     return overflow_rate_limit_decision(rule);
 }
 
-namespace {
-
-[[nodiscard]] std::optional<rate_limit_decision> decide_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) noexcept {
+std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) noexcept {
     auto* limiter = context_access::rate_limiter(context_value);
     if (limiter == nullptr) {
         return std::nullopt;
@@ -414,6 +342,8 @@ namespace {
     // proxy, remote() is the proxy and every caller would share one key.
     return limiter->allow_route(context_access::route_rate_limit_scope(context_value), declaration, rate_limit_key_for(context_value.connection().client().address(), key_buffer), rule, rate_limit_instant(context_access::rate_limit_arrival(context_value)));
 }
+
+namespace {
 
 void set_unsigned_header(http_response& response, std::string_view name, std::uint64_t value) {
     std::array<char, max_decimal_size> buffer;
@@ -426,32 +356,18 @@ rate_limit_rule make_rate_limit_rule(const rate_limit_options& options) {
     if (options.rps_ > 0 && options.max_requests_ > 0) {
         throw std::invalid_argument("rate_limit requires either rps_ or max_requests_, not both");
     }
-    rate_limit_rule rule{};
-    if (options.rps_ > 0) {
-        if (options.window_.value().count() <= 0 || options.window_ != timeout_duration(std::chrono::seconds(1))) {
-            throw std::invalid_argument("rate_limit with rps_ requires a 1s window");
-        }
-        rule.max_requests_ = options.rps_;
-        rule.window_ = std::chrono::seconds(1);
-    } else {
-        rule.max_requests_ = options.max_requests_;
-        rule.window_ = ceil_milliseconds(options.window_.value());
+    if (options.rps_ > 0 && options.window_ != timeout_duration(std::chrono::seconds(1))) {
+        throw std::invalid_argument("rate_limit with rps_ requires a 1s window");
     }
-    rule.overflow_policy_ = options.overflow_policy_;
-    return validate_route_rate_limit_rule(rule);
-}
-
-rate_limit_rule validate_route_rate_limit_rule(const rate_limit_rule& rule) {
-    validate_rate_limit_config({.rule_ = rule, .capacity_per_worker_ = default_rate_limit_capacity_per_worker});
-    return rule;
+    return validate_route_rate_limit_rule({
+        .max_requests_ = options.rps_ > 0 ? options.rps_ : options.max_requests_,
+        .window_ = ceil_milliseconds(options.window_.value()),
+        .overflow_policy_ = options.overflow_policy_,
+    });
 }
 
 http_error_view rate_limit_rejection_error() noexcept {
     return http_error_view{.status_ = ruvia::http_status::too_many_requests, .code_ = rate_limit_error_code.view(), .message_ = "rate limit exceeded"};
-}
-
-std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) noexcept {
-    return decide_route_rate_limit(context_value, declaration, rule);
 }
 
 task<void> respond_rate_limit_rejected(context& context_value, rate_limit_decision decision) {
@@ -509,44 +425,35 @@ void apply_rate_limit_headers(context_response_editor& response, const rate_limi
     write_rate_limit_headers(target, decision, forbid_storage);
 }
 
-struct sliding_window_rate_limiter::impl_type final {
-    impl_type(std::optional<rate_limit_rule> default_rule, std::size_t capacity_value) :
-        limiter_(default_rule, detail::route_rate_limit_presence::present, capacity_value) {}
-
-    detail::rate_limiter limiter_;
-};
-
 sliding_window_rate_limiter::sliding_window_rate_limiter(const rate_limit_config& config) {
     detail::validate_rate_limit_config(config);
-    impl_ = std::make_unique<impl_type>(config.rule_, config.capacity_per_worker_);
+    impl_ = std::make_unique<detail::rate_limiter>(config.rule_, detail::route_rate_limit_presence::absent, config.capacity_per_worker_);
 }
 
 sliding_window_rate_limiter::sliding_window_rate_limiter(std::size_t capacity_per_worker) {
-    if (!std::has_single_bit(capacity_per_worker)) {
-        throw std::invalid_argument("rate-limit capacity per worker must be a power of two");
-    }
-    impl_ = std::make_unique<impl_type>(std::nullopt, capacity_per_worker);
+    detail::validate_rate_limit_capacity(capacity_per_worker);
+    impl_ = std::make_unique<detail::rate_limiter>(std::nullopt, detail::route_rate_limit_presence::present, capacity_per_worker);
 }
 sliding_window_rate_limiter::sliding_window_rate_limiter(sliding_window_rate_limiter&&) noexcept = default;
 sliding_window_rate_limiter& sliding_window_rate_limiter::operator=(sliding_window_rate_limiter&&) noexcept = default;
 sliding_window_rate_limiter::~sliding_window_rate_limiter() = default;
 
 bool sliding_window_rate_limiter::has_default_rule() const noexcept {
-    return impl_ != nullptr && impl_->limiter_.has_default_rule();
+    return impl_ != nullptr && impl_->has_default_rule();
 }
 
 std::size_t sliding_window_rate_limiter::capacity() const noexcept {
-    return impl_ != nullptr ? impl_->limiter_.capacity() : 0;
+    return impl_ != nullptr ? impl_->capacity() : 0;
 }
 
 rate_limit_decision sliding_window_rate_limiter::decide(std::string_view key, std::chrono::steady_clock::time_point now) {
     if (impl_ == nullptr) {
         throw std::logic_error("sliding_window_rate_limiter has been moved from");
     }
-    if (!impl_->limiter_.has_default_rule()) {
+    if (!impl_->has_default_rule()) {
         throw std::logic_error("sliding_window_rate_limiter has no default rule configured");
     }
-    return impl_->limiter_.decide_default(key, now);
+    return impl_->decide_default(key, now);
 }
 
 rate_limit_decision sliding_window_rate_limiter::decide(const ip_address& address, std::chrono::steady_clock::time_point now) {
@@ -559,7 +466,7 @@ rate_limit_decision sliding_window_rate_limiter::decide(std::string_view key, co
         throw std::logic_error("sliding_window_rate_limiter has been moved from");
     }
     (void)detail::validate_route_rate_limit_rule(rule);
-    return impl_->limiter_.decide_rule({.route_ = scope, .rule_ = scope == 0 ? 2U : 1U}, key, rule, now);
+    return impl_->decide_rule({.route_ = scope, .rule_ = scope == 0 ? 2U : 1U}, key, rule, now);
 }
 
 rate_limit_decision sliding_window_rate_limiter::decide(const ip_address& address, const rate_limit_rule& rule, std::uintptr_t scope, std::chrono::steady_clock::time_point now) {
