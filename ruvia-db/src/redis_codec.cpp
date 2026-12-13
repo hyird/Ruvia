@@ -317,13 +317,10 @@ void redis_reply_builder::throw_if_rejected() {
     }
 }
 
-void redis_reply_builder::throw_if_direct_failure() {
+std::exception_ptr redis_reply_builder::take_direct_failure() noexcept {
     direct_sink_ = nullptr;
     direct_discarding_ = false;
-    if (direct_failure_ != nullptr) {
-        auto failure = std::exchange(direct_failure_, nullptr);
-        std::rethrow_exception(failure);
-    }
+    return std::exchange(direct_failure_, nullptr);
 }
 
 void redis_reply_builder::clear() noexcept {

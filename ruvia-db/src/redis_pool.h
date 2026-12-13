@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -161,7 +162,9 @@ public:
     // delivered bytes, so a subscription's idle clock restarts on partial
     // replies too.
     task<redis_value> read_reply(const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time = nullptr);
-    task<void> read_reply_direct(redis_direct_sink* sink, const operation_deadline& timeout, std::exception_ptr& sink_failure);
+    // After try_read_buffered_reply_direct returns false, only the builder
+    // retains the decoder. Cancellation may detach it during the socket read.
+    task<void> finish_direct_reply(const operation_deadline& timeout, std::exception_ptr& sink_failure);
 
     void close() noexcept;
     // Cancellation/shutdown: records the reason so a resolve completing after
@@ -172,8 +175,8 @@ public:
 
 private:
     void ensure_reader();
-    [[nodiscard]] bool step_buffered_reply(bool direct_mode, redis_direct_sink* sink, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
-    task<void> read_reply_until_complete(bool direct_mode, redis_direct_sink* sink, const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
+    [[nodiscard]] bool step_buffered_reply(redis_direct_sink* sink, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
+    task<void> finish_reply(const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
     // Runs a connection-setup command (AUTH, SELECT), requiring its OK reply.
     task<void> exchange_control_command(std::span<const std::string_view> args, operation_deadline deadline, redis_request_content content);
     // Runs HELLO <2|3>, accepting a RESP3 map or RESP2 array reply.
@@ -192,6 +195,7 @@ private:
 };
 
 using redis_request_wire = std::variant<std::string, borrowed_text>;
+using redis_reply_target = std::variant<std::reference_wrapper<redis_value>, redis_direct_sink>;
 
 class redis_pool final {
 public:
@@ -220,9 +224,9 @@ public:
     [[nodiscard]] task<result_type> execute_decoded(source_type source, decoder_type decoder, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr);
     task<redis_value> execute(redis_owned_command command, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr);
     task<redis_value> execute(std::vector<std::string> args, operation_options options = {}, std::optional<timeout_duration> reply_timeout = std::nullopt, request_io_metrics* io_metrics = nullptr);
-    // A borrowed command must stay alive and unchanged until this task
-    // completes. Only pool-owned buffers are passed to transport writes.
-    task<redis_value> execute_wire(redis_request_wire wire, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt);
+    // The caller owns the reply destination and any borrowed command bytes
+    // until completion. Transport writes borrow only pool-owned buffers.
+    task<void> execute_wire(redis_request_wire wire, redis_reply_target target, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt);
     task<void> execute_direct(redis_owned_command command, redis_direct_sink& sink, operation_options options, request_io_metrics* io_metrics);
     task<bool> execute_watched_transaction(redis_owned_command watch_command, function_ref<task<void>(redis_watched_transaction&)> callback, operation_options options, request_io_metrics* io_metrics);
     task<std::vector<redis_value>> execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode);
@@ -239,7 +243,6 @@ private:
     };
     enum class shared_event : std::uint8_t {
         none,
-        admitted,
         completed,
         failed,
         acquire_timed_out,
@@ -260,6 +263,7 @@ private:
     struct shared_slot_group;
     class exclusive_wait;
     class exclusive_acquire;
+    class exclusive_lease;
 
     // Borrows inline bytes from the caller's frame, or transfers heap storage.
     [[nodiscard]] static redis_request_wire wire_for_send(redis_owned_command& source) noexcept;
@@ -267,10 +271,8 @@ private:
 
     friend class redis_watched_session;
 
-    task<redis_value> execute_exclusive_wire(redis_request_wire wire, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
-    task<void> execute_exclusive_direct(redis_request_wire wire, redis_direct_sink& sink, operation_deadline operation_timeout_value, stop_token stop_token_value);
-    task<redis_value> execute_shared_wire(redis_request_wire wire, operation_deadline operation_timeout_value, stop_token stop_token_value);
-    task<void> execute_shared_direct(redis_request_wire wire, redis_direct_sink& sink, operation_deadline operation_timeout_value, stop_token stop_token_value);
+    task<void> execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
+    task<void> execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value);
 
     [[nodiscard]] std::uint64_t next_arrival() noexcept {
         return ++arrivals_;
@@ -331,7 +333,8 @@ template <typename result_type, typename source_type, typename decoder_type>
 task<result_type> redis_pool::execute_decoded(source_type source, decoder_type decoder, operation_options options, std::optional<timeout_duration> reply_timeout, request_io_metrics* io_metrics) {
     scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline deadline(options.timeout_);
-    redis_value reply = co_await execute_wire(wire_for_send(source), deadline, std::move(options.stop_token_), reply_timeout);
+    redis_value reply;
+    co_await execute_wire(wire_for_send(source), std::ref(reply), deadline, std::move(options.stop_token_), reply_timeout);
     if constexpr (std::is_void_v<result_type>) {
         decoder(std::move(reply));
     } else {

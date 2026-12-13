@@ -95,9 +95,8 @@ public:
     // the budget's redis_error or the exception a node construction threw.
     // Returns when the failure was the reader's own protocol error.
     void throw_if_rejected();
-    // Rethrows any exception thrown by a direct sink once the entire reply
-    // frame has been consumed off the reader buffer cleanly.
-    void throw_if_direct_failure();
+    // Deliver a decoder failure only after the whole reply has been drained.
+    [[nodiscard]] std::exception_ptr take_direct_failure() noexcept;
     void clear() noexcept;
     // Takes ownership of a complete reply returned by redisReaderGetReply.
     [[nodiscard]] static redis_value take(void* reply) noexcept;

@@ -66,7 +66,8 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline deadline(options.timeout_);
     {
-        auto reply = co_await pool.execute_wire(borrowed_text(call.evalsha_wire_), deadline, options.stop_token_);
+        redis_value reply;
+        co_await pool.execute_wire(borrowed_text(call.evalsha_wire_), reply, deadline, options.stop_token_);
         if (!reply.is_error() || (reply.error() != "NOSCRIPT" && !reply.error().starts_with("NOSCRIPT "))) {
             co_return reply;
         }
@@ -76,7 +77,9 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     // The server's script cache was flushed or never loaded this script:
     // EVAL runs the body and caches it under the same digest for later calls.
     auto eval_wire = encode_redis_eval_fallback(std::move(call), script);
-    co_return co_await pool.execute_wire(std::move(eval_wire), deadline, std::move(options.stop_token_));
+    redis_value reply;
+    co_await pool.execute_wire(std::move(eval_wire), reply, deadline, std::move(options.stop_token_));
+    co_return reply;
 }
 
 namespace {

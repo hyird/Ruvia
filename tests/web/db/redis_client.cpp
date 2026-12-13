@@ -186,6 +186,7 @@ TEST(Ruvia, redis_blocking_commands_ignore_the_ordinary_pool_timeout_and_honor_o
         co_await expect_timeout(bounded.xread(streams, {.block_ = huge_wait}));
         co_await expect_timeout(bounded.xread_group("workers", "consumer", streams, {.block_ = huge_wait}));
         co_await expect_timeout(bounded.command("BLPOP", "queue", "1"));
+        co_await expect_timeout(bounded.command<ruvia::redis_key_value>("BLPOP", "queue", "1"));
         co_await expect_timeout(bounded.command("XREAD", "MAXCOUNT", "1", "MAXSIZE", "100", "BLOCK", "0", "STREAMS", "events", "$"));
         co_await expect_timeout(bounded.command("XREADGROUP", "MAXSIZE", "100", "BLOCK", "0", "GROUP", "workers", "consumer", "STREAMS", "events", ">"));
 
@@ -4233,7 +4234,10 @@ TEST(Ruvia, redis_executor_xread_and_info_encode_decode_and_route_blocking_pool)
     EXPECT_EQ(blocking_cmds[1], (std::vector<std::string>{"XREAD", "BLOCK", "0", "STREAMS", "streamA", "streamB", "0-0", "1-0"}));
 }
 
-TEST(Ruvia, redis_pool_shared_pipeline_drains_cancelled_raw_head_and_middle_reply) {
+enum class cancelled_reply_kind { raw,
+    direct };
+
+static void check_cancelled_redis_wave(cancelled_reply_kind head) {
     using namespace std::chrono_literals;
 
     struct batch_wave_redis_peer final {
@@ -4323,7 +4327,7 @@ TEST(Ruvia, redis_pool_shared_pipeline_drains_cancelled_raw_head_and_middle_repl
             }
             std::error_code ec;
             if (!primed_) {
-                // Complete command 0 and leave the raw decoder for command 1
+                // Complete command 0 and leave the decoder for command 1
                 // waiting for the rest of its bulk reply before cancellation.
                 primed_ = true;
                 asio::write(socket_, asio::buffer(std::string_view("$2\r\nv0\r\n$2\r\n")), ec);
@@ -4364,13 +4368,13 @@ TEST(Ruvia, redis_pool_shared_pipeline_drains_cancelled_raw_head_and_middle_repl
             out = co_await executor.get(key);
         }
 
-        static ruvia::task<void> run_cancellable_get(ruvia::redis_executor executor, std::string key, bool raw, std::optional<std::string>& out, std::optional<std::error_code>& err_out) {
+        static ruvia::task<void> run_cancellable_get(ruvia::redis_executor executor, std::string key, cancelled_reply_kind kind, std::optional<std::string>& out, std::optional<std::error_code>& err_out) {
             try {
-                if (raw) {
+                if (kind == cancelled_reply_kind::raw) {
                     auto reply = co_await executor.command("GET", key);
                     out = std::move(reply).take_string();
                 } else {
-                    out = co_await executor.get(key);
+                    out = co_await executor.command<std::optional<std::string>>("GET", key);
                 }
             } catch (const ruvia::redis_error& err) {
                 err_out = err.code();
@@ -4415,7 +4419,8 @@ TEST(Ruvia, redis_pool_shared_pipeline_drains_cancelled_raw_head_and_middle_repl
             if (i == 0) {
                 first_scope.spawn(batch_wave_redis_peer::run_live_get(redis, std::move(key), values[i]));
             } else if (i <= 2) {
-                cancel_scope.spawn(batch_wave_redis_peer::run_cancellable_get(redis.with_options({.stop_token_ = cancel.token()}), std::move(key), i == 1, values[i], cancelled_codes[i - 1]));
+                const auto kind = i == 1 ? head : cancelled_reply_kind::direct;
+                cancel_scope.spawn(batch_wave_redis_peer::run_cancellable_get(redis.with_options({.stop_token_ = cancel.token()}), std::move(key), kind, values[i], cancelled_codes[i - 1]));
             } else {
                 live_scope.spawn(batch_wave_redis_peer::run_live_get(redis, std::move(key), values[i]));
             }
@@ -4437,6 +4442,11 @@ TEST(Ruvia, redis_pool_shared_pipeline_drains_cancelled_raw_head_and_middle_repl
     EXPECT_FALSE(values[2].has_value());
     EXPECT_EQ(values[3], std::optional<std::string>("v3"));
     EXPECT_EQ(after_value, std::optional<std::string>("after"));
+}
+
+TEST(Ruvia, redis_pool_shared_pipeline_drains_cancelled_head_and_middle_reply) {
+    check_cancelled_redis_wave(cancelled_reply_kind::raw);
+    check_cancelled_redis_wave(cancelled_reply_kind::direct);
 }
 
 TEST(Ruvia, redis_batch_exec_as_and_exec_each_decode_typed_replies_and_validate_before_consume) {

@@ -150,13 +150,13 @@ struct redis_pool::shared_member final {
         }
     };
 
-    shared_member(redis_pool& pool, redis_request_wire wire, const operation_deadline& operation_timeout_value, const stop_token& stop_token_value, redis_direct_sink* direct_sink = nullptr) :
+    shared_member(redis_pool& pool, redis_request_wire wire, redis_reply_target target, const operation_deadline& operation_timeout_value, const stop_token& stop_token_value) :
         pool_(pool),
         wire_(std::move(wire)),
         operation_timeout_(operation_timeout_value),
         stop_token_(stop_token_value),
-        direct_sink_(direct_sink),
-        cancellation_(pool.shared_cancellation_target_, cancellation_id_, pool.shared_cancellation_target_->next_operation_id()) {
+        target_(target),
+        cancellation_(pool.shared_cancellation_target_, cancellation_id_) {
         next_ = pool_.shared_members_;
         if (next_ != nullptr) {
             next_->previous_ = this;
@@ -200,8 +200,7 @@ struct redis_pool::shared_member final {
     operation_deadline operation_timeout_;
     operation_deadline admission_deadline_;
     const stop_token& stop_token_;
-    redis_value reply_{};
-    redis_direct_sink* direct_sink_{nullptr};
+    redis_reply_target target_;
     std::exception_ptr failure_{};
     std::coroutine_handle<> continuation_{};
     std::uint64_t arrival_{0};
@@ -217,6 +216,24 @@ struct redis_pool::shared_member final {
     worker_timer_registration timer_;
     std::uint64_t cancellation_id_{0};
     worker_cancellation_registration<shared_cancellation_target_type> cancellation_;
+};
+
+// Releasing a slot can hand it directly to a parked shared command. The
+// cancellation guard must retire before this lease returns the slot.
+class redis_pool::exclusive_lease final {
+public:
+    exclusive_lease(redis_pool& pool, std::size_t slot) noexcept :
+        pool_(pool),
+        slot_(slot) {}
+    exclusive_lease(const exclusive_lease&) = delete;
+    exclusive_lease& operator=(const exclusive_lease&) = delete;
+    ~exclusive_lease() {
+        pool_.release_slot(slot_);
+    }
+
+private:
+    redis_pool& pool_;
+    std::size_t slot_;
 };
 
 class redis_pool::exclusive_wait final {
@@ -434,19 +451,14 @@ redis_request_wire redis_pool::wire_for_send(std::vector<std::string>& source) {
     return out;
 }
 
-task<redis_value> redis_pool::execute_exclusive_wire(redis_request_wire wire, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value) {
+task<void> redis_pool::execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value) {
     const auto slot = allow_sharing_
         ? co_await exclusive_acquire(*this, operation_timeout_value, stop_token_value)
         : co_await slots_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value);
-    struct slot_release_guard final {
-        redis_pool& pool_;
-        std::size_t slot_;
-        ~slot_release_guard() {
-            pool_.release_slot(slot_);
-        }
-    } const lease{*this, slot};
+    const exclusive_lease lease(*this, slot);
     slot_pool_type::cancellation_guard cancellation(slots_, slot, stop_token_value);
     auto& connection = *connections_[slot];
+    std::exception_ptr sink_failure;
     try {
         slots_.throw_if_aborted(slot);
         if (!connection.reusable_idle()) {
@@ -468,58 +480,17 @@ task<redis_value> redis_pool::execute_exclusive_wire(redis_request_wire wire, op
             const auto written = co_await connection.start_transport_write(deadline_value);
             connection.finish_transport_write(written);
         }
-        redis_value reply;
-        if (auto buffered = connection.try_read_buffered_reply()) {
-            reply = std::move(*buffered);
+        if (auto* sink = std::get_if<redis_direct_sink>(&target)) {
+            if (!connection.try_read_buffered_reply_direct(sink, sink_failure)) {
+                co_await connection.finish_direct_reply(deadline_value, sink_failure);
+            }
         } else {
-            reply = co_await connection.read_reply(deadline_value);
-        }
-        slots_.throw_if_aborted(slot);
-        co_return reply;
-    } catch (...) {
-        cancellation.finish();
-        connection.close();
-        throw;
-    }
-}
-
-task<void> redis_pool::execute_exclusive_direct(redis_request_wire wire, redis_direct_sink& sink, operation_deadline operation_timeout_value, stop_token stop_token_value) {
-    const auto slot = allow_sharing_
-        ? co_await exclusive_acquire(*this, operation_timeout_value, stop_token_value)
-        : co_await slots_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value);
-    struct slot_release_guard final {
-        redis_pool& pool_;
-        std::size_t slot_;
-        ~slot_release_guard() {
-            pool_.release_slot(slot_);
-        }
-    } const lease{*this, slot};
-    slot_pool_type::cancellation_guard cancellation(slots_, slot, stop_token_value);
-    auto& connection = *connections_[slot];
-    std::exception_ptr sink_failure;
-    try {
-        slots_.throw_if_aborted(slot);
-        if (!connection.reusable_idle()) {
-            co_await connection.connect(&operation_timeout_value, command_timeout_);
-        }
-        slots_.throw_if_aborted(slot);
-
-        auto& write_buffer = connection.write_buffer();
-        if (auto* owned = std::get_if<std::string>(&wire); owned != nullptr && owned->capacity() > write_buffer.capacity()) {
-            write_buffer = std::move(*owned);
-        } else {
-            write_buffer.assign(command_wire_view(wire));
-        }
-        wire.emplace<borrowed_text>();
-
-        const auto deadline_value = operation_timeout_value.constrained_by(command_timeout_);
-        {
-            const redis_connection::request_buffer_guard release(write_buffer, redis_request_content::ordinary);
-            const auto written = co_await connection.start_transport_write(deadline_value);
-            connection.finish_transport_write(written);
-        }
-        if (!connection.try_read_buffered_reply_direct(&sink, sink_failure)) {
-            co_await connection.read_reply_direct(&sink, deadline_value, sink_failure);
+            auto& reply = std::get<std::reference_wrapper<redis_value>>(target).get();
+            if (auto buffered = connection.try_read_buffered_reply()) {
+                reply = std::move(*buffered);
+            } else {
+                reply = co_await connection.read_reply(deadline_value);
+            }
         }
         slots_.throw_if_aborted(slot);
     } catch (...) {
@@ -778,7 +749,6 @@ void redis_pool::abandon_shared_member(shared_member& member, client_abort_reaso
         if (member.record_index_ == group.head_ && connections_[member.slot_]->reply_in_progress()) {
             connections_[member.slot_]->detach_direct_sink();
         }
-        member.direct_sink_ = nullptr;
         if (group.live_members_ != 0 && --group.live_members_ == 0) {
             group.closing_ = true;
             connections_[member.slot_]->abort(abort_if_empty);
@@ -834,7 +804,6 @@ void redis_pool::fail_shared_group(std::size_t slot, const std::exception_ptr& f
         const auto idx = (group.head_ + offset) % pipeline_depth;
         if (auto* member = std::exchange(group.records_[idx], nullptr)) {
             member->timer_.cancel();
-            member->direct_sink_ = nullptr;
             member->phase_ = shared_phase::settled;
             member->failure_ = group.failure_;
             settle_shared_member(*member, shared_event::failed);
@@ -925,20 +894,19 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
             }
 
             auto* const pending_head = group.records_[group.head_];
-            redis_direct_sink* const sink = pending_head != nullptr ? pending_head->direct_sink_ : nullptr;
-            const bool use_direct = (pending_head == nullptr) || (sink != nullptr);
-
-            redis_value reply;
+            auto* const sink = pending_head != nullptr ? std::get_if<redis_direct_sink>(&pending_head->target_) : nullptr;
+            // Never borrow a member's result slot across a read. A cancelled
+            // head leaves an orphan frame for this reader to drain.
+            std::optional<redis_value> reply;
             std::exception_ptr sink_failure;
-            if (use_direct) {
+            if (pending_head == nullptr || sink != nullptr) {
                 if (!connection.try_read_buffered_reply_direct(sink, sink_failure)) {
-                    co_await connection.read_reply_direct(sink, operation_deadline(command_timeout_), sink_failure);
+                    co_await connection.finish_direct_reply(operation_deadline(command_timeout_), sink_failure);
                 }
             } else {
-                if (auto buffered = connection.try_read_buffered_reply()) {
-                    reply = std::move(*buffered);
-                } else {
-                    reply = co_await connection.read_reply(operation_deadline(command_timeout_));
+                reply = connection.try_read_buffered_reply();
+                if (!reply) {
+                    reply.emplace(co_await connection.read_reply(operation_deadline(command_timeout_)));
                 }
             }
             if (group.closing_ || slots_.closing()) {
@@ -952,13 +920,14 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
             if (member != nullptr) {
                 --group.live_members_;
                 member->timer_.cancel();
-                member->direct_sink_ = nullptr;
                 member->phase_ = shared_phase::settled;
                 if (sink_failure != nullptr) {
                     member->failure_ = std::move(sink_failure);
                     settle_shared_member(*member, shared_event::failed);
                 } else {
-                    member->reply_ = std::move(reply);
+                    if (reply) {
+                        std::get<std::reference_wrapper<redis_value>>(member->target_).get() = std::move(*reply);
+                    }
                     settle_shared_member(*member, shared_event::completed);
                 }
             }
@@ -991,7 +960,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
     release_slot(slot);
 }
 
-task<redis_value> redis_pool::execute_shared_wire(redis_request_wire wire, operation_deadline operation_timeout_value, stop_token stop_token_value) {
+task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value) {
     if (slots_.closing()) {
         throw redis_error(backend_error_code::closing, "redis pool is closing");
     }
@@ -1003,51 +972,9 @@ task<redis_value> redis_pool::execute_shared_wire(redis_request_wire wire, opera
         slot_policy::throw_acquire_failure(*this, wait_status::timed_out);
     }
 
-    shared_member member(*this, std::move(wire), operation_timeout_value, stop_token_value);
+    shared_member member(*this, std::move(wire), target, operation_timeout_value, stop_token_value);
     // Registration can deliver a racing stop inline, before the member has
     // either a queue position or a flight for the callback to retire.
-    if (member.stopped()) {
-        throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
-    }
-    member.arrival_ = next_arrival();
-    if (parked_head_ != nullptr || !admit_shared_member(member)) {
-        park_shared_member(member, admission_deadline);
-    }
-
-    const auto outcome = co_await shared_member::wait{member};
-    switch (outcome) {
-        case shared_event::completed:
-            co_return std::move(member.reply_);
-        case shared_event::failed:
-            std::rethrow_exception(member.failure_);
-        case shared_event::acquire_timed_out:
-            slot_policy::throw_acquire_failure(*this, wait_status::timed_out);
-        case shared_event::command_timed_out:
-            throw redis_error(backend_error_code::timeout, "redis command timed out");
-        case shared_event::cancelled:
-            throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
-        case shared_event::closing:
-            throw redis_error(backend_error_code::closing, "redis pool is closing");
-        case shared_event::none:
-        case shared_event::admitted:
-            break;
-    }
-    std::terminate();
-}
-
-task<void> redis_pool::execute_shared_direct(redis_request_wire wire, redis_direct_sink& sink, operation_deadline operation_timeout_value, stop_token stop_token_value) {
-    if (slots_.closing()) {
-        throw redis_error(backend_error_code::closing, "redis pool is closing");
-    }
-    if (stop_token_value.stop_requested()) {
-        throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
-    }
-    const auto admission_deadline = operation_timeout_value.constrained_by(config_.acquire_timeout_);
-    if (admission_deadline.expired()) {
-        slot_policy::throw_acquire_failure(*this, wait_status::timed_out);
-    }
-
-    shared_member member(*this, std::move(wire), operation_timeout_value, stop_token_value, &sink);
     if (member.stopped()) {
         throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
     }
@@ -1071,24 +998,14 @@ task<void> redis_pool::execute_shared_direct(redis_request_wire wire, redis_dire
         case shared_event::closing:
             throw redis_error(backend_error_code::closing, "redis pool is closing");
         case shared_event::none:
-        case shared_event::admitted:
-            break;
+            std::terminate();
     }
-    std::terminate();
 }
 
 task<void> redis_pool::execute_direct(redis_owned_command command, redis_direct_sink& sink, operation_options options, request_io_metrics* io_metrics) {
     scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline deadline(options.timeout_);
-    auto wire = wire_for_send(command);
-    if (command_wire_view(wire).empty()) {
-        throw std::invalid_argument("redis command must not be empty");
-    }
-    if (allow_sharing_) {
-        co_await execute_shared_direct(std::move(wire), sink, deadline, std::move(options.stop_token_));
-    } else {
-        co_await execute_exclusive_direct(std::move(wire), sink, deadline, std::move(options.stop_token_));
-    }
+    co_await execute_wire(wire_for_send(command), sink, deadline, std::move(options.stop_token_));
 }
 
 class redis_watched_session final {
@@ -1139,7 +1056,7 @@ public:
             redis_pool::prepare_write_buffer(connection_.write_buffer(), command);
             co_await connection_.write_request(deadline_);
             if (!connection_.try_read_buffered_reply_direct(&sink, sink_failure)) {
-                co_await connection_.read_reply_direct(&sink, deadline_, sink_failure);
+                co_await connection_.finish_direct_reply(deadline_, sink_failure);
             }
             slots_.throw_if_aborted(slot_);
         } catch (...) {
@@ -1392,14 +1309,14 @@ task<redis_value> redis_pool::execute(std::vector<std::string> args, operation_o
     return execute_decoded<redis_value>(std::move(args), std::identity{}, std::move(options), reply_timeout, io_metrics);
 }
 
-task<redis_value> redis_pool::execute_wire(redis_request_wire wire, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout) {
+task<void> redis_pool::execute_wire(redis_request_wire wire, redis_reply_target target, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout) {
     if (command_wire_view(wire).empty()) {
         throw std::invalid_argument("redis command must not be empty");
     }
     if (allow_sharing_ && !reply_timeout.has_value()) {
-        return execute_shared_wire(std::move(wire), deadline, std::move(stop));
+        return execute_shared_wire(std::move(wire), target, deadline, std::move(stop));
     }
-    return execute_exclusive_wire(std::move(wire), deadline, reply_timeout, std::move(stop));
+    return execute_exclusive_wire(std::move(wire), target, deadline, reply_timeout, std::move(stop));
 }
 
 task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode) {
@@ -1414,13 +1331,7 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_ow
     const auto slot = allow_sharing_
         ? co_await exclusive_acquire(*this, operation_timeout_value, options.stop_token_)
         : co_await slots_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
-    struct slot_release_guard final {
-        redis_pool& pool_;
-        std::size_t slot_;
-        ~slot_release_guard() {
-            pool_.release_slot(slot_);
-        }
-    } const lease{*this, slot};
+    const exclusive_lease lease(*this, slot);
     slot_pool_type::cancellation_guard cancellation(slots_, slot, options.stop_token_);
     auto& connection = *connections_[slot];
     try {
@@ -1591,13 +1502,13 @@ task<void> redis_connection::write_request(const operation_deadline& timeout) {
     finish_transport_write(written);
 }
 
-bool redis_connection::step_buffered_reply(bool direct_mode, redis_direct_sink* sink, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure) {
+bool redis_connection::step_buffered_reply(redis_direct_sink* sink, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure) {
     if (!connected_) {
         throw redis_error(backend_error_code::io_error, "redis connection is closed");
     }
     ensure_reader();
     if (!reply_in_progress_) {
-        if (direct_mode) {
+        if (sink_failure != nullptr) {
             reply_builder_->begin_direct(sink);
         } else {
             reply_builder_->begin();
@@ -1616,7 +1527,7 @@ bool redis_connection::step_buffered_reply(bool direct_mode, redis_direct_sink* 
         throw redis_error(backend_error_code::protocol_error, hiredis_reader_error(*reader_));
     }
     const bool finished = raw_reply != nullptr;
-    if (finished && !direct_mode && value_out != nullptr) {
+    if (finished && value_out != nullptr) {
         value_out->emplace(redis_reply_builder::take(raw_reply));
     }
     const auto unread_after = reader_->len - reader_->pos;
@@ -1645,16 +1556,8 @@ bool redis_connection::step_buffered_reply(bool direct_mode, redis_direct_sink* 
         }
         reply_bytes_ = 0;
         reply_in_progress_ = false;
-        if (direct_mode) {
-            try {
-                reply_builder_->throw_if_direct_failure();
-            } catch (...) {
-                if (sink_failure != nullptr) {
-                    *sink_failure = std::current_exception();
-                } else {
-                    throw;
-                }
-            }
+        if (sink_failure != nullptr) {
+            *sink_failure = reply_builder_->take_direct_failure();
         }
     }
     return finished;
@@ -1662,21 +1565,16 @@ bool redis_connection::step_buffered_reply(bool direct_mode, redis_direct_sink* 
 
 std::optional<redis_value> redis_connection::try_read_buffered_reply() {
     std::optional<redis_value> reply;
-    (void)step_buffered_reply(false, nullptr, &reply, nullptr);
+    (void)step_buffered_reply(nullptr, &reply, nullptr);
     return reply;
 }
 
 bool redis_connection::try_read_buffered_reply_direct(redis_direct_sink* sink, std::exception_ptr& sink_failure) {
-    sink_failure = nullptr;
-    return step_buffered_reply(true, sink, nullptr, &sink_failure);
+    return step_buffered_reply(sink, nullptr, &sink_failure);
 }
 
-task<void> redis_connection::read_reply_until_complete(bool direct_mode, redis_direct_sink* sink, const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure) {
-    for (;;) {
-        if (step_buffered_reply(direct_mode, sink, value_out, sink_failure)) {
-            co_return;
-        }
-
+task<void> redis_connection::finish_reply(const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure) {
+    do {
         auto read_capacity = read_buffer_.size();
         if (config_.max_reply_bytes_.has_value()) {
             const auto unread = reader_->len - reader_->pos;
@@ -1703,18 +1601,19 @@ task<void> redis_connection::read_reply_until_complete(bool direct_mode, redis_d
             }
             throw redis_error(backend_error_code::protocol_error, hiredis_reader_error(*reader_));
         }
-    }
+    } while (!step_buffered_reply(nullptr, value_out, sink_failure));
 }
 
 task<redis_value> redis_connection::read_reply(const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time) {
     std::optional<redis_value> reply;
-    co_await read_reply_until_complete(false, nullptr, timeout, input_time, &reply, nullptr);
+    if (reply_in_progress_ || !step_buffered_reply(nullptr, &reply, nullptr)) {
+        co_await finish_reply(timeout, input_time, &reply, nullptr);
+    }
     co_return std::move(*reply);
 }
 
-task<void> redis_connection::read_reply_direct(redis_direct_sink* sink, const operation_deadline& timeout, std::exception_ptr& sink_failure) {
-    sink_failure = nullptr;
-    co_await read_reply_until_complete(true, sink, timeout, nullptr, nullptr, &sink_failure);
+task<void> redis_connection::finish_direct_reply(const operation_deadline& timeout, std::exception_ptr& sink_failure) {
+    return finish_reply(timeout, nullptr, nullptr, &sink_failure);
 }
 
 task<void> redis_connection::connect(const operation_deadline* operation_timeout_value, std::optional<timeout_duration> command_timeout) {
