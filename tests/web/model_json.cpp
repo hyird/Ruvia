@@ -509,13 +509,47 @@ TEST(Ruvia, json_skip_uses_the_nothrow_implicit_budget_conversion) {
     EXPECT_EQ(remaining, 0U);
 }
 
-TEST(Ruvia, json_primitives_preserve_outputs_on_rejected_input) {
-    int integer = 7;
-    std::string_view number = "12.5";
-    EXPECT_FALSE(ruvia::parse_json_number_value(number, integer));
-    EXPECT_EQ(integer, 7);
-    EXPECT_EQ(number, "12.5");
+TEST(Ruvia, json_number_rejection_preserves_whitespace_and_output_for_retry) {
+    const auto reject = []<typename number_type>(std::string_view wire, number_type original) {
+        SCOPED_TRACE(wire);
+        auto input = wire;
+        auto value = original;
+        EXPECT_FALSE(ruvia::parse_json_number_value(input, value));
+        EXPECT_EQ(input, wire);
+        EXPECT_EQ(value, original);
+    };
+    for (const auto wire : {" \t", " -", " +1", " 01", " -01", " 0.5", " 1e0", " -2E+1", " -9223372036854775809,"}) {
+        reject(wire, std::int64_t{7});
+    }
+    reject(" -0", std::uint64_t{7});
+    reject(" 18446744073709551616]", std::uint64_t{7});
+    reject(" 1e-", 7.0);
+    reject(" 1e5000", 7.0);
 
+    std::string_view input = " \t12.5,0";
+    int integer = 7;
+    EXPECT_FALSE(ruvia::parse_json_number_value(input, integer));
+    EXPECT_EQ(integer, 7);
+    EXPECT_EQ(input, " \t12.5,0");
+    double real = 0;
+    ASSERT_TRUE(ruvia::parse_json_number_value(input, real));
+    EXPECT_EQ(real, 12.5);
+    EXPECT_EQ(input, ",0");
+}
+
+TEST(Ruvia, json_integer_consumes_only_the_number_through_the_full_unsigned_range) {
+    std::string_view input = " -0,18446744073709551615]";
+    std::int64_t zero = 1;
+    ASSERT_TRUE(ruvia::parse_json_number_value(input, zero));
+    EXPECT_EQ(zero, 0);
+    ASSERT_TRUE(ruvia::consume_json_char(input, ','));
+    std::uint64_t maximum = 0;
+    ASSERT_TRUE(ruvia::parse_json_number_value(input, maximum));
+    EXPECT_EQ(maximum, (std::numeric_limits<std::uint64_t>::max)());
+    EXPECT_EQ(input, "]");
+}
+
+TEST(Ruvia, json_primitives_preserve_outputs_on_rejected_input) {
     std::string scratch = R"("line\n" tail)";
     std::string_view input = scratch;
     EXPECT_THROW((void)ruvia::parse_json_string(input, &scratch), std::invalid_argument);

@@ -1,12 +1,10 @@
 #pragma once
 
-#include <algorithm>
 #include <charconv>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -351,98 +349,40 @@ struct json_number_token final {
 
 template <typename number_t_type>
 [[nodiscard]] bool parse_json_number_value(std::string_view& input, number_t_type& value) {
-    skip_json_whitespace(input);
-    if constexpr (!std::is_floating_point_v<number_t_type>) {
-        if (input.empty()) {
-            return false;
-        }
-        std::size_t pos = 0;
-        bool negative = false;
-        if (input[0] == '-') {
-            if constexpr (std::is_unsigned_v<number_t_type>) {
-                return false;
-            } else {
-                negative = true;
-                pos = 1;
-                if (pos >= input.size()) {
-                    return false;
-                }
-            }
-        }
-        const unsigned char first = static_cast<unsigned char>(input[pos]);
-        if (first == '0') {
-            ++pos;
-            if (pos < input.size()) {
-                const unsigned char next = static_cast<unsigned char>(input[pos]);
-                if ((next >= '0' && next <= '9') || next == '.' || next == 'e' || next == 'E') {
-                    return false;
-                }
-            }
-            value = 0;
-            input.remove_prefix(pos);
-            return true;
-        }
-        if (first < '1' || first > '9') {
-            return false;
-        }
-        std::uint64_t acc = static_cast<std::uint64_t>(first - '0');
-        ++pos;
-        const std::size_t fast_limit = (std::min)(input.size(), pos + 17);
-        while (pos < fast_limit) {
-            const unsigned char d = static_cast<unsigned char>(input[pos]);
-            if (d < '0' || d > '9') {
-                break;
-            }
-            acc = acc * 10U + static_cast<std::uint64_t>(d - '0');
-            ++pos;
-        }
-        const bool more_digits_or_float = pos < input.size() && ((static_cast<unsigned char>(input[pos]) >= '0' && static_cast<unsigned char>(input[pos]) <= '9') || input[pos] == '.' || input[pos] == 'e' || input[pos] == 'E');
-        if (!more_digits_or_float) {
-            if constexpr (std::is_signed_v<number_t_type>) {
-                constexpr auto max_mag = static_cast<std::uint64_t>((std::numeric_limits<number_t_type>::max)());
-                if (negative) {
-                    if (acc > max_mag + 1U) {
-                        return false;
-                    }
-                    value = acc == max_mag + 1U ? (std::numeric_limits<number_t_type>::min)() : static_cast<number_t_type>(-static_cast<std::int64_t>(acc));
-                } else {
-                    if (acc > max_mag) {
-                        return false;
-                    }
-                    value = static_cast<number_t_type>(acc);
-                }
-            } else {
-                if (acc > static_cast<std::uint64_t>((std::numeric_limits<number_t_type>::max)())) {
-                    return false;
-                }
-                value = static_cast<number_t_type>(acc);
-            }
-            input.remove_prefix(pos);
-            return true;
-        }
-    }
-
-    const auto token = scan_json_number_token(input);
-    if (token.length_ == 0) {
-        return false;
-    }
-
-    const auto number = input.substr(0, token.length_);
+    auto remaining = input;
+    skip_json_whitespace(remaining);
     if constexpr (std::is_floating_point_v<number_t_type>) {
-        const auto parsed_value = detail::convert_decimal_number<number_t_type>(number, token.nonzero_significand_);
-        if (!parsed_value) {
+        const auto token = scan_json_number_token(remaining);
+        if (token.length_ == 0) {
             return false;
         }
-        value = *parsed_value;
+        const auto parsed = detail::convert_decimal_number<number_t_type>(remaining.substr(0, token.length_), token.nonzero_significand_);
+        if (!parsed) {
+            return false;
+        }
+        value = *parsed;
+        remaining.remove_prefix(token.length_);
     } else {
+        if (remaining.empty()) {
+            return false;
+        }
+        // RFC 8259 §6: from_chars accepts leading zeroes and stops at a
+        // fraction or exponent. Neither is a complete JSON integer.
+        const std::size_t first_digit = remaining.front() == '-' ? 1 : 0;
+        if (remaining.size() > first_digit + 1 && remaining[first_digit] == '0' &&
+            remaining[first_digit + 1] >= '0' && remaining[first_digit + 1] <= '9') {
+            return false;
+        }
+        const auto* const last = remaining.data() + remaining.size();
         number_t_type parsed{};
-        const auto [ptr, ec] = std::from_chars(number.data(), number.data() + number.size(), parsed);
-        if (ec != std::errc{} || ptr != number.data() + number.size()) {
+        const auto [end, error] = std::from_chars(remaining.data(), last, parsed);
+        if (error != std::errc{} || (end != last && (*end == '.' || *end == 'e' || *end == 'E'))) {
             return false;
         }
         value = parsed;
+        remaining.remove_prefix(static_cast<std::size_t>(end - remaining.data()));
     }
-    input.remove_prefix(token.length_);
+    input = remaining;
     return true;
 }
 
