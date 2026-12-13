@@ -27,20 +27,9 @@
 
 namespace ruvia::detail {
 
-[[noreturn]] void throw_invalid_postgresql_array();
-
-void for_each_postgresql_array_element_raw(std::string_view source, function_ref<void(std::optional<std::string_view>)> visit, function_ref<void(std::size_t)> reserve);
-
-template <typename visitor_type, typename reserve_type = void (*)(std::size_t)>
-void for_each_postgresql_array_element(std::string_view source, visitor_type&& visit, reserve_type&& reserve = +[](std::size_t) noexcept {}) {
-    auto visit_fn = [&](std::optional<std::string_view> element) {
-        visit(element);
-    };
-    auto reserve_fn = [&](std::size_t count) {
-        reserve(count);
-    };
-    for_each_postgresql_array_element_raw(source, visit_fn, reserve_fn);
-}
+// Both callbacks run synchronously. Element views borrow the input or scratch
+// storage and are valid only for the duration of the visit.
+void for_each_postgresql_array_element(std::string_view source, function_ref<void(std::optional<std::string_view>)> visit, function_ref<void(std::size_t)> reserve);
 
 template <db_mapped_value t_type>
 [[nodiscard]] t_type decode_array_element(std::string_view text) {
@@ -55,83 +44,35 @@ template <db_mapped_value t_type>
 }
 
 template <db_mapped_value t_type>
-void decode_db_field(const db_field& field, t_type& out) {
-    using u_type = std::remove_cv_t<t_type>;
-    if constexpr (is_optional<u_type>::value) {
-        using v_type = typename is_optional<u_type>::value_type;
-        if (field.is_null()) {
-            out.reset();
-            return;
-        }
-        auto& inner = out.emplace(entity_value_slot<v_type>::make_value());
-        decode_db_field(field, inner);
-    } else if constexpr (is_std_vector<u_type>::value) {
-        using v_type = typename is_std_vector<u_type>::value_type;
-        if (field.is_null()) {
-            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
-        }
-        const auto decode_array_from_text = [&out](std::string_view text) {
-            out.clear();
-            for_each_postgresql_array_element(text, [&out](std::optional<std::string_view> element) {
-                if (!element) {
-                    if constexpr (is_optional<v_type>::value) {
-                        out.emplace_back(std::nullopt);
-                    } else {
-                        throw conversion_error(conversion_error::code_type::invalid_format, "NULL array element");
-                    }
-                } else {
-                    out.push_back(decode_array_element<v_type>(*element));
-                }
-            }, [&out](std::size_t count) {
-                out.reserve(count);
-            });
+[[nodiscard]] t_type decode_non_null_field(const db_field& field) {
+    if constexpr (is_optional<t_type>::value) {
+        using value_type = typename is_optional<t_type>::value_type;
+        return t_type(std::in_place, decode_non_null_field<value_type>(field));
+    } else if constexpr (is_std_vector<t_type>::value) {
+        using element_type = typename is_std_vector<t_type>::value_type;
+        t_type result;
+        const auto visit = [&result](std::optional<std::string_view> element) {
+            if (element) {
+                result.push_back(decode_array_element<element_type>(*element));
+            } else if constexpr (is_optional<element_type>::value) {
+                result.emplace_back(std::nullopt);
+            } else {
+                throw conversion_error(conversion_error::code_type::invalid_format, "NULL array element");
+            }
         };
-        if (const auto source_value = field.raw_text()) {
-            decode_array_from_text(*source_value);
-        } else if (auto owned_text = field.template as<std::string>()) {
-            decode_array_from_text(*owned_text);
-        } else {
-            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
-        }
-    } else if constexpr (std::is_same_v<u_type, std::string>) {
-        if (field.is_null()) {
-            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
-        }
+        const auto reserve = [&result](std::size_t count) {
+            constexpr std::size_t initial_bytes = 64U * 1024U;
+            result.reserve((std::min)(count, initial_bytes / sizeof(element_type)));
+        };
         if (const auto text = field.raw_text()) {
-            out.assign(*text);
-        } else if (auto value = field.template as<std::string>()) {
-            out = std::move(*value);
+            for_each_postgresql_array_element(*text, visit, reserve);
         } else {
-            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
+            const auto owned = field.as<std::string>();
+            for_each_postgresql_array_element(*owned, visit, reserve);
         }
-    } else if constexpr (std::is_same_v<u_type, string>) {
-        if (field.is_null()) {
-            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
-        }
-        if (const auto text = field.raw_text()) {
-            out.assign(*text);
-        } else if (auto value = field.template as<std::string>()) {
-            out.assign(std::move(*value));
-        } else {
-            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
-        }
-    } else if constexpr (std::is_same_v<u_type, bytes>) {
-        if (field.is_null()) {
-            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
-        }
-        if (const auto raw = field.raw_bytes()) {
-            out = bytes(*raw);
-        } else if (auto value = field.template as<bytes>()) {
-            out = std::move(*value);
-        } else {
-            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
-        }
+        return result;
     } else {
-        if (auto value = field.template as<u_type>()) {
-            out = *value;
-        } else {
-            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
-        }
+        return *field.as<t_type>();
     }
 }
 
@@ -145,28 +86,7 @@ void decode_entity_field(e_type& entity, const db_field& field) {
             throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable database entity column");
         }
     }
-    using value_type = typename c_type::value_type;
-    if constexpr (std::is_same_v<value_type, std::string> || std::is_same_v<value_type, string>) {
-        if (const auto text = field.raw_text()) {
-            entity.template set<c_type::name>(*text);
-        } else if (auto value = field.template as<std::string>()) {
-            entity.template set<c_type::name>(std::move(*value));
-        } else {
-            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable database entity column");
-        }
-    } else if constexpr (std::is_same_v<value_type, bytes>) {
-        if (const auto raw = field.raw_bytes()) {
-            entity.template set<c_type::name>(bytes(*raw));
-        } else if (auto value = field.template as<bytes>()) {
-            entity.template set<c_type::name>(std::move(*value));
-        } else {
-            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable database entity column");
-        }
-    } else {
-        auto value = entity_value_slot<value_type>::make_value();
-        decode_db_field(field, value);
-        entity.template set<c_type::name>(std::move(value));
-    }
+    entity.template set<c_type::name>(decode_non_null_field<typename c_type::value_type>(field));
 }
 
 template <typename e_type>
@@ -336,9 +256,14 @@ namespace ruvia {
 // requires an optional destination; malformed values keep conversion_error.
 template <db_mapped_value value_type>
 [[nodiscard]] value_type decode_db_field(const db_field& field) {
-    auto result = detail::entity_value_slot<value_type>::make_value();
-    detail::decode_db_field(field, result);
-    return result;
+    if (field.is_null()) {
+        if constexpr (detail::is_optional<value_type>::value) {
+            return std::nullopt;
+        } else {
+            throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
+        }
+    }
+    return detail::decode_non_null_field<value_type>(field);
 }
 
 // A projection describes a subset of columns. Every declared column is required

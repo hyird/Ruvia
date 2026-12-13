@@ -850,16 +850,11 @@ void db_result_access::append_decimal(db_rows_storage& storage, const decimal& v
     storage.cells_.push_back({idx, 0, db_cell_kind::decimal});
 }
 
+namespace {
+
 [[noreturn]] void throw_invalid_postgresql_array() {
     throw conversion_error(conversion_error::code_type::invalid_format, "malformed one-dimensional PostgreSQL array");
 }
-
-namespace {
-
-struct postgresql_array_text_storage final {
-    std::string_view contents_;
-    std::optional<std::size_t> elements_;
-};
 
 [[nodiscard]] constexpr bool is_postgresql_array_space(char ch) noexcept {
     return ch == ' ' || (ch >= '\t' && ch <= '\r');
@@ -891,7 +886,7 @@ void skip_postgresql_array_space(std::string_view& source) noexcept {
     return token.size() == 4 && (token[0] == 'N' || token[0] == 'n') && (token[1] == 'U' || token[1] == 'u') && (token[2] == 'L' || token[2] == 'l') && (token[3] == 'L' || token[3] == 'l');
 }
 
-[[nodiscard]] postgresql_array_text_storage parse_postgresql_array_text_impl(std::string_view source) {
+[[nodiscard]] std::optional<std::size_t> read_postgresql_array_bounds(std::string_view& source) {
     skip_postgresql_array_space(source);
     while (!source.empty() && is_postgresql_array_space(source.back())) {
         source.remove_suffix(1);
@@ -925,110 +920,93 @@ void skip_postgresql_array_space(std::string_view& source) noexcept {
     if (source.size() < 2 || source.front() != '{' || source.back() != '}') {
         throw_invalid_postgresql_array();
     }
-    return {source, elements};
+    source.remove_prefix(1);
+    source.remove_suffix(1);
+    skip_postgresql_array_space(source);
+    // Each element needs at least one byte, plus a comma between elements.
+    if (elements && *elements > (source.size() + 1) / 2) {
+        throw_invalid_postgresql_array();
+    }
+    return elements;
+}
+
+[[nodiscard]] std::optional<std::string_view> read_postgresql_array_element(std::string_view& source, std::string& scratch) {
+    const bool quoted = source.starts_with('"');
+    if (quoted) {
+        source.remove_prefix(1);
+    }
+    const char delimiter = quoted ? '"' : ',';
+    std::size_t chunk_start = 0;
+    std::size_t token_end = 0;
+    std::size_t i = 0;
+    for (; i < source.size() && source[i] != delimiter; ++i) {
+        const char ch = source[i];
+        if (ch == '\\') {
+            if (i + 1 == source.size()) {
+                throw_invalid_postgresql_array();
+            }
+            if (chunk_start == 0) {
+                scratch.clear();
+            }
+            scratch.append(source.substr(chunk_start, i - chunk_start));
+            chunk_start = ++i;
+        } else if (!quoted) {
+            if (ch == '"' || ch == '{' || ch == '}') {
+                throw_invalid_postgresql_array();
+            }
+            if (is_postgresql_array_space(ch)) {
+                continue;
+            }
+        }
+        token_end = i + 1;
+    }
+    if (quoted ? i == source.size() : token_end == 0) {
+        throw_invalid_postgresql_array();
+    }
+    const auto tail = source.substr(chunk_start, token_end - chunk_start);
+    source.remove_prefix(i);
+    if (quoted) {
+        source.remove_prefix(1);
+        skip_postgresql_array_space(source);
+        if (!source.empty() && source.front() != ',') {
+            throw_invalid_postgresql_array();
+        }
+    }
+    if (chunk_start != 0) {
+        scratch.append(tail);
+        return scratch;
+    }
+    if (!quoted && is_postgresql_array_null(tail)) {
+        return std::nullopt;
+    }
+    return tail;
 }
 
 }  // namespace
 
-void for_each_postgresql_array_element_raw(std::string_view source, function_ref<void(std::optional<std::string_view>)> visit, function_ref<void(std::size_t)> reserve) {
-    const auto array = parse_postgresql_array_text_impl(source);
-    const auto contents = array.contents_;
-    if (array.elements_) {
-        if (*array.elements_ > (contents.size() - 1) / 2) {
+void for_each_postgresql_array_element(std::string_view source, function_ref<void(std::optional<std::string_view>)> visit, function_ref<void(std::size_t)> reserve) {
+    const auto elements = read_postgresql_array_bounds(source);
+    if (source.empty()) {
+        return;
+    }
+    if (elements) {
+        reserve(*elements);
+    }
+    std::string scratch;
+    std::size_t count = 0;
+    for (;;) {
+        if (elements && count == *elements) {
             throw_invalid_postgresql_array();
         }
-        reserve(*array.elements_);
+        visit(read_postgresql_array_element(source, scratch));
+        ++count;
+        if (source.empty()) {
+            break;
+        }
+        source.remove_prefix(1);
+        skip_postgresql_array_space(source);
     }
-    std::string escaped_token;
-    std::size_t element_count = 0;
-    std::size_t token_start = 1;
-    std::size_t chunk_start = 1;
-    std::size_t token_end = 1;
-    bool quoted = false;
-    bool quoted_token = false;
-    bool quote_closed = false;
-    bool escaped = false;
-    bool has_escapes = false;
-    auto append = [&](std::size_t default_end) {
-        const std::size_t end = token_end;
-        if (quoted || escaped || (end == token_start && !quoted_token) || (array.elements_ && element_count >= *array.elements_)) {
-            throw_invalid_postgresql_array();
-        }
-        std::string_view token;
-        if (has_escapes) {
-            if (end > chunk_start) {
-                escaped_token.append(contents.data() + chunk_start, end - chunk_start);
-            }
-            token = escaped_token;
-        } else {
-            token = contents.substr(token_start, end - token_start);
-        }
-        ++element_count;
-        if (!quoted_token && is_postgresql_array_null(token)) {
-            visit(std::optional<std::string_view>{});
-        } else {
-            visit(std::optional<std::string_view>{token});
-        }
-        token_start = default_end + 1;
-        chunk_start = token_start;
-        token_end = token_start;
-        quoted = false;
-        quoted_token = false;
-        quote_closed = false;
-        has_escapes = false;
-    };
-    for (std::size_t i = 1; i + 1 < contents.size(); ++i) {
-        const char ch = contents[i];
-        if (escaped) {
-            chunk_start = i;
-            token_end = i + 1;
-            escaped = false;
-        } else if (ch == '\\') {
-            if (quote_closed) {
-                throw_invalid_postgresql_array();
-            }
-            if (!has_escapes) {
-                has_escapes = true;
-                escaped_token.clear();
-            }
-            if (i > chunk_start) {
-                escaped_token.append(contents.data() + chunk_start, i - chunk_start);
-            }
-            escaped = true;
-            quoted_token = true;
-        } else if (ch == '"') {
-            if (quoted) {
-                quoted = false;
-                quote_closed = true;
-                token_end = i;
-            } else {
-                if (i != token_start || quoted_token || quote_closed) {
-                    throw_invalid_postgresql_array();
-                }
-                quoted = true;
-                quoted_token = true;
-                token_start = i + 1;
-                chunk_start = i + 1;
-            }
-        } else if (ch == ',' && !quoted) {
-            append(i);
-        } else if (!quoted && is_postgresql_array_space(ch)) {
-            if (!quoted_token && i == token_start) {
-                token_start = i + 1;
-                chunk_start = token_start;
-                token_end = token_start;
-            }
-        } else {
-            if (quote_closed || (!quoted && (ch == '{' || ch == '}'))) {
-                throw_invalid_postgresql_array();
-            }
-            token_end = i + 1;
-        }
-    }
-    if (token_start != contents.size() - 1 || element_count != 0) {
-        append(contents.size() - 1);
-    }
-    if (array.elements_ && element_count != *array.elements_) {
+    if (elements && count != *elements) {
         throw_invalid_postgresql_array();
     }
 }

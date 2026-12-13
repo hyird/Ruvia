@@ -1208,9 +1208,7 @@ template <typename source_type, typename relation_type>
                 for_each_descriptor<source_cols>([&]<typename join_col, std::size_t idx> {
                     constexpr auto ref_idx = source_type::template column_index<join_col::referenced>();
                     using source_key_type = typename std::tuple_element_t<ref_idx, typename source_type::columns_type>::value_type;
-                    auto owner_part = entity_value_slot<source_key_type>::make_value();
-                    decode_db_field(row[idx], owner_part);
-                    append_select_in_key_part(key_scratch, owner_part);
+                    append_select_in_key_part(key_scratch, decode_db_field<source_key_type>(row[idx]));
                 });
                 const auto owner_it = key_to_owners.find(key_scratch);
                 if (owner_it == key_to_owners.end()) {
@@ -1365,13 +1363,7 @@ struct db_map_scalar final {
         if (rows[0].size() == 0) {
             throw conversion_error(conversion_error::code_type::missing_column, "database scalar result has no column");
         }
-        const auto field = rows[0][std::size_t{0}];
-        if (field.is_null()) {
-            return std::nullopt;
-        }
-        auto out = entity_value_slot<scalar_type>::make_value();
-        detail::decode_db_field(field, out);
-        return out;
+        return decode_db_field<std::optional<scalar_type>>(rows[0][std::size_t{0}]);
     }
 };
 template <db_mapped_value scalar_type>
@@ -1387,9 +1379,7 @@ struct db_map_scalars final {
             if (field.is_null()) {
                 throw conversion_error(conversion_error::code_type::unexpected_null, "database scalar column is NULL");
             }
-            auto out = entity_value_slot<scalar_type>::make_value();
-            detail::decode_db_field(field, out);
-            result.push_back(std::move(out));
+            result.push_back(decode_non_null_field<scalar_type>(field));
         }
         return result;
     }

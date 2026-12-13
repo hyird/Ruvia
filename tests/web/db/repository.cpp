@@ -2264,6 +2264,10 @@ TEST(Ruvia, db_repository_decodes_postgresql_array_bounds_in_element_order) {
         "[0:0]x={7}",
         "[0:1][0:1]={{7,8},{9,10}}",
         "{{7,8},{9,10}}",
+        R"({  "})",
+        R"({"7"8})",
+        R"({7\})",
+        "{7, }",
         "[1:3]={7}",
         "[0:2147483646]={7}",
     };
@@ -2295,7 +2299,8 @@ TEST(Ruvia, db_repository_decodes_postgresql_array_bounds_in_element_order) {
             }
             EXPECT_TRUE(decoded);
         }
-        for ([[maybe_unused]] const auto value : invalid) {
+        for (const auto value : invalid) {
+            SCOPED_TRACE(value);
             bool rejected = false;
             try {
                 (void)co_await repository.find();
