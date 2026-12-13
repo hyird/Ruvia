@@ -12,7 +12,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "http_date_parts.h"
 #include "http_field_text.h"
@@ -688,16 +687,10 @@ private:
     bool escaped_{false};
 };
 
-enum class field_304_action : std::uint8_t {
-    replace_all,
-    set,
-    append,
-};
-
 struct planned_304_line final {
     std::string_view name_;
     std::string_view value_;
-    field_304_action action_{field_304_action::replace_all};
+    http_response_header_mode mode_{http_response_header_mode::replace};
 };
 
 // These headers replace earlier 304 lines rather than appending to them.
@@ -1026,37 +1019,6 @@ struct cache_validator_fields final {
         static_cast<std::uint64_t>(date->seconds_) - static_cast<std::uint64_t>(modified.seconds_) >= minimum_encoded_interval;
 }
 
-// Every name the replacement lines carry is retired from the stored block, then
-// the lines are written back in order.
-void replace_stored_304_fields(editable_http_headers stored_headers, std::span<const planned_304_line> replacements) {
-    // Age measures time since the most recent origin validation, so the
-    // previously stored value cannot survive an Age-less 304.
-    stored_headers.remove("Age");
-    for (const auto& line : replacements) {
-        if (line.action_ == field_304_action::replace_all) {
-            stored_headers.remove(line.name_);
-        }
-    }
-    for (const auto& line : replacements) {
-        if (line.action_ == field_304_action::append) {
-            stored_headers.append(line.name_, line.value_);
-        } else {
-            stored_headers.set(line.name_, line.value_);
-        }
-    }
-}
-
-[[nodiscard]] bool header_range_overlaps(const http_header_range_view& cached, std::span<const planned_304_line> lines) noexcept {
-    for (const auto& line : lines) {
-        for (const auto existing : cached) {
-            if (detail::http_text_overlaps(line.name_, existing.name()) || detail::http_text_overlaps(line.name_, existing.value()) || detail::http_text_overlaps(line.value_, existing.name()) || detail::http_text_overlaps(line.value_, existing.value())) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 }  // namespace
 
 http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers, std::optional<std::time_t> rfc850_reference) noexcept {
@@ -1131,12 +1093,10 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
     if (nominated.status() != http_connection_fields_status::valid) {
         return false;
     }
-    std::array<planned_304_line, 16> inline_lines{};
-    std::size_t inline_count = 0;
-    std::vector<planned_304_line> overflow_lines;
+    detail::http_header_descriptor_storage<planned_304_line, 16> lines;
     bool age_seen = false;
     const auto append_line = [&](std::string_view name, std::string_view value) {
-        planned_304_line line{name, value, field_304_action::replace_all};
+        planned_304_line line{name, value};
         if (http_ascii_equals_ignore_case(name, "Age")) {
             // RFC 9111 §5.1: an invalid first Age is not repaired by a later one.
             if (std::exchange(age_seen, true)) {
@@ -1147,10 +1107,8 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
                 return;
             }
             line.value_ = age->digits_;
-            line.action_ = field_304_action::set;  // The commit already clears Age.
         } else {
-            const auto current = overflow_lines.empty() ? std::span<const planned_304_line>(inline_lines.data(), inline_count) : std::span<const planned_304_line>(overflow_lines);
-            const bool repeated = std::ranges::any_of(current, [name](const planned_304_line& earlier) noexcept {
+            const bool repeated = std::ranges::any_of(lines.view(), [name](const planned_304_line& earlier) noexcept {
                 return http_ascii_equals_ignore_case(earlier.name_, name);
             });
             if (repeated) {
@@ -1158,43 +1116,39 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
                 if (http_ascii_equals_ignore_case(name, "Expires")) {
                     return;
                 }
-                line.action_ = replaces_on_repeated_304_field(name) ? field_304_action::set : field_304_action::append;
+                if (!replaces_on_repeated_304_field(name)) {
+                    line.mode_ = http_response_header_mode::append;
+                }
             }
         }
-        if (!overflow_lines.empty()) {
-            overflow_lines.push_back(line);
-        } else if (inline_count < inline_lines.size()) {
-            inline_lines[inline_count++] = line;
-        } else {
-            overflow_lines.reserve(not_modified_headers.size());
-            overflow_lines.assign(inline_lines.begin(), inline_lines.end());
-            overflow_lines.push_back(line);
-        }
+        lines.append(line);
     };
     for (const auto field : not_modified_headers) {
         if (is_valid_http_header_name(field.name()) && is_valid_http_header_value(field.value()) && !is_http_hop_by_hop_or_nominated_field(field.name(), nominated) && !is_http_304_cache_merge_excluded_header(field.name())) {
             append_line(field.name(), field.value());
         }
     }
-    const auto planned = overflow_lines.empty() ? std::span<planned_304_line>(inline_lines.data(), inline_count) : std::span<planned_304_line>(overflow_lines);
+    const auto planned = lines.view();
+    // Age belongs to the previous validation even when the 304 omits it.
     if (planned.empty()) {
-        replace_stored_304_fields(cached_headers, planned);
+        cached_headers.remove("Age");
         return true;
     }
-    std::vector<http_header> owned_lines;
-    if (header_range_overlaps(cached_headers.headers(), planned)) {
-        // Retarget the plan before editing the aliased block. Reserve once so
-        // the owned text remains stable until all replacements are applied.
-        owned_lines.reserve(planned.size());
-        for (auto& line : planned) {
-            const auto& owned = owned_lines.emplace_back(line.name_, line.value_);
-            line.name_ = owned.name();
-            line.value_ = owned.value();
-        }
-    }
-    // Several lines are rewritten: an http_response takes all of them or none.
+    // Only the candidate changes during the edit. Even a self-merge can
+    // borrow the original block until the transaction publishes its result.
     cached_headers.transact([planned](editable_http_headers candidate) {
-        replace_stored_304_fields(candidate, planned);
+        candidate.remove_if([planned](std::string_view name) noexcept {
+            return http_ascii_equals_ignore_case(name, "Age") || std::ranges::any_of(planned, [name](const planned_304_line& line) noexcept {
+                return http_ascii_equals_ignore_case(name, line.name_);
+            });
+        });
+        for (const auto& line : planned) {
+            if (line.mode_ == http_response_header_mode::append) {
+                candidate.append(line.name_, line.value_);
+            } else {
+                candidate.set(line.name_, line.value_);
+            }
+        }
     }, planned.size());
     return true;
 }

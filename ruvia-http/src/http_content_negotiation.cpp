@@ -6,12 +6,10 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include "http_field_kind.h"
 #include "http_field_text.h"
@@ -610,29 +608,16 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
         std::string_view token_;
         int explicit_quality_{-1};
     };
-    std::array<extension_quality, 8> local{};
-    std::size_t local_size = 0;
-    std::vector<extension_quality> overflow;
-    const auto extensions = [&]() noexcept -> std::span<extension_quality> {
-        return overflow.empty() ? std::span(local.data(), local_size) : std::span(overflow);
-    };
+    detail::http_header_descriptor_storage<extension_quality, 8> extensions;
     bool accepted = true;
     const auto remember_extension = [&](std::string_view token) {
         token = canonical_extension_coding(token);
-        for (const auto& extension : extensions()) {
+        for (const auto& extension : extensions.view()) {
             if (http_ascii_equals_ignore_case(extension.token_, token)) {
                 return;
             }
         }
-        if (overflow.empty() && local_size < local.size()) {
-            local[local_size++] = {token};
-        } else {
-            if (overflow.empty()) {
-                overflow.reserve(local.size() * 2);
-                overflow.insert(overflow.end(), local.begin(), local.end());
-            }
-            overflow.push_back({token});
-        }
+        extensions.append({token});
     };
     for (const auto& header : response.headers()) {
         if (detail::http_response_header_access::known_bit(header) != detail::response_header_content_encoding) {
@@ -654,7 +639,7 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
     if (!accepted) {
         return http_response_content_coding_status::not_acceptable;
     }
-    if (const auto values = extensions(); !values.empty()) {
+    if (const auto values = extensions.mutable_view(); !values.empty()) {
         // All extensions share the same wildcard. Only explicit preferences
         // need one value per coding.
         int wildcard_quality = -1;

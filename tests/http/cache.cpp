@@ -623,6 +623,28 @@ TEST(RuviaHttpPublicApi, merge_http_304_response_headers_reads_fields_that_view_
     EXPECT_EQ(cached[4].value(), "external-value");
 }
 
+TEST(RuviaHttpPublicApi, cache_freshening_can_read_the_entire_stored_block_while_replacing_it) {
+    ruvia::http_response_headers cached;
+    cached.header("ETag", R"("v1")");
+    cached.header("Content-Type", "text/plain");
+    cached.header("Age", "42, 75");
+    for (unsigned i = 0; i < 20; ++i) {
+        cached.header("X-Update", std::to_string(i), ruvia::http_response_header_mode::append);
+    }
+
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, cached));
+    EXPECT_EQ(cached.header("Content-Type"), "text/plain");
+    EXPECT_EQ(cached.header("Age"), "42");
+    EXPECT_EQ(cached.header("ETag"), R"("v1")");
+    unsigned next = 0;
+    for (const auto& field : cached) {
+        if (ruvia::http_ascii_equals_ignore_case(field.name(), "X-Update")) {
+            EXPECT_EQ(field.value(), std::to_string(next++));
+        }
+    }
+    EXPECT_EQ(next, 20U);
+}
+
 TEST(RuviaHttpPublicApi, multi_write_header_edit_leaves_an_http_response_unchanged_when_a_write_fails) {
     ruvia::http_response response;
     response.header("ETag", "\"v1\"");

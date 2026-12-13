@@ -1729,11 +1729,14 @@ TEST(Ruvia, http_client_builders_set_header_replaces_first_and_clears_case_insen
         std::exception_ptr failure;
         try {
             const auto origin = client.ref();
+            const std::array batch{
+                ruvia::http_header_view{"X-Middle", "keep-middle"},
+                ruvia::http_header_view{"X-DUP", "second"},
+            };
             auto request = origin.get("/req");
             request.append_header("X-Before", "keep-before")
                 .append_header("x-dup", "first")
-                .append_header("X-Middle", "keep-middle")
-                .append_header("X-DUP", "second")
+                .append_headers(batch)
                 .append_header("x-DuP", "third")
                 .set_header("X-Dup", "final")
                 .append_header("X-After", "keep-after");
@@ -1744,8 +1747,7 @@ TEST(Ruvia, http_client_builders_set_header_replaces_first_and_clears_case_insen
             auto tunnel_request = origin.connect("target.test:443");
             tunnel_request.append_header("X-Before", "keep-before")
                 .append_header("x-dup", "first")
-                .append_header("X-Middle", "keep-middle")
-                .append_header("X-DUP", "second")
+                .append_headers(batch)
                 .append_header("x-DuP", "third")
                 .set_header("X-Dup", "final")
                 .append_header("X-After", "keep-after");
@@ -1758,8 +1760,7 @@ TEST(Ruvia, http_client_builders_set_header_replaces_first_and_clears_case_insen
             auto ws_request = origin.websocket("/ws");
             ws_request.append_header("X-Before", "keep-before")
                 .append_header("x-dup", "first")
-                .append_header("X-Middle", "keep-middle")
-                .append_header("X-DUP", "second")
+                .append_headers(batch)
                 .append_header("x-DuP", "third")
                 .set_header("X-Dup", "final")
                 .append_header("X-After", "keep-after");

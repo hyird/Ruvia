@@ -31,6 +31,9 @@ class http_client_upload_state;
 class http_client_output_queue;
 struct http_client_config_storage;
 
+// A builder either owns the entire batch in input order or keeps its old fields.
+void append_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields);
+
 // Syntax of http_client_request_options' route overrides, independently of
 // any alias; throws std::invalid_argument.
 void validate_http_client_route_options(const http_client_request_options& options);
@@ -86,9 +89,6 @@ struct http_client_websocket_handshake final {
 
 class http_client_request_storage final {
 public:
-    // Complete owning boundary: reserve field metadata once and normalize/copy
-    // every field before asynchronous work can outlive caller storage.
-    http_client_request_storage(std::string_view method, std::string_view target, std::span<const http_header_view> fields);
     http_client_request_storage(std::string method, std::string target, std::vector<http_header> headers) noexcept;
 
     http_client_request_storage(const http_client_request_storage&) = delete;
@@ -195,8 +195,6 @@ public:
     std::shared_ptr<http_client_pool> pool_owner_;
 
 private:
-    http_client_request_storage(std::string_view method, std::string_view target);
-
     std::string method_;
     std::string target_;
     std::vector<http_header> headers_;

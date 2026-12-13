@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -270,20 +269,7 @@ void http_client_websocket_request::require_worker() const {
 }
 http_client_websocket_request& http_client_websocket_request::set_header(std::string_view name, std::string_view value) & {
     require_worker();
-    http_header replacement(name, value);
-    const auto found = std::ranges::find_if(headers_, [name](const http_header& field) {
-        return http_ascii_equals_ignore_case(field.name(), name);
-    });
-    if (found == headers_.end()) {
-        headers_.push_back(std::move(replacement));
-        return *this;
-    }
-    *found = std::move(replacement);
-    headers_.erase(
-        std::remove_if(found + 1, headers_.end(), [name](const http_header& field) {
-        return http_ascii_equals_ignore_case(field.name(), name);
-    }),
-        headers_.end());
+    editable_http_headers(headers_).set(name, value);
     return *this;
 }
 http_client_websocket_request& http_client_websocket_request::append_header(std::string_view name, std::string_view value) & {
@@ -293,19 +279,7 @@ http_client_websocket_request& http_client_websocket_request::append_header(std:
 }
 http_client_websocket_request& http_client_websocket_request::append_headers(argument_list<http_header_view> fields) & {
     require_worker();
-    const auto field_span = fields.span();
-    const auto old_size = headers_.size();
-    headers_.reserve(old_size + field_span.size());
-    try {
-        for (const auto& field : field_span) {
-            headers_.emplace_back(field.name(), field.value());
-        }
-    } catch (...) {
-        while (headers_.size() > old_size) {
-            headers_.pop_back();
-        }
-        throw;
-    }
+    detail::append_request_headers(headers_, fields.span());
     return *this;
 }
 http_client_websocket_request& http_client_websocket_request::subprotocol(std::string_view value) & {

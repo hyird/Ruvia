@@ -552,6 +552,41 @@ TEST(RuviaHttpPublicApi, cookie_jar_preserves_configured_values_that_share_the_n
     EXPECT_EQ(jar.format_cookie_header("/shop/checkout", false, now), "dark-theme=dark; locale=locale");
 }
 
+TEST(RuviaHttpPublicApi, cookie_jar_replaces_a_configured_value_borrowed_from_the_evicted_cookie) {
+    const auto now = std::chrono::system_clock::time_point{};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "example.test", {.max_cookie_bytes_ = 11});
+    ASSERT_TRUE(jar.apply_set_cookie("/", "r=borrow", now));
+    jar.set_cookie("c", "x");
+    std::string_view borrowed;
+    jar.visit_matching_cookies("/", true, now, [&borrowed](std::string_view name, std::string_view value) {
+        if (name == "r") {
+            borrowed = value;
+        }
+    });
+    ASSERT_EQ(borrowed, "borrow");
+    jar.set_cookie("c", borrowed);
+    EXPECT_EQ(jar.format_cookie_header("/", true, now), "c=borrow");
+    EXPECT_EQ(jar.storage_bytes(), 8U);
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_evicts_by_receipt_across_paths_without_reordering_survivors) {
+    using namespace std::chrono;
+    const auto start = system_clock::time_point{};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "example.test", {.max_cookie_bytes_ = 24});
+    ASSERT_TRUE(jar.apply_set_cookie("/", "a=1; Path=/p; Max-Age=5", start + seconds{2}));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "b=2", start));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "c=3; Path=/p/", start + seconds{1}));
+    jar.set_cookie("z", "x");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "d=4", start + seconds{3}));
+
+    // Eight bytes must be retired: the oldest root cookie and the next
+    // receipt on /p/, not the first two entries in path order.
+    jar.set_cookie("z", "123456789012345");
+    EXPECT_EQ(jar.storage_bytes(), 24U);
+    EXPECT_EQ(jar.format_cookie_header("/p/file", true, start + seconds{3}), "a=1; z=123456789012345; d=4");
+    EXPECT_EQ(jar.format_cookie_header("/p/file", true, start + seconds{7}), "z=123456789012345; d=4");
+}
+
 TEST(RuviaHttpPublicApi, cookie_pair_visitor_skips_empty_runs_and_stops_at_the_first_rejected_pair) {
     constexpr std::string_view field = ";;;ignored;;\t sid = v=1\t;;; = ;;;sid=last";
     std::size_t visited = 0;

@@ -191,9 +191,9 @@ private:
 
 // Borrowed field descriptors stay inline until their reserved or appended count
 // needs heap overflow. Views are rebound after moves, never cached.
-template <typename field_type>
+template <typename field_type, std::size_t inline_capacity = 32>
 class http_header_descriptor_storage final {
-    static_assert(std::is_trivially_copyable_v<field_type>);
+    static_assert(inline_capacity > 0 && std::is_trivially_copyable_v<field_type>);
 
 public:
     http_header_descriptor_storage() noexcept = default;
@@ -250,8 +250,6 @@ public:
     std::span<const field_type> view() const&& = delete;
 
 private:
-    static constexpr std::size_t inline_capacity = 32;
-
     void grow() {
         constexpr auto maximum = (std::numeric_limits<std::size_t>::max)() / sizeof(field_type);
         if (capacity_ >= maximum) {

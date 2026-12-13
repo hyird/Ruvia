@@ -184,6 +184,25 @@ TEST(RuviaHttpPublicApi, cors_vary_wildcard_stays_standalone_when_combining_line
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_rejects_invalid_names_after_a_wildcard_before_rewriting) {
+    ruvia::http_response response;
+    response.header("Vary", "Origin");
+    EXPECT_THROW(ruvia::merge_http_vary_tokens(response, {"Accept", " * ", "bad name"}), std::invalid_argument);
+    EXPECT_EQ(response.header("Vary"), "Origin");
+}
+
+TEST(RuviaHttpPublicApi, vary_keeps_first_spelling_and_order_across_split_lines_and_many_names) {
+    std::vector<ruvia::http_header> fields{
+        {"Vary", " X-One, X-Two "},
+        {"vary", "x-four"},
+        {"X-Source", "X-Nine"},
+    };
+    ruvia::merge_http_vary_tokens(fields, {"x-one", "X-Three", "X-Four", "x-five", "x-two", "X-Six", "X-Seven", "X-Eight", fields.back().value(), " x-THREE ", "X-Ten"});
+    const auto vary = ruvia::find_unique_http_header(fields, "Vary");
+    ASSERT_EQ(vary.status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(vary.value_, "X-One, X-Two, x-four, X-Three, x-five, X-Six, X-Seven, X-Eight, X-Nine, X-Ten");
+}
+
 TEST(RuviaHttpPublicApi, cors_preflight_merges_already_listed_vary_and_respects_split_request_headers) {
     const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{
         .allowed_origins_ = {"https://app.example.com"},

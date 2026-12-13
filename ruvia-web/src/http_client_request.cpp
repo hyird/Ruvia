@@ -57,14 +57,25 @@ http_client_output_queue* http_client_request_storage::output() const noexcept {
     return tunnel_ != nullptr ? &tunnel_->output_ : (upload_ != nullptr ? &upload_->output_ : nullptr);
 }
 
-http_client_request_storage::http_client_request_storage(std::string_view method, std::string_view target, std::span<const http_header_view> fields) :
-    http_client_request_storage(method, target) {
-    if (fields.empty()) {
-        return;
+void append_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields) {
+    const auto old_size = headers.size();
+    const auto available = headers.max_size() - old_size;
+    if (fields.size() > available) {
+        throw std::length_error("HTTP request header table is too large");
     }
-    headers_.reserve(fields.size());
-    for (const auto& field : fields) {
-        headers_.emplace_back(field.name(), field.value());
+    if (fields.size() > headers.capacity() - old_size) {
+        const auto growth = (std::min)(available, (std::max)(old_size, fields.size()));
+        headers.reserve(old_size + growth);
+    }
+    try {
+        for (const auto& field : fields) {
+            headers.emplace_back(field.name(), field.value());
+        }
+    } catch (...) {
+        while (headers.size() > old_size) {
+            headers.pop_back();
+        }
+        throw;
     }
 }
 
@@ -72,10 +83,6 @@ http_client_request_storage::http_client_request_storage(std::string method, std
     method_(std::move(method)),
     target_(std::move(target)),
     headers_(std::move(headers)) {}
-
-http_client_request_storage::http_client_request_storage(std::string_view method, std::string_view target) :
-    method_(method),
-    target_(target) {}
 
 http_client_request_storage::http_client_request_storage(http_client_request_storage&& other) noexcept :
     options_(std::move(other.options_)),
@@ -356,41 +363,9 @@ void append_query_component(std::string& output, std::string_view value) {
     }
 }
 
-void set_request_header(std::vector<http_header>& fields, std::string_view name, std::string_view value) {
-    http_header replacement(name, value);
-    const auto found = std::ranges::find_if(fields, [name](const http_header& field) {
-        return http_ascii_equals_ignore_case(field.name(), name);
-    });
-    if (found == fields.end()) {
-        fields.push_back(std::move(replacement));
-        return;
-    }
-    *found = std::move(replacement);
-    fields.erase(
-        std::remove_if(found + 1, fields.end(), [name](const http_header& field) {
-        return http_ascii_equals_ignore_case(field.name(), name);
-    }),
-        fields.end());
-}
-
 void validate_tunnel_policy(const http_client_tunnel_config& config, const char* message) {
     if (config.max_chunk_bytes_ == 0 || config.max_chunk_bytes_ > default_max_buffered_body_bytes || (config.idle_timeout_ && config.idle_timeout_->value().count() <= 0)) {
         throw std::invalid_argument(message);
-    }
-}
-
-void append_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> field_span) {
-    const auto old_size = headers.size();
-    headers.reserve(old_size + field_span.size());
-    try {
-        for (const auto& field : field_span) {
-            headers.emplace_back(field.name(), field.value());
-        }
-    } catch (...) {
-        while (headers.size() > old_size) {
-            headers.pop_back();
-        }
-        throw;
     }
 }
 
@@ -455,7 +430,7 @@ http_client_request http_client_ref::options(std::string_view path) const {
 }
 
 http_client_request& http_client_request::set_header(std::string_view name, std::string_view value) & {
-    set_request_header(headers_, name, value);
+    editable_http_headers(headers_).set(name, value);
     return *this;
 }
 http_client_request& http_client_request::append_header(std::string_view name, std::string_view value) & {
@@ -463,7 +438,7 @@ http_client_request& http_client_request::append_header(std::string_view name, s
     return *this;
 }
 http_client_request& http_client_request::append_headers(argument_list<http_header_view> fields) & {
-    append_request_headers(headers_, fields.span());
+    detail::append_request_headers(headers_, fields.span());
     return *this;
 }
 http_client_request& http_client_request::query(std::string_view name, std::string_view value) & {
@@ -774,24 +749,16 @@ task<tl::expected<http_client_exchange, http_client_failure>> http_client_reques
 
 task<tl::expected<http_client_exchange, http_client_failure>> http_client_request::upload_owned(http_client_request request, http_client_upload_config config) {
     try {
-        auto exchange = [&] {
-            if (request.max_redirects_ == 0) {
-                detail::http_client_request_storage storage(std::move(request.method_), std::move(request.target_), std::move(request.headers_));
-                storage.options_ = std::move(request.request_options_);
-                storage.informational_ = std::move(request.informational_callback_);
-                storage.pool_owner_ = request.client_.pool_owner_;
-                storage.set_host_stop(request.client_.host_stop_token_);
-                return request.client_.pool_->open_request(std::move(storage), config, request.client_.options_);
-            }
-            const detail::inline_http_header_views<16> fields(request.headers_);
-            detail::http_client_request_storage storage(request.method_, request.target_, fields.view());
-            storage.options_ = detail::copy_http_client_request_settings(request.request_options_);
-            storage.informational_ = request.informational_callback_;
-            storage.pool_owner_ = request.client_.pool_owner_;
-            storage.set_host_stop(request.client_.host_stop_token_);
-            return request.client_.pool_->open_request(std::move(storage), config, request.client_.options_);
-        }();
-        if (request.max_redirects_ != 0 && exchange.body().state_ != nullptr && exchange.body().state_->upload_) {
+        const bool replay = request.max_redirects_ != 0;
+        auto storage = replay
+            ? detail::http_client_request_storage(request.method_, request.target_, request.headers_)
+            : detail::http_client_request_storage(std::move(request.method_), std::move(request.target_), std::move(request.headers_));
+        storage.options_ = replay ? detail::copy_http_client_request_settings(request.request_options_) : std::move(request.request_options_);
+        storage.informational_ = replay ? request.informational_callback_ : std::move(request.informational_callback_);
+        storage.pool_owner_ = request.client_.pool_owner_;
+        storage.set_host_stop(request.client_.host_stop_token_);
+        auto exchange = request.client_.pool_->open_request(std::move(storage), config, request.client_.options_);
+        if (replay && exchange.body().state_ != nullptr && exchange.body().state_->upload_) {
             exchange.body().state_->upload_->redirect_request_ = std::make_unique<http_client_request>(std::move(request));
         }
         co_return exchange;
@@ -816,7 +783,7 @@ http_client_tunnel_request http_client_ref::connect_udp(std::string_view path) c
     return http_client_tunnel_request(*this, pool_->config().authority_, path, true);
 }
 http_client_tunnel_request& http_client_tunnel_request::set_header(std::string_view name, std::string_view value) & {
-    set_request_header(headers_, name, value);
+    editable_http_headers(headers_).set(name, value);
     return *this;
 }
 http_client_tunnel_request& http_client_tunnel_request::append_header(std::string_view name, std::string_view value) & {
@@ -824,7 +791,7 @@ http_client_tunnel_request& http_client_tunnel_request::append_header(std::strin
     return *this;
 }
 http_client_tunnel_request& http_client_tunnel_request::append_headers(argument_list<http_header_view> fields) & {
-    append_request_headers(headers_, fields.span());
+    detail::append_request_headers(headers_, fields.span());
     return *this;
 }
 http_client_tunnel_request& http_client_tunnel_request::configure(http_client_request_options options) & {
@@ -848,14 +815,11 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_t
     client_.registration_.require_active();
     {
         const auto target_policy = client_.pool_->config().request_target_policy_;
-        detail::inline_http_header_views<16> fields(headers_.size() + (udp_ ? 1U : 0U));
-        if (udp_) {
-            validate_tunnel_policy(config, "invalid CONNECT-UDP request or tunnel policy");
-            if (!is_valid_http_origin_form_target(target_, target_policy)) {
-                throw std::invalid_argument("invalid CONNECT-UDP request or tunnel policy");
-            }
+        validate_tunnel_policy(config, udp_ ? "invalid CONNECT-UDP request or tunnel policy" : "invalid CONNECT request or tunnel policy");
+        if (udp_ && !is_valid_http_origin_form_target(target_, target_policy)) {
+            throw std::invalid_argument("invalid CONNECT-UDP request or tunnel policy");
         }
-        validate_tunnel_policy(config, "invalid CONNECT request or tunnel policy");
+        detail::inline_http_header_views<16> fields(headers_.size() + (udp_ ? 1U : 0U));
         for (const auto& field : headers_) {
             if (udp_ && http_ascii_equals_ignore_case(field.name(), "capsule-protocol")) {
                 throw std::invalid_argument("CONNECT-UDP Capsule-Protocol is driver-owned");

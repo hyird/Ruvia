@@ -4,7 +4,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -51,27 +50,6 @@ namespace {
     return output;
 }
 
-[[nodiscard]] bool vary_value_contains_token(std::string_view vary_value, std::string_view target_token) noexcept {
-    bool found = false;
-    detail::http_visit_comma_separated_tokens(vary_value, [&](std::string_view token) noexcept {
-        if (token == "*" || http_ascii_equals_ignore_case(token, target_token)) {
-            found = true;
-            return false;
-        }
-        return true;
-    });
-    return found;
-}
-
-[[nodiscard]] bool headers_have_vary_token(const http_header_range_view& headers, std::string_view token) noexcept {
-    for (const auto header : headers) {
-        if (http_ascii_equals_ignore_case(header.name(), "Vary") && vary_value_contains_token(header.value(), token)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 template <std::size_t name_length, std::size_t value_length>
 consteval auto make_cors_header_bytes(const char (&name)[name_length], const char (&value)[value_length]) noexcept {
     std::array<char, (name_length - 1U) + (value_length - 1U) + 1U> bytes{};
@@ -104,69 +82,96 @@ bool is_http_cors_controlled_response_header(std::string_view name) noexcept {
 }
 
 void merge_http_vary_tokens(editable_http_headers headers, argument_list<std::string_view> tokens) {
-    const auto fields = headers.headers();
-    std::array<std::string_view, 8> inline_missing{};
-    std::size_t inline_missing_count = 0;
-    std::vector<std::string_view> overflow_missing;
-    const auto current_missing = [&]() noexcept -> std::span<const std::string_view> {
-        return overflow_missing.empty() ? std::span<const std::string_view>(inline_missing.data(), inline_missing_count) : std::span<const std::string_view>(overflow_missing);
-    };
-    bool has_token = false;
+    detail::http_header_descriptor_storage<std::string_view, 8> requested;
+    bool wildcard = false;
     for (const auto token : tokens) {
         const auto trimmed = http_trim_ows(token);
         if (trimmed.empty()) {
             continue;
         }
-        if (trimmed == "*") {
-            const auto vary = find_unique_http_header(fields, "Vary");
-            if (vary.status_ != unique_lookup_status::found || vary.value_ != "*") {
-                headers.set("Vary", "*");
-            }
-            return;
-        }
         if (!is_valid_http_header_name(trimmed)) {
             throw std::invalid_argument("Vary token must be a valid HTTP field name");
         }
-        has_token = true;
-        if (headers_have_vary_token(fields, trimmed)) {
-            continue;
-        }
-        const bool duplicate = std::ranges::any_of(current_missing(), [trimmed](std::string_view current) noexcept {
-            return http_ascii_equals_ignore_case(current, trimmed);
-        });
-        if (!duplicate) {
-            if (!overflow_missing.empty()) {
-                overflow_missing.push_back(trimmed);
-            } else if (inline_missing_count < inline_missing.size()) {
-                inline_missing[inline_missing_count++] = trimmed;
-            } else {
-                overflow_missing.reserve(tokens.size());
-                overflow_missing.assign(inline_missing.begin(), inline_missing.end());
-                overflow_missing.push_back(trimmed);
-            }
+        // A wildcard supersedes the other names, not their validation.
+        if (trimmed == "*") {
+            wildcard = true;
+        } else if (!wildcard && std::ranges::none_of(requested.view(), [trimmed](std::string_view name) noexcept {
+            return http_ascii_equals_ignore_case(name, trimmed);
+        })) {
+            requested.append(trimmed);
         }
     }
-    const auto missing = current_missing();
-    if (!has_token || (missing.empty() && find_unique_http_header(fields, "Vary").status_ != unique_lookup_status::repeated)) {
+    const auto fields = headers.headers();
+    if (wildcard) {
+        const auto vary = find_unique_http_header(fields, "Vary");
+        if (vary.status_ != unique_lookup_status::found || vary.value_ != "*") {
+            headers.set("Vary", "*");
+        }
+        return;
+    }
+    auto missing = requested.mutable_view();
+    if (missing.empty()) {
         return;
     }
 
+    // Mark matches in place so missing names keep their first spelling and
+    // order. A single unchanged line needs neither a copy nor a rewrite.
+    std::size_t remaining = missing.size();
+    std::optional<std::string_view> first;
+    bool repeated = false;
     detail::http_field_list_text combined;
     for (const auto field : fields) {
         if (!http_ascii_equals_ignore_case(field.name(), "Vary")) {
             continue;
         }
         const auto listed = http_trim_ows(field.value());
-        if (missing.empty() && vary_value_contains_token(listed, "*")) {
+        if (!wildcard) {
+            detail::http_visit_comma_separated_tokens(listed, [&](std::string_view member) noexcept {
+                if (member == "*") {
+                    wildcard = true;
+                    return false;
+                }
+                for (auto& name : missing) {
+                    if (http_ascii_equals_ignore_case(name, member)) {
+                        name = {};
+                        --remaining;
+                        break;
+                    }
+                }
+                return true;
+            });
+        }
+        if (!first) {
+            first = listed;
+            continue;
+        }
+        if (wildcard) {
             headers.set("Vary", "*");
             return;
         }
+        if (!repeated && !first->empty()) {
+            combined.append_member(*first);
+        }
+        repeated = true;
         if (!listed.empty()) {
             combined.append_member(listed);
         }
     }
-    for (const auto token : missing) {
-        combined.append_member(token);
+    if (!repeated) {
+        if (wildcard || remaining == 0) {
+            return;
+        }
+        if (first && !first->empty()) {
+            combined.append_member(*first);
+        } else if (missing.size() == 1) {
+            headers.set("Vary", missing.front());
+            return;
+        }
+    }
+    for (const auto name : missing) {
+        if (!name.empty()) {
+            combined.append_member(name);
+        }
     }
     headers.set("Vary", combined.view());
 }
@@ -494,22 +499,10 @@ http_cors_preflight_result http_cors_policy::evaluate_preflight(const http_reque
 }
 
 bool http_cors_policy::rewrite_response_headers(borrowed_text request_origin, editable_http_headers response_headers) const {
-    auto origin = http_trim_ows(request_origin.view());
+    const auto origin = http_trim_ows(request_origin.view());
     const bool granted = !origin.empty() && allows_origin(origin);
-    // Removing or merging fields can invalidate an origin borrowed from the
-    // same block. Snapshot only when the policy will echo those bytes.
-    std::string retained_origin;
-    if (granted && !allow_any_origin_) {
-        for (const auto field : response_headers.headers()) {
-            if (detail::http_text_overlaps(origin, field.name()) || detail::http_text_overlaps(origin, field.value())) {
-                retained_origin.assign(origin);
-                origin = retained_origin;
-                break;
-            }
-        }
-    }
-    // Vary and up to three Access-Control-* lines are written: an
-    // http_response takes all of them or none.
+    // The original block backs a borrowed origin until the candidate commits.
+    const auto grants = granted ? 1U + static_cast<unsigned>(allow_credentials_) + static_cast<unsigned>(!joined_expose_headers_.empty()) : 0U;
     response_headers.transact([this, origin, granted](editable_http_headers candidate) {
         candidate.remove_if(is_http_cors_controlled_response_header);
         // Even a wildcard grant depends on a valid Origin being present.
@@ -524,7 +517,7 @@ bool http_cors_policy::rewrite_response_headers(borrowed_text request_origin, ed
         if (!joined_expose_headers_.empty()) {
             candidate.set("Access-Control-Expose-Headers", joined_expose_headers_);
         }
-    }, 4);
+    }, 1U + grants);
     return granted;
 }
 
@@ -610,7 +603,9 @@ bool http_cors_policy::apply_response_headers(const http_request& request, http_
         add("Access-Control-Expose-Headers", joined_expose_headers_);
     }
 
-    if (count != 0) {
+    if (count == 1) {
+        response.header(additions[0].name(), additions[0].value());
+    } else if (count > 1) {
         // Allow may borrow the original block, which stays alive until commit.
         editable_http_headers(response).transact([fields = std::span(additions).first(count)](editable_http_headers candidate) {
             for (const auto field : fields) {
