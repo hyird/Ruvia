@@ -1133,7 +1133,7 @@ flowchart LR
 | 声明 | 契约 |
 | --- | --- |
 | `worker_timer_cancellation() noexcept = default;` | 无效句柄 |
-| `void cancel() const noexcept;` | 任意线程取消对应代际的定时器；完成回调收到 `cancelled`；定时器已结束时无效果 |
+| `void cancel() const noexcept;` | 任意线程请求取消对应代际。Worker 认领回调前收到的请求优先于到期，即使正在处理同一轮的其他定时器；重复请求只交付一次 `cancelled`。认领后请求无效，不等待回调退出 |
 | `[[nodiscard]] bool valid() const noexcept;` | 弱引用的派发器仍存活且指向有效代际 |
 
 - **借用与寿命**：句柄弱引用 Worker 派发器（不延长其寿命）；在停止回调中使用时，回调注销与之同步。
@@ -1150,8 +1150,8 @@ flowchart LR
 | `worker_timer_registration(worker_timer_registration&&) = delete;`、`worker_timer_registration& operator=(worker_timer_registration&&) = delete;` | 同上 |
 | `[[nodiscard]] bool schedule(const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) &;` | 在 `worker` 上登记不可抛完成回调；同步校验顺序：空 `completion`（`std::invalid_argument`）→ 默认空 `worker_ref`（`std::invalid_argument`）→ 不在绑定 Worker 或已分离上下文（`std::logic_error`）→ 重入或仍处于待触发态（`std::logic_error`）；定时器队列已停止（含移入 `completion` 期间停止）时返回 `false`，不存储、不调用、保持未绑定 |
 | `bool schedule(const worker_ref&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status) noexcept>) && = delete;` | 拒绝临时注册 |
-| `void cancel() noexcept;` | 撤销尚未被 Worker 认领的完成，不交付通知：**在绑定 Worker 自身线程调用时立即撤回未执行回调（含此前刚在同线程调用 `cancel_and_notify()` 排入但尚未运行的延迟取消通知）**；跨线程取消异步撤回未认领槽位，不阻塞等待绑定 Worker 已认领正在执行的回调（借用捕获须活到回调结束）。停机回调静默取消仍挂起的其他定时器时也立即释放其完成回调 |
-| `void cancel_and_notify() noexcept;` | 移除并交付 `cancelled`，供必须运行以恢复或释放等待者的完成；在 Worker 自身线程上投递而不重入 |
+| `void cancel() noexcept;` | 静默撤回尚未被 Worker 认领的回调，包括 `worker_timer_cancellation::cancel()` 请求的通知。在绑定 Worker 上立即释放（停机回调中也一样），跨线程由 Worker 异步释放；不等待已认领的回调退出，借用捕获须活到回调结束 |
+| `void cancel_and_notify() noexcept;` | 解绑当前注册并请求交付 `cancelled`，在 Worker 自身线程上投递而不重入。之后销毁、取消或复用该注册均不撤回此次通知 |
 | `[[nodiscard]] worker_timer_cancellation cancellation() const&;` | 跨线程取消句柄；未激活时抛 `std::logic_error` |
 | `worker_timer_cancellation cancellation() const&& = delete;` | 拒绝从临时注册取句柄 |
 | `[[nodiscard]] bool registered() const noexcept;` | 查询对应槽位当前是否仍在 Worker 队列中处于待触发状态（到期消耗、取消或派发器销毁后即返回 `false`，无需写回借用注册） |

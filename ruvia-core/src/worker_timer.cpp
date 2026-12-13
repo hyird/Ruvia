@@ -36,7 +36,7 @@ void worker_timer_cancellation::cancel() const noexcept {
         return;
     }
     if (auto dispatcher = dispatcher_.lock()) {
-        dispatcher->request_timer_cancellation(slot_, generation_, detail::worker_dispatcher::timer_cancel_delivery::notify_cancelled);
+        dispatcher->request_timer_cancellation(slot_, generation_, detail::timer_cancel_delivery::notify_cancelled);
     }
 }
 
@@ -56,26 +56,10 @@ void worker_timer_registration::unregister(bool notify) noexcept {
     auto dispatcher = std::exchange(dispatcher_, {}).lock();
     const auto slot = std::exchange(slot_, 0);
     const auto generation = std::exchange(generation_, 0);
-    if (!dispatcher || generation == 0) {
-        return;
+    if (dispatcher && generation != 0) {
+        using delivery = detail::timer_cancel_delivery;
+        dispatcher->request_timer_cancellation(slot, generation, notify ? delivery::notify_cancelled : delivery::discard);
     }
-    {
-        std::unique_lock<std::mutex> lock(dispatcher->mutex_, std::defer_lock);
-        if (detail::current_worker_dispatcher() != dispatcher.get()) {
-            lock.lock();
-        }
-        if (!dispatcher->has_occupied_timer(slot, generation)) {
-            return;
-        }
-        if (!notify && detail::current_worker_dispatcher() != dispatcher.get()) {
-            auto expected = generation;
-            if (!dispatcher->timer_slots_[slot].active_generation_.compare_exchange_strong(expected, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                return;
-            }
-        }
-    }
-    using delivery = detail::worker_dispatcher::timer_cancel_delivery;
-    dispatcher->request_timer_cancellation(slot, generation, notify ? delivery::notify_cancelled : delivery::discard);
 }
 
 bool worker_timer_registration::registered() const noexcept {
@@ -109,11 +93,11 @@ bool worker_timer_registration::pending() const noexcept {
     if (!dispatcher) {
         return false;
     }
-    std::unique_lock<std::mutex> lock(dispatcher->mutex_, std::defer_lock);
-    if (detail::current_worker_dispatcher() != dispatcher.get()) {
-        lock.lock();
+    if (detail::current_worker_dispatcher() == dispatcher.get()) {
+        return dispatcher->has_occupied_timer(slot_, generation_);
     }
-    return dispatcher->has_occupied_timer(slot_, generation_) && dispatcher->timer_slots_[slot_].active_generation_.load(std::memory_order_acquire) == generation_;
+    const std::lock_guard lock(dispatcher->mutex_);
+    return dispatcher->has_occupied_timer(slot_, generation_);
 }
 
 wait_bounds::wait_bounds(wait_bounds&& other) noexcept :
@@ -275,7 +259,6 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     }
 
     std::size_t slot_index = no_timer_slot;
-    std::uint64_t generation = 0;
     {
         std::lock_guard lock(mutex_);
         slot_index = free_timer_slot_;
@@ -286,11 +269,6 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
             free_timer_slot_ = timer_slots_[slot_index].next_free_;
         }
         auto& slot = timer_slots_[slot_index];
-        generation = ++next_timer_sequence_;
-        if (generation == 0) {
-            generation = ++next_timer_sequence_;
-        }
-        slot.generation_ = generation;
         slot.kind_ = kind;
         slot.next_free_ = no_timer_slot;
         ++timer_slots_in_use_;
@@ -302,7 +280,7 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
         bool& committed_;
         ~slot_reservation_guard() {
             if (!committed_) {
-                static_cast<void>(dispatcher_.release_timer_slot(slot_index_));
+                dispatcher_.release_timer_slot(slot_index_, std::nullopt);
             }
         }
     } reservation_guard{*this, slot_index, committed};
@@ -313,19 +291,22 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
     if (stopped()) {
         return false;
     }
+    // Assign in publication order: moving the callback can schedule a peer.
+    const auto generation = next_timer_sequence_++;
+    if (next_timer_sequence_ == 0) {
+        ++next_timer_sequence_;
+    }
     const auto heap_index = timers_.size();
     timers_.push_back(timer_entry{
         .deadline_ = deadline_value,
-        .sequence_ = next_timer_sequence_++,
+        .sequence_ = generation,
         .slot_ = slot_index,
     });
     sift_timer_up(heap_index, timers_.back());
     committed = true;
     {
         std::lock_guard lock(mutex_);
-        auto& slot = timer_slots_[slot_index];
-        slot.occupied_ = true;
-        slot.active_generation_.store(generation, std::memory_order_release);
+        timer_slots_[slot_index].generation_ = generation;
     }
     registration.bind(*this, slot_index, generation);
     // The armed wait already covers every deadline at or after it.
@@ -337,7 +318,7 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
             // new entry so the caller sees a clean failure, then re-arm for the
             // entries that were pending before this call.
             registration.release();
-            static_cast<void>(take_timer(slot_index, generation));
+            release_timer_slot(slot_index, std::nullopt);
             try {
                 arm_timer();
             } catch (...) {
@@ -354,12 +335,20 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
         bool post_remote = false;
         {
             std::lock_guard lock(mutex_);
-            if (!context_attached_) {
+            if (!context_attached_ || !has_occupied_timer(slot, generation)) {
                 return;
             }
             if (!io_context_.get_executor().running_in_this_thread()) {
-                // The native context runner can still retire a peer from a
-                // shutdown callback, just like run_context()'s worker thread.
+                auto& request = timer_slots_[slot].remote_cancel_;
+                // One wakeup per generation. Quiet owner teardown also
+                // withdraws a token notification already in the queue.
+                if (request) {
+                    if (delivery == timer_cancel_delivery::discard) {
+                        request = delivery;
+                    }
+                    return;
+                }
+                request = delivery;
                 if (timers_stopping_.load(std::memory_order_acquire)) {
                     return;
                 }
@@ -369,13 +358,10 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
         }
         if (post_remote) {
             try {
-                // A stopped io_context can be restarted; queue the cancellation
-                // so a destroyed registration cannot leave a live slot that
-                // expires after that restart. The handler already runs fresh on
-                // the worker, exactly like fire_timers(), so it delivers the
-                // completion inline instead of posting a second hop.
-                asio::post(io_context_, [self = shared_from_this(), slot, generation, delivery] {
-                    self->complete_timer_cancellation(slot, generation, delivery);
+                // A stopped context can restart. The original slot may have
+                // been retired or rebound by the time the wakeup runs.
+                asio::post(io_context_, [self = shared_from_this(), slot, generation] {
+                    self->complete_timer_cancellation(slot, generation);
                 });
             } catch (...) {
                 report_unhandled_failure("worker_timer_cancellation", std::current_exception());
@@ -386,32 +372,29 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
             return;
         }
     }
-    if (delivery == timer_cancel_delivery::discard) {
-        complete_timer_cancellation(slot, generation, delivery);
-        return;
-    }
     if (!has_occupied_timer(slot, generation)) {
         return;
     }
-    auto& slot_state = timer_slots_[slot];
-    if (slot_state.cancel_requested_) {
+    if (delivery == timer_cancel_delivery::discard) {
+        release_timer_slot(slot, std::nullopt);
         return;
     }
-    slot_state.cancel_requested_ = true;
+    if (timer_slots_[slot].heap_index_ == no_timer_slot) {
+        return;
+    }
     erase_timer_heap_entry(slot);
     // The caller is running synchronously on the worker; delivering its own
     // completion here would re-enter it, so the completion is posted. Deferring
     // slot extraction lets a subsequent registration.cancel() or destruction on
     // this worker withdraw the callback before the posted turn runs.
     defer_or_terminate([self = shared_from_this(), slot, generation] {
-        self->complete_timer_cancellation(slot, generation, timer_cancel_delivery::notify_cancelled);
+        self->complete_timer_cancellation(slot, generation);
     });
 }
 
-void worker_dispatcher::complete_timer_cancellation(std::size_t slot, std::uint64_t generation, timer_cancel_delivery delivery) {
-    auto completion = take_timer(slot, generation);
-    if (delivery == timer_cancel_delivery::notify_cancelled && completion) {
-        completion(worker_timer_status::cancelled);
+void worker_dispatcher::complete_timer_cancellation(std::size_t slot, std::uint64_t generation) noexcept {
+    if (has_occupied_timer(slot, generation)) {
+        release_timer_slot(slot, worker_timer_status::cancelled);
     }
 }
 
@@ -497,13 +480,6 @@ void worker_dispatcher::release_drained_timer_heap() noexcept {
     }
 }
 
-move_only_function<void(worker_timer_status) noexcept> worker_dispatcher::take_timer(std::size_t slot_index, std::uint64_t generation) noexcept {
-    if (!has_occupied_timer(slot_index, generation)) {
-        return {};
-    }
-    return release_timer_slot(slot_index);
-}
-
 void worker_dispatcher::stop_admission_timers() noexcept {
     if (!keep_io_timers_) {
         stop_timers();
@@ -512,11 +488,8 @@ void worker_dispatcher::stop_admission_timers() noexcept {
     regular_timers_stopping_ = true;
     for (std::size_t index = 0; index < timer_slots_.size(); ++index) {
         const auto& slot = timer_slots_[index];
-        if (slot.occupied_ && slot.kind_ == timer_kind::regular) {
-            auto completion = release_timer_slot(index);
-            if (completion) {
-                completion(worker_timer_status::cancelled);
-            }
+        if (slot.generation_ != 0 && slot.kind_ == timer_kind::regular) {
+            release_timer_slot(index, worker_timer_status::cancelled);
         }
     }
 }
@@ -537,16 +510,11 @@ void worker_dispatcher::stop_timers(timer_cancel_delivery delivery) noexcept {
     for (const auto& entry : timers_) {
         timer_slots_[entry.slot_].heap_index_ = no_timer_slot;
     }
-    // Admission is closed permanently. Free the heap but keep the stable slots
-    // so outstanding registrations can still read their inactive generation.
     std::vector<timer_entry>().swap(timers_);
+    const std::optional<worker_timer_status> outcome = notify ? std::optional{worker_timer_status::cancelled} : std::nullopt;
     for (std::size_t index = 0; index < timer_slots_.size(); ++index) {
-        if (!timer_slots_[index].occupied_) {
-            continue;
-        }
-        auto completion = release_timer_slot(index);
-        if (notify && completion) {
-            completion(worker_timer_status::cancelled);
+        if (timer_slots_[index].generation_ != 0) {
+            release_timer_slot(index, outcome);
         }
     }
     release_drained_timer_heap();
@@ -589,10 +557,7 @@ void worker_dispatcher::fire_timers() {
     timer_round_deadline_ = std::chrono::steady_clock::now();
     timer_round_sequence_limit_ = next_timer_sequence_;
     while (!timers_.empty() && timer_due_this_round(timers_.front())) {
-        auto completion = release_timer_slot(timers_.front().slot_);
-        if (completion) {
-            completion(worker_timer_status::expired);
-        }
+        release_timer_slot(timers_.front().slot_, worker_timer_status::expired);
     }
     dispatching_timers_ = false;
     try {
@@ -611,35 +576,36 @@ void worker_dispatcher::fail_timers(std::string_view context_value, std::excepti
 }
 
 bool worker_dispatcher::has_occupied_timer(std::size_t slot, std::uint64_t generation) const noexcept {
-    return generation != 0 && slot < timer_slots_.size() && timer_slots_[slot].occupied_ && timer_slots_[slot].generation_ == generation;
+    return generation != 0 && slot < timer_slots_.size() && timer_slots_[slot].generation_ == generation;
 }
 
-move_only_function<void(worker_timer_status) noexcept> worker_dispatcher::release_timer_slot(std::size_t slot_index) noexcept {
-    // Unlink before moving the callback; its move can cancel a peer.
+void worker_dispatcher::release_timer_slot(std::size_t slot_index, std::optional<worker_timer_status> outcome) noexcept {
     erase_timer_heap_entry(slot_index);
-    bool claimed = false;
+    auto& slot = timer_slots_[slot_index];
     {
         std::lock_guard lock(mutex_);
-        auto& slot = timer_slots_[slot_index];
-        slot.occupied_ = false;
-        // A callback move can rearm its registration, but cannot reuse this slot
-        // until the slot returns to the free list after the move finishes.
-        claimed = slot.active_generation_.exchange(0, std::memory_order_acq_rel) != 0;
+        slot.generation_ = 0;
+        if (const auto request = std::exchange(slot.remote_cancel_, std::nullopt)) {
+            if (*request == timer_cancel_delivery::discard) {
+                outcome.reset();
+            } else if (outcome) {
+                outcome = worker_timer_status::cancelled;
+            }
+        }
     }
-    auto completion = std::move(timer_slots_[slot_index].completion_);
+    // A callback move can rearm its registration, but cannot reuse this slot
+    // until the slot returns to the free list after the move finishes.
+    auto completion = std::move(slot.completion_);
     {
         std::lock_guard lock(mutex_);
-        auto& slot = timer_slots_[slot_index];
-        slot.cancel_requested_ = false;
         slot.next_free_ = free_timer_slot_;
         free_timer_slot_ = slot_index;
         --timer_slots_in_use_;
     }
     release_drained_timer_heap();
-    if (!claimed) {
-        completion = nullptr;
+    if (outcome) {
+        completion(*outcome);
     }
-    return completion;
 }
 
 }  // namespace ruvia::detail

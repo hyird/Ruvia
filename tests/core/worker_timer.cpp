@@ -1673,6 +1673,50 @@ TEST(Ruvia, timer_completion_transfers_ownership_of_pending_peer) {
     EXPECT_EQ(order, "AB");
 }
 
+TEST(Ruvia, timer_remote_cancellation_precedes_claim_in_the_same_expiration_round) {
+    using status_type = ruvia::worker_timer_status;
+    decltype(auto) context = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(context);
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
+    ruvia::worker_timer_registration trigger;
+    ruvia::worker_timer_registration notified;
+    ruvia::worker_timer_registration withdrawn;
+    std::optional<status_type> result;
+    asio::post(context, [&] {
+        const auto due = std::chrono::steady_clock::time_point::min();
+        ASSERT_TRUE(trigger.schedule(worker, due, [&](status_type status) noexcept {
+            EXPECT_EQ(status, status_type::expired);
+            // Hold the worker in this turn until both requests have returned.
+            std::jthread remote([token = notified.cancellation(), &withdrawn] {
+                token.cancel();
+                token.cancel();
+                const auto stale = withdrawn.cancellation();
+                stale.cancel();
+                withdrawn.cancel();
+                stale.cancel();
+            });
+            remote.join();
+            EXPECT_FALSE(result);
+        }));
+        ASSERT_TRUE(notified.schedule(worker, due, [&](status_type status) noexcept {
+            EXPECT_TRUE(worker.is_current());
+            EXPECT_FALSE(result);
+            result = status;
+        }));
+        ASSERT_TRUE(withdrawn.schedule(worker, due, [](status_type) noexcept {
+            ADD_FAILURE() << "quiet retirement must override a queued cancellation";
+        }));
+    });
+
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!result && context.run_one_until(limit) != 0) {
+    }
+    EXPECT_EQ(result, status_type::cancelled);
+    attachment.request_stop();
+    attachment.run();
+}
+
 TEST(Ruvia, timer_due_callback_replaces_token_cancelled_peer) {
     using clock_type = std::chrono::steady_clock;
     using status_type = ruvia::worker_timer_status;

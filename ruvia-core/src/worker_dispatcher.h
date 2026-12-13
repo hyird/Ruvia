@@ -51,16 +51,19 @@ enum class timer_kind : std::uint8_t {
     io,
 };
 
-// The generation invalidates every previous binding of a reused slot.
-// A bound registration may read active_generation_ from any thread. It is the
-// occupant's generation while the timer is pending and zero otherwise.
+enum class timer_cancel_delivery : std::uint8_t {
+    notify_cancelled,
+    discard,
+};
+
 struct timer_slot final {
+    // The worker publishes and clears the generation under mutex_; only the
+    // worker may read it unlocked. Remote requests race with claim under that
+    // same mutex, never with the callback move or invocation.
     std::uint64_t generation_{0};
-    std::atomic<std::uint64_t> active_generation_{0};
+    std::optional<timer_cancel_delivery> remote_cancel_;
     std::size_t next_free_{no_timer_slot};
     std::size_t heap_index_{no_timer_slot};
-    bool occupied_{false};
-    bool cancel_requested_{false};
     timer_kind kind_{timer_kind::regular};
     move_only_function<void(worker_timer_status) noexcept> completion_;
 };
@@ -233,13 +236,8 @@ public:
         return keep_io_timers_ && !timers_stopping_.load(std::memory_order_acquire);
     }
     void stop_admission_timers() noexcept;
-    enum class timer_cancel_delivery : std::uint8_t {
-        notify_cancelled,
-        discard,
-    };
-    // From any thread. A notified cancellation of a still-live timer delivers
-    // `cancelled` inline from the handler a foreign thread posts, or deferred
-    // when the caller is already running on this worker.
+    // Foreign callers record cancellation before posting a wakeup. The worker
+    // may claim the outcome first in an already running timer turn.
     void request_timer_cancellation(std::size_t slot, std::uint64_t generation, timer_cancel_delivery delivery) noexcept;
     // On the worker, or after detachment has serialized its timer activity.
     void stop_timers(timer_cancel_delivery delivery = timer_cancel_delivery::notify_cancelled) noexcept;
@@ -351,13 +349,9 @@ private:
     // Gives an empty heap's storage back when it outgrew the startup
     // reservation, so a timer burst is not retained for the worker's lifetime.
     void release_drained_timer_heap() noexcept;
-    // Unlinks and deactivates the slot before moving its callback, then recycles
-    // the slot and hands the completion back to the caller.
-    [[nodiscard]] move_only_function<void(worker_timer_status) noexcept> release_timer_slot(std::size_t slot) noexcept;
-    // Removes a live timer from the queue and hands back its completion; empty
-    // when the timer already expired or was cancelled.
-    [[nodiscard]] move_only_function<void(worker_timer_status) noexcept> take_timer(std::size_t slot, std::uint64_t generation) noexcept;
-    void complete_timer_cancellation(std::size_t slot, std::uint64_t generation, timer_cancel_delivery delivery);
+    // Claim, unlink and recycle before delivery. No outcome means quiet removal.
+    void release_timer_slot(std::size_t slot, std::optional<worker_timer_status> outcome) noexcept;
+    void complete_timer_cancellation(std::size_t slot, std::uint64_t generation) noexcept;
 
     asio::io_context& io_context_;
     std::optional<asio::steady_timer> timer_;
@@ -418,7 +412,7 @@ private:
     std::size_t free_timer_slot_{no_timer_slot};
     // Includes reservations and callbacks being moved out, until slot reuse is safe.
     std::size_t timer_slots_in_use_{0};
-    std::uint64_t next_timer_sequence_{0};
+    std::uint64_t next_timer_sequence_{1};
     std::uint64_t timer_generation_{0};
     // The deadline the asio timer waits for while `timer_armed_`; every live
     // heap entry is due no earlier, so later schedules need not re-arm.
