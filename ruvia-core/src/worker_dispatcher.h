@@ -228,7 +228,7 @@ public:
     // Runs `callback` once the worker is idle, inline if it already is; false,
     // without running it, once the execution context is detached.
     [[nodiscard]] bool when_idle(move_only_function<void()> callback);
-    [[nodiscard]] bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion, timer_kind kind);
+    [[nodiscard]] bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept>&& completion, timer_kind kind);
     void keep_io_timers_until_finalize() noexcept {
         keep_io_timers_ = true;
     }

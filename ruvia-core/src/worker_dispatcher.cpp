@@ -1311,7 +1311,9 @@ bool worker_ref::link_shutdown(worker_shutdown_registration& registration, std::
 
 namespace {
 
-bool schedule_worker_timer(worker_timer_registration& timer, const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion, detail::timer_kind kind) {
+// Moving an inline callback can rebind worker or reschedule timer. Forward
+// the entry point's owned callback untouched until the slot is reserved.
+bool schedule_worker_timer(worker_timer_registration& timer, const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept>&& completion, detail::timer_kind kind) {
     if (!completion) {
         throw std::invalid_argument("worker timer completion must be callable");
     }

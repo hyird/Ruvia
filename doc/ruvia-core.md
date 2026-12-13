@@ -1157,7 +1157,7 @@ flowchart LR
 | `[[nodiscard]] bool registered() const noexcept;` | 查询对应槽位当前是否仍在 Worker 队列中处于待触发状态（到期消耗、取消或派发器销毁后即返回 `false`，无需写回借用注册） |
 
 - **完成线程**：完成回调在绑定 Worker 线程调用。
-- **重入**：先撤销旧定时器的活动代际，再移出完成对象；移出期间可复用同一注册或取消同一 Worker 上的其他定时器，原槽位在移出完成前不复用。
+- **重入**：`schedule` 进入函数后先确定目标 Worker 并预留槽位，再移入完成对象。此次移动即使清空或改绑调用方的 `worker_ref`，也不改变定时器归属。退役时先撤销旧定时器的活动代际，再移出完成对象；移出期间可复用同一注册或取消同一 Worker 上的其他定时器，原槽位在移出完成前不复用。
 - **跨 Worker 复用**：到期或取消后可登记到另一个 Worker；该 Worker 以 acquire/release 次序观察释放，经完成得知到期的调用方即可复用。
 
 **`class wait_bounds final`**：一次 Worker 绑定等待的截止期部分（启动时的 `operation_options`、启动时解析的截止期与结束它的定时器）。停止投递留给所有者：持锁内联或按 id 跳回 Worker。

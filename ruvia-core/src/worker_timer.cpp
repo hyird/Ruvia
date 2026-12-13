@@ -227,7 +227,7 @@ sleep_operation sleep_until(const worker_ref& worker_value, std::chrono::steady_
 
 namespace ruvia::detail {
 
-bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline_value, move_only_function<void(worker_timer_status) noexcept> completion, timer_kind kind) {
+bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline_value, move_only_function<void(worker_timer_status) noexcept>&& completion, timer_kind kind) {
     if (!is_current()) {
         throw std::logic_error("worker timers must be scheduled on their worker");
     }

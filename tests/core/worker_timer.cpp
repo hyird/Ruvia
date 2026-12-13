@@ -1013,6 +1013,46 @@ TEST(Ruvia, timer_registration_survives_stop_during_callback_move) {
 TEST(Ruvia, timer_registration_rejects_reentrant_acquire) {
     EXPECT_TRUE(timer_registration_rejects_reentrant_acquire());
 }
+TEST(Ruvia, timer_callback_move_can_clear_the_supplied_worker) {
+    struct callback final {
+        ruvia::worker_ref& worker_;
+        std::optional<ruvia::worker_timer_status>& result_;
+
+        callback(ruvia::worker_ref& worker, std::optional<ruvia::worker_timer_status>& result) noexcept :
+            worker_(worker),
+            result_(result) {}
+        callback(const callback&) noexcept = default;
+        callback(callback&& other) noexcept :
+            callback(other) {
+            worker_ = {};
+        }
+        void operator()(ruvia::worker_timer_status status) const noexcept {
+            result_ = status;
+        }
+    };
+
+    asio::io_context io_context;
+    auto attachment = ruvia::event_loop_attachment(io_context);
+    const auto loop = attachment.loop();
+    auto worker = loop.worker();
+    std::optional<ruvia::worker_timer_status> result;
+    ruvia::worker_timer_registration timer;
+    asio::post(io_context, [&worker, &timer, &result] {
+        // Copy into the public parameter; only a move inside schedule can clear worker.
+        const callback completion(worker, result);
+        EXPECT_TRUE(timer.schedule(worker, std::chrono::steady_clock::now(), completion));
+        EXPECT_FALSE(worker.valid());
+    });
+    while (!result) {
+        if (io_context.run_one_for(std::chrono::seconds(1)) == 0) {
+            break;
+        }
+    }
+    EXPECT_EQ(result, ruvia::worker_timer_status::expired);
+    attachment.request_stop();
+    io_context.run();
+}
+
 TEST(Ruvia, timer_reentrant_cancellation_preserves_later_expiration) {
     struct cancel_on_move final {
         explicit cancel_on_move(ruvia::worker_timer_registration*& target) noexcept :
