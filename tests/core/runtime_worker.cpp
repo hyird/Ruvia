@@ -1043,10 +1043,10 @@ bool test_post_factory_close_drains_admitted_callback() {
 }
 
 struct queue_destructor_state final {
-    const ruvia::worker_ref* worker_{nullptr};
-    ruvia::event_loop_attachment* attachment_{nullptr};
-    int destroyed_{0};
+    const ruvia::worker_ref& worker_;
+    ruvia::event_loop_attachment& attachment_;
     bool ran_{false};
+    bool delivered_{false};
 };
 
 class queue_destructor_callback final {
@@ -1054,16 +1054,24 @@ public:
     explicit queue_destructor_callback(queue_destructor_state& state_value) noexcept :
         state_(&state_value) {}
     queue_destructor_callback(const queue_destructor_callback&) = delete;
-    queue_destructor_callback(queue_destructor_callback&&) noexcept = default;
+    queue_destructor_callback(queue_destructor_callback&& other) noexcept :
+        state_(std::exchange(other.state_, nullptr)) {
+        if (state_->ran_) {
+            state_->attachment_.request_stop();
+        }
+    }
 
     ~queue_destructor_callback() {
-        static_cast<void>(state_->worker_->post([] {}));
-        ++state_->destroyed_;
+        if (state_ != nullptr && state_->ran_) {
+            static_cast<void>(state_->worker_.post([state = state_] {
+                state->delivered_ = true;
+            }));
+            state_->attachment_.request_stop();
+        }
     }
 
     void operator()() const {
         state_->ran_ = true;
-        state_->attachment_->request_stop();
     }
 
 private:
@@ -1189,20 +1197,6 @@ bool test_attachment_escaped_worker_detaches_on_retirement() {
     asio::post(context, [] {});
     context.run();
     return escaped_worker && !escaped_worker->valid();
-}
-
-bool test_queue_callable_destruction_can_inspect_worker() {
-    asio::io_context context;
-    auto attachment = ruvia::event_loop_attachment(context);
-    const auto loop_w_6_worker_value = attachment.loop();
-    const auto worker_value = loop_w_6_worker_value.worker();
-    queue_destructor_state state_value{.worker_ = &worker_value, .attachment_ = &attachment};
-    const auto submitted = worker_value.post(queue_destructor_callback(state_value));
-    if (!submitted.accepted()) {
-        return false;
-    }
-    attachment.run();
-    return state_value.ran_ && state_value.destroyed_ > 0;
 }
 
 bool test_event_loop_post_borrow_and_rejected_callable_ownership() {
@@ -2901,7 +2895,24 @@ TEST(Ruvia, worker_attachment_escaped_ref_detaches_on_retirement) {
 }
 TEST(Ruvia, worker_queue_callable_destruction_can_inspect_worker) {
     using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_queue_callable_destruction_can_inspect_worker());
+    const auto exercise = [](auto submit) {
+        asio::io_context context;
+        ruvia::event_loop_attachment attachment(context, {.blocking_pool_ = nullptr});
+        const auto loop = attachment.loop();
+        queue_destructor_state state{loop.worker(), attachment};
+        ASSERT_TRUE(submit(loop, queue_destructor_callback(state)));
+        attachment.run();
+        EXPECT_TRUE(state.delivered_);
+    };
+    exercise([](const ruvia::event_loop& loop, queue_destructor_callback task) {
+        return loop.worker().post(std::move(task)).accepted();
+    });
+    exercise([](const ruvia::event_loop& loop, queue_destructor_callback task) {
+        return loop.worker().defer_completion(std::move(task));
+    });
+    exercise([](const ruvia::event_loop& loop, queue_destructor_callback task) {
+        return loop.defer_cleanup(std::move(task));
+    });
 }
 TEST(Ruvia, worker_signal_is_worker_affine) {
     using namespace ruvia::test::runtime_worker_tests;

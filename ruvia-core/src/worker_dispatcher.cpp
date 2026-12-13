@@ -315,7 +315,7 @@ void worker_dispatcher::release_abandoned_node(std::size_t index) noexcept {
         all_pending_released = (--pending_count_ == 0);
         callbacks = take_idle_callbacks_locked();
     }
-    abandoned = nullptr;
+    function_access::retire_task(abandoned);
     notify_waiters(callbacks);
     if (all_pending_released) {
         pending_changed_.notify_all();
@@ -342,10 +342,11 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()>&& task_valu
             std::exception_ptr failure;
             try {
                 task();
+                function_access::retire_task(task);
             } catch (...) {
                 failure = std::current_exception();
                 const bool batch_active = self->begin_stopping(true);
-                task = nullptr;
+                function_access::retire_task(task);
                 self->notify_stopping(batch_active);
                 self->abandon_queued();
                 if (self->attached_failure_handler_) {
@@ -353,7 +354,6 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()>&& task_valu
                     failure = nullptr;
                 }
             }
-            task = nullptr;
             self->finish_callable_completion(true);
             if (failure) {
                 std::rethrow_exception(failure);
@@ -912,7 +912,7 @@ void worker_dispatcher::drain() {
         try {
             node.task_();
         } catch (...) {
-            node.task_ = nullptr;
+            function_access::retire_task(node.task_);
             bool batch_active = false;
             {
                 // The completed prefix through the failed node returns to
@@ -944,7 +944,7 @@ void worker_dispatcher::drain() {
             }
             throw;
         }
-        node.task_ = nullptr;
+        function_access::retire_task(node.task_);
         ++completed;
         index = next;
     }

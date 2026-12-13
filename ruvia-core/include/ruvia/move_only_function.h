@@ -605,6 +605,12 @@ private:
 namespace detail {
 
 struct function_access final {
+    // Only for exclusive queue storage that cannot be rebound by the target's
+    // destructor. Ordinary assignment must retire inline targets separately.
+    static void retire_task(move_only_function<void()>& task) noexcept {
+        task.reset();
+    }
+
     template <typename owner_signature, typename stored_type, typename... ctor_arg_types>
     [[nodiscard]] static move_only_function<owner_signature> make(ctor_arg_types&&... args) noexcept(move_only_function_fits_inline<stored_type> && std::is_nothrow_constructible_v<stored_type, ctor_arg_types&&...>) {
         move_only_function<owner_signature> owner;

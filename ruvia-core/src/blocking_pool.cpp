@@ -161,9 +161,7 @@ struct blocking_pool::impl_type final {
                 // post() whose task threw with nobody to receive it.
                 report_unhandled_failure("blocking pool task", std::current_exception());
             }
-            // The claimed node stays exclusive until recycling. Retire its
-            // completion outside the lock without first relocating the task.
-            node.task_ = nullptr;
+            detail::function_access::retire_task(node.task_);
 
             lock.lock();
             node.next_ = free_head_;
@@ -200,7 +198,7 @@ struct blocking_pool::impl_type final {
         while (discarded != nullptr) {
             auto* const node = discarded;
             discarded = node->next_;
-            node->task_ = nullptr;
+            detail::function_access::retire_task(node->task_);
         }
         {
             std::lock_guard lock(mutex_);
@@ -402,7 +400,7 @@ post_status detail::blocking_pool_access::post_factory(std::shared_ptr<state_typ
         slot = factory();
     }, [](post_status status, move_only_function<void()>* rejected) noexcept {
         if (rejected != nullptr) {
-            *rejected = nullptr;
+            function_access::retire_task(*rejected);
         }
         return status;
     });

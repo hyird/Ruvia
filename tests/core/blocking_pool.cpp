@@ -219,7 +219,7 @@ struct reentrant_discarded_task final {
     }
 };
 
-enum class move_action : std::uint8_t { query,
+enum class move_action : std::uint8_t { stop_after_run,
     post,
     stop,
     join,
@@ -229,10 +229,9 @@ struct reentrant_move_state final {
     blocking_pool* pool_{};
     move_action action_{};
     std::atomic<int> moves_{};
-    std::atomic<int> queries_{};
     std::atomic<int> destroyed_{};
     std::atomic<int> ran_{};
-    std::binary_semaphore ran_signal_{0};
+    std::binary_semaphore retired_{0};
     post_status nested_status_{post_status::accepted};
     bool join_rejected_{false};
 };
@@ -247,7 +246,9 @@ struct reentrant_moving_task final {
         owns_(std::exchange(other.owns_, false)) {
         const auto move = state_->moves_.fetch_add(1) + 1;
         static_cast<void>(state_->pool_->stats());
-        state_->queries_.fetch_add(1);
+        if (state_->action_ == move_action::stop_after_run && state_->ran_.load() != 0) {
+            state_->pool_->request_stop();
+        }
         if (move == 3) {
             if (state_->action_ == move_action::post) {
                 state_->nested_status_ = state_->pool_->post([] {}).status();
@@ -265,14 +266,13 @@ struct reentrant_moving_task final {
     }
     ~reentrant_moving_task() {
         static_cast<void>(state_->pool_->stats());
-        state_->queries_.fetch_add(1);
         if (owns_) {
             state_->destroyed_.fetch_add(1);
+            state_->retired_.release();
         }
     }
     void operator()() const noexcept {
         state_->ran_.fetch_add(1);
-        state_->ran_signal_.release();
     }
 
     reentrant_move_state* state_;
@@ -280,7 +280,7 @@ struct reentrant_moving_task final {
 };
 
 bool test_callable_moves_and_destruction_can_query_pool() {
-    for (const auto action : {move_action::query, move_action::post}) {
+    for (const auto action : {move_action::stop_after_run, move_action::post}) {
         thread_gate gate;
         reentrant_move_state state;
         blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 1});
@@ -295,10 +295,16 @@ bool test_callable_moves_and_destruction_can_query_pool() {
             pool.join();
             return false;
         }
-        state.ran_signal_.acquire();
+        state.retired_.acquire();
+        if (action == move_action::stop_after_run && !pool.post([] {}).accepted()) {
+            return false;
+        }
         pool.join();
         const auto finished = pool.stats();
-        if (queued.queued_ != 1 || finished.completed_ != 2 || finished.running_ != 0 || state.moves_.load() < 4 || state.queries_.load() < 4 || state.ran_.load() != 1 || state.destroyed_.load() != 1 || (action == move_action::post && (state.nested_status_ != post_status::queue_full || finished.rejected_ != 1))) {
+        if (queued.queued_ != 1 || finished.running_ != 0 || state.ran_.load() != 1 || state.destroyed_.load() != 1) {
+            return false;
+        }
+        if (action == move_action::post && (state.nested_status_ != post_status::queue_full || finished.rejected_ != 1 || finished.completed_ != 2)) {
             return false;
         }
     }

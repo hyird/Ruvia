@@ -779,7 +779,7 @@ bool event_loop::defer_cleanup_task(move_only_function<move_only_function<void()
         cleanup_control(cleanup_control&&) noexcept = default;
         ~cleanup_control() {
             if (state_) {
-                task_ = nullptr;
+                detail::function_access::retire_task(task_);
                 state_->retirement_.finish();
             }
         }

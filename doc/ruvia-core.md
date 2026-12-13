@@ -278,6 +278,7 @@ flowchart LR
 | 无主失败 | [`report_unhandled_failure`](#api-failure-report-h) | 被放弃根任务在无失败出口时、`task_scope` 未 join 的子任务失败、`blocking_pool::post` 回调抛异常、未 join 池或客户端后台关闭的未观测失败 |
 
 - **统一成功谓词**：`delivery_result`、`wait_result`、`blocking_result` 与 `asio_completion` 统一提供 `ok() const noexcept`，分别等价于 `accepted()`、`has_value()`、`completed()` 与 `!code()`。
+- **投递回调退役**：`worker_ref::post*`、`defer_completion`、`event_loop::defer_cleanup` 与 `blocking_pool::post` 的任务返回或抛出后，在队列锁外原位销毁，不再调用目标的移动构造函数。准入及交付前仍可能移动目标。
 - **投递回调失败**：经 `worker_ref::post*` / `defer_completion` 投递到 Worker 的回调若抛出异常，即为该 Worker 的运行时失败；失败交给其失败出口（池、挂载或 `worker_runtime` 钩子），Worker 停止接收，队列中尚未执行的回调被销毁而不调用。相比之下，直接经 [`blocking_pool::post`](#api-blocking-pool-h) 投递的回调抛异常不会停止阻塞池，而是以 `"blocking pool task"` 交由 `report_unhandled_failure` 上报。
 
 ### 2.6 成功、错误、取消与回收
