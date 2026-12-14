@@ -442,8 +442,12 @@ http2_output_batch_result http2_engine::drain_output_batch(std::size_t max_bytes
 // --- event queue --------------------------------------------------------------
 
 std::optional<http2_event> http2_engine::next_event(http_received_data_target& credit_target) & {
-    auto event = events_.next([&credit_target](const http2_data_record& record) {
-        return http2_event(http_stream_event_access::make<http_stream_data_event>(record.stream_id_, record.kind_, as_bytes(record.bytes_), false, credit_target));
+    auto event = events_.next([&credit_target]<typename record_type>(record_type&& record) {
+        if constexpr (std::is_same_v<record_type, http2_data_record>) {
+            return http2_event(http_stream_event_access::make<http_stream_data_event>(record.stream_id_, record.kind_, byte_view{record.bytes_, record.size_}, false, credit_target));
+        } else {
+            return http2_event(std::move(record));
+        }
     });
     // DATA in the same feed can satisfy the upload before the owner sees HEADERS.
     auto* head = event ? event->request_head() : nullptr;

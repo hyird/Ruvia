@@ -393,7 +393,7 @@ int http3_connection::impl::end_stream_callback(nghttp3_conn*, std::int64_t stre
             self.publish(detail::http_stream_event_access::make<http_stream_message_end_event>(static_cast<http_stream_id>(stream_id), std::move(trailers->fields_), semantics, trailers->budget_));
             stream->trailers_.reset();
         } else {
-            self.publish(detail::http_stream_event_access::make<http_stream_message_end_event>(static_cast<http_stream_id>(stream_id), http_field_block{}, semantics));
+            self.events_.push_message_end(static_cast<http_stream_id>(stream_id), semantics);
         }
     });
 }

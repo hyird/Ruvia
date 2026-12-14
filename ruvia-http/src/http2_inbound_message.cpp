@@ -13,6 +13,7 @@
 #include "http2_engine.h"
 #include "http2_stream_state.h"
 #include "http_binary_message.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http2_push.h"
@@ -367,7 +368,7 @@ void http2_engine::emit_request_headers(http2_stream_state& stream, http_stream_
         return;
     }
     if (remote_closed) {
-        publish(http_stream_event_access::make<http_stream_message_end_event>(stream_id, http_field_block{}, stream.remote_content().message_content_semantics()));
+        events_.push_message_end(stream_id, stream.remote_content().message_content_semantics());
     }
     retire_stream_if_complete(&stream);
 }
@@ -385,7 +386,7 @@ void http2_engine::emit_final_response_head(http2_stream_state& stream, http_cli
         return;
     }
     if (remote_closed) {
-        publish(http_stream_event_access::make<http_stream_message_end_event>(stream_id, http_field_block{}, stream.remote_content().message_content_semantics()));
+        events_.push_message_end(stream_id, stream.remote_content().message_content_semantics());
     }
     retire_stream_if_complete(&stream);
 }
@@ -413,8 +414,9 @@ int http2_engine::on_data_chunk_recv(std::uint8_t, std::uint32_t stream_id, std:
     // Only a queued chunk can return credit. nghttp2 accounts for padding
     // separately; the debt is exactly the borrowed payload's length.
     const auto publish_data = [this, stream, stream_id, data](http_stream_data_kind kind) {
-        events_.push_data(http2_data_record{stream_id, kind, data});
-        stream->add_window_debt(static_cast<std::uint32_t>(data.size()));
+        const auto size = static_cast<std::uint32_t>(data.size());
+        events_.push_data(http2_data_record{.bytes_ = as_bytes(data).data(), .stream_id_ = stream_id, .size_ = size, .kind_ = kind});
+        stream->add_window_debt(size);
         return 0;
     };
     const auto& remote = stream->remote_receive();
@@ -472,7 +474,7 @@ void http2_engine::finish_data_frame(http2_stream_state& stream) {
             return;
         }
         (void)stream.finish_remote_content();
-        publish(http_stream_event_access::make<http_stream_message_end_event>(stream_id, http_field_block{}, stream.remote_content().message_content_semantics()));
+        events_.push_message_end(stream_id, stream.remote_content().message_content_semantics());
     } else {
         reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
         return;

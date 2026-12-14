@@ -377,8 +377,8 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
 }
 
 std::optional<http3_event> http3_connection::next_event() & {
-    return impl_->events_.next([](http_stream_data_event& chunk) noexcept {
-        return http3_event(std::move(chunk));
+    return impl_->events_.next([](auto&& event) noexcept {
+        return http3_event(std::move(event));
     });
 }
 

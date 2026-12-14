@@ -66,9 +66,11 @@ namespace ruvia::detail {
 // credit to the connection owner endpoint when the event is taken.
 // The bytes borrow the accepted feed() input until the next consuming feed().
 struct http2_data_record final {
+    const std::byte* bytes_;
     std::uint32_t stream_id_;
+    // nghttp2 delivers at most one frame's payload per callback (RFC 9113 §4.1).
+    std::uint32_t size_ : 24;
     http_stream_data_kind kind_;
-    std::string_view bytes_;
 };
 
 // Sole owner of HTTP/2 outbound bytes and their consumed prefix. nghttp2

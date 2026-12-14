@@ -376,6 +376,74 @@ TEST(Ruvia, http2_interleaved_uploads_keep_wire_order_and_gate_input_until_the_l
     EXPECT_FALSE(server.next_event());
 }
 
+TEST(Ruvia, http2_large_data_frame_preserves_payload_and_full_stream_id) {
+    constexpr std::uint32_t frame_size = 65536;
+    constexpr ruvia::http_stream_id id = 0x7fffffffU;
+    auto server = ruvia::http2_connection::server({.initial_window_size_ = frame_size, .max_frame_size_ = frame_size});
+    (void)ruvia::test::drain_output(server);
+
+    std::string wire(ruvia::http2_client_preface);
+    append_peer_settings(wire);
+    append_frame(wire, ruvia::http2_frame_type::settings, 0x1, 0, {});
+    std::string block;
+    ruvia::hpack_encoder::encode_header(block, ":method", "POST");
+    ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
+    ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
+    ruvia::hpack_encoder::encode_header(block, ":path", "/");
+    append_frame(wire, ruvia::http2_frame_type::headers, 0x4, id, block);
+    const std::string payload(frame_size, 'x');
+    append_frame(wire, ruvia::http2_frame_type::data, 0x1, id, payload);
+    ASSERT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
+    const auto head = server.next_event();
+    ASSERT_TRUE(head && head->request_head());
+    std::optional<ruvia::http_received_data_credit> credit;
+    take_upload_data(server, id, payload, ruvia::http_stream_end::end_stream, credit);
+}
+
+TEST(Ruvia, http2_consecutive_empty_ends_preserve_order_around_trailers_and_gate_the_next_feed) {
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server();
+    const ruvia::http_request_head_view upload{.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()};
+    std::array<ruvia::http_stream_id, 4> ids{};
+    for (auto& id : ids) {
+        const auto stream = client.submit_request_head(upload);
+        ASSERT_TRUE(stream);
+        id = *stream;
+    }
+    const auto heads = ruvia::test::drain_output(client);
+    ASSERT_EQ(server.feed(heads), ruvia::http2_feed_status::accepted);
+    for (const auto id : ids) {
+        const auto head = server.next_event();
+        ASSERT_TRUE(head && head->request_head());
+        ASSERT_EQ(head->request_head()->stream_id(), id);
+    }
+
+    ASSERT_EQ(client.finish_stream(ids[2]), ruvia::http_finish_status::accepted);
+    ASSERT_EQ(client.finish_stream(ids[0]), ruvia::http_finish_status::accepted);
+    ASSERT_EQ(client.finish_request(ids[1], {{"x-end", "kept"}}), ruvia::http_finish_status::accepted);
+    ASSERT_EQ(client.finish_stream(ids[3]), ruvia::http_finish_status::accepted);
+    const auto ends = ruvia::test::drain_output(client);
+    ASSERT_EQ(server.feed(ends), ruvia::http2_feed_status::accepted);
+    ASSERT_TRUE(client.submit_request_head(upload));
+    const auto next = ruvia::test::drain_output(client);
+    for (const auto id : {ids[2], ids[0], ids[1], ids[3]}) {
+        EXPECT_EQ(server.feed(next), ruvia::http2_feed_status::events_pending);
+        const auto event = server.next_event();
+        ASSERT_TRUE(event && event->message_end());
+        const auto& end = *event->message_end();
+        EXPECT_EQ(end.stream_id(), id);
+        if (id == ids[1]) {
+            ASSERT_EQ(end.trailers().size(), 1U);
+            EXPECT_EQ(end.trailers().front().value(), "kept");
+        } else {
+            EXPECT_TRUE(end.trailers().empty());
+        }
+    }
+    ASSERT_EQ(server.feed(next), ruvia::http2_feed_status::accepted);
+    const auto head = server.next_event();
+    EXPECT_TRUE(head && head->request_head());
+}
+
 TEST(Ruvia, http2_public_client_reset_before_terminal_events_drain_keeps_events_readable) {
     auto client = ruvia::http2_connection::client({});
     const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "POST", .scheme_ = "https", .authority_ = "example.test", .target_ = "/", .content_ = ruvia::http_request_content_plan::streaming()});
