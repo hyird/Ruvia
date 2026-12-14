@@ -1109,6 +1109,44 @@ TEST(Ruvia, static_selected_encodings_revalidate_only_their_own_representation) 
     ruvia::test::run_worker_tasks(attachment, run());
 }
 
+TEST(Ruvia, static_directory_negotiation_tracks_sidecar_only_refreshes) {
+    namespace fs = std::filesystem;
+    const ruvia::test::scoped_temp_directory directory("ruvia_directory_sidecar");
+    const auto docs = directory.path() / "docs";
+    fs::create_directory(docs);
+    const auto index = docs / "index.html";
+    const auto sidecar = docs / "index.html.gz";
+    const std::string content(512, 'a');
+    ASSERT_TRUE((std::ofstream(index, std::ios::binary) << content).good());
+    const auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, content, {.max_encoded_bytes_ = content.size()});
+    ASSERT_TRUE(encoded);
+    ruvia::document_root_publisher publisher({.root_ = directory.path(), .refresh_interval_ = std::nullopt});
+    static_file_test_request request;
+    request.add_header({"Accept-Encoding", "gzip, identity;q=0"});
+    const auto serve = [&](const ruvia::static_root& root) {
+        return with_static_context(request, [&](ruvia::context& ctx) -> ruvia::task<ruvia::http_response> {
+            return ctx.static_file(root, {.relative_path_ = "docs/", .negotiate_precompressed_ = true});
+        });
+    };
+    const auto initial = publisher.snapshot();
+    EXPECT_EQ(serve(*initial).status(), ruvia::http_status::not_acceptable);
+    ASSERT_TRUE((std::ofstream(sidecar, std::ios::binary) << *encoded).good());
+    fs::last_write_time(sidecar, fs::last_write_time(index) + std::chrono::hours(1));
+    ASSERT_TRUE(publisher.refresh_now());
+    const auto compressed = publisher.snapshot();
+    EXPECT_FALSE(compressed->find("docs/index.html.gz"));
+    const auto response = serve(*compressed);
+    ASSERT_EQ(response.status(), ruvia::http_status::ok);
+    EXPECT_EQ(response.header("Content-Encoding"), "gzip");
+    EXPECT_EQ(response.body(), *encoded);
+
+    fs::remove(sidecar);
+    ASSERT_TRUE(publisher.refresh_now());
+    EXPECT_EQ(serve(*publisher.snapshot()).status(), ruvia::http_status::not_acceptable);
+    const auto retained = serve(*compressed);
+    EXPECT_EQ(retained.body(), *encoded);
+}
+
 TEST(Ruvia, static_file_if_range_dates_do_not_authorize_partial_responses) {
     namespace fs = std::filesystem;
     using ruvia::http_header_view;

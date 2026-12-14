@@ -549,13 +549,9 @@ struct context_access final {
     [[nodiscard]] static task<http_response> file(context& context_value, file_response_options options, response_options head);
     [[nodiscard]] static task<http_response> static_file(context& context_value, const static_root& root, static_file_response_options options, response_options head);
 
-    // The response for an indexed entry already resolved below `root`. The
-    // representation is selected and the content type copied before the task
-    // is returned, so `relative` and `content_type_value` are read only by
-    // this call; `root` and `base_entry` (a view into it) must outlive the
-    // task, which opens a file-backed entry on the blocking pool. `head`
-    // carries the caller's response_options (see make_response).
-    [[nodiscard]] static task<http_response> static_file_resolved(context& context_value, const static_root& root, std::string_view relative, std::string_view content_type_value, static_root_entry_view base_entry, static_file_selection_mode mode, http_response head);
+    // `base_entry` belongs to `root`. Select synchronously, pinning its
+    // snapshot and owning the override before returning a file-backed task.
+    [[nodiscard]] static task<http_response> static_file_resolved(context& context_value, const static_root& root, const static_root_entry& base_entry, std::string_view content_type_value, static_file_selection_mode mode, http_response head);
 
     [[nodiscard]] static http_response make_static_json_response(static_text json_body, const response_options& options) {
         auto response = make_response(options);

@@ -1,10 +1,8 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -12,8 +10,8 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "fnv1a.h"
@@ -22,68 +20,12 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_date.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/static_root.h"
 
 namespace ruvia::detail {
-
-[[nodiscard]] inline bool is_windows_drive_path(std::string_view path) noexcept {
-    if (path.size() < 2 || path[1] != ':') {
-        return false;
-    }
-    const auto c = path.front();
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
-// Web static-file path policy: validate a decoded file path relative to the
-// configured document root. '/' and '\\' both separate segments; a "." or ".."
-// segment, an empty interior segment, a NUL, or an absolute or drive path is
-// rejected (403) rather than resolved. Requests carrying a dot segment never
-// reach a route, and a decoded parameter could otherwise hide one behind an
-// encoded separator ("sub%2F..%2Fsecret") that no route or path scope saw, so
-// every caller fails closed instead of resolving it. A final separator names
-// the directory itself and is dropped. The input is borrowed when it is
-// already canonical; only a '\\' separator rebuilds it in `storage`.
-[[nodiscard]] inline std::optional<std::string_view> normalize_static_relative_path(std::string_view input, std::string& storage) {
-    if (input.empty()) {
-        return input;
-    }
-    if (input.front() == '/' || input.front() == '\\' || is_windows_drive_path(input)) {
-        return std::nullopt;
-    }
-
-    constexpr std::string_view stop_bytes("/\\\0", 3);
-    bool backslash = false;
-    std::size_t cursor_value = 0;
-    for (;;) {
-        const auto stop = input.find_first_of(stop_bytes, cursor_value);
-        const auto end = stop == std::string_view::npos ? input.size() : stop;
-        const auto segment = input.substr(cursor_value, end - cursor_value);
-        if (segment == "." || segment == "..") {
-            return std::nullopt;
-        }
-        if (stop == std::string_view::npos) {
-            break;
-        }
-        if (input[stop] == '\0' || segment.empty()) {
-            return std::nullopt;
-        }
-        backslash = backslash || input[stop] == '\\';
-        cursor_value = stop + 1;
-    }
-
-    auto canonical = input;
-    if (canonical.back() == '/' || canonical.back() == '\\') {
-        canonical.remove_suffix(1);
-    }
-    if (!backslash) {
-        return canonical;
-    }
-    storage.assign(canonical.data(), canonical.size());
-    std::ranges::replace(storage, '\\', '/');
-    return storage;
-}
 
 enum class static_root_lookup_status : std::uint8_t {
     found,
@@ -109,6 +51,10 @@ struct static_root_config_storage final {
 
     friend bool operator==(const static_root_config_storage&, const static_root_config_storage&) = default;
 
+    [[nodiscard]] bool file_type_allowed(std::string_view extension) const noexcept;
+    [[nodiscard]] std::string_view content_type_for(std::string_view extension) const& noexcept RUVIA_LIFETIMEBOUND;
+    std::string_view content_type_for(std::string_view) const&& = delete;
+
     std::string cache_control_;
     std::string index_file_;
     std::string default_content_type_;
@@ -120,9 +66,6 @@ struct static_root_config_storage final {
     static_dotfile_policy dotfiles_{static_dotfile_policy::deny};
 };
 
-[[nodiscard]] bool file_type_allowed(std::string_view extension, const static_root_config_storage& config);
-
-[[nodiscard]] std::string content_type_for(std::string_view extension, const static_root_config_storage& config);
 struct static_root_precompression_options final {
     bool gzip_{false};
     bool brotli_{false};
@@ -160,43 +103,80 @@ struct static_root_resident_options final {
     }
 };
 
-// Snapshots built by one refresher reuse an unchanged file's encoded bytes
-// instead of copying them: the buffer is immutable and shared by every
-// snapshot that indexes the same file version.
+inline constexpr std::size_t static_file_etag_size = 2U + 2U * sizeof(std::uint64_t);
+
+template <std::size_t width>
+[[nodiscard]] std::string_view static_validator_text(const std::optional<std::array<char, width>>& bytes RUVIA_LIFETIMEBOUND) noexcept {
+    return bytes ? std::string_view(bytes->data(), width) : std::string_view{};
+}
+
+struct static_root_entry;
+
+// Encoded bytes can be shared with a later snapshot. Their modification
+// time is always the identity file's, but their strong ETag is not.
 struct static_root_memory_variant final {
-    http_content_coding content_coding_{http_content_coding::identity};
     std::shared_ptr<const std::string> bytes_;
-    std::uint64_t modified_token_{0};
-    std::time_t modified_seconds_{0};
-    std::string etag_;
-    std::string last_modified_;
+    std::optional<std::array<char, static_file_etag_size>> etag_;
+};
+
+struct static_root_variant final {
+    http_content_coding content_coding_;
+    std::variant<const static_root_entry*, static_root_memory_variant> source_;
+};
+
+// Borrows one sealed snapshot. A sidecar supplies its own file metadata;
+// a generated variant shares the identity file's metadata.
+struct static_file_representation final {
+    const static_root_entry& entry_;
+    http_content_coding content_coding_{http_content_coding::identity};
+    const static_root_memory_variant* memory_variant_{nullptr};
 };
 
 struct static_root_entry final {
-    std::string relative_path_;
     http_native_path_string file_path_;
-    std::string content_type_;
-    std::uint64_t size_{0};
-    http_response_file_identity identity_{http_response_file_identity::unchecked()};
-    std::uint64_t modified_token_{0};
-    std::time_t modified_seconds_{0};
-    std::string etag_;
-    std::string last_modified_;
+#if defined(__unix__)
+    // The URL key is a suffix of the native path. Store the offset, not a
+    // self-reference that would break when sorting short strings.
+    std::size_t relative_offset_{0};
+#else
+    std::string relative_path_;
+#endif
+    // Borrows a literal or the nonmovable snapshot's sealed configuration.
+    std::string_view content_type_;
+    response_file_snapshot snapshot_;
+    std::optional<std::array<char, static_file_etag_size>> etag_;
+    std::optional<std::array<char, http_imf_fixdate_size>> last_modified_;
     bool directly_servable_{true};
-    std::vector<static_root_memory_variant> memory_variants_;
-    // The file's bytes as indexed, when the snapshot keeps it resident. Shared
-    // with later snapshots that index the same file version.
+    http_response_coding_candidates codings_{http_response_coding_candidates::identity_only()};
+    std::vector<static_root_variant> variants_;
     std::shared_ptr<const std::string> resident_bytes_;
+
+    [[nodiscard]] std::string_view relative_path() const& noexcept RUVIA_LIFETIMEBOUND {
+#if defined(__unix__)
+        return {file_path_.data() + relative_offset_, file_path_.size() - relative_offset_};
+#else
+        return relative_path_;
+#endif
+    }
+    std::string_view relative_path() const&& = delete;
+
+    [[nodiscard]] std::optional<static_file_representation> select(const http_response_coding_selection& selection) const& noexcept;
+    std::optional<static_file_representation> select(const http_response_coding_selection&) const&& = delete;
+};
+
+struct static_root_directory final {
+    std::string relative_path_;
+    const static_root_entry* index_{nullptr};
 };
 
 struct static_root_state final {
     http_native_path_string root_;
-    static_root_config_storage config_;
+    const static_root_config_storage config_;
+    // Directory and sidecar links are bound after the final sort. Never
+    // relocate entries after that point, even while preparing resident bytes.
     std::vector<static_root_entry> entries_;
-    std::vector<std::string> directories_;
+    std::vector<static_root_directory> directories_;
     std::size_t servable_count_{0};
-    std::uint64_t fingerprint_{0};
-    bool has_sidecars_{false};
 #if defined(__unix__)
     // The indexed root, opened once: the index snapshot and each request
     // open entries beneath it. Shared with every static_root_entry_open, so
@@ -215,161 +195,6 @@ struct static_root_state final {
     static_root_state& operator=(const static_root_state&) = delete;
     static_root_state(static_root_state&&) = delete;
     static_root_state& operator=(static_root_state&&) = delete;
-};
-
-class static_root_memory_variant_view final {
-public:
-    [[nodiscard]] http_content_coding content_coding() const noexcept {
-        return content_coding_;
-    }
-
-    [[nodiscard]] const std::shared_ptr<const std::string>& bytes_owner() const noexcept {
-        return *bytes_;
-    }
-
-    [[nodiscard]] std::uint64_t size() const noexcept {
-        return static_cast<std::uint64_t>((*bytes_)->size());
-    }
-
-    [[nodiscard]] std::uint64_t modified_token() const noexcept {
-        return modified_token_;
-    }
-
-    [[nodiscard]] std::time_t modified_seconds() const noexcept {
-        return modified_seconds_;
-    }
-
-    [[nodiscard]] std::string_view etag() const noexcept {
-        return etag_;
-    }
-
-    [[nodiscard]] std::string_view last_modified() const noexcept {
-        return last_modified_;
-    }
-
-private:
-    friend class static_root_entry_view;
-
-    static_root_memory_variant_view(http_content_coding content_coding, const std::shared_ptr<const std::string>& bytes_value, std::uint64_t modified_token, std::time_t modified_seconds, std::string_view etag, std::string_view last_modified) noexcept :
-        content_coding_(content_coding),
-        bytes_(&bytes_value),
-        modified_token_(modified_token),
-        modified_seconds_(modified_seconds),
-        etag_(etag),
-        last_modified_(last_modified) {}
-
-    http_content_coding content_coding_;
-    const std::shared_ptr<const std::string>* bytes_;
-    std::uint64_t modified_token_;
-    std::time_t modified_seconds_;
-    std::string_view etag_;
-    std::string_view last_modified_;
-};
-
-class static_root_entry_view final {
-public:
-    [[nodiscard]] const http_native_path_char* file_path() const noexcept {
-        return file_path_;
-    }
-
-    [[nodiscard]] std::string_view content_type() const noexcept {
-        return content_type_;
-    }
-
-    [[nodiscard]] std::string_view get_cache_control() const noexcept {
-        return cache_control_;
-    }
-
-    [[nodiscard]] std::string_view etag() const noexcept {
-        return etag_;
-    }
-
-    [[nodiscard]] std::string_view last_modified() const noexcept {
-        return last_modified_;
-    }
-
-    [[nodiscard]] std::uint64_t size() const noexcept {
-        return size_;
-    }
-
-    [[nodiscard]] http_response_file_identity identity() const noexcept {
-        return identity_;
-    }
-
-    [[nodiscard]] std::uint64_t modified_token() const noexcept {
-        return modified_token_;
-    }
-
-    [[nodiscard]] std::time_t modified_seconds() const noexcept {
-        return modified_seconds_;
-    }
-
-    [[nodiscard]] static_range_request_policy range_requests() const noexcept {
-        return range_requests_;
-    }
-
-    [[nodiscard]] static_response_validator_policy response_validators() const noexcept {
-        return response_validators_;
-    }
-
-    [[nodiscard]] bool directly_servable() const noexcept {
-        return directly_servable_;
-    }
-
-    [[nodiscard]] bool has_memory_variants() const noexcept {
-        return memory_variants_ != nullptr && !memory_variants_->empty();
-    }
-
-    [[nodiscard]] std::optional<static_root_memory_variant_view> memory_variant(http_content_coding coding) const noexcept {
-        if (memory_variants_ == nullptr) {
-            return std::nullopt;
-        }
-        for (const auto& variant : *memory_variants_) {
-            if (variant.content_coding_ == coding) {
-                return static_root_memory_variant_view(variant.content_coding_, variant.bytes_, variant.modified_token_, variant.modified_seconds_, variant.etag_, variant.last_modified_);
-            }
-        }
-        return std::nullopt;
-    }
-
-    // The file's indexed bytes when the snapshot keeps them in memory.
-    [[nodiscard]] const std::shared_ptr<const std::string>* resident_bytes() const noexcept {
-        return resident_bytes_;
-    }
-
-private:
-    friend class static_root_access;
-
-    static_root_entry_view(const http_native_path_char* file_path, std::string_view content_type_value, std::string_view cache_control_value, std::string_view etag, std::string_view last_modified, std::uint64_t size, http_response_file_identity identity, std::uint64_t modified_token, std::time_t modified_seconds, static_range_request_policy range_requests, static_response_validator_policy response_validators, bool directly_servable, const std::vector<static_root_memory_variant>* memory_variants, const std::shared_ptr<const std::string>* resident_bytes) noexcept :
-        file_path_(file_path),
-        content_type_(content_type_value),
-        cache_control_(cache_control_value),
-        etag_(etag),
-        last_modified_(last_modified),
-        size_(size),
-        identity_(identity),
-        modified_token_(modified_token),
-        modified_seconds_(modified_seconds),
-        range_requests_(range_requests),
-        response_validators_(response_validators),
-        directly_servable_(directly_servable),
-        memory_variants_(memory_variants),
-        resident_bytes_(resident_bytes) {}
-
-    const http_native_path_char* file_path_;
-    std::string_view content_type_;
-    std::string_view cache_control_;
-    std::string_view etag_;
-    std::string_view last_modified_;
-    std::uint64_t size_;
-    http_response_file_identity identity_;
-    std::uint64_t modified_token_;
-    std::time_t modified_seconds_;
-    static_range_request_policy range_requests_;
-    static_response_validator_policy response_validators_;
-    bool directly_servable_;
-    const std::vector<static_root_memory_variant>* memory_variants_;
-    const std::shared_ptr<const std::string>* resident_bytes_;
 };
 
 // One indexed file's open for a response, owning everything it reads: it runs
@@ -412,32 +237,24 @@ private:
     bool checked_;
 };
 
-struct static_file_version;
-
 class static_root_access final {
 public:
     [[nodiscard]] static static_root make(const std::filesystem::path& root, static_root_config_storage config);
-    [[nodiscard]] static static_root_config_storage copy_config(const static_root& root);
-    [[nodiscard]] static std::string_view index_file(const static_root& root) noexcept;
-    [[nodiscard]] static bool has_directory_index(const static_root& root) noexcept;
-    [[nodiscard]] static bool has_sidecars(const static_root& root) noexcept;
-    [[nodiscard]] static std::optional<static_root_entry_view> find(const static_root& root, std::string_view relative_path) noexcept;
-    [[nodiscard]] static std::optional<static_root_entry_view> find_fresh_sidecar(const static_root& root, std::string_view relative_path, static_file_version identity, std::string_view suffix) noexcept;
-    [[nodiscard]] static bool is_indexed_directory(const static_root& root, std::string_view relative_path) noexcept;
-    // Resolves a decoded relative file path the way a static file response
-    // does: normalizes it, falls back to the directory index file, and leaves
-    // the final relative path in `relative` (backed by `storage` when
-    // rewritten). Reports invalid paths via status instead of throwing.
+    [[nodiscard]] static const static_root_config_storage& config(const static_root& root RUVIA_LIFETIMEBOUND) noexcept {
+        return root.state_->config_;
+    }
+
+    // Only the snapshot is borrowed. Neither the request path nor any
+    // normalization scratch is needed after lookup.
     struct lookup_result final {
         static_root_lookup_status status_{static_root_lookup_status::not_found};
-        std::optional<static_root_entry_view> entry_{};
+        const static_root_entry* entry_{nullptr};
     };
-    [[nodiscard]] static lookup_result resolve(const static_root& root, std::string_view& relative, std::string& storage);
-    [[nodiscard]] static std::uint64_t fingerprint(const static_root& root) noexcept;
+    [[nodiscard]] static lookup_result resolve(const static_root& root RUVIA_LIFETIMEBOUND, std::string_view relative);
     [[nodiscard]] static bool same_snapshot(const static_root& left, const static_root& right) noexcept;
-    // Prepare both representations before publication. Reuse previous bytes
-    // only for matching metadata; failed identity checks leave the file backed.
-    static void prepare_bodies(static_root& root, const static_root* previous, const static_root_resident_options& resident, const static_root_precompression_options& precompression);
+    // Bind directory and encoding links once, then populate validators and
+    // resident bytes. Only matching files can reuse previously published bytes.
+    static void seal(static_root& root, const static_root* previous, const static_root_resident_options& resident, const static_root_precompression_options& precompression);
     [[nodiscard]] static std::shared_ptr<const static_root_state> state_owner(const static_root& root) noexcept {
         return root.state_;
     }
@@ -445,97 +262,9 @@ public:
     // blocking pool. `checked` also verifies the opened handle against the
     // indexed identity and size, for a response that sends none of its bytes
     // and so is never checked by the transport.
-    [[nodiscard]] static static_root_entry_open entry_open(const static_root_state& state_value, const static_root_entry_view& entry, bool checked);
-    [[nodiscard]] static static_root_entry_open entry_open(const static_root& root, const static_root_entry_view& entry, bool checked);
-
-private:
-    [[nodiscard]] static static_root_entry_view entry_view(const static_root_state& state, const static_root_entry& entry) noexcept;
-};
-// Above this many entries an index lookup binary-searches instead of scanning.
-inline constexpr std::size_t static_root_linear_lookup_limit = 8;
-
-// Lookup key followed by suffix in the byte-sorted index without assembling
-// the two pieces. Small indexes still use an equality scan.
-template <typename entry_type, typename projection_type>
-[[nodiscard]] const entry_type* find_static_index_entry(const std::vector<entry_type>& entries, std::string_view key, projection_type projection, std::string_view suffix = {}) noexcept {
-    const auto matches = [key, suffix](std::string_view indexed) noexcept {
-        if (suffix.empty()) {
-            return indexed == key;
-        }
-        return indexed.size() >= key.size() && indexed.size() - key.size() == suffix.size() && indexed.starts_with(key) && indexed.ends_with(suffix);
-    };
-    if (entries.size() <= static_root_linear_lookup_limit) {
-        for (const auto& entry : entries) {
-            if (matches(projection(entry))) {
-                return &entry;
-            }
-        }
-        return nullptr;
-    }
-
-    const auto iter = std::ranges::partition_point(entries, [&](const entry_type& entry) noexcept {
-        const std::string_view indexed = projection(entry);
-        if (suffix.empty()) {
-            return indexed < key;
-        }
-        const auto prefix_order = indexed.substr(0, key.size()).compare(key);
-        return prefix_order != 0 ? prefix_order < 0 : indexed.substr(key.size()) < suffix;
-    });
-    return iter != entries.end() && matches(projection(*iter)) ? &*iter : nullptr;
-}
-
-// Precompressed sidecars (foo.js.br / .zst / .gz) in selection preference
-// order: an Accept-Encoding tie resolves br > zstd > gzip. Indexing,
-// precompression and representation selection all read this one table.
-struct static_precompression_sidecar final {
-    std::string_view suffix_;
-    http_content_coding content_coding_;
+    [[nodiscard]] static static_root_entry_open entry_open(const static_root_state& state_value, const static_root_entry& entry, bool checked);
 };
 
-inline constexpr std::array<static_precompression_sidecar, 3> static_precompression_sidecars{{
-    {".br", http_content_coding::brotli},
-    {".zst", http_content_coding::zstd},
-    {".gz", http_content_coding::gzip},
-}};
-
-[[nodiscard]] constexpr bool is_precompressed_sidecar_extension(std::string_view extension) noexcept {
-    for (const auto& sidecar : static_precompression_sidecars) {
-        if (sidecar.suffix_ == extension) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Orders two indexed snapshots of one file by (mtime, change token). A sidecar
-// older than its identity file is never served: presence alone cannot prove
-// its decoded bytes still describe the current resource.
-struct static_file_version final {
-    std::time_t modified_seconds_;
-    std::uint64_t modified_token_;
-
-    [[nodiscard]] constexpr bool at_least_as_new_as(const static_file_version& identity) const noexcept {
-        if (modified_seconds_ != identity.modified_seconds_) {
-            return modified_seconds_ > identity.modified_seconds_;
-        }
-        return modified_token_ >= identity.modified_token_;
-    }
-};
-
-// URL index keys and extension policy use UTF-8 on every platform rather than
-// the system narrow encoding of filesystem::path::generic_string<char>().
-[[nodiscard]] inline std::u8string static_file_utf8_path(const std::filesystem::path& path) {
-    return path.generic_u8string();
-}
-
-[[nodiscard]] inline std::string static_file_utf8_string(const std::filesystem::path& path) {
-    if constexpr (std::is_same_v<std::filesystem::path::value_type, char>) {
-        return path.generic_string();
-    } else {
-        const auto utf8 = static_file_utf8_path(path);
-        return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
-    }
-}
 template <typename char_value_type>
 [[nodiscard]] inline std::basic_string_view<char_value_type> static_file_extension(std::basic_string_view<char_value_type> path) noexcept {
     for (std::size_t i = path.size(); i > 0; --i) {
@@ -550,9 +279,6 @@ template <typename char_value_type>
     return {};
 }
 
-[[nodiscard]] inline std::string lower_static_file_extension_from_utf8(std::string_view utf8_path) {
-    return http_ascii_lowercase(static_file_extension(utf8_path));
-}
 [[nodiscard]] inline std::string_view guess_static_file_content_type_from_extension(std::string_view lower_extension) noexcept {
     switch (lower_extension.size()) {
         case 3U:
@@ -671,8 +397,6 @@ template <typename char_value_type>
 // representation) content coding, so any change to one of them yields a new
 // ETag. Hashing keeps the field short and does not disclose the volume and
 // file index the identity words carry.
-inline constexpr std::size_t static_file_etag_size = 2U + 2U * sizeof(std::uint64_t);
-
 [[nodiscard]] inline std::array<char, static_file_etag_size> format_static_file_snapshot_etag(std::uint64_t size, std::uint64_t modified_token, http_response_file_identity identity, http_content_coding coding = http_content_coding::identity) noexcept {
     auto hash = fnv1a_accumulate_integer(fnv1a_offset_basis, size);
     hash = fnv1a_accumulate_integer(hash, modified_token);
@@ -693,11 +417,6 @@ inline constexpr std::size_t static_file_etag_size = 2U + 2U * sizeof(std::uint6
     return output;
 }
 
-[[nodiscard]] inline std::string make_static_file_snapshot_etag(std::uint64_t size, std::uint64_t modified_token, http_response_file_identity identity, http_content_coding coding = http_content_coding::identity) {
-    const auto formatted = format_static_file_snapshot_etag(size, modified_token, identity, coding);
-    return std::string(formatted.data(), formatted.size());
-}
-
 [[nodiscard]] constexpr static_root_resident_options make_static_root_resident_options(const static_root_options& options) noexcept {
     if (!options.resident_max_bytes_.has_value() || !options.resident_budget_bytes_.has_value()) {
         return {};
@@ -712,48 +431,6 @@ enum class static_file_selection_mode : std::uint8_t {
     identity_only,
     precompressed,
 };
-
-// Which bytes a static route actually serves: the identity file, a
-// precompressed sidecar, or a refresh-built in-memory variant the client
-// accepts.
-class static_file_representation final {
-public:
-    static_file_representation(static_root_entry_view entry_value, http_content_coding content_coding) noexcept :
-        entry_(entry_value),
-        content_coding_(content_coding) {}
-
-    static_file_representation(static_root_entry_view entry_value, static_root_memory_variant_view memory_variant, http_content_coding content_coding) noexcept :
-        entry_(entry_value),
-        memory_variant_(memory_variant),
-        content_coding_(content_coding) {}
-
-    [[nodiscard]] const static_root_entry_view& entry() const& noexcept RUVIA_LIFETIMEBOUND {
-        return entry_;
-    }
-    const static_root_entry_view& entry() const&& = delete;
-
-    [[nodiscard]] const static_root_memory_variant_view* memory_variant() const& noexcept RUVIA_LIFETIMEBOUND {
-        return memory_variant_.has_value() ? &*memory_variant_ : nullptr;
-    }
-    const static_root_memory_variant_view* memory_variant() const&& = delete;
-    [[nodiscard]] http_content_coding content_coding() const noexcept {
-        return content_coding_;
-    }
-
-private:
-    static_root_entry_view entry_;
-    std::optional<static_root_memory_variant_view> memory_variant_;
-    http_content_coding content_coding_;
-};
-
-// Selects the best precompressed sidecar (foo.js.br / .gz / .zst) or
-// refresh-built in-memory variant the request's Accept-Encoding selection
-// accepts -- highest q-value wins, ties resolve br > zstd > gzip. The served
-// bytes are the variant's, so its size/etag/modified describe the wire
-// representation; the caller keeps the original Content-Type. Index lookups
-// only (no per-request filesystem stat). nullopt means no acceptable
-// representation exists.
-[[nodiscard]] std::optional<static_file_representation> select_static_file_representation(const static_root& root, std::string_view relative, const http_response_coding_selection& selection, static_root_entry_view identity);
 
 }  // namespace ruvia::detail
 

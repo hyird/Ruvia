@@ -670,34 +670,19 @@ http_response make_allow_no_content_response(std::uint32_t method_mask, std::spa
 // answers OPTIONS; every other known method is 405 with this Allow set.
 constexpr std::uint32_t document_root_method_mask = (1U << static_cast<unsigned>(http_known_method::get)) | (1U << static_cast<unsigned>(http_known_method::head)) | (1U << static_cast<unsigned>(http_known_method::options));
 
-// Outcome of probing the document root for an unrouted request: nothing there,
-// a complete GET/HEAD response, or an existing resource asked with another
-// method, which the dispatcher answers with 405 or an OPTIONS Allow set.
-struct document_root_probe final {
-    std::optional<detail::static_root_entry_view> entry_;
-    std::string_view relative_{};
-};
-
-[[nodiscard]] document_root_probe probe_document_root_resource(const detail::document_root_binding& document_root, const http_request& request, std::optional<std::string>& decoded, std::optional<std::string>& storage) {
-    const auto* const root = document_root.root();
+// The request's document-root lease keeps the result alive through middleware.
+[[nodiscard]] const detail::static_root_entry* probe_document_root_resource(const static_root& root, const http_request& request) {
     // Only an origin-form path names a document-root resource: a CONNECT
     // authority or "OPTIONS *" reaches here unrouted as well and must not be
     // probed as a file name. resolve() has already rejected dot segments.
     // static_file takes a decoded file path: decode it here, once, so a name
     // holding an encoded octet ("%20", UTF-8) resolves (RFC 3986 2.1, 6.2.2.2).
-    if (root == nullptr || !request.path().starts_with('/') || request.path().find("//") != std::string_view::npos) {
-        return {};
+    if (!request.path().starts_with('/') || request.path().find("//") != std::string_view::npos) {
+        return nullptr;
     }
-    const auto path = decode_url_component(request.path(), decoded.emplace(), url_decode_mode::path);
-    if (!path) {
-        return {};
-    }
-    auto relative = path->substr(1);
-    auto resolved = detail::static_root_access::resolve(*root, relative, storage.emplace());
-    if (!resolved.entry_.has_value()) {
-        return {};
-    }
-    return {.entry_ = resolved.entry_, .relative_ = relative};
+    std::string decoded;
+    const auto path = decode_url_component(request.path(), decoded, url_decode_mode::path);
+    return path ? detail::static_root_access::resolve(root, path->substr(1)).entry_ : nullptr;
 }
 
 }  // namespace
@@ -726,16 +711,15 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             // responses that still pass through the unmatched-request chain,
             // like every other answer to a request no route matched. A
             // rejected target is answered by the not-found path alone.
-            std::optional<std::string> decoded_fallback_path;
-            std::optional<std::string> fallback_path_storage;
-            const auto fallback_probe = resolution.rejected() != nullptr || document_root.root() == nullptr ? document_root_probe{} : probe_document_root_resource(document_root, request, decoded_fallback_path, fallback_path_storage);
+            const auto* root = document_root.root();
+            const auto* fallback = resolution.rejected() != nullptr || root == nullptr ? nullptr : probe_document_root_resource(*root, request);
             const auto method = request.known_method();
             std::optional<detail::scoped_route_context> unmatched_scoped;
-            if (fallback_probe.entry_.has_value() && (method == http_known_method::get || method == http_known_method::head)) {
+            if (fallback != nullptr && (method == http_known_method::get || method == http_known_method::head)) {
                 auto& context_value = unmatched_scoped.emplace(request, services).context_;
                 detail::context_access::services(context_value).bind_routes(*this);
-                const auto terminal = [&](context& terminal_context) {
-                    return detail::context_access::static_file_resolved(terminal_context, *document_root.root(), fallback_probe.relative_, {}, *fallback_probe.entry_, static_file_mode, http_response{});
+                const auto terminal = [root, fallback, static_file_mode](context& terminal_context) {
+                    return detail::context_access::static_file_resolved(terminal_context, *root, *fallback, {}, static_file_mode, http_response{});
                 };
                 response = co_await run_unmatched_chain(context_value, route_handler(terminal));
                 co_return;
@@ -759,7 +743,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                 // advertise methods most resources reject; answer without one.
                 unmatched_response.emplace(http_response());
                 unmatched_response->status(ruvia::http_status::no_content);
-            } else if (resolution.method_not_allowed() != nullptr || fallback_probe.entry_.has_value()) {
+            } else if (resolution.method_not_allowed() != nullptr || fallback != nullptr) {
                 // The method is known here (registered as an extension token
                 // or built in) but this resource -- a routed path or a
                 // document-root file -- does not support it. Allow names what
@@ -769,7 +753,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                     extension_methods = method_not_allowed->extension_methods();
                     allowed_methods = method_not_allowed->allowed_methods();
                 }
-                if (fallback_probe.entry_.has_value()) {
+                if (fallback != nullptr) {
                     allowed_methods |= document_root_method_mask;
                 }
                 if (request.known_method() == http_known_method::options) {

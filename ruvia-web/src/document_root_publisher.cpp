@@ -36,16 +36,16 @@ namespace {
 
 [[nodiscard]] document_root_snapshot build_initial_snapshot(const std::filesystem::path& root, static_root_config_storage config, const static_root_precompression_options& precompression, const static_root_resident_options& resident) {
     auto initial = static_root_access::make(root, std::move(config));
-    static_root_access::prepare_bodies(initial, nullptr, resident, precompression);
+    static_root_access::seal(initial, nullptr, resident, precompression);
     return std::make_shared<const static_root>(std::move(initial));
 }
 
 [[nodiscard]] document_root_snapshot rebuild_snapshot(const std::filesystem::path& root, const static_root& previous, const static_root_precompression_options& precompression, const static_root_resident_options& resident, const stop_token& stop = {}) {
-    auto candidate = static_root_access::make(root, static_root_access::copy_config(previous));
-    if (stop.stop_requested() || (static_root_access::fingerprint(candidate) == static_root_access::fingerprint(previous) && static_root_access::same_snapshot(candidate, previous))) {
+    auto candidate = static_root_access::make(root, static_root_access::config(previous));
+    if (stop.stop_requested() || static_root_access::same_snapshot(candidate, previous)) {
         return {};
     }
-    static_root_access::prepare_bodies(candidate, &previous, resident, precompression);
+    static_root_access::seal(candidate, &previous, resident, precompression);
     return std::make_shared<const static_root>(std::move(candidate));
 }
 
