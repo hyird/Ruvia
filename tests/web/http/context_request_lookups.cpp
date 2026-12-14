@@ -377,6 +377,28 @@ TEST(Ruvia, context_request_keeps_decoded_scalar_and_singleton_views_when_expand
     }
 }
 
+TEST(Ruvia, context_request_reuses_decoded_groups_without_decoding_their_values_twice) {
+    const std::string prefix(80, 'x');
+    const auto request = make_request("/?left=" + prefix + "%2520&%74ag=first&other=one+two&&tag=%252B&%74%61g=" + prefix + "%2B%00&tag&last=%26");
+    (void)ruvia::test::with_context(request, [&prefix](ruvia::context& context_value) -> ruvia::task<void> {
+        const auto query = context_value.request();
+        const auto left = query.query("left");
+        std::string key = "tag";
+        const auto tags = query.queries(key);
+        key.assign("other");
+        EXPECT_TRUE(query.queries("not-here").empty());
+        EXPECT_EQ(query.unique_query("tag").status_, ruvia::unique_lookup_status::repeated);
+        const auto other = query.queries(key);
+        const auto& fields = query.query_fields();
+        const auto expected = prefix + std::string("+\0", 2);
+        EXPECT_EQ(left, prefix + "%20");
+        EXPECT_TRUE(other.size() == 1 && other.front() == "one two");
+        EXPECT_TRUE(tags.size() == 4 && tags[0] == "first" && tags[1] == "%2B" && tags[2] == expected && tags[3].empty());
+        EXPECT_TRUE(fields.size() == 7 && fields[3].value() == "%2B" && fields[4].value() == expected && fields[6].value() == "&");
+        co_return;
+    });
+}
+
 TEST(Ruvia, context_request_singleton_borrows_the_wire_name_not_the_lookup_argument) {
     const auto request = make_request("/?%61+b=plain&other=one+two&third=%2B");
     (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
@@ -663,7 +685,7 @@ TEST(Ruvia, context_request_query_decodes_names_and_values_in_wire_order) {
 }
 
 TEST(Ruvia, context_request_query_preserves_many_decoded_values) {
-    constexpr std::size_t count = 257;
+    static constexpr std::size_t count = 257;
     std::string target{"/?"};
     for (std::size_t i = 0; i < count; ++i) {
         if (i != 0) {
@@ -674,22 +696,28 @@ TEST(Ruvia, context_request_query_preserves_many_decoded_values) {
 
     auto request = make_request(target);
 
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto& fields_value = context_value.request().query_fields();
-        const auto values = context_value.request().queries("tag");
-        EXPECT_EQ(fields_value.size(), count);
-        EXPECT_EQ(values.size(), count);
-        EXPECT_TRUE(context_value.request().queries("other").empty());
-        if (fields_value.size() == count && values.size() == count) {
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto expected = std::move(std::string("v ").append(std::to_string(i)));
-                EXPECT_EQ(fields_value[i].name(), std::string_view("tag"));
-                EXPECT_EQ(fields_value[i].value(), std::string_view(expected));
-                EXPECT_EQ(values[i], std::string_view(expected));
+    for (const bool enumerate_first : {false, true}) {
+        (void)ruvia::test::with_context(request, [enumerate_first](ruvia::context& context_value) -> ruvia::task<void> {
+            const auto query = context_value.request();
+            if (enumerate_first) {
+                (void)query.query_fields();
             }
-        }
-        co_return;
-    });
+            const auto values = query.queries("tag");
+            EXPECT_TRUE(query.queries("other").empty());
+            const auto& fields_value = query.query_fields();
+            EXPECT_EQ(fields_value.size(), count);
+            EXPECT_EQ(values.size(), count);
+            if (fields_value.size() == count && values.size() == count) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto expected = std::move(std::string("v ").append(std::to_string(i)));
+                    EXPECT_EQ(fields_value[i].name(), std::string_view("tag"));
+                    EXPECT_EQ(fields_value[i].value(), std::string_view(expected));
+                    EXPECT_EQ(values[i], std::string_view(expected));
+                }
+            }
+            co_return;
+        });
+    }
 }
 
 TEST(Ruvia, context_request_queries_preserve_interleaved_wire_order_across_many_names) {
