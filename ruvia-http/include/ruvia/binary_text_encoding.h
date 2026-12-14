@@ -17,6 +17,24 @@ namespace ruvia {
 
 namespace detail {
 
+// Forward decoders may compact in place, but must not overwrite unread input.
+template <typename element_type>
+[[nodiscard]] constexpr bool starts_inside_encoded_text(std::string_view input, element_type* output) noexcept {
+    if (!std::is_constant_evaluated()) {
+        return input.size() > 1 && address_within_range(output, input.data() + 1, input.size() - 1);
+    }
+    // Unrelated pointers cannot be ordered in a constant expression. Only
+    // char output can alias the input without a reinterpret_cast in C++20.
+    if constexpr (std::is_same_v<element_type, char>) {
+        for (std::size_t i = 1; i < input.size(); ++i) {
+            if (output == input.data() + i) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] inline std::size_t forward_encoded_groups(const void* output, const void* input, std::size_t encoded_bytes, std::size_t groups) noexcept {
     if (!address_within_range(input, output, encoded_bytes)) {
         return 0;
@@ -59,7 +77,7 @@ namespace detail {
     if (input.size() % 2 != 0 || input.size() / 2 > output.size()) {
         return std::nullopt;
     }
-    if (!std::is_constant_evaluated() && !input.empty() && static_cast<const void*>(output.data()) != static_cast<const void*>(input.data()) && detail::address_within_range(output.data(), input.data(), input.size())) {
+    if (detail::starts_inside_encoded_text(input, output.data())) {
         return std::nullopt;
     }
     for (std::size_t i = 0; i < input.size() / 2; ++i) {
@@ -381,8 +399,7 @@ enum class base64_decode_padding : std::uint8_t {
     if (decoded_size > output.size()) {
         return std::nullopt;
     }
-    // Overlap needs reinterpret_cast, which constant evaluation excludes.
-    if (!std::is_constant_evaluated() && !data.empty() && static_cast<const void*>(output.data()) != static_cast<const void*>(data.data()) && detail::address_within_range(output.data(), data.data(), data.size())) {
+    if (detail::starts_inside_encoded_text(data, output.data())) {
         return std::nullopt;
     }
     const auto value_of = [charset](char c) noexcept {

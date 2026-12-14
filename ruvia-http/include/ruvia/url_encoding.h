@@ -134,52 +134,37 @@ template <typename visitor_type>
     return true;
 }
 
-namespace detail {
-
-// Consumes one byte from nonempty input, or reports a rejected escape.
-[[nodiscard]] constexpr std::optional<char> consume_url_decoded_byte(std::string_view& input, url_decode_mode mode) noexcept {
-    const char byte = input.front();
-    if (byte == '%') {
-        if (const auto decoded = decode_percent_byte(input, 0)) {
-            if (mode == url_decode_mode::path && (*decoded == '/' || *decoded == '\\')) {
-                return std::nullopt;
-            }
-            input.remove_prefix(3);
-            return static_cast<char>(*decoded);
-        }
-        if (mode != url_decode_mode::form) {
-            return std::nullopt;
-        }
-    }
-    input.remove_prefix(1);
-    return byte == '+' && (mode == url_decode_mode::form || mode == url_decode_mode::strict_form) ? ' ' : byte;
-}
-
-// The cursor never writes ahead of what it has read. An overlapping
-// destination can start at or before the beginning of the source.
-[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes_forward(std::string_view input, std::span<char> output, url_decode_mode mode) noexcept {
-    if (!std::is_constant_evaluated() && !input.empty() && static_cast<const void*>(output.data()) != static_cast<const void*>(input.data()) && detail::address_within_range(output.data(), input.data(), input.size())) {
+// An output starting strictly inside input is rejected before any write.
+// In-place and leftward compaction are safe: each step reads at least as
+// many bytes as it writes. Invalid escapes or insufficient output space may
+// leave a decoded prefix.
+[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes(std::string_view input, std::span<char> output, url_decode_mode mode) noexcept {
+    if (detail::starts_inside_encoded_text(input, output.data())) {
         return std::nullopt;
     }
+    const bool form = mode == url_decode_mode::form || mode == url_decode_mode::strict_form;
     std::size_t size = 0;
-    while (!input.empty()) {
-        const auto byte = consume_url_decoded_byte(input, mode);
-        if (!byte || size >= output.size()) {
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (size == output.size()) {
             return std::nullopt;
         }
-        output[size++] = *byte;
+        char byte = input[i];
+        if (byte == '%') {
+            if (const auto decoded = decode_percent_byte(input, i)) {
+                if (mode == url_decode_mode::path && (*decoded == '/' || *decoded == '\\')) {
+                    return std::nullopt;
+                }
+                byte = static_cast<char>(*decoded);
+                i += 2;
+            } else if (mode != url_decode_mode::form) {
+                return std::nullopt;
+            }
+        } else if (form && byte == '+') {
+            byte = ' ';
+        }
+        output[size++] = byte;
     }
     return size;
-}
-
-}  // namespace detail
-
-// Decodes into `output` (which may start at or before `input` for in-place
-// decoding, or after `input`; starting strictly inside unread `input` is
-// rejected). Returns the decoded size, or no value when `mode` rejects the
-// input or `output` cannot hold all decoded bytes.
-[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes(std::string_view input, std::span<char> output, url_decode_mode mode) noexcept {
-    return detail::decode_url_bytes_forward(input, output, mode);
 }
 
 // Decodes one URL component under `mode`. Returns `input` itself, without

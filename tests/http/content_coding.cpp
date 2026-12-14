@@ -1843,6 +1843,26 @@ std::optional<std::string> url_decode(std::string_view in, ruvia::url_decode_mod
 // Percent-encoding: decoding a component or a form field, validating one, and walking encoded
 // pairs.
 
+TEST(Ruvia, url_decode_rejects_shifted_output_before_writing_at_compile_time_and_runtime) {
+    const auto decode = [](std::size_t offset) {
+        std::array<char, 8> bytes{'a', '%', '2', 'B', '+', '-', '-', '-'};
+        const auto size = ruvia::decode_url_bytes({bytes.data(), 5}, std::span(bytes).subspan(offset), mode_type::form);
+        return std::pair{size, bytes};
+    };
+    constexpr auto shifted = decode(1);
+    EXPECT_FALSE(shifted.first);
+    EXPECT_EQ(std::string_view(shifted.second.data(), shifted.second.size()), "a%2B+---");
+    EXPECT_EQ(decode(1), shifted);
+    constexpr auto in_place = decode(0);
+    ASSERT_EQ(in_place.first, 3U);
+    EXPECT_EQ(std::string_view(in_place.second.data(), *in_place.first), "a+ ");
+    EXPECT_EQ(decode(0), in_place);
+    constexpr auto adjacent = decode(5);
+    ASSERT_EQ(adjacent.first, 3U);
+    EXPECT_EQ(std::string_view(adjacent.second.data() + 5, *adjacent.first), "a+ ");
+    EXPECT_EQ(decode(5), adjacent);
+}
+
 TEST(Ruvia, url_decode_percent) {
     using m_type = ruvia::url_decode_mode;
     EXPECT_EQ(url_decode("hello", m_type::percent).value(), std::string("hello"));

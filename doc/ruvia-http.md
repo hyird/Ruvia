@@ -795,7 +795,7 @@ inline void append_percent_byte(std::string& output, unsigned char byte);
 | `percent_encode_uri_reference(reference, storage)` | 为应用提供的 RFC 3986 URI-reference（例如 `Location` 字段值）补全转义：对在其位置不能字面出现的字节做百分号编码。已有的良构三元组与合法字节逐字节保留，因此正确编码的引用不会被二次编码（§2.4）。`[`、`]` 仅作为 authority 的 IP-literal 定界符保留；相对路径引用的第一段中的 `:` 被编码（§4.2）；userinfo 内的 `@` 被编码，只保留定界用的 `@`（§3.2.1）；只有第一个 `#` 开始片段。无需编码时返回 `reference` 本身且不分配；否则编码结果替换 `storage` 内容并返回其视图。失败（分配或长度错误）保留 `storage` 原内容。 |
 | `percent_encode_url_component(text, storage)` | 单组件编码：仅保留 unreserved 字节，其余（含 `%`、`+`、分隔符、UTF-8 字节）转为大写 `%XX`；空格为 `%20`。无需转义时直接借用输入，否则原子替换 `storage`；支持输入别名。 |
 | `is_valid_url_encoding(value)` | 每个 `%` 是否都开始一个合法三元组。 |
-| `decode_url_bytes(input, output, mode)` | 唯一受界 URL 解码循环：按 `mode` 一遍把 `input` 解码到 `output` 并返回解码长度；`mode` 拒绝、`output` 容量不足以容纳全部解码字节，或 `output` 起点严格落在未读 `input` 内部时返回 `std::nullopt`（`output` 可能已被部分写入）。支持从 `input` 起点或之前开始的就地/前移解码，也支持完全不重叠缓冲。 |
+| `decode_url_bytes(input, output, mode)` | 按 `mode` 解码并返回写入字节数。编译期和运行期均支持就地、前移和不重叠解码；若 `output` 起点严格位于 `input` 内部，写入前即返回 `std::nullopt`。模式拒绝输入或输出容量不足时也返回 `std::nullopt`，此时可能已写入解码前缀。 |
 | `decode_url_component(text, storage, mode)` | 按 `mode` 解码一个 URL 组件。无可解码内容时返回 `text` 本身且不分配；否则解码字节替换 `storage` 内容并返回其视图；`mode` 拒绝时返回 `std::nullopt`，保留 `storage` 的原内容和容量。 |
 
 `decode_url_component()` 与 `percent_encode_uri_reference()` 的借用规则：
