@@ -275,9 +275,13 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
 
     auto slot_index = free_timer_slot_;
     if (slot_index == no_timer_slot) {
-        slot_index = timer_slots_.size();
-        const std::scoped_lock lock(mutex_);
-        timer_slots_.emplace_back();
+        // With no recycled holes, occupied slots (including reservations)
+        // form a prefix followed by any unused storage retained after a burst.
+        slot_index = timer_slots_in_use_;
+        if (slot_index == timer_slots_.size()) {
+            const std::scoped_lock lock(mutex_);
+            timer_slots_.emplace_back();
+        }
     } else {
         free_timer_slot_ = timer_slots_[slot_index].next_free_;
     }
@@ -496,11 +500,8 @@ void worker_dispatcher::release_drained_timer_heap() noexcept {
         } catch (...) {
         }
     }
+    // The entire retained deque is now unused; no holes need linking.
     free_timer_slot_ = no_timer_slot;
-    for (std::size_t index = capacity_; index-- > 0;) {
-        timer_slots_[index].next_free_ = free_timer_slot_;
-        free_timer_slot_ = index;
-    }
 }
 
 void worker_dispatcher::stop_admission_timers() noexcept {
