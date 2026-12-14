@@ -255,12 +255,9 @@ public:
         if (stream_id == 0) {
             return nullptr;
         }
-        if (auto* existing = table_.find(stream_id); existing != nullptr) {
-            return existing;
-        }
         const bool is_push = (stream_id & 1U) == 0;
         if (table_.size() >= max_streams_ || (is_push && push_size_ >= max_push_streams_)) {
-            return nullptr;
+            return table_.find(stream_id);
         }
         auto [created, inserted] = table_.try_emplace(stream_id, stream_id);
         if (inserted && is_push) {

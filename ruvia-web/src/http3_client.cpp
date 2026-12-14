@@ -350,7 +350,7 @@ public:
     void bind_stream_id(stream& item, http_stream_id id) {
         unlink_unassigned(item);
         item.id_ = id;
-        (void)active_streams_.try_emplace(id, &item);
+        (void)active_streams_.try_emplace(id, item);
     }
 
     void release_stream_id(stream& item) noexcept {
@@ -378,8 +378,8 @@ public:
 
     void wake_all_streams() noexcept {
         wake_unassigned();
-        active_streams_.for_each([](stream* item) noexcept {
-            item->signal_.notify();
+        active_streams_.for_each([](stream& item) noexcept {
+            item.signal_.notify();
         });
     }
 
@@ -468,18 +468,18 @@ public:
                 }
             }
         }
-        active_streams_.for_each([code](stream* item) noexcept {
-            item->response_.request_informational_stop();
+        active_streams_.for_each([code](stream& item) noexcept {
+            item.response_.request_informational_stop();
             if (code != make_error_code(http_client_errc::closing)) {
-                const auto* output = item->response_.output();
-                if ((item->done_ && (!output || output->ended_ || output->stopped_ || item->request_end_flushed_)) || item->retry_) {
+                const auto* output = item.response_.output();
+                if ((item.done_ && (!output || output->ended_ || output->stopped_ || item.request_end_flushed_)) || item.retry_) {
                     return;
                 }
             }
-            if (!item->error_) {
-                item->error_ = code;
+            if (!item.error_) {
+                item.error_ = code;
             }
-            if (auto* output = item->response_.output()) {
+            if (auto* output = item.response_.output()) {
                 output->stop();
             }
         });
@@ -640,11 +640,6 @@ public:
         item.signal_.notify();
     }
 
-    [[nodiscard]] stream* find(http_stream_id id) noexcept {
-        auto* const slot = active_streams_.find(id);
-        return slot != nullptr ? *slot : nullptr;
-    }
-
     void release(http_client_response_state& response) noexcept {
         if (!response.release_data_credit()) {
             return;
@@ -652,7 +647,7 @@ public:
         const auto* ex = response.exchange_control();
         if (quic_ && ex != nullptr && ex->connection_generation_ == generation_) {
             writer_.notify();
-            if (auto* item = find(ex->stream_id_); item != nullptr && &item->response_ == &response) {
+            if (auto* item = active_streams_.find(ex->stream_id_); item != nullptr && &item->response_ == &response) {
                 try {
                     read_progress(*item);
                 } catch (...) {
@@ -675,7 +670,7 @@ public:
 
     template <typename event_type>
     void consume_event(event_type& value) {
-        auto* item = find(value.stream_id());
+        auto* item = active_streams_.find(value.stream_id());
         if (!item || item->error_ || item->failure_) {
             return;
         }
@@ -704,7 +699,7 @@ public:
             release_work(borrowed_operations_);
         },
             [this, id = *item.id_](http_client_response_state& response, std::exception_ptr& failure) noexcept {
-            auto* current = find(id);
+            auto* current = active_streams_.find(id);
             if (current == nullptr || &current->response_ != &response) {
                 failure = {};
                 return;
@@ -946,7 +941,7 @@ public:
             wake_all_streams();
         } else {
             for (const auto stream_id : progress.dirty_streams_) {
-                if (auto* const item = find(stream_id)) {
+                if (auto* const item = active_streams_.find(stream_id)) {
                     item->signal_.notify();
                 }
             }
@@ -960,10 +955,10 @@ public:
             if (quic_->reject_early_data() != http3_quic_status::accepted) {
                 throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 early-data reset failed");
             }
-            active_streams_.for_each([](stream* item) noexcept {
-                if (item->early_) {
-                    item->retry_ = true;
-                    item->signal_.notify();
+            active_streams_.for_each([](stream& item) noexcept {
+                if (item.early_) {
+                    item.retry_ = true;
+                    item.signal_.notify();
                 }
             });
             wake_unassigned();
@@ -1187,8 +1182,8 @@ public:
         }
         const auto has_active_streams = [this]() noexcept {
             bool found = false;
-            active_streams_.for_each([&found](const stream* existing) noexcept {
-                if (!existing->done_ && !existing->retry_) {
+            active_streams_.for_each([&found](const stream& existing) noexcept {
+                if (!existing.done_ && !existing.retry_) {
                     found = true;
                 }
             });
@@ -1492,7 +1487,7 @@ public:
     pool_lease_scheduler connect_slots_;
     worker_signal changed_;
     worker_signal writer_;
-    indexed_stream_table<http_stream_id, stream*> active_streams_;
+    indexed_stream_table<http_stream_id, stream&> active_streams_;
     stream* unassigned_head_{nullptr};
     stream* unassigned_tail_{nullptr};
     std::size_t unassigned_count_{0};
@@ -1921,9 +1916,9 @@ void http3_client_connection::retire_addresses() noexcept {
     }
     session_->draining_ = true;
     session_->connect_endpoint_.reset();
-    session_->active_streams_.for_each([self = session_.get()](session::stream* item) noexcept {
-        if (item->response_.tunnel()) {
-            self->cancel(*item, make_error_code(http_client_errc::closing));
+    session_->active_streams_.for_each([self = session_.get()](session::stream& item) noexcept {
+        if (item.response_.tunnel()) {
+            self->cancel(item, make_error_code(http_client_errc::closing));
         }
     });
     for (auto* item = session_->unassigned_head_; item != nullptr; item = item->next_unassigned_) {
@@ -1977,7 +1972,7 @@ void http3_client_connection::abandon(http_client_response_state& response, bool
         return;
     }
     if (session_ && ex->connection_generation_ == session_->generation_) {
-        if (auto* item = session_->find(ex->stream_id_); item != nullptr && &item->response_ == &response) {
+        if (auto* item = session_->active_streams_.find(ex->stream_id_); item != nullptr && &item->response_ == &response) {
             session_->cancel(*item, std::make_error_code(std::errc::operation_canceled), malformed ? http3_error_code::message_error : http3_error_code::request_cancelled);
             return;
         }
@@ -2368,7 +2363,7 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
     session::operation_lease borrowed(self);
     const auto* ex = response.exchange_control();
     auto* const tunnel = response.accepted_tunnel();
-    auto* item = ex != nullptr ? self.find(ex->stream_id_) : nullptr;
+    auto* item = ex != nullptr ? self.active_streams_.find(ex->stream_id_) : nullptr;
     if (!item || &item->response_ != &response || ex->connection_generation_ != self.generation_ || tunnel == nullptr) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 datagram stream is closed");
     }
@@ -2387,7 +2382,7 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
     const auto stream_id = *item->id_;
     for (;;) {
         const auto* current_ex = response.exchange_control();
-        item = current_ex != nullptr ? self.find(stream_id) : nullptr;
+        item = current_ex != nullptr ? self.active_streams_.find(stream_id) : nullptr;
         if (!item || &item->response_ != &response || current_ex->connection_generation_ != self.generation_) {
             response.rethrow_response_failure();
             throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 datagram stream retired");
@@ -2420,7 +2415,7 @@ void http3_client_connection::reprioritize(http_client_response_state& response,
     if (ex == nullptr || ex->connection_generation_ != self.generation_ || !self.open_ || !self.quic_ || self.quic_->closed()) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 response connection is retired");
     }
-    auto* item = self.find(ex->stream_id_);
+    auto* item = self.active_streams_.find(ex->stream_id_);
     if (item == nullptr || &item->response_ != &response || item->error_ || item->failure_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 response connection is retired");
     }

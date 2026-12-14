@@ -19,7 +19,6 @@
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "http1_session_state.h"
-#include "indexed_stream_table.h"
 #include "ruvia/http_server.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -185,7 +184,6 @@ public:
     [[nodiscard]] windows_acceptor::business_worker acceptor_target() noexcept;
     void bind_acceptor(windows_acceptor& acceptor) noexcept {
 #if defined(RUVIA_ENABLE_HTTP3)
-        http3_placement_.acceptor_ = &acceptor;
         http3_services_.placement_.acceptor_ = &acceptor;
 #else
         (void)acceptor;
@@ -228,7 +226,8 @@ private:
         // 取消准备持有至该监听的全部任务已 join；强制移除不等待调用它的会话自身。
         std::shared_ptr<void> retirement_receipt_;
 #if defined(RUVIA_ENABLE_HTTP3)
-        std::optional<std::size_t> http3_index_;
+        // Destroyed after the listener's tasks join, before their session and scope.
+        std::unique_ptr<http3_endpoint> http3_;
 #endif
 #if !defined(_WIN32)
         asio::ip::tcp::acceptor socket_;
@@ -246,7 +245,6 @@ private:
     };
 #if defined(RUVIA_ENABLE_HTTP3)
     void add_http3_endpoint(std::size_t listener_index, std::size_t http3_index);
-    void receive_http3_handoff(std::size_t listener_index, http3_handoff_datagram& datagram) noexcept;
 #endif
     // Builds the listener's TLS contexts, binds or adopts its sockets and
     // starts the task that retires it.
@@ -318,9 +316,6 @@ private:
     // This worker's position among the application's workers: the inherited
     // socket of each listener it claims.
     std::size_t worker_index_;
-    // Indexed by listener slot; empty once a listener retired or failed to
-    // prepare.
-    std::vector<std::unique_ptr<listener>> listeners_;
     connection_scanner scanner_;
     // Caller-thread statistics and the Windows acceptor's balancing read it.
     connection_count connection_count_;
@@ -345,14 +340,10 @@ private:
     std::size_t pending_preparations_{0};
     bool rotating_ticket_keys_{false};
 #if defined(RUVIA_ENABLE_HTTP3)
-    http3_worker_placement http3_placement_;
     http3_worker_services http3_services_;
-    bool http3_attached_{false};
-    // Live HTTP/3 endpoints indexed by HTTP/3 slot; retired slots are erased
-    // once their tasks join. Declared last: destroyed before every service its
-    // connections borrow.
-    indexed_stream_table<std::size_t, std::unique_ptr<http3_endpoint>> http3_endpoints_;
 #endif
+    // Listener slots own their endpoints and retire before the services they borrow.
+    std::vector<std::unique_ptr<listener>> listeners_;
 };
 
 }  // namespace ruvia::detail

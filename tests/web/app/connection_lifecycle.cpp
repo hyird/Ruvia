@@ -372,8 +372,8 @@ TEST(Ruvia, single_owner_connection_close_event_can_reenter_retired_id_control) 
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
     std::atomic<std::uint64_t> id{};
-    std::binary_semaphore opened{0}, ended{0};
-    ruvia::connection_endpoints opened_endpoints;
+    std::binary_semaphore opened{0};
+    std::counting_semaphore<> ended{0};
     ruvia::http_server* owner{};
     std::optional<ruvia::root_task<bool>> reentered;
     ruvia::http_server server(runtime.connections_[0], {.connection_ = [&opened](ruvia::server_connection& connection) -> ruvia::task<void> {
@@ -383,14 +383,12 @@ TEST(Ruvia, single_owner_connection_close_event_can_reenter_retired_id_control) 
             (void)co_await connection.read();
         } catch (const std::system_error&) {
         }
-    }, .connection_open_ = [&id, &opened_endpoints](const ruvia::connection_event& event) -> std::shared_ptr<void> {
+    }, .connection_open_ = [&id](const ruvia::connection_event& event) -> std::shared_ptr<void> {
         id = event.connection_id();
-        opened_endpoints = event.endpoint_snapshot();
-        return std::make_shared<int>(42);
-    }, .connection_close_ = [&opened_endpoints, &reentered, &runtime, &owner, &ended](const ruvia::connection_event& event, const std::shared_ptr<void>& state, const ruvia::connection_close_info&) noexcept {
-        EXPECT_EQ(event.endpoint_snapshot(), opened_endpoints);
+        return std::make_shared<ruvia::connection_endpoints>(event.endpoint_snapshot());
+    }, .connection_close_ = [&reentered, &runtime, &owner, &ended](const ruvia::connection_event& event, const std::shared_ptr<void>& state, const ruvia::connection_close_info&) noexcept {
+        EXPECT_EQ(event.endpoint_snapshot(), *std::static_pointer_cast<ruvia::connection_endpoints>(state));
         reentered.emplace(runtime.connections_[0].submit(owner->close_connection(event.connection_id())).take_value());
-        EXPECT_EQ(*std::static_pointer_cast<int>(state), 42);
         ended.release();
     }});
     owner = &server;
@@ -399,14 +397,23 @@ TEST(Ruvia, single_owner_connection_close_event_can_reenter_retired_id_control) 
         co_await host.start();
     };
     runtime.connections_[0].submit(start(server, port.endpoint().port())).take_value().take_value();
-    asio::ip::tcp::socket peer(io);
-    peer.connect(port.endpoint());
-    ASSERT_TRUE(opened.try_acquire_for(5s));
-    EXPECT_TRUE(runtime.connections_[0].submit(server.close_connection(id.load())).take_value().take_value());
-    EXPECT_TRUE(closed(peer));
-    ASSERT_TRUE(ended.try_acquire_for(5s));
-    ASSERT_TRUE(reentered.has_value());
-    EXPECT_FALSE(std::move(*reentered).take_value());
+    std::array<std::uint64_t, 37> ids{};
+    std::vector<asio::ip::tcp::socket> peers;
+    peers.reserve(ids.size());
+    for (auto& active : ids) {
+        peers.emplace_back(io).connect(port.endpoint());
+        ASSERT_TRUE(opened.try_acquire_for(5s));
+        active = id.load();
+    }
+    // Retire out of order while every other live ID must still close its own peer.
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto index = i * 17 % ids.size();
+        ASSERT_TRUE(runtime.connections_[0].submit(server.close_connection(ids[index])).take_value().take_value());
+        ASSERT_TRUE(closed(peers[index]));
+        ASSERT_TRUE(ended.try_acquire_for(5s));
+        ASSERT_TRUE(reentered.has_value());
+        EXPECT_FALSE(std::move(*reentered).take_value());
+    }
     runtime.connections_[0].submit(server.shutdown()).take_value().take_value();
 }
 

@@ -547,14 +547,6 @@ void http2_client_session::fail(std::uint64_t generation, const client_transport
     capacity_signal_.notify();
 }
 
-http2_client_stream* http_client_connection::find_http2_stream(http_stream_id stream_id) noexcept {
-    if (stream_id == 0) {
-        return nullptr;
-    }
-    auto* const slot = http2_active_streams_.find(stream_id);
-    return slot != nullptr ? *slot : nullptr;
-}
-
 std::optional<timeout_duration> http_client_connection::http2_write_timeout() const noexcept {
     if (http2_streams_.empty()) {
         return pool_.config().write_timeout_;
@@ -608,22 +600,29 @@ std::uint64_t http_client_connection::next_http2_request_id() noexcept {
 }
 
 void http_client_connection::register_http2_stream(http2_client_stream& stream) {
-    if (auto* ex = stream.state_->exchange_control()) {
-        ex->http2_stream_ = &stream;
-    }
     if (stream.stream_id_ != 0) {
-        (void)http2_active_streams_.try_emplace(stream.stream_id_, &stream);
+        // A push already has an ID. Reserve its list slot before publishing
+        // the borrow: the caller's registration guard is not armed yet.
+        if (http2_streams_.size() == http2_streams_.capacity()) {
+            http2_streams_.reserve((std::max)(std::size_t{1}, http2_streams_.size() * 2));
+        }
         stream.deadlines_.begin_exchange(true);
     }
     schedule_http2_stream_timer(stream);
-    end_idle();
+    if (stream.stream_id_ != 0) {
+        (void)http2_active_streams_.try_emplace(stream.stream_id_, stream);
+    }
     stream.registry_index_ = http2_streams_.size();
     http2_streams_.push_back(&stream);
+    if (auto* ex = stream.state_->exchange_control()) {
+        ex->http2_stream_ = &stream;
+    }
+    end_idle();
 }
 
 void http_client_connection::bind_http2_stream_id(http2_client_stream& stream, http_stream_id stream_id) {
     stream.stream_id_ = stream_id;
-    (void)http2_active_streams_.try_emplace(stream_id, &stream);
+    (void)http2_active_streams_.try_emplace(stream_id, stream);
 }
 
 bool http_client_connection::http2_exchange_complete(const http2_client_stream& stream) noexcept {
@@ -702,7 +701,7 @@ void http_client_connection::publish_http2_head(http2_client_stream& stream, htt
 void http_client_connection::consume_http2_data(http_stream_data_event& event) {
     const auto stream_id = event.stream_id();
     auto credit = std::move(event).take_credit();
-    auto* stream = find_http2_stream(stream_id);
+    auto* stream = http2_active_streams_.find(stream_id);
     if (stream == nullptr || stream->complete_ || stream->failed()) {
         return;
     }
@@ -727,7 +726,7 @@ void http_client_connection::consume_http2_data(http_stream_data_event& event) {
 }
 
 void http_client_connection::finish_http2_message(http_stream_id stream_id, http_stream_message_end_event& end) {
-    auto* stream = find_http2_stream(stream_id);
+    auto* stream = http2_active_streams_.find(stream_id);
     if (stream == nullptr || stream->failed()) {
         return;
     }
@@ -749,7 +748,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
     } else if (const auto* service = event.alternative_service_advertisement()) {
         pool_.advertisements().retain(index_, *service);
         if (service->stream_id_ != 0) {
-            if (auto* stream = find_http2_stream(service->stream_id_); stream != nullptr && stream->addresses_origin_ && stream->state_ != nullptr) {
+            if (auto* stream = http2_active_streams_.find(service->stream_id_); stream != nullptr && stream->addresses_origin_ && stream->state_ != nullptr) {
                 if (const auto* ex = stream->state_->exchange_control(); ex != nullptr && ex->route_ != nullptr) {
                     const http_header_view field("alt-svc", service->field_value_);
                     pool_.observe_alt_svc(*ex->route_, std::span<const http_header_view>(&field, 1));
@@ -763,7 +762,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
     if (auto* push = event.push_promise()) {
         pool_.accept_http2_push(*this, std::move(*push));
     } else if (auto* interim = event.informational_head()) {
-        auto* stream = find_http2_stream(interim->stream_id());
+        auto* stream = http2_active_streams_.find(interim->stream_id());
         if (stream == nullptr || stream->complete_ || stream->failed()) {
             return;
         }
@@ -783,7 +782,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
                 }
             },
                 [this, stream_id = stream->stream_id_](http_client_response_state& response, std::exception_ptr& failure) noexcept {
-                auto* current = find_http2_stream(stream_id);
+                auto* current = http2_active_streams_.find(stream_id);
                 if (current == nullptr || current->state_ != &response) {
                     failure = {};
                     return;
@@ -810,7 +809,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
             fail_http2_stream(*stream, std::current_exception(), true);
         }
     } else if (auto* head = event.response_head()) {
-        auto* stream = find_http2_stream(head->stream_id());
+        auto* stream = http2_active_streams_.find(head->stream_id());
         if (stream == nullptr || stream->complete_ || stream->failed()) {
             return;
         }
@@ -822,7 +821,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
     } else if (auto* chunk = event.data()) {
         consume_http2_data(*chunk);
     } else if (const auto* tunnel_end = event.tunnel_end()) {
-        if (auto* stream = find_http2_stream(tunnel_end->stream_id()); stream != nullptr && !stream->failed()) {
+        if (auto* stream = http2_active_streams_.find(tunnel_end->stream_id()); stream != nullptr && !stream->failed()) {
             auto& state_value = *stream->state_;
             if (auto* tunnel = state_value.accepted_tunnel()) {
                 tunnel->receive_ended_ = true;
@@ -836,7 +835,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
     } else if (auto* end = event.message_end()) {
         finish_http2_message(end->stream_id(), *end);
     } else if (const auto* closed = event.stream_closed()) {
-        if (auto* stream = find_http2_stream(closed->stream_id()); stream != nullptr && !stream->failed() && !stream->retry_) {
+        if (auto* stream = http2_active_streams_.find(closed->stream_id()); stream != nullptr && !stream->failed() && !stream->retry_) {
             auto& state_value = *stream->state_;
             const auto close_error = closed->try_http2_error().value_or(http2_error_code::internal_error);
             if (stream->complete_) {
@@ -867,7 +866,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
             }
         }
     } else if (const auto* unprocessed = event.request_unprocessed()) {
-        if (auto* stream = find_http2_stream(unprocessed->stream_id()); stream != nullptr && !stream->complete_ && !stream->failed()) {
+        if (auto* stream = http2_active_streams_.find(unprocessed->stream_id()); stream != nullptr && !stream->complete_ && !stream->failed()) {
             stream->retry_ = true;
             stream->signal_.notify();
         }

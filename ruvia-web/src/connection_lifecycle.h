@@ -307,10 +307,8 @@ inline void report_recoverable_accept_error(std::atomic<std::size_t>& failures, 
 
 class connection_control_record;
 
-// Worker-affine physical connection registry: O(1) lookup by `connection_id`
-// plus intrusive doubly-linked list for listener-scoped closure. No lock is
-// held while invoking user code or releasing state, and IDs are retired before
-// close callbacks can reenter.
+// Worker-affine. The same index serves ID lookups and listener-wide walks.
+// Retire the ID before invoking a close callback that may reenter.
 class connection_registry final {
 public:
     connection_registry() noexcept = default;
@@ -323,8 +321,7 @@ public:
 
 private:
     friend class connection_control_record;
-    connection_control_record* head_{nullptr};
-    indexed_stream_table<std::uint64_t, connection_control_record*> by_id_{};
+    indexed_stream_table<std::uint64_t, connection_control_record&> by_id_;
 };
 
 // Address-stable physical connection control record: anchors connection
@@ -355,17 +352,10 @@ public:
             inbound_buffers_.emplace(*inbound_budget, max_inbound_bytes);
         }
         scanner_entry_.bind_control_record(this);
-        const auto [slot_ptr, inserted] = registry.by_id_.try_emplace(event_.connection_id(), this);
-        (void)slot_ptr;
-        if (!inserted) {
+        if (!registry.by_id_.try_emplace(event_.connection_id(), *this).second) {
             std::terminate();
         }
         registry_ = &registry;
-        next_ = registry.head_;
-        if (next_ != nullptr) {
-            next_->prev_ = this;
-        }
-        registry.head_ = this;
         try {
             if (opened) {
                 state_ = opened(event_);
@@ -546,19 +536,8 @@ private:
     }
 
     void retire(connection_transport failed_transport = {}) noexcept {
-        auto* const reg = std::exchange(registry_, nullptr);
-        if (reg != nullptr) {
-            if (prev_ != nullptr) {
-                prev_->next_ = next_;
-            } else {
-                reg->head_ = next_;
-            }
-            if (next_ != nullptr) {
-                next_->prev_ = prev_;
-            }
-            prev_ = next_ = nullptr;
-            (void)reg->by_id_.erase(event_.connection_id());
-        }
+        auto* const registry = std::exchange(registry_, nullptr);
+        (void)registry->by_id_.erase(event_.connection_id());
         const auto closed = closed_;
         const auto event = event_;
         const auto info = info_;
@@ -586,8 +565,6 @@ private:
     connection_lifecycle* owner_{nullptr};
     connection_registry* registry_{nullptr};
     const void* listener_{nullptr};
-    connection_control_record* prev_{nullptr};
-    connection_control_record* next_{nullptr};
     connection_event event_;
     connection_close_callback_ref closed_{};
     std::shared_ptr<void> state_{};
@@ -605,8 +582,8 @@ private:
 };
 
 // Lightweight movable lease over an address-stable `connection_control_record`.
-// Moving this handle never relocates the intrusive registry node, bound
-// transport, scanner link, or connection inbound buffer account.
+// Moving the lease never relocates the registered record, bound transport,
+// scanner link, or connection inbound buffer account.
 class connection_lifecycle final {
 public:
     connection_lifecycle(
@@ -710,36 +687,28 @@ private:
 };
 
 inline connection_registry::~connection_registry() noexcept {
-    for (auto* node = head_; node != nullptr;) {
-        auto* const next = node->next_;
-        node->prev_ = nullptr;
-        node->next_ = nullptr;
-        node->registry_ = nullptr;
-        node = next;
-    }
-    head_ = nullptr;
-    by_id_.clear();
+    by_id_.for_each([](connection_control_record& record) noexcept {
+        record.registry_ = nullptr;
+    });
 }
 
 inline bool connection_registry::close_connection(std::uint64_t id) noexcept {
     if (id == 0) {
         return false;
     }
-    if (auto* const* found = by_id_.find(id)) {
-        (*found)->abort();
+    if (auto* found = by_id_.find(id)) {
+        found->abort();
         return true;
     }
     return false;
 }
 
 inline void connection_registry::close_listener(const void* listener) noexcept {
-    for (auto* node = head_; node != nullptr;) {
-        auto* const next = node->next_;
-        if (node->listener_ == listener) {
-            node->abort();
+    by_id_.for_each([listener](connection_control_record& record) noexcept {
+        if (record.listener_ == listener) {
+            record.abort();
         }
-        node = next;
-    }
+    });
 }
 
 // The peer address a connection's services name, shared by TCP and QUIC

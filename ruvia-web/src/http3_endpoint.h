@@ -149,18 +149,17 @@ struct http3_handoff_datagram final {
 
 // Shared liveness accounting for one listener registration generation across
 // all workers. Retired registrations remain discoverable for cross-worker CID
-// authentication only until the generation's last endpoint, active session,
-// and in-flight handoff drain.
+// authentication until the last endpoint and in-flight handoff drain. Each
+// endpoint stays registered until its listener has joined every session.
 struct http3_listener_generation final {
     std::size_t listener_index_{0};
     asio::ip::udp::endpoint bound_local_{};
     std::shared_ptr<const quic_endpoint_secret> secret_;
     std::atomic<std::size_t> registered_endpoints_{0};
-    std::atomic<std::size_t> active_sessions_{0};
     std::atomic<std::size_t> in_flight_handoffs_{0};
 
     [[nodiscard]] bool drained() const noexcept {
-        return registered_endpoints_.load(std::memory_order_acquire) == 0 && active_sessions_.load(std::memory_order_acquire) == 0 && in_flight_handoffs_.load(std::memory_order_acquire) == 0;
+        return registered_endpoints_.load(std::memory_order_acquire) == 0 && in_flight_handoffs_.load(std::memory_order_acquire) == 0;
     }
 };
 
@@ -213,8 +212,6 @@ private:
 // when either bound is full or the owner no longer serves.
 class http3_worker_directory final {
 public:
-    using receive_type = void (*)(void* target, std::size_t listener_index, http3_handoff_datagram& datagram) noexcept;
-
     explicit http3_worker_directory(std::size_t worker_count);
     http3_worker_directory(const http3_worker_directory&) = delete;
     ~http3_worker_directory();
@@ -227,29 +224,27 @@ public:
     // Construction thread, before any worker serves -- for a directory
     // application::add_listener() creates, before any worker uses it.
     void bind_worker(std::size_t index, const worker_ref& worker_value);
-    // The owning worker's thread: opens and closes its receiving side.
-    void attach(std::size_t index, void* target, receive_type receive) noexcept;
-    void detach(std::size_t index) noexcept;
-
-    struct retired_generation_entry final {
-        std::size_t listener_index_{0};
-        std::shared_ptr<const quic_endpoint_secret> secret_;
-        std::shared_ptr<http3_listener_generation> generation_;
-    };
+    // The owning worker drops queued and future handoffs once shutdown starts.
+    void stop_receiving(std::size_t index) noexcept;
 
     struct local_endpoint_group final {
         asio::ip::udp::endpoint local_{};
         std::vector<http3_endpoint*> open_endpoints_{};
-        std::vector<retired_generation_entry> retired_generations_{};
+        std::vector<std::shared_ptr<http3_listener_generation>> retired_generations_{};
+
+        void sweep_retired() noexcept {
+            std::erase_if(retired_generations_, [](const auto& generation) noexcept {
+                return generation->drained();
+            });
+        }
     };
 
     // Worker-local endpoint registrations share packet routing across removed
     // and re-added listeners bound to the same UDP endpoint, garbage-collecting
     // retired generations once their last session and handoff drain.
-    [[nodiscard]] std::shared_ptr<http3_listener_generation> register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const quic_endpoint_secret> secret, std::size_t listener_index);
+    [[nodiscard]] std::shared_ptr<http3_listener_generation> register_endpoint(std::size_t worker_index, http3_endpoint& endpoint);
     void unregister_endpoint(std::size_t worker_index, http3_endpoint& endpoint) noexcept;
     [[nodiscard]] local_endpoint_group* find_local_group(std::size_t worker_index, const asio::ip::udp::endpoint& local) noexcept;
-    void sweep_retired_generations(std::size_t worker_index) noexcept;
 
 #if !defined(_WIN32)
     // The first call for `listener_index` binds every worker's SO_REUSEPORT
@@ -299,9 +294,8 @@ private:
 
         worker_ref owner_worker_{};
         // Read and written only on the owning worker's thread.
-        void* target_{nullptr};
-        receive_type receive_{nullptr};
-        indexed_stream_table<std::size_t, http3_endpoint*> live_by_index_{};
+        bool stopped_{false};
+        indexed_stream_table<std::size_t, http3_endpoint&> live_by_index_;
         std::vector<local_endpoint_group> local_groups_{};
 
         // Cross-thread bounded recycled handoff slot pool (256 slots across 4
@@ -421,7 +415,7 @@ public:
 #endif
 
     // A datagram another thread received for this worker.
-    void receive_handoff(http3_handoff_datagram& datagram) noexcept;
+    void receive_handoff(const http3_handoff_datagram& datagram) noexcept;
 
     // Session interface.
     [[nodiscard]] const http3_worker_services& services() const noexcept {
@@ -501,7 +495,6 @@ private:
     // Between open() and close(): datagrams are processed.
     bool open_{false};
     bool admitting_{false};
-    bool registered_{false};
     bool retiring_{false};
 };
 

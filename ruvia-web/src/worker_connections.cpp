@@ -136,41 +136,33 @@ worker_connections::worker_connections(asio::io_context& io, const worker_ref& w
     tasks_(tasks),
     failure_(failure),
     worker_index_(worker_index),
-    listeners_(),
     scanner_(worker_value, make_connection_scanner_options(options))
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
-    http3_placement_(http3_placement),
-    http3_services_{.io_ = io, .worker_ = worker_value, .routes_ = routes_value, .capabilities_ = capabilities, .options_ = options, .scanner_ = scanner_, .connection_count_ = connection_count_, .connection_ids_ = connection_ids_, .registry_ = registry_, .stop_token_ = stop_token_value, .state_ = state_value, .refused_ = refused_, .placement_ = http3_placement},
-    http3_endpoints_()
+    http3_services_{.io_ = io, .worker_ = worker_value, .routes_ = routes_value, .capabilities_ = capabilities, .options_ = options, .scanner_ = scanner_, .connection_count_ = connection_count_, .connection_ids_ = connection_ids_, .registry_ = registry_, .stop_token_ = stop_token_value, .state_ = state_value, .refused_ = refused_, .placement_ = http3_placement}
 #endif
 {
     listeners_.reserve(listeners.size());
-    for (const auto& configured : listeners) {
-        listeners_.push_back(std::make_unique<listener>(io, worker_value, configured));
-        prepare_listener_gauge(listeners_.size() - 1, configured.endpoint_);
-    }
 #if defined(RUVIA_ENABLE_HTTP3)
-    // Every worker (and the Windows acceptor) numbers the HTTP/3 listeners
-    // alike, so a handed-over datagram names its endpoint by index.
+    // Workers and the Windows acceptor number only the HTTP/3 listeners.
     std::size_t next_http3_index = 0;
-    for (std::size_t index = 0; index < listeners_.size(); ++index) {
-        if (listeners_[index]->session_.http3_.has_value()) {
+#endif
+    for (const auto& configured : listeners) {
+        const auto index = listeners_.size();
+        listeners_.push_back(std::make_unique<listener>(io, worker_value, configured));
+        prepare_listener_gauge(index, configured.endpoint_);
+#if defined(RUVIA_ENABLE_HTTP3)
+        if (configured.http3_) {
             add_http3_endpoint(index, next_http3_index++);
         }
-    }
 #endif
+    }
     options_.connection_failure_.counter_ = &failures_;
 }
 #if defined(RUVIA_ENABLE_HTTP3)
 void worker_connections::add_http3_endpoint(std::size_t listener_index, std::size_t http3_index) {
     auto& configured = *listeners_[listener_index];
-    auto endpoint = std::make_unique<http3_endpoint>(http3_services_, configured.session_, asio::ip::udp::endpoint(configured.endpoint_.address(), configured.session_.http3_->port_), http3_index, configured.tasks_, gauges_[listener_index]->count_);
-    const auto [slot_ptr, inserted] = http3_endpoints_.try_emplace(http3_index, std::move(endpoint));
-    if (!inserted) {
-        *slot_ptr = std::make_unique<http3_endpoint>(http3_services_, configured.session_, asio::ip::udp::endpoint(configured.endpoint_.address(), configured.session_.http3_->port_), http3_index, configured.tasks_, gauges_[listener_index]->count_);
-    }
-    configured.http3_index_ = http3_index;
+    configured.http3_ = std::make_unique<http3_endpoint>(http3_services_, configured.session_, asio::ip::udp::endpoint(configured.endpoint_.address(), configured.session_.http3_->port_), http3_index, configured.tasks_, gauges_[listener_index]->count_);
 }
 #endif
 #if defined(_WIN32)
@@ -251,14 +243,12 @@ void worker_connections::prepare_listener_resources(std::size_t index) {
     configured.prepared_ = true;
 #if defined(RUVIA_ENABLE_HTTP3)
     // After configure_http_server_tls_contexts built the QUIC context.
-    if (configured.http3_index_.has_value()) {
-        if (auto* const endpoint = http3_endpoints_.find(*configured.http3_index_); endpoint != nullptr && *endpoint != nullptr) {
+    if (configured.http3_) {
 #if defined(_WIN32)
-            (*endpoint)->open(nullptr);
+        configured.http3_->open(nullptr);
 #else
-            (*endpoint)->open(configured.inherited_.get());
+        configured.http3_->open(configured.inherited_.get());
 #endif
-        }
     }
 #endif
 #if !defined(_WIN32)
@@ -274,14 +264,6 @@ void worker_connections::prepare_listener_resources(std::size_t index) {
         configured.tasks_.spawn(run_accept_loop(index));
     }
 #endif
-#if defined(RUVIA_ENABLE_HTTP3)
-    if (configured.http3_index_ && !http3_attached_) {
-        http3_placement_.directory_->attach(http3_placement_.worker_index_, this, [](void* target, std::size_t listener_index, http3_handoff_datagram& datagram) noexcept {
-            static_cast<worker_connections*>(target)->receive_http3_handoff(listener_index, datagram);
-        });
-        http3_attached_ = true;
-    }
-#endif
 }
 void worker_connections::open_admission() noexcept {
     for (std::size_t index = 0; index < listeners_.size(); ++index) {
@@ -295,10 +277,8 @@ void worker_connections::start_listener(std::size_t index) noexcept {
     gauges_[index]->published_.store(true, std::memory_order_release);
     configured.activated_.notify();
 #if defined(RUVIA_ENABLE_HTTP3)
-    if (configured.http3_index_) {
-        if (auto* const endpoint = http3_endpoints_.find(*configured.http3_index_); endpoint != nullptr && *endpoint != nullptr) {
-            (*endpoint)->start();
-        }
+    if (configured.http3_) {
+        configured.http3_->start();
     }
 #endif
 }
@@ -336,8 +316,7 @@ void worker_connections::prepare_listener(std::size_t index, [[maybe_unused]] st
 #if defined(RUVIA_ENABLE_HTTP3)
         if (http3_index.has_value()) {
             // The application creates the directory with its first HTTP/3 listener.
-            if (http3_placement_.directory_ == nullptr) {
-                http3_placement_.directory_ = directory;
+            if (http3_services_.placement_.directory_ == nullptr) {
                 http3_services_.placement_.directory_ = directory;
             }
             add_http3_endpoint(index, *http3_index);
@@ -350,11 +329,6 @@ void worker_connections::prepare_listener(std::size_t index, [[maybe_unused]] st
             throw;
         }
         // No task owns the listener yet.
-#if defined(RUVIA_ENABLE_HTTP3)
-        if (http3_index.has_value()) {
-            (void)http3_endpoints_.erase(*http3_index);
-        }
-#endif
         listeners_[index].reset();
         throw;
     }
@@ -404,10 +378,8 @@ void worker_connections::remove_listener(std::size_t index, [[maybe_unused]] std
     }
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
-    if (configured.http3_index_.has_value()) {
-        if (auto* const endpoint = http3_endpoints_.find(*configured.http3_index_); endpoint != nullptr && *endpoint != nullptr) {
-            (*endpoint)->retire();
-        }
+    if (configured.http3_) {
+        configured.http3_->retire();
     }
 #endif
     configured.retired_.notify();
@@ -422,13 +394,9 @@ listener_socket_duplicates worker_connections::duplicate_listener(std::size_t in
     listener_socket_duplicates duplicates;
     duplicates.tcp_ = duplicate_native_socket(configured.socket_.native_handle());
 #if defined(RUVIA_ENABLE_HTTP3)
-    if (configured.http3_index_.has_value()) {
+    if (configured.http3_) {
         try {
-            auto* const endpoint = http3_endpoints_.find(*configured.http3_index_);
-            if (endpoint == nullptr || *endpoint == nullptr) {
-                throw std::logic_error("the HTTP/3 listener socket is closed");
-            }
-            duplicates.udp_ = (*endpoint)->duplicate_socket();
+            duplicates.udp_ = configured.http3_->duplicate_socket();
         } catch (...) {
             close_native_socket(duplicates.tcp_);
             throw;
@@ -446,10 +414,8 @@ void worker_connections::close_listener_sockets(listener& configured) noexcept {
     configured.socket_.close(ignored);
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
-    if (configured.http3_index_.has_value()) {
-        if (auto* const endpoint = http3_endpoints_.find(*configured.http3_index_); endpoint != nullptr && *endpoint != nullptr) {
-            (*endpoint)->close();
-        }
+    if (configured.http3_) {
+        configured.http3_->close();
     }
 #endif
 }
@@ -457,11 +423,6 @@ task<void> worker_connections::retire_listener(std::size_t index) {
     auto& configured = *listeners_[index];
     co_await configured.retired_.wait();
     co_await configured.tasks_.join();
-#if defined(RUVIA_ENABLE_HTTP3)
-    if (configured.http3_index_.has_value()) {
-        (void)http3_endpoints_.erase(*configured.http3_index_);
-    }
-#endif
     listeners_[index].reset();
     while (!listeners_.empty() && listeners_.back() == nullptr) {
         listeners_.pop_back();
@@ -489,31 +450,27 @@ void worker_connections::stop() noexcept {
     scanner_.close_all();
 #if defined(RUVIA_ENABLE_HTTP3)
     // After close_all() sent each QUIC connection's CONNECTION_CLOSE.
-    if (std::exchange(http3_attached_, false)) {
-        http3_placement_.directory_->detach(http3_placement_.worker_index_);
+    const auto& placement = http3_services_.placement_;
+    if (placement.directory_) {
+        placement.directory_->stop_receiving(placement.worker_index_);
     }
-    http3_endpoints_.for_each([](std::unique_ptr<http3_endpoint>& endpoint) noexcept {
-        if (endpoint != nullptr) {
-            endpoint->close();
-        }
-    });
 #endif
     // Each listener retires once the tasks these closes end have unwound.
     for (auto& configured : listeners_) {
-        if (configured != nullptr && configured->prepared_) {
+        if (!configured) {
+            continue;
+        }
+#if defined(RUVIA_ENABLE_HTTP3)
+        if (configured->http3_) {
+            configured->http3_->close();
+        }
+#endif
+        if (configured->prepared_) {
             configured->activated_.notify();
             configured->retired_.notify();
         }
     }
 }
-#if defined(RUVIA_ENABLE_HTTP3)
-void worker_connections::receive_http3_handoff(std::size_t listener_index, http3_handoff_datagram& datagram) noexcept {
-    // A retired endpoint's slot was erased when its tasks joined.
-    if (auto* const endpoint = http3_endpoints_.find(listener_index); endpoint != nullptr && *endpoint != nullptr) {
-        (*endpoint)->receive_handoff(datagram);
-    }
-}
-#endif
 void worker_connections::retire_tls() noexcept {
     for (auto& configured : listeners_) {
         if (configured != nullptr) {

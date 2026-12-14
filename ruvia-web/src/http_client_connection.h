@@ -190,7 +190,6 @@ private:
     static void evict_idle_callback(void* owner) noexcept;
 
 #ifdef RUVIA_ENABLE_HTTP2
-    [[nodiscard]] http2_client_stream* find_http2_stream(http_stream_id stream_id) noexcept;
     [[nodiscard]] bool http2_exchange_complete(const http2_client_stream& stream) noexcept;
     void fail_http2_stream(http2_client_stream& stream, std::exception_ptr failure, bool reset_stream) noexcept;
     void wake_http2_stream(http2_client_stream& stream) noexcept;
@@ -218,7 +217,7 @@ private:
     ip_address peer_ip_{};
 #ifdef RUVIA_ENABLE_HTTP2
     std::vector<http2_client_stream*> http2_streams_;
-    indexed_stream_table<http_stream_id, http2_client_stream*> http2_active_streams_;
+    indexed_stream_table<http_stream_id, http2_client_stream&> http2_active_streams_;
     std::uint64_t next_http2_request_id_{0};
     std::size_t http2_session_requests_{0};
     std::size_t state_waiter_count_{0};

@@ -266,7 +266,7 @@ http3_endpoint::http3_endpoint(const http3_worker_services& services, http_serve
 
 http3_endpoint::~http3_endpoint() {
     close();
-    if (registered_) {
+    if (generation_) {
         services_.placement_.directory_->unregister_endpoint(services_.placement_.worker_index_, *this);
     }
 }
@@ -281,8 +281,7 @@ void http3_endpoint::open([[maybe_unused]] inherited_listener_sockets* inherited
     local_endpoint_ = socket_.local_endpoint();
     enable_http3_packet_info(socket_);
 #endif
-    generation_ = services_.placement_.directory_->register_endpoint(services_.placement_.worker_index_, *this, local_endpoint_, session_.http3_->secret_, listener_index_);
-    registered_ = true;
+    generation_ = services_.placement_.directory_->register_endpoint(services_.placement_.worker_index_, *this);
     open_ = true;
 #if !defined(_WIN32)
     tasks_.spawn(run_receive_loop());
@@ -407,7 +406,7 @@ task<void> http3_endpoint::run_receive_loop() {
 }
 #endif
 
-void http3_endpoint::receive_handoff(http3_handoff_datagram& datagram) noexcept {
+void http3_endpoint::receive_handoff(const http3_handoff_datagram& datagram) noexcept {
     receive(datagram.payload(), datagram.remote_, datagram.local_, datagram.interface_index_);
 }
 
@@ -436,7 +435,7 @@ void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::u
     // Check sibling live endpoints bound to `local_endpoint_` and sweep any
     // retired generations that have since completely drained across workers.
     for (auto* const candidate_endpoint : group->open_endpoints_) {
-        if (candidate_endpoint == nullptr || !candidate_endpoint->open_) {
+        if (!candidate_endpoint->open_) {
             continue;
         }
         if (candidate_endpoint != this) {
@@ -451,45 +450,36 @@ void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::u
     }
 
     http3_endpoint* authenticated_endpoint = nullptr;
-    std::shared_ptr<http3_listener_generation> authenticated_generation;
-    std::size_t authenticated_listener_index = 0;
+    std::shared_ptr<http3_listener_generation> retired_generation;
     std::optional<std::size_t> owner;
     const auto worker_count = placement.directory_->worker_count();
 
     bool saw_drained_retired = false;
     for (const auto& retired : group->retired_generations_) {
-        if (retired.generation_ != nullptr && retired.generation_->drained()) {
+        if (retired->drained()) {
             saw_drained_retired = true;
             continue;
         }
-        if (const auto candidate = routed_quic_cid_owner(*retired.secret_, std::as_bytes(destination), worker_count)) {
-            authenticated_endpoint = nullptr;
-            authenticated_generation = retired.generation_;
-            authenticated_listener_index = retired.listener_index_;
+        if (const auto candidate = routed_quic_cid_owner(*retired->secret_, std::as_bytes(destination), worker_count)) {
+            retired_generation = retired;
             owner = candidate;
         }
     }
     if (saw_drained_retired) {
-        std::erase_if(group->retired_generations_, [](const auto& entry) noexcept {
-            return entry.generation_ == nullptr || entry.generation_->drained();
-        });
+        group->sweep_retired();
     }
     for (auto* const candidate_endpoint : group->open_endpoints_) {
-        if (candidate_endpoint == nullptr) {
-            continue;
-        }
         if (const auto candidate = routed_quic_cid_owner(candidate_endpoint->secret(), std::as_bytes(destination), worker_count)) {
             authenticated_endpoint = candidate_endpoint;
-            authenticated_generation = candidate_endpoint->generation_;
-            authenticated_listener_index = candidate_endpoint->listener_index_;
             owner = candidate;
         }
     }
     if (owner.has_value() && *owner != placement.worker_index_) {
-        (void)placement.directory_->hand_off(*owner, authenticated_listener_index, authenticated_generation, bytes, remote, local, interface_index);
+        const auto& generation = authenticated_endpoint ? authenticated_endpoint->generation_ : retired_generation;
+        (void)placement.directory_->hand_off(*owner, generation->listener_index_, generation, bytes, remote, local, interface_index);
         return;
     }
-    auto* endpoint = (authenticated_generation != nullptr || owner.has_value()) ? authenticated_endpoint : admitting;
+    auto* endpoint = owner.has_value() ? authenticated_endpoint : admitting;
     if (endpoint == nullptr || !endpoint->open_) {
         return;
     }
@@ -590,18 +580,6 @@ task<void> http3_endpoint::serve(session_pointer session) {
     // Spawning runs this task until its first suspension, so the count
     // includes every session spawned.
     ++sessions_;
-    const auto generation = generation_;
-    if (generation != nullptr) {
-        generation->active_sessions_.fetch_add(1, std::memory_order_acq_rel);
-    }
-    struct session_generation_guard final {
-        const std::shared_ptr<http3_listener_generation>& generation_;
-        ~session_generation_guard() noexcept {
-            if (generation_ != nullptr) {
-                generation_->active_sessions_.fetch_sub(1, std::memory_order_acq_rel);
-            }
-        }
-    } generation_guard{generation};
     try {
         co_await session->run();
     } catch (...) {
@@ -1057,9 +1035,7 @@ http3_worker_directory::local_endpoint_group& http3_worker_directory::receiver::
 
 void http3_worker_directory::receiver::sweep_retired_generations() noexcept {
     for (auto& group : local_groups_) {
-        std::erase_if(group.retired_generations_, [](const auto& entry) noexcept {
-            return entry.generation_ == nullptr || entry.generation_->drained();
-        });
+        group.sweep_retired();
     }
     std::erase_if(local_groups_, [](const auto& group) noexcept {
         return group.open_endpoints_.empty() && group.retired_generations_.empty();
@@ -1131,14 +1107,14 @@ void http3_worker_directory::receiver::deliver_handoff_slot(std::uint32_t slot_i
             owner_.release_handoff_slot(index_);
         }
     } guard{*this, slot_index};
-    if (receive_ == nullptr) {
+    if (stopped_) {
         return;
     }
     const std::size_t bank_index = static_cast<std::size_t>(slot_index) / handoff_bank_slots;
     const std::size_t bit_index = static_cast<std::size_t>(slot_index) % handoff_bank_slots;
     auto& slot = banks_[bank_index].load(std::memory_order_acquire)->slots_[bit_index];
-    if (auto* const* live = live_by_index_.find(slot.listener_index_); live != nullptr && *live != nullptr) {
-        receive_(target_, slot.listener_index_, slot.datagram_);
+    if (auto* live = live_by_index_.find(slot.listener_index_)) {
+        live->receive_handoff(slot.datagram_);
         return;
     }
     // This worker may already have released the old endpoint while another
@@ -1146,8 +1122,8 @@ void http3_worker_directory::receiver::deliver_handoff_slot(std::uint32_t slot_i
     if (slot.generation_ != nullptr) {
         if (auto* const group = find_local_group(slot.generation_->bound_local_)) {
             for (auto* const fallback : group->open_endpoints_) {
-                if (fallback != nullptr && fallback->is_open()) {
-                    receive_(target_, fallback->listener_index(), slot.datagram_);
+                if (fallback->is_open()) {
+                    fallback->receive_handoff(slot.datagram_);
                     return;
                 }
             }
@@ -1212,84 +1188,58 @@ void http3_worker_directory::bind_worker(std::size_t index, const worker_ref& wo
     slots_[index].receiver_->owner_worker_ = worker_value;
 }
 
-void http3_worker_directory::attach(std::size_t index, void* target, receive_type receive) noexcept {
-    auto& value = *slots_[index].receiver_;
-    value.target_ = target;
-    value.receive_ = receive;
-}
-
-void http3_worker_directory::detach(std::size_t index) noexcept {
-    auto& value = *slots_[index].receiver_;
-    value.target_ = nullptr;
-    value.receive_ = nullptr;
+void http3_worker_directory::stop_receiving(std::size_t index) noexcept {
+    slots_[index].receiver_->stopped_ = true;
 }
 
 http3_worker_directory::local_endpoint_group* http3_worker_directory::find_local_group(std::size_t worker_index, const asio::ip::udp::endpoint& local) noexcept {
     return slots_[worker_index].receiver_->find_local_group(local);
 }
 
-void http3_worker_directory::sweep_retired_generations(std::size_t worker_index) noexcept {
-    slots_[worker_index].receiver_->sweep_retired_generations();
-}
-
-std::shared_ptr<http3_listener_generation> http3_worker_directory::register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const quic_endpoint_secret> secret, std::size_t listener_index) {
-    std::shared_ptr<http3_listener_generation> generation;
-    {
-        const std::lock_guard<std::mutex> lock(bind_mutex_);
-        auto& entry = active_generations_[listener_index];
-        if (!entry) {
-            entry = std::make_shared<http3_listener_generation>();
-            entry->listener_index_ = listener_index;
-            entry->bound_local_ = local;
-            entry->secret_ = secret;
-        }
-        generation = entry;
-    }
-    generation->registered_endpoints_.fetch_add(1, std::memory_order_acq_rel);
-
+std::shared_ptr<http3_listener_generation> http3_worker_directory::register_endpoint(std::size_t worker_index, http3_endpoint& endpoint) {
+    const auto listener_index = endpoint.listener_index();
+    const auto& local = endpoint.local_endpoint();
     auto& worker_receiver = *slots_[worker_index].receiver_;
+    worker_receiver.sweep_retired_generations();
+    auto& group = worker_receiver.ensure_local_group(local);
+    if (!worker_receiver.live_by_index_.try_emplace(listener_index, endpoint).second) {
+        throw std::logic_error("HTTP/3 listener index already registered");
+    }
     try {
-        worker_receiver.sweep_retired_generations();
-        auto& group = worker_receiver.ensure_local_group(local);
         group.open_endpoints_.push_back(&endpoint);
-        const auto [slot_ptr, inserted] = worker_receiver.live_by_index_.try_emplace(listener_index, &endpoint);
-        if (!inserted) {
-            *slot_ptr = &endpoint;
+
+        // Publish only after local registration. Claim the generation under
+        // the same lock that removes its last endpoint on another worker.
+        const std::scoped_lock lock(bind_mutex_);
+        auto it = active_generations_.find(listener_index);
+        if (it == active_generations_.end()) {
+            auto generation = std::make_shared<http3_listener_generation>();
+            generation->listener_index_ = listener_index;
+            generation->bound_local_ = local;
+            generation->secret_ = endpoint.session_config().http3_->secret_;
+            it = active_generations_.emplace(listener_index, std::move(generation)).first;
         }
+        it->second->registered_endpoints_.fetch_add(1, std::memory_order_acq_rel);
+        return it->second;
     } catch (...) {
-        std::erase(worker_receiver.ensure_local_group(local).open_endpoints_, &endpoint);
+        std::erase(group.open_endpoints_, &endpoint);
         (void)worker_receiver.live_by_index_.erase(listener_index);
-        if (generation->registered_endpoints_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            const std::lock_guard<std::mutex> lock(bind_mutex_);
-            if (const auto it = active_generations_.find(listener_index); it != active_generations_.end() && it->second == generation && generation->registered_endpoints_.load(std::memory_order_acquire) == 0) {
-                active_generations_.erase(it);
-            }
-        }
         throw;
     }
-    return generation;
 }
 
 void http3_worker_directory::unregister_endpoint(std::size_t worker_index, http3_endpoint& endpoint) noexcept {
     auto& worker_receiver = *slots_[worker_index].receiver_;
     const auto listener_index = endpoint.listener_index();
-    const auto generation = endpoint.generation();
+    const auto& generation = endpoint.generation();
     (void)worker_receiver.live_by_index_.erase(listener_index);
-
-    bool last_endpoint = false;
-    if (generation != nullptr) {
-        last_endpoint = generation->registered_endpoints_.fetch_sub(1, std::memory_order_acq_rel) == 1;
-    }
+    const bool last_endpoint = generation->registered_endpoints_.fetch_sub(1, std::memory_order_acq_rel) == 1;
 
     if (auto* const group = worker_receiver.find_local_group(endpoint.local_endpoint())) {
         std::erase(group->open_endpoints_, &endpoint);
-        if (generation != nullptr && !generation->drained()) {
+        if (!generation->drained()) {
             try {
-                group->retired_generations_.push_back(retired_generation_entry{
-                    .listener_index_ = listener_index,
-                    .secret_ = generation->secret_,
-                    .generation_ = generation,
-                });
+                group->retired_generations_.push_back(generation);
             } catch (...) {
                 // Allocation failure only drops cross-worker routing fallback
                 // on this worker once its own endpoint has closed.
