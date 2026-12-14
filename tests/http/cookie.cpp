@@ -519,10 +519,26 @@ TEST(RuviaHttpPublicApi, cookie_jar_matches_and_replaces_equivalent_ipv6_domains
     ASSERT_TRUE(jar.apply_set_cookie("/", "sid=first; Secure", now));
     EXPECT_TRUE(jar.apply_set_cookie("/", "sid=second; Domain=0:0:0:0:0:FFFF:C000:0201; Secure", now));
     EXPECT_EQ(jar.format_cookie_header("/", true, now), "sid=second");
+    EXPECT_EQ(jar.storage_bytes(), std::string_view("sidsecond/0:0:0:0:0:FFFF:C000:0201").size());
     EXPECT_FALSE(jar.apply_set_cookie("/", "sid=wrong; Domain=[::ffff:192.0.2.2]; Secure", now));
     EXPECT_FALSE(jar.apply_set_cookie("/", "sid=wrong; Domain=0.2.1; Secure", now));
     EXPECT_TRUE(jar.apply_set_cookie("/", "sid=; Domain=[::FFFF:C000:201]; Max-Age=0; Secure", now));
     EXPECT_TRUE(jar.format_cookie_header("/", true, now).empty());
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_charges_the_accepted_domain_spelling_on_replacement) {
+    const auto now = std::chrono::system_clock::time_point{};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "sub.example.test", {.max_cookie_bytes_ = 19});
+    ASSERT_TRUE(jar.apply_set_cookie("/", "id=a", now));
+    EXPECT_FALSE(jar.apply_set_cookie("/", "id=b; Domain=sub.example.test", now));
+    EXPECT_EQ(jar.format_cookie_header("/", true, now), "id=a");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "id=; Domain=.SUB.EXAMPLE.TEST", now));
+    EXPECT_EQ(jar.storage_bytes(), 19U);
+    EXPECT_FALSE(jar.apply_set_cookie("/", "id=c; Domain=example.test", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "id=d", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "id=; Domain=example.test", now));
+    EXPECT_EQ(jar.format_cookie_header("/", true, now), "id=d; id=");
+    EXPECT_EQ(jar.storage_bytes(), 19U);
 }
 
 TEST(RuviaHttpPublicApi, cookie_jar_scopes_prefixes_and_deletes_by_max_age) {
@@ -585,6 +601,89 @@ TEST(RuviaHttpPublicApi, cookie_jar_evicts_by_receipt_across_paths_without_reord
     EXPECT_EQ(jar.storage_bytes(), 24U);
     EXPECT_EQ(jar.format_cookie_header("/p/file", true, start + seconds{3}), "a=1; z=123456789012345; d=4");
     EXPECT_EQ(jar.format_cookie_header("/p/file", true, start + seconds{7}), "z=123456789012345; d=4");
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_evicts_equal_time_receipts_by_field_order_not_path_length) {
+    const auto now = std::chrono::system_clock::time_point{};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "example.test", {.max_cookies_ = 3});
+    const std::array fields{
+        ruvia::http_header_view("Set-Cookie", "a=1"),
+        ruvia::http_header_view("Set-Cookie", "b=2; Path=/shop"),
+        ruvia::http_header_view("Set-Cookie", "c=3; Path=/shop/item"),
+        ruvia::http_header_view("Set-Cookie", "a=updated"),
+    };
+    jar.apply_response_cookies("/", fields, now);
+    jar.set_cookie("fixed", "1");
+    EXPECT_EQ(jar.format_cookie_header("/shop/item", true, now), "c=3; b=2; fixed=1");
+    jar.set_cookie("other", "2");
+    EXPECT_EQ(jar.format_cookie_header("/shop/item", true, now), "c=3; fixed=1; other=2");
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_preserves_borrowed_field_and_target_during_expiry) {
+    using namespace std::chrono;
+    const auto now = system_clock::time_point{};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "field=id=fresh; Max-Age=1", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "target=/shop/item; Max-Age=1", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "keep=x", now));
+    std::string_view field;
+    std::string_view target;
+    jar.visit_matching_cookies("/", true, now, [&](std::string_view name, std::string_view value) {
+        if (name == "field") {
+            field = value;
+        } else if (name == "target") {
+            target = value;
+        }
+    });
+    ASSERT_TRUE(jar.apply_set_cookie(target, field, now + seconds{1}));
+    EXPECT_EQ(jar.format_cookie_header("/shop/item", true, now + seconds{1}), "id=fresh; keep=x");
+    EXPECT_EQ(jar.format_cookie_header("/", true, now + seconds{1}), "keep=x");
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_matches_the_borrowed_request_path_before_expiry_compacts_it) {
+    using namespace std::chrono;
+    const auto now = system_clock::time_point{};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "target=/shop/item; Max-Age=1", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "keep=/news/item", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "id=x; Path=/shop", now));
+    std::string_view target;
+    jar.visit_matching_cookies("/", true, now, [&target](std::string_view name, std::string_view value) {
+        if (name == "target") {
+            target = value;
+        }
+    });
+    EXPECT_EQ(jar.format_cookie_header(target, true, now + seconds{1}), "id=x; keep=/news/item");
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_preserves_borrowed_batch_fields_and_default_path) {
+    const auto now = std::chrono::system_clock::time_point{};
+    ruvia::http_cookie_jar jar(ruvia::http_scheme::https, "example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/", "target=/shop/item", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "key=Set-Cookie", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "field=next=value", now));
+    std::string_view target;
+    std::string_view key;
+    std::string_view field;
+    jar.visit_matching_cookies("/", true, now, [&](std::string_view name, std::string_view value) {
+        if (name == "target") {
+            target = value;
+        } else if (name == "key") {
+            key = value;
+        } else {
+            field = value;
+        }
+    });
+    const std::array fields{
+        ruvia::http_header_view("Set-Cookie", "target=/news/item; Path=/"),
+        ruvia::http_header_view("Set-Cookie", "key=overwritten; Path=/"),
+        ruvia::http_header_view("Set-Cookie", "field=replaced; Path=/"),
+        ruvia::http_header_view(key, "other=1"),
+        ruvia::http_header_view("Set-Cookie", field),
+    };
+    jar.apply_response_cookies(target, fields, now);
+    EXPECT_EQ(jar.format_cookie_header("/shop/item", true, now), "other=1; next=value; target=/news/item; key=overwritten; field=replaced");
+    EXPECT_EQ(jar.format_cookie_header("/news/item", true, now), "target=/news/item; key=overwritten; field=replaced");
 }
 
 TEST(RuviaHttpPublicApi, cookie_pair_visitor_skips_empty_runs_and_stops_at_the_first_rejected_pair) {

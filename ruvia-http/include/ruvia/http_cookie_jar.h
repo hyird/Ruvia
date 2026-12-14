@@ -62,29 +62,31 @@ public:
 
     [[nodiscard]] std::string format_cookie_header(std::string_view request_target, bool include_received, std::chrono::system_clock::time_point now);
 
+    // Invokes fn synchronously in send order. Do not mutate the jar from fn;
+    // the borrowed name and value remain valid until the next mutation.
     template <typename fn_type>
     void visit_matching_cookies(std::string_view request_target, bool include_received, std::chrono::system_clock::time_point now, fn_type&& fn) {
         if (cookies_.empty()) {
             return;
         }
-        if (next_expiry_check_.has_value() && now >= *next_expiry_check_) {
+        auto path = request_path_only(request_target);
+        std::optional<std::string> saved_path;
+        if (next_expiry_check_ && now >= *next_expiry_check_) {
+            if (borrows_cookie_text(path)) {
+                path = saved_path.emplace(path);
+            }
             discard_expired(now);
         }
-        if (cookies_.empty()) {
+        if (!path.starts_with('/')) {
             return;
         }
-        const auto path = request_path_only(request_target);
-        for (const auto& cookie : cookies_) {
-            if (!cookie.configured_ && !include_received) {
-                continue;
+        // The fixed origin already satisfied Secure on receipt. Every stored
+        // path starts with '/', so a one-byte path always matches here.
+        const auto end = cookies_.end();
+        for (auto it = first_path_at_most(include_received ? path.size() : std::size_t{1}); it != end; ++it) {
+            if ((include_received || it->configured_) && (it->path_.size() == 1 || cookie_path_matches(path, it->path_))) {
+                fn(std::string_view(it->name_), std::string_view(it->value_));
             }
-            if (cookie.secure_ && scheme_ != http_scheme::https) {
-                continue;
-            }
-            if (!cookie_path_matches(path, cookie.path_)) {
-                continue;
-            }
-            fn(std::string_view(cookie.name_), std::string_view(cookie.value_));
         }
     }
 
@@ -114,54 +116,40 @@ public:
     static std::string_view default_cookie_path(std::initializer_list<element_type>) = delete;
 
 private:
-    struct stored_cookie final {
-        stored_cookie(std::string name, std::string value) :
-            stored_cookie(std::move(name), std::move(value), "/", {}) {}
-        stored_cookie(std::string name, std::string value, std::string path, std::string domain) noexcept :
-            name_(std::move(name)),
-            value_(std::move(value)),
-            path_(std::move(path)),
-            domain_(std::move(domain)) {}
+    using receipt_key = std::pair<std::chrono::system_clock::time_point, std::size_t>;
 
+    struct stored_cookie final {
         std::string name_;
         std::string value_;
-        std::string path_;
-        std::string domain_;
-        std::optional<std::chrono::system_clock::time_point> expires_;
-        std::chrono::system_clock::time_point creation_time_{};
-        bool secure_{false};
+        std::string path_{"/"};
+        // At a fixed origin each accepted DNS suffix length identifies one
+        // domain. Keep the wire length for accounting, including IP spellings.
+        std::size_t domain_bytes_{0};
+        std::optional<std::chrono::system_clock::time_point> expires_{};
+        receipt_key receipt_{};
         bool partitioned_{false};
         bool configured_{true};
-    };
 
-    struct received_cookie final {
-        std::string_view name_;
-        std::string_view value_;
-        std::string_view path_;
-        std::string_view domain_;
-        std::optional<std::chrono::system_clock::time_point> expires_;
-        bool secure_{false};
-        bool partitioned_{false};
-        bool expired_{false};
+        [[nodiscard]] std::size_t storage_bytes() const noexcept;
     };
 
     struct cookie_receipt;
 
     void normalize_host();
     void set_cookie_impl(std::string_view name, std::string_view value, std::string* owned_name, std::string* owned_value);
-    [[nodiscard]] bool receive_set_cookie(cookie_receipt& receipt, std::string_view set_cookie_value);
-    [[nodiscard]] std::optional<received_cookie> accept_set_cookie_view(std::string_view set_cookie_value, std::chrono::system_clock::time_point now) const;
-    bool store_received_cookie(const received_cookie& cookie, std::chrono::system_clock::time_point now);
+    [[nodiscard]] bool receive_set_cookie(cookie_receipt& receipt, std::string_view field);
+    [[nodiscard]] bool borrows_cookie_text(std::string_view text) const noexcept;
+    [[nodiscard]] std::vector<stored_cookie>::iterator first_path_at_most(std::size_t length) noexcept;
+    [[nodiscard]] std::vector<stored_cookie*> received_by_age();
     void reserve_cookie_slot();
     void discard_expired(std::chrono::system_clock::time_point now);
-    [[nodiscard]] static std::size_t entry_storage_bytes(std::string_view name, std::string_view value, std::string_view path, std::string_view domain) noexcept;
-    [[nodiscard]] bool has_capacity(std::size_t replaced_bytes, std::size_t replacement_bytes, bool adding) const noexcept;
 
     std::string host_;
     http_scheme scheme_{http_scheme::http};
     std::size_t max_cookies_{256};
     std::size_t max_cookie_bytes_{std::size_t{32} * 1024};
     std::vector<stored_cookie> cookies_;
+    std::size_t next_receipt_{0};
     // Lower bound on the next expiry; deletion and extension may leave an earlier check.
     std::optional<std::chrono::system_clock::time_point> next_expiry_check_{};
     std::size_t cookie_bytes_{0};

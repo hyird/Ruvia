@@ -6322,7 +6322,7 @@ public:
 | `apply_set_cookie(target, value, now)` | 吸收一个 `Set-Cookie` 值。先淘汰已过期条目；再以 `parse_set_cookie()` 解析；以下情形拒绝并返回 `false`：解析失败、非 `https` 源站收到 `Secure`、`Domain` 与主机不域匹配、`SameSite=None` 或 `Partitioned` 缺少 `Secure`、名称前缀约束不满足、新增或替换后超出容量。返回 `true` 表示已存储、已替换或已按删除处理 |
 | `apply_response_cookies(target, headers, now)` | 对首部块中每个 `Set-Cookie` 行（大小写不敏感）执行与 `apply_set_cookie` 相同的处理，被拒绝的行静默忽略 |
 | `format_cookie_header(target, include_received, now)` | 生成出站 `Cookie` 字段值（以 `"; "` 连接，经 `append_cookie_request_pair()` 写出）；没有匹配时返回空字符串 |
-| `visit_matching_cookies(target, include_received, now, fn)` | 先在 `now` 不早于最早过期时刻时淘汰过期条目，再按存储顺序对每个匹配条目调用 `fn(std::string_view name, std::string_view value)`。匹配条件：配置 Cookie，或 `include_received` 为真时的接收 Cookie；`Secure` 条目仅在源站方案为 `https` 时匹配；`cookie_path_matches(request_path_only(target), path)` 成立。视图借用容器存储，在下一次修改容器前有效 |
+| `visit_matching_cookies(target, include_received, now, fn)` | 淘汰到期条目，按发送顺序为每个匹配项同步调用一次 `fn(std::string_view name, std::string_view value)`，不留存回调。配置项始终参与匹配，接收项仅在 `include_received` 为真时参与；均要求 `cookie_path_matches(request_path_only(target), path)`。回调期间不得修改容器；视图借用容器存储，在下一次修改前有效，可作为下一次调用的输入 |
 | `size()` / `empty()` | 条目数（含配置 Cookie） |
 | `storage_bytes()` | 全部条目名称、值、路径、域字节数之和 |
 | `clear()` | 删除全部条目（含配置 Cookie） |
@@ -6337,9 +6337,10 @@ public:
 
 - 路径取 `Set-Cookie` 的 `Path`，缺失或无效时取 `default_cookie_path(target)`。
 - **过期**：`Max-Age` 优先于 `Expires`，两者均缺省则为会话 Cookie。有效 `Max-Age` 在解析时封顶为 `max_cookie_age_seconds`；`Expires` 最晚为 `now + 400 天`。期限计算保留时钟精度，超出可表示范围时饱和到时钟上界。期限已到（包括饱和后等于 `now`）或 `Max-Age <= 0` 时只删除同一标识，不占配额；没有对应条目也返回 `true`。
-- 标识为（名称、路径、`Partitioned` 标志、域）：域为空时以源站主机代替；域比较大小写不敏感，等价的 IPv6 拼写属于同一标识。命中时替换值、域、过期时间、`Secure` 与 `Partitioned`；值或域缩至原缓冲容量一半以下（含一半）时释放过大的堆缓冲。
+- 标识为（名称、路径、`Partitioned` 标志、域）：域为空时以源站主机代替；域比较大小写不敏感，等价的 IPv6 拼写属于同一标识。命中时更新值、过期时间和域字节数；域按本次解析出的拼写长度计费，省略时计零。值缩至原缓冲容量一半以下（含一半）时释放过大的堆缓冲。
+- 配置项挤占配额时按接收时间从早到晚淘汰接收项，时间相同按首次接收顺序淘汰，与路径长度无关。
 - **发送顺序（RFC 6265 §5.4）**：路径更长者优先，同长度时按创建时间由早到晚排列；同一创建时间保持插入顺序。替换 Cookie 保留原创建时间。
-- 容量：新增条目在条目数已达 `max_cookies_` 时被拒绝；新增或替换后字节总数超过 `max_cookie_bytes_` 时被拒绝。容器不会为腾出空间而淘汰未过期的条目，过期条目在吸收或生成首部时惰性淘汰。
+- 接收容量：新增条目在条目数已达 `max_cookies_` 时被拒绝；新增或替换后字节总数超过 `max_cookie_bytes_` 时被拒绝。接收新 Cookie 不会挤掉未过期的条目；过期条目在吸收或生成首部时惰性淘汰。
 
 ### 9.6 `"ruvia/http_cors.h"`
 <a id="api-http-cors-h"></a>

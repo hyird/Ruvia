@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "http_field_text.h"
 #include "http_uri_syntax.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_authority.h"
@@ -55,19 +57,31 @@ namespace {
     return !prefix || cookie_prefix_requirements_met(*prefix, secure, cookie.path(), cookie.domain());
 }
 
-// Prepare growth and substantial shrinkage before committing a replacement.
-// Otherwise reuse the existing buffer, including its inline storage.
-[[nodiscard]] std::optional<std::string> stage_cookie_text(const std::string& stored, std::string_view incoming) {
-    const auto capacity = stored.capacity();
-    if (incoming.size() > capacity || (incoming.size() <= capacity / 2 && capacity > std::string{}.capacity())) {
-        return std::string(incoming);
+[[nodiscard]] std::optional<std::chrono::system_clock::time_point> cookie_expiry(const http_set_cookie_view& cookie, std::chrono::system_clock::time_point now) noexcept {
+    using namespace std::chrono;
+    if (const auto age = cookie.max_age_seconds()) {
+        return *age <= 0 ? now : compute_cookie_expiration(now, *age);
+    }
+    if (const auto expires = cookie.expires()) {
+        const auto expiration = sys_seconds{seconds{*expires}};
+        if (expiration <= floor<seconds>(now)) {
+            return now;
+        }
+        // Compare in seconds before narrowing a distant date to clock ticks.
+        const auto limit = compute_cookie_expiration(now, max_cookie_age_seconds);
+        return expiration > floor<seconds>(limit) ? limit : time_point_cast<system_clock::duration>(expiration);
     }
     return std::nullopt;
 }
 
-void assign_cookie_text(std::string& stored, std::string_view incoming, std::optional<std::string>& staged) {
-    if (staged) {
-        stored.swap(*staged);
+[[nodiscard]] std::size_t entry_storage_bytes(std::string_view name, std::string_view value, std::string_view path, std::size_t domain_bytes) noexcept {
+    return saturating_add(saturating_add(name.size(), value.size()), saturating_add(path.size(), domain_bytes));
+}
+
+void replace_cookie_value(std::string& stored, std::string_view incoming) {
+    const auto capacity = stored.capacity();
+    if (incoming.size() > capacity || (incoming.size() <= capacity / 2 && capacity > std::string{}.capacity())) {
+        std::string(incoming).swap(stored);
     } else if (stored != incoming) {
         stored.assign(incoming);
     }
@@ -145,20 +159,35 @@ std::string_view http_cookie_jar::default_cookie_path(std::string_view target) n
     return slash == 0 || slash == std::string_view::npos ? std::string_view("/") : path.substr(0, slash);
 }
 
-std::size_t http_cookie_jar::entry_storage_bytes(std::string_view name, std::string_view value, std::string_view path, std::string_view domain) noexcept {
-    std::size_t total = 0;
-    for (const auto field : {name, value, path, domain}) {
-        total = saturating_add(total, field.size());
-    }
-    return total;
+std::size_t http_cookie_jar::stored_cookie::storage_bytes() const noexcept {
+    return entry_storage_bytes(name_, value_, path_, domain_bytes_);
 }
 
-bool http_cookie_jar::has_capacity(std::size_t replaced_bytes, std::size_t replacement_bytes, bool adding) const noexcept {
-    if (adding && cookies_.size() >= max_cookies_) {
-        return false;
+bool http_cookie_jar::borrows_cookie_text(std::string_view text) const noexcept {
+    return !text.empty() && std::ranges::any_of(cookies_, [text](const stored_cookie& cookie) noexcept {
+        return detail::http_text_aliases_string(text, cookie.name_) || detail::http_text_aliases_string(text, cookie.value_);
+    });
+}
+
+std::vector<http_cookie_jar::stored_cookie>::iterator http_cookie_jar::first_path_at_most(std::size_t length) noexcept {
+    if (cookies_.empty() || cookies_.front().path_.size() <= length) {
+        return cookies_.begin();
     }
-    const auto retained_bytes = cookie_bytes_ - replaced_bytes;
-    return replacement_bytes <= max_cookie_bytes_ - (std::min)(retained_bytes, max_cookie_bytes_);
+    return std::ranges::lower_bound(cookies_, length, std::ranges::greater{}, [](const stored_cookie& stored) noexcept {
+        return stored.path_.size();
+    });
+}
+
+std::vector<http_cookie_jar::stored_cookie*> http_cookie_jar::received_by_age() {
+    std::vector<stored_cookie*> order;
+    order.reserve(cookies_.size());
+    for (auto& cookie : cookies_) {
+        if (!cookie.configured_) {
+            order.push_back(&cookie);
+        }
+    }
+    std::ranges::sort(order, {}, &stored_cookie::receipt_);
+    return order;
 }
 
 void http_cookie_jar::reserve_cookie_slot() {
@@ -182,7 +211,7 @@ void http_cookie_jar::discard_expired(std::chrono::system_clock::time_point now)
             }
             return false;
         }
-        cookie_bytes_ -= entry_storage_bytes(cookie.name_, cookie.value_, cookie.path_, cookie.domain_);
+        cookie_bytes_ -= cookie.storage_bytes();
         return true;
     });
     next_expiry_check_ = earliest_expiry;
@@ -190,6 +219,7 @@ void http_cookie_jar::discard_expired(std::chrono::system_clock::time_point now)
 
 void http_cookie_jar::clear() noexcept {
     cookies_.clear();
+    next_receipt_ = 0;
     next_expiry_check_.reset();
     cookie_bytes_ = 0;
 }
@@ -202,47 +232,47 @@ void http_cookie_jar::set_cookie_impl(std::string_view name, std::string_view va
     if (!is_valid_http_header_name(name) || !is_valid_cookie_value(value)) {
         throw std::invalid_argument("configured cookie requires valid name and value");
     }
-    const auto replacement_bytes = entry_storage_bytes(name, value, "/", {});
+    const auto replacement_bytes = entry_storage_bytes(name, value, "/", 0);
     if (replacement_bytes > max_cookie_bytes_) {
         throw std::invalid_argument("configured cookie exceeds HTTP cookie jar budget");
     }
-    const auto match = std::ranges::find_if(cookies_, [name](const stored_cookie& cookie) noexcept {
+    const auto match = std::ranges::find_if(first_path_at_most(1), cookies_.end(), [name](const stored_cookie& cookie) noexcept {
         return cookie.configured_ && cookie.name_ == name;
     });
     const bool adding = match == cookies_.end();
-    const auto stored_bytes = [](const stored_cookie& cookie) noexcept {
-        return entry_storage_bytes(cookie.name_, cookie.value_, cookie.path_, cookie.domain_);
-    };
-    auto retained = cookie_bytes_ - (adding ? 0 : stored_bytes(*match));
+    auto retained = cookie_bytes_ - (adding ? 0 : match->storage_bytes());
     const auto limit = max_cookie_bytes_ - replacement_bytes;
-
-    // Equal-length paths are already in receipt order. Across path lengths,
-    // rank only received entries; the original index breaks timestamp ties.
-    const auto receipt_key = [this](std::size_t index) noexcept {
-        return std::pair{cookies_[index].creation_time_, index};
-    };
-    std::optional<std::pair<std::chrono::system_clock::time_point, std::size_t>> evict_through;
+    std::optional<receipt_key> evict_through;
     if ((adding && cookies_.size() == max_cookies_) || retained > limit) {
-        std::vector<std::size_t> order;
-        if (cookies_.front().path_.size() != cookies_.back().path_.size()) {
-            order.reserve(cookies_.size());
-            for (std::size_t i = 0; i < cookies_.size(); ++i) {
-                if (!cookies_[i].configured_) {
-                    order.push_back(i);
+        // Send order breaks ties by path length, not arrival. A single
+        // eviction needs only the oldest receipt, not a sorted scratch array.
+        const auto retire = [&](const stored_cookie& cookie) noexcept {
+            retained -= cookie.storage_bytes();
+            if (retained <= limit) {
+                evict_through = cookie.receipt_;
+            }
+            return evict_through.has_value();
+        };
+        if (cookies_.front().path_.size() == cookies_.back().path_.size()) {
+            for (const auto& cookie : cookies_) {
+                if (!cookie.configured_ && retire(cookie)) {
+                    break;
                 }
             }
-            std::ranges::sort(order, {}, receipt_key);
-        }
-        const auto count = order.empty() ? cookies_.size() : order.size();
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto index = order.empty() ? i : order[i];
-            if (cookies_[index].configured_) {
-                continue;
+        } else {
+            // A longer-than-root path always belongs to a received cookie.
+            const auto* oldest = &cookies_.front();
+            for (const auto& cookie : cookies_) {
+                if (!cookie.configured_ && cookie.receipt_ < oldest->receipt_) {
+                    oldest = &cookie;
+                }
             }
-            retained -= stored_bytes(cookies_[index]);
-            if (retained <= limit) {
-                evict_through = receipt_key(index);
-                break;
+            if (!retire(*oldest)) {
+                for (const auto* cookie : received_by_age()) {
+                    if (cookie != oldest && retire(*cookie)) {
+                        break;
+                    }
+                }
             }
         }
         if (!evict_through) {
@@ -264,26 +294,20 @@ void http_cookie_jar::set_cookie_impl(std::string_view name, std::string_view va
         if (!evict_through) {
             reserve_cookie_slot();
         }
-        addition.emplace(owned_name != nullptr ? std::move(*owned_name) : std::move(*staged_name), staged_value ? std::move(*staged_value) : std::move(*owned_value));
+        addition.emplace(stored_cookie{
+            .name_ = owned_name != nullptr ? std::move(*owned_name) : std::move(*staged_name),
+            .value_ = staged_value ? std::move(*staged_value) : std::move(*owned_value),
+        });
     } else if (owned_value != nullptr) {
         match->value_ = std::move(*owned_value);
     } else {
-        auto staged = stage_cookie_text(match->value_, value);
-        assign_cookie_text(match->value_, value, staged);
+        replace_cookie_value(match->value_, value);
     }
 
     if (evict_through) {
-        std::size_t kept = 0;
-        for (std::size_t i = 0; i < cookies_.size(); ++i) {
-            if (!cookies_[i].configured_ && receipt_key(i) <= *evict_through) {
-                continue;
-            }
-            if (kept != i) {
-                cookies_[kept] = std::move(cookies_[i]);
-            }
-            ++kept;
-        }
-        cookies_.erase(cookies_.begin() + static_cast<std::ptrdiff_t>(kept), cookies_.end());
+        std::erase_if(cookies_, [cutoff = *evict_through](const stored_cookie& cookie) noexcept {
+            return !cookie.configured_ && cookie.receipt_ <= cutoff;
+        });
     }
     if (addition) {
         cookies_.push_back(std::move(*addition));
@@ -291,75 +315,60 @@ void http_cookie_jar::set_cookie_impl(std::string_view name, std::string_view va
     cookie_bytes_ = retained + replacement_bytes;
 }
 
-std::optional<http_cookie_jar::received_cookie> http_cookie_jar::accept_set_cookie_view(std::string_view set_cookie_value, std::chrono::system_clock::time_point now) const {
-    const auto parsed = parse_set_cookie(set_cookie_value);
-    if (!parsed.has_value()) {
-        return std::nullopt;
+struct http_cookie_jar::cookie_receipt final {
+    std::string_view request_target_;
+    std::chrono::system_clock::time_point now_;
+    std::string_view default_path_{};
+};
+
+bool http_cookie_jar::receive_set_cookie(cookie_receipt& receipt, std::string_view field) {
+    const auto parsed = parse_set_cookie(field);
+    if (!parsed) {
+        return false;
     }
     const bool secure = parsed->has(http_set_cookie_attribute::secure);
     const bool partitioned = parsed->has(http_set_cookie_attribute::partitioned);
-    if ((secure && scheme_ != http_scheme::https) || !cookie_domain_matches(host_, parsed->domain()) || (parsed->same_site_none() && !secure) || (partitioned && !secure) || !satisfies_cookie_name_prefix(*parsed, secure)) {
-        return std::nullopt;
+    if ((secure && scheme_ != http_scheme::https) || (!secure && (parsed->same_site_none() || partitioned)) || !satisfies_cookie_name_prefix(*parsed, secure) || !cookie_domain_matches(host_, parsed->domain())) {
+        return false;
+    }
+    auto path = parsed->path();
+    if (path.empty()) {
+        if (receipt.default_path_.empty()) {
+            receipt.default_path_ = default_cookie_path(receipt.request_target_);
+        }
+        path = receipt.default_path_;
     }
 
-    received_cookie cookie{
-        .name_ = parsed->name(),
-        .value_ = parsed->value(),
-        .path_ = parsed->path(),
-        .domain_ = parsed->domain(),
-        .expires_ = std::nullopt,
-        .secure_ = secure,
-        .partitioned_ = partitioned,
+    const auto now = receipt.now_;
+    const auto domain_bytes = parsed->domain().size();
+    // Only exact matches are admitted for IP literals. For DNS names, the
+    // host-only case and an explicit domain equal to the host share a key.
+    const auto scope_size = domain_bytes == 0 ? host_.size() : domain_bytes;
+    const auto same_domain = [this, scope_size](std::size_t stored) noexcept {
+        return (stored == 0 ? host_.size() : stored) == scope_size || host_.find(':') != std::string::npos;
     };
-    if (const auto max_age_seconds = parsed->max_age_seconds()) {
-        cookie.expired_ = *max_age_seconds <= 0;
-        if (!cookie.expired_) {
-            cookie.expires_ = compute_cookie_expiration(now, *max_age_seconds);
-        }
-    } else if (const auto expires_at = parsed->expires()) {
-        using namespace std::chrono;
-        const auto expiration = sys_seconds{seconds{*expires_at}};
-        cookie.expired_ = expiration <= floor<seconds>(now);
-        if (!cookie.expired_) {
-            const auto limit = compute_cookie_expiration(now, max_cookie_age_seconds);
-            // Compare in seconds before narrowing a potentially distant date to clock ticks.
-            cookie.expires_ = expiration > floor<seconds>(limit) ? limit : time_point_cast<system_clock::duration>(expiration);
-        }
-    }
-    return cookie;
-}
-
-bool http_cookie_jar::store_received_cookie(const received_cookie& cookie, std::chrono::system_clock::time_point now) {
-    const auto identity_domain = [this](std::string_view domain) {
-        return domain.empty() ? std::string_view(host_) : domain;
-    };
-    const auto cookie_domain = identity_domain(cookie.domain_);
-    // Paths are ordered longest first; configured cookies append at "/" length.
-    // Within one length, resolve the identity and the receipt-order position
-    // together. Configured entries never participate in either comparison.
-    const auto path_size = cookie.path_.size();
+    const auto path_size = path.size();
     const auto end = cookies_.end();
-    auto current = std::ranges::lower_bound(cookies_, path_size, std::ranges::greater{}, [](const stored_cookie& stored) noexcept {
-        return stored.path_.size();
-    });
+    auto current = first_path_at_most(path_size);
     auto match = end;
     auto insertion = end;
     for (; current != end && current->path_.size() == path_size; ++current) {
         if (current->configured_) {
             continue;
         }
-        if (current->name_ == cookie.name_ && current->path_ == cookie.path_ && current->partitioned_ == cookie.partitioned_ && cookie_domains_equal(identity_domain(current->domain_), cookie_domain)) {
+        if (current->name_ == parsed->name() && current->path_ == path && current->partitioned_ == partitioned && same_domain(current->domain_bytes_)) {
             match = current;
             break;
         }
-        if (insertion == end && now < current->creation_time_) {
+        if (insertion == end && now < current->receipt_.first) {
             insertion = current;
         }
     }
-    const auto replaced_bytes = match == cookies_.end() ? 0 : entry_storage_bytes(match->name_, match->value_, match->path_, match->domain_);
+    const auto replaced_bytes = match == end ? 0 : match->storage_bytes();
+    const auto expires = cookie_expiry(*parsed, now);
     // A saturated future deadline can already be due at the clock maximum.
-    if (cookie.expired_ || (cookie.expires_.has_value() && *cookie.expires_ <= now)) {
-        if (match != cookies_.end()) {
+    if (expires && *expires <= now) {
+        if (match != end) {
             cookie_bytes_ -= replaced_bytes;
             cookies_.erase(match);
             if (cookies_.empty()) {
@@ -368,74 +377,139 @@ bool http_cookie_jar::store_received_cookie(const received_cookie& cookie, std::
         }
         return true;
     }
-    const auto replacement_bytes = entry_storage_bytes(cookie.name_, cookie.value_, cookie.path_, cookie.domain_);
-    if (!has_capacity(replaced_bytes, replacement_bytes, match == cookies_.end())) {
+    const auto replacement_bytes = entry_storage_bytes(parsed->name(), parsed->value(), path, domain_bytes);
+    if ((match == end && cookies_.size() == max_cookies_) || replacement_bytes > max_cookie_bytes_ - (cookie_bytes_ - replaced_bytes)) {
         return false;
     }
 
-    if (match == cookies_.end()) {
-        stored_cookie replacement(std::string(cookie.name_), std::string(cookie.value_), std::string(cookie.path_), std::string(cookie.domain_));
-        replacement.expires_ = cookie.expires_;
-        replacement.creation_time_ = now;
-        replacement.secure_ = cookie.secure_;
-        replacement.partitioned_ = cookie.partitioned_;
-        replacement.configured_ = false;
+    if (match == end) {
+        if (next_receipt_ == (std::numeric_limits<std::size_t>::max)()) {
+            const auto order = received_by_age();
+            next_receipt_ = 0;
+            for (auto* entry : order) {
+                entry->receipt_.second = next_receipt_++;
+            }
+        }
+        stored_cookie replacement{
+            .name_ = std::string(parsed->name()),
+            .value_ = std::string(parsed->value()),
+            .path_ = std::string(path),
+            .domain_bytes_ = domain_bytes,
+            .expires_ = expires,
+            .receipt_ = {now, next_receipt_},
+            .partitioned_ = partitioned,
+            .configured_ = false,
+        };
         const auto insertion_index = (insertion == end ? current : insertion) - cookies_.begin();
         reserve_cookie_slot();
         cookies_.emplace(cookies_.begin() + insertion_index, std::move(replacement));
+        ++next_receipt_;
     } else {
-        auto replacement_value = stage_cookie_text(match->value_, cookie.value_);
-        auto replacement_domain = stage_cookie_text(match->domain_, cookie.domain_);
-        assign_cookie_text(match->value_, cookie.value_, replacement_value);
-        assign_cookie_text(match->domain_, cookie.domain_, replacement_domain);
-        match->expires_ = cookie.expires_;
-        match->secure_ = cookie.secure_;
-        match->partitioned_ = cookie.partitioned_;
+        replace_cookie_value(match->value_, parsed->value());
+        match->domain_bytes_ = domain_bytes;
+        match->expires_ = expires;
     }
-    if (cookie.expires_.has_value() && (!next_expiry_check_.has_value() || *cookie.expires_ < *next_expiry_check_)) {
-        next_expiry_check_ = *cookie.expires_;
+    if (expires && (!next_expiry_check_ || *expires < *next_expiry_check_)) {
+        next_expiry_check_ = expires;
     }
     cookie_bytes_ = cookie_bytes_ - replaced_bytes + replacement_bytes;
     return true;
 }
 
-struct http_cookie_jar::cookie_receipt final {
-    std::string_view request_target_;
-    std::chrono::system_clock::time_point now_;
-    std::string_view default_path_{};
-    bool expiry_checked_{false};
-};
-
-bool http_cookie_jar::receive_set_cookie(cookie_receipt& receipt, std::string_view set_cookie_value) {
-    if (!receipt.expiry_checked_) {
-        receipt.expiry_checked_ = true;
-        if (!cookies_.empty() && next_expiry_check_.has_value() && receipt.now_ >= *next_expiry_check_) {
-            discard_expired(receipt.now_);
-        }
-    }
-    auto accepted = accept_set_cookie_view(set_cookie_value, receipt.now_);
-    if (!accepted.has_value()) {
-        return false;
-    }
-    if (accepted->path_.empty()) {
-        if (receipt.default_path_.empty()) {
-            receipt.default_path_ = default_cookie_path(receipt.request_target_);
-        }
-        accepted->path_ = receipt.default_path_;
-    }
-    return store_received_cookie(*accepted, receipt.now_);
-}
-
 bool http_cookie_jar::apply_set_cookie(std::string_view request_target, std::string_view set_cookie_value, std::chrono::system_clock::time_point now) {
     cookie_receipt receipt{request_target, now};
+    if (!next_expiry_check_ || now < *next_expiry_check_) {
+        return receive_set_cookie(receipt, set_cookie_value);
+    }
+    std::optional<std::string> saved_field;
+    std::optional<std::string> saved_target;
+    if (borrows_cookie_text(set_cookie_value)) {
+        set_cookie_value = saved_field.emplace(set_cookie_value);
+    }
+    if (borrows_cookie_text(request_target)) {
+        receipt.request_target_ = saved_target.emplace(request_target);
+    }
+    discard_expired(now);
     return receive_set_cookie(receipt, set_cookie_value);
 }
 
 void http_cookie_jar::apply_response_cookies(std::string_view request_target, const http_header_range_view& headers, std::chrono::system_clock::time_point now) {
+    const auto is_set_cookie = [](http_header_view field) noexcept {
+        return http_ascii_equals_ignore_case(field.name(), "set-cookie");
+    };
+    auto first = std::ranges::find_if(headers, is_set_cookie);
+    const auto end = headers.end();
+    if (first == end) {
+        return;
+    }
+    auto first_value = (*first).value();
+    auto rest = std::ranges::find_if(++first, end, is_set_cookie);
+    if (rest == end) {
+        (void)apply_set_cookie(request_target, first_value, now);
+        return;
+    }
+
+    // An earlier update may invalidate later field names as well as values.
+    // Reject disjoint address ranges before looking for individual aliases.
     cookie_receipt receipt{request_target, now};
-    for (const auto header : headers) {
-        if (http_ascii_equals_ignore_case(header.name(), "set-cookie")) {
-            (void)receive_set_cookie(receipt, header.value());
+    std::optional<std::string> saved_target;
+    std::optional<std::string> saved_first;
+    struct saved_field final {
+        std::size_t index_;
+        std::string_view value_;
+        std::string owned_;
+    };
+    std::vector<saved_field> saved;
+    const bool expires = next_expiry_check_ && now >= *next_expiry_check_;
+    if (!cookies_.empty()) {
+        const auto less = std::less<const char*>{};
+        const auto* begin_text = cookies_.front().name_.data();
+        const auto* end_text = begin_text;
+        for (const auto& cookie : cookies_) {
+            for (const auto text : {std::string_view(cookie.name_), std::string_view(cookie.value_)}) {
+                begin_text = (std::min)(begin_text, text.data(), less);
+                end_text = (std::max)(end_text, text.data() + text.size(), less);
+            }
+        }
+        const auto borrowed = [&](std::string_view text) noexcept {
+            return !text.empty() && !less(text.data(), begin_text) && !less(end_text, text.data()) && borrows_cookie_text(text);
+        };
+        if (borrowed(request_target)) {
+            receipt.request_target_ = saved_target.emplace(request_target);
+        }
+        if (expires && borrowed(first_value)) {
+            first_value = saved_first.emplace(first_value);
+        }
+        std::size_t index = 0;
+        for (auto it = rest; it != end; ++it, ++index) {
+            const auto header = *it;
+            if (borrowed(header.value()) && is_set_cookie(header)) {
+                saved.push_back({index, {}, std::string(header.value())});
+            } else if (borrowed(header.name())) {
+                saved.push_back({index, is_set_cookie(header) ? header.value() : std::string_view{}, {}});
+            }
+        }
+    }
+    if (expires) {
+        discard_expired(now);
+    }
+    (void)receive_set_cookie(receipt, first_value);
+    auto snapshot = saved.begin();
+    std::size_t index = 0;
+    for (; rest != end; ++rest, ++index) {
+        std::string_view value;
+        if (snapshot != saved.end() && snapshot->index_ == index) {
+            const auto& field = *snapshot++;
+            value = field.owned_.empty() ? field.value_ : std::string_view(field.owned_);
+        } else {
+            const auto header = *rest;
+            if (!is_set_cookie(header)) {
+                continue;
+            }
+            value = header.value();
+        }
+        if (!value.empty()) {
+            (void)receive_set_cookie(receipt, value);
         }
     }
 }
