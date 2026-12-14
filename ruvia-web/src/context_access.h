@@ -53,6 +53,30 @@ struct context_before_commit_hook final {
     context_before_commit_hook* next_{nullptr};
 };
 
+// A policy may outlive the middleware invocation. Keep its immutable snapshot
+// until another layer or an application edit needs request-local storage.
+class response_header_policy final {
+public:
+    void overlay(std::shared_ptr<const http_response> snapshot);
+    [[nodiscard]] http_response& edit();
+    // Stage before external work. Publication cannot allocate, and until
+    // commit the snapshot (if present) remains authoritative even on failure.
+    [[nodiscard]] http_response_headers stage(std::size_t additional_headers);
+    void commit(http_response_headers&& staged) noexcept;
+
+    void apply_to(http_response& response, http_response_header_transfer mode) const {
+        const auto* source = snapshot_ ? snapshot_.get() : local_.get();
+        if (source && !source->headers().empty()) {
+            response.transfer_headers_from(*source, mode);
+        }
+    }
+
+private:
+    [[nodiscard]] http_response& ensure_local();
+    std::shared_ptr<const http_response> snapshot_;
+    std::unique_ptr<http_response> local_;
+};
+
 // The staged stream head and the selected response have disjoint ownership.
 // Builders never read context state; selecting or replacing a response never
 // merges metadata.
@@ -63,19 +87,14 @@ public:
     context_response_state& operator=(const context_response_state&) = delete;
 
     [[nodiscard]] http_response take_stream_head() noexcept {
-        if (!staging_ || !staging_->stream_head_) {
-            return http_response{};
-        }
-        auto response = std::move(*staging_->stream_head_);
-        staging_->stream_head_.reset();
-        return response;
+        auto head = std::move(stream_head_);
+        return head ? std::move(*head) : http_response{};
     }
     [[nodiscard]] http_response& stream_head() {
-        auto& s = ensure_staging();
-        if (!s.stream_head_) {
-            s.stream_head_.emplace();
+        if (!stream_head_) {
+            stream_head_ = std::make_unique<http_response>();
         }
-        return *s.stream_head_;
+        return *stream_head_;
     }
     void set_stream_is_sse(bool value) noexcept {
         stream_is_sse_ = value;
@@ -89,19 +108,11 @@ public:
     [[nodiscard]] const http_response* final() const noexcept {
         return final_ ? &*final_ : nullptr;
     }
-    [[nodiscard]] http_response& policy() {
-        auto& s = ensure_staging();
-        if (!s.policy_) {
-            s.policy_.emplace();
-        }
-        return *s.policy_;
+    [[nodiscard]] response_header_policy& policy() noexcept {
+        return policy_;
     }
-    [[nodiscard]] http_response& defaults() {
-        auto& s = ensure_staging();
-        if (!s.defaults_) {
-            s.defaults_.emplace();
-        }
-        return *s.defaults_;
+    [[nodiscard]] response_header_policy& defaults() noexcept {
+        return defaults_;
     }
     void policy_status(http_status_code status) {
         policy_status_ = status;
@@ -113,14 +124,8 @@ public:
         omit_strict_transport_security_ = true;
     }
     void apply_policy(http_response& response) const {
-        if (staging_) {
-            if (staging_->defaults_ && !staging_->defaults_->headers().empty()) {
-                response.transfer_headers_from(*staging_->defaults_, http_response_header_transfer::merge);
-            }
-            if (staging_->policy_ && !staging_->policy_->headers().empty()) {
-                response.transfer_headers_from(*staging_->policy_, http_response_header_transfer::apply);
-            }
-        }
+        defaults_.apply_to(response, http_response_header_transfer::merge);
+        policy_.apply_to(response, http_response_header_transfer::apply);
         // RFC 6797 §7.2: a non-secure response must not carry STS, even
         // if the application supplied the field itself.
         if (omit_strict_transport_security_) {
@@ -200,20 +205,9 @@ public:
     }
 
 private:
-    struct staging_state final {
-        std::optional<http_response> stream_head_;
-        std::optional<http_response> policy_;
-        std::optional<http_response> defaults_;
-    };
-
-    [[nodiscard]] staging_state& ensure_staging() {
-        if (!staging_) {
-            staging_ = std::make_unique<staging_state>();
-        }
-        return *staging_;
-    }
-
-    std::unique_ptr<staging_state> staging_;
+    std::unique_ptr<http_response> stream_head_;
+    response_header_policy policy_;
+    response_header_policy defaults_;
     std::optional<http_response> final_;
     std::optional<http_status_code> policy_status_;
     bool defer_buffered_policy_{false};
@@ -637,25 +631,15 @@ struct context_access final {
 
     [[nodiscard]] static const http_response_headers& handshake_headers(context& context_value) {
         auto& state = context_value.response_state();
-        state.apply_policy(state.stream_head());
-        return state.stream_head().headers();
+        auto& head = state.stream_head();
+        state.apply_policy(head);
+        return head.headers();
     }
     [[nodiscard]] static http_response& stream_head(context& context_value) {
         return context_value.stream_head();
     }
-    [[nodiscard]] static http_response& response_policy(context& context_value) {
-        return context_value.response_state().policy();
-    }
     static void apply_response_policy(context& context_value, http_response& response) {
         context_value.response_state().apply_buffered_policy(response);
-    }
-    static void security_header(context& context_value, std::string_view name, std::string_view value, bool replace) {
-        auto& state = context_value.response_state();
-        auto& response = replace ? state.policy() : state.defaults();
-        response.header(name, value);
-    }
-    static void omit_strict_transport_security(context& context_value) noexcept {
-        context_value.response_state().omit_strict_transport_security();
     }
 
     // Called by a driver right before it hands the upgrade/CONNECT handshake

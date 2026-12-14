@@ -680,8 +680,8 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
         const operation_options store_options{.stop_token_ = context_value.stop_token()};
         // Validate the cookie before changing the store. Publish its headers
         // only after the store accepts the write.
-        auto& response = detail::context_access::response_policy(context_value);
-        auto staged = response.headers().clone(1);
+        auto& headers = detail::context_access::response_state(context_value).policy();
+        auto staged = headers.stage(1);
         const auto cookie_name = policy.cookie_name();
         if (state_value.change_ == context_session_state::change::clear) {
             staged.set_cookie(set_cookie_plan(cookie_name, "", policy.deletion_cookie_attributes(scheme)));
@@ -708,7 +708,7 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
                 co_return;
             }
         }
-        response.commit_headers(std::move(staged));
+        headers.commit(std::move(staged));
         state_value.finish_commit();
     } catch (...) {
         state_value.fail_commit(std::current_exception());

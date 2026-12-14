@@ -137,12 +137,53 @@ void validate_error_response_options(const response_options& extra) {
 
 }  // namespace
 
+void detail::response_header_policy::overlay(std::shared_ptr<const http_response> snapshot) {
+    if (snapshot->headers().empty()) {
+        return;
+    }
+    if (!snapshot_ && !local_) {
+        snapshot_ = std::move(snapshot);
+        return;
+    }
+    // Within a layer even raw Set-Cookie replaces by field name. The scoped
+    // cookie merge belongs to delivery, not to middleware registration order.
+    auto& target = edit();
+    for (const auto& field : snapshot->headers()) {
+        target.header(field.name(), field.value());
+    }
+}
+
+http_response& detail::response_header_policy::ensure_local() {
+    if (!local_) {
+        local_ = std::make_unique<http_response>();
+    }
+    return *local_;
+}
+
+http_response& detail::response_header_policy::edit() {
+    auto& response = ensure_local();
+    if (snapshot_) {
+        commit(snapshot_->headers().clone());
+    }
+    return response;
+}
+
+http_response_headers detail::response_header_policy::stage(std::size_t additional_headers) {
+    auto& response = ensure_local();
+    return (snapshot_ ? *snapshot_ : response).headers().clone(additional_headers);
+}
+
+void detail::response_header_policy::commit(http_response_headers&& staged) noexcept {
+    local_->commit_headers(std::move(staged));
+    snapshot_.reset();
+}
+
 http_response& context_response_editor::target() const {
     if (owner_->response_output().committed()) {
         throw std::logic_error("response metadata is already committed");
     }
     if (target_ == target_type::policy) {
-        return owner_->response_state().policy();
+        return owner_->response_state().policy().edit();
     }
     auto* response = owner_->response_state().final();
     if (response == nullptr) {

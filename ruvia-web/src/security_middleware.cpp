@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -24,6 +25,7 @@
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
 #include "ruvia/middleware.h"
 #include "ruvia/task.h"
@@ -443,87 +445,70 @@ constexpr std::string_view strict_transport_security_name = "Strict-Transport-Se
     }
 }
 
-}  // namespace
-
-const security_headers_config& security_headers_middleware::validate(const security_headers_config& source_value) {
-    (void)emits_default_security_header(source_value.content_type_options_header_);
-    (void)emits_default_security_header(source_value.frame_options_header_);
-    (void)emits_default_security_header(source_value.strict_transport_security_header_);
-    switch (source_value.xss_protection_header_) {
+[[nodiscard]] std::shared_ptr<const http_response> make_security_headers(const security_headers_config& config) {
+    auto response = std::make_shared<http_response>();
+    if (emits_default_security_header(config.content_type_options_header_)) {
+        response->header("X-Content-Type-Options", "nosniff");
+    }
+    if (emits_default_security_header(config.frame_options_header_)) {
+        response->header("X-Frame-Options", "DENY");
+    }
+    if (emits_default_security_header(config.strict_transport_security_header_)) {
+        response->header(strict_transport_security_name, "max-age=31536000; includeSubDomains");
+    }
+    switch (config.xss_protection_header_) {
         case xss_protection_header_policy::emit_disabled:
+            response->header("X-XSS-Protection", "0");
+            break;
         case xss_protection_header_policy::omit:
             break;
         default:
             throw std::invalid_argument("X-XSS-Protection header policy is invalid");
     }
-    (void)replaces_existing_security_header(source_value.existing_headers_);
-    const auto validate_value = [](std::string_view value) {
-        if (!value.empty() && !is_valid_http_header_value(value)) {
-            throw std::invalid_argument("security header value is invalid");
-        }
-    };
-    validate_value(source_value.content_security_policy_);
-    validate_value(source_value.referrer_policy_);
-    validate_value(source_value.permissions_policy_);
-    for (const auto& header : source_value.custom_headers_) {
-        if (!is_valid_http_header_name(header.name())) {
-            throw std::invalid_argument("custom security header name is invalid");
-        }
-        if (!is_valid_http_header_value(header.value())) {
-            throw std::invalid_argument("custom security header value is invalid");
-        }
+    if (!config.content_security_policy_.empty()) {
+        response->header(content_security_policy_name, config.content_security_policy_);
     }
-    return source_value;
+    if (!config.referrer_policy_.empty()) {
+        response->header(referrer_policy_name, config.referrer_policy_);
+    }
+    if (!config.permissions_policy_.empty()) {
+        response->header(permissions_policy_name, config.permissions_policy_);
+    }
+    for (const auto& field : config.custom_headers_) {
+        response->header(field.name(), field.value());
+    }
+    return response;
 }
+
+[[nodiscard]] std::shared_ptr<const http_response> plain_security_headers(std::shared_ptr<const http_response> secure) {
+    if (!secure->header(strict_transport_security_name)) {
+        return secure;
+    }
+    auto plain = std::make_shared<http_response>();
+    plain->commit_headers(secure->headers().clone());
+    plain->remove_header(strict_transport_security_name);
+    return plain;
+}
+
+}  // namespace
 
 security_headers_middleware::security_headers_middleware() :
     security_headers_middleware(security_headers_config{}) {}
 
-security_headers_middleware::security_headers_middleware(const security_headers_config& source_value) :
-    emit_content_type_options_(emits_default_security_header(validate(source_value).content_type_options_header_)),
-    emit_frame_options_(emits_default_security_header(source_value.frame_options_header_)),
-    emit_strict_transport_security_(emits_default_security_header(source_value.strict_transport_security_header_)),
-    emit_disabled_xss_protection_(source_value.xss_protection_header_ == xss_protection_header_policy::emit_disabled),
-    replace_existing_(replaces_existing_security_header(source_value.existing_headers_)),
-    content_security_policy_(source_value.content_security_policy_),
-    referrer_policy_(source_value.referrer_policy_),
-    permissions_policy_(source_value.permissions_policy_),
-    custom_headers_(source_value.custom_headers_) {}
+security_headers_middleware::security_headers_middleware(const security_headers_config& config) :
+    replace_existing_(replaces_existing_security_header(config.existing_headers_)),
+    secure_(make_security_headers(config)),
+    plain_(plain_security_headers(secure_)) {}
 
 task<void> security_headers_middleware::invoke(context& context_value, next& next_value) const {
-    const bool secure_transport = context_value.connection().scheme() == http_scheme::https;
-    const auto set_header = [&context_value, replace_existing = replace_existing_](std::string_view name, std::string_view value, bool skip_empty) {
-        if (skip_empty && value.empty()) {
-            return;
-        }
-        detail::context_access::security_header(context_value, name, value, replace_existing);
-    };
-
-    if (emit_content_type_options_) {
-        set_header("X-Content-Type-Options", "nosniff", true);
+    auto& state = detail::context_access::response_state(context_value);
+    const bool secure = context_value.connection().scheme() == http_scheme::https;
+    if (!secure) {
+        // The selected response or a later middleware may supply STS too.
+        state.omit_strict_transport_security();
     }
-    if (emit_frame_options_) {
-        set_header("X-Frame-Options", "DENY", true);
-    }
-    if (!secure_transport) {
-        detail::context_access::omit_strict_transport_security(context_value);
-    } else if (emit_strict_transport_security_) {
-        set_header(strict_transport_security_name, "max-age=31536000; includeSubDomains", true);
-    }
-    if (emit_disabled_xss_protection_) {
-        set_header("X-XSS-Protection", "0", true);
-    }
-
-    set_header(content_security_policy_name, content_security_policy_, true);
-    set_header(referrer_policy_name, referrer_policy_, true);
-    set_header(permissions_policy_name, permissions_policy_, true);
-
-    for (const auto& header : custom_headers_) {
-        if (!secure_transport && http_ascii_equals_ignore_case(header.name(), strict_transport_security_name)) {
-            continue;
-        }
-        set_header(header.name(), header.value(), false);
-    }
+    auto& layer = replace_existing_ ? state.policy() : state.defaults();
+    layer.overlay(secure ? secure_ : plain_);
     co_await next_value();
 }
 

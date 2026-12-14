@@ -2426,7 +2426,7 @@ public:
 | `content_security_policy_` | `std::string` | `"default-src 'self'"` | CSP |
 | `referrer_policy_` | `std::string` | `"strict-origin-when-cross-origin"` | Referrer-Policy |
 | `permissions_policy_` | `std::string` | `"geolocation=(), microphone=(), camera=()"` | Permissions-Policy |
-| `custom_headers_` | `std::vector<http_header>` | `{}` | 附加头，构造期校验名称与值（[`http_header`](ruvia-http.md#api-http-header-h)） |
+| `custom_headers_` | `std::vector<http_header>` | `{}` | 附加头。构造中间件时按[响应首部](ruvia-http.md#api-http-response-headers-h)校验；名称、值非法或字段不得用于响应（如 `TE`）时抛 `std::invalid_argument`。 |
 | `existing_headers_` | `security_header_conflict_policy` | `security_header_conflict_policy::preserve_existing` | 冲突处理 |
 
 | 声明 | 说明 |

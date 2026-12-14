@@ -206,6 +206,10 @@ TEST(Ruvia, security_headers_reject_invalid_custom_header_at_construction) {
         invalid_value_rejected = true;
     }
     EXPECT_TRUE(invalid_value_rejected);
+
+    // A syntactically valid field may still be forbidden in a response.
+    const security_headers_config request_only{.custom_headers_ = {{"TE", "trailers"}}};
+    EXPECT_THROW((void)ruvia::security_headers_middleware(request_only), std::invalid_argument);
 }
 
 TEST(Ruvia, security_headers_respect_existing_header_conflict_policy) {
@@ -220,6 +224,50 @@ TEST(Ruvia, security_headers_respect_existing_header_conflict_policy) {
         },
         "SAMEORIGIN");
     EXPECT_EQ(replace.header("X-Frame-Options"), std::string_view("DENY"));
+}
+
+TEST(Ruvia, security_headers_policy_edits_are_local_to_one_request) {
+    auto serve = [](ruvia::context& ctx) -> ruvia::task<void> {
+        if (ctx.request().path() == "/edit") {
+            ctx.response_policy().remove_header("x-frame-options");
+            ctx.response_policy().header("X-Report", "edited");
+        }
+        ctx.respond(ctx.text("ok"));
+        co_return;
+    };
+    ruvia::test_app app;
+    app.use<ruvia::security_headers_middleware>(security_headers_config{
+        .custom_headers_ = {{"X-Report", "configured"}},
+        .existing_headers_ = security_header_conflict_policy::replace_existing,
+    });
+    app.use<ruvia::test::context_callback<decltype(serve)>>(&serve);
+
+    const auto edited = app.dispatch(ruvia::test_request::get("/edit"));
+    EXPECT_FALSE(edited.header("X-Frame-Options"));
+    EXPECT_EQ(edited.header("X-Report"), "edited");
+    EXPECT_EQ(edited.header("Content-Security-Policy"), "default-src 'self'");
+
+    const auto next = app.dispatch(ruvia::test_request::get("/"));
+    EXPECT_EQ(next.header("X-Frame-Options"), "DENY");
+    EXPECT_EQ(next.header("X-Report"), "configured");
+}
+
+TEST(Ruvia, security_headers_stack_by_name_before_merging_with_the_response) {
+    ruvia::test_app app;
+    app.use<ruvia::security_headers_middleware>(security_headers_config{
+        .custom_headers_ = {{"X-First", "kept"}, {"Set-Cookie", "first=1"}},
+    });
+    app.use<ruvia::security_headers_middleware>(security_headers_config{
+        .custom_headers_ = {{"x-frame-options", "SAMEORIGIN"}, {"set-cookie", "second=2"}},
+    });
+    const auto response = app.dispatch(ruvia::test_request::get("/missing"));
+    EXPECT_EQ(response.header("X-First"), "kept");
+    EXPECT_EQ(response.header("X-Frame-Options"), "SAMEORIGIN");
+    EXPECT_EQ(response.header("Set-Cookie"), "second=2");
+    const auto cookies = std::ranges::count_if(response.headers(), [](const auto& field) {
+        return ruvia::http_ascii_equals_ignore_case(field.name(), "Set-Cookie");
+    });
+    EXPECT_EQ(cookies, 1);
 }
 
 TEST(Ruvia, security_headers_hsts_follows_transport_for_shared_redirect) {

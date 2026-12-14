@@ -1603,6 +1603,10 @@ TEST(Ruvia, testing_facade_session_cookie_survives_response_replacement_after_ne
         } else {
             app.use<testing_facade_replace_after>();
         }
+        app.use<ruvia::security_headers_middleware>(ruvia::security_headers_config{
+            .custom_headers_ = {{"X-Session-Policy", "retained"}},
+            .existing_headers_ = ruvia::security_header_conflict_policy::replace_existing,
+        });
         {
             ruvia::session_config config;
             config.cookie_name_ = "ruvia_session";
@@ -1612,6 +1616,7 @@ TEST(Ruvia, testing_facade_session_cookie_survives_response_replacement_after_ne
 
         const auto response = app.dispatch(ruvia::test_request::get("/t/session-clear"));
         EXPECT_EQ(response.status(), error_after ? ruvia::http_status::forbidden : ruvia::http_status::ok);
+        EXPECT_EQ(response.header("X-Session-Policy"), "retained");
         if (!error_after) {
             EXPECT_EQ(response.body(), std::string_view("denied"));
         }

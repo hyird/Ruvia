@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -16,6 +17,7 @@
 namespace ruvia {
 
 class context;
+class http_response;
 class upgraded_context;
 
 struct csrf_config final {
@@ -162,17 +164,9 @@ public:
     [[nodiscard]] task<void> invoke(context& context, next& next) const;
 
 private:
-    [[nodiscard]] static const security_headers_config& validate(const security_headers_config& source);
-
-    const bool emit_content_type_options_;
-    const bool emit_frame_options_;
-    const bool emit_strict_transport_security_;
-    const bool emit_disabled_xss_protection_;
     const bool replace_existing_;
-    const std::string content_security_policy_;
-    const std::string referrer_policy_;
-    const std::string permissions_policy_;
-    const std::vector<http_header> custom_headers_;
+    const std::shared_ptr<const http_response> secure_;
+    const std::shared_ptr<const http_response> plain_;
 };
 
 }  // namespace ruvia
