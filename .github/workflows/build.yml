@@ -35,20 +35,20 @@ env:
 jobs:
   style:
     name: clang-format
-    needs: [resolve_toolchain, ubuntu_build, windows_build]
-    if: ${{ !cancelled() && needs.resolve_toolchain.result == 'success' }}
+    needs: [prepare, ubuntu_build, windows_build]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout Ruvia
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ needs.resolve_toolchain.outputs.candidate }}
+          ref: ${{ needs.prepare.outputs.candidate }}
           persist-credentials: false
       - name: Setup LLVM clang-format
         uses: ./.github/actions/setup-llvm
         with:
-          toolchain-release: ${{ needs.resolve_toolchain.outputs.release }}
-          toolchain-sha256: ${{ needs.resolve_toolchain.outputs.sha256 }}
+          toolchain-release: ${{ needs.prepare.outputs.release }}
+          toolchain-sha256: ${{ needs.prepare.outputs.sha256 }}
       - name: Check formatting
         run: |
           set -euo pipefail
@@ -56,14 +56,21 @@ jobs:
           mapfile -t files < <(git ls-files '*.h' '*.hpp' '*.inl' '*.cpp')
           printf '%s\0' "${files[@]}" | xargs -0 -n 80 clang-format --dry-run --Werror
 
-  cleanup:
-    name: Keep the latest successful Build run
-    if: ${{ github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+  prepare:
+    name: Prepare
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       actions: write
+    outputs:
+      candidate: ${{ steps.resolve.outputs.candidate }}
+      release: ${{ steps.resolve.outputs.release }}
+      sha256: ${{ steps.resolve.outputs.sha256 }}
+      vcpkg_commit: ${{ steps.resolve.outputs.vcpkg_commit }}
     steps:
       - name: Prune completed runs
+        if: ${{ github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        continue-on-error: true
         uses: actions/github-script@v9.0.0
         with:
           script: |
@@ -103,18 +110,6 @@ jobs:
             }
             core.notice(`Deleted ${removed} completed runs. Latest successful run: ${keep?.id ?? 'none'}.`);
 
-  resolve_toolchain:
-    needs: cleanup
-    # Read-only PRs and cleanup failures must not prevent validation.
-    if: ${{ !cancelled() }}
-    name: Record candidate and resolve dependencies
-    runs-on: ubuntu-24.04
-    outputs:
-      candidate: ${{ steps.resolve.outputs.candidate }}
-      release: ${{ steps.resolve.outputs.release }}
-      sha256: ${{ steps.resolve.outputs.sha256 }}
-      vcpkg_commit: ${{ steps.resolve.outputs.vcpkg_commit }}
-    steps:
       - name: Select candidate commit
         id: candidate
         env:
@@ -218,7 +213,7 @@ jobs:
 
   ubuntu_build:
     name: Musl
-    needs: resolve_toolchain
+    needs: prepare
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -258,7 +253,7 @@ jobs:
           --health-timeout=5s
           --health-retries=10
     env:
-      CANDIDATE_SHA: ${{ needs.resolve_toolchain.outputs.candidate }}
+      CANDIDATE_SHA: ${{ needs.prepare.outputs.candidate }}
       VCPKG_FORCE_SYSTEM_BINARIES: '1'
       VCPKG_TARGET_TRIPLET: x64-linux-musl
       VCPKG_HOST_TRIPLET: x64-linux-musl
@@ -271,16 +266,16 @@ jobs:
       - name: Checkout Ruvia
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ needs.resolve_toolchain.outputs.candidate }}
+          ref: ${{ needs.prepare.outputs.candidate }}
           persist-credentials: false
 
       - name: Setup musl build
         id: setup
         uses: ./.github/actions/setup-build
         with:
-          toolchain-release: ${{ needs.resolve_toolchain.outputs.release }}
-          toolchain-sha256: ${{ needs.resolve_toolchain.outputs.sha256 }}
-          vcpkg-commit: ${{ needs.resolve_toolchain.outputs.vcpkg_commit }}
+          toolchain-release: ${{ needs.prepare.outputs.release }}
+          toolchain-sha256: ${{ needs.prepare.outputs.sha256 }}
+          vcpkg-commit: ${{ needs.prepare.outputs.vcpkg_commit }}
           compiler-cache: ruvia
 
       - name: Configure Release
@@ -389,7 +384,7 @@ jobs:
 
   windows_build:
     name: Windows MSVC
-    needs: resolve_toolchain
+    needs: prepare
     runs-on: windows-2025
     defaults:
       run:
@@ -401,7 +396,7 @@ jobs:
       - name: Checkout Ruvia
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ needs.resolve_toolchain.outputs.candidate }}
+          ref: ${{ needs.prepare.outputs.candidate }}
           persist-credentials: false
 
       - name: Setup mise
@@ -418,7 +413,7 @@ jobs:
       - name: Bootstrap vcpkg
         env:
           GH_TOKEN: ${{ github.token }}
-          VCPKG_COMMIT: ${{ needs.resolve_toolchain.outputs.vcpkg_commit }}
+          VCPKG_COMMIT: ${{ needs.prepare.outputs.vcpkg_commit }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -470,9 +465,9 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt', '.github/workflows/build.yml', 'cmake/triplets/x64-windows-static.cmake') }}
+          key: vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.prepare.outputs.vcpkg_commit }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt', '.github/workflows/build.yml', 'cmake/triplets/x64-windows-static.cmake') }}
           restore-keys: |
-            vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-
+            vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.prepare.outputs.vcpkg_commit }}-
             vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-
 
       - name: Configure Release
