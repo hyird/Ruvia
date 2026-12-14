@@ -1107,6 +1107,42 @@ TEST(Ruvia, http_client_preserves_headers_when_cookie_merging_changes_the_wire_c
     EXPECT_NE(peer.requests_.back().find(expected_order), std::string::npos);
 }
 
+TEST(Ruvia, http_client_upload_redirect_replays_only_caller_fields_and_reselects_cookies_per_path) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_head_peer peer(io, worker.worker_, {
+                                                    "HTTP/1.1 303 See Other\r\nLocation: /stage/next\r\nSet-Cookie: step=2; Path=/stage\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                                });
+    const auto url = "http://127.0.0.1:" + std::to_string(peer.port());
+    auto config = local_http_client_config(url);
+    config.received_cookies_ = ruvia::http_client_received_cookie_policy::retain_and_send;
+    ruvia::http_client client(worker.loop_, config);
+    const std::string cookie = "client=" + std::string(512, 'x');
+    peer.start();
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        auto exchange = unwrap_client(co_await client.ref().post("/start").append_header("X-Order", "first").append_header("Cookie", cookie).append_header("Content-Type", "text/plain").append_header("X-Order", "last").redirects(2).upload({.expectation_ = ruvia::http_client_request_expectation::continue_}));
+        auto response = unwrap_client(co_await exchange.response());
+        EXPECT_TRUE(response.ok());
+        EXPECT_TRUE(unwrap_client(co_await response.bytes()).empty());
+        co_await peer.wait();
+        co_await client.shutdown();
+    });
+
+    ASSERT_EQ(peer.requests_.size(), 3U);
+    EXPECT_TRUE(peer.requests_[1].starts_with("GET /stage/next HTTP/1.1\r\n"));
+    EXPECT_TRUE(peer.requests_[2].starts_with("GET /done HTTP/1.1\r\n"));
+    for (std::size_t i = 0; i < peer.requests_.size(); ++i) {
+        const auto& head = peer.requests_[i];
+        EXPECT_NE(head.find("\r\ncookie: " + cookie + (i == 1 ? "; step=2\r\n" : "\r\n")), std::string::npos);
+        EXPECT_EQ(head.find("Content-Type: text/plain\r\n") != std::string::npos, i == 0);
+        const auto last = head.find("\r\nX-Order: last\r\n");
+        EXPECT_NE(last, std::string::npos);
+        EXPECT_LT(head.find("\r\nX-Order: first\r\n"), last);
+    }
+}
+
 // read_timeout_ bounds each response read rather than the exchange: a peer
 // that stops sending the head, or the body after its head, fails the response
 // with timeout long before request_timeout_ and loses the connection.

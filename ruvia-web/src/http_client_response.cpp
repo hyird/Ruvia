@@ -513,9 +513,14 @@ void http_client_response_state::note_alt_svc_request_start() noexcept {
 
 void publish_http_client_final_head(http_client_response_state& state_value, client_request_policy& policy, const http_client_final_head& head, bool notify_head) {
     const auto status = head.status_.status();
-    if (auto* upload = state_value.upload(); upload && !upload->output_.ended_) {
+    if (auto* upload = state_value.upload()) {
         const bool rewrite_upload_redirect = upload->redirect_request_ != nullptr && (status == http_status::see_other || ((status == http_status::moved_permanently || status == http_status::found) && state_value.request_method_ == http_known_method::post));
-        if (head.request_content_signal_ == http_client_request_content_signal::exchange_complete || rewrite_upload_redirect) {
+        // A streaming body cannot be replayed. Only a bodyless rewrite can
+        // still need the fields, even if response() has not started yet.
+        if (!rewrite_upload_redirect) {
+            std::vector<http_header>{}.swap(upload->request_headers_);
+        }
+        if (!upload->output_.ended_ && (head.request_content_signal_ == http_client_request_content_signal::exchange_complete || rewrite_upload_redirect)) {
             if (rewrite_upload_redirect) {
                 upload->abandoned_ = true;
             }

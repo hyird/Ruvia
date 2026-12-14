@@ -66,9 +66,9 @@ template <typename prepare_type>
     return prepare(buffer.prepare(too_small->required_head_bytes()));
 }
 
-[[nodiscard]] http1_client_request_prepare_result prepare_client_head(http_client_pool& pool, const http_client_request_storage& request, const http_client_upload_state* upload, http_io_buffer& write_buffer) {
+[[nodiscard]] http1_client_request_prepare_result prepare_client_head(http_client_pool& pool, const http_client_request_storage& request, const http_client_response_state& exchange, http_io_buffer& write_buffer) {
     client_prepared_request_scratch scratch;
-    auto head = pool.policy().prepare_request(request, upload, scratch);
+    auto head = pool.policy().prepare_request(request, exchange, scratch);
     auto origin = request.route().origin_;
     if (request.udp_tunnel()) {
         head.method_ = "GET";
@@ -227,7 +227,7 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     auto* const upload = state_value.upload();
     auto& write_buffer = connection_.write_buffer_;
     write_buffer.clear();
-    auto prepared_result = prepare_client_head(pool_, request, upload, write_buffer);
+    auto prepared_result = prepare_client_head(pool_, request, state_value, write_buffer);
     auto* prepared = std::get_if<prepared_http1_client_request>(&prepared_result);
     if (!prepared) {
         const auto* failure = std::get_if<http1_client_request_prepare_error>(&prepared_result);

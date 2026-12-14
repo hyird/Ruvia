@@ -55,11 +55,6 @@ public:
         overflow_.push_back(field);
     }
 
-    void clear() noexcept {
-        size_ = 0;
-        overflow_.clear();
-    }
-
     [[nodiscard]] std::span<const http_header_view> view() const& noexcept RUVIA_LIFETIMEBOUND {
         if (overflow_.capacity() != 0) {
             return overflow_;

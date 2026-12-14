@@ -1061,7 +1061,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
         auto& connection = http2_.connection();
         {
             client_prepared_request_scratch scratch;
-            const auto head = pool_.policy().prepare_request(request, state_value.upload(), scratch);
+            const auto head = pool_.policy().prepare_request(request, state_value, scratch);
             for (;;) {
                 if (stream.failed()) {
                     break;

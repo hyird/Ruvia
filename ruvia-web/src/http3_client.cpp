@@ -659,7 +659,7 @@ public:
 
     void submit_request_head(stream& item, const http_client_request_storage& request, std::string_view alt_used) {
         client_prepared_request_scratch scratch;
-        const auto head = pool_.policy().prepare_request(request, item.response_.upload(), scratch, alt_used);
+        const auto head = pool_.policy().prepare_request(request, item.response_, scratch, alt_used);
         auto& connection = quic_->http3();
         if (item.websocket_) {
             require_accepted(connection.submit_websocket_request_head(*item.id_, item.websocket_->negotiation_, head.scheme_, *head.authority_, head.target_, head.headers_, head.field_source_));

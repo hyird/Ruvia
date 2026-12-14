@@ -766,6 +766,7 @@ public:
         return *http3_datagrams_;
     }
 #endif
+    std::vector<http_header> request_headers_;
     http_client_output_queue output_;
     http_client_tunnel_config config_;
 #ifdef RUVIA_ENABLE_HTTP3
@@ -800,6 +801,7 @@ public:
     http_client_upload_state(worker_ref&&, http_client_upload_config) = delete;
     http_client_upload_state(const worker_ref&&, http_client_upload_config) = delete;
 
+    std::vector<http_header> request_headers_;
     http_client_output_queue output_;
     http_client_upload_config config_;
     http_field_block trailers_;
@@ -997,8 +999,10 @@ struct http_client_response_output final {
 // separate domain-charged allocations.
 class http_client_response_state final {
     friend class http_client_pool;
+    // Outbound fields belong to the exchange, not the body producer. A regular
+    // request uses the space otherwise occupied by a charged mode box.
     using mode_variant = std::variant<
-        std::monostate,
+        std::vector<http_header>,
         http_client_charged_box<http_client_tunnel_state>,
         http_client_charged_box<http_client_upload_state>,
         http_client_charged_box<http_client_push_state>>;
@@ -1244,6 +1248,26 @@ public:
     }
 
     void retain_informational(http_client_response_head&& received, std::optional<http_client_request_content_signal> request_content_signal);
+
+    // Only outgoing requests have fields. Retries borrow them until the final
+    // head; a redirect can then take the whole table while a write is pending.
+    [[nodiscard]] std::span<const http_header> request_headers() const& noexcept RUVIA_LIFETIMEBOUND {
+        if (const auto* fields = std::get_if<std::vector<http_header>>(&mode_)) {
+            return *fields;
+        }
+        if (const auto* sending = upload()) {
+            return sending->request_headers_;
+        }
+        return tunnel()->request_headers_;
+    }
+    std::span<const http_header> request_headers() const&& = delete;
+
+    [[nodiscard]] std::vector<http_header> take_redirect_headers() noexcept {
+        if (auto* sending = upload()) {
+            return std::move(sending->request_headers_);
+        }
+        return std::move(std::get<std::vector<http_header>>(mode_));
+    }
 
     [[nodiscard]] http_client_upload_state* upload() noexcept {
         auto* box = std::get_if<http_client_charged_box<http_client_upload_state>>(&mode_);

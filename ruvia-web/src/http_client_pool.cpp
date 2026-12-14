@@ -749,14 +749,16 @@ void http_client_pool::spawn_request(http_client_request_storage request, operat
     background_tasks_.spawn(execute_into(std::move(request), std::move(options), &state_value));
 }
 
-task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_pool::open_tunnel(http_client_request_storage request, http_client_tunnel_config config, operation_options options) {
+task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_pool::open_tunnel(http_client_request_storage request, std::vector<http_header> headers, http_client_tunnel_config config, operation_options options) {
     try {
         require_accepting();
         http_client_response response(*this);
         auto& state_value = *response.state_;
         auto& tunnel = state_value.emplace_tunnel_mode(config, request.udp_tunnel());
+        tunnel.request_headers_ = std::move(headers);
         spawn_request(std::move(request), std::move(options), state_value);
         co_await state_value.await_head("CONNECT handshake failed");
+        std::vector<http_header>{}.swap(tunnel.request_headers_);
         if (tunnel.accepted_) {
             co_return http_client_tunnel_result(http_client_tunnel(std::move(response)));
         }
@@ -766,22 +768,29 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_p
     }
 }
 
-http_client_exchange http_client_pool::open_request(http_client_request_storage request, http_client_upload_config upload, operation_options options) {
+http_client_exchange http_client_pool::open_request(http_client_request_storage request, std::vector<http_header> headers, http_client_upload_config upload, operation_options options, std::unique_ptr<http_client_request> redirect) {
     require_accepting();
     http_client_response response(*this);
     auto& state_value = *response.state_;
-    (void)state_value.emplace_upload_mode(upload);
+    auto& sending = state_value.emplace_upload_mode(upload);
+    sending.request_headers_ = std::move(headers);
+    sending.redirect_request_ = std::move(redirect);
     spawn_request(std::move(request), std::move(options), state_value);
     return http_client_exchange(std::move(response));
 }
 
-task<tl::expected<http_client_response, http_client_failure>> http_client_pool::execute(http_client_request_storage request, operation_options options) {
+task<tl::expected<http_client_response, http_client_failure>> http_client_pool::execute(http_client_request_storage request, std::vector<http_header> headers, operation_options options, std::size_t remaining_redirects) {
     try {
         require_accepting();
         http_client_response response(*this);
         auto& state_value = *response.state_;
+        auto& fields = std::get<std::vector<http_header>>(state_value.mode_);
+        fields = std::move(headers);
         spawn_request(std::move(request), std::move(options), state_value);
         co_await state_value.await_head("HTTP client request failed before the response head");
+        if (remaining_redirects == 0) {
+            std::vector<http_header>{}.swap(fields);
+        }
         co_return response;
     } catch (const http_client_error& error) {
         co_return tl::unexpected(http_client_failure::from_error(error));
@@ -865,6 +874,9 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
                 failure = std::current_exception();
             }
         } catch (...) {
+        }
+        if (auto* upload = state_value->upload(); upload && !state_value->head_ready_) {
+            std::vector<http_header>{}.swap(upload->request_headers_);
         }
         if (auto* upload = state_value->upload(); state_value->complete_ && upload && !state_value->failure_) {
             if (!upload->failure_) {
@@ -1635,7 +1647,7 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
         host = alt_svc_dial_host(alternative_host, route.dial_host_);
         port = alternative->port_;
         const auto advertised_host = alternative_host.empty() ? route.origin_.host() : std::string_view(alternative_host);
-        if (std::ranges::none_of(request.headers(), [](const http_header& field) {
+        if (std::ranges::none_of(state.request_headers(), [](const http_header& field) {
             return http_ascii_equals_ignore_case(field.name(), "alt-used");
         })) {
             if (port == 443) {

@@ -317,7 +317,7 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
             protocols.emplace_back(protocol);
         }
         handshake = std::make_shared<detail::http_client_websocket_handshake>(websocket_client_negotiation_config_view{.subprotocols_ = std::span<const std::string_view>(protocols), .deflate_ = request.deflate_});
-        stored.emplace(std::string("GET"), std::move(request.path_), std::move(request.headers_));
+        stored.emplace(std::string("GET"), std::move(request.path_));
         stored->informational_ = detail::share_http_client_informational(std::move(request.request_options_.informational_));
         stored->options_ = detail::http_client_stored_request_options(std::move(request.request_options_));
         stored->pool_owner_ = request.client_.pool_owner_;
@@ -349,7 +349,7 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
         opening_options.stop_token_ = opening_stop.token();
         std::optional<http_client_tunnel_result> opened;
         try {
-            auto open_result = co_await pool.open_tunnel(std::move(*stored), {}, std::move(opening_options));
+            auto open_result = co_await pool.open_tunnel(std::move(*stored), std::move(request.headers_), {}, std::move(opening_options));
             if (open_result) {
                 opened.emplace(std::move(*open_result));
             } else if (!opening_expired) {

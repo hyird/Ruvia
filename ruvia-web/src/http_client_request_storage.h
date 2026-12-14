@@ -27,7 +27,7 @@
 namespace ruvia::detail {
 
 class http_client_pool;
-class http_client_upload_state;
+class http_client_response_state;
 struct http_client_config_storage;
 
 // A builder either owns the entire batch in input order or keeps its old fields.
@@ -165,7 +165,7 @@ struct http_client_websocket_handshake final {
 
 class http_client_request_storage final {
 public:
-    http_client_request_storage(std::string method, std::string target, std::vector<http_header> headers) noexcept;
+    http_client_request_storage(std::string method, std::string target) noexcept;
 
     http_client_request_storage(const http_client_request_storage&) = delete;
     http_client_request_storage& operator=(const http_client_request_storage&) = delete;
@@ -235,9 +235,6 @@ public:
     [[nodiscard]] bool has_body() const noexcept {
         return !std::holds_alternative<std::monostate>(body_);
     }
-    [[nodiscard]] const std::vector<http_header>& headers() const noexcept {
-        return headers_;
-    }
     [[nodiscard]] bool udp_tunnel() const noexcept {
         return tunnel_protocol_ == "connect-udp";
     }
@@ -258,7 +255,6 @@ public:
 private:
     std::string method_;
     std::string target_;
-    std::vector<http_header> headers_;
     std::variant<std::monostate, std::string, std::shared_ptr<const std::string>> body_;
     std::string tunnel_authority_;
     std::string tunnel_protocol_;
@@ -276,13 +272,8 @@ private:
 };
 
 struct client_prepared_request_scratch final {
-    static constexpr std::size_t inline_cookie_capacity = 256;
-
-    client_prepared_request_scratch() = default;
-
     inline_http_header_views<16> headers_;
-    std::array<char, inline_cookie_capacity> inline_cookie_header_;
-    std::string overflow_cookie_header_;
+    inline_text_buffer<256> cookies_;
 };
 
 // Origin policy owns cookies and automatic headers independently of connection
@@ -290,9 +281,9 @@ struct client_prepared_request_scratch final {
 class client_request_policy final {
 public:
     explicit client_request_policy(const http_client_config_storage& config);
-    // The complete view borrows the request, policy text, scratch and any
-    // automatic Alt-Used value; keep these alive through serialization.
-    [[nodiscard]] http_request_head_view prepare_request(const http_client_request_storage& request, const http_client_upload_state* upload, client_prepared_request_scratch& scratch, std::string_view alt_used = {});
+    // The head borrows the request, exchange fields, policy text, fresh scratch
+    // and any automatic Alt-Used value through serialization.
+    [[nodiscard]] http_request_head_view prepare_request(const http_client_request_storage& request, const http_client_response_state& exchange, client_prepared_request_scratch& scratch, std::string_view alt_used = {});
     // Stored and configured cookies belong to the fixed origin: false for a
     // request whose authority override or tunnel authority names another
     // host or port. Requires a resolved request route.

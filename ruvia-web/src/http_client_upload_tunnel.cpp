@@ -18,6 +18,7 @@
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
+#include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
@@ -161,6 +162,10 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_respon
         taken_ = true;
         pin.consumer_ = true;
         if (auto* upload = pin.state_->upload(); upload && upload->redirect_request_) {
+            if (!is_http_redirect_status(pin.status())) {
+                upload->redirect_request_.reset();
+                co_return std::move(pin);
+            }
             auto redirect_request = std::move(*upload->redirect_request_);
             upload->redirect_request_.reset();
             const auto redirect_deadline = upload->redirect_deadline_.constrained_by(receive_deadline.timeout());

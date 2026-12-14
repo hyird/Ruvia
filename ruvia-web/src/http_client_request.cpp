@@ -36,7 +36,7 @@
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_connect_udp.h"
-#include "ruvia/http_cookie.h"
+#include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_protocol.h"
@@ -76,10 +76,9 @@ void append_request_headers(std::vector<http_header>& headers, std::span<const h
     }
 }
 
-http_client_request_storage::http_client_request_storage(std::string method, std::string target, std::vector<http_header> headers) noexcept :
+http_client_request_storage::http_client_request_storage(std::string method, std::string target) noexcept :
     method_(std::move(method)),
-    target_(std::move(target)),
-    headers_(std::move(headers)) {}
+    target_(std::move(target)) {}
 
 http_client_request_storage::http_client_request_storage(http_client_request_storage&& other) noexcept :
     options_(std::move(other.options_)),
@@ -87,7 +86,6 @@ http_client_request_storage::http_client_request_storage(http_client_request_sto
     pool_owner_(std::move(other.pool_owner_)),
     method_(std::move(other.method_)),
     target_(std::move(other.target_)),
-    headers_(std::move(other.headers_)),
     body_(std::exchange(other.body_, {})),
     tunnel_authority_(std::move(other.tunnel_authority_)),
     tunnel_protocol_(std::move(other.tunnel_protocol_)),
@@ -97,7 +95,6 @@ http_client_request_storage::http_client_request_storage(http_client_request_sto
     route_authority_(std::move(other.route_authority_)) {
     static_assert(std::is_nothrow_move_constructible_v<decltype(method_)>);
     static_assert(std::is_nothrow_move_constructible_v<decltype(target_)>);
-    static_assert(std::is_nothrow_move_constructible_v<decltype(headers_)>);
     static_assert(std::is_nothrow_move_constructible_v<decltype(body_)>);
 }
 
@@ -312,57 +309,34 @@ bool client_request_policy::addresses_origin(const http_client_request_storage& 
     return !request.is_connect() && request.route().alias_origin_;
 }
 
-http_request_head_view client_request_policy::prepare_request(const http_client_request_storage& request, const http_client_upload_state* upload, client_prepared_request_scratch& scratch, std::string_view alt_used) {
-    const auto& input_headers = request.headers();
+http_request_head_view client_request_policy::prepare_request(const http_client_request_storage& request, const http_client_response_state& exchange, client_prepared_request_scratch& scratch, std::string_view alt_used) {
     auto& prepared = scratch.headers_;
-    prepared.clear();
     bool add_user_agent = !config_.user_agent_.empty();
-    scratch.overflow_cookie_header_.clear();
-    std::size_t inline_cookie_size = 0;
-    bool cookie_overflowed = false;
-    // RFC 6265 section 4.2.1: cookie-pairs are joined by "; ".
-    const auto ensure_cookie_space = [&](std::size_t count) -> char* {
-        const auto current_size = cookie_overflowed ? scratch.overflow_cookie_header_.size() : inline_cookie_size;
-        const auto separator_bytes = current_size == 0 ? std::size_t{0} : std::size_t{2};
-        const auto total_needed = separator_bytes + count;
-        if (total_needed == 0) {
-            return scratch.inline_cookie_header_.data();
+    // Borrow a single explicit Cookie verbatim. Materialize it only when
+    // another field or a matching jar entry needs the RFC 6265 separator.
+    std::string_view first_cookie;
+    auto& cookies = scratch.cookies_;
+    const auto begin_cookie = [&] {
+        if (!first_cookie.empty()) {
+            cookies.append(first_cookie);
+            first_cookie = {};
         }
-        if (!cookie_overflowed && total_needed <= scratch.inline_cookie_header_.size() - inline_cookie_size) {
-            char* cursor = scratch.inline_cookie_header_.data() + inline_cookie_size;
-            if (separator_bytes != 0) {
-                *cursor++ = ';';
-                *cursor++ = ' ';
-            }
-            inline_cookie_size += total_needed;
-            return cursor;
+        if (cookies.size() != 0) {
+            cookies.append("; ");
         }
-        if (!cookie_overflowed) {
-            scratch.overflow_cookie_header_.reserve((std::max)(inline_cookie_size + total_needed, scratch.inline_cookie_header_.size() * 2));
-            scratch.overflow_cookie_header_.append(scratch.inline_cookie_header_.data(), inline_cookie_size);
-            cookie_overflowed = true;
-        }
-        const auto old_size = scratch.overflow_cookie_header_.size();
-        if (old_size + total_needed > scratch.overflow_cookie_header_.capacity()) {
-            scratch.overflow_cookie_header_.reserve((std::max)(old_size + total_needed, scratch.overflow_cookie_header_.capacity() * 2));
-        }
-        scratch.overflow_cookie_header_.resize(old_size + total_needed);
-        char* cursor = scratch.overflow_cookie_header_.data() + old_size;
-        if (separator_bytes != 0) {
-            *cursor++ = ';';
-            *cursor++ = ' ';
-        }
-        return cursor;
     };
-    // Request storage preserves caller field-name spelling.
-    for (const auto& field : input_headers) {
+    for (const auto& field : exchange.request_headers()) {
         const auto name = field.name();
         if (add_user_agent && name.size() == 10U && http_ascii_equals_ignore_case(name, "user-agent")) {
             add_user_agent = false;
         }
         if (name.size() == 6U && http_ascii_equals_ignore_case(name, "cookie")) {
-            const auto value = field.value();
-            std::ranges::copy(value, ensure_cookie_space(value.size()));
+            if (first_cookie.empty() && cookies.size() == 0) {
+                first_cookie = field.value();
+            } else {
+                begin_cookie();
+                cookies.append(field.value());
+            }
             continue;
         }
         prepared.push_back(http_header_view{name, field.value()});
@@ -376,11 +350,13 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
     if (jar_ && !jar_->empty() && request.method() != "TRACE" && addresses_origin(request)) {
         const bool include_received = config_.received_cookies_ != http_client_received_cookie_policy::ignore;
         jar_->visit_matching_cookies(request.target(), include_received, std::chrono::system_clock::now(), [&](std::string_view name, std::string_view value) {
-            const auto pair_size = cookie_request_pair_size(name, value);
-            (void)write_cookie_request_pair(std::span<char>(ensure_cookie_space(pair_size), pair_size), name, value);
+            begin_cookie();
+            cookies.append(name);
+            cookies.push_back('=');
+            cookies.append(value);
         });
     }
-    const auto cookie_header_view = cookie_overflowed ? std::string_view(scratch.overflow_cookie_header_) : std::string_view(scratch.inline_cookie_header_.data(), inline_cookie_size);
+    const auto cookie_header_view = first_cookie.empty() ? cookies.view() : first_cookie;
     if (add_user_agent) {
         prepared.push_back(http_header_view{"user-agent", config_.user_agent_});
     }
@@ -405,7 +381,7 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
         }
     } else {
         head.authority_.emplace(request.route().authority_);
-        if (upload) {
+        if (const auto* upload = exchange.upload()) {
             head.content_ = http_request_content_plan::streaming(upload->config_.content_length_);
             head.expectation_ = upload->config_.expectation_;
         } else if (request.has_body()) {
@@ -547,7 +523,7 @@ http_client_request& http_client_request::redirects(std::size_t maximum) & {
 task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_request::upgrade(http_client_tunnel_config config) && {
     client_.registration_.require_active();
     validate_tunnel_policy(config, "invalid HTTP Upgrade tunnel policy");
-    detail::http_client_request_storage request(std::move(method_), std::move(target_), std::move(headers_));
+    detail::http_client_request_storage request(std::move(method_), std::move(target_));
     request.options_ = detail::http_client_stored_request_options(std::move(request_options_));
     request.informational_ = std::move(informational_callback_);
     request.pool_owner_ = client_.pool_owner_;
@@ -556,13 +532,13 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_r
     if (has_body_) {
         request.set_body(std::move(body_));
     }
-    return client_.registration_.attach(client_.pool_->open_tunnel(std::move(request), config, client_.options_));
+    return client_.registration_.attach(client_.pool_->open_tunnel(std::move(request), std::move(headers_), config, client_.options_));
 }
 
 task<tl::expected<http_client_response, http_client_failure>> http_client_request::send() && {
     client_.registration_.require_active();
     if (max_redirects_ == 0) {
-        detail::http_client_request_storage stored(std::move(method_), std::move(target_), std::move(headers_));
+        detail::http_client_request_storage stored(std::move(method_), std::move(target_));
         stored.options_ = detail::http_client_stored_request_options(std::move(request_options_));
         stored.informational_ = std::move(informational_callback_);
         stored.pool_owner_ = client_.pool_owner_;
@@ -570,7 +546,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
         if (has_body_) {
             stored.set_body(std::move(body_));
         }
-        return client_.registration_.attach(client_.pool_->execute(std::move(stored), client_.options_));
+        return client_.registration_.attach(client_.pool_->execute(std::move(stored), std::move(headers_), client_.options_, 0));
     }
     return client_.registration_.attach(follow_redirects(std::move(*this), std::nullopt, std::nullopt));
 }
@@ -614,8 +590,8 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 const bool last_hop = redirects == request.max_redirects_;
                 auto task_value = [&] {
                     auto stored = last_hop
-                        ? detail::http_client_request_storage(std::move(request.method_), std::move(request.target_), std::move(request.headers_))
-                        : detail::http_client_request_storage(request.method_, request.target_, request.headers_);
+                        ? detail::http_client_request_storage(std::move(request.method_), std::move(request.target_))
+                        : detail::http_client_request_storage(request.method_, request.target_);
                     stored.options_ = last_hop ? std::move(stored_options) : stored_options;
                     stored.informational_ = last_hop ? std::move(request.informational_callback_) : request.informational_callback_;
                     stored.pool_owner_ = request.client_.pool_owner_;
@@ -632,7 +608,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                             stored.set_body(last_hop ? std::move(request.body_) : request.body_);
                         }
                     }
-                    return request.client_.pool_->execute(std::move(stored), request.client_.options_);
+                    return request.client_.pool_->execute(std::move(stored), std::move(request.headers_), request.client_.options_, request.max_redirects_ - redirects);
                 }();
                 auto hop_result = (redirects != 0 || upload_initial_hop)
                     ? co_await request.client_.registration_.attach(std::move(task_value))
@@ -658,6 +634,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
             if (redirects == request.max_redirects_) {
                 co_return response;
             }
+            request.headers_ = response.state_->take_redirect_headers();
             const auto status = response.status();
             if (!is_http_redirect_status(status)) {
                 co_return response;
@@ -817,19 +794,19 @@ task<tl::expected<http_client_exchange, http_client_failure>> http_client_reques
     try {
         const bool replay = request.max_redirects_ != 0;
         auto storage = replay
-            ? detail::http_client_request_storage(request.method_, request.target_, request.headers_)
-            : detail::http_client_request_storage(std::move(request.method_), std::move(request.target_), std::move(request.headers_));
+            ? detail::http_client_request_storage(request.method_, request.target_)
+            : detail::http_client_request_storage(std::move(request.method_), std::move(request.target_));
         storage.options_ = replay
             ? detail::http_client_stored_request_options(request.request_options_)
             : detail::http_client_stored_request_options(std::move(request.request_options_));
         storage.informational_ = replay ? request.informational_callback_ : std::move(request.informational_callback_);
         storage.pool_owner_ = request.client_.pool_owner_;
         storage.set_host_stop(request.client_.host_stop_token_);
-        auto exchange = request.client_.pool_->open_request(std::move(storage), config, request.client_.options_);
-        if (replay) {
-            exchange.body().state_->upload()->redirect_request_ = std::make_unique<http_client_request>(std::move(request));
-        }
-        co_return exchange;
+        auto& pool = *request.client_.pool_;
+        auto options = request.client_.options_;
+        auto headers = std::move(request.headers_);
+        auto redirect = replay ? std::make_unique<http_client_request>(std::move(request)) : nullptr;
+        co_return pool.open_request(std::move(storage), std::move(headers), config, std::move(options), std::move(redirect));
     } catch (const http_client_error& error) {
         co_return tl::unexpected(http_client_failure::from_error(error));
     }
@@ -912,13 +889,13 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_t
     if (udp_) {
         headers_.emplace_back("Capsule-Protocol", "?1");
     }
-    detail::http_client_request_storage request(std::string("CONNECT"), std::move(target_), std::move(headers_));
+    detail::http_client_request_storage request(std::string("CONNECT"), std::move(target_));
     request.options_ = detail::http_client_stored_request_options(std::move(request_options_));
     request.informational_ = std::move(informational_callback_);
     request.pool_owner_ = client_.pool_owner_;
     request.set_tunnel(std::move(authority), std::move(protocol));
     request.set_host_stop(client_.host_stop_token_);
-    return client_.registration_.attach(client_.pool_->open_tunnel(std::move(request), config, client_.options_));
+    return client_.registration_.attach(client_.pool_->open_tunnel(std::move(request), std::move(headers_), config, client_.options_));
 }
 
 #ifdef RUVIA_ENABLE_HTTP3
