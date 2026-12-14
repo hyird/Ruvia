@@ -412,6 +412,32 @@ TEST(Ruvia, dns_cache_distinguishes_search_names_from_absolute_names) {
     ruvia::test::run_worker_tasks(attachment, exercise());
 }
 
+TEST(Ruvia, dns_negative_cache_preserves_the_complete_host_and_lookup_options) {
+    ruvia::blocking_pool lookups({.thread_count_ = 1});
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &lookups});
+    const auto loop = attachment.loop();
+    const auto exercise = [&loop]() -> ruvia::task<void> {
+        ruvia::dns_resolver resolver(loop.worker());
+        // Embedded NUL gives a deterministic negative answer without a system lookup.
+        std::string host(300, 'a');
+        host.append("\0x", 2);
+        const ruvia::dns_resolve_options ipv4{.family_ = ruvia::dns_address_family::ipv4};
+        auto pending = resolver.resolve(host, 443, {}, ipv4);
+        const auto result = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(pending));
+        EXPECT_EQ(result.error_, asio::error::invalid_argument);
+
+        host.front() = 'A';
+        auto cached = resolver.resolve(host, 443, {}, ipv4);
+        EXPECT_EQ(std::get<ruvia::dns_resolve_result>(cached).error_, result.error_);
+        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(resolver.resolve(host, 443, {})));
+        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(resolver.resolve(host, 443, {}, {.family_ = ipv4.family_, .preference_ = ruvia::dns_family_preference::ipv4_first})));
+        host.back() = 'y';
+        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(resolver.resolve(host, 443, {}, ipv4)));
+    };
+    ruvia::test::run_worker_tasks(attachment, exercise());
+}
+
 TEST(Ruvia, dns_disabled_cache_leaves_shared_entries_intact) {
     ruvia::blocking_pool lookups({.thread_count_ = 1});
     asio::io_context io;
@@ -462,19 +488,22 @@ void exercise_superseded_lookup(dns_lookup_change change) {
     entered.get_future().wait();
     const auto exercise = [&]() -> ruvia::task<void> {
         ruvia::dns_resolver original(worker);
+        ruvia::dns_resolver follower(worker);
         ruvia::dns_resolver refresh(worker, {.cache_ = {.positive_ttl_ = (std::chrono::seconds::max)()}});
         ruvia::worker_signal submitted(worker);
-        bool started = false;
-        const auto lookup = [&]() -> ruvia::task<void> {
-            started = true;
+        unsigned started = 0;
+        const auto lookup = [&](ruvia::dns_resolver& resolver, std::string_view host) -> ruvia::task<void> {
+            ++started;
             submitted.notify();
-            auto op = original.resolve("localhost", 80, {});
+            auto op = resolver.resolve(host, 80, {});
             const auto result = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(op));
             EXPECT_FALSE(result.error_);
+            EXPECT_FALSE(result.addresses_.empty());
         };
         ruvia::task_scope scope(worker);
-        scope.spawn(lookup());
-        while (!started) {
+        scope.spawn(lookup(original, "localhost"));
+        scope.spawn(lookup(follower, "LOCALHOST"));
+        while (started < 2) {
             co_await submitted.wait();
         }
         auto mode = ruvia::dns_resolve_mode::cached;
