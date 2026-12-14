@@ -1,8 +1,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <optional>
-#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -13,10 +13,6 @@
 #include "http2_engine.h"
 #include "http2_stream_state.h"
 #include "http_binary_message.h"
-#include "http_field_kind.h"
-#include "http_field_validation.h"
-#include "http_message_access.h"
-#include "http_message_framing_fields.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http2_push.h"
@@ -230,18 +226,15 @@ bool http2_engine::finish_request_head(http2_stream_state& stream, binary_reques
     stream.set_websocket_requested(head.connect_protocol() == "websocket");
     if (head.connect()) {
         const bool connected = head.protocol().empty() ? stream.begin_standard_connect() : stream.begin_extended_connect();
-        if (!connected || !stream.finalize_remote_connect_head()) {
-            return false;
-        }
-    } else {
-        if (const auto length = head.declared_content_length(); length && !stream.declare_remote_content_length(*length)) {
-            return false;
-        }
-        if (!stream.finalize_remote_content_head()) {
-            return false;
-        }
+        return connected && stream.finalize_remote_connect_head();
     }
-    return !http2_remote_peer_half_closed(stream) || stream.remote_content().terminal_length_valid();
+    if (const auto length = head.declared_content_length()) {
+        if (!std::in_range<std::size_t>(*length)) {
+            return false;
+        }
+        stream.remote_content() = http_remote_content_state(length);
+    }
+    return stream.finalize_remote_content_head();
 }
 
 bool http2_engine::finish_response_head(http2_stream_state& stream, binary_response_head_decoder& decoder) {
@@ -262,25 +255,19 @@ bool http2_engine::finish_response_head(http2_stream_state& stream, binary_respo
         events_.emplace_back(http_stream_event_access::make<http_stream_informational_head_event>(stream.id(), std::move(*head), signal));
         return true;
     }
-    // A 205 sender MUST NOT generate content (RFC 9110 §15.3.6), but DATA
-    // framing stays unambiguous: Content-Length still binds the DATA sum and any
-    // content is consumed and discarded by the DATA path.
-    auto head = decoder.finalize_final(stream.mutable_remote_content(), head_ended);
-    if (!head || !stream.set_response_status(*decoder.status())) {
+    auto response = decoder.finalize_final(head_ended);
+    if (!response) {
         return false;
     }
+    stream.remote_content() = response->content_;
     if (stream.tunnel().pending() != nullptr) {
         if (decoder.content_semantics() == http_response_content_semantics::connect_tunnel) {
             if (!stream.accept_connect()) {
                 return false;
             }
-            stream.begin_local_content_unbounded();
             (void)stream.open_local_connect_tunnel();
         } else {
             if (!stream.reject_connect()) {
-                return false;
-            }
-            if (http2_remote_peer_half_closed(stream) && !stream.remote_content().terminal_length_valid()) {
                 return false;
             }
             // A rejected CONNECT ends the client's send half with an empty
@@ -296,12 +283,9 @@ bool http2_engine::finish_response_head(http2_stream_state& stream, binary_respo
     } else if (!stream.finalize_remote_content_head()) {
         return false;
     }
-    if (http2_remote_peer_half_closed(stream) && !stream.remote_content().terminal_length_valid()) {
-        return false;
-    }
     stream.activate_push();
     progress_.mark_stream(stream.id());
-    emit_final_response_head(stream, std::move(*head));
+    emit_final_response_head(stream, std::move(response->head_));
     return true;
 }
 
@@ -344,7 +328,6 @@ void http2_engine::finish_push_promise(header_block_type& block) {
     request.target_ = head.path();
     request.headers_ = decoder.extract_push_headers();
     stream->set_request_known_method(decoder.known_method());
-    stream->begin_local_content_forbidden();
     (void)stream->commit_local_head_end_stream();
     stream->reserve_push(http2_push_reservation::remote);
     ++received_stream_progress_;
@@ -457,24 +440,18 @@ int http2_engine::on_data_chunk_recv(std::uint8_t, std::uint32_t stream_id, std:
     if (remote.content_open() == nullptr) {
         return drop(http2_error_code::stream_closed);
     }
-    switch (stream->account_remote_content(data.size())) {
-        case http_remote_content_accounting_result::accepted:
-            break;
+    switch (stream->remote_content().account(data.size())) {
+        case http_remote_content_accounting_result::deliver:
+            return publish_data(http_stream_data_kind::message);
+        case http_remote_content_accounting_result::discard:
+            consume_received(stream_id, data.size());
+            return 0;
         case http_remote_content_accounting_result::counter_overflow:
             return drop(http2_error_code::cancel);
-        default:
+        case http_remote_content_accounting_result::invalid_message:
             return drop(http2_error_code::protocol_error);
     }
-    // HEAD-like responses carry metadata only; a 205 response's content is
-    // consumed and discarded because its sender MUST NOT generate any (RFC 9110
-    // §15.3.6). Both keep flow control and Content-Length accounting intact.
-    const auto* response_status = stream->response_status();
-    const bool discarded = stream->remote_content().metadata_only_without_length() != nullptr || stream->remote_content().metadata_only_known_length() != nullptr || (response_status != nullptr && response_status->status() == http_status::reset_content);
-    if (discarded) {
-        consume_received(stream_id, data.size());
-        return 0;
-    }
-    return publish_data(http_stream_data_kind::message);
+    std::terminate();
 }
 
 void http2_engine::finish_data_frame(http2_stream_state& stream) {

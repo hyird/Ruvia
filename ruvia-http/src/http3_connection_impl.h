@@ -110,11 +110,45 @@ public:
         bool fin_committed_{false};
     };
 
-    // Transient field-section decoding storage kept out of resident stream_state
-    // so established streams do not retain cold decoder buffers.
-    struct active_header_block final {
-        detail::binary_header_decoder decoder_;
-        bool inline_slot_{false};
+    // Each connection lends one slot per section kind. A stream owns its
+    // section separately only when another stream is still using that slot.
+    template <typename section_type>
+    class field_section final {
+    public:
+        field_section() noexcept = default;
+        field_section(const field_section&) = delete;
+        field_section& operator=(const field_section&) = delete;
+        field_section(field_section&&) = delete;
+        field_section& operator=(field_section&&) = delete;
+        ~field_section() {
+            reset();
+        }
+
+        [[nodiscard]] section_type& acquire(std::optional<section_type>& slot) {
+            if (!slot) {
+                auto& section = slot.emplace();
+                slot_ = &slot;
+                return section;
+            }
+            owned_ = std::make_unique<section_type>();
+            return *owned_;
+        }
+
+        [[nodiscard]] section_type* get() noexcept {
+            return slot_ ? &**slot_ : owned_.get();
+        }
+
+        void reset() noexcept {
+            if (slot_) {
+                std::exchange(slot_, nullptr)->reset();
+            } else {
+                owned_.reset();
+            }
+        }
+
+    private:
+        std::optional<section_type>* slot_{nullptr};
+        std::unique_ptr<section_type> owned_;
     };
 
     // The reader pins whole chunks, but ACKs return the stream budget by byte.
@@ -153,31 +187,29 @@ public:
             building_header_size_(0) {}
 
         body_output body_;
-        active_header_block* building_header_{nullptr};
+        field_section<detail::binary_header_decoder> header_;
+        // Trailer fields and the charged budget stay together until FIN.
+        field_section<detail::binary_trailer_decoder> trailers_;
         std::size_t building_field_count_{0};
         detail::binary_field_section_size building_header_size_;
-        // The received trailer section and its charged budget, published with message_end.
-        http_field_block received_trailers_;
-        http_field_section_budget received_trailer_budget_{http_trailer_section_budget()};
         send_progress progress_;
         detail::http_local_content_state local_content_;
         detail::http_remote_content_state remote_content_;
+        std::optional<http3_error_code> local_abort_error_;
+        std::optional<http_stream_close_source> abort_source_;
+        // QPACK observation can outlive a rejected decoder, but ends before
+        // the decoded trailers are handed off at FIN.
+        std::optional<http3_field_section_kind> decoding_section_;
         http_known_method request_method_{http_known_method::unknown};
         send_phase send_phase_{send_phase::head_pending};
         detail::http_request_continue_gate request_continue_gate_;
-        std::optional<http_stream_close_source> abort_source_;
-        std::optional<http3_error_code> local_abort_error_;
         bool bare_fin_offered_{false};
-        bool building_section_observed_{false};
-        bool building_trailers_{false};
         bool received_head_{false};
         bool received_informational_head_{false};
         bool read_finished_{false};
         bool tunnel_active_{false};
         // Server: the decoded WebSocket request head did not carry FIN.
         bool websocket_bootstrap_{false};
-        // Client: a non-HEAD 205 response whose framed DATA is consumed and discarded.
-        bool discard_content_{false};
         bool early_data_{false};
         bool read_aborted_{false};
         bool write_aborted_{false};
@@ -195,6 +227,10 @@ public:
         }
         [[nodiscard]] bool body_open() const noexcept {
             return !write_aborted_ && send_phase_ == send_phase::body_open;
+        }
+        // A pending client CONNECT may send FIN, but not DATA before the 2xx.
+        [[nodiscard]] bool data_allowed(http_connection_role role) const noexcept {
+            return role != http_connection_role::client || !is_connect_request() || tunnel_active_;
         }
         [[nodiscard]] bool body_finished() const noexcept {
             return send_phase_ == send_phase::body_ended || send_phase_ == send_phase::trailers_ended;
@@ -555,7 +591,6 @@ public:
         return streams_.find(stream_id);
     }
 
-    [[nodiscard]] active_header_block& acquire_header_block(stream_state& stream);
     void abandon_header_block(stream_state& stream) noexcept;
     [[nodiscard]] stream_state* stream_for_shutdown(std::int64_t stream_id);
     void reset_drained_events(bool preserve_packet_events = false) noexcept;
@@ -566,7 +601,7 @@ public:
         bool write_{false};
     };
 
-    void observe_field(std::int64_t stream_id, const stream_state& stream, http3_field_observation_phase phase, std::size_t index, std::string_view name = {}, std::string_view value = {}) const noexcept;
+    void observe_field(std::int64_t stream_id, stream_state& stream, http3_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
     void observe_frames(std::int64_t stream_id, std::span<const std::byte> bytes);
     void reject_received_message(std::int64_t stream_id, stream_state& stream);
     void report_unprocessed(std::int64_t stream_id, stream_state& stream, open_stream_halves open_halves);
@@ -578,7 +613,7 @@ public:
     static int recv_settings_callback(nghttp3_conn*, const nghttp3_proto_settings* settings, void* user_data) noexcept;
     static int recv_data_callback(nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* data, std::size_t size, void* user_data, void* stream_user_data) noexcept;
     static int deferred_consume_callback(nghttp3_conn*, std::int64_t stream_id, std::size_t bytes, void* user_data, void*) noexcept;
-    static int begin_section(impl& self, nghttp3_conn* connection, std::int64_t stream_id, bool trailers) noexcept;
+    static int begin_section(impl& self, nghttp3_conn* connection, std::int64_t stream_id, http3_field_section_kind kind) noexcept;
     static int begin_headers_callback(nghttp3_conn* connection, std::int64_t stream_id, void* user_data, void*) noexcept;
     static int begin_trailers_callback(nghttp3_conn* connection, std::int64_t stream_id, void* user_data, void*) noexcept;
     static int recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void* stream_user_data) noexcept;
@@ -643,6 +678,9 @@ public:
     std::unique_ptr<nghttp3_conn, conn_deleter> connection_;
     std::vector<http3_event> events_;
     std::size_t event_offset_{0};
+    // The borrowed slots outlive all streams, including on connection failure.
+    std::optional<detail::binary_header_decoder> inline_header_;
+    std::optional<detail::binary_trailer_decoder> inline_trailers_;
     stream_table streams_;
     // Per received stream, only with a frame observer.
     struct stream_frame_scanner final {
@@ -669,7 +707,6 @@ public:
     };
     std::optional<output_offer> output_offer_;
     bare_fin_tracker bare_fins_;
-    std::optional<active_header_block> inline_header_block_;
     peer_control_priority_scanner priority_scanner_;
     detail::http_multiplex_progress_tracker progress_;
     std::optional<std::int64_t> input_stream_id_;

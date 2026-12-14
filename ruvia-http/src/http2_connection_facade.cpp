@@ -113,9 +113,14 @@ public:
     [[nodiscard]] ::ruvia::http2_event materialize_public_http2_event(event_record_type& value) {
         using value_type = std::decay_t<event_record_type>;
         if constexpr (std::is_same_v<value_type, http_stream_request_head_event>) {
-            const auto native_id = try_http2_stream_id(value.stream_id());
-            auto* stream = native_id ? connection_.stream(*native_id) : nullptr;
-            http_stream_request_head_access::refresh_content(value, stream != nullptr ? stream->request_content_indication() : http_request_content_indication::no_content);
+            // DATA in the same feed can satisfy an upload before the owner
+            // sees HEADERS. An initially bodyless request needs no stream lookup.
+            if (value.content() == http_request_content_indication::will_follow) {
+                const auto* stream = connection_.stream(static_cast<std::uint32_t>(value.stream_id()));
+                if (stream == nullptr || !stream->request_content_pending()) {
+                    http_stream_request_head_access::mark_content_complete(value);
+                }
+            }
             return ::ruvia::http2_event(std::move(value));
         } else if constexpr (std::is_same_v<value_type, detail::http2_data_record>) {
             return ::ruvia::http2_event(detail::http_stream_event_access::make<http_stream_data_event>(value.stream_id_, value.kind_, as_bytes(value.bytes_), false, detail::http_received_data_credit_access::make(&credit_target_.target_, value.stream_id_, value.bytes_.size())));

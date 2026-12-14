@@ -41,18 +41,26 @@ namespace {
 
 }  // namespace
 
-void http3_connection::impl::observe_field(std::int64_t stream_id, const stream_state& stream, http3_field_observation_phase phase, std::size_t index, std::string_view name, std::string_view value) const noexcept {
-    if (field_observer_ != nullptr) {
-        field_observer_(observer_context_,
-            http3_field_metadata{
-                .stream_id_ = static_cast<http_stream_id>(stream_id),
-                .section_ = stream.building_trailers_ ? http3_field_section_kind::trailer : http3_field_section_kind::header,
-                .field_index_ = index,
-                .phase_ = phase,
-                .name_ = name,
-                .value_ = value,
-            });
+void http3_connection::impl::observe_field(std::int64_t stream_id, stream_state& stream, http3_field_observation_phase phase, std::string_view name, std::string_view value) const noexcept {
+    if (field_observer_ == nullptr || !stream.decoding_section_) {
+        return;
     }
+    if (phase == http3_field_observation_phase::begin) {
+        stream.building_field_count_ = 0;
+    }
+    const auto index = stream.building_field_count_;
+    if (phase == http3_field_observation_phase::field) {
+        ++stream.building_field_count_;
+    }
+    field_observer_(observer_context_,
+        http3_field_metadata{
+            .stream_id_ = static_cast<http_stream_id>(stream_id),
+            .section_ = *stream.decoding_section_,
+            .field_index_ = index,
+            .phase_ = phase,
+            .name_ = name,
+            .value_ = value,
+        });
 }
 
 void http3_connection::impl::observe_frames(std::int64_t stream_id, std::span<const std::byte> bytes) {
@@ -132,22 +140,17 @@ bool http3_connection::impl::publish_received_response_head(std::int64_t stream_
         stream.request_continue_gate_ = request_continue_gate;
         return true;
     }
-    auto staged_content = stream.remote_content_;
-    auto head = decoder.finalize_final(staged_content, stream_ended);
-    if (!head) {
+    auto response = decoder.finalize_final(stream_ended);
+    if (!response) {
         return false;
     }
     const auto signal = request_continue_gate.on_final();
-    publish(detail::http_stream_event_access::make<http_stream_response_head_event>(public_id, std::move(*head), signal, stream_ended));
+    publish(detail::http_stream_event_access::make<http_stream_response_head_event>(public_id, std::move(response->head_), signal, stream_ended));
     stream.request_continue_gate_ = request_continue_gate;
-    stream.remote_content_ = staged_content;
+    stream.remote_content_ = response->content_;
     stream.received_head_ = true;
-    const auto response_status = decoder.status()->status();
-    const auto semantics = decoder.content_semantics();
-    stream.discard_content_ = response_status == http_status::reset_content && semantics == http_response_content_semantics::with_content;
-    if (semantics == http_response_content_semantics::connect_tunnel) {
+    if (decoder.content_semantics() == http_response_content_semantics::connect_tunnel) {
         stream.tunnel_active_ = true;
-        stream.local_content_.begin_unbounded();
     }
     progress_.mark_stream(public_id);
     return true;
@@ -184,12 +187,12 @@ int http3_connection::impl::recv_data_callback(nghttp3_conn*, std::int64_t strea
             return;
         }
         if (self.role_ == http_connection_role::client) {
-            if (!stream->received_head_ || stream->remote_content_.account(size) != detail::http_remote_content_accounting_result::accepted) {
-                self.reject_received_message(stream_id, *stream);
-                self.publish(http3_deferred_consume_event(public_stream_id, size));
-                return;
-            }
-            if (stream->discard_content_ || stream->remote_content_.message_content_semantics() == http_message_content_semantics::metadata_only) {
+            using result = detail::http_remote_content_accounting_result;
+            const auto action = stream->received_head_ ? stream->remote_content_.account(size) : result::invalid_message;
+            if (action != result::deliver) {
+                if (action != result::discard) {
+                    self.reject_received_message(stream_id, *stream);
+                }
                 self.publish(http3_deferred_consume_event(public_stream_id, size));
                 return;
             }
@@ -210,54 +213,54 @@ int http3_connection::impl::deferred_consume_callback(nghttp3_conn*, std::int64_
     });
 }
 
-int http3_connection::impl::begin_section(impl& self, nghttp3_conn* connection, std::int64_t stream_id, bool trailers) noexcept {
+int http3_connection::impl::begin_section(impl& self, nghttp3_conn* connection, std::int64_t stream_id, http3_field_section_kind kind) noexcept {
     return callback_guard(self, [&] {
         auto& stream = self.ensure_stream(stream_id);
-        if (stream.building_header_ != nullptr) {
+        if (stream.decoding_section_) {
             throw std::logic_error("overlapping nghttp3 header callbacks");
         }
         const auto result = nghttp3_conn_set_stream_user_data(connection, stream_id, &stream);
         if (result != 0) {
             throw std::logic_error("failed to bind nghttp3 stream state");
         }
-        stream.building_field_count_ = 0;
         stream.building_header_size_ = detail::binary_field_section_size(self.max_field_section_size_);
-        stream.building_trailers_ = trailers;
-        stream.building_section_observed_ = true;
-        self.observe_field(stream_id, stream, http3_field_observation_phase::begin, 0);
+        stream.decoding_section_ = kind;
+        self.observe_field(stream_id, stream, http3_field_observation_phase::begin);
         if (stream.read_aborted_) {
             return;
         }
-        auto& active = self.acquire_header_block(stream);
-        if (trailers) {
-            active.decoder_.emplace<detail::binary_trailer_decoder>();
-        } else if (self.role_ == http_connection_role::server) {
-            active.decoder_.emplace<detail::binary_request_head_decoder>(static_cast<http_stream_id>(stream_id), http_protocol_version::http3, stream.early_data_);
+        if (kind == http3_field_section_kind::trailer) {
+            (void)stream.trailers_.acquire(self.inline_trailers_);
         } else {
-            active.decoder_.emplace<detail::binary_response_head_decoder>(http_protocol_version::http3, stream.request_method_);
+            auto& decoder = stream.header_.acquire(self.inline_header_);
+            if (self.role_ == http_connection_role::server) {
+                decoder.emplace<detail::binary_request_head_decoder>(static_cast<http_stream_id>(stream_id), http_protocol_version::http3, stream.early_data_);
+            } else {
+                decoder.emplace<detail::binary_response_head_decoder>(http_protocol_version::http3, stream.request_method_);
+            }
         }
+        ++self.active_header_blocks_;
     });
 }
 
 int http3_connection::impl::begin_headers_callback(nghttp3_conn* connection, std::int64_t stream_id, void* user_data, void*) noexcept {
-    return begin_section(*static_cast<impl*>(user_data), connection, stream_id, false);
+    return begin_section(*static_cast<impl*>(user_data), connection, stream_id, http3_field_section_kind::header);
 }
 
 int http3_connection::impl::begin_trailers_callback(nghttp3_conn* connection, std::int64_t stream_id, void* user_data, void*) noexcept {
-    return begin_section(*static_cast<impl*>(user_data), connection, stream_id, true);
+    return begin_section(*static_cast<impl*>(user_data), connection, stream_id, http3_field_section_kind::trailer);
 }
 
 int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void* stream_user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
     auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
-    if (stream == nullptr || (!stream->read_aborted_ && stream->building_header_ == nullptr)) {
+    if (stream == nullptr || (!stream->read_aborted_ && !stream->decoding_section_)) {
         self.callback_error_ = std::make_exception_ptr(std::logic_error("nghttp3 header callback without section"));
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
     const auto name_view = rcbuf_view(name);
     const auto value_view = rcbuf_view(value);
-    const auto field_index = stream->building_field_count_++;
-    self.observe_field(stream_id, *stream, http3_field_observation_phase::field, field_index, name_view, value_view);
+    self.observe_field(stream_id, *stream, http3_field_observation_phase::field, name_view, value_view);
     if (!stream->building_header_size_.add(name_view, value_view)) {
         self.connection_error_ = http3_error_code::excessive_load;
         self.progress_.mark_wake_all();
@@ -269,7 +272,10 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
         return 0;
     }
     return callback_guard(self, [&] {
-        if (!detail::accept_binary_header(stream->building_header_->decoder_, self.role_, name_view, value_view, self.request_target_policy_)) {
+        const bool valid = stream->decoding_section_ == http3_field_section_kind::trailer
+            ? stream->trailers_.get()->accept_header(self.role_, name_view, value_view)
+            : detail::accept_binary_header(*stream->header_.get(), self.role_, name_view, value_view, self.request_target_policy_);
+        if (!valid) {
             self.reject_received_message(stream_id, *stream);
         }
     });
@@ -297,43 +303,34 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
     auto& self = *static_cast<impl*>(user_data);
     return callback_guard(self, [&] {
         auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
-        if (stream != nullptr && stream->read_aborted_) {
-            if (stream->building_section_observed_) {
-                self.observe_field(stream_id, *stream, http3_field_observation_phase::end, stream->building_field_count_);
-                stream->building_section_observed_ = false;
-            }
-            self.abandon_header_block(*stream);
-            return;
-        }
-        if (stream == nullptr || stream->building_header_ == nullptr) {
+        if (stream == nullptr || (!stream->read_aborted_ && !stream->decoding_section_)) {
             throw std::logic_error("nghttp3 ended unknown field section");
         }
-        stream->building_section_observed_ = false;
-        self.observe_field(stream_id, *stream, http3_field_observation_phase::end, stream->building_field_count_);
-        auto decoder_variant = std::move(stream->building_header_->decoder_);
-        self.abandon_header_block(*stream);
-        if (auto* request_decoder = std::get_if<detail::binary_request_head_decoder>(&decoder_variant)) {
-            self.finalize_request_head_section(stream_id, *stream, *request_decoder, fin != 0);
+        self.observe_field(stream_id, *stream, http3_field_observation_phase::end);
+        const auto section = std::exchange(stream->decoding_section_, std::nullopt);
+        if (stream->read_aborted_) {
             return;
         }
-        if (auto* trailer_decoder = std::get_if<detail::binary_trailer_decoder>(&decoder_variant)) {
+        --self.active_header_blocks_;
+        if (section == http3_field_section_kind::trailer) {
             // A failed CONNECT can have a normal response body; the successful
             // tunnel and the CONNECT request itself cannot carry trailers.
             if (!stream->received_head_ || stream->tunnel_active_ || (self.role_ == http_connection_role::server && stream->is_connect_request()) || (self.role_ == http_connection_role::client && !stream->remote_content_.terminal_length_valid())) {
                 self.reject_received_message(stream_id, *stream);
                 return;
             }
-            stream->received_trailers_ = std::move(trailer_decoder->fields_);
-            stream->received_trailer_budget_ = trailer_decoder->budget_;
             ++self.received_stream_progress_;
             return;
         }
-        auto& response_decoder = std::get<detail::binary_response_head_decoder>(decoder_variant);
-        if (!self.publish_received_response_head(stream_id, *stream, response_decoder, fin != 0)) {
+        auto& decoder = *stream->header_.get();
+        if (auto* request = std::get_if<detail::binary_request_head_decoder>(&decoder)) {
+            self.finalize_request_head_section(stream_id, *stream, *request, fin != 0);
+        } else if (self.publish_received_response_head(stream_id, *stream, std::get<detail::binary_response_head_decoder>(decoder), fin != 0)) {
+            ++self.received_stream_progress_;
+        } else {
             self.reject_received_message(stream_id, *stream);
-            return;
         }
-        ++self.received_stream_progress_;
+        stream->header_.reset();
     });
 }
 
@@ -392,9 +389,13 @@ int http3_connection::impl::end_stream_callback(nghttp3_conn*, std::int64_t stre
             self.publish(detail::http_stream_event_access::make<http_stream_tunnel_end_event>(static_cast<http_stream_id>(stream_id)));
             return;
         }
-        auto trailers = std::exchange(stream->received_trailers_, http_field_block{});
-        const auto trailer_budget = std::exchange(stream->received_trailer_budget_, http_trailer_section_budget());
-        self.publish(detail::http_stream_event_access::make<http_stream_message_end_event>(static_cast<http_stream_id>(stream_id), std::move(trailers), stream->remote_content_.message_content_semantics(), trailer_budget));
+        const auto semantics = stream->remote_content_.message_content_semantics();
+        if (auto* trailers = stream->trailers_.get()) {
+            self.publish(detail::http_stream_event_access::make<http_stream_message_end_event>(static_cast<http_stream_id>(stream_id), std::move(trailers->fields_), semantics, trailers->budget_));
+            stream->trailers_.reset();
+        } else {
+            self.publish(detail::http_stream_event_access::make<http_stream_message_end_event>(static_cast<http_stream_id>(stream_id), http_field_block{}, semantics));
+        }
     });
 }
 

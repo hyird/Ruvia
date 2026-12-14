@@ -201,6 +201,22 @@ TEST(Ruvia, http2_public_server_request_snapshot_exposes_http_decisions) {
     EXPECT_TRUE(!request->snapshot().connect_pending_);
     const auto plan = request->expectation_plan(ruvia::http_unsupported_expectation_policy::reject);
     EXPECT_TRUE(plan == ruvia::http_server_expectation_plan::send_continue);
+
+    // The second upload fills Content-Length in the same feed as HEADERS.
+    // END_STREAM is still pending, but a 100 response is no longer needed.
+    std::string batch;
+    append_frame(batch, ruvia::http2_frame_type::headers, 0x4, 3, block);
+    append_frame(batch, ruvia::http2_frame_type::data, 0, 3, "x");
+    ASSERT_EQ(server.feed(batch), ruvia::http2_feed_status::accepted);
+    const auto received = server.next_event();
+    ASSERT_TRUE(received && received->request_head());
+    const auto& filled = *received->request_head();
+    EXPECT_TRUE(filled.snapshot().body_open_);
+    EXPECT_EQ(filled.snapshot().content_, ruvia::http_request_content_indication::no_content);
+    EXPECT_EQ(filled.expectation_plan(ruvia::http_unsupported_expectation_policy::reject), ruvia::http_server_expectation_plan::no_action);
+    const auto chunk = server.next_event();
+    ASSERT_TRUE(chunk && chunk->data());
+    EXPECT_EQ(chunk->data()->text(), "x");
 }
 
 TEST(Ruvia, http2_public_semantically_invalid_expectations_preserve_upload_boundaries) {
@@ -315,6 +331,7 @@ TEST(Ruvia, http2_public_server_request_snapshot_body_open_survives_batched_cont
         }
         EXPECT_TRUE(request->snapshot().body_open_ == !end_stream_on_headers);
         EXPECT_EQ(request->snapshot().initial_end_stream_, end_stream_on_headers);
+        EXPECT_EQ(request->content(), ruvia::http_request_content_indication::no_content);
         EXPECT_TRUE(!request->snapshot().connect_pending_);
         if (!end_stream_on_headers) {
             const auto chunk = server.next_event();
@@ -1606,6 +1623,17 @@ TEST(Ruvia, http2_public_data_validates_terminal_length_before_partial_consumpti
         }
         EXPECT_TRUE(remaining.empty());
     }
+}
+
+TEST(Ruvia, http2_max_content_length_still_requires_the_exact_total) {
+    auto client = ruvia::http2_connection::client();
+    const auto request = client.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length((std::numeric_limits<std::uint64_t>::max)())});
+    ASSERT_TRUE(request);
+    const auto short_offer = client.submit_data(*request, "a", ruvia::http_stream_end::end_stream);
+    EXPECT_EQ(short_offer.status_, ruvia::http_data_submit_status::invalid_message);
+    EXPECT_EQ(short_offer.consumed_bytes_, std::size_t{0});
+    EXPECT_EQ(client.submit_data(*request, "a").consumed_bytes_, std::size_t{1});
+    EXPECT_EQ(client.finish_request(*request), ruvia::http_finish_status::invalid_message);
 }
 
 TEST(Ruvia, http2_public_response_data_counts_only_consumed_bytes_toward_content_length) {

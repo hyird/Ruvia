@@ -3971,6 +3971,7 @@ TEST(Ruvia, http3_response_trailers_are_published_at_separate_fin) {
     request.headers_ = te;
     http3_event_log server;
     ASSERT_TRUE(peers.send_request(0, request, true, server));
+    ASSERT_TRUE(peers.send_request(4, request, true, server));
 
     std::string wire;
     append_http3_wire_headers(wire, {{":status", "200"}, {"content-length", "3"}, {"trailer", "etag"}});
@@ -3981,10 +3982,24 @@ TEST(Ruvia, http3_response_trailers_are_published_at_separate_fin) {
     EXPECT_EQ(client.sequence_, "HD");
     EXPECT_EQ(client.data(0), "abc");
     EXPECT_FALSE(client.ended(0));
+    EXPECT_FALSE(peers.client_.header_block_in_progress());
 
+    // Both sections are complete before either FIN. End the streams in
+    // reverse order; each must retain its own trailers, not the last decoded.
+    wire.clear();
+    append_http3_wire_headers(wire, {{":status", "200"}, {"trailer", "etag"}});
+    append_http3_wire_headers(wire, {{"etag", "\"other\""}});
+    ASSERT_EQ(receive_http3_wire_response(peers, 4, wire, false, client).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_FALSE(peers.client_.header_block_in_progress());
+    ASSERT_EQ(client.sequence_, "HDH");
+    ASSERT_EQ(receive_http3_wire_response(peers, 4, {}, true, client).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_NE(client.end(4), nullptr);
+    EXPECT_EQ(client.end(4)->field("etag"), "\"other\"");
+    EXPECT_FALSE(client.ended(0));
     ASSERT_EQ(receive_http3_wire_response(peers, 0, {}, true, client).status_, ruvia::http3_transport_status::accepted);
-    ASSERT_EQ(client.sequence_, "HDE");
-    EXPECT_EQ(client.ends_.front().field("etag"), "\"abc\"");
+    ASSERT_EQ(client.sequence_, "HDHEE");
+    ASSERT_NE(client.end(0), nullptr);
+    EXPECT_EQ(client.end(0)->field("etag"), "\"abc\"");
 }
 
 TEST(Ruvia, http3_client_rejects_invalid_trailer_sections_without_publishing_partial_fields) {

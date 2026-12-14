@@ -124,11 +124,6 @@ http3_connection::impl::impl(http_connection_role role, const detail::http3_engi
 }
 
 http3_connection::impl::~impl() {
-    if (active_header_blocks_ != 0) {
-        streams_.for_each([this](stream_state& stream) noexcept {
-            abandon_header_block(stream);
-        });
-    }
     // Queued events still own credits; they are destroyed after the sink
     // is detached, like every credit that outlives the codec.
     credit_ledger_.ledger_.detach();
@@ -136,7 +131,6 @@ http3_connection::impl::~impl() {
 }
 
 http3_transport_result http3_connection::impl::fail(int library_error) noexcept {
-    active_header_blocks_ = 0;
     progress_.mark_wake_all();
     if (!connection_error_) {
         connection_error_ = static_cast<http3_error_code>(nghttp3_err_infer_quic_app_error_code(library_error));
@@ -198,30 +192,14 @@ void http3_connection::impl::rethrow_callback_error() {
     }
 }
 
-http3_connection::impl::active_header_block& http3_connection::impl::acquire_header_block(stream_state& stream) {
-    active_header_block* block = nullptr;
-    if (!inline_header_block_.has_value()) {
-        block = &inline_header_block_.emplace();
-        block->inline_slot_ = true;
-    } else {
-        auto allocated = std::make_unique<active_header_block>();
-        allocated->inline_slot_ = false;
-        block = allocated.release();
-    }
-    stream.building_header_ = block;
-    ++active_header_blocks_;
-    return *block;
-}
-
 void http3_connection::impl::abandon_header_block(stream_state& stream) noexcept {
-    if (auto* block = std::exchange(stream.building_header_, nullptr)) {
-        if (block->inline_slot_) {
-            inline_header_block_.reset();
-        } else {
-            std::unique_ptr<active_header_block>{block}.reset();
-        }
+    // After an abort QPACK may still finish the observed section, but the
+    // decoder and any trailers waiting for FIN are no longer needed.
+    if (stream.decoding_section_ && (stream.header_.get() || stream.trailers_.get())) {
         --active_header_blocks_;
     }
+    stream.header_.reset();
+    stream.trailers_.reset();
 }
 
 void http3_connection::impl::abort_stream_read(std::int64_t stream_id, stream_state& stream) {

@@ -86,25 +86,27 @@ namespace ruvia::detail {
 
 // RFC 9113 §6.5.2 / RFC 9114 §4.2.2: decoded fields, including
 // pseudo-fields, cost their name and value lengths plus 32 bytes.
-// Rejected additions leave the accumulated size unchanged.
+// Rejected additions leave the remaining budget unchanged.
 class binary_field_section_size final {
 public:
     explicit constexpr binary_field_section_size(std::uint64_t limit) noexcept :
-        limit_(limit) {}
+        remaining_(limit) {}
 
     [[nodiscard]] bool add(std::string_view name, std::string_view value) noexcept {
         constexpr std::uint64_t field_metadata_bytes = 32;
-        const auto remaining = limit_ - bytes_;
-        if (remaining < field_metadata_bytes || name.size() > remaining - field_metadata_bytes || value.size() > remaining - field_metadata_bytes - name.size()) {
+        if (remaining_ < field_metadata_bytes || name.size() > remaining_ - field_metadata_bytes) {
             return false;
         }
-        bytes_ += name.size() + value.size() + field_metadata_bytes;
+        const auto after_name = remaining_ - field_metadata_bytes - name.size();
+        if (value.size() > after_name) {
+            return false;
+        }
+        remaining_ = after_name - value.size();
         return true;
     }
 
 private:
-    std::uint64_t limit_;
-    std::uint64_t bytes_{0};
+    std::uint64_t remaining_;
 };
 
 struct binary_trailer_decoder final {
@@ -182,126 +184,31 @@ private:
     state_type state_{state_type::open};
 };
 
-// Local HTTP message content accounting is distinct from the peer-body accounting
-// stored on the same bidirectional stream. In particular, a server receives request
-// content while independently producing response content.
-class http_local_content_known_length final {
-public:
-    [[nodiscard]] constexpr std::uint64_t declared_length() const noexcept {
-        return declared_length_;
-    }
-
-private:
-    friend class http_local_content_state;
-
-    explicit constexpr http_local_content_known_length(std::uint64_t declared_length) noexcept :
-        declared_length_(declared_length) {}
-
-    std::uint64_t declared_length_;
-};
-
-enum class http_local_content_check : std::uint8_t { accepted,
-    not_started,
-    forbidden,
-    length_exceeded,
-    length_incomplete };
-
+// Stream phases decide whether DATA is allowed. This budget only tracks the
+// length of an open send half. UINT64_MAX is also a valid exact length.
 class http_local_content_state final {
-    enum class phase_type : std::uint8_t { unset,
-        forbidden,
-        unbounded };
-
 public:
-    constexpr http_local_content_state() noexcept = default;
+    explicit constexpr http_local_content_state(std::optional<std::uint64_t> length = std::nullopt) noexcept :
+        remaining_(length.value_or((std::numeric_limits<std::uint64_t>::max)())),
+        exact_(length.has_value()) {}
 
-    void begin_forbidden() noexcept {
-        reset(content_type(phase_type::forbidden));
+    // Validate the entire offer before flow control selects a prefix. Only
+    // commit the bytes accepted by the transport; the suffix may be retried.
+    [[nodiscard]] bool accepts(std::size_t bytes, http_stream_end end) const noexcept {
+        return bytes <= remaining_ && (!exact_ || !http_stream_ends(end) || bytes == remaining_);
     }
 
-    void begin_unbounded() noexcept {
-        reset(content_type(phase_type::unbounded));
-    }
-
-    void begin_known_length(std::uint64_t length) noexcept {
-        reset(content_type(http_local_content_known_length(length)));
-    }
-
-    [[nodiscard]] constexpr const void* unset() const& noexcept {
-        return has_phase(phase_type::unset) ? this : nullptr;
-    }
-    const void* unset() const&& = delete;
-
-    [[nodiscard]] constexpr const void* forbidden() const& noexcept {
-        return has_phase(phase_type::forbidden) ? this : nullptr;
-    }
-    const void* forbidden() const&& = delete;
-
-    [[nodiscard]] constexpr const void* unbounded() const& noexcept {
-        return has_phase(phase_type::unbounded) ? this : nullptr;
-    }
-    const void* unbounded() const&& = delete;
-
-    [[nodiscard]] constexpr const http_local_content_known_length* known_length() const& noexcept {
-        return std::get_if<http_local_content_known_length>(&content_);
-    }
-    const http_local_content_known_length* known_length() const&& = delete;
-
-    // Transactional preflight for one submit_data input. No counters change here.
-    // A terminal known-length submission must complete the declared length exactly;
-    // callers can retry a rejected input with a corrected terminal flag or size.
-    [[nodiscard]] http_local_content_check check_accept(std::size_t bytes_value, bool terminal) const noexcept {
-        if (unset() != nullptr) {
-            return http_local_content_check::not_started;
-        }
-        if (forbidden() != nullptr) {
-            return http_local_content_check::forbidden;
-        }
-
-        const auto amount = static_cast<std::uint64_t>(bytes_value);
-        if (amount > (std::numeric_limits<std::uint64_t>::max)() - accepted_bytes_) {
-            return http_local_content_check::length_exceeded;
-        }
-        const auto* known_length_content = known_length();
-        if (known_length_content == nullptr) {
-            return http_local_content_check::accepted;
-        }
-        const auto declared_length = known_length_content->declared_length();
-        if (accepted_bytes_ > declared_length || amount > declared_length - accepted_bytes_) {
-            return http_local_content_check::length_exceeded;
-        }
-        if (terminal && accepted_bytes_ + amount != declared_length) {
-            return http_local_content_check::length_incomplete;
-        }
-        return http_local_content_check::accepted;
-    }
-
-    void commit(std::size_t bytes_value) noexcept {
-        accepted_bytes_ += static_cast<std::uint64_t>(bytes_value);
+    void commit(std::size_t bytes) noexcept {
+        remaining_ -= bytes;
     }
 
     [[nodiscard]] bool length_complete() const noexcept {
-        if (unset() != nullptr) {
-            return false;
-        }
-        const auto* known_length_content = known_length();
-        return known_length_content == nullptr || accepted_bytes_ == known_length_content->declared_length();
+        return !exact_ || remaining_ == 0;
     }
 
 private:
-    using content_type = std::variant<phase_type, http_local_content_known_length>;
-
-    [[nodiscard]] constexpr bool has_phase(phase_type phase) const noexcept {
-        const auto* current = std::get_if<phase_type>(&content_);
-        return current != nullptr && *current == phase;
-    }
-
-    void reset(content_type content) noexcept {
-        content_ = content;
-        accepted_bytes_ = 0;
-    }
-
-    content_type content_{phase_type::unset};
-    std::uint64_t accepted_bytes_{0};
+    std::uint64_t remaining_;
+    bool exact_;
 };
 
 [[nodiscard]] inline bool http_binary_is_valid_outbound_regular_header(std::string_view name, std::string_view value) noexcept {
@@ -539,9 +446,9 @@ private:
 };
 
 struct http_stream_request_head_access final {
-    static void refresh_content(http_stream_request_head_event& event, http_request_content_indication content) noexcept {
-        event.content_ = content;
-        event.snapshot_.content_ = content;
+    static void mark_content_complete(http_stream_request_head_event& event) noexcept {
+        event.content_ = http_request_content_indication::no_content;
+        event.snapshot_.content_ = event.content_;
     }
 
     static void set_priority_update(http_stream_request_head_event& event, http_priority_fields fields) noexcept {
@@ -598,178 +505,55 @@ private:
     bool saw_priority_field_{false};
 };
 
-class http_remote_content_allowed_without_length final {
-public:
-    [[nodiscard]] constexpr std::uint64_t received_bytes() const noexcept {
-        return received_bytes_;
-    }
-
-private:
-    friend class http_remote_content_state;
-
-    explicit constexpr http_remote_content_allowed_without_length(std::uint64_t received_bytes = 0) noexcept :
-        received_bytes_(received_bytes) {}
-
-    std::uint64_t received_bytes_{0};
-};
-
-class http_remote_content_allowed_known_length final {
-public:
-    [[nodiscard]] constexpr std::uint64_t declared_length() const noexcept {
-        return declared_length_;
-    }
-
-    [[nodiscard]] constexpr std::uint64_t received_bytes() const noexcept {
-        return received_bytes_;
-    }
-
-private:
-    friend class http_remote_content_state;
-
-    explicit constexpr http_remote_content_allowed_known_length(std::uint64_t declared_length, std::uint64_t received_bytes = 0) noexcept :
-        declared_length_(declared_length),
-        received_bytes_(received_bytes) {}
-
-    std::uint64_t declared_length_;
-    std::uint64_t received_bytes_{0};
-};
-
-class http_remote_content_metadata_only_known_length final {
-public:
-    [[nodiscard]] constexpr std::uint64_t declared_length() const noexcept {
-        return declared_length_;
-    }
-
-private:
-    friend class http_remote_content_state;
-
-    explicit constexpr http_remote_content_metadata_only_known_length(std::uint64_t declared_length) noexcept :
-        declared_length_(declared_length) {}
-
-    std::uint64_t declared_length_;
-};
-
 enum class http_remote_content_accounting_result : std::uint8_t {
-    accepted,
+    deliver,
+    discard,
     counter_overflow,
-    declared_length_exceeded,
-    content_forbidden,
+    invalid_message,
 };
 
-// Unified peer-content allowance, Content-Length ownership, and received-byte
-// accounting shared by HTTP/2 and HTTP/3. HEAD/204/304 responses retain
-// representation length metadata while rejecting non-empty DATA as content.
+// The head owns representation metadata. Only a content-bearing message
+// binds its DATA total to Content-Length (RFC 9113 §8.1.1 / RFC 9114 §4.1.2).
 class http_remote_content_state final {
 public:
-    constexpr http_remote_content_state() noexcept = default;
+    enum class delivery : std::uint8_t { content,
+        discard,
+        metadata_only };
 
-    [[nodiscard]] bool declare_known_length(std::uint64_t length) noexcept {
-        if (const auto* known = allowed_known_length(); known != nullptr) {
-            return known->declared_length() == length;
-        }
-        if (const auto* known = metadata_only_known_length(); known != nullptr) {
-            return known->declared_length() == length;
-        }
-        if (const auto* allowed = allowed_without_length(); allowed != nullptr) {
-            if (allowed->received_bytes() != 0) {
-                return false;
-            }
-            state_ = http_remote_content_allowed_known_length(length);
-            return true;
-        }
-        if (metadata_only_without_length() != nullptr) {
-            state_ = http_remote_content_metadata_only_known_length(length);
-            return true;
-        }
-        return false;
-    }
+    explicit constexpr http_remote_content_state(std::optional<std::uint64_t> length = std::nullopt, delivery mode = delivery::content) noexcept :
+        limit_(mode == delivery::metadata_only ? 0 : length.value_or((std::numeric_limits<std::uint64_t>::max)())),
+        mode_(mode),
+        exact_(mode != delivery::metadata_only && length.has_value()) {}
 
-    [[nodiscard]] bool select_metadata_only() noexcept {
-        if (metadata_only_without_length() != nullptr || metadata_only_known_length() != nullptr) {
-            return true;
-        }
-        if (const auto* allowed = allowed_without_length(); allowed != nullptr) {
-            if (allowed->received_bytes() != 0) {
-                return false;
-            }
-            state_ = std::monostate{};
-            return true;
-        }
-        if (const auto* allowed = allowed_known_length(); allowed != nullptr) {
-            if (allowed->received_bytes() != 0) {
-                return false;
-            }
-            state_ = http_remote_content_metadata_only_known_length(allowed->declared_length());
-            return true;
-        }
-        return false;
-    }
-
-    [[nodiscard]] http_remote_content_accounting_result account(std::size_t bytes_value) noexcept {
-        const auto amount = static_cast<std::uint64_t>(bytes_value);
-        if (auto* allowed = std::get_if<http_remote_content_allowed_without_length>(&state_); allowed != nullptr) {
-            if (amount > (std::numeric_limits<std::uint64_t>::max)() - allowed->received_bytes_) {
+    [[nodiscard]] http_remote_content_accounting_result account(std::size_t bytes) noexcept {
+        if (bytes > limit_ - received_) {
+            // HTTP/2 distinguishes counter overflow from a framing error.
+            if (bytes > (std::numeric_limits<std::uint64_t>::max)() - received_) {
                 return http_remote_content_accounting_result::counter_overflow;
             }
-            allowed->received_bytes_ += amount;
-            return http_remote_content_accounting_result::accepted;
+            return http_remote_content_accounting_result::invalid_message;
         }
-        if (auto* allowed = std::get_if<http_remote_content_allowed_known_length>(&state_); allowed != nullptr) {
-            if (amount > (std::numeric_limits<std::uint64_t>::max)() - allowed->received_bytes_) {
-                return http_remote_content_accounting_result::counter_overflow;
-            }
-            if (allowed->received_bytes_ > allowed->declared_length_ || amount > allowed->declared_length_ - allowed->received_bytes_) {
-                return http_remote_content_accounting_result::declared_length_exceeded;
-            }
-            allowed->received_bytes_ += amount;
-            return http_remote_content_accounting_result::accepted;
-        }
-        return bytes_value == 0 ? http_remote_content_accounting_result::accepted : http_remote_content_accounting_result::content_forbidden;
-    }
-
-    [[nodiscard]] constexpr const http_remote_content_allowed_without_length* allowed_without_length() const& noexcept {
-        return std::get_if<http_remote_content_allowed_without_length>(&state_);
-    }
-    const http_remote_content_allowed_without_length* allowed_without_length() const&& = delete;
-
-    [[nodiscard]] constexpr const http_remote_content_allowed_known_length* allowed_known_length() const& noexcept {
-        return std::get_if<http_remote_content_allowed_known_length>(&state_);
-    }
-    const http_remote_content_allowed_known_length* allowed_known_length() const&& = delete;
-
-    [[nodiscard]] constexpr const void* metadata_only_without_length() const& noexcept {
-        return std::holds_alternative<std::monostate>(state_) ? this : nullptr;
-    }
-    const void* metadata_only_without_length() const&& = delete;
-
-    [[nodiscard]] constexpr const http_remote_content_metadata_only_known_length* metadata_only_known_length() const& noexcept {
-        return std::get_if<http_remote_content_metadata_only_known_length>(&state_);
-    }
-    const http_remote_content_metadata_only_known_length* metadata_only_known_length() const&& = delete;
-
-    [[nodiscard]] constexpr std::optional<std::uint64_t> declared_length() const noexcept {
-        if (const auto* known = allowed_known_length()) {
-            return known->declared_length();
-        }
-        if (const auto* metadata = metadata_only_known_length()) {
-            return metadata->declared_length();
-        }
-        return std::nullopt;
+        received_ += bytes;
+        return mode_ == delivery::content ? http_remote_content_accounting_result::deliver : http_remote_content_accounting_result::discard;
     }
 
     [[nodiscard]] constexpr http_message_content_semantics message_content_semantics() const noexcept {
-        return metadata_only_without_length() != nullptr || metadata_only_known_length() != nullptr
-            ? http_message_content_semantics::metadata_only
-            : http_message_content_semantics::content;
+        return mode_ == delivery::metadata_only ? http_message_content_semantics::metadata_only : http_message_content_semantics::content;
+    }
+
+    [[nodiscard]] constexpr bool can_deliver_more() const noexcept {
+        return mode_ == delivery::content && (!exact_ || received_ < limit_);
     }
 
     [[nodiscard]] constexpr bool terminal_length_valid() const noexcept {
-        const auto* known = allowed_known_length();
-        return known == nullptr || known->received_bytes() == known->declared_length();
+        return !exact_ || received_ == limit_;
     }
 
 private:
-    std::variant<http_remote_content_allowed_without_length, http_remote_content_allowed_known_length, std::monostate, http_remote_content_metadata_only_known_length> state_{http_remote_content_allowed_without_length()};
+    std::uint64_t limit_;
+    std::uint64_t received_{0};
+    delivery mode_;
+    bool exact_;
 };
 
 // Shared incremental decoder/validator for inbound HTTP/2 and HTTP/3 response heads.
@@ -784,7 +568,7 @@ public:
             return false;
         }
         if (name.front() == ':') {
-            if (name != ":status" || status_.has_value() || saw_regular_) {
+            if (name != ":status" || status_.has_value()) {
                 return false;
             }
             // RFC 9110 §15: a received 000..099 or 600..999 is processed as a 5xx response.
@@ -799,7 +583,6 @@ public:
         if (!status_.has_value() || !is_valid_binary_field_name(name) || !is_valid_http_header_value(value) || is_forbidden_http_binary_response_field(name)) {
             return false;
         }
-        saw_regular_ = true;
         if (!status_->status().is_informational() && content_semantics_ != http_response_content_semantics::connect_tunnel && classify_http_field(name) == http_field_kind::content_length) {
             if (content_length_.parse_field(value) != http_content_length_parse_status::ok) {
                 return false;
@@ -838,31 +621,38 @@ public:
         return head;
     }
 
-    [[nodiscard]] std::optional<http_client_response_head> finalize_final(http_remote_content_state& remote_content, bool stream_ended) {
+    struct final_response final {
+        http_client_response_head head_;
+        http_remote_content_state content_;
+    };
+
+    [[nodiscard]] std::optional<final_response> finalize_final(bool stream_ended) {
         if (!status_.has_value() || status_->status().is_informational()) {
             return std::nullopt;
         }
-        auto staged_content = remote_content;
-        if (content_semantics_ != http_response_content_semantics::connect_tunnel) {
-            if (const auto length = content_length_.value(); length.has_value() && !staged_content.declare_known_length(*length)) {
-                return std::nullopt;
-            }
-            if (content_semantics_ == http_response_content_semantics::without_content && !staged_content.select_metadata_only()) {
-                return std::nullopt;
-            }
-            if (stream_ended && !staged_content.terminal_length_valid()) {
-                return std::nullopt;
-            }
+        // A 205 sender MUST NOT generate content (RFC 9110 §15.3.6), but
+        // the receiver still accounts for framed bytes before discarding them.
+        // HEAD metadata and successful CONNECT tunnels take precedence.
+        using delivery = http_remote_content_state::delivery;
+        auto mode = delivery::content;
+        if (content_semantics_ == http_response_content_semantics::without_content) {
+            mode = delivery::metadata_only;
+        } else if (content_semantics_ == http_response_content_semantics::with_content && status_->status() == http_status::reset_content) {
+            mode = delivery::discard;
         }
-        remote_content = staged_content;
+        const auto length = content_length_.value();
+        const http_remote_content_state content(length, mode);
+        if (stream_ended && !content.terminal_length_valid()) {
+            return std::nullopt;
+        }
         auto head = http_client_response_head_access::make(*status_, version_);
-        if (const auto length = remote_content.declared_length()) {
+        if (length) {
             http_client_response_head_access::content_length(head, *length);
         }
         if (!fields_.empty()) {
             http_client_response_head_access::headers(head) = std::move(fields_);
         }
-        return head;
+        return final_response{std::move(head), content};
     }
 
 private:
@@ -872,7 +662,6 @@ private:
     http_protocol_version version_;
     http_known_method request_method_;
     http_response_content_semantics content_semantics_{http_response_content_semantics::with_content};
-    bool saw_regular_{false};
 };
 
 // Bound once at section start. HPACK and QPACK account for decoded bytes

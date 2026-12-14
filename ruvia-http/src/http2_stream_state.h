@@ -1,35 +1,17 @@
 #pragma once
 
-#include <algorithm>
-#include <array>
 #include <cassert>
-#include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <exception>
-#include <limits>
-#include <memory>
 #include <optional>
-#include <span>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <type_traits>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include <nghttp2/nghttp2.h>
 
 #include "http_binary_message.h"
-#include "http_field_kind.h"
-#include "http_field_text.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_priority.h"
-#include "ruvia/http_request.h"
-#include "ruvia/http_status.h"
 
 namespace ruvia::detail {
 
@@ -515,9 +497,11 @@ enum class http2_push_reservation : std::uint8_t { none,
 // straight into the pending event's arena instead of residing on the stream.
 class http2_stream_state final {
     std::uint32_t id_{0};
-    http2_push_reservation push_reservation_{http2_push_reservation::none};
+    // Received DATA bytes delivered to the owner and not yet acknowledged.
+    std::uint32_t window_debt_{0};
     http_remote_content_state remote_content_;
     http_local_content_state local_content_;
+    http2_push_reservation push_reservation_{http2_push_reservation::none};
     http2_local_send_state local_send_;
     http2_remote_receive_state remote_receive_;
     bool peer_concurrency_slot_held_{false};
@@ -525,11 +509,8 @@ class http2_stream_state final {
     bool has_informational_response_ : 1 {false};
     bool completion_counted_ : 1 {false};
     http_known_method known_method_{http_known_method::unknown};
-    std::optional<http_received_status> response_status_;
     std::optional<http_priority_fields> priority_update_;
     http2_tunnel_state tunnel_state_;
-    // Received DATA bytes delivered to the owner and not yet acknowledged.
-    std::uint32_t window_debt_{0};
     http_request_continue_gate request_continue_gate_;
 
 public:
@@ -581,50 +562,13 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool declare_remote_content_length(std::uint64_t value) noexcept {
-        if (value > (std::numeric_limits<std::size_t>::max)()) {
-            return false;
-        }
-        return remote_content_.declare_known_length(value);
-    }
-
-    [[nodiscard]] bool select_remote_content_metadata_only() noexcept {
-        return remote_content_.select_metadata_only();
-    }
-
-    [[nodiscard]] http_remote_content_accounting_result account_remote_content(std::size_t bytes_value) noexcept {
-        return remote_content_.account(bytes_value);
-    }
-
-    [[nodiscard]] http_remote_content_state& mutable_remote_content() & noexcept {
+    [[nodiscard]] http_remote_content_state& remote_content() & noexcept RUVIA_LIFETIMEBOUND {
         return remote_content_;
     }
 
-    [[nodiscard]] const http_remote_content_state& remote_content() const& noexcept {
-        return remote_content_;
-    }
-    [[nodiscard]] const http_remote_content_state& remote_content() const&& = delete;
-
-    void begin_local_content_forbidden() noexcept {
-        local_content_.begin_forbidden();
-    }
-
-    void begin_local_content_unbounded() noexcept {
-        local_content_.begin_unbounded();
-    }
-
-    void begin_local_content_known_length(std::uint64_t length) noexcept {
-        local_content_.begin_known_length(length);
-    }
-
-    void commit_local_content(std::size_t bytes_value) noexcept {
-        local_content_.commit(bytes_value);
-    }
-
-    [[nodiscard]] const http_local_content_state& local_content() const& noexcept {
+    [[nodiscard]] http_local_content_state& local_content() & noexcept RUVIA_LIFETIMEBOUND {
         return local_content_;
     }
-    [[nodiscard]] const http_local_content_state& local_content() const&& = delete;
 
     [[nodiscard]] bool is_aborted() const noexcept {
         return local_send_.aborted() != nullptr;
@@ -758,12 +702,9 @@ public:
         return local_send_.commit_end_stream();
     }
 
-    [[nodiscard]] http_request_content_indication request_content_indication() const noexcept {
-        const auto* known_length = remote_content_.allowed_known_length();
-        // An open receive half can still be metadata-only, known-empty, or
-        // awaiting only an empty END_STREAM frame.
-        const bool content_can_follow = remote_receive_.content_open() != nullptr && (remote_content_.allowed_without_length() != nullptr || (known_length != nullptr && known_length->received_bytes() < known_length->declared_length()));
-        return content_can_follow ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
+    // A stream awaiting trailers may have already received its entire body.
+    [[nodiscard]] bool request_content_pending() const noexcept {
+        return remote_receive_.content_open() != nullptr && remote_content_.can_deliver_more();
     }
 
     [[nodiscard]] http_known_method request_known_method() const noexcept {
@@ -812,18 +753,6 @@ public:
 
     [[nodiscard]] const http2_tunnel_state& tunnel() const& noexcept {
         return tunnel_state_;
-    }
-    [[nodiscard]] const http_received_status* response_status() const& noexcept {
-        return response_status_ ? &*response_status_ : nullptr;
-    }
-    const http_received_status* response_status() const&& = delete;
-
-    [[nodiscard]] bool set_response_status(http_received_status status) noexcept {
-        if (response_status_) {
-            return false;
-        }
-        response_status_ = status;
-        return true;
     }
 
     [[nodiscard]] bool has_informational_response() const noexcept {

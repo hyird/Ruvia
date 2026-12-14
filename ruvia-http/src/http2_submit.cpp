@@ -107,7 +107,6 @@ void http2_engine::commit_connect_response_head(http2_stream_state& stream, std:
     }
     submit_header_frames(stream, fields, http_stream_end::keep_open);
     (void)stream.accept_connect();
-    stream.begin_local_content_unbounded();
     (void)stream.open_local_connect_tunnel();
     if (terminal_remote_half) {
         events_.emplace_back(http_stream_event_access::make<http_stream_tunnel_end_event>(stream.id()));
@@ -139,16 +138,10 @@ bool http2_engine::commit_final_response_head(http2_stream_state& stream, const 
     }
     apply_response_priority(stream, response.headers());
     submit_header_frames(stream, fields.nv(), end_stream);
-    if (head_plan.body_plan().body_suppressed()) {
-        stream.begin_local_content_forbidden();
-    } else if (content_length.has_value()) {
-        stream.begin_local_content_known_length(*content_length);
-    } else {
-        stream.begin_local_content_unbounded();
-    }
     if (http_stream_ends(end_stream)) {
         (void)stream.commit_local_head_end_stream();
     } else {
+        stream.local_content() = http_local_content_state(content_length);
         (void)stream.begin_local_response_content();
     }
     if (stream.tunnel().pending() != nullptr) {
@@ -234,15 +227,8 @@ http_data_submit_result http2_engine::submit_data(std::uint32_t stream_id, std::
     }
     // Check the whole offered input before consuming a prefix. A terminal input
     // that cannot satisfy Content-Length must never partially reach the wire.
-    switch (stream->local_content().check_accept(chunk.size(), http_stream_ends(end_stream))) {
-        case http_local_content_check::accepted:
-            break;
-        case http_local_content_check::not_started:
-        case http_local_content_check::forbidden:
-            throw std::logic_error("HTTP/2 stream content is not allowed");
-        case http_local_content_check::length_exceeded:
-        case http_local_content_check::length_incomplete:
-            return {0, http_data_submit_status::invalid_message};
+    if (!stream->local_content().accepts(chunk.size(), end_stream)) {
+        return {0, http_data_submit_status::invalid_message};
     }
     const auto window = send_window_state(stream_id);
     const std::size_t available = window.has_value() ? window->available_ : 0;
@@ -258,7 +244,7 @@ http_data_submit_result http2_engine::submit_data(std::uint32_t stream_id, std::
     if (consumed != 0 || empty_terminal) {
         // Commit before nghttp2 sends the frame: an END_STREAM that completes the
         // stream closes it during the same drain.
-        stream->commit_local_content(consumed);
+        stream->local_content().commit(consumed);
         if (http_stream_ends(terminal)) {
             (void)stream->commit_local_end_stream();
             release_local_request_stream_if_closed(*stream);
@@ -549,16 +535,10 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_regular_req
     return submit_local_request_head(end_stream, [&](http2_stream_state& stream, http2_field_list& fields) {
         stream.set_request_known_method(known_method);
         fields.prepare_regular_request(request, authority, content_length_value);
-        if (const auto length = content.declared_length()) {
-            stream.begin_local_content_known_length(*length);
-        } else if (content.ends_with_head()) {
-            stream.begin_local_content_forbidden();
-        } else {
-            stream.begin_local_content_unbounded();
-        }
         if (http_stream_ends(end_stream)) {
             (void)stream.commit_local_head_end_stream();
         } else {
+            stream.local_content() = http_local_content_state(content.declared_length());
             (void)stream.begin_local_request_content();
             stream.request_continue_gate().begin(request.expectation_);
         }
@@ -573,7 +553,6 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_connect_req
     return submit_local_request_head(http_stream_end::keep_open, [&](http2_stream_state& stream, http2_field_list& fields) {
         (void)stream.begin_standard_connect();
         stream.set_request_known_method(http_known_method::connect);
-        stream.begin_local_content_forbidden();
         (void)stream.begin_local_connect_request();
         fields.prepare_connect_request(authority, headers);
     });
@@ -593,7 +572,6 @@ tl::expected<std::uint32_t, http_submit_status> http2_engine::submit_extended_co
         (void)stream.begin_extended_connect();
         stream.set_request_known_method(http_known_method::connect);
         stream.set_websocket_requested(*encoded_protocol == "websocket");
-        stream.begin_local_content_forbidden();
         (void)stream.begin_local_connect_request();
         fields.prepare_extended_connect_request(request, authority, *encoded_protocol);
     });

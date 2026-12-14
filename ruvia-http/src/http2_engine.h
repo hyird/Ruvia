@@ -56,14 +56,9 @@ namespace ruvia::detail {
     return remote.head_end_stream_pending() != nullptr || (pending_end != nullptr && pending_end->ended_without_tunnel_data());
 }
 
-[[nodiscard]] inline bool http2_websocket_connect_content_acceptable(const http2_stream_state& stream) noexcept {
-    const auto* known = stream.remote_content().allowed_known_length();
-    return stream.remote_content().allowed_without_length() != nullptr || (known != nullptr && known->declared_length() == 0);
-}
-
-// Stream readiness for both validation and submission of an RFC 8441 handshake.
+// The request decoder already rejected a nonzero CONNECT Content-Length.
 [[nodiscard]] inline bool http2_websocket_connect_ready(const http2_stream_state& stream) noexcept {
-    return http2_is_pending_websocket_connect(stream) && http2_remote_final_head_decoded(stream) && !http2_websocket_connect_remote_head_ended(stream) && http2_websocket_connect_content_acceptable(stream);
+    return http2_is_pending_websocket_connect(stream) && http2_remote_final_head_decoded(stream) && !http2_websocket_connect_remote_head_ended(stream);
 }
 
 // Queue record for DATA events whose public form binds receive flow-control

@@ -952,7 +952,7 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     // RFC 9113 §8.7: REFUSED_STREAM on a stream this client opened means the
     // server did no processing; the owner may replay the request. A refusal
     // after a response head contradicts that and stays a reset.
-    const bool refused_request = role_ == http_connection_role::client && error == http2_error_code::refused_stream && (stream_id & 1U) != 0 && stream != nullptr && stream->response_status() == nullptr && !stream->has_informational_response();
+    const bool refused_request = role_ == http_connection_role::client && error == http2_error_code::refused_stream && (stream_id & 1U) != 0 && stream != nullptr && !http2_remote_final_head_decoded(*stream) && !stream->has_informational_response();
     if (stream != nullptr && !http2_stream_is_closed(*stream)) {
         if (refused_request) {
             if (close_stream(stream, http_stream_close_source::peer, error, close_notification_type::owner_already_knows)) {

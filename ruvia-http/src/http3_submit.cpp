@@ -188,25 +188,16 @@ http_submit_status http3_connection::impl::submit_head(std::int64_t stream_id, s
     if (stream.head_submitted() || stream.write_aborted_) {
         return http_submit_status::invalid_state;
     }
-    const auto previous_content = stream.local_content_;
-    stream.send_phase_ = content.ends_with_head_ ? send_phase::head_ended : send_phase::body_open;
-    if (content.ends_with_head_) {
-        stream.local_content_.begin_forbidden();
-    } else if (content.content_length_) {
-        stream.local_content_.begin_known_length(*content.content_length_);
-    } else {
-        stream.local_content_.begin_unbounded();
-    }
     const nghttp3_data_reader reader{.read_data = read_body_callback};
     const auto* data_reader = content.ends_with_head_ ? nullptr : &reader;
     const int result = sender == http_connection_role::client ? nghttp3_conn_submit_request(connection_.get(), stream_id, fields.data(), fields.size(), data_reader, &stream) : nghttp3_conn_submit_response(connection_.get(), stream_id, fields.data(), fields.size(), data_reader);
-    if (result != 0) {
-        if (inserted) {
-            streams_.erase(stream_id);
-        } else {
-            stream.send_phase_ = send_phase::head_pending;
-            stream.local_content_ = previous_content;
+    if (result == 0) {
+        stream.send_phase_ = content.ends_with_head_ ? send_phase::head_ended : send_phase::body_open;
+        if (!content.ends_with_head_ && content.content_length_) {
+            stream.local_content_ = detail::http_local_content_state(content.content_length_);
         }
+    } else if (inserted) {
+        streams_.erase(stream_id);
     }
     throw_if_no_memory(result);
     return submit_status_from(result);
@@ -395,7 +386,6 @@ http_submit_status http3_connection::impl::submit_connect_request(std::int64_t s
     if (status == http_submit_status::accepted) {
         auto& stream = *find_stream(stream_id);
         stream.request_method_ = http_known_method::connect;
-        stream.local_content_.begin_forbidden();
     }
     return status;
 }
@@ -418,7 +408,6 @@ http_submit_status http3_connection::impl::submit_extended_connect_request(std::
     if (status == http_submit_status::accepted) {
         auto& stream = *find_stream(stream_id);
         stream.request_method_ = http_known_method::connect;
-        stream.local_content_.begin_forbidden();
     }
     return status;
 }
@@ -488,15 +477,11 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
         }
         return {.status_ = impl_->end_body_stream(*native_id, *stream) == http_finish_status::accepted ? http_data_submit_status::complete : http_data_submit_status::closed};
     }
-    switch (stream->local_content_.check_accept(bytes.size(), ending)) {
-        case detail::http_local_content_check::accepted:
-            break;
-        case detail::http_local_content_check::length_exceeded:
-        case detail::http_local_content_check::length_incomplete:
-            return {.status_ = http_data_submit_status::invalid_message};
-        case detail::http_local_content_check::not_started:
-        case detail::http_local_content_check::forbidden:
-            throw std::logic_error("HTTP/3 stream content is not allowed");
+    if (!stream->data_allowed(impl_->role_)) {
+        throw std::logic_error("HTTP/3 stream content is not allowed");
+    }
+    if (!stream->local_content_.accepts(bytes.size(), end_stream)) {
+        return {.status_ = http_data_submit_status::invalid_message};
     }
     const auto limit = impl_->max_stream_output_bytes_;
     const auto budget = limit - stream->body_.pending_bytes();
@@ -587,7 +572,7 @@ std::size_t http3_connection::available_output_bytes(http_stream_id stream_id) c
         return 0;
     }
     const auto* stream = impl_->find_stream(*native_id);
-    if (impl_->connection_error_ || stream == nullptr || !stream->body_open() || stream->local_content_.forbidden() != nullptr || !stream->request_continue_gate_.open()) {
+    if (impl_->connection_error_ || stream == nullptr || !stream->body_open() || !stream->data_allowed(impl_->role_) || !stream->request_continue_gate_.open()) {
         return 0;
     }
     return impl_->max_stream_output_bytes_ - stream->body_.pending_bytes();
