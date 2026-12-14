@@ -4076,7 +4076,7 @@ parse_multipart_boundary(std::string_view content_type_value) noexcept;
 
 `multipart_boundary` 以内联存储（最多 70 字节）保存校验过的 RFC 2046 边界值，不分配，所有解析器消费同一值，不会引用悬垂的 `Content-Type` 子串。合法值：1–70 字节，由 `0-9A-Za-z'()+_,-./:=?` 与空格组成，且不以空格结尾。显式构造遇非法值抛 `std::invalid_argument`；`try_parse` 返回 `std::nullopt` 而不抛。`value() const&` 借用本对象，右值重载删除。
 
-`parse_multipart_boundary(content_type)` 从 `multipart/form-data` 的 `boundary` 参数提取边界：MIME quoted-pair 被解码进拥有的 `multipart_boundary`；空参数槽被忽略；仍要求非空且唯一的 `boundary`。
+`parse_multipart_boundary(content_type)` 按 [HTTP `Content-Type` 参数语法](#api-http-content-negotiation-h)提取 `multipart/form-data` 的边界：忽略空参数槽，要求 `boundary` 唯一且非空，解码 quoted-pair 后由 `multipart_boundary` 持有。外层参数的 token 不允许 `{`、`}`（可放入引号内）；part 内的字段遵循 MIME 语法。
 
 | `multipart_boundary_error` | 含义 |
 | --- | --- |
@@ -4096,9 +4096,9 @@ struct multipart_parse_options final {
 
 class multipart_part final {
 public:
-    multipart_part(const multipart_part&) = default;
+    multipart_part(const multipart_part& other);
     multipart_part(multipart_part&&) noexcept = default;
-    multipart_part& operator=(const multipart_part&) = default;
+    multipart_part& operator=(const multipart_part& other);
     multipart_part& operator=(multipart_part&&) noexcept = default;
     [[nodiscard]] std::string_view name() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::string_view name() const&& = delete;

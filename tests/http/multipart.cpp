@@ -98,6 +98,20 @@ TEST(Ruvia, multipart_boundary_from_content_type) {
     }
 }
 
+TEST(Ruvia, multipart_http_parameters_and_mime_part_parameters_have_distinct_token_grammars) {
+    for (const std::string_view field : {"multipart/form-data; {x}=a; boundary=b", "multipart/form-data; boundary=b; x={v}", R"(multipart/form-data; boundary="b"extra)"}) {
+        const auto result = ruvia::parse_multipart_boundary(field);
+        ASSERT_FALSE(result.has_value()) << field;
+        EXPECT_EQ(result.error(), ruvia::multipart_boundary_error::invalid_boundary);
+    }
+    const auto boundary = ruvia::parse_multipart_boundary(R"(multipart/form-data; x="{v};\""; boundary=b)");
+    ASSERT_TRUE(boundary.has_value());
+    const auto parts = ruvia::parse_multipart_body("--b\r\nContent-Disposition: form-data; name={v}\r\n\r\nx\r\n--b--\r\n", {.boundary_ = *boundary});
+    ASSERT_TRUE(parts.has_value());
+    ASSERT_EQ(parts->size(), 1U);
+    EXPECT_EQ(parts->front().name(), "{v}");
+}
+
 TEST(Ruvia, multipart_boundary_allows_empty_http_parameter_slots_without_relaxing_validation) {
     for (const std::string_view valid : {"multipart/form-data;;boundary=abc;", "multipart/form-data; ; boundary=abc; \t;", R"(multipart/form-data;;charset="utf-8";;boundary="a b";;)"}) {
         const auto result = ruvia::parse_multipart_boundary(valid);

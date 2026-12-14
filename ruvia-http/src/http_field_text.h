@@ -392,6 +392,48 @@ struct http_field_parameter_split final {
 template <http_temporary_owning_char_string value_type>
 http_field_parameter_split split_http_field_parameters(value_type&&) = delete;
 
+// RFC 9110 §5.6.6. A quoted value includes both quotes, so an empty view
+// unambiguously reports a missing or malformed value.
+[[nodiscard]] inline std::string_view consume_http_parameter_value(std::string_view& input) noexcept {
+    const auto size = input.starts_with('"') ? http_quoted_string_size(input) : http_token_prefix_size(input);
+    const auto value = input.substr(0, size);
+    input.remove_prefix(size);
+    return value;
+}
+
+// The field-specific reader consumes one value after '='. This lets a
+// boundary decode quoted-pairs in the same pass and Accept interpret q.
+template <typename reader_type>
+[[nodiscard]] inline bool consume_http_parameters(std::string_view suffix, reader_type&& read_value) noexcept {
+    const auto skip_ows = [&suffix]() noexcept {
+        while (!suffix.empty() && is_http_ows_char(suffix.front())) {
+            suffix.remove_prefix(1);
+        }
+    };
+    skip_ows();
+    while (!suffix.empty()) {
+        if (suffix.front() != ';') {
+            return false;
+        }
+        suffix.remove_prefix(1);
+        skip_ows();
+        if (suffix.empty() || suffix.front() == ';') {
+            continue;
+        }
+        const auto size = http_token_prefix_size(suffix);
+        if (size == 0 || size == suffix.size() || suffix[size] != '=') {
+            return false;
+        }
+        const auto name = suffix.substr(0, size);
+        suffix.remove_prefix(size + 1);
+        if (suffix.empty() || suffix.front() == ';' || is_http_ows_char(suffix.front()) || !read_value(name, suffix)) {
+            return false;
+        }
+        skip_ows();
+    }
+    return true;
+}
+
 // The three status-code digits shared by the HTTP/1 status-line and the
 // HTTP/2 and HTTP/3 `:status` pseudo-field.
 inline constexpr std::size_t http_status_code_token_size = 3;

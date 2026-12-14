@@ -260,7 +260,7 @@ public:
         state_(std::in_place_type<expired_state_type>),
         operation_scope_(*body_reader_value.worker_) {
         if (body_reader_value.operation_scope_.active()) {
-            state_.emplace<receiving_state_type>(options);
+            state_.emplace<multipart_parser>(options);
             body_reader_ = &body_reader_value;
             registration_.bind(body_reader_value.operation_scope_, *this);
         }
@@ -280,17 +280,11 @@ public:
     task<std::optional<multipart_stream_part>> read(operation_options = {}) && = delete;
 
 private:
-    struct receiving_state_type final {
-        explicit receiving_state_type(multipart_parse_options options) :
-            parser_(options) {}
-
-        multipart_parser parser_;
-    };
     struct finished_state_type final {};
     struct failed_state_type final {};
     struct expired_state_type final {};
 
-    using state_type = std::variant<receiving_state_type, finished_state_type, failed_state_type, expired_state_type>;
+    using state_type = std::variant<multipart_parser, finished_state_type, failed_state_type, expired_state_type>;
 
     class read_guard_type final {
     public:
@@ -300,7 +294,7 @@ private:
         read_guard_type& operator=(const read_guard_type&) = delete;
 
         ~read_guard_type() {
-            if (!committed_ && std::holds_alternative<receiving_state_type>(reader_.state_)) {
+            if (!committed_ && std::holds_alternative<multipart_parser>(reader_.state_)) {
                 reader_.state_.emplace<failed_state_type>();
             }
         }

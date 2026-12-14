@@ -1152,6 +1152,37 @@ TEST(Ruvia, sse_parser_discards_unpublished_event_on_allocation_failure) {
     EXPECT_TRUE(event->last_event_id().empty());
 }
 
+TEST(Ruvia, multipart_part_assignment_preserves_both_parts_when_copying_owned_metadata_fails) {
+    constexpr std::string_view body =
+        "--b\r\nContent-Disposition: form-data; name=old\r\n\r\nfirst\r\n"
+        "--b\r\nContent-Disposition: form-data; name=new; filename=\"large-escaped-\\\"filename-with-over-forty-characters.txt\"\r\n"
+        "Content-Type: text/plain\r\n\r\nsecond\r\n--b--\r\n";
+    auto parts = ruvia::parse_multipart_body(body, {.boundary_ = ruvia::multipart_boundary("b")});
+    ASSERT_TRUE(parts.has_value());
+    ASSERT_EQ(parts->size(), 2U);
+    auto& target = parts->front();
+    const auto& source = parts->back();
+    EXPECT_THROW({
+        const allocation_scope scope(0);
+        target = source;
+    },
+        std::bad_alloc);
+    EXPECT_EQ(target.name(), "old");
+    EXPECT_FALSE(target.has_filename());
+    EXPECT_TRUE(target.content_type().empty());
+    EXPECT_EQ(target.body(), "first");
+    EXPECT_EQ(source.name(), "new");
+    EXPECT_EQ(source.filename(), "large-escaped-\"filename-with-over-forty-characters.txt");
+    EXPECT_EQ(source.content_type(), "text/plain");
+    EXPECT_EQ(source.body(), "second");
+
+    target = source;
+    EXPECT_EQ(target.name().data(), source.name().data());
+    EXPECT_EQ(target.filename(), source.filename());
+    EXPECT_NE(target.filename().data(), source.filename().data());
+    EXPECT_EQ(target.body(), "second");
+}
+
 TEST(Ruvia, multipart_parser_releases_oversized_buffers_at_terminal_poll_and_reset) {
     const auto boundary = ruvia::parse_multipart_boundary("multipart/form-data; boundary=b");
     ASSERT_TRUE(boundary.has_value());
@@ -1194,7 +1225,7 @@ TEST(Ruvia, multipart_parser_releases_oversized_buffers_at_terminal_poll_and_res
     EXPECT_EQ(live_allocations.load(), empty);
 }
 
-TEST(Ruvia, multipart_parser_releases_large_unfolding_scratch_before_streaming_body) {
+TEST(Ruvia, multipart_parser_skips_large_ignored_fields_without_unfolding_storage) {
     if (has_msvc_debug_container_proxies()) {
         GTEST_SKIP() << "MSVC debug iterator proxies (_ITERATOR_DEBUG_LEVEL > 0) allocate inside noexcept container constructors";
     }
@@ -1205,11 +1236,11 @@ TEST(Ruvia, multipart_parser_releases_large_unfolding_scratch_before_streaming_b
         const auto headers = "--b\r\nContent-Disposition: form-data; name=field\r\nContent-Type: text/plain\r\nX-Ignored:" + std::string(separator) + ignored_value + "\r\n\r\n";
         ruvia::multipart_parser parser({.boundary_ = *boundary});
         parser.feed(headers);
-        const auto before = live_allocations.load();
-        const auto waiting = parser.poll();
-        const auto after = live_allocations.load();
+        const auto waiting = [&parser] {
+            const allocation_scope scope(0);
+            return parser.poll();
+        }();
         ASSERT_TRUE(waiting.holds<ruvia::decode_need_input>());
-        EXPECT_EQ(after, before) << separator.size();
 
         parser.feed("payload\r\n--b--\r\n");
         const auto result = parser.poll();
@@ -1220,6 +1251,40 @@ TEST(Ruvia, multipart_parser_releases_large_unfolding_scratch_before_streaming_b
         EXPECT_EQ(part->body(), "payload");
         EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
     }
+}
+
+TEST(Ruvia, multipart_parser_retries_folded_metadata_and_releases_it_before_a_small_part) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies (_ITERATOR_DEBUG_LEVEL > 0) allocate inside noexcept container constructors";
+    }
+    const std::string name(8192, 'a');
+    const std::string type = "text/plain; x=" + std::string(8192, 'b');
+    const auto headers = "Content-Type:\r\n " + type + "\r\nContent-Disposition: form-data;\r\n name=" + name + "\r\n\r\n";
+    constexpr std::string_view last_headers = "Content-Disposition: form-data; name=y\r\nContent-Type: text/plain\r\n\r\n";
+    ruvia::multipart_parser parser({.boundary_ = ruvia::multipart_boundary("b"), .max_parts_ = 2, .max_metadata_bytes_ = headers.size() + last_headers.size()});
+    parser.feed("--b\r\n" + headers + "one\r\n--b\r\n" + std::string(last_headers) + "two\r\n--b--\r\n");
+    const auto baseline = live_allocations.load();
+    EXPECT_THROW({
+        const allocation_scope scope(1);
+        (void)parser.poll();
+    },
+        std::bad_alloc);
+
+    const auto first = parser.poll();
+    const auto* part = first.get_if<ruvia::multipart_stream_part>();
+    ASSERT_NE(part, nullptr);
+    EXPECT_EQ(part->name(), name);
+    EXPECT_EQ(part->content_type(), type);
+    EXPECT_EQ(part->body(), "one");
+    const auto second = parser.poll();
+    const auto retained = live_allocations.load();
+    part = second.get_if<ruvia::multipart_stream_part>();
+    ASSERT_NE(part, nullptr);
+    EXPECT_EQ(part->name(), "y");
+    EXPECT_EQ(part->content_type(), "text/plain");
+    EXPECT_EQ(part->body(), "two");
+    EXPECT_EQ(retained, baseline);
+    EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
 }
 
 TEST(Ruvia, cookie_jar_releases_storage_when_a_large_value_is_replaced) {

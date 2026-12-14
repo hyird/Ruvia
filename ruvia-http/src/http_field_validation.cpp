@@ -54,26 +54,23 @@ template <typename forbidden_name_type>
     return kind == http_field_kind::host ? http_field_kind_known_bit(kind) : singleton_request_header_bit(kind);
 }
 
-// RFC 9110 section 5.6.6 parameter: no whitespace around '='.
-[[nodiscard]] bool is_exact_http_parameter(std::string_view part) noexcept {
-    const auto equals = part.find('=');
-    return equals != std::string_view::npos && is_valid_http_header_name(part.substr(0, equals)) && is_http_token_or_quoted_string(part.substr(equals + 1));
-}
-
 [[nodiscard]] bool http_expectation_item(std::string_view item) noexcept {
     item = http_trim_ows(item);
-    if (item.empty()) {
+    const auto name_size = http_token_prefix_size(item);
+    if (name_size == 0) {
         return false;
     }
-
-    const auto parameters_start = http_find_unquoted_delimiter(item, 0, ';');
-    const auto leading = http_trim_ows(item.substr(0, parameters_start));
-    if (leading.find('=') == std::string_view::npos) {
-        return parameters_start == item.size() && is_valid_http_header_name(leading);
+    item.remove_prefix(name_size);
+    if (item.empty()) {
+        return true;
     }
-    // RFC 9110 section 5.6.6: parameters = *( OWS ";" OWS [ parameter ] ).
-    return is_exact_http_parameter(leading) && http_all_parameters(item.substr(parameters_start), [](std::string_view parameter) noexcept {
-        return parameter.empty() || is_exact_http_parameter(parameter);
+    // Only an expectation with a value can have parameters (RFC 9110 §10.1.1).
+    if (item.front() != '=') {
+        return false;
+    }
+    item.remove_prefix(1);
+    return !consume_http_parameter_value(item).empty() && consume_http_parameters(item, [](std::string_view, std::string_view& remaining) noexcept {
+        return !consume_http_parameter_value(remaining).empty();
     });
 }
 

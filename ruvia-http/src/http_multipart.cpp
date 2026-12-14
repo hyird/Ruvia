@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -27,30 +28,8 @@ namespace ruvia::detail {
 namespace {
 
 [[nodiscard]] inline bool http_mime_token_char(char value) noexcept {
-    const auto byte = static_cast<unsigned char>(value);
-    if (byte <= 0x20 || byte >= 0x7F) {
-        return false;
-    }
-    switch (value) {
-        case '(':
-        case ')':
-        case '<':
-        case '>':
-        case '@':
-        case ',':
-        case ';':
-        case ':':
-        case '\\':
-        case '"':
-        case '/':
-        case '[':
-        case ']':
-        case '?':
-        case '=':
-            return false;
-        default:
-            return true;
-    }
+    // RFC 2045 §5.1 permits two token bytes that HTTP tchar excludes.
+    return is_http_token_char(static_cast<unsigned char>(value)) || value == '{' || value == '}';
 }
 
 [[nodiscard]] inline bool http_valid_mime_field_name(std::string_view value) noexcept {
@@ -63,38 +42,12 @@ namespace {
     });
 }
 
-[[nodiscard]] inline bool http_valid_mime_parameter_value(std::string_view value) noexcept {
-    if (value.empty()) {
-        return false;
-    }
-    if (value.front() != '"') {
-        return std::ranges::all_of(value, http_mime_token_char);
-    }
-    return is_http_quoted_string(value);
-}
-
-[[nodiscard]] inline bool http_parse_mime_parameter(std::string_view parameter, std::string_view& name, std::string_view& value) noexcept {
-    const auto equals = parameter.find('=');
-    if (parameter.empty() || equals == std::string_view::npos) {
-        return false;
-    }
-
-    const auto raw_name = parameter.substr(0, equals);
-    const auto raw_value = parameter.substr(equals + 1);
-    name = http_trim_ows(raw_name);
-    value = http_trim_ows(raw_value);
-    // Top-level HTTP parameters forbid OWS around '=' (RFC 9110 §5.6.6).
-    return name.size() == raw_name.size() && value.size() == raw_value.size() && !name.empty() && std::ranges::all_of(name, http_mime_token_char) && http_valid_mime_parameter_value(value);
-}
-
-template <http_temporary_owning_char_string parameter_type>
-bool http_parse_mime_parameter(parameter_type&&, std::string_view&, std::string_view&) = delete;
-
 class http_mime_parameter_names final {
 public:
     [[nodiscard]] bool record(std::string_view name) noexcept {
         for (std::size_t index = 0; index < size_; ++index) {
-            if (http_ascii_equals_ignore_case(names_[index], name)) {
+            const auto& previous = names_[index];
+            if (http_ascii_equals_ignore_case({previous.data_, previous.size_}, name)) {
                 return false;
             }
         }
@@ -103,12 +56,17 @@ public:
         if (size_ == names_.size()) {
             return false;
         }
-        names_[size_++] = name;
+        names_[size_++] = {name.data(), name.size()};
         return true;
     }
 
 private:
-    std::array<std::string_view, 64> names_;
+    // Only the occupied prefix is initialized, even for a one-parameter part.
+    struct name_ref final {
+        const char* data_;
+        std::size_t size_;
+    };
+    std::array<name_ref, 64> names_;
     std::size_t size_ = 0;
 };
 
@@ -415,51 +373,65 @@ struct http_multipart_scan_state final {
     return http_multipart_delimiter_result::make_no_match();
 }
 
-struct http_multipart_part_headers final {
-    mime_parameter_value name_;
-    std::optional<mime_parameter_value> filename_;
-    std::string_view content_type_;
-};
+struct mime_field final {
+    std::string_view name_;
+    std::string_view value_;
+    std::size_t first_line_size_;
 
-using http_multipart_part_header_parse_result = tl::expected<http_multipart_part_headers, multipart_parse_error>;
-
-[[nodiscard]] inline http_multipart_part_header_parse_result http_parse_multipart_part_headers(std::string_view headers) noexcept {
-    std::optional<std::string_view> disposition;
-    std::optional<std::string_view> content_type;
-    auto remaining_headers = headers;
-    while (!remaining_headers.empty()) {
-        const auto line_end = remaining_headers.find("\r\n");
-        const auto line = line_end == std::string_view::npos ? remaining_headers : remaining_headers.substr(0, line_end);
-        const auto colon = line.find(':');
-        if (colon == std::string_view::npos || !http_valid_mime_field_name(line.substr(0, colon)) || !is_valid_http_field_value_bytes(line.substr(colon + 1))) {
-            return tl::unexpected(multipart_parse_error::invalid_part_headers);
-        }
-        const auto key = line.substr(0, colon);
-        const auto value = http_trim_ows(line.substr(colon + 1));
-        if (http_ascii_equals_ignore_case(key, "Content-Disposition")) {
-            if (disposition) {
-                return tl::unexpected(multipart_parse_error::invalid_content_disposition);
-            }
-            disposition = value;
-        } else if (http_ascii_equals_ignore_case(key, "Content-Type")) {
-            if (content_type || !http_valid_mime_media_type(value)) {
-                return tl::unexpected(multipart_parse_error::invalid_part_headers);
-            }
-            content_type = value;
-        }
-        if (line_end == std::string_view::npos) {
-            break;
-        }
-        remaining_headers.remove_prefix(line_end + 2);
+    [[nodiscard]] bool folded() const noexcept {
+        return first_line_size_ != value_.size();
     }
 
-    if (!disposition || !http_consume_mime_spacing(*disposition) || !http_ascii_equals_ignore_case(http_consume_mime_token(*disposition), "form-data")) {
+    [[nodiscard]] std::string_view text(std::string& scratch) const {
+        if (!folded()) {
+            return http_trim_ows(value_);
+        }
+        copy_unfolded_field_lines(value_, first_line_size_, field_line_folding_policy::mime, scratch);
+        return http_trim_ows(scratch);
+    }
+};
+
+// Validate physical lines as they are consumed. Unknown fields participate in
+// the wire limits and folding rules but never need a contiguous unfolded copy.
+[[nodiscard]] std::optional<mime_field> read_mime_field(std::string_view& headers) noexcept {
+    const auto colon = headers.find(':');
+    if (colon == std::string_view::npos || !http_valid_mime_field_name(headers.substr(0, colon))) {
+        return std::nullopt;
+    }
+    const auto name = headers.substr(0, colon);
+    headers.remove_prefix(colon + 1);
+    const auto value = headers;
+    const auto first_line_size = http_field_value_prefix_size(headers);
+    headers.remove_prefix(first_line_size);
+    auto size = first_line_size;
+    while (!headers.empty()) {
+        if (!headers.starts_with("\r\n")) {
+            return std::nullopt;
+        }
+        headers.remove_prefix(2);
+        if (headers.empty() || !is_http_ows_char(headers.front())) {
+            break;
+        }
+        const auto continuation_size = http_field_value_prefix_size(headers);
+        headers.remove_prefix(continuation_size);
+        size += 2 + continuation_size;
+    }
+    return mime_field{name, value.substr(0, size), first_line_size};
+}
+
+struct multipart_disposition final {
+    mime_parameter_value name_;
+    std::optional<mime_parameter_value> filename_;
+};
+
+[[nodiscard]] tl::expected<multipart_disposition, multipart_parse_error> parse_multipart_disposition(std::string_view disposition) noexcept {
+    if (!http_consume_mime_spacing(disposition) || !http_ascii_equals_ignore_case(http_consume_mime_token(disposition), "form-data")) {
         return tl::unexpected(multipart_parse_error::invalid_content_disposition);
     }
 
     std::optional<mime_parameter_value> name;
     std::optional<mime_parameter_value> filename;
-    const bool valid = http_visit_mime_parameters(*disposition, [&](std::string_view key, const mime_parameter_value& value) noexcept {
+    const bool valid = http_visit_mime_parameters(disposition, [&](std::string_view key, const mime_parameter_value& value) noexcept {
         // RFC 7578 section 4.2 forbids senders to use filename*; recipients get no
         // reject rule, so it falls through with the other unknown parameters.
         if (http_ascii_equals_ignore_case(key, "name")) {
@@ -475,11 +447,7 @@ using http_multipart_part_header_parse_result = tl::expected<http_multipart_part
         return tl::unexpected(multipart_parse_error::missing_field_name);
     }
 
-    return http_multipart_part_headers{
-        .name_ = *name,
-        .filename_ = filename,
-        .content_type_ = content_type.value_or(std::string_view{}),
-    };
+    return multipart_disposition{*name, filename};
 }
 
 }  // namespace
@@ -521,17 +489,13 @@ namespace ruvia {
 
 namespace {
 
-// Decodes a validated boundary parameter (token or quoted-string) into
-// `decoded`; the boundary rule itself is checked by multipart_boundary.
-[[nodiscard]] std::optional<std::string_view> decode_multipart_boundary_parameter(std::string_view parameter, std::array<char, 70>& decoded) noexcept {
-    std::size_t size = 0;
-    if (parameter.empty() || parameter.front() != '"') {
-        if (parameter.size() > decoded.size()) {
-            return std::nullopt;
-        }
-        return parameter;
+[[nodiscard]] std::optional<multipart_boundary> consume_multipart_boundary(std::string_view& input) noexcept {
+    if (!input.starts_with('"')) {
+        return multipart_boundary::try_parse(detail::consume_http_parameter_value(input));
     }
-    http_quoted_string_cursor cursor(parameter);
+    std::array<char, 70> decoded;
+    std::size_t size = 0;
+    http_quoted_string_cursor cursor(input);
     unsigned char byte = 0;
     while (cursor.next(byte)) {
         if (size >= decoded.size()) {
@@ -539,7 +503,11 @@ namespace {
         }
         decoded[size++] = static_cast<char>(byte);
     }
-    return std::string_view(decoded.data(), size);
+    if (!cursor.closed()) {
+        return std::nullopt;
+    }
+    input.remove_prefix(cursor.consumed());
+    return multipart_boundary::try_parse({decoded.data(), size});
 }
 
 }  // namespace
@@ -560,25 +528,16 @@ tl::expected<multipart_boundary, multipart_boundary_error> parse_multipart_bound
         return tl::unexpected(multipart_boundary_error::not_form_data);
     }
     std::optional<multipart_boundary> boundary;
-    std::array<char, 70> decoded{};
     detail::http_mime_parameter_names parameter_names;
-    const bool valid = http_all_parameters(suffix, [&](std::string_view parameter) noexcept {
-        if (parameter.empty()) {
-            return true;
-        }
-        std::string_view key;
-        std::string_view value;
-        if (!detail::http_parse_mime_parameter(parameter, key, value) || !parameter_names.record(key)) {
+    const bool valid = detail::consume_http_parameters(suffix, [&](std::string_view key, std::string_view& remaining) noexcept {
+        if (!parameter_names.record(key)) {
             return false;
         }
-        if (http_ascii_equals_ignore_case(key, "boundary")) {
-            const auto decoded_value = decode_multipart_boundary_parameter(value, decoded);
-            boundary = decoded_value.has_value() ? multipart_boundary::try_parse(*decoded_value) : std::nullopt;
-            if (!boundary) {
-                return false;
-            }
+        if (!http_ascii_equals_ignore_case(key, "boundary")) {
+            return !detail::consume_http_parameter_value(remaining).empty();
         }
-        return true;
+        boundary = consume_multipart_boundary(remaining);
+        return boundary.has_value();
     });
     if (!valid || !boundary) {
         return tl::unexpected(multipart_boundary_error::invalid_boundary);
@@ -592,22 +551,30 @@ constexpr std::size_t max_multipart_preamble_bytes = std::size_t{64} * 1024;
 constexpr std::size_t max_multipart_header_bytes = std::size_t{64} * 1024;
 constexpr std::size_t max_multipart_delimiter_line_bytes = std::size_t{64} * 1024;
 
-[[nodiscard]] std::string_view multipart_text_view(const std::variant<std::string_view, std::string>& storage) noexcept {
-    if (const auto* borrowed = std::get_if<std::string_view>(&storage)) {
-        return *borrowed;
+using multipart_text = detail::multipart_part_access::text_storage_type;
+
+// Construct the active alternative directly. On a throwing string copy,
+// libstdc++ 16 can otherwise visit variant_npos during constructor unwinding.
+[[nodiscard]] multipart_text copy_multipart_text(const multipart_text& storage) {
+    if (const auto* owned = std::get_if<std::string>(&storage)) {
+        return *owned;
     }
-    return std::get<std::string>(storage);
+    return std::get<std::string_view>(storage);
 }
 
-std::string& emplace_owned_multipart_text(std::variant<std::string_view, std::string>& storage) {
+std::string& emplace_owned_multipart_text(multipart_text& storage, std::size_t size) {
     if (auto* owned = std::get_if<std::string>(&storage)) {
-        owned->clear();
+        if (size <= http_retained_string_bytes) {
+            http_clear_string_retaining_small(*owned);
+        } else {
+            owned->clear();
+        }
         return *owned;
     }
     return storage.emplace<std::string>();
 }
 
-void store_multipart_parameter(std::variant<std::string_view, std::string>& storage, const detail::mime_parameter_value& value, bool may_borrow) {
+void store_multipart_parameter(multipart_text& storage, const detail::mime_parameter_value& value, bool may_borrow) {
     const auto text = value.text_;
     if (text.empty()) {
         storage = std::string_view{};
@@ -618,7 +585,7 @@ void store_multipart_parameter(std::variant<std::string_view, std::string>& stor
         storage = text;
         return;
     }
-    auto& owned = emplace_owned_multipart_text(storage);
+    auto& owned = emplace_owned_multipart_text(storage, value.decoded_size_);
     if (!escaped) {
         owned.assign(text);
         return;
@@ -663,33 +630,42 @@ http_protocol_error make_http_protocol_error(multipart_parse_error error) noexce
     return http_protocol_error(http_status::bad_request, static_text{"multipart_invalid_body"}, "invalid multipart body");
 }
 
-multipart_parser::multipart_parser(multipart_parse_options options) :
-    boundary_(std::move(options.boundary_)),
-    input_(std::in_place_type<http_io_buffer>),
-    max_parts_(options.max_parts_),
-    max_metadata_bytes_(options.max_metadata_bytes_),
-    remaining_parts_(options.max_parts_),
-    remaining_metadata_bytes_(options.max_metadata_bytes_) {
-    if (max_parts_ == 0 || max_metadata_bytes_ == 0) {
-        throw std::invalid_argument("multipart parser budgets must be positive");
+multipart_part::multipart_part(const multipart_part& other) :
+    name_(copy_multipart_text(other.name_)),
+    filename_(copy_multipart_text(other.filename_)),
+    content_type_(copy_multipart_text(other.content_type_)),
+    body_(other.body_),
+    filename_present_(other.filename_present_) {}
+
+multipart_part& multipart_part::operator=(const multipart_part& other) {
+    if (this != &other) {
+        *this = multipart_part(other);
     }
+    return *this;
 }
 
-multipart_parser::multipart_parser(std::string_view complete_body, multipart_parse_options options, complete_input_tag_type) :
-    boundary_(std::move(options.boundary_)),
-    input_(complete_body),
+multipart_parser::multipart_parser(multipart_parse_options options) :
+    multipart_parser(options, std::nullopt) {}
+
+multipart_parser::multipart_parser(const multipart_parse_options& options, std::optional<std::string_view> complete_body) :
+    boundary_(options.boundary_),
     max_parts_(options.max_parts_),
     max_metadata_bytes_(options.max_metadata_bytes_),
     remaining_parts_(options.max_parts_),
     remaining_metadata_bytes_(options.max_metadata_bytes_),
-    input_eof_(true) {
+    input_eof_(complete_body.has_value()) {
     if (max_parts_ == 0 || max_metadata_bytes_ == 0) {
         throw std::invalid_argument("multipart parser budgets must be positive");
+    }
+    if (complete_body) {
+        input_ = *complete_body;
+    } else {
+        input_.emplace<http_io_buffer>();
     }
 }
 
 multipart_body_parse_result parse_multipart_body(std::string_view body, multipart_parse_options options) {
-    multipart_parser parser(body, std::move(options), multipart_parser::complete_input_tag_type{});
+    multipart_parser parser(options, body);
     std::vector<multipart_part> parts;
     for (;;) {
         auto result_value = parser.poll();
@@ -776,7 +752,6 @@ void multipart_parser::reset() noexcept {
     reset_scan_cursors();
     input_eof_ = false;
     next_chunk_is_first_ = false;
-    first_boundary_ = true;
     has_current_filename_ = false;
 }
 
@@ -787,8 +762,8 @@ multipart_poll_result multipart_parser::fail(multipart_parse_error error) noexce
 }
 
 multipart_poll_result multipart_parser::poll() & {
-    if ((state_.index() != 0)) {
-        return multipart_poll_result(0, multipart_parse_failure(std::get<1>(state_)));
+    if (const auto* error = std::get_if<multipart_parse_error>(&state_)) {
+        return multipart_poll_result(0, multipart_parse_failure(*error));
     }
     for (;;) {
         compact_pending();
@@ -823,49 +798,32 @@ multipart_poll_result multipart_parser::poll() & {
 
 multipart_parser::step_result_type multipart_parser::consume_boundary() {
     using delimiter_kind = detail::http_multipart_delimiter_kind;
-    auto buffer = buffer_view();
-    detail::http_multipart_delimiter_result delimiter;
-
-    // RFC 2046 section 5.1.1: the first boundary may be preceded by a preamble that
-    // is ignored. Skip it once, reusing the buffered parser's boundary finder so
-    // the streaming and buffered paths accept exactly the same bodies.
-    if (first_boundary_) {
-        const detail::http_multipart_scan_state scan{
-            .search_ = detail::http_multipart_delimiter_search::preamble,
-            .input_finished_ = input_eof_,
-            .search_offset_ = delimiter_scan_offset_,
-            .padding_offset_ = delimiter_padding_offset_,
-        };
-        delimiter = detail::http_find_multipart_delimiter(buffer, boundary_, scan);
-        if (delimiter.kind_ == delimiter_kind::no_match) {
-            if (buffer.size() > max_multipart_preamble_bytes) {
-                // In [preamble CRLF], the separating CRLF is not preamble.
-                // A trailing CR or CRLF can still start the opening delimiter.
-                const auto excess = buffer.size() - max_multipart_preamble_bytes;
-                const auto separator_bytes = input_eof_ ? 0u : buffer.ends_with("\r\n") ? 2u
-                    : buffer.ends_with('\r')                                            ? 1u
-                                                                                        : 0u;
-                if (excess > separator_bytes) {
-                    return multipart_parse_error::preamble_too_large;
-                }
+    const auto buffer = buffer_view();
+    // Only the opening delimiter has a preamble. read_body_chunk consumes
+    // every subsequent delimiter together with the preceding part.
+    const detail::http_multipart_scan_state scan{
+        .search_ = detail::http_multipart_delimiter_search::preamble,
+        .input_finished_ = input_eof_,
+        .search_offset_ = delimiter_scan_offset_,
+        .padding_offset_ = delimiter_padding_offset_,
+    };
+    const auto delimiter = detail::http_find_multipart_delimiter(buffer, boundary_, scan);
+    if (delimiter.kind_ == delimiter_kind::no_match) {
+        if (buffer.size() > max_multipart_preamble_bytes) {
+            // In [preamble CRLF], the separating CRLF is not preamble.
+            const auto excess = buffer.size() - max_multipart_preamble_bytes;
+            const auto separator_bytes = input_eof_ ? 0u : buffer.ends_with("\r\n") ? 2u
+                : buffer.ends_with('\r')                                            ? 1u
+                                                                                    : 0u;
+            if (excess > separator_bytes) {
+                return multipart_parse_error::preamble_too_large;
             }
-            return step_progress_type::need_input;
         }
-        const auto preamble_bytes = delimiter.offset_ == 0 ? 0 : delimiter.offset_ - 2;
-        if (preamble_bytes > max_multipart_preamble_bytes) {
-            return multipart_parse_error::preamble_too_large;
-        }
-    } else {
-        if (buffer.starts_with("\r\n")) {
-            consume(2);
-            reset_scan_cursors();
-            buffer = buffer_view();
-        }
-        delimiter = detail::http_match_multipart_delimiter_line(buffer, boundary_, input_eof_, delimiter_padding_offset_);
+        return step_progress_type::need_input;
     }
-
-    if (delimiter.kind_ == delimiter_kind::no_match || delimiter.kind_ == delimiter_kind::invalid) {
-        return multipart_parse_error::invalid_delimiter;
+    const auto preamble_bytes = delimiter.offset_ == 0 ? 0 : delimiter.offset_ - 2;
+    if (preamble_bytes > max_multipart_preamble_bytes) {
+        return multipart_parse_error::preamble_too_large;
     }
     const bool partial = delimiter.kind_ == delimiter_kind::need_input;
     const auto line_bytes = partial ? buffer.size() - delimiter.offset_ : delimiter.line_bytes_;
@@ -877,7 +835,6 @@ multipart_parser::step_result_type multipart_parser::consume_boundary() {
     }
     consume(delimiter.offset_ + line_bytes);
     reset_scan_cursors();
-    first_boundary_ = false;
     state_ = delimiter.kind_ == delimiter_kind::part ? progress_state_type::headers : progress_state_type::done;
     return step_progress_type::continue_;
 }
@@ -907,33 +864,54 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
         return multipart_parse_error::metadata_too_large;
     }
     auto headers = buffer.substr(0, headers_end);
-    const auto first_fold = detail::find_field_line_fold(headers);
-    const bool unfolded = first_fold != std::string_view::npos;
-    if (unfolded) {
-        detail::copy_unfolded_field_lines(headers, first_fold, detail::field_line_folding_policy::mime, current_headers_);
-        headers = current_headers_;
+    std::optional<detail::mime_field> disposition;
+    std::optional<std::string_view> content_type;
+    bool unfolded = false;
+    while (!headers.empty()) {
+        const auto field = detail::read_mime_field(headers);
+        if (!field) {
+            return multipart_parse_error::invalid_part_headers;
+        }
+        unfolded |= field->folded();
+        if (http_ascii_equals_ignore_case(field->name_, "Content-Disposition")) {
+            if (disposition) {
+                return multipart_parse_error::invalid_content_disposition;
+            }
+            disposition = *field;
+        } else if (http_ascii_equals_ignore_case(field->name_, "Content-Type")) {
+            if (content_type) {
+                return multipart_parse_error::invalid_part_headers;
+            }
+            content_type = field->text(current_headers_);
+            if (!detail::http_valid_mime_media_type(*content_type)) {
+                return multipart_parse_error::invalid_part_headers;
+            }
+        }
     }
-    const auto parsed_headers = detail::http_parse_multipart_part_headers(headers);
-    if (!parsed_headers) {
-        return parsed_headers.error();
+    if (!disposition) {
+        return multipart_parse_error::invalid_content_disposition;
     }
-    const auto& part_headers = *parsed_headers;
 
+    // Retire the Content-Type view before unfolding Content-Disposition into
+    // the same scratch. A folded block never lends metadata to the result.
     const bool borrowed_headers = std::holds_alternative<std::string_view>(input_) && !unfolded;
-    store_multipart_parameter(current_name_, part_headers.name_, borrowed_headers);
-    has_current_filename_ = part_headers.filename_.has_value();
-    if (part_headers.filename_) {
-        store_multipart_parameter(current_filename_, *part_headers.filename_, borrowed_headers);
+    if (!content_type || borrowed_headers) {
+        current_content_type_ = content_type.value_or(std::string_view{});
+    } else {
+        emplace_owned_multipart_text(current_content_type_, content_type->size()).assign(*content_type);
+    }
+    const auto fields = detail::parse_multipart_disposition(disposition->text(current_headers_));
+    if (!fields) {
+        return fields.error();
+    }
+    store_multipart_parameter(current_name_, fields->name_, borrowed_headers);
+    has_current_filename_ = fields->filename_.has_value();
+    if (fields->filename_) {
+        store_multipart_parameter(current_filename_, *fields->filename_, borrowed_headers);
     } else {
         current_filename_ = std::string_view{};
     }
-    if (part_headers.content_type_.empty() || borrowed_headers) {
-        current_content_type_ = part_headers.content_type_;
-    } else {
-        emplace_owned_multipart_text(current_content_type_).assign(part_headers.content_type_);
-    }
     if (unfolded) {
-        // Every retained field now owns its bytes.
         http_clear_string_retaining_small(current_headers_);
     }
     --remaining_parts_;
@@ -947,7 +925,7 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
 
 multipart_stream_part multipart_parser::make_part(std::string_view body, bool part_end) {
     const auto phase = next_chunk_is_first_ ? (part_end ? multipart_chunk_phase::complete : multipart_chunk_phase::first) : (part_end ? multipart_chunk_phase::last : multipart_chunk_phase::middle);
-    auto part = detail::multipart_stream_part_access::make(multipart_text_view(current_name_), multipart_text_view(current_filename_), multipart_text_view(current_content_type_), body, phase, has_current_filename_);
+    auto part = detail::multipart_stream_part_access::make(multipart_part::view_text(current_name_), multipart_part::view_text(current_filename_), multipart_part::view_text(current_content_type_), body, phase, has_current_filename_);
     next_chunk_is_first_ = false;
     return part;
 }

@@ -243,7 +243,7 @@ task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation
     if (std::holds_alternative<failed_state_type>(state_)) {
         throw std::logic_error("multipart body consumption previously failed");
     }
-    if (!std::holds_alternative<receiving_state_type>(state_)) {
+    if (!std::holds_alternative<multipart_parser>(state_)) {
         throw std::logic_error("multipart body lifetime has expired");
     }
 
@@ -257,7 +257,7 @@ task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation
     read_guard_type read_guard_value(*this);
     try {
         for (;;) {
-            auto result_value = std::get<receiving_state_type>(state_).parser_.poll();
+            auto result_value = std::get<multipart_parser>(state_).poll();
             if (const auto* part = result_value.get_if<multipart_stream_part>()) {
                 read_guard_value.commit();
                 co_return *part;
@@ -272,9 +272,9 @@ task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation
             if (result_value.holds<decode_need_input>()) {
                 auto chunk = co_await get_body_reader().read(next_step());
                 if (!chunk) {
-                    std::get<receiving_state_type>(state_).parser_.finish_input();
+                    std::get<multipart_parser>(state_).finish_input();
                 } else {
-                    std::get<receiving_state_type>(state_).parser_.feed(as_chars(*chunk));
+                    std::get<multipart_parser>(state_).feed(as_chars(*chunk));
                 }
                 continue;
             }

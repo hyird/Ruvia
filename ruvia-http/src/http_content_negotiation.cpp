@@ -138,17 +138,8 @@ struct http_media_type_parameters final {
         if (suffix.empty()) {
             return true;
         }
-        return http_all_parameters(suffix, [&](std::string_view part) noexcept {
-            if (part.empty()) {
-                return true;
-            }
-            const auto equals = part.find('=');
-            if (equals == std::string_view::npos || size_ + static_cast<std::size_t>(quality_.has_value()) == max_parameters) {
-                return false;
-            }
-            const auto name = part.substr(0, equals);
-            const auto parameter_value = part.substr(equals + 1);
-            if (!is_valid_http_header_name(name) || parameter_value.empty() || parameter_value != http_trim_ows(parameter_value)) {
+        return consume_http_parameters(suffix, [&](std::string_view name, std::string_view& remaining) noexcept {
+            if (size_ + static_cast<std::size_t>(quality_.has_value()) == max_parameters) {
                 return false;
             }
             // A weight counts against the cap but never constrains the offer.
@@ -156,14 +147,19 @@ struct http_media_type_parameters final {
                 if (quality_) {
                     return false;
                 }
-                const auto parsed = parse_http_quality_value(parameter_value);
+                // A malformed weight still excludes this range in Accept.
+                // Consume it up to the next unquoted separator, not just a token prefix.
+                const auto end = http_find_unquoted_delimiter(remaining, 0, ';');
+                const auto parsed = parse_http_quality_value(http_trim_ows(remaining.substr(0, end)));
+                remaining.remove_prefix(end);
                 if (!parsed && role == parameter_role::strict_range) {
                     return false;
                 }
                 quality_ = parsed.value_or(0);
                 return true;
             }
-            if (size_ == values_.size() || !is_http_token_or_quoted_string(parameter_value)) {
+            const auto parameter_value = consume_http_parameter_value(remaining);
+            if (size_ == values_.size() || parameter_value.empty()) {
                 return false;
             }
             if (find(name) != size_) {

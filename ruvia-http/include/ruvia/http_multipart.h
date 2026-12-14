@@ -32,9 +32,9 @@ struct multipart_stream_part_access;
 // request body; unfolded header blocks and escaped names own string storage.
 class multipart_part final {
 public:
-    multipart_part(const multipart_part&) = default;
+    multipart_part(const multipart_part& other);
     multipart_part(multipart_part&&) noexcept = default;
-    multipart_part& operator=(const multipart_part&) = default;
+    multipart_part& operator=(const multipart_part& other);
     multipart_part& operator=(multipart_part&&) noexcept = default;
 
     [[nodiscard]] std::string_view name() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -79,7 +79,6 @@ private:
     friend class multipart_parser;
 
     using text_storage_type = std::variant<std::string_view, std::string>;
-    using content_type_storage_type = text_storage_type;
 
     [[nodiscard]] static std::string_view view_text(const text_storage_type& storage) noexcept {
         if (const auto* borrowed = std::get_if<std::string_view>(&storage)) {
@@ -99,7 +98,7 @@ private:
         return copied;
     }
 
-    multipart_part(text_storage_type name, text_storage_type filename, content_type_storage_type content_type_value, std::string_view body, bool filename_present) noexcept :
+    multipart_part(text_storage_type name, text_storage_type filename, text_storage_type content_type_value, std::string_view body, bool filename_present) noexcept :
         name_(std::move(name)),
         filename_(std::move(filename)),
         content_type_(std::move(content_type_value)),
@@ -107,7 +106,7 @@ private:
         filename_present_(filename_present) {}
     text_storage_type name_;
     text_storage_type filename_;
-    content_type_storage_type content_type_;
+    text_storage_type content_type_;
     std::string_view body_;
     bool filename_present_{false};
 };
@@ -308,11 +307,9 @@ public:
     void reset() noexcept;
 
 private:
-    struct complete_input_tag_type final {};
-
     friend multipart_body_parse_result parse_multipart_body(std::string_view body RUVIA_LIFETIMEBOUND, multipart_parse_options options);
 
-    multipart_parser(std::string_view complete_body, multipart_parse_options options, complete_input_tag_type);
+    multipart_parser(const multipart_parse_options& options, std::optional<std::string_view> complete_body);
 
     enum class progress_state_type : std::uint8_t { boundary,
         headers,
@@ -356,7 +353,6 @@ private:
     std::size_t delimiter_padding_offset_{0};
     bool input_eof_{false};
     bool next_chunk_is_first_{false};
-    bool first_boundary_{true};
     bool has_current_filename_{false};
 };
 
