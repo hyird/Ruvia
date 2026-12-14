@@ -16,6 +16,7 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/utf8.h"
 
 namespace ruvia {
@@ -46,7 +47,13 @@ template <std::floating_point t_type = double>
     return convert_decimal_number<t_type>(text, saw_non_zero);
 }
 
-[[nodiscard]] std::optional<json_string_token> parse_json_string_impl(std::string_view& input, std::string* decoded, bool (*consume_escaped_bytes)(void*, std::size_t), void* context, std::optional<std::string>* deferred = nullptr);
+struct json_index_node;
+
+// Called synchronously before each decoded run. The owner charges the wire
+// bytes, prepares the append destination on the first run, or rejects with null.
+using json_string_output = function_ref<std::string*(std::size_t, bool)>;
+[[nodiscard]] std::optional<json_string_token> parse_json_string_impl(std::string_view& input, std::string* scratch, json_string_output prepare = {});
+[[nodiscard]] std::string decode_json_escapes(std::string_view raw, std::size_t decoded_size);
 [[nodiscard]] bool skip_json_array_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept;
 [[nodiscard]] bool skip_json_object_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept;
 [[nodiscard]] bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept;
@@ -316,34 +323,51 @@ public:
     }
 
     [[nodiscard]] json_string_encoding encoding() const noexcept {
-        return encoding_;
+        return escape_overhead_ == 0 ? json_string_encoding::literal : json_string_encoding::escaped;
     }
 
 private:
-    friend std::optional<json_string_token> detail::parse_json_string_impl(std::string_view& input, std::string* decoded, bool (*consume_escaped_bytes)(void*, std::size_t), void* context, std::optional<std::string>* deferred);
-    json_string_token(std::string_view raw, json_string_encoding encoding) noexcept :
+    friend struct detail::json_index_node;
+    friend std::optional<json_string_token> detail::parse_json_string_impl(std::string_view& input, std::string* scratch, detail::json_string_output prepare);
+    json_string_token(std::string_view raw, std::size_t escape_overhead) noexcept :
         raw_(raw),
-        encoding_(encoding) {}
+        escape_overhead_(escape_overhead) {}
 
     std::string_view raw_;
-    json_string_encoding encoding_;
+    std::size_t escape_overhead_;
 };
 
 namespace detail {
 
 template <typename escaped_budget_type>
-[[nodiscard]] std::optional<json_string_token> parse_json_string_with_budget(std::string_view& input, std::string* decoded, escaped_budget_type&& consume_escaped_bytes, std::optional<std::string>* deferred = nullptr) {
-    auto budget = std::ref(consume_escaped_bytes);
-    return parse_json_string_impl(input, decoded, [](void* context, std::size_t bytes_value) -> bool {
-        return static_cast<bool>((*static_cast<decltype(budget)*>(context))(bytes_value));
-    }, &budget, deferred);
+[[nodiscard]] std::optional<json_string_token> parse_json_string_with_budget(std::string_view& input, std::optional<std::string>& decoded, escaped_budget_type&& consume_escaped_bytes) {
+    const auto prepare = [&](std::size_t bytes, bool first) -> std::string* {
+        if (!static_cast<bool>(consume_escaped_bytes(bytes, first))) {
+            return nullptr;
+        }
+        // Literal strings need no scratch, including on debug-iterator builds.
+        if (first) {
+            if (!decoded) {
+                return &decoded.emplace(std::string_view{});
+            }
+            decoded->clear();
+        }
+        return &*decoded;
+    };
+    return parse_json_string_impl(input, nullptr, prepare);
 }
 
 }  // namespace detail
 
 template <typename escaped_budget_type>
 [[nodiscard]] inline std::optional<json_string_token> parse_json_string(std::string_view& input, std::string* decoded, escaped_budget_type&& consume_escaped_bytes) {
-    return detail::parse_json_string_with_budget(input, decoded, std::forward<escaped_budget_type>(consume_escaped_bytes));
+    if (decoded == nullptr) {
+        return detail::parse_json_string_impl(input, nullptr);
+    }
+    const auto prepare = [&](std::size_t bytes, bool) -> std::string* {
+        return static_cast<bool>(consume_escaped_bytes(bytes)) ? decoded : nullptr;
+    };
+    return detail::parse_json_string_impl(input, decoded, prepare);
 }
 
 [[nodiscard]] std::optional<json_string_token> parse_json_string(std::string_view& input, std::string* decoded = nullptr);
@@ -565,18 +589,13 @@ template <typename visitor_type, typename key_allocation_type>
 [[nodiscard]] bool consume_json_object_fields(std::string_view& input, std::size_t depth, visitor_type&& visitor, key_allocation_type&& consume_key_allocation) {
     auto& visitor_ref = visitor;
     std::optional<std::string> decoded_key;
-    bool key_started = false;
     return detail::consume_json_members(input, depth, [&](const json_string_token& key, std::string_view& value_input) {
-        key_started = false;
         if (key.encoding() == json_string_encoding::escaped) {
             return static_cast<bool>(visitor_ref(std::string_view(*decoded_key), value_input));
         }
         return static_cast<bool>(visitor_ref(key.raw(), value_input));
     }, [&](std::string_view& key_input) {
-        return detail::parse_json_string_with_budget(key_input, nullptr, [&](std::size_t bytes_value) {
-            const bool first = !std::exchange(key_started, true);
-            return consume_key_allocation(bytes_value, first);
-        }, &decoded_key);
+        return detail::parse_json_string_with_budget(key_input, decoded_key, consume_key_allocation);
     });
 }
 

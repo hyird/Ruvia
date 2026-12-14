@@ -1,5 +1,6 @@
 #include "ruvia/json_codec.h"
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -196,9 +197,16 @@ bool read_json_hex4(std::string_view input, std::uint32_t& value) noexcept {
     if (input.size() < 4) {
         return false;
     }
+    static constexpr auto nibbles = [] {
+        std::array<std::int8_t, 256> values{};
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            values[i] = static_cast<std::int8_t>(decode_hex_nibble(static_cast<char>(i)));
+        }
+        return values;
+    }();
     value = 0;
     for (std::size_t i = 0; i < 4; ++i) {
-        const auto hex = decode_hex_nibble(input[i]);
+        const auto hex = nibbles[static_cast<unsigned char>(input[i])];
         if (hex < 0) {
             return false;
         }
@@ -211,14 +219,19 @@ namespace detail {
 namespace {
 
 struct json_escape final {
-    std::uint32_t code_point_;
-    std::size_t length_;
+    std::uint32_t code_point_{0};
+    std::uint32_t length_{0};  // Zero denotes a malformed or incomplete escape.
+
+    [[nodiscard]] std::uint32_t overhead() const noexcept {
+        const auto width = 1U + static_cast<unsigned>(code_point_ > 0x7F) + static_cast<unsigned>(code_point_ > 0x7FF) + static_cast<unsigned>(code_point_ > 0xFFFF);
+        return length_ - width;
+    }
 };
 
 // Input starts at the backslash. A surrogate pair is one scalar and one charge.
-[[nodiscard]] std::optional<json_escape> read_json_escape(std::string_view input) noexcept {
+[[nodiscard]] json_escape read_json_escape(std::string_view input) noexcept {
     if (input.size() < 2) {
-        return std::nullopt;
+        return {};
     }
     switch (const char escape = input[1]) {
         case '"':
@@ -238,25 +251,46 @@ struct json_escape final {
         case 'u':
             break;
         default:
-            return std::nullopt;
+            return {};
     }
     std::uint32_t code_point = 0;
     if (!read_json_hex4(input.substr(2), code_point) || is_json_low_surrogate(code_point)) {
-        return std::nullopt;
+        return {};
     }
     if (!is_json_high_surrogate(code_point)) {
         return json_escape{code_point, 6};
     }
     std::uint32_t low = 0;
     if (!input.substr(6).starts_with("\\u") || !read_json_hex4(input.substr(8), low) || !is_json_low_surrogate(low)) {
-        return std::nullopt;
+        return {};
     }
     return json_escape{0x10000U + (((code_point - 0xD800U) << 10) | (low - 0xDC00U)), 12};
 }
 
 }  // namespace
 
-std::optional<json_string_token> parse_json_string_impl(std::string_view& input, std::string* decoded, bool (*consume_escaped_bytes)(void*, std::size_t), void* context, std::optional<std::string>* deferred) {
+// Indexed text is already well-formed. Only backslashes need interpretation;
+// neither quotes nor literal UTF-8 need another lexical scan.
+std::string decode_json_escapes(std::string_view raw, std::size_t decoded_size) {
+    std::string decoded;
+    decoded.reserve(decoded_size);
+    while (!raw.empty()) {
+        if (raw.front() != '\\') {
+            const auto slash = raw.find('\\');
+            decoded.append(raw.substr(0, slash));
+            if (slash == std::string_view::npos) {
+                break;
+            }
+            raw.remove_prefix(slash);
+        }
+        const auto escape = read_json_escape(raw);
+        append_json_utf8(decoded, escape.code_point_);
+        raw.remove_prefix(escape.length_);
+    }
+    return decoded;
+}
+
+std::optional<json_string_token> parse_json_string_impl(std::string_view& input, std::string* scratch, json_string_output prepare) {
     auto remaining = input;
     skip_json_whitespace(remaining);
     if (remaining.empty() || remaining.front() != '"') {
@@ -267,54 +301,57 @@ std::optional<json_string_token> parse_json_string_impl(std::string_view& input,
     if (i == std::string_view::npos) {
         return std::nullopt;
     }
-    const auto commit = [&input, &remaining](std::size_t end, json_string_encoding encoding) {
-        const json_string_token token(remaining.substr(0, end), encoding);
+    const auto commit = [&input, &remaining](std::size_t end, std::size_t overhead) {
+        const json_string_token token(remaining.substr(0, end), overhead);
         remaining.remove_prefix(end + 1);
         input = remaining;
         return token;
     };
     if (remaining[i] == '"') {
-        return commit(i, json_string_encoding::literal);
+        return commit(i, 0);
     }
 
+    std::size_t overhead = 0;
     std::size_t decoded_until = 0;
+    auto* decoded = scratch;
     do {
         if (remaining[i] == '\\') {
-            if (decoded_until == 0 && decoded != nullptr) {
+            const bool first = decoded_until == 0;
+            if (first && scratch != nullptr) {
                 // The returned raw token and remaining cursor must still borrow input.
-                if (json_text_aliases_string(input, *decoded)) {
+                if (json_text_aliases_string(input, *scratch)) {
                     throw std::invalid_argument("escaped JSON input overlaps its decoding scratch");
                 }
-                decoded->clear();
+                scratch->clear();
             }
             const auto escape = read_json_escape(remaining.substr(i));
-            if (!escape) {
+            if (escape.length_ == 0) {
                 return std::nullopt;
             }
-            const auto next_until = i + escape->length_;
-            if (decoded != nullptr || deferred != nullptr) {
-                if (consume_escaped_bytes != nullptr && !consume_escaped_bytes(context, next_until - decoded_until)) {
+            overhead += escape.overhead();
+            const auto next_until = i + escape.length_;
+            if (prepare) {
+                decoded = prepare(next_until - decoded_until, first);
+                if (decoded == nullptr) {
                     return std::nullopt;
                 }
-                if (decoded == nullptr) {
-                    // Literal strings never need scratch, even when the STL
-                    // allocates a debug iterator proxy for an empty string.
-                    if (!*deferred) {
-                        deferred->emplace(std::string_view{});
-                    }
-                    decoded = &**deferred;
-                    decoded->clear();
-                }
+            }
+            if (decoded != nullptr) {
                 // A long literal prefix and its first escape share one allocation.
-                // Only the input through this escape has been charged so far.
-                if (decoded_until == 0 && i > decoded->capacity()) {
+                if (first && decoded->empty() && i > decoded->capacity()) {
                     decoded->reserve(next_until);
                 }
-                decoded->append(remaining.data() + decoded_until, i - decoded_until);
-                append_json_utf8(*decoded, escape->code_point_);
+                if (i != decoded_until) {
+                    decoded->append(remaining.data() + decoded_until, i - decoded_until);
+                }
+                append_json_utf8(*decoded, escape.code_point_);
             }
             i = next_until;
             decoded_until = i;
+            // Consecutive escapes have no literal run to scan.
+            if (i < remaining.size() && (remaining[i] == '\\' || remaining[i] == '"')) {
+                continue;
+            }
         } else if (static_cast<unsigned char>(remaining[i]) >= 0x80) {
             // Do not restart the ASCII scanner between adjacent UTF-8 sequences.
             do {
@@ -334,12 +371,12 @@ std::optional<json_string_token> parse_json_string_impl(std::string_view& input,
     } while (remaining[i] != '"');
 
     if (decoded_until != 0 && decoded != nullptr) {
-        if (consume_escaped_bytes != nullptr && !consume_escaped_bytes(context, i - decoded_until)) {
+        if (prepare && !prepare(i - decoded_until, false)) {
             return std::nullopt;
         }
         decoded->append(remaining.data() + decoded_until, i - decoded_until);
     }
-    return commit(i, decoded_until == 0 ? json_string_encoding::literal : json_string_encoding::escaped);
+    return commit(i, overhead);
 }
 
 bool skip_json_array_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept {
@@ -371,7 +408,7 @@ bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*con
     bool consumed = false;
     switch (remaining.front()) {
         case '"':
-            consumed = parse_json_string_impl(remaining, nullptr, nullptr, nullptr).has_value();
+            consumed = parse_json_string_impl(remaining, nullptr).has_value();
             break;
         case '{':
             consumed = skip_json_object_impl(remaining, depth, consume_element, consume_token, context);
@@ -400,7 +437,7 @@ bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*con
 }  // namespace detail
 
 std::optional<json_string_token> parse_json_string(std::string_view& input, std::string* decoded) {
-    return detail::parse_json_string_impl(input, decoded, nullptr, nullptr);
+    return detail::parse_json_string_impl(input, decoded);
 }
 
 json_number_token scan_json_number_token(std::string_view input) noexcept {

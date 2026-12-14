@@ -287,7 +287,7 @@ private:
             return visit_json_field(value, states, key, value_input, depth, budget, discriminator);
         };
         const auto consume_key_allocation = [&budget](std::size_t bytes_value, bool first_chunk) noexcept {
-            return budget.consume_owned_text_chunk(bytes_value, 1, first_chunk);
+            return budget.consume_owned_text(bytes_value, json_text_charge::once, first_chunk);
         };
         if (!consume_json_object_fields(input, depth, visit_field, consume_key_allocation)) {
             return false;
@@ -315,7 +315,7 @@ template <typename field_type>
 struct json_schema_field_codec<field_type> final {
     [[nodiscard]] static std::optional<field_type> parse(std::string_view& remaining, std::size_t depth, json_parse_budget& budget, bool* element_had_issue) {
         if constexpr (is_ruvia_enum<field_type>) {
-            return parse_json_string_as(remaining, budget, 2, [](std::string_view text) noexcept {
+            return parse_json_string_as(remaining, budget, json_text_charge::twice, [](std::string_view text) noexcept {
                 return try_parse_enum<field_type>(text);
             });
         } else if constexpr (is_tagged_variant<field_type>) {
@@ -327,7 +327,7 @@ struct json_schema_field_codec<field_type> final {
 
     [[nodiscard]] static std::optional<field_type> decode_indexed(const indexed_json_cursor& cursor, std::size_t depth, json_parse_budget& budget, bool* element_had_issue) {
         if constexpr (is_ruvia_enum<field_type>) {
-            return decode_indexed_json_string_as(cursor, budget, 2, [](std::string_view text) noexcept {
+            return decode_indexed_json_string_as(cursor, budget, json_text_charge::twice, [](std::string_view text) noexcept {
                 return try_parse_enum<field_type>(text);
             });
         } else if constexpr (is_tagged_variant<field_type>) {
@@ -730,14 +730,15 @@ private:
 namespace ruvia::detail {
 
 struct scanned_json_member final {
-    std::string_view key_;
-    std::string owned_key_;
-    bool has_owned_key_{false};
+    std::variant<std::string_view, std::string> key_;
     std::string_view raw_value_;
 
-    [[nodiscard]] std::string_view key_view() const noexcept {
-        return has_owned_key_ ? std::string_view(owned_key_) : key_;
+    [[nodiscard]] std::string_view key_view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::visit([](const auto& key) -> std::string_view {
+            return key;
+        }, key_);
     }
+    std::string_view key_view() const&& = delete;
 };
 
 template <typename variant_type>
@@ -765,7 +766,6 @@ struct variant_discriminator<tagged_variant<discriminator, case_types...>> final
             }
 
             std::string decoded_key;
-            bool key_started = false;
             bool saw_duplicate = false;
             while (true) {
                 skip_json_whitespace(probe);
@@ -780,15 +780,8 @@ struct variant_discriminator<tagged_variant<discriminator, case_types...>> final
                     return std::nullopt;
                 }
                 probe.remove_prefix(1);
-                key_started = false;
-                if (!budget.consume_scanned_token()) {
-                    return std::nullopt;
-                }
-                const auto member_key_tok = parse_json_string(probe, &decoded_key, [&](std::size_t bytes_value) noexcept {
-                    const bool first = !std::exchange(key_started, true);
-                    return budget.consume_owned_text_chunk(bytes_value, 1, first);
-                });
-                if (!member_key_tok.has_value() || !consume_json_char(probe, ':')) {
+                const auto member_key_tok = budget.parse_member_prefix(probe, decoded_key);
+                if (!member_key_tok) {
                     return std::nullopt;
                 }
                 const std::string_view member_key = json_string_text(*member_key_tok, decoded_key);
@@ -945,25 +938,13 @@ template <typename variant_type>
         return reject_discriminator("invalid_type", "must be a string");
     }
 
-    std::string decoded_tag;
-    std::string_view tag_text;
-    if (!disc_node.escaped_) {
-        tag_text = std::string_view(doc.base_ptr_ + disc_node.offset_ + 1, disc_node.length_ - 2);
-    } else {
-        auto tag_slice = doc.node_slice(disc_node);
-        bool tag_started = false;
-        const auto tag_tok = parse_json_string(tag_slice, &decoded_tag, [&](std::size_t bytes_value) noexcept {
-            const bool first_chunk = !std::exchange(tag_started, true);
-            return budget.consume_owned_text_chunk(bytes_value, 1, first_chunk);
-        });
-        if (!tag_tok.has_value()) {
-            return std::nullopt;
-        }
-        tag_text = json_string_text(*tag_tok, decoded_tag);
-    }
-
     bool matched_tag = false;
-    auto parsed = variant_discriminator<variant_type>::decode_indexed(tag_text, cursor, depth, budget, matched_tag);
+    auto parsed = decode_indexed_json_string_as(cursor.child(match.value_), budget, json_text_charge::once, [&](std::string_view tag_text) {
+        return variant_discriminator<variant_type>::decode_indexed(tag_text, cursor, depth, budget, matched_tag);
+    });
+    if (budget.exhausted()) {
+        return std::nullopt;
+    }
     if (!matched_tag) {
         if (!skip_all_member_values()) {
             return std::nullopt;
@@ -1006,15 +987,8 @@ template <typename variant_type>
         return reject_discriminator("required", "is required");
     }
 
-    std::string decoded_key;
-    bool key_started = false;
-    const auto consume_key_chunk = [&budget, &key_started](std::size_t bytes_value) noexcept {
-        const bool first = !std::exchange(key_started, true);
-        return budget.consume_owned_text_chunk(bytes_value, 1, first);
-    };
+    std::string decoded;
     const auto consume_remaining_for_duplicate_check = [&](bool& duplicate_disc) -> bool {
-        std::string extra_decoded_key;
-        bool extra_started = false;
         while (true) {
             skip_json_whitespace(probe);
             if (probe.empty()) {
@@ -1028,18 +1002,11 @@ template <typename variant_type>
                 return false;
             }
             probe.remove_prefix(1);
-            extra_started = false;
-            if (!budget.consume_scanned_token()) {
+            const auto ktok = budget.parse_member_prefix(probe, decoded);
+            if (!ktok) {
                 return false;
             }
-            const auto ktok = parse_json_string(probe, &extra_decoded_key, [&](std::size_t bytes_value) noexcept {
-                const bool first = !std::exchange(extra_started, true);
-                return budget.consume_owned_text_chunk(bytes_value, 1, first);
-            });
-            if (!ktok.has_value() || !consume_json_char(probe, ':')) {
-                return false;
-            }
-            if (json_string_text(*ktok, extra_decoded_key) == disc_name) {
+            if (json_string_text(*ktok, decoded) == disc_name) {
                 duplicate_disc = true;
             }
             if (!budget.skip_value(probe, depth + 1)) {
@@ -1048,24 +1015,15 @@ template <typename variant_type>
         }
     };
 
-    if (!budget.consume_scanned_token()) {
+    const auto first_key_tok = budget.parse_member_prefix(probe, decoded);
+    if (!first_key_tok) {
         return std::nullopt;
     }
-    const auto first_key_tok = parse_json_string(probe, &decoded_key, consume_key_chunk);
-    if (!first_key_tok.has_value() || !consume_json_char(probe, ':')) {
-        return std::nullopt;
-    }
-    const std::string_view first_key = json_string_text(*first_key_tok, decoded_key);
 
-    if (first_key == disc_name) {
+    if (json_string_text(*first_key_tok, decoded) == disc_name) {
         skip_json_whitespace(probe);
         const auto disc_val_start = probe;
-        std::string decoded_tag;
-        bool tag_started = false;
-        const auto tag_tok = parse_json_string(probe, &decoded_tag, [&](std::size_t bytes_value) noexcept {
-            const bool first = !std::exchange(tag_started, true);
-            return budget.consume_owned_text_chunk(bytes_value, 1, first);
-        });
+        const auto tag_tok = budget.parse_string(probe, decoded);
         if (!tag_tok.has_value()) {
             if (budget.exhausted() || !budget.skip_value(probe, depth + 1)) {
                 return std::nullopt;
@@ -1080,7 +1038,7 @@ template <typename variant_type>
             return reject_discriminator("invalid_type", "must be a string");
         }
         const auto disc_val_slice = disc_val_start.substr(0, disc_val_start.size() - probe.size());
-        const auto tag_text = json_string_text(*tag_tok, decoded_tag);
+        const auto tag_text = json_string_text(*tag_tok, decoded);
         bool matched_tag = false;
         bool duplicate_disc = false;
         auto parsed = variant_discriminator<variant_type>::parse_direct(tag_text, probe, disc_val_slice, depth, budget, matched_tag, duplicate_disc);
@@ -1107,15 +1065,14 @@ template <typename variant_type>
     std::vector<scanned_json_member> members;
     std::size_t disc_count = 0;
     std::string_view disc_raw_value{};
-    const auto push_member = [&](const json_string_token& ktok, std::string& dk) -> bool {
+    const auto push_member = [&](const json_string_token& ktok) -> bool {
         skip_json_whitespace(probe);
         const auto v_start = probe;
         if (!budget.skip_value(probe, depth + 1)) {
             return false;
         }
         const auto raw_val = v_start.substr(0, v_start.size() - probe.size());
-        const std::string_view kview = json_string_text(ktok, dk);
-        if (kview == disc_name) {
+        if (json_string_text(ktok, decoded) == disc_name) {
             ++disc_count;
             disc_raw_value = raw_val;
         }
@@ -1123,15 +1080,15 @@ template <typename variant_type>
             return false;
         }
         if (ktok.encoding() == json_string_encoding::escaped) {
-            members.push_back(scanned_json_member{{}, std::move(dk), true, raw_val});
-            dk.clear();
+            members.emplace_back(std::move(decoded), raw_val);
+            decoded.clear();
         } else {
-            members.push_back(scanned_json_member{ktok.raw(), {}, false, raw_val});
+            members.emplace_back(ktok.raw(), raw_val);
         }
         return true;
     };
 
-    if (!push_member(*first_key_tok, decoded_key)) {
+    if (!push_member(*first_key_tok)) {
         return std::nullopt;
     }
     while (true) {
@@ -1147,15 +1104,8 @@ template <typename variant_type>
             return std::nullopt;
         }
         probe.remove_prefix(1);
-        key_started = false;
-        if (!budget.consume_scanned_token()) {
-            return std::nullopt;
-        }
-        const auto ktok = parse_json_string(probe, &decoded_key, consume_key_chunk);
-        if (!ktok.has_value() || !consume_json_char(probe, ':')) {
-            return std::nullopt;
-        }
-        if (!push_member(*ktok, decoded_key)) {
+        const auto ktok = budget.parse_member_prefix(probe, decoded);
+        if (!ktok || !push_member(*ktok)) {
             return std::nullopt;
         }
     }
@@ -1166,20 +1116,15 @@ template <typename variant_type>
     if (disc_count > 1) {
         return reject_discriminator("duplicate", "is duplicated");
     }
-    std::string decoded_tag;
-    bool tag_started = false;
     auto tag_cursor = disc_raw_value;
-    const auto tag_token = parse_json_string(tag_cursor, &decoded_tag, [&](std::size_t bytes_value) noexcept {
-        const bool first_chunk = !std::exchange(tag_started, true);
-        return budget.consume_owned_text_chunk(bytes_value, 1, first_chunk);
-    });
+    const auto tag_token = budget.parse_string(tag_cursor, decoded);
     if (!tag_token.has_value()) {
         if (budget.exhausted()) {
             return std::nullopt;
         }
         return reject_discriminator("invalid_type", "must be a string");
     }
-    const auto tag_text = json_string_text(*tag_token, decoded_tag);
+    const auto tag_text = json_string_text(*tag_token, decoded);
     budget.restore_elements(elem_checkpoint);
     bool matched_tag = false;
     auto parsed = variant_discriminator<variant_type>::parse_scanned(tag_text, members, depth, budget, matched_tag);

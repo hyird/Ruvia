@@ -745,6 +745,18 @@ TEST(Ruvia, model_json_codec_roundtrips_default_dynamic_objects) {
     EXPECT_EQ(std::string_view(ruvia::to_json(reparsed)), std::string_view(output));
 }
 
+TEST(Ruvia, dynamic_json_keeps_escaped_scalar_text_when_embedded_and_cloned) {
+    using namespace std::string_view_literals;
+    codec_dynamic model;
+    model.set<"value">(ruvia::json_value::parse(R"("prefix\\\u0061\u0000\u00e9\u96ea\ud834\udd1e\n")").value());
+    model.set<"object">(ruvia::json_object{});
+    const ruvia::json_value indexed(model);
+    const auto copy = indexed.clone();
+    const auto text = copy.get<ruvia::string>("value").take_value();
+    ASSERT_TRUE(text);
+    EXPECT_EQ(text->view(), "prefix\\a\0é雪𝄞\n"sv);
+}
+
 TEST(Ruvia, dynamic_json_rebases_nested_arrays_and_preserves_wire_order_across_model_fields) {
     const auto token = [] {
         auto model = ruvia::parse_json<codec_dynamic>(R"({"value":[0,{"before":1},2],"object":{"z":0,"y":1,"x":2,"w":3,"v":4,"u":5,"t":6,"s":7,"\u0061":[0,{"n":42},3]}})").value();
@@ -2654,6 +2666,9 @@ TEST(Ruvia, indexed_from_json_handles_empty_tokens_tagged_variants_and_owned_sub
     ASSERT_TRUE(decoded_tagged.has_value());
     ASSERT_TRUE(decoded_tagged->is<codec_leaf>());
     EXPECT_EQ(decoded_tagged->get<codec_leaf>().get<"id">(), std::uint64_t{77});
+    const auto scanned = ruvia::parse_json<tagged>(late_escaped.view(), {.reject_unknown_fields_ = true});
+    ASSERT_TRUE(scanned.has_value());
+    EXPECT_EQ(*scanned, *decoded_tagged);
 
     const auto dup_disc = ruvia::json_object::parse(R"({"type":1,"wire\"id":77,"type":"leaf"})").value();
     const auto dup_err = ruvia::from_json<tagged>(dup_disc);

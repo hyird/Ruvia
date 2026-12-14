@@ -244,6 +244,9 @@ private:
 
 }  // namespace model
 
+enum class json_text_charge : std::uint8_t { once,
+    twice };
+
 class json_parse_budget final {
 public:
     struct remaining_budget_tag final {};
@@ -313,8 +316,9 @@ public:
     }
 
     [[nodiscard]] bool consume_bytes(std::size_t bytes_value) noexcept;
-    [[nodiscard]] bool consume_owned_text(std::size_t bytes, std::size_t copies = 1) noexcept;
-    [[nodiscard]] bool consume_owned_text_chunk(std::size_t bytes, std::size_t copies, bool first_chunk) noexcept;
+    [[nodiscard]] bool consume_owned_text(std::size_t bytes, json_text_charge charge = json_text_charge::once, bool first_chunk = true) noexcept;
+    [[nodiscard]] std::optional<json_string_token> parse_string(std::string_view& input, std::string& decoded, json_text_charge charge = json_text_charge::once);
+    [[nodiscard]] std::optional<json_string_token> parse_member_prefix(std::string_view& input, std::string& decoded);
     [[nodiscard]] bool consume_element() noexcept;
     [[nodiscard]] bool consume_elements(std::size_t count) noexcept;
     [[nodiscard]] bool consume_scanned_token() noexcept;
@@ -465,14 +469,35 @@ private:
 struct json_index_node final {
     std::uint32_t offset_{0};
     std::uint32_t length_{0};
-    // Direct objects start in members_; direct arrays start after this node.
-    // A zero stride makes child_begin_ an index into child_offsets_ instead.
-    std::uint32_t child_begin_{0};
+    // Strings have no children. Their escape overhead survives subtree copies
+    // without rebasing, unlike a container's index into members_ or child_offsets_.
+    union {
+        std::uint32_t child_begin_{0};
+        std::uint32_t escape_overhead_;
+    };
     std::uint32_t child_count_{0};
     json_node_kind kind_{json_node_kind::null};
-    bool escaped_{false};
     bool nonzero_significand_{false};
     std::uint8_t child_stride_{1};
+
+    json_index_node() noexcept = default;
+    explicit json_index_node(json_node_kind kind, std::uint32_t length = 0) noexcept :
+        length_(length),
+        kind_(kind) {
+        if (kind == json_node_kind::string) {
+            escape_overhead_ = 0;
+        }
+    }
+
+    [[nodiscard]] bool index_string(const json_string_token& token) noexcept {
+        if (token.raw().size() > (std::numeric_limits<std::uint32_t>::max)() - 2U) {
+            return false;
+        }
+        kind_ = json_node_kind::string;
+        length_ = static_cast<std::uint32_t>(token.raw().size() + 2);
+        escape_overhead_ = static_cast<std::uint32_t>(token.escape_overhead_);
+        return true;
+    }
 };
 
 struct json_index_member final {
@@ -553,9 +578,18 @@ struct indexed_json_cursor final {
         return doc_->nodes_[node_index_];
     }
 
-    [[nodiscard]] std::string_view literal_string() const noexcept {
+    [[nodiscard]] std::string_view raw_string() const noexcept {
         const auto& n = node();
         return {doc_->base_ptr_ + n.offset_ + 1, n.length_ - 2};
+    }
+
+    [[nodiscard]] std::optional<std::string> decode_escaped_string(json_parse_budget& budget, json_text_charge charge) const {
+        const auto raw = raw_string();
+        // Keep the same wire-byte quota as the incremental decoder.
+        if (!budget.consume_owned_text(raw.size(), charge)) {
+            return std::nullopt;
+        }
+        return decode_json_escapes(raw, raw.size() - node().escape_overhead_);
     }
 };
 
@@ -602,10 +636,10 @@ public:
             wire_.push_back('"');
             wire_.append_integer(value);
             wire_.push_back('"');
-            record_leaf_node(offset, wire_.size() - offset, json_node_kind::string, false, false);
+            record_leaf_node(offset, wire_.size() - offset, json_node_kind::string);
         } else {
             wire_.append_integer(value);
-            record_leaf_node(offset, wire_.size() - offset, json_node_kind::number, false, value != 0);
+            record_leaf_node(offset, wire_.size() - offset, json_node_kind::number).nonzero_significand_ = value != 0;
         }
     }
 
@@ -617,7 +651,7 @@ public:
         }
         const std::size_t offset = prepare_value_slot();
         wire_.append_floating(value, error_message);
-        record_leaf_node(offset, wire_.size() - offset, json_node_kind::number, false, value != float_type{0});
+        record_leaf_node(offset, wire_.size() - offset, json_node_kind::number).nonzero_significand_ = value != float_type{0};
     }
 
     [[nodiscard]] std::shared_ptr<json_document> finish(std::string_view& out_slice) &&;
@@ -631,9 +665,9 @@ private:
     };
 
     [[nodiscard]] std::size_t prepare_value_slot();
-    [[nodiscard]] std::uint32_t allocate_node(std::size_t offset, json_node_kind kind);
+    [[nodiscard]] std::uint32_t allocate_node(std::size_t offset, json_index_node node);
     void link_child_node(std::uint32_t node_index);
-    void record_leaf_node(std::size_t offset, std::size_t length, json_node_kind kind, bool escaped, bool nonzero_significand);
+    json_index_node& record_leaf_node(std::size_t offset, std::size_t length, json_node_kind kind);
 
     json_wire_sink wire_;
     std::shared_ptr<json_document> doc_;
@@ -1399,7 +1433,7 @@ template <typename map_type>
     map_type value;
     bool any_elem_issue = false;
     const auto consume_key_allocation = [&budget](std::size_t bytes_value, bool first_chunk) noexcept {
-        return budget.consume_owned_text_chunk(bytes_value, 1, first_chunk);
+        return budget.consume_owned_text(bytes_value, json_text_charge::once, first_chunk);
     };
     const bool consumed = consume_json_object_fields(input, depth, [&](std::string_view key, std::string_view& val_input) -> bool {
         if (!budget.consume_scanned_token() || !budget.consume_element()) {
@@ -1433,7 +1467,7 @@ template <typename map_type>
         if (inner_issue) {
             any_elem_issue = true;
         }
-        if (!budget.consume_owned_text(key.size(), 1)) {
+        if (!budget.consume_owned_text(key.size())) {
             return false;
         }
         model_value_factory::emplace_parsed_map_new(value, string(key), std::move(*parsed_val), prepared_key.hash_);
@@ -1449,16 +1483,10 @@ template <typename map_type>
     return value;
 }
 
-// Decodes one JSON string, charging each owned chunk `copies` times, and
-// converts its text with `parse`, which returns a std::optional.
 template <typename parse_type>
-[[nodiscard]] auto parse_json_string_as(std::string_view& input, json_parse_budget& budget, std::size_t copies, parse_type&& parse) -> decltype(parse(std::string_view{})) {
+[[nodiscard]] auto parse_json_string_as(std::string_view& input, json_parse_budget& budget, json_text_charge charge, parse_type&& parse) -> decltype(parse(std::string_view{})) {
     std::string decoded;
-    bool started = false;
-    const auto token = parse_json_string(input, &decoded, [&](std::size_t chunk_bytes) noexcept {
-        const bool first = !std::exchange(started, true);
-        return budget.consume_owned_text_chunk(chunk_bytes, copies, first);
-    });
+    const auto token = budget.parse_string(input, decoded, charge);
     if (!token) {
         return std::nullopt;
     }
@@ -1481,9 +1509,9 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
         if constexpr (is_ruvia_string<field_type> || is_ruvia_bytes<field_type>) {
             // The scanner creates scratch only after charging the first escape.
             std::optional<std::string> decoded;
-            const auto token = parse_json_string_with_budget(remaining, nullptr, [&](std::size_t chunk_bytes) noexcept {
-                return budget.consume_owned_text_chunk(chunk_bytes, 2, !decoded);
-            }, &decoded);
+            const auto token = parse_json_string_with_budget(remaining, decoded, [&](std::size_t chunk_bytes, bool first) noexcept {
+                return budget.consume_owned_text(chunk_bytes, json_text_charge::twice, first);
+            });
             if (!token || (!decoded && !budget.consume_owned_text(token->raw().size()))) {
                 return std::nullopt;
             }
@@ -1498,7 +1526,7 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
                 return value;
             }
         } else if constexpr (is_ruvia_uuid<field_type>) {
-            const auto parsed = parse_json_string_as(remaining, budget, 2, [](std::string_view text) noexcept {
+            const auto parsed = parse_json_string_as(remaining, budget, json_text_charge::twice, [](std::string_view text) noexcept {
                 return uuid::try_parse(text);
             });
             if (!parsed) {
@@ -1509,7 +1537,7 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
         } else if constexpr (is_ruvia_decimal<field_type>) {
             skip_json_whitespace(remaining);
             if (!remaining.empty() && remaining.front() == '"') {
-                const auto parsed = parse_json_string_as(remaining, budget, 1, [](std::string_view text) noexcept {
+                const auto parsed = parse_json_string_as(remaining, budget, json_text_charge::once, [](std::string_view text) noexcept {
                     return decimal::try_parse(text);
                 });
                 if (!parsed) {
@@ -1530,7 +1558,7 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
             input = remaining;
             return *parsed;
         } else if constexpr (is_chrono_timestamp<field_type>) {
-            const auto parsed = parse_json_string_as(remaining, budget, 2, [](std::string_view text) noexcept {
+            const auto parsed = parse_json_string_as(remaining, budget, json_text_charge::twice, [](std::string_view text) noexcept {
                 return try_parse_rfc3339<typename field_type::duration>(text);
             });
             if (!parsed) {
@@ -1539,7 +1567,7 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
             input = remaining;
             return *parsed;
         } else if constexpr (is_civil_date<field_type>) {
-            const auto parsed = parse_json_string_as(remaining, budget, 2, [](std::string_view text) noexcept {
+            const auto parsed = parse_json_string_as(remaining, budget, json_text_charge::twice, [](std::string_view text) noexcept {
                 return try_parse_civil_date(text);
             });
             if (!parsed) {
@@ -1575,7 +1603,7 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
             if constexpr (allow_stringified_int64) {
                 skip_json_whitespace(remaining);
                 if (!remaining.empty() && remaining.front() == '"') {
-                    const auto parsed_int = parse_json_string_as(remaining, budget, 1, [](std::string_view text) noexcept {
+                    const auto parsed_int = parse_json_string_as(remaining, budget, json_text_charge::once, [](std::string_view text) noexcept {
                         return parse_integer<field_type>(text);
                     });
                     if (!parsed_int) {
@@ -1754,7 +1782,7 @@ template <typename map_type>
         if (inner_issue) {
             any_elem_issue = true;
         }
-        if (!budget.consume_owned_text(key.size(), 1)) {
+        if (!budget.consume_owned_text(key.size())) {
             return std::nullopt;
         }
         model_value_factory::emplace_parsed_map_new(value, string(key), std::move(*parsed_val), prepared_key.hash_);
@@ -1769,15 +1797,18 @@ template <typename map_type>
 }
 
 template <typename parse_type>
-[[nodiscard]] auto decode_indexed_json_string_as(const indexed_json_cursor& cursor, json_parse_budget& budget, std::size_t copies, parse_type&& parse) -> decltype(parse(std::string_view{})) {
+[[nodiscard]] auto decode_indexed_json_string_as(const indexed_json_cursor& cursor, json_parse_budget& budget, json_text_charge charge, parse_type&& parse) -> decltype(parse(std::string_view{})) {
     if (cursor.kind() != json_node_kind::string || cursor.doc_ == nullptr) {
         return std::nullopt;
     }
-    if (!cursor.node().escaped_) {
-        return parse(cursor.literal_string());
+    if (cursor.node().escape_overhead_ == 0) {
+        return parse(cursor.raw_string());
     }
-    auto slice = cursor.doc_->node_slice(cursor.node());
-    return parse_json_string_as(slice, budget, copies, std::forward<parse_type>(parse));
+    const auto decoded = cursor.decode_escaped_string(budget, charge);
+    if (!decoded) {
+        return std::nullopt;
+    }
+    return parse(std::string_view(*decoded));
 }
 
 template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_int64>
@@ -1797,9 +1828,8 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
             if (kind != json_node_kind::string || cursor.doc_ == nullptr) {
                 return std::nullopt;
             }
-            const auto& node = cursor.node();
-            if (!node.escaped_) {
-                const auto raw = cursor.literal_string();
+            if (cursor.node().escape_overhead_ == 0) {
+                const auto raw = cursor.raw_string();
                 if (!budget.consume_owned_text(raw.size())) {
                     return std::nullopt;
                 }
@@ -1809,12 +1839,8 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
                     return decode_model_binary(raw, bin_encoding);
                 }
             }
-            auto slice = cursor.doc_->node_slice(node);
-            std::optional<std::string> decoded;
-            const auto token = parse_json_string_with_budget(slice, nullptr, [&](std::size_t chunk_bytes) noexcept {
-                return budget.consume_owned_text_chunk(chunk_bytes, 2, !decoded);
-            }, &decoded);
-            if (!token || !decoded) {
+            auto decoded = cursor.decode_escaped_string(budget, json_text_charge::twice);
+            if (!decoded) {
                 return std::nullopt;
             }
             if constexpr (is_ruvia_string<field_type>) {
@@ -1823,12 +1849,12 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
                 return decode_model_binary(std::string_view(*decoded), bin_encoding);
             }
         } else if constexpr (is_ruvia_uuid<field_type>) {
-            return decode_indexed_json_string_as(cursor, budget, 2, [](std::string_view text) noexcept {
+            return decode_indexed_json_string_as(cursor, budget, json_text_charge::twice, [](std::string_view text) noexcept {
                 return uuid::try_parse(text);
             });
         } else if constexpr (is_ruvia_decimal<field_type>) {
             if (kind == json_node_kind::string) {
-                return decode_indexed_json_string_as(cursor, budget, 1, [](std::string_view text) noexcept {
+                return decode_indexed_json_string_as(cursor, budget, json_text_charge::once, [](std::string_view text) noexcept {
                     return decimal::try_parse(text);
                 });
             }
@@ -1838,11 +1864,11 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
             const auto& node = cursor.node();
             return parse_json_fixed_decimal(cursor.doc_->node_slice(node), node.nonzero_significand_);
         } else if constexpr (is_chrono_timestamp<field_type>) {
-            return decode_indexed_json_string_as(cursor, budget, 2, [](std::string_view text) noexcept {
+            return decode_indexed_json_string_as(cursor, budget, json_text_charge::twice, [](std::string_view text) noexcept {
                 return try_parse_rfc3339<typename field_type::duration>(text);
             });
         } else if constexpr (is_civil_date<field_type>) {
-            return decode_indexed_json_string_as(cursor, budget, 2, [](std::string_view text) noexcept {
+            return decode_indexed_json_string_as(cursor, budget, json_text_charge::twice, [](std::string_view text) noexcept {
                 return try_parse_civil_date(text);
             });
         } else if constexpr (is_ruvia_array<field_type> || is_ruvia_boxed_array<field_type>) {
@@ -1857,7 +1883,7 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
         } else if constexpr (is_model_scalar<field_type>) {
             if constexpr (allow_stringified_int64) {
                 if (kind == json_node_kind::string) {
-                    return decode_indexed_json_string_as(cursor, budget, 1, [](std::string_view text) noexcept {
+                    return decode_indexed_json_string_as(cursor, budget, json_text_charge::once, [](std::string_view text) noexcept {
                         return parse_integer<field_type>(text);
                     });
                 }

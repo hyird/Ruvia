@@ -196,6 +196,23 @@ TEST(Ruvia, json_value_parse_enforces_representation_byte_quota) {
     EXPECT_EQ(key_value->view(), std::string_view("value"));
 }
 
+TEST(Ruvia, json_value_charges_escaped_wire_bytes_before_extracting_an_indexed_string) {
+    std::string wire = "\"";
+    for (int i = 0; i < 512; ++i) {
+        wire.append(R"(\u0061)");
+    }
+    wire.push_back('"');
+
+    const auto limited = ruvia::json_value::parse(wire, {.max_representation_bytes_ = 4096});
+    ASSERT_TRUE(limited);
+    EXPECT_FALSE(limited->get<ruvia::string>());
+    const auto parsed = ruvia::json_value::parse(wire, {.max_representation_bytes_ = 8192});
+    ASSERT_TRUE(parsed);
+    const auto text = parsed->get<ruvia::string>();
+    ASSERT_TRUE(text);
+    EXPECT_EQ(text->view(), std::string(512, 'a'));
+}
+
 TEST(Ruvia, json_value_does_not_retain_discarded_padding_beyond_its_budget) {
     constexpr ruvia::model_parse_options options{.max_representation_bytes_ = 1024};
     std::string body(64 * 1024, ' ');
