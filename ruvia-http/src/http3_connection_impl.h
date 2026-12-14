@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -40,7 +39,7 @@ namespace ruvia::detail {
 inline constexpr std::uint64_t max_http3_stream_id = (std::uint64_t{1} << 62) - 1;
 
 [[nodiscard]] constexpr std::optional<std::int64_t> try_http3_stream_id(http_stream_id stream_id) noexcept {
-    if (stream_id > max_http3_stream_id || !std::in_range<std::int64_t>(stream_id)) {
+    if (stream_id > max_http3_stream_id) {
         return std::nullopt;
     }
     return static_cast<std::int64_t>(stream_id);
@@ -106,9 +105,14 @@ public:
         trailers_ended,
     };
 
-    struct send_progress final {
-        std::uint64_t committed_unacked_{0};
-        bool fin_committed_{false};
+    // Application submission and QUIC acceptance advance independently.
+    enum class write_phase : std::uint8_t {
+        open,
+        blocked,
+        fin_ready,
+        fin_blocked,
+        fin_committed,
+        aborted,
     };
 
     // Each connection lends one slot per section kind. A stream owns its
@@ -116,41 +120,35 @@ public:
     template <typename section_type>
     class field_section final {
     public:
-        field_section() noexcept = default;
+        explicit field_section(std::optional<section_type>& slot) :
+            slot_(slot) {
+            if (slot_) {
+                owned_ = std::make_unique<section_type>();
+            } else {
+                slot_.emplace();
+            }
+        }
         field_section(const field_section&) = delete;
         field_section& operator=(const field_section&) = delete;
         field_section(field_section&&) = delete;
         field_section& operator=(field_section&&) = delete;
         ~field_section() {
-            reset();
-        }
-
-        [[nodiscard]] section_type& acquire(std::optional<section_type>& slot) {
-            if (!slot) {
-                auto& section = slot.emplace();
-                slot_ = &slot;
-                return section;
+            if (!owned_) {
+                slot_.reset();
             }
-            owned_ = std::make_unique<section_type>();
-            return *owned_;
         }
 
-        [[nodiscard]] section_type* get() noexcept {
-            return slot_ ? &**slot_ : owned_.get();
-        }
-
-        void reset() noexcept {
-            if (slot_) {
-                std::exchange(slot_, nullptr)->reset();
-            } else {
-                owned_.reset();
-            }
+        [[nodiscard]] section_type& get() & noexcept RUVIA_LIFETIMEBOUND {
+            return owned_ ? *owned_ : *slot_;
         }
 
     private:
-        std::optional<section_type>* slot_{nullptr};
+        std::optional<section_type>& slot_;
         std::unique_ptr<section_type> owned_;
     };
+
+    using head_section = field_section<detail::binary_header_decoder>;
+    using trailer_section = field_section<detail::binary_trailer_decoder>;
 
     // The reader pins whole chunks, but ACKs return the stream budget by byte.
     class body_output final {
@@ -184,19 +182,20 @@ public:
     };
 
     struct stream_state final {
-        stream_state() noexcept :
-            building_header_size_(0) {}
+        explicit stream_state(std::int64_t id) noexcept :
+            id_(id) {}
 
+        const std::int64_t id_;
+        std::uint64_t committed_unacked_{0};
+        stream_state* previous_fin_{nullptr};
+        stream_state* next_fin_{nullptr};
         body_output body_;
-        field_section<detail::binary_header_decoder> header_;
-        // Trailer fields and the charged budget stay together until FIN.
-        field_section<detail::binary_trailer_decoder> trailers_;
+        // One section at a time. Completed trailers retain their budget until FIN.
+        std::variant<std::monostate, head_section, trailer_section> section_;
         std::size_t building_field_count_{0};
-        detail::binary_field_section_size building_header_size_;
-        send_progress progress_;
+        detail::binary_field_section_size building_header_size_{0};
         detail::http_local_content_state local_content_;
         detail::http_remote_content_state remote_content_;
-        std::optional<http3_error_code> local_abort_error_;
         std::optional<http_stream_close_source> abort_source_;
         // QPACK observation can outlive a rejected decoder, but ends before
         // the decoded trailers are handed off at FIN.
@@ -204,7 +203,8 @@ public:
         http_known_method request_method_{http_known_method::unknown};
         send_phase send_phase_{send_phase::head_pending};
         detail::http_request_continue_gate request_continue_gate_;
-        bool bare_fin_offered_{false};
+        write_phase write_phase_{write_phase::open};
+        bool rejected_message_{false};
         bool received_head_{false};
         bool received_informational_head_{false};
         bool read_finished_{false};
@@ -213,8 +213,6 @@ public:
         bool websocket_bootstrap_{false};
         bool early_data_{false};
         bool read_aborted_{false};
-        bool write_aborted_{false};
-        bool transport_write_blocked_{false};
         bool body_reader_blocked_{false};
         // Client: reported as http_stream_request_unprocessed_event; no later
         // event names the stream.
@@ -226,8 +224,11 @@ public:
         [[nodiscard]] bool head_submitted() const noexcept {
             return send_phase_ != send_phase::head_pending;
         }
+        [[nodiscard]] bool write_aborted() const noexcept {
+            return write_phase_ == write_phase::aborted;
+        }
         [[nodiscard]] bool body_open() const noexcept {
-            return !write_aborted_ && send_phase_ == send_phase::body_open;
+            return !write_aborted() && send_phase_ == send_phase::body_open;
         }
         // A pending client CONNECT may send FIN, but not DATA before the 2xx.
         [[nodiscard]] bool data_allowed(http_connection_role role) const noexcept {
@@ -237,7 +238,7 @@ public:
             return send_phase_ == send_phase::body_ended || send_phase_ == send_phase::trailers_ended;
         }
         [[nodiscard]] bool write_open_on_transport() const noexcept {
-            return !write_aborted_ && !progress_.fin_committed_;
+            return !write_aborted() && write_phase_ != write_phase::fin_committed;
         }
         [[nodiscard]] bool read_open_on_transport() const noexcept {
             return !read_aborted_ && !read_finished_;
@@ -251,238 +252,6 @@ public:
     };
 
     using stream_table = detail::indexed_stream_table<std::int64_t, stream_state>;
-
-    class bare_fin_tracker final {
-    public:
-        static constexpr std::size_t inline_capacity = 8;
-
-        [[nodiscard]] bool has_unblocked() const noexcept {
-            return unblocked_count_ != 0;
-        }
-
-        void add(std::int64_t stream_id, bool blocked) {
-            if (!overflow_.empty()) {
-                detail::reserve_geometric(overflow_, overflow_.size() + 1);
-                overflow_.push_back(stream_id);
-            } else if (inline_size_ < inline_capacity) {
-                inline_[inline_size_++] = stream_id;
-            } else {
-                overflow_.reserve(inline_capacity * 2);
-                overflow_.assign(inline_.begin(), inline_.end());
-                overflow_.push_back(stream_id);
-                inline_size_ = 0;
-            }
-            if (!blocked) {
-                ++unblocked_count_;
-            }
-        }
-
-        void remove(std::int64_t stream_id, bool was_blocked) noexcept {
-            if (!was_blocked) {
-                --unblocked_count_;
-            }
-            if (!overflow_.empty()) {
-                for (std::size_t i = 0; i < overflow_.size(); ++i) {
-                    if (overflow_[i] == stream_id) {
-                        overflow_.erase(overflow_.begin() + static_cast<std::ptrdiff_t>(i));
-                        return;
-                    }
-                }
-                return;
-            }
-            for (std::size_t i = 0; i < inline_size_; ++i) {
-                if (inline_[i] == stream_id) {
-                    for (std::size_t j = i + 1; j < inline_size_; ++j) {
-                        inline_[j - 1] = inline_[j];
-                    }
-                    --inline_size_;
-                    return;
-                }
-            }
-        }
-
-        void on_blocked() noexcept {
-            --unblocked_count_;
-        }
-
-        void on_unblocked() noexcept {
-            ++unblocked_count_;
-        }
-
-        [[nodiscard]] std::span<const std::int64_t> stream_ids() const noexcept {
-            return !overflow_.empty()
-                ? std::span<const std::int64_t>(overflow_.data(), overflow_.size())
-                : std::span<const std::int64_t>(inline_.data(), inline_size_);
-        }
-
-    private:
-        std::array<std::int64_t, inline_capacity> inline_{};
-        std::vector<std::int64_t> overflow_;
-        std::size_t inline_size_{0};
-        std::size_t unblocked_count_{0};
-    };
-
-    // Zero-allocation wire scanner extracting Prioritized Element IDs from
-    // RFC 9218 PRIORITY_UPDATE (0xf0700) frames on the peer's control stream.
-    class peer_control_priority_scanner final {
-    public:
-        void scan(std::int64_t stream_id, std::span<const std::byte> bytes, detail::http_multiplex_progress_tracker& progress) noexcept {
-            if (bytes.empty() || (stream_id & 3) != 2) {
-                return;
-            }
-            if (control_stream_id_.has_value()) {
-                if (stream_id == *control_stream_id_) {
-                    scan_control_frames(bytes, progress);
-                }
-                return;
-            }
-            for (std::size_t i = 0; i < ignored_count_; ++i) {
-                if (ignored_streams_[i] == stream_id) {
-                    return;
-                }
-            }
-            uni_type_reader* reader = nullptr;
-            std::size_t reader_index = 0;
-            for (; reader_index < pending_count_; ++reader_index) {
-                if (pending_types_[reader_index].stream_id_ == stream_id) {
-                    reader = &pending_types_[reader_index];
-                    break;
-                }
-            }
-            if (reader == nullptr) {
-                if (pending_count_ >= pending_types_.size()) {
-                    return;
-                }
-                reader_index = pending_count_++;
-                pending_types_[reader_index] = {.stream_id_ = stream_id};
-                reader = &pending_types_[reader_index];
-            }
-            std::size_t offset = 0;
-            while (offset < bytes.size()) {
-                const auto byte = static_cast<std::uint8_t>(bytes[offset++]);
-                if (reader->size_ == 0) {
-                    reader->size_ = static_cast<std::uint8_t>(1U << (byte >> 6));
-                    reader->value_ = byte & 0x3fU;
-                    reader->read_ = 1;
-                } else {
-                    reader->value_ = (reader->value_ << 8) | byte;
-                    ++reader->read_;
-                }
-                if (reader->read_ != reader->size_) {
-                    continue;
-                }
-                const std::uint64_t stream_type = reader->value_;
-                pending_types_[reader_index] = pending_types_[--pending_count_];
-                if (stream_type == 0) {
-                    control_stream_id_ = stream_id;
-                    pending_count_ = 0;
-                    ignored_count_ = 0;
-                    scan_control_frames(bytes.subspan(offset), progress);
-                } else if (ignored_count_ < ignored_streams_.size()) {
-                    ignored_streams_[ignored_count_++] = stream_id;
-                }
-                return;
-            }
-        }
-
-        void forget_stream(std::int64_t stream_id) noexcept {
-            if (control_stream_id_.has_value()) {
-                return;
-            }
-            for (std::size_t i = 0; i < pending_count_; ++i) {
-                if (pending_types_[i].stream_id_ == stream_id) {
-                    pending_types_[i] = pending_types_[--pending_count_];
-                    break;
-                }
-            }
-            for (std::size_t i = 0; i < ignored_count_; ++i) {
-                if (ignored_streams_[i] == stream_id) {
-                    ignored_streams_[i] = ignored_streams_[--ignored_count_];
-                    break;
-                }
-            }
-        }
-
-    private:
-        enum class frame_phase : std::uint8_t {
-            frame_type,
-            frame_length,
-            element_id,
-            skip_payload,
-        };
-
-        struct uni_type_reader final {
-            std::int64_t stream_id_{-1};
-            std::uint8_t size_{0};
-            std::uint8_t read_{0};
-            std::uint64_t value_{0};
-        };
-
-        void scan_control_frames(std::span<const std::byte> bytes, detail::http_multiplex_progress_tracker& progress) noexcept {
-            std::size_t offset = 0;
-            while (offset < bytes.size()) {
-                if (phase_ == frame_phase::skip_payload) {
-                    const auto skipped = static_cast<std::size_t>((std::min)(remaining_, static_cast<std::uint64_t>(bytes.size() - offset)));
-                    offset += skipped;
-                    remaining_ -= skipped;
-                    if (remaining_ == 0) {
-                        phase_ = frame_phase::frame_type;
-                    }
-                    continue;
-                }
-                const auto byte = static_cast<std::uint8_t>(bytes[offset++]);
-                if (phase_ == frame_phase::element_id) {
-                    --remaining_;
-                }
-                if (varint_size_ == 0) {
-                    varint_size_ = static_cast<std::uint8_t>(1U << (byte >> 6));
-                    value_ = byte & 0x3fU;
-                    varint_read_ = 1;
-                } else {
-                    value_ = (value_ << 8) | byte;
-                    ++varint_read_;
-                }
-                if (varint_read_ != varint_size_) {
-                    if (phase_ == frame_phase::element_id && remaining_ == 0) {
-                        varint_size_ = 0;
-                        phase_ = frame_phase::frame_type;
-                    }
-                    continue;
-                }
-                varint_size_ = 0;
-                if (phase_ == frame_phase::frame_type) {
-                    type_ = value_;
-                    phase_ = frame_phase::frame_length;
-                } else if (phase_ == frame_phase::frame_length) {
-                    remaining_ = value_;
-                    if (remaining_ == 0) {
-                        phase_ = frame_phase::frame_type;
-                    } else if (type_ == static_cast<std::uint64_t>(http3_frame_type::priority_update_request)) {
-                        phase_ = frame_phase::element_id;
-                    } else {
-                        phase_ = frame_phase::skip_payload;
-                    }
-                } else {
-                    if ((value_ & 3U) == 0 && value_ <= detail::max_http3_stream_id) {
-                        progress.mark_stream(value_);
-                    }
-                    phase_ = remaining_ == 0 ? frame_phase::frame_type : frame_phase::skip_payload;
-                }
-            }
-        }
-
-        std::optional<std::int64_t> control_stream_id_;
-        std::array<uni_type_reader, 16> pending_types_{};
-        std::array<std::int64_t, 16> ignored_streams_{};
-        std::size_t pending_count_{0};
-        std::size_t ignored_count_{0};
-        frame_phase phase_{frame_phase::frame_type};
-        std::uint8_t varint_size_{0};
-        std::uint8_t varint_read_{0};
-        std::uint64_t value_{0};
-        std::uint64_t type_{0};
-        std::uint64_t remaining_{0};
-    };
 
     struct conn_deleter final {
         void operator()(nghttp3_conn* conn) const noexcept {
@@ -524,15 +293,11 @@ public:
         }
         return *native_id;
     }
-    [[nodiscard]] send_progress* find_send_progress(std::int64_t stream_id) noexcept {
-        if ((stream_id & 2) != 0) {
-            for (auto& stream : local_unidirectional_output_) {
-                if (stream.id_ == stream_id) {
-                    return &stream.progress_;
-                }
+    [[nodiscard]] std::uint64_t* unidirectional_unacked(std::int64_t stream_id) noexcept {
+        for (auto& stream : local_unidirectional_output_) {
+            if (stream.id_ == stream_id) {
+                return &stream.committed_unacked_;
             }
-        } else if (auto* stream = find_stream(stream_id)) {
-            return &stream->progress_;
         }
         return nullptr;
     }
@@ -541,21 +306,16 @@ public:
             output_offer_.reset();
         }
     }
-    void forget_bare_fin(std::int64_t stream_id, stream_state& stream) noexcept {
-        if (std::exchange(stream.bare_fin_offered_, false)) {
-            bare_fins_.remove(stream_id, stream.transport_write_blocked_);
-        }
-    }
-    void abort_stream_write(std::int64_t stream_id, stream_state& stream) noexcept {
-        discard_output_offer(stream_id);
-        forget_bare_fin(stream_id, stream);
-        stream.write_aborted_ = true;
+    void set_write_phase(stream_state& stream, write_phase phase) noexcept;
+    void abort_stream_write(stream_state& stream) noexcept {
+        discard_output_offer(stream.id_);
+        set_write_phase(stream, write_phase::aborted);
         // QUIC can still own buffers published before the reset request.
         // Only discard DATA that has never been handed to nghttp3.
         stream.body_.discard_unprovided();
-        nghttp3_conn_shutdown_stream_write(connection_.get(), stream_id);
+        nghttp3_conn_shutdown_stream_write(connection_.get(), stream.id_);
     }
-    void abort_stream_read(std::int64_t stream_id, stream_state& stream);
+    void abort_stream_read(stream_state& stream);
     [[nodiscard]] http_submit_status submit_status_from(int result) noexcept;
     void throw_if_no_memory(int result);
     void rethrow_callback_error();
@@ -581,7 +341,7 @@ public:
     }
 
     [[nodiscard]] stream_state& ensure_stream(std::int64_t stream_id) {
-        return *streams_.try_emplace(stream_id).first;
+        return *streams_.try_emplace(stream_id, stream_id).first;
     }
 
     [[nodiscard]] stream_state* find_stream(std::int64_t stream_id) noexcept {
@@ -601,19 +361,19 @@ public:
         bool write_{false};
     };
 
-    void observe_field(std::int64_t stream_id, stream_state& stream, http3_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
+    void observe_field(stream_state& stream, http3_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
     void observe_frames(std::int64_t stream_id, std::span<const std::byte> bytes);
-    void reject_received_message(std::int64_t stream_id, stream_state& stream);
-    void report_unprocessed(std::int64_t stream_id, stream_state& stream, open_stream_halves open_halves);
-    [[nodiscard]] bool publish_received_response_head(std::int64_t stream_id, stream_state& stream, detail::binary_response_head_decoder& decoder, bool stream_ended);
-    void finalize_request_head_section(std::int64_t stream_id, stream_state& stream, detail::binary_request_head_decoder& decoder, bool stream_ended);
+    void reject_received_message(stream_state& stream);
+    void report_unprocessed(stream_state& stream, open_stream_halves open_halves);
+    [[nodiscard]] bool publish_received_response_head(stream_state& stream, detail::binary_response_head_decoder& decoder, bool stream_ended);
+    void finalize_request_head_section(stream_state& stream, detail::binary_request_head_decoder& decoder, bool stream_ended);
     void report_goaway_unprocessed(std::int64_t goaway_id);
     [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, open_stream_halves remaining_open);
 
     static int recv_settings_callback(nghttp3_conn*, const nghttp3_proto_settings* settings, void* user_data) noexcept;
     static int recv_data_callback(nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* data, std::size_t size, void* user_data, void* stream_user_data) noexcept;
     static int deferred_consume_callback(nghttp3_conn*, std::int64_t stream_id, std::size_t bytes, void* user_data, void*) noexcept;
-    static int begin_section(impl& self, nghttp3_conn* connection, std::int64_t stream_id, http3_field_section_kind kind) noexcept;
+    int begin_section(std::int64_t stream_id, stream_state* stream, http3_field_section_kind kind) noexcept;
     static int begin_headers_callback(nghttp3_conn* connection, std::int64_t stream_id, void* user_data, void*) noexcept;
     static int begin_trailers_callback(nghttp3_conn* connection, std::int64_t stream_id, void* user_data, void*) noexcept;
     static int recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void* stream_user_data) noexcept;
@@ -635,14 +395,15 @@ public:
         std::optional<std::uint64_t> content_length_{};
     };
 
-    [[nodiscard]] http_submit_status submit_head(std::int64_t stream_id, std::span<const nghttp3_nv> fields, http_connection_role sender, head_content content);
+    [[nodiscard]] http_submit_status submit_head(stream_state& stream, std::span<const nghttp3_nv> fields, head_content content);
+    [[nodiscard]] http_submit_status submit_request_fields(std::int64_t stream_id, std::span<const nghttp3_nv> fields, http_known_method method, head_content content, http_client_request_expectation expectation = http_client_request_expectation::none);
     [[nodiscard]] http_submit_status submit_regular_request(std::int64_t stream_id, const http_request_head_view& request);
     [[nodiscard]] http_submit_status submit_connect_request(std::int64_t stream_id, std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source);
     [[nodiscard]] http_submit_status submit_extended_connect_request(std::int64_t stream_id, const http_request_head_view& request, std::string_view authority);
-    [[nodiscard]] std::optional<http_response_head_error> response_head_admission_error(std::int64_t stream_id, std::optional<http_status_code> final_status = std::nullopt) noexcept;
+    [[nodiscard]] tl::expected<stream_state*, http_response_head_error> response_submission_stream(http_stream_id stream_id, std::optional<http_status_code> final_status = std::nullopt) noexcept;
     [[nodiscard]] static http_response_head_error head_error_from(http_submit_status status) noexcept;
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
-    [[nodiscard]] std::optional<http_response_head_error> submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, head_content content, std::optional<std::time_t> generated_date);
+    [[nodiscard]] std::optional<http_response_head_error> submit_final_response(stream_state& stream, const http_response& response, const detail::http_framed_response_head_plan& plan, head_content content, std::optional<std::time_t> generated_date);
     enum class content_submission_block : std::uint8_t {
         closed,
         expectation_pending,
@@ -651,8 +412,8 @@ public:
     [[nodiscard]] tl::expected<stream_state*, content_submission_block> content_submission_stream(std::int64_t stream_id);
     [[nodiscard]] tl::expected<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
     [[nodiscard]] http_finish_status finish_status_from(int result) noexcept;
-    [[nodiscard]] int resume_body_stream(std::int64_t stream_id, stream_state& stream) noexcept;
-    [[nodiscard]] http_finish_status end_body_stream(std::int64_t stream_id, stream_state& stream);
+    [[nodiscard]] int resume_body_stream(stream_state& stream) noexcept;
+    [[nodiscard]] http_finish_status end_body_stream(stream_state& stream);
     template <typename trailers_type>
     [[nodiscard]] http_finish_status submit_trailers(http_stream_id stream_id, const trailers_type& trailers);
 
@@ -691,7 +452,7 @@ public:
     std::optional<std::int64_t> control_stream_id_;
     struct local_unidirectional_output final {
         std::int64_t id_{-1};
-        send_progress progress_;
+        std::uint64_t committed_unacked_{0};
     };
     std::array<local_unidirectional_output, 3> local_unidirectional_output_{};
     enum class output_kind : std::uint8_t {
@@ -705,8 +466,9 @@ public:
         output_kind kind_;
     };
     std::optional<output_offer> output_offer_;
-    bare_fin_tracker bare_fins_;
-    peer_control_priority_scanner priority_scanner_;
+    // Only fin_ready streams are linked. Their addresses are stable until erase_with().
+    stream_state* first_fin_{nullptr};
+    stream_state* last_fin_{nullptr};
     detail::http_multiplex_progress_tracker progress_;
     std::optional<std::int64_t> input_stream_id_;
     std::vector<std::int64_t> deferred_read_shutdowns_;

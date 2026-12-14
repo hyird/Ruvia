@@ -557,15 +557,15 @@ void http3_session::receive(std::span<const std::byte> datagram, const asio::ip:
     if (initial || (connection_->http3_started() && codec().received_stream_progress() != progress)) {
         scanner_entry_.touch();
     }
-    drain_events(true);
+    drain_events();
     // Acknowledgements may have freed stream output budget.
     wake_output_waiters();
     wake_writer();
 }
 
-void http3_session::drain_events(bool refresh_priorities) noexcept {
+void http3_session::drain_events() noexcept {
     try {
-        dispatch_events(refresh_priorities);
+        dispatch_events();
     } catch (...) {
         fail_connection(std::current_exception());
     }
@@ -579,7 +579,7 @@ void http3_session::fail_connection(std::exception_ptr failure) noexcept {
     terminate(std::make_error_code(std::errc::not_enough_memory));
 }
 
-void http3_session::dispatch_events(bool refresh_priorities) {
+void http3_session::dispatch_events() {
     start_application();
     while (auto event = connection_->next_event()) {
         if (auto* head = event->request_head()) {
@@ -602,26 +602,6 @@ void http3_session::dispatch_events(bool refresh_priorities) {
         }
         // A client GOAWAY (RFC 9114 §5.2) bounds only server push, which this
         // server never sends.
-    }
-    if (refresh_priorities) {
-        const auto progress = http_multiplex_progress_access::peek(codec());
-        if (progress.wake_all_) {
-            streams_.for_each([this](http_stream_id stream_id, http3_stream& stream) {
-                if (!stream.aborted() && !stream.handler_done()) {
-                    if (const auto priority = codec().stream_priority(stream_id)) {
-                        stream.set_priority(priority);
-                    }
-                }
-            });
-        } else {
-            for (const auto stream_id : progress.dirty_streams_) {
-                if (auto* stream = find_stream(stream_id); stream != nullptr && !stream->aborted() && !stream->handler_done()) {
-                    if (const auto priority = codec().stream_priority(stream_id)) {
-                        stream->set_priority(priority);
-                    }
-                }
-            }
-        }
     }
     set_inactivity_phase();
     if (drain_begun_) {
@@ -682,7 +662,6 @@ void http3_session::on_request_head(http_stream_request_head_event& event) {
     // here (RFC 9114 §4.1.2).
     auto resolution = resolve_multiplexed_stream_route(services_.routes_, endpoint_.session_config().request_stream_, event.method(), event.path(), event.authority(), event.protocol());
     auto& stream = *streams_.try_emplace(stream_id, std::move(event), std::move(resolution), &inbound_buffers_).first;
-    stream.set_priority(codec().stream_priority(stream_id));
     // An accepted stream ends the stream-less idle wait (awaiting_stream).
     set_inactivity_phase();
     const auto& head = stream.head();
@@ -984,13 +963,20 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
             const auto* code = std::get_if<http3_error_code>(&error);
             reset_stream(stream_id, code != nullptr ? *code : http3_error_code::request_cancelled);
         };
-        request_stream_control stream_control{function_ref<void(request_reset_code)>(reset_request)};
+        const auto request_priority = [this, stream]() noexcept {
+            // nghttp3 applies complete PRIORITY_UPDATE frames. Keep the last
+            // observed value if QUIC retires the stream before the handler exits.
+            if (const auto priority = codec().stream_priority(stream->id())) {
+                stream->set_priority(priority);
+            }
+            return stream->priority();
+        };
+        request_stream_control stream_control{.reset_ = reset_request, .priority_ = request_priority};
         admission_services.bind_stream_control(stream_control);
         admission_services.bind_early_data(head.early_data());
         admission_services.bind_request_channels({
             .interim_output_ = &interim_output,
             .connection_advertisements_ = &advertisements,
-            .priority_update_ = &stream->priority(),
         });
         admission_services.bind_request_trailers(stream->trailers(), &stream->trailers_published());
 

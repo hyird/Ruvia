@@ -313,9 +313,9 @@ private:
     void unregister_connection_ids() noexcept;
 
     // Connection events.
-    void drain_events(bool refresh_priorities = false) noexcept;
+    void drain_events() noexcept;
     void fail_connection(std::exception_ptr failure) noexcept;
-    void dispatch_events(bool refresh_priorities = false);
+    void dispatch_events();
     void start_application();
     void on_request_head(http_stream_request_head_event& event);
     void on_data(http_stream_data_event& event);

@@ -348,8 +348,11 @@ struct context_connection_services final {
 // cancellation code (HTTP/2 CANCEL, H3_REQUEST_CANCELLED).
 using request_reset_code = std::variant<std::monostate, http2_error_code, http3_error_code>;
 
+// The dispatch coroutine owns both callbacks. On its worker, reset runs
+// at most once; each priority() call reads the current value synchronously.
 struct request_stream_control final {
     function_ref<void(request_reset_code)> reset_;
+    function_ref<std::optional<http_priority>() noexcept> priority_;
     bool reset_requested_{false};
 };
 
@@ -373,7 +376,6 @@ struct context_request_channels final {
     http_interim_response_output* interim_output_{};
     http_connection_advertisement_output* connection_advertisements_{};
     http_push_output* push_output_{};
-    const std::optional<http_priority>* priority_update_{};
 };
 
 struct context_request_services final {
@@ -569,6 +571,10 @@ public:
     void bind_stream_control(request_stream_control& control) noexcept {
         request_services_.stream_control_ = &control;
     }
+    [[nodiscard]] std::optional<http_priority> request_priority() const noexcept {
+        const auto* control = request_services_.stream_control_;
+        return control != nullptr ? control->priority_() : std::nullopt;
+    }
     [[nodiscard]] bool request_reset() const noexcept {
         const auto* control = request_services_.stream_control_;
         return control != nullptr && control->reset_requested_;
@@ -694,10 +700,6 @@ public:
 
     [[nodiscard]] http_push_output* push_output() const noexcept {
         return request_services_.channels_.push_output_;
-    }
-
-    [[nodiscard]] const std::optional<http_priority>* request_priority_update() const noexcept {
-        return request_services_.channels_.priority_update_;
     }
 
     void bind_request_channels(const context_request_channels& channels) noexcept {

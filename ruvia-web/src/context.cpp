@@ -2139,8 +2139,8 @@ std::string_view context_request::route_path() const noexcept {
 }
 
 http_priority context_request::priority() const noexcept {
-    if (const auto* update = context_->runtime_services().request_priority_update(); update != nullptr && *update) {
-        return **update;
+    if (const auto priority = context_->runtime_services().request_priority()) {
+        return *priority;
     }
     const auto parsed_value = parse_http_priority(context_->request_.headers());
     return parsed_value ? parsed_value->request_priority() : http_priority{};

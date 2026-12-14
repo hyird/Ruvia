@@ -484,9 +484,6 @@ public:
         return event_;
     }
     const http_stream_request_head_event& head() const&& = delete;
-    [[nodiscard]] bool saw_priority_field() const noexcept {
-        return saw_priority_field_;
-    }
     [[nodiscard]] http_field_block extract_push_headers() const;
     [[nodiscard]] http_stream_request_head_event take_event() && noexcept {
         return std::move(event_);
@@ -504,7 +501,6 @@ private:
     // Non-HTTP schemes can carry a present but empty :path.
     bool has_path_{false};
     bool regular_seen_{false};
-    bool saw_priority_field_{false};
 };
 
 enum class http_remote_content_accounting_result : std::uint8_t {

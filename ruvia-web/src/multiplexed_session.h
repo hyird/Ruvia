@@ -742,10 +742,9 @@ public:
         return trailers_published_;
     }
     const bool& trailers_published() const&& = delete;
-    [[nodiscard]] const std::optional<http_priority>& priority() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] std::optional<http_priority> priority() const noexcept {
         return priority_;
     }
-    const std::optional<http_priority>& priority() const&& = delete;
     void set_priority(std::optional<http_priority> priority) noexcept {
         priority_ = priority;
     }

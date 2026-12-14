@@ -570,6 +570,47 @@ TEST(Ruvia, http3_output_flushed_waits_for_data_and_reoffers_uncommitted_fin) {
     EXPECT_TRUE(peers.client_.output_flushed(0));
 }
 
+TEST(Ruvia, http3_pending_fins_survive_interleaved_credit_reset_and_retirement) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    http3_event_log server;
+    auto& client = peers.client_;
+    ruvia::http3_stream_output output;
+    constexpr std::size_t stream_count = 12;
+    constexpr ruvia::http_stream_id last = (stream_count - 1) * 4;
+    for (ruvia::http_stream_id id = 0; id <= last; id += 4) {
+        ASSERT_TRUE(peers.send_request(id, get_request_head, false, server));
+        ASSERT_EQ(client.finish_stream(id), ruvia::http_finish_status::accepted);
+        ASSERT_EQ(client.peek_output(0, output).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(output.stream_id_, id);
+        ASSERT_TRUE(output.fin_);
+        ASSERT_EQ(client.block_stream(id), ruvia::http3_transport_status::accepted);
+    }
+    EXPECT_EQ(client.peek_output(0, output).status_, ruvia::http3_transport_status::would_block);
+    for (ruvia::http_stream_id id = 0; id <= last; id += 4) {
+        ASSERT_EQ(client.unblock_stream(id), ruvia::http3_transport_status::accepted);
+    }
+    ASSERT_EQ(client.peek_output(0, output).status_, ruvia::http3_transport_status::accepted);
+    const auto deferred = output.stream_id_;
+    ASSERT_EQ(client.block_stream(deferred), ruvia::http3_transport_status::accepted);
+    EXPECT_EQ(client.commit_output(deferred, 0), ruvia::http3_transport_status::invalid_state);
+
+    const auto reset = deferred == 16 ? 20U : 16U;
+    const auto retired = deferred == last ? last - 4 : last;
+    ASSERT_EQ(client.shutdown_stream_write(reset), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(client.close_stream(retired, std::nullopt, ruvia::http3_error_code::request_cancelled), ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(peers.to_server(server));
+    for (ruvia::http_stream_id id = 0; id <= last; id += 4) {
+        EXPECT_EQ(server.ended(id), id != deferred && id != reset && id != retired);
+    }
+    EXPECT_FALSE(client.output_flushed(deferred));
+    ASSERT_EQ(client.unblock_stream(deferred), ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(peers.to_server(server));
+    EXPECT_TRUE(server.ended(deferred));
+    EXPECT_TRUE(client.output_flushed(deferred));
+    EXPECT_EQ(server.ends_.size(), stream_count - 2);
+}
+
 TEST(Ruvia, http3_critical_stream_termination_is_a_connection_error) {
     http3_peers peers;
     ASSERT_TRUE(peers.bind());

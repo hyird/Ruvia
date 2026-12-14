@@ -142,14 +142,6 @@ struct native_path_buffer final {
     };
 }
 
-[[nodiscard]] constexpr std::optional<std::int64_t> try_quic_stream_id(http_stream_id stream_id) noexcept {
-    constexpr std::uint64_t max_quic_stream_id = (std::uint64_t{1} << 62) - 1;
-    if (stream_id > max_quic_stream_id || !std::in_range<std::int64_t>(stream_id)) {
-        return std::nullopt;
-    }
-    return static_cast<std::int64_t>(stream_id);
-}
-
 }  // namespace
 
 struct http3_quic_connection::engine_options final {
@@ -352,11 +344,10 @@ public:
     }
 
     void extend_receive_windows(http_stream_id stream_id, std::size_t bytes) noexcept {
-        const auto native_id = try_quic_stream_id(stream_id);
-        if (bytes == 0 || !native_id || state_ != close_state::open || connection_ == nullptr) {
+        if (bytes == 0 || state_ != close_state::open || connection_ == nullptr) {
             return;
         }
-        ngtcp2_conn_extend_max_stream_offset(connection_.get(), *native_id, bytes);
+        ngtcp2_conn_extend_max_stream_offset(connection_.get(), static_cast<std::int64_t>(stream_id), bytes);
         ngtcp2_conn_extend_max_offset(connection_.get(), bytes);
     }
 
@@ -1046,20 +1037,17 @@ http3_quic_datagram_result http3_quic_connection::next_datagram(std::span<std::b
         }
         impl_->datagram_turn_ = true;
         if (pending.status_ == http3_transport_status::accepted) {
-            std::array<ngtcp2_vec, 16> vectors{};
+            std::array<ngtcp2_vec, 16> vectors;
             for (std::size_t index = 0; index < stream_output.buffer_count_; ++index) {
                 vectors[index] = {
                     const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(stream_output.buffers_[index].data())),
                     stream_output.buffers_[index].size(),
                 };
             }
-            const auto native_stream_id = try_quic_stream_id(stream_output.stream_id_);
-            if (!native_stream_id) {
-                return fail_app_pkt();
-            }
+            const auto native_stream_id = static_cast<std::int64_t>(stream_output.stream_id_);
             ngtcp2_ssize accepted = -1;
             const std::uint32_t flags = stream_output.fin_ ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE;
-            written = ngtcp2_conn_writev_stream(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &accepted, flags, *native_stream_id, vectors.data(), stream_output.buffer_count_, timestamp);
+            written = ngtcp2_conn_writev_stream(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &accepted, flags, native_stream_id, vectors.data(), stream_output.buffer_count_, timestamp);
             impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
             if (written == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
                 if (impl_->http3_.block_stream(stream_output.stream_id_) != http3_transport_status::accepted) {
@@ -1126,7 +1114,7 @@ void http3_quic_connection::reset_stream(http_stream_id stream_id, http3_error_c
     if (impl_->state_ != impl::close_state::open) {
         return;
     }
-    const auto native_id = try_quic_stream_id(stream_id);
+    const auto native_id = detail::try_http3_stream_id(stream_id);
     if (!native_id) {
         return;
     }
@@ -1147,7 +1135,7 @@ void http3_quic_connection::reset_send_stream(http_stream_id stream_id, http3_er
     if (impl_->state_ != impl::close_state::open) {
         return;
     }
-    const auto native_id = try_quic_stream_id(stream_id);
+    const auto native_id = detail::try_http3_stream_id(stream_id);
     if (!native_id) {
         return;
     }
@@ -1167,7 +1155,7 @@ void http3_quic_connection::stop_receiving(http_stream_id stream_id, http3_error
     if (impl_->state_ != impl::close_state::open) {
         return;
     }
-    const auto native_id = try_quic_stream_id(stream_id);
+    const auto native_id = detail::try_http3_stream_id(stream_id);
     if (!native_id) {
         return;
     }
@@ -1213,13 +1201,12 @@ std::optional<http3_event> http3_quic_connection::next_event() & {
             continue;
         }
         if (const auto* action = event->transport_action(); action != nullptr && action->origin() == http3_transport_action_origin::local) {
-            if (const auto native_id = try_quic_stream_id(action->stream_id())) {
-                const auto error = static_cast<std::uint64_t>(action->error());
-                const int result = action->action() == http3_transport_action::stop_sending ? ngtcp2_conn_shutdown_stream_read(impl_->connection_.get(), 0, *native_id, error) : ngtcp2_conn_shutdown_stream_write(impl_->connection_.get(), 0, *native_id, error);
-                impl_->rethrow_if_failed(result);
-                if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
-                    impl_->fail_transport(result);
-                }
+            const auto native_id = static_cast<std::int64_t>(action->stream_id());
+            const auto error = static_cast<std::uint64_t>(action->error());
+            const int result = action->action() == http3_transport_action::stop_sending ? ngtcp2_conn_shutdown_stream_read(impl_->connection_.get(), 0, native_id, error) : ngtcp2_conn_shutdown_stream_write(impl_->connection_.get(), 0, native_id, error);
+            impl_->rethrow_if_failed(result);
+            if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
+                impl_->fail_transport(result);
             }
         }
         return event;

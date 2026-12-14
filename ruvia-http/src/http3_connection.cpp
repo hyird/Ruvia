@@ -195,22 +195,50 @@ void http3_connection::impl::rethrow_callback_error() {
 void http3_connection::impl::abandon_header_block(stream_state& stream) noexcept {
     // After an abort QPACK may still finish the observed section, but the
     // decoder and any trailers waiting for FIN are no longer needed.
-    if (stream.decoding_section_ && (stream.header_.get() || stream.trailers_.get())) {
+    if (stream.decoding_section_ && !std::holds_alternative<std::monostate>(stream.section_)) {
         --active_header_blocks_;
     }
-    stream.header_.reset();
-    stream.trailers_.reset();
+    stream.section_.emplace<std::monostate>();
 }
 
-void http3_connection::impl::abort_stream_read(std::int64_t stream_id, stream_state& stream) {
+void http3_connection::impl::set_write_phase(stream_state& stream, write_phase phase) noexcept {
+    // nghttp3 unschedules a zero-byte FIN on first offer. Keep only sendable
+    // retries here; neither exposing a FIN nor returning credit may allocate.
+    if (stream.write_phase_ == write_phase::fin_ready) {
+        if (stream.previous_fin_) {
+            stream.previous_fin_->next_fin_ = stream.next_fin_;
+        } else {
+            first_fin_ = stream.next_fin_;
+        }
+        if (stream.next_fin_) {
+            stream.next_fin_->previous_fin_ = stream.previous_fin_;
+        } else {
+            last_fin_ = stream.previous_fin_;
+        }
+        stream.previous_fin_ = nullptr;
+        stream.next_fin_ = nullptr;
+    }
+    if (phase == write_phase::fin_ready) {
+        stream.previous_fin_ = last_fin_;
+        if (last_fin_) {
+            last_fin_->next_fin_ = &stream;
+        } else {
+            first_fin_ = &stream;
+        }
+        last_fin_ = &stream;
+    }
+    stream.write_phase_ = phase;
+}
+
+void http3_connection::impl::abort_stream_read(stream_state& stream) {
     abandon_header_block(stream);
     stream.read_aborted_ = true;
     if (input_stream_id_.has_value()) {
-        deferred_read_shutdowns_.push_back(stream_id);
+        deferred_read_shutdowns_.push_back(stream.id_);
         return;
     }
     suppress_transport_callbacks_ = true;
-    const int result = nghttp3_conn_shutdown_stream_read(connection_.get(), stream_id);
+    const int result = nghttp3_conn_shutdown_stream_read(connection_.get(), stream.id_);
     suppress_transport_callbacks_ = false;
     throw_if_no_memory(result);
     if (result != 0) {
@@ -331,9 +359,6 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
         return {.status_ = http3_transport_status::invalid_state};
     }
     impl_->observe_frames(*native_id, bytes);
-    if (impl_->role_ == http_connection_role::server) {
-        impl_->priority_scanner_.scan(*native_id, bytes, impl_->progress_);
-    }
     impl_->input_stream_id_ = *native_id;
     const auto result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), http_stream_ends(end_stream) ? 1 : 0, ts_nanoseconds);
     impl_->input_stream_id_.reset();
@@ -394,16 +419,11 @@ http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http
     output.stream_id_ = 0;
     output.buffer_count_ = 0;
     output.fin_ = false;
-    if (impl_->bare_fins_.has_unblocked()) {
-        for (const auto candidate_id : impl_->bare_fins_.stream_ids()) {
-            const auto* candidate = impl_->find_stream(candidate_id);
-            if (candidate != nullptr && candidate->bare_fin_offered_ && !candidate->transport_write_blocked_) {
-                impl_->output_offer_.emplace(candidate_id, 0, impl::output_kind::native_fin);
-                output.stream_id_ = static_cast<http_stream_id>(candidate_id);
-                output.fin_ = true;
-                return {};
-            }
-        }
+    if (const auto* stream = impl_->first_fin_) {
+        impl_->output_offer_.emplace(stream->id_, 0, impl::output_kind::native_fin);
+        output.stream_id_ = static_cast<http_stream_id>(stream->id_);
+        output.fin_ = true;
+        return {};
     }
     if (!impl_->control_output_.flushed()) {
         const auto control_id = *impl_->control_stream_id_;
@@ -434,37 +454,28 @@ http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http
         return {.status_ = http3_transport_status::would_block};
     }
 
-    std::size_t available = 0;
+    std::size_t offered = 0;
     for (nghttp3_ssize index = 0; index < result; ++index) {
-        if (vectors[static_cast<std::size_t>(index)].len > (std::numeric_limits<std::size_t>::max)() - available) {
-            return impl_->fail(NGHTTP3_ERR_H3_INTERNAL_ERROR);
-        }
-        available += vectors[static_cast<std::size_t>(index)].len;
-    }
-    if (available != 0 && max_bytes == 0) {
-        return {.status_ = http3_transport_status::would_block};
-    }
-    const auto offered = (std::min)(available, max_bytes);
-    std::size_t remaining = offered;
-    for (nghttp3_ssize index = 0; index < result && remaining != 0; ++index) {
         const auto& vector = vectors[static_cast<std::size_t>(index)];
-        const auto count = (std::min)(vector.len, remaining);
+        const auto count = (std::min)(vector.len, max_bytes - offered);
         if (count != 0) {
             output.buffers_[output.buffer_count_++] = {reinterpret_cast<const std::byte*>(vector.base), count};
-            remaining -= count;
+            offered += count;
+        }
+        if (count < vector.len) {
+            if (offered == 0) {
+                return {.status_ = http3_transport_status::would_block};
+            }
+            fin = 0;
+            break;
         }
     }
     output.stream_id_ = static_cast<http_stream_id>(stream_id);
-    output.fin_ = fin != 0 && offered == available;
+    output.fin_ = fin != 0;
     impl_->output_offer_.emplace(stream_id, offered, output.fin_ ? impl::output_kind::native_fin : impl::output_kind::native);
     if (output.fin_ && offered == 0) {
-        // nghttp3 unschedules an empty FIN as soon as writev exposes it.
-        // Keep it eligible for another peek until QUIC accepts it.
         auto& stream = *impl_->find_stream(stream_id);
-        if (!stream.bare_fin_offered_) {
-            impl_->bare_fins_.add(stream_id, stream.transport_write_blocked_);
-            stream.bare_fin_offered_ = true;
-        }
+        impl_->set_write_phase(stream, stream.write_phase_ == impl::write_phase::blocked ? impl::write_phase::fin_blocked : impl::write_phase::fin_ready);
     }
     return {};
 }
@@ -486,16 +497,16 @@ http3_transport_status http3_connection::commit_output(http_stream_id stream_id,
             return impl_->transport_status_from(result);
         }
     }
-    if (auto* progress = impl_->find_send_progress(*native_id)) {
+    if ((*native_id & 2) != 0) {
+        auto& unacked = *impl_->unidirectional_unacked(*native_id);
         if (offer.kind_ == impl::output_kind::origin) {
-            impl_->control_output_.commit(bytes, progress->committed_unacked_);
+            impl_->control_output_.commit(bytes, unacked);
         }
-        progress->committed_unacked_ += bytes;
+        unacked += bytes;
+    } else if (auto* stream = impl_->find_stream(*native_id)) {
+        stream->committed_unacked_ += bytes;
         if (offer.kind_ == impl::output_kind::native_fin && bytes == offer.bytes_) {
-            progress->fin_committed_ = true;
-            if (auto* stream = impl_->find_stream(*native_id)) {
-                impl_->forget_bare_fin(*native_id, *stream);
-            }
+            impl_->set_write_phase(*stream, impl::write_phase::fin_committed);
         }
     }
     return http3_transport_status::accepted;
@@ -506,12 +517,17 @@ http3_transport_status http3_connection::acknowledge_output(http_stream_id strea
     if (!native_id) {
         return native_id.error();
     }
-    auto* progress = impl_->find_send_progress(*native_id);
-    if (progress == nullptr) {
+    std::uint64_t* unacked = nullptr;
+    if ((*native_id & 2) != 0) {
+        unacked = impl_->unidirectional_unacked(*native_id);
+    } else if (auto* stream = impl_->find_stream(*native_id)) {
+        unacked = &stream->committed_unacked_;
+    }
+    if (unacked == nullptr) {
         // The transport may report an ACK for a stream it already retired.
         return http3_transport_status::accepted;
     }
-    if (bytes > progress->committed_unacked_) {
+    if (bytes > *unacked) {
         return http3_transport_status::invalid_state;
     }
     const int result = impl_->control_stream_id_ == *native_id
@@ -520,7 +536,7 @@ http3_transport_status http3_connection::acknowledge_output(http_stream_id strea
     impl_->rethrow_callback_error();
     impl_->throw_if_no_memory(result);
     if (result == 0) {
-        progress->committed_unacked_ -= bytes;
+        *unacked -= bytes;
         if (bytes != 0) {
             if (impl_->control_stream_id_ == *native_id) {
                 impl_->progress_.mark_wake_all();
@@ -542,11 +558,10 @@ http3_transport_status http3_connection::block_stream(http_stream_id stream_id) 
         impl_->control_output_.block();
     }
     if (auto* stream = impl_->find_stream(*native_id)) {
-        if (!stream->transport_write_blocked_) {
-            stream->transport_write_blocked_ = true;
-            if (stream->bare_fin_offered_) {
-                impl_->bare_fins_.on_blocked();
-            }
+        if (stream->write_phase_ == impl::write_phase::open) {
+            impl_->set_write_phase(*stream, impl::write_phase::blocked);
+        } else if (stream->write_phase_ == impl::write_phase::fin_ready) {
+            impl_->set_write_phase(*stream, impl::write_phase::fin_blocked);
         }
     }
     nghttp3_conn_block_stream(impl_->connection_.get(), *native_id);
@@ -562,11 +577,10 @@ http3_transport_status http3_connection::unblock_stream(http_stream_id stream_id
         impl_->control_output_.unblock();
     }
     if (auto* stream = impl_->find_stream(*native_id)) {
-        if (stream->transport_write_blocked_) {
-            stream->transport_write_blocked_ = false;
-            if (stream->bare_fin_offered_) {
-                impl_->bare_fins_.on_unblocked();
-            }
+        if (stream->write_phase_ == impl::write_phase::blocked) {
+            impl_->set_write_phase(*stream, impl::write_phase::open);
+        } else if (stream->write_phase_ == impl::write_phase::fin_blocked) {
+            impl_->set_write_phase(*stream, impl::write_phase::fin_ready);
         }
     }
     const int result = nghttp3_conn_unblock_stream(impl_->connection_.get(), *native_id);
@@ -648,18 +662,16 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
     std::erase_if(impl_->frame_scanners_, [native_id = *native_id](const auto& entry_value) noexcept {
         return entry_value.stream_id_ == native_id;
     });
-    impl_->priority_scanner_.forget_stream(*native_id);
     impl_->rethrow_callback_error();
     impl_->throw_if_no_memory(result);
     if (result == 0 || result == NGHTTP3_ERR_STREAM_NOT_FOUND) {
         if ((*native_id & 2) == 0) {
             impl_->progress_.mark_stream(stream_id);
         }
-        if (auto* stream = impl_->streams_.find(*native_id)) {
-            impl_->abandon_header_block(*stream);
-            impl_->forget_bare_fin(*native_id, *stream);
-            impl_->streams_.erase(*native_id);
-        }
+        impl_->streams_.erase_with(*native_id, [this](impl::stream_state& stream) noexcept {
+            impl_->abandon_header_block(stream);
+            impl_->set_write_phase(stream, impl::write_phase::aborted);
+        });
         return http3_transport_status::accepted;
     }
     return impl_->transport_status_from(result);
@@ -813,12 +825,12 @@ http3_transport_status http3_connection::shutdown_stream_write(http_stream_id st
     if (!native_id) {
         return native_id.error();
     }
-    if ((*native_id & 2) != 0 && impl_->find_send_progress(*native_id) != nullptr) {
+    if ((*native_id & 2) != 0 && impl_->unidirectional_unacked(*native_id) != nullptr) {
         return impl_->fail(NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM).status_;
     }
     bool read_open = false;
     if (auto* stream = impl_->stream_for_shutdown(*native_id)) {
-        impl_->abort_stream_write(*native_id, *stream);
+        impl_->abort_stream_write(*stream);
         impl_->progress_.mark_stream(stream_id);
         if (!stream->abort_source_) {
             stream->abort_source_ = peer_error.has_value() ? http_stream_close_source::peer : http_stream_close_source::local;

@@ -328,11 +328,6 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
                 return false;
             }
             break;
-        case http_field_kind::other:
-            if (name == "priority") {
-                saw_priority_field_ = true;
-            }
-            break;
         default:
             break;
     }

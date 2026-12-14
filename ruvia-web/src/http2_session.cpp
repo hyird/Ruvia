@@ -1258,13 +1258,15 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
             const auto* code = std::get_if<http2_error_code>(&error);
             reset_stream_no_throw(stream_id, code != nullptr ? *code : http2_error_code::cancel);
         };
-        request_stream_control stream_control{function_ref<void(request_reset_code)>(reset_request)};
+        const auto request_priority = [stream_runtime]() noexcept {
+            return stream_runtime->priority();
+        };
+        request_stream_control stream_control{.reset_ = reset_request, .priority_ = request_priority};
         admission_services.bind_stream_control(stream_control);
         admission_services.bind_request_channels({
             .interim_output_ = &interim_output,
             .connection_advertisements_ = &advertisements,
             .push_output_ = &push_output,
-            .priority_update_ = &stream_runtime->priority(),
         });
         admission_services.bind_request_trailers(stream_runtime->trailers(), &stream_runtime->trailers_published());
 
