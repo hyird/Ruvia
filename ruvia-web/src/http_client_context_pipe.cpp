@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <forward_list>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -15,6 +16,7 @@
 #include "context_access.h"
 #include "http_client_response_state.h"
 #include "inline_storage.h"
+#include "response_header_batch.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/function_ref.h"
@@ -89,7 +91,7 @@ enum class forwarded_body_change : std::uint8_t {
 // Trailer names describe the outgoing trailer section. Reannounce only the
 // names that can survive forwarding, leaving the writer to drop the field
 // when the selected framing cannot carry trailers (RFC 9110 §6.6.2, §7.6.1).
-void announce_forwarded_trailers(http_response_headers& headers, std::string_view value, const http_connection_nominated_fields& nominated, forwarded_body_change change, bool& announced) {
+void announce_forwarded_trailers(detail::inline_http_header_views<>& headers, std::string_view value, const http_connection_nominated_fields& nominated, forwarded_body_change change, std::forward_list<std::string>& rewritten) {
     std::string_view prefix;
     std::string filtered;
     bool gap = false;
@@ -112,8 +114,10 @@ void announce_forwarded_trailers(http_response_headers& headers, std::string_vie
         return valid;
     });
     if (valid && !prefix.empty()) {
-        headers.header("trailer", filtered.empty() ? prefix : std::string_view(filtered), announced ? http_response_header_mode::append : http_response_header_mode::replace);
-        announced = true;
+        if (!filtered.empty()) {
+            prefix = rewritten.emplace_front(std::move(filtered));
+        }
+        headers.push_back({"trailer", prefix});
     }
 }
 
@@ -134,19 +138,13 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     if (nominated.status() != http_connection_fields_status::valid) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
     }
-    const bool had_existing_headers = !head.headers().empty();
-    auto staged = had_existing_headers ? head.headers().clone(fields.size() + 1) : http_response_headers{};
-    if (had_existing_headers) {
-        staged.remove_header("content-length");
-        staged.remove_header("transfer-encoding");
-    } else {
-        staged.reserve(fields.size() + 1);
-    }
+    detail::inline_http_header_views<> forwarded(fields.size());
+    // The batch borrows every rewritten line, including inline string bytes.
+    std::forward_list<std::string> rewritten;
     bool saw_content_length = false;
     bool saw_transfer_encoding = false;
-    bool announced_trailers = false;
-    for (auto field = fields.begin(); field != fields.end(); ++field) {
-        const auto name = field->name();
+    for (const auto field : fields) {
+        const auto name = field.name();
         if (name.size() == std::string_view("content-length").size() && http_ascii_equals_ignore_case(name, "content-length")) {
             saw_content_length = true;
             continue;
@@ -156,23 +154,18 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
         }
         if (http_ascii_equals_ignore_case(name, "trailer")) {
             if (!nominated.contains(name)) {
-                announce_forwarded_trailers(staged, field->value(), nominated, change, announced_trailers);
+                announce_forwarded_trailers(forwarded, field.value(), nominated, change, rewritten);
             }
             continue;
         }
         if (!is_http_hop_by_hop_or_nominated_field(name, nominated) && !describes_original_bytes(name, change)) {
-            const bool repeated = std::any_of(fields.begin(), field, [name](http_header_view previous) {
-                return previous.name().size() == name.size() && http_ascii_equals_ignore_case(previous.name(), name);
-            });
-            const auto mode = repeated ? http_response_header_mode::append : http_response_header_mode::replace;
-            const auto value = field->value();
+            auto value = field.value();
             // Content codings are part of the representation, so the wire
             // validator cannot remain strong after decoding (RFC 9110 §8.8.3.3).
             if (change == forwarded_body_change::decoded && http_ascii_equals_ignore_case(name, "etag") && is_strong_http_entity_tag(http_trim_ows(value))) {
-                staged.header(name, weaken_http_etag(value), mode);
-            } else {
-                staged.header(name, value, mode);
+                value = rewritten.emplace_front(weaken_http_etag(value));
             }
+            forwarded.push_back({name, value});
         }
     }
     std::optional<std::uint64_t> length;
@@ -195,10 +188,16 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
             length.reset();
         }
     }
+    std::array<char, max_decimal_size> digits;
     if (length) {
-        std::array<char, max_decimal_size> digits{};
-        staged.header("content-length", format_decimal(digits, *length));
+        forwarded.push_back({"content-length", format_decimal(digits, *length)});
     }
+    auto staged = head.headers().empty() ? http_response_headers{} : head.headers().clone(forwarded.view().size());
+    if (!staged.empty()) {
+        staged.remove_header("content-length");
+        staged.remove_header("transfer-encoding");
+    }
+    detail::http_response_header_batch_access::apply_fields(staged, forwarded.view());
     head.status(status);
     head.commit_headers(std::move(staged));
 }

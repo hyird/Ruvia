@@ -1378,6 +1378,54 @@ TEST(Ruvia, context_response_options_keep_repeated_header_lines_in_order) {
     });
 }
 
+TEST(Ruvia, response_options_own_interleaved_fields_after_cookie_replacement) {
+    auto response = [] {
+        const std::string name = "X-Custom";
+        const std::string value = "borrowed application value";
+        const std::array headers{
+            http_header_view{name, value},
+            http_header_view{"Set-Cookie", "sid=old; Path=/"},
+            http_header_view{"Cache-Control", "no-store"},
+            http_header_view{"Vary", "Origin"},
+            http_header_view{"X-Empty", ""},
+            http_header_view{"set-cookie", "sid=other; Path=/other"},
+            http_header_view{"x-CUSTOM", "second"},
+            http_header_view{"SET-COOKIE", "sid=new; Path=/"},
+            http_header_view{"vary", "X-Region"},
+            http_header_view{"X-Last", value},
+        };
+        return ruvia::make_health_response({.headers_ = headers});
+    }();
+    const auto& fields = response.headers();
+    ASSERT_EQ(fields.size(), 10U);
+    EXPECT_EQ(fields.begin()[0].name(), "X-Custom");
+    EXPECT_EQ(fields.begin()[0].value(), "borrowed application value");
+    EXPECT_EQ(fields.begin()[1].value(), "sid=new; Path=/");
+    EXPECT_EQ(fields.begin()[2].value(), "no-store");
+    EXPECT_EQ(fields.begin()[3].value(), "Origin");
+    EXPECT_EQ(fields.begin()[4].value(), "");
+    EXPECT_EQ(fields.begin()[5].value(), "sid=other; Path=/other");
+    EXPECT_EQ(fields.begin()[6].value(), "second");
+    EXPECT_EQ(fields.begin()[7].value(), "X-Region");
+    EXPECT_EQ(fields.begin()[8].value(), "borrowed application value");
+
+    response.header("X-CUSTOM", "updated");
+    response.header("Vary", "Accept");
+    EXPECT_EQ(fields.size(), 8U);
+    EXPECT_EQ(response.header("x-custom"), "updated");
+    EXPECT_EQ(response.header("vary"), "Accept");
+    EXPECT_EQ(response.header("X-Last"), "borrowed application value");
+}
+
+TEST(Ruvia, response_options_reject_repeated_singletons_across_other_fields) {
+    const std::array headers{
+        http_header_view{"Content-Type", "application/json"},
+        http_header_view{"X-Request", "first"},
+        http_header_view{"content-TYPE", "text/plain"},
+    };
+    EXPECT_THROW((void)ruvia::make_health_response({.headers_ = headers}), std::invalid_argument);
+}
+
 TEST(Ruvia, context_body_null_gives_empty_body_with_status) {
     (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
         const auto response = context.body({.status_ = ruvia::http_status::no_content});

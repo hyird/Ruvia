@@ -44,7 +44,7 @@ struct http_content_range_spec final {
 namespace detail {
 
 struct http_response_body_access;
-struct http_response_default_headers_access;
+struct http_response_header_batch_access;
 struct http_response_header_access;
 struct http_response_header_state_access;
 
@@ -151,7 +151,7 @@ public:
 private:
     friend class editable_http_headers;
     friend class http_response;
-    friend struct detail::http_response_default_headers_access;
+    friend struct detail::http_response_header_batch_access;
     friend struct detail::http_response_header_state_access;
 
     using iterator = http_response_header*;

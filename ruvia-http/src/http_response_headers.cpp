@@ -16,6 +16,7 @@
 #include <variant>
 #include <vector>
 
+#include "fnv1a.h"
 #include "http_connection_fields.h"
 #include "http_content_range_wire.h"
 #include "http_field_kind.h"
@@ -23,10 +24,12 @@
 #include "http_field_validation.h"
 #include "http_message_access.h"
 #include "http_wire_writer.h"
+#include "response_header_batch.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
@@ -703,18 +706,32 @@ public:
     // free its own allocation, leaving the block slot for a later batch.
     class text_plan final {
     public:
+        void add(std::size_t size) {
+            if (size > (std::numeric_limits<std::size_t>::max)() - bytes_) {
+                throw std::length_error("HTTP response header table is too large");
+            }
+            bytes_ += size;
+            ++count_;
+        }
+
         void add(source_range fields) {
             for (const auto& field : fields) {
-                if (!field.owned_) {
-                    continue;
+                if (field.owned_) {
+                    add(text_size(field));
                 }
-                const auto size = text_size(field);
-                if (size > (std::numeric_limits<std::size_t>::max)() - bytes_) {
-                    throw std::length_error("HTTP response header table is too large");
-                }
-                bytes_ += size;
-                ++count_;
             }
+        }
+
+        void copy(http_response_header& field, const http_header_view& input, char*& cursor) const noexcept {
+            std::memcpy(cursor, input.name().data(), input.name().size());
+            if (!input.value().empty()) {
+                std::memcpy(cursor + input.name().size(), input.value().data(), input.value().size());
+            }
+            field.bytes_ = cursor;
+            field.value_size_ = static_cast<std::uint32_t>(input.value().size());
+            field.owned_ = true;
+            field.block_owned_ = count_ > 1;
+            cursor += text_size(field);
         }
 
         [[nodiscard]] std::unique_ptr<char[]> allocate() const {
@@ -741,6 +758,166 @@ public:
         std::size_t bytes_{0};
         std::size_t count_{0};
     };
+
+    static void apply_fields(http_response_headers& owner, std::span<const http_header_view> fields, std::size_t additional_fields) {
+        const auto count = fields.size();
+        const auto available = owner.heap_.max_size() - owner.size();
+        if (count > available || additional_fields > available - count) {
+            throw std::length_error("HTTP response header table is too large");
+        }
+        // A default may already be present. Never spill an inline table just
+        // for that hint; once spilled, avoid growing twice for the same head.
+        const auto required = owner.size() + count;
+        if (required > inline_capacity) {
+            owner.reserve(required + additional_fields);
+        }
+        auto inherited = owner.size();
+        // A fresh table only grows, so index the retained lines directly.
+        // Replacing inherited lines may compact the table: index the immutable
+        // inputs in that case and resolve the destination only on a repeat.
+        const bool fresh = inherited == 0;
+        const auto slots = fresh && count <= inline_capacity ? 0 : std::bit_ceil(count * 2);
+        std::array<std::uint16_t, 2 * max_http_header_fields> local;
+        static_assert(max_http_header_fields <= (std::numeric_limits<std::uint16_t>::max)());
+        std::unique_ptr<std::size_t[]> overflow;
+        if (slots <= local.size()) {
+            std::fill_n(local.begin(), slots, std::uint16_t{0});
+        } else {
+            overflow = std::make_unique<std::size_t[]>(slots);
+        }
+        std::uint32_t seen = 0;
+        const auto previous_line = [&](std::size_t i, std::uint32_t bit) -> http_response_header* {
+            const auto name = fields[i].name();
+            if (slots == 0 || bit != 0) {
+                if (!fresh && (std::exchange(seen, seen | bit) & bit) == 0) {
+                    return nullptr;
+                }
+                const auto first = owner.find_header_index(name, bit);
+                return first ? owner.data() + *first : nullptr;
+            }
+            auto hash = detail::fnv1a_offset_basis;
+            for (const char byte : name) {
+                hash = detail::fnv1a_accumulate_byte(hash, http_ascii_to_lower(static_cast<unsigned char>(byte)));
+            }
+            const auto insert = [&]<typename index_type>(index_type* names) -> http_response_header* {
+                auto slot = static_cast<std::size_t>(hash) & (slots - 1);
+                while (names[slot] != 0) {
+                    const auto index = static_cast<std::size_t>(names[slot]) - 1;
+                    const auto previous = fresh ? owner.data()[index].name() : fields[index].name();
+                    if (http_ascii_equals_ignore_case(previous, name)) {
+                        return owner.data() + (fresh ? index : *owner.find_header_index(name, bit));
+                    }
+                    slot = (slot + 1) & (slots - 1);
+                }
+                names[slot] = static_cast<index_type>((fresh ? owner.size() : i) + 1);
+                return nullptr;
+            };
+            return overflow ? insert(overflow.get()) : insert(local.data());
+        };
+
+        // Only the inherited prefix can shrink. The new suffix is in input
+        // order; replacements and coalesced cookies consume no suffix slot.
+        enum class action : std::uint8_t {
+            replaced,
+            stored,
+            copy,
+        };
+        detail::http_header_descriptor_storage<action, max_http_header_fields> actions;
+        actions.reserve(count);
+        text_plan packed;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto name = fields[i].name();
+            const auto value = fields[i].value();
+            const auto bit = validate_response_header_field(name, value);
+            auto* const first = previous_line(i, bit);
+            if (bit == detail::response_header_set_cookie) {
+                const auto before = owner.size();
+                write_field(owner, name, value, bit, first != nullptr);
+                if (before > owner.size()) {
+                    inherited -= before - owner.size();
+                }
+                actions.append(before < owner.size() ? action::stored : action::replaced);
+                continue;
+            }
+            if (first != nullptr) {
+                require_appendable(bit);
+                first->append_ = true;
+            } else if (inherited != 0) {
+                auto* const end = owner.data() + inherited;
+                auto* const existing = std::find_if(owner.data(), end, [&](const http_response_header& field) {
+                    return detail::response_header_matches(field, name, bit);
+                });
+                if (existing != end) {
+                    const auto before = owner.size();
+                    owner.replace_header(*existing, owner.make_header(name, value, bit));
+                    inherited -= before - owner.size();
+                    actions.append(action::replaced);
+                    continue;
+                }
+            }
+
+            // No value lookup is needed for non-cookie additions. Borrow
+            // names just until the one allocation for their text succeeds.
+            auto field = make_static_header(name, value, bit);
+            if (field || owner.bulk_) {
+                if (!field) {
+                    field = owner.make_owned_header(name, value, bit);
+                }
+                actions.append(action::stored);
+            } else {
+                packed.add(name.size() + value.size());
+                field = detail::http_response_header_access::make(name.data(), static_cast<std::uint32_t>(name.size()), 0, bit, false);
+                actions.append(action::copy);
+            }
+            field->append_ = first != nullptr;
+            owner.record_known_header_index(bit, owner.size());
+            owner.append_prepared_header(*field);
+        }
+        auto block = packed.allocate();
+        if (block) {
+            auto* cursor = block.get();
+            auto* destination = owner.data() + inherited;
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto step = actions.view()[i];
+                if (step == action::copy) {
+                    packed.copy(*destination, fields[i], cursor);
+                }
+                if (step != action::replaced) {
+                    ++destination;
+                }
+            }
+            packed.commit(owner, std::move(block));
+        }
+    }
+
+    static void require_appendable(std::uint32_t bit) {
+        if (detail::response_header_append_forbidden(bit)) {
+            throw std::invalid_argument("HTTP response header cannot be appended");
+        }
+    }
+
+    static void write_field(http_response_headers& owner, std::string_view key, std::string_view value, std::uint32_t known_bit, bool append) {
+        if (append) {
+            require_appendable(known_bit);
+            if (known_bit == detail::response_header_set_cookie) {
+                key = "Set-Cookie";
+                if (auto* retained = owner.find_set_cookie_header(value)) {
+                    owner.assign(*retained, key, value, known_bit);
+                    retained->append_ = true;
+                    return;
+                }
+            }
+            owner.append_occurrence(owner.make_header(key, value, known_bit));
+            return;
+        }
+        (void)owner.upsert_header(key, known_bit, [&](http_response_header* existing) -> http_response_header& {
+            if (existing != nullptr) {
+                owner.assign(*existing, key, value, known_bit);
+                return *existing;
+            }
+            return owner.append_header(owner.make_header(key, value, known_bit));
+        });
+    }
 
     explicit descriptor_stage(http_response_headers& owner) noexcept :
         owner_(owner),
@@ -1193,7 +1370,7 @@ void http_response_headers::content_type(http_content_type type) {
     publish_header(detail::static_content_type_header(type));
 }
 
-void detail::http_response_default_headers_access::set_content_type(http_response& response, http_content_type content_type) {
+void detail::http_response_header_batch_access::set_content_type(http_response& response, http_content_type content_type) {
     auto& headers = response.headers_;
     if ((headers.known_header_bits_ & detail::response_header_content_type) == 0) {
         const auto index = headers.size();
@@ -1202,7 +1379,7 @@ void detail::http_response_default_headers_access::set_content_type(http_respons
     }
 }
 
-void detail::http_response_default_headers_access::set_plain_text(http_response& response) {
+void detail::http_response_header_batch_access::set_plain_text(http_response& response) {
     static constexpr auto nosniff_header = detail::static_response_header("X-Content-Type-Options", "X-Content-Type-Optionsnosniff", 0);
     auto& headers = response.headers_;
     if (headers.empty()) {
@@ -1241,28 +1418,24 @@ void http_response_headers::publish_header(http_response_header prepared) {
 
 void http_response_headers::header(std::string_view key, std::string_view value, http_response_header_mode mode) {
     const auto known_bit = validate_response_header_field(key, value);
-    if (response_header_mode_appends(mode)) {
-        if (detail::response_header_append_forbidden(known_bit)) {
-            throw std::invalid_argument("HTTP response header cannot be appended");
-        }
-        if (known_bit == detail::response_header_set_cookie) {
-            key = "Set-Cookie";
-            if (auto* retained = find_set_cookie_header(value)) {
-                assign(*retained, key, value, known_bit);
-                retained->append_ = true;
-                return;
-            }
-        }
-        append_occurrence(make_header(key, value, known_bit));
+    descriptor_stage::write_field(*this, key, value, known_bit, response_header_mode_appends(mode));
+}
+
+void detail::http_response_header_batch_access::apply_fields(http_response_headers& candidate, std::span<const http_header_view> fields, std::size_t additional_fields) {
+    // With at most one name comparison, direct writes cost less than staging.
+    if (fields.size() > 2) {
+        http_response_headers::descriptor_stage::apply_fields(candidate, fields, additional_fields);
         return;
     }
-    (void)upsert_header(key, known_bit, [&](http_response_header* existing) -> http_response_header& {
-        if (existing != nullptr) {
-            assign(*existing, key, value, known_bit);
-            return *existing;
+    if (!fields.empty()) {
+        const auto& first = fields.front();
+        candidate.header(first.name(), first.value());
+        if (fields.size() == 2) {
+            const auto& second = fields.back();
+            const auto mode = http_ascii_equals_ignore_case(first.name(), second.name()) ? http_response_header_mode::append : http_response_header_mode::replace;
+            candidate.header(second.name(), second.value(), mode);
         }
-        return append_header(make_header(key, value, known_bit));
-    });
+    }
 }
 
 void http_response_headers::remove_header(std::string_view key) {

@@ -739,6 +739,10 @@ public:
     ruvia::task<void> pipe(ruvia::context& c) {
         auto response = unwrap_client(co_await c.http_client("source").get("/fluent/stream-source").send());
         auto forwarding = response.pipe_to(c);
+        // The first upstream Link replaces both stale lines; only subsequent
+        // upstream occurrences append. An unrelated local field survives.
+        const std::array fields{ruvia::http_header_view{"link", "</stale>"}, ruvia::http_header_view{"X-Local", "preserved"}, ruvia::http_header_view{"LINK", "</also-stale>"}};
+        (void)c.stream({.headers_ = fields});
         auto moved = std::move(response);
         check_client(co_await std::move(forwarding));
         if (!unwrap_client(moved.body().verify_complete())) {
@@ -1037,6 +1041,7 @@ TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
                 auto piped = unwrap_client(co_await origin.get("/fluent/pipe").send());
                 EXPECT_TRUE(piped.status() == ruvia::http_status::created);
                 EXPECT_TRUE(piped.header("x-stream-source") == "retained");
+                EXPECT_EQ(piped.header("x-local"), "preserved");
                 EXPECT_TRUE(piped.header("content-type") == "application/octet-stream");
                 EXPECT_TRUE(piped.header("date") == "Thu, 01 Jan 1970 00:00:00 GMT");
                 std::size_t links = 0;

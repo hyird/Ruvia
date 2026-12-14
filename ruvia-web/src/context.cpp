@@ -33,6 +33,7 @@
 #include "request_cookie.h"
 #include "request_negotiation.h"
 #include "response_coding_policy.h"
+#include "response_header_batch.h"
 #include "route_table.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/blocking_pool.h"
@@ -71,24 +72,12 @@ namespace ruvia {
 
 namespace {
 
-void apply_response_options(http_response& response, const response_options& options);
+void apply_response_options(http_response& response, const response_options& options, std::optional<http_content_type> default_type = std::nullopt);
 
 constexpr std::string_view sse_media_type = "text/event-stream";
 
-// text() and stream_text(): plain UTF-8 text plus nosniff, so a browser never
-// sniffs application text into an active content type. An
-// X-Content-Type-Options the application set keeps its value.
-void set_default_content_type(http_response& response, http_content_type content_type) {
-    detail::http_response_default_headers_access::set_content_type(response, content_type);
-}
-
-void mark_plain_text_defaults(http_response& response) {
-    detail::http_response_default_headers_access::set_plain_text(response);
-}
-
 [[nodiscard]] http_response make_owned_json_response(std::string&& body, const response_options& options) {
-    auto response = detail::make_response(options);
-    set_default_content_type(response, http_content_type::application_json);
+    auto response = detail::make_response(options, http_content_type::application_json);
     response.body(std::move(body));
     return response;
 }
@@ -261,16 +250,14 @@ http_response request_exchange<host_type>::body(static_text body, response_optio
 
 template <typename host_type>
 http_response request_exchange<host_type>::text(outbound_bytes body, response_options options) const {
-    auto response = detail::make_response(options);
-    mark_plain_text_defaults(response);
+    auto response = detail::make_response(options, http_content_type::text_plain_utf8);
     response.body(std::move(body).take_text());
     return response;
 }
 
 template <typename host_type>
 http_response request_exchange<host_type>::text(static_text body, response_options options) const {
-    auto response = detail::make_response(options);
-    mark_plain_text_defaults(response);
+    auto response = detail::make_response(options, http_content_type::text_plain_utf8);
     response.static_body(body);
     return response;
 }
@@ -297,7 +284,7 @@ response_stream_writer& request_exchange<host_type>::stream_text(response_option
     auto& writer = stream(head);
     auto& context_value = exchange();
     if (!writer.committed() && !context_value.response_output().committed()) {
-        mark_plain_text_defaults(context_value.response_state().stream_head());
+        detail::http_response_header_batch_access::set_plain_text(context_value.response_state().stream_head());
     }
     return writer;
 }
@@ -337,16 +324,14 @@ http_response request_exchange<host_type>::json_raw(static_text body, response_o
 
 template <typename host_type>
 http_response request_exchange<host_type>::html(outbound_bytes body, response_options options) const {
-    auto response = detail::make_response(options);
-    set_default_content_type(response, http_content_type::text_html_utf8);
+    auto response = detail::make_response(options, http_content_type::text_html_utf8);
     response.body(std::move(body).take_text());
     return response;
 }
 
 template <typename host_type>
 http_response request_exchange<host_type>::html(static_text body, response_options options) const {
-    auto response = detail::make_response(options);
-    set_default_content_type(response, http_content_type::text_html_utf8);
+    auto response = detail::make_response(options, http_content_type::text_html_utf8);
     response.static_body(body);
     return response;
 }
@@ -536,16 +521,13 @@ void write_priority(http_response& response, http_priority_fields fields_value) 
     return authority.substr(0, authority.find_first_of("/?#")).find('\\') != std::string_view::npos;
 }
 
-void apply_response_options(http_response& response, const response_options& options) {
+void apply_response_options(http_response& response, const response_options& options, std::optional<http_content_type> default_type) {
     if (options.status_) {
         response.status(*options.status_);
     }
-    const auto fields = options.headers_.view();
-    for (auto field = fields.begin(); field != fields.end(); ++field) {
-        const bool repeated = std::any_of(fields.begin(), field, [&](const http_header_view& previous) {
-            return http_ascii_equals_ignore_case(previous.name(), field->name());
-        });
-        response.header(field->name(), field->value(), repeated ? http_response_header_mode::append : http_response_header_mode::replace);
+    if (!options.headers_.empty()) {
+        const auto defaults = static_cast<std::size_t>(default_type.has_value()) + static_cast<std::size_t>(default_type == http_content_type::text_plain_utf8);
+        detail::http_response_header_batch_access::apply_fields(response, options.headers_.view(), defaults + static_cast<std::size_t>(options.priority_.has_value()));
     }
     for (const auto& cookie : options.cookies_) {
         write_cookie(response, cookie);
@@ -553,13 +535,18 @@ void apply_response_options(http_response& response, const response_options& opt
     if (options.priority_) {
         write_priority(response, *options.priority_);
     }
+    if (default_type == http_content_type::text_plain_utf8) {
+        detail::http_response_header_batch_access::set_plain_text(response);
+    } else if (default_type) {
+        detail::http_response_header_batch_access::set_content_type(response, *default_type);
+    }
 }
 
 }  // namespace
 
-http_response detail::make_response(const response_options& options) {
+http_response detail::make_response(const response_options& options, std::optional<http_content_type> default_type) {
     http_response response;
-    apply_response_options(response, options);
+    apply_response_options(response, options, default_type);
     return response;
 }
 

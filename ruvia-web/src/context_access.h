@@ -243,7 +243,7 @@ private:
 // A fresh response carrying `options`: status, header lines (the first line of
 // a name replaces, later ones append), cookies (signed when secret_ is set)
 // and priority. Throws for invalid input before anything else is touched.
-[[nodiscard]] http_response make_response(const response_options& options);
+[[nodiscard]] http_response make_response(const response_options& options, std::optional<http_content_type> default_type = std::nullopt);
 
 [[nodiscard]] inline bool is_default_response_options(const response_options& options) noexcept {
     return !options.status_ && options.headers_.empty() && options.cookies_.empty() && !options.priority_;
@@ -564,8 +564,7 @@ struct context_access final {
     [[nodiscard]] static task<http_response> static_file_resolved(context& context_value, const static_root& root, const static_root_entry& base_entry, std::string_view content_type_value, static_file_selection_mode mode, http_response head);
 
     [[nodiscard]] static http_response make_static_json_response(static_text json_body, const response_options& options) {
-        auto response = make_response(options);
-        http_response_default_headers_access::set_content_type(response, http_content_type::application_json);
+        auto response = make_response(options, http_content_type::application_json);
         response.static_body(json_body);
         return response;
     }
