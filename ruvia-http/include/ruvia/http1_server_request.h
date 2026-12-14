@@ -1,15 +1,14 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
-#include <utility>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decode_step.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
-#include "ruvia/http_request_content_plan.h"
 #include "ruvia/http_request_expectation.h"
 
 namespace ruvia {
@@ -130,13 +129,13 @@ private:
     http_request request_;
     http1_request_body_plan body_plan_{http1_message_framing::no_content(), http_request_expectations{}};
     http1_request_connection_plan connection_plan_{http1_request_connection_plan::http11_close()};
-    // Resumable scan progress: leading empty-line bytes already skipped, the
-    // end of the request-line once accepted, and the input size the last
-    // incomplete parse classified. Each input byte is thereby classified once
-    // across repeated parse() calls.
+    // Only offsets survive need_input: the next buffer may have relocated.
     std::size_t leading_bytes_{0};
     std::size_t request_line_end_{0};
     std::size_t scanned_bytes_{0};
+    std::uint16_t method_bytes_{0};
+    std::uint16_t field_lines_{0};
+    http_protocol_version line_version_{http_protocol_version::http11};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
     codec_state state_{codec_state::active};
     bool request_clean_{true};

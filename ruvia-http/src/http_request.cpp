@@ -26,7 +26,7 @@ http_request& http_request::operator=(http_request&& other) noexcept {
     }
     // Publish the whole request before an old descriptor's allocator can
     // reenter. The return reference is fixed before retired storage is freed.
-    http_request retired(std::move(*this));
+    auto retired = detail::http_request_access::retire_headers(*this);
     std::destroy_at(this);
     std::construct_at(this, std::move(other));
     return *this;
@@ -34,18 +34,18 @@ http_request& http_request::operator=(http_request&& other) noexcept {
 
 std::optional<std::string_view> http_request::header(std::string_view name) const& noexcept {
     const auto kind = detail::classify_http_field(name);
+    const auto fields = headers();
     if (kind != detail::http_field_kind::other) {
-        const auto known_slot = detail::http_field_kind_known_slot(kind);
-        const auto index = cached_headers_[known_slot];
-        if (index == 0 || index > headers_.size()) {
+        const auto index = headers_.first_index(detail::http_field_kind_known_slot(kind));
+        if (index == fields.size()) {
             return std::nullopt;
         }
-        return headers_[index - 1].value();
+        return fields[index].value();
     }
 
-    for (std::size_t index = 0; index < headers_.size(); ++index) {
-        if (headers_.kind_at(index) == detail::http_field_kind::other && http_ascii_equals_ignore_case(headers_[index].name(), name)) {
-            return headers_[index].value();
+    for (std::size_t index = 0; index < fields.size(); ++index) {
+        if (headers_.kind_at(index) == detail::http_field_kind::other && http_ascii_equals_ignore_case(fields[index].name(), name)) {
+            return fields[index].value();
         }
     }
 
@@ -54,22 +54,23 @@ std::optional<std::string_view> http_request::header(std::string_view name) cons
 
 http_unique_field_lookup http_request::unique_header(std::string_view name) const& noexcept {
     const auto kind = detail::classify_http_field(name);
+    const auto fields = headers();
     if (kind != detail::http_field_kind::other) {
         const auto known_slot = detail::http_field_kind_known_slot(kind);
-        const auto index = cached_headers_[known_slot];
-        if (index == 0 || index > headers_.size()) {
+        const auto index = headers_.first_index(known_slot);
+        if (index == fields.size()) {
             return {};
         }
         if (headers_.has_repeated_known_slot(known_slot)) {
             return {.status_ = unique_lookup_status::repeated};
         }
-        return {.status_ = unique_lookup_status::found, .value_ = headers_[index - 1].value()};
+        return {.status_ = unique_lookup_status::found, .value_ = fields[index].value()};
     }
 
     http_unique_field_lookup result;
-    for (std::size_t index = 0; index < headers_.size() && result.status_ != unique_lookup_status::repeated; ++index) {
-        if (headers_.kind_at(index) == detail::http_field_kind::other && http_ascii_equals_ignore_case(headers_[index].name(), name)) {
-            result.add_occurrence(headers_[index].value());
+    for (std::size_t index = 0; index < fields.size() && result.status_ != unique_lookup_status::repeated; ++index) {
+        if (headers_.kind_at(index) == detail::http_field_kind::other && http_ascii_equals_ignore_case(fields[index].name(), name)) {
+            result.add_occurrence(fields[index].value());
         }
     }
     return result;

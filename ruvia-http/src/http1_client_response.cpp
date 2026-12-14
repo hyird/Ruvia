@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -10,7 +9,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
 
 #include "http1_head.h"
 #include "http_connection_fields.h"
@@ -82,7 +80,8 @@ struct http1_client_parsed_response_head final {
     http_content_length_state content_length_;
     http_transfer_encoding_state transfer_encoding_;
 
-    http_header_descriptor_storage<parsed_response_field, http1_inline_field_count> headers_;
+    // Two compact slices and the unfolding tag keep 64 inline slots within 640 bytes.
+    http_header_descriptor_storage<parsed_response_field, 64> headers_;
     std::optional<std::string> unfolded_;
     std::size_t total_field_bytes_{0};
 };
@@ -213,11 +212,11 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
         }
     }
 
-    const auto header_bytes = detail::find_http_header_end(buffer, header_scan_offset_);
+    const auto fields_begin = status_line_end_ + 2;
+    const auto scan = status_line_ ? detail::scan_http1_field_section(buffer, (std::max)(fields_begin, header_scan_offset_)) : detail::http1_field_section_scan{};
+    const auto header_bytes = scan.head_bytes_;
     if (header_bytes == std::string_view::npos) {
-        // A field line ending in a bare LF can never complete the
-        // CRLF-delimited head (RFC 9112 section 2.2).
-        if (status_line_ && detail::has_http_bare_line_feed(buffer, (std::max)(status_line_end_ + 2, header_scan_offset_))) {
+        if (scan.bare_lf_) {
             return fail(http1_client_response_parse_error::invalid_header);
         }
         if (buffer.size() >= max_http_header_bytes) {
@@ -226,14 +225,8 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
         header_scan_offset_ = buffer.size();
         return http1_client_response_parse_result(0, decode_need_input{});
     }
-    // A complete head holds a line feed, so its status line was validated
-    // above unless the input broke the same-prefix contract of parse().
     // A retry after an allocation failure rescans from the start.
-    if (!status_line_) {
-        throw std::logic_error("HTTP/1 client response input does not extend the previous prefix");
-    }
     const auto status_line = *status_line_;
-    const auto fields_begin = status_line_end_ + 2;
     header_scan_offset_ = 0;
     status_line_.reset();
     status_line_end_ = 0;

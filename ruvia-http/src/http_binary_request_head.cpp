@@ -90,15 +90,15 @@ http_request http_stream_request_head_event::build_request(borrowed_text body) c
     }
     http_request_access::set_body(request, as_bytes(body.view()));
 
-    http_request_access::reserve_headers(request, headers_.size() + static_cast<std::size_t>(synthesize_host_) + static_cast<std::size_t>(has_cookie_));
+    http_request_access::header_writer writer(request, headers_.size() + static_cast<std::size_t>(synthesize_host_) + static_cast<std::size_t>(has_cookie_));
     for (const auto& header : headers_) {
-        http_request_access::add_header(request, http_header_view{slice({header.name_offset_, header.name_size_}), slice({header.value_offset_, header.value_size_})}, header.kind_);
+        writer.append(http_header_view{slice({header.name_offset_, header.name_size_}), slice({header.value_offset_, header.value_size_})}, header.kind_);
     }
     if (synthesize_host_) {
-        http_request_access::add_header(request, http_header_view{"host", slice(authority_)}, http_field_kind::host);
+        writer.append(http_header_view{"host", slice(authority_)}, http_field_kind::host);
     }
     if (has_cookie_) {
-        http_request_access::add_header(request, http_header_view{"cookie", slice(cookie_)}, http_field_kind::cookie);
+        writer.append(http_header_view{"cookie", slice(cookie_)}, http_field_kind::cookie);
     }
     return request;
 }

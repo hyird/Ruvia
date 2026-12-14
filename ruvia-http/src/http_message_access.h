@@ -1,13 +1,16 @@
 #pragma once
 
-#include <concepts>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
+#include <variant>
 
 #include "http_field_kind.h"
 #include "http_field_text.h"
@@ -23,57 +26,43 @@
 namespace ruvia::detail {
 
 struct http_request_access final {
-    static constexpr std::size_t cached_header_slots = http_request::cached_header_slots;
-    static_assert(cached_header_slots == http_field_kind_count - 1);
+    static_assert(http_request_header_block::known_slots == http_field_kind_count - 1);
 
     [[nodiscard]] static http_request make() noexcept {
         return http_request();
     }
 
-    [[nodiscard]] static constexpr std::size_t known_header_slot(http_field_kind name) noexcept {
-        const auto slot = http_field_kind_known_slot(name);
-        return slot < cached_header_slots ? slot : cached_header_slots;
-    }
-
+    // All callers supply a known kind, never http_field_kind::other.
     [[nodiscard]] static std::string_view known_header(const http_request& request, http_field_kind name) noexcept {
-        const auto slot = known_header_slot(name);
-        if (slot >= cached_header_slots) {
-            return {};
-        }
-        const auto index = request.cached_headers_[slot];
-        return index != 0 && index <= request.headers_.size() ? request.headers_[index - 1].value() : std::string_view{};
+        const auto fields = request.headers();
+        const auto first = request.headers_.first_index(http_field_kind_known_slot(name));
+        return first == fields.size() ? std::string_view{} : fields[first].value();
     }
 
     [[nodiscard]] static bool has_known_header(const http_request& request, http_field_kind name) noexcept {
-        const auto slot = known_header_slot(name);
-        return slot < cached_header_slots && request.cached_headers_[slot] != 0 && request.cached_headers_[slot] <= request.headers_.size();
+        return (request.headers_.present_ & http_field_kind_known_bit(name)) != 0;
     }
 
     [[nodiscard]] static bool has_repeated_known_header(const http_request& request, http_field_kind name) noexcept {
-        const auto slot = known_header_slot(name);
-        return slot < cached_header_slots && request.headers_.has_repeated_known_slot(slot);
+        return request.headers_.has_repeated_known_slot(http_field_kind_known_slot(name));
     }
 
-    // Visits the value of every field line of known kind `name` in wire order and
-    // returns false as soon as the visitor does. A non-repeated field is served
-    // from the cache; repeated fields scan from the cached first line.
     template <typename visitor_type>
     static bool visit_known_headers(const http_request& request, http_field_kind name, visitor_type&& visitor) {
-        const auto slot = known_header_slot(name);
-        if (slot >= cached_header_slots) {
+        const auto slot = http_field_kind_known_slot(name);
+        const auto headers = request.headers();
+        const auto first = request.headers_.first_index(slot);
+        if (first == headers.size()) {
             return true;
         }
-        const auto headers = request.headers_.fields();
-        const std::size_t first_index = request.cached_headers_[slot];
-        if (first_index == 0 || first_index > headers.size()) {
-            return true;
+        if (!visitor(headers[first].value())) {
+            return false;
         }
-        if (!request.headers_.has_repeated_known_slot(slot)) {
-            return visitor(headers[first_index - 1].value());
-        }
-        for (std::size_t i = first_index - 1; i < headers.size(); ++i) {
-            if (request.headers_.kind_at(i) == name && !visitor(headers[i].value())) {
-                return false;
+        if (request.headers_.has_repeated_known_slot(slot)) {
+            for (std::size_t i = first + 1; i < headers.size(); ++i) {
+                if (request.headers_.kind_at(i) == name && !visitor(headers[i].value())) {
+                    return false;
+                }
             }
         }
         return true;
@@ -121,25 +110,81 @@ struct http_request_access final {
         request.protocol_version_ = protocol_version;
     }
 
-    // Call once after syntax validation, with the exact semantic field count.
-    static void reserve_headers(http_request& request, std::size_t count) {
-        if (count > (std::numeric_limits<std::uint16_t>::max)() || !request.headers_.empty()) {
-            throw std::logic_error("invalid request header block reservation");
+    // Only the allocation needs to outlive replacement of the request.
+    [[nodiscard]] static http_request_header_block::heap_fields::allocation retire_headers(http_request& request) noexcept {
+        if (auto* heap = std::get_if<http_request_header_block::heap_fields>(&request.headers_.storage_)) {
+            return std::move(heap->views_);
         }
-        request.headers_.reserve(count);
+        return {};
     }
 
-    static void reserve_headers_for_reuse(http_request& request, std::size_t count) {
-        if (count > (std::numeric_limits<std::uint16_t>::max)() || !request.headers_.empty()) {
-            throw std::logic_error("invalid request header block reservation");
+    // The input budget bounds the whole section before the first write. Bind
+    // both arrays once; no growth or relocation is possible while filling them.
+    class header_writer final {
+    public:
+        header_writer(http_request& request, std::size_t count) :
+            block_(request.headers_),
+            count_(count) {
+            assert(block_.size_ == 0 && count <= max_http_header_fields);
+            using block = http_request_header_block;
+            auto* heap = std::get_if<block::heap_fields>(&block_.storage_);
+            if (heap == nullptr || !heap->views_ || count > heap->views_.get_deleter().capacity_) {
+                if (count <= block::inline_capacity) {
+                    auto& local = heap == nullptr ? std::get<block::inline_fields>(block_.storage_) : block_.storage_.emplace<block::inline_fields>();
+                    views_ = local.views_.data();
+                    kinds_ = local.kinds_.data();
+                    return;
+                }
+                // Allocate the array before the nonthrowing switch. Only
+                // append starts element lifetimes, including on reuse.
+                block::heap_fields::allocation views(std::allocator<http_header_view>{}.allocate(count), block::heap_fields::release{count});
+                if (heap == nullptr) {
+                    heap = &block_.storage_.emplace<block::heap_fields>(std::move(views));
+                } else {
+                    heap->views_.swap(views);
+                }
+            }
+            views_ = heap->views_.get();
+            kinds_ = heap->kinds_.data();
         }
-        if (count == 0) {
-            return;
-        }
-        request.headers_.reserve(count <= 32 ? (std::max)(count, std::size_t{16}) : count);
-    }
 
-    static void clear_for_reuse(http_request& request, std::uint16_t max_retained = 32) noexcept {
+        [[nodiscard]] bool full() const noexcept {
+            return block_.size_ == count_;
+        }
+
+        void append(const http_header_view& field, http_field_kind kind) noexcept {
+            assert(!full());
+            const auto index = block_.size_;
+            std::construct_at(views_ + index, field);
+            kinds_[index] = kind;
+            if (kind != http_field_kind::other) {
+                const auto bit = http_field_kind_known_bit(kind);
+                if ((block_.present_ & bit) == 0) {
+                    block_.first_[http_field_kind_known_slot(kind)] = static_cast<std::uint8_t>(index);
+                    block_.present_ |= bit;
+                } else {
+                    block_.repeated_ |= bit;
+                }
+            }
+            ++block_.size_;
+        }
+
+        // RFC 9112 §§3.2.2–3.3: the target overrides the one received Host.
+        void bind_host(std::string_view authority) noexcept {
+            const auto index = block_.first_index(http_field_kind_known_slot(http_field_kind::host));
+            if (index != block_.size_) {
+                views_[index] = http_header_view{views_[index].name(), authority};
+            }
+        }
+
+    private:
+        http_request_header_block& block_;
+        std::size_t count_;
+        http_header_view* views_;
+        http_field_kind* kinds_;
+    };
+
+    static void clear_for_reuse(http_request& request) noexcept {
         request.method_ = {};
         request.known_method_ = http_known_method::unknown;
         request.target_ = {};
@@ -150,22 +195,16 @@ struct http_request_access final {
         request.query_string_ = {};
         request.protocol_version_ = http_protocol_version::http11;
         request.target_form_ = http_request_target_form::origin;
-        request.headers_.clear_retaining_small(max_retained);
-        request.cached_headers_.fill(0);
         request.body_ = {};
-    }
-
-    // The section budget and reservation already cover every field in this pass.
-    static void add_header(http_request& request, http_header_view header_value, http_field_kind kind) {
-        const auto known_slot = known_header_slot(kind);
-        request.headers_.append(header_value, known_slot < cached_header_slots ? kind : http_field_kind::other);
-        if (known_slot < cached_header_slots) {
-            // One-based index of the first occurrence: singular getters pick the first field line.
-            if (request.cached_headers_[known_slot] != 0) {
-                request.headers_.mark_repeated_known_slot(known_slot);
-            } else {
-                request.cached_headers_[known_slot] = static_cast<std::uint16_t>(request.headers_.size());
-            }
+        auto& block = request.headers_;
+        block.size_ = 0;
+        block.present_ = 0;
+        block.repeated_ = 0;
+        constexpr std::size_t max_retained = 32;
+        const auto* heap = std::get_if<http_request_header_block::heap_fields>(&block.storage_);
+        if (heap != nullptr && heap->views_.get_deleter().capacity_ > max_retained) {
+            auto retired = retire_headers(request);
+            block.storage_.emplace<http_request_header_block::inline_fields>();
         }
     }
 

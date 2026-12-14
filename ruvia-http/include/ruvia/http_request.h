@@ -1,17 +1,16 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <new>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 #include <tl/expected.hpp>
 
@@ -133,153 +132,82 @@ enum class http_field_kind : std::uint8_t;
 
 struct http_request_access;
 
-// Owns field descriptors and the parser's http_field_kind for each field.
-// Kinds sit in the same arrays so Cookie/Accept scans do not re-classify
-// names. Up to 16 fields live inline with zero heap allocation; larger requests
-// spill to heap arrays. Moving this block never allocates.
+// Only one descriptor array is active. When views spill, their inline space
+// holds all classification tags; the allocation contains only typed views.
 class http_request_header_block final {
 public:
-    static constexpr std::uint16_t inline_capacity = 16;
-
     http_request_header_block() noexcept = default;
     http_request_header_block(const http_request_header_block&) = delete;
     http_request_header_block& operator=(const http_request_header_block&) = delete;
     http_request_header_block(http_request_header_block&& other) noexcept :
-        heap_storage_(std::move(other.heap_storage_)),
-        size_(std::exchange(other.size_, std::uint16_t{0})),
-        capacity_(heap_storage_ != nullptr ? std::exchange(other.capacity_, inline_capacity) : inline_capacity),
-        repeated_known_bits_(std::exchange(other.repeated_known_bits_, std::uint32_t{0})) {
-        if (heap_storage_ == nullptr) {
-            for (std::size_t i = 0; i < size_; ++i) {
-                inline_fields_[i] = other.inline_fields_[i];
-                inline_kinds_[i] = other.inline_kinds_[i];
-            }
-        }
-    }
-    http_request_header_block& operator=(http_request_header_block&& other) noexcept {
-        if (this != &other) {
-            release();
-            heap_storage_ = std::move(other.heap_storage_);
-            size_ = std::exchange(other.size_, std::uint16_t{0});
-            capacity_ = heap_storage_ != nullptr ? std::exchange(other.capacity_, inline_capacity) : inline_capacity;
-            repeated_known_bits_ = std::exchange(other.repeated_known_bits_, std::uint32_t{0});
-            if (heap_storage_ == nullptr) {
-                for (std::size_t i = 0; i < size_; ++i) {
-                    inline_fields_[i] = other.inline_fields_[i];
-                    inline_kinds_[i] = other.inline_kinds_[i];
-                }
-            }
-        }
-        return *this;
-    }
+        storage_(std::move(other.storage_)),
+        first_(other.first_),
+        present_(std::exchange(other.present_, 0)),
+        repeated_(std::exchange(other.repeated_, 0)),
+        size_(std::exchange(other.size_, 0)) {}
+    http_request_header_block& operator=(http_request_header_block&&) = delete;
     ~http_request_header_block() = default;
 
-    [[nodiscard]] std::size_t size() const noexcept {
-        return size_;
-    }
-    [[nodiscard]] bool empty() const noexcept {
-        return size_ == 0;
-    }
-    [[nodiscard]] const http_header_view& operator[](std::size_t index) const& noexcept RUVIA_LIFETIMEBOUND {
-        return field_data()[index];
-    }
-    const http_header_view& operator[](std::size_t) const&& = delete;
-    [[nodiscard]] http_field_kind kind_at(std::size_t index) const noexcept {
-        return kind_data()[index];
-    }
     [[nodiscard]] std::span<const http_header_view> fields() const& noexcept RUVIA_LIFETIMEBOUND {
-        return {field_data(), size_};
+        if (const auto* heap = std::get_if<heap_fields>(&storage_)) {
+            return {heap->views_.get(), size_};
+        }
+        return {std::get<inline_fields>(storage_).views_.data(), size_};
     }
     std::span<const http_header_view> fields() const&& = delete;
-    void mark_repeated_known_slot(std::size_t slot) noexcept {
-        if (slot < 32U) {
-            repeated_known_bits_ |= (std::uint32_t{1} << slot);
+
+    [[nodiscard]] http_field_kind kind_at(std::size_t index) const noexcept {
+        if (const auto* heap = std::get_if<heap_fields>(&storage_)) {
+            return heap->kinds_[index];
         }
+        return std::get<inline_fields>(storage_).kinds_[index];
     }
+
+    // Slots are known field kinds only. Index 255 is a real position, not
+    // a sentinel; the presence mask distinguishes absence from position zero.
+    [[nodiscard]] std::size_t first_index(std::size_t slot) const noexcept {
+        return (present_ & (std::uint32_t{1} << slot)) != 0 ? first_[slot] : size_;
+    }
+
     [[nodiscard]] bool has_repeated_known_slot(std::size_t slot) const noexcept {
-        return slot < 32U && (repeated_known_bits_ & (std::uint32_t{1} << slot)) != 0;
-    }
-
-    void reserve(std::size_t count) {
-        if (count > (std::numeric_limits<std::uint16_t>::max)()) {
-            throw std::logic_error("request header block exceeds field limit");
-        }
-        if (count <= capacity_) {
-            return;
-        }
-        static_assert(alignof(http_header_view) >= alignof(http_field_kind));
-        static_assert(std::is_trivially_destructible_v<http_header_view> && std::is_trivially_destructible_v<http_field_kind>);
-        const std::size_t kind_bytes = count * sizeof(http_field_kind);
-        const std::size_t kind_slots = (kind_bytes + sizeof(storage_slot) - 1) / sizeof(storage_slot);
-        auto replacement = std::make_unique_for_overwrite<storage_slot[]>(count + kind_slots);
-        auto* const new_fields = reinterpret_cast<http_header_view*>(replacement.get());
-        auto* const new_kinds = reinterpret_cast<http_field_kind*>(replacement.get() + count);
-        for (std::size_t i = 0; i < count; ++i) {
-            std::construct_at(new_fields + i);
-            std::construct_at(new_kinds + i);
-        }
-        const auto* const source_fields = field_data();
-        const auto* const source_kinds = kind_data();
-        for (std::size_t i = 0; i < size_; ++i) {
-            new_fields[i] = source_fields[i];
-            new_kinds[i] = source_kinds[i];
-        }
-        heap_storage_ = std::move(replacement);
-        capacity_ = static_cast<std::uint16_t>(count);
-    }
-
-    void append(http_header_view field, http_field_kind kind) {
-        if (size_ == (std::numeric_limits<std::uint16_t>::max)()) {
-            throw std::logic_error("request header block is full");
-        }
-        if (size_ == capacity_) {
-            reserve((std::min)(static_cast<std::size_t>((std::numeric_limits<std::uint16_t>::max)()), static_cast<std::size_t>(capacity_) * 2));
-        }
-        field_data()[size_] = field;
-        kind_data()[size_] = kind;
-        ++size_;
-    }
-
-    void clear_retaining_small(std::uint16_t max_retained = 32) noexcept {
-        if (capacity_ > max_retained) {
-            release();
-            return;
-        }
-        size_ = 0;
-        repeated_known_bits_ = 0;
+        return (repeated_ & (std::uint32_t{1} << slot)) != 0;
     }
 
 private:
-    struct alignas(http_header_view) storage_slot final {
-        std::byte bytes_[sizeof(http_header_view)];
+    friend struct http_request_access;
+    static constexpr std::size_t inline_capacity = 16;
+    static constexpr std::size_t known_slots = 32;
+    static_assert(max_http_header_fields - 1 <= (std::numeric_limits<std::uint8_t>::max)());
+
+    struct inline_fields final {
+        std::array<http_header_view, inline_capacity> views_;
+        std::array<http_field_kind, inline_capacity> kinds_;
     };
 
-    [[nodiscard]] http_header_view* field_data() noexcept {
-        return heap_storage_ != nullptr ? std::launder(reinterpret_cast<http_header_view*>(heap_storage_.get())) : inline_fields_.data();
-    }
-    [[nodiscard]] const http_header_view* field_data() const noexcept {
-        return heap_storage_ != nullptr ? std::launder(reinterpret_cast<const http_header_view*>(heap_storage_.get())) : inline_fields_.data();
-    }
-    [[nodiscard]] http_field_kind* kind_data() noexcept {
-        return heap_storage_ != nullptr ? std::launder(reinterpret_cast<http_field_kind*>(heap_storage_.get() + capacity_)) : inline_kinds_.data();
-    }
-    [[nodiscard]] const http_field_kind* kind_data() const noexcept {
-        return heap_storage_ != nullptr ? std::launder(reinterpret_cast<const http_field_kind*>(heap_storage_.get() + capacity_)) : inline_kinds_.data();
-    }
+    struct heap_fields final {
+        struct release final {
+            std::size_t capacity_;
 
-    void release() noexcept {
-        heap_storage_.reset();
-        size_ = 0;
-        capacity_ = inline_capacity;
-        repeated_known_bits_ = 0;
-    }
+            void operator()(http_header_view* views) const noexcept {
+                static_assert(std::is_trivially_destructible_v<http_header_view>);
+                std::allocator<http_header_view>{}.deallocate(views, capacity_);
+            }
+        };
 
-    std::array<http_header_view, inline_capacity> inline_fields_{};
-    std::array<http_field_kind, inline_capacity> inline_kinds_{};
-    std::unique_ptr<storage_slot[]> heap_storage_;
+        using allocation = std::unique_ptr<http_header_view[], release>;
+
+        explicit heap_fields(allocation views) noexcept :
+            views_(std::move(views)) {}
+
+        allocation views_;
+        std::array<http_field_kind, max_http_header_fields> kinds_{};
+    };
+
+    std::variant<inline_fields, heap_fields> storage_;
+    std::array<std::uint8_t, known_slots> first_{};
+    std::uint32_t present_{0};
+    std::uint32_t repeated_{0};
     std::uint16_t size_{0};
-    std::uint16_t capacity_{inline_capacity};
-    std::uint32_t repeated_known_bits_{0};
 };
 
 }  // namespace detail
@@ -406,28 +334,21 @@ public:
 private:
     friend struct detail::http_request_access;
 
-    static constexpr std::size_t cached_header_slots = 32;
-
     http_request() noexcept = default;
 
     std::string_view method_;
-    http_known_method known_method_{http_known_method::unknown};
     std::string_view target_;
     std::string_view scheme_;
     std::string_view authority_;
     std::string_view protocol_;
     std::string_view path_;
     std::string_view query_string_;
+    http_known_method known_method_{http_known_method::unknown};
     http_protocol_version protocol_version_{http_protocol_version::http11};
     http_request_target_form target_form_{http_request_target_form::origin};
     detail::http_request_header_block headers_{};
-    // One-based indices; zero means absent. No duplicated string views.
-    std::array<std::uint16_t, cached_header_slots> cached_headers_{};
     std::span<const std::byte> body_{};
 };
-
-// Header descriptors live on the heap rather than the request's coroutine frame.
-// The protocol field-count limit is independent of this object's layout.
 
 // Constructs a semantic request directly, without parsing a wire-format head.
 // Header names/values and body bytes are borrowed from the caller; the exact

@@ -1,7 +1,6 @@
 #include "ruvia/http1_server_request.h"
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -14,7 +13,6 @@
 #include "http1_head.h"
 #include "http_connection_fields.h"
 #include "http_field_kind.h"
-#include "http_field_text.h"
 #include "http_field_validation.h"
 #include "http_message_access.h"
 #include "http_message_framing_fields.h"
@@ -30,21 +28,15 @@ namespace ruvia::detail {
 
 namespace {
 
-struct parsed_request_header_slot final {
-    http1_field_slice name_;
-    http1_field_slice value_;
-    http_field_kind kind_;
-};
+// SP HTTP-version CRLF has the same width for every accepted minor version.
+constexpr auto request_line_suffix_bytes = std::string_view(" HTTP/1.1\r\n").size();
 
 struct parsed_request_line final {
-    std::string_view method_;
-    std::string_view target_;
+    std::uint16_t method_bytes_;
     http_protocol_version protocol_version_;
-    std::size_t bytes_;
 };
 
 struct parsed_request_header_block final {
-    http_header_descriptor_storage<parsed_request_header_slot, http1_inline_field_count> headers_;
     http_connection_options connection_options_;
     http_content_length_state content_length_;
     request_field_state fields_{request_field_framing::http1};
@@ -55,19 +47,8 @@ struct parsed_request_header_block final {
 // RFC 9112 section 2.2: skip leading CRLF empty lines, not bare LF.
 // They count toward the head limit. Resume after the already skipped bytes.
 [[nodiscard]] std::size_t http_request_leading_empty_line_bytes(std::string_view buffer, std::size_t skipped) noexcept;
-// find_http_header_end for a request head: the returned end is measured from
-// the start of buffer and includes the ignored leading empty lines, whose
-// count `leading_bytes` carries in (from an earlier call) and out.
-[[nodiscard]] std::size_t find_http_request_head_end(std::string_view buffer, std::size_t& leading_bytes, std::size_t search_offset) noexcept;
-// Classifies the request-line of a still incomplete head: a request-line error
-// once the first line after the leading empty lines is CRLF-terminated, or as
-// soon as its first byte cannot start a method token. Bytes before
-// search_offset were classified by an earlier call. An accepted line sets
-// request_line_end to the offset just past its CRLF; nullopt without it means
-// more input is needed.
-[[nodiscard]] std::optional<http_parse_error> classify_http_request_line_prefix(std::string_view buffer, std::size_t leading_bytes, std::size_t search_offset, std::size_t& request_line_end) noexcept;
-[[nodiscard]] tl::expected<parsed_request_line, http_parse_error> parse_request_line(std::string_view head) noexcept;
-[[nodiscard]] std::optional<http_parse_error> parse_header_fields(std::string_view section, http_protocol_version version, parsed_request_header_block& block);
+[[nodiscard]] tl::expected<parsed_request_line, http_parse_error> parse_request_line(std::string_view line) noexcept;
+[[nodiscard]] std::optional<http_parse_error> parse_header_fields(std::string_view section, http_protocol_version version, parsed_request_header_block& block, http_request_access::header_writer& writer);
 
 }  // namespace
 }  // namespace ruvia::detail
@@ -75,9 +56,6 @@ struct parsed_request_header_block final {
 namespace ruvia {
 namespace {
 
-using ruvia::detail::classify_http_request_line_prefix;
-using ruvia::detail::find_http_request_head_end;
-using ruvia::detail::has_http_bare_line_feed;
 using ruvia::detail::http_request_access;
 using ruvia::detail::parse_header_fields;
 using ruvia::detail::parse_request_line;
@@ -106,14 +84,6 @@ void apply_parsed_request_target(http_request& request, const http_request_targe
     http_request_access::set_scheme(request, target_view.scheme_);
     http_request_access::set_authority(request, target_view.authority_);
     http_request_access::set_target_form(request, target_view.form_);
-}
-
-// RFC 9112 sections 3.2.2 and 3.3 make the request-target authoritative for
-// absolute-form and authority-form. Host field lines bind to this value in
-// both headers() and the known-header cache so application code cannot
-// observe a conflicting Host value as a second routing truth.
-[[nodiscard]] std::string_view bound_host_field_value(const http_request_target_view& target_view, std::string_view value) noexcept {
-    return target_view.form_ == http_request_target_form::absolute || target_view.form_ == http_request_target_form::authority ? target_view.authority_ : value;
 }
 
 // True if a whitespace-separated word of `line` looks like an HTTP-version:
@@ -175,6 +145,7 @@ void http1_server_request_parser::reset() noexcept {
     leading_bytes_ = 0;
     request_line_end_ = 0;
     scanned_bytes_ = 0;
+    field_lines_ = 0;
     state_ = codec_state::active;
 }
 
@@ -197,55 +168,60 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     if (state_ != codec_state::active) {
         throw std::logic_error("HTTP/1 request parser is not active");
     }
-    // Only an allocation failure during publication can leave an active
-    // parser with partial metadata. A normal prefix already has empty plans.
-    if (!request_clean_) {
+    // An allocation failure can leave a partially populated request. A
+    // shortened prefix no longer has a matching count of completed lines.
+    if (!request_clean_ || buffer.size() < scanned_bytes_) {
         reset();
     }
-    // Bytes before header_search_offset were classified by an earlier call; a
-    // shorter buffer discards the progress it no longer covers.
-    const auto header_search_offset = (std::min)(scanned_bytes_, buffer.size());
-    leading_bytes_ = (std::min)(leading_bytes_, header_search_offset);
-    request_line_end_ = request_line_end_ <= header_search_offset ? request_line_end_ : 0;
-
-    const auto header_bytes = find_http_request_head_end(buffer, leading_bytes_, header_search_offset);
-    if (header_bytes == std::string_view::npos) {
-        if (request_line_end_ == 0) {
-            if (const auto error = classify_http_request_line_prefix(buffer, leading_bytes_, header_search_offset, request_line_end_)) {
-                return fail(*error);
+    const auto prefix = buffer.substr(0, max_http_header_bytes);
+    if (request_line_end_ == 0) {
+        leading_bytes_ = detail::http_request_leading_empty_line_bytes(prefix, leading_bytes_);
+        const auto start = prefix.substr(leading_bytes_);
+        const auto lf = prefix.find('\n', (std::max)(leading_bytes_, scanned_bytes_));
+        if (lf != std::string_view::npos) {
+            const auto line = parse_request_line(start.substr(0, lf + 1 - leading_bytes_));
+            if (!line) {
+                return fail(line.error());
             }
+            request_line_end_ = lf + 1;
+            method_bytes_ = line->method_bytes_;
+            line_version_ = line->protocol_version_;
+        } else if (!start.empty() && start != "\r" && !is_http_token_char(static_cast<unsigned char>(start.front()))) {
+            // A lone CR may still complete another leading empty line.
+            return fail(http_parse_error::invalid_request_line);
         }
-        // A field section line ending in a bare LF can never complete the
-        // CRLF-delimited head (RFC 9112 section 2.2); answer it at once rather
-        // than waiting for the header timeout.
-        if (request_line_end_ != 0 && has_http_bare_line_feed(buffer, (std::max)(request_line_end_, header_search_offset))) {
+    }
+
+    const auto scan = request_line_end_ != 0 ? detail::scan_http1_field_section(prefix, (std::max)(request_line_end_, scanned_bytes_)) : detail::http1_field_section_scan{};
+    const auto header_bytes = scan.head_bytes_;
+    if (header_bytes == std::string_view::npos) {
+        if (scan.bare_lf_) {
             return fail(http_parse_error::invalid_header);
         }
         if (buffer.size() >= max_http_header_bytes) {
-            return fail(classify_head_cap(buffer, leading_bytes_, request_line_end_));
+            return fail(classify_head_cap(prefix, leading_bytes_, request_line_end_));
         }
+        // Even a one-byte line per LF fits below the head byte cap.
+        field_lines_ = static_cast<std::uint16_t>(field_lines_ + scan.lines_);
         scanned_bytes_ = buffer.size();
         return http1_server_request_parse_result(0, decode_need_input{});
     }
 
-    // Keep each field's CRLF, excluding the leading and terminating empty lines.
-    const auto head = buffer.substr(leading_bytes_, header_bytes - leading_bytes_ - 2);
-    const auto line = parse_request_line(head);
-    if (!line) {
-        return fail(line.error());
-    }
-    const auto field_section = head.substr(line->bytes_);
-    const auto protocol_version = line->protocol_version_;
+    const auto field_section = prefix.substr(request_line_end_, header_bytes - request_line_end_ - 2);
+    const auto protocol_version = line_version_;
+    request_clean_ = false;
+    http_request_access::header_writer writer(request_, (std::min)(max_http_header_fields, field_lines_ + scan.lines_));
     parsed_request_header_block block;
-    if (const auto error = parse_header_fields(field_section, protocol_version, block)) {
+    if (const auto error = parse_header_fields(field_section, protocol_version, block, writer)) {
         return fail(*error);
     }
 
-    // The exact method token survives classification for extension methods.
-    request_clean_ = false;
-    http_request_access::set_method(request_, line->method_);
+    // Rebind the validated request line to this buffer, not a prior prefix.
+    const auto target_start = leading_bytes_ + method_bytes_ + 1;
+    const auto target = prefix.substr(target_start, request_line_end_ - detail::request_line_suffix_bytes - target_start);
+    http_request_access::set_method(request_, prefix.substr(leading_bytes_, method_bytes_));
     const auto known_method = request_.known_method();
-    http_request_access::set_target(request_, line->target_);
+    http_request_access::set_target(request_, target);
     http_request_access::set_protocol_version(request_, protocol_version);
     // Publish the version-specific request contract before any validation that
     // can fail after the version line itself has been accepted. The final
@@ -260,10 +236,13 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     // not condition trailers on it), so a bare TE is simply ignored.
 
     http_request_target_view target_view;
-    if (!parse_request_target(known_method, line->target_, target_view, request_target_policy_)) {
+    if (!parse_request_target(known_method, target, target_view, request_target_policy_)) {
         return fail(http_parse_error::invalid_request_target);
     }
     apply_parsed_request_target(request_, target_view);
+    if (target_view.form_ == http_request_target_form::absolute || target_view.form_ == http_request_target_form::authority) {
+        writer.bind_host(target_view.authority_);
+    }
     if (protocol_version == http_protocol_version::http11 && !block.fields_.seen(detail::http_field_kind::host)) {
         return fail(http_parse_error::missing_host);
     }
@@ -301,16 +280,6 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     }
     if (block.transfer_encoding_.unsupported()) {
         return fail(http_parse_error::unsupported_transfer_encoding);
-    }
-
-    const auto headers = block.headers_.view();
-    http_request_access::reserve_headers_for_reuse(request_, headers.size());
-    for (const auto& [name, raw_value, kind] : headers) {
-        auto value = raw_value.bind(field_section);
-        if (kind == detail::http_field_kind::host) {
-            value = bound_host_field_value(target_view, value);
-        }
-        http_request_access::add_header(request_, http_header_view{name.bind(field_section), value}, kind);
     }
 
     auto expectations = block.expectations_;
@@ -386,11 +355,8 @@ namespace {
     // resolving to one of their lines.
     http_field_section_budget budget;
     detail::request_field_state fields(binary_framing ? detail::request_field_framing::binary : detail::request_field_framing::http1);
-    // A successful budget charge grants a slot. Only initialized slots reach
-    // the commit pass, after every field has been validated.
-    std::array<detail::http_field_kind, max_http_header_fields> kinds;
-    for (std::size_t i = 0; i < headers.size(); ++i) {
-        const auto& header = headers[i];
+    http_request_access::header_writer writer(request, (std::min)(headers.size(), max_http_header_fields));
+    for (const auto& header : headers) {
         if (!is_valid_http_header_name(header.name()) || !is_valid_http_header_value(header.value())) {
             return tl::unexpected(http_parse_error::invalid_header);
         }
@@ -398,27 +364,21 @@ namespace {
             return tl::unexpected(http_parse_error::header_too_large);
         }
         const auto kind = detail::classify_http_field(header.name());
-        kinds[i] = kind;
         if (detail::validate_request_field(kind, header.value(), http_field_list_role::recipient, fields) != detail::request_field_status::ok) {
             return tl::unexpected(kind == detail::http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header);
         }
         if (binary_framing && kind == detail::http_field_kind::host && !target_view.authority_.empty() && !detail::authority_matches_host(target_view.authority_, header.value(), detail::http_uri_scheme_default_port(target_view.scheme_))) {
             return tl::unexpected(http_parse_error::invalid_host);
         }
+        writer.append(header, kind);
     }
 
     apply_parsed_request_target(request, target_view);
     if (!explicit_protocol.empty()) {
         http_request_access::set_protocol(request, http_canonical_extended_connect_protocol(explicit_protocol));
     }
-    http_request_access::reserve_headers(request, headers.size());
-    for (std::size_t i = 0; i < headers.size(); ++i) {
-        auto field = headers[i];
-        const auto kind = kinds[i];
-        if (kind == detail::http_field_kind::host && rebind_host) {
-            field = http_header_view{field.name(), target_view.authority_};
-        }
-        http_request_access::add_header(request, field, kind);
+    if (rebind_host) {
+        writer.bind_host(target_view.authority_);
     }
     http_request_access::set_body(request, body.view());
     return request;
@@ -460,39 +420,36 @@ bool should_drop_invalid_cleartext_http1_input(std::string_view buffer, http_par
 namespace ruvia::detail {
 namespace {
 
-// RFC 9112 §3. Both a complete head and an early request-line check borrow
-// the method and target without constructing any field storage.
+// RFC 9112 §3. The first LF has arrived. Keep only the method length and
+// version until the entire head is available.
 tl::expected<parsed_request_line, http_parse_error> parse_request_line(std::string_view head) noexcept {
     const auto method_size = http_token_prefix_size(head);
     if (method_size == 0 || method_size == head.size() || head[method_size] != ' ') {
         return tl::unexpected(http_parse_error::invalid_request_line);
     }
     const auto target_start = method_size + 1;
-    auto target_end = target_start;
-    while (target_end < head.size() && head[target_end] != ' ') {
-        if (head[target_end] == '\r' || head[target_end] == '\n') {
-            return tl::unexpected(http_parse_error::invalid_request_line);
-        }
-        ++target_end;
-    }
-    if (target_end == target_start || target_end == head.size()) {
+    if (head.size() <= target_start + request_line_suffix_bytes || !head.ends_with("\r\n")) {
         return tl::unexpected(http_parse_error::invalid_request_line);
     }
-
-    // HTTP-version is exactly eight bytes, even for an unsupported version.
-    const auto version_start = target_end + 1;
-    const auto version_line = head.substr(version_start, 10);
-    if (version_line.size() != 10 || !version_line.ends_with("\r\n")) {
+    const auto target_end = head.size() - request_line_suffix_bytes;
+    if (head[target_end] != ' ') {
         return tl::unexpected(http_parse_error::invalid_request_line);
     }
-    const auto version = parse_http1_version(version_line.substr(0, 8));
+    // The first LF delimits head. No embedded SP or CR may precede the suffix.
+    const auto target = head.substr(target_start, target_end - target_start);
+    if (std::any_of(target.begin(), target.end(), [](char ch) noexcept {
+        return ch == ' ' || ch == '\r';
+    })) {
+        return tl::unexpected(http_parse_error::invalid_request_line);
+    }
+    const auto version = parse_http1_version(head.substr(target_end + 1, 8));
     if (version == http1_version_parse_result::invalid) {
         return tl::unexpected(http_parse_error::invalid_request_line);
     }
     if (version == http1_version_parse_result::unsupported) {
         return tl::unexpected(http_parse_error::unsupported_http_version);
     }
-    return parsed_request_line{.method_ = head.substr(0, method_size), .target_ = head.substr(target_start, target_end - target_start), .protocol_version_ = version == http1_version_parse_result::http10 ? http_protocol_version::http10 : http_protocol_version::http11, .bytes_ = version_start + version_line.size()};
+    return parsed_request_line{.method_bytes_ = static_cast<std::uint16_t>(method_size), .protocol_version_ = version == http1_version_parse_result::http10 ? http_protocol_version::http10 : http_protocol_version::http11};
 }
 
 // What one request header means on HTTP/1: the shared semantic validator
@@ -540,11 +497,10 @@ tl::expected<parsed_request_line, http_parse_error> parse_request_line(std::stri
 
 // The header section: one field line at a time, name and value delimited by
 // ':' and CRLF with optional whitespace trimmed off the value.
-std::optional<http_parse_error> parse_header_fields(std::string_view section, http_protocol_version version, parsed_request_header_block& block) {
+std::optional<http_parse_error> parse_header_fields(std::string_view section, http_protocol_version version, parsed_request_header_block& block, http_request_access::header_writer& writer) {
     std::size_t cursor_value = 0;
     while (cursor_value < section.size()) {
-        // The field-count rule of http_field_section_budget.
-        if (block.headers_.size() == max_http_header_fields) {
+        if (writer.full()) {
             return http_parse_error::header_too_large;
         }
         const auto field = scan_http1_field_line(section, cursor_value);
@@ -555,7 +511,7 @@ std::optional<http_parse_error> parse_header_fields(std::string_view section, ht
         if (const auto error = apply_request_header(kind, field->value(), version, block)) {
             return error;
         }
-        block.headers_.append({http1_field_slice::from(section, field->name()), http1_field_slice::from(section, field->value()), kind});
+        writer.append(*field, kind);
     }
 
     return std::nullopt;
@@ -568,39 +524,6 @@ std::size_t http_request_leading_empty_line_bytes(std::string_view buffer, std::
         cursor_value += 2;
     }
     return cursor_value;
-}
-
-std::size_t find_http_request_head_end(std::string_view buffer, std::size_t& leading_bytes, std::size_t search_offset) noexcept {
-    leading_bytes = http_request_leading_empty_line_bytes(buffer, leading_bytes);
-    if (leading_bytes >= max_http_header_bytes) {
-        return std::string_view::npos;
-    }
-    const auto head_end = find_http_header_end(buffer.substr(leading_bytes, max_http_header_bytes - leading_bytes), search_offset > leading_bytes ? search_offset - leading_bytes : 0);
-    return head_end == std::string_view::npos ? head_end : leading_bytes + head_end;
-}
-
-std::optional<http_parse_error> classify_http_request_line_prefix(std::string_view buffer, std::size_t leading_bytes, std::size_t search_offset, std::size_t& request_line_end) noexcept {
-    buffer = buffer.substr(0, max_http_header_bytes);
-    if (leading_bytes >= buffer.size()) {
-        return std::nullopt;
-    }
-    // The leading scan stops at a lone CR that may still become an empty line.
-    if (buffer[leading_bytes] == '\r' && leading_bytes + 1 == buffer.size()) {
-        return std::nullopt;
-    }
-    if (!is_http_token_char(static_cast<unsigned char>(buffer[leading_bytes]))) {
-        return http_parse_error::invalid_request_line;
-    }
-    const auto line_feed = buffer.find('\n', (std::max)(leading_bytes, search_offset));
-    if (line_feed == std::string_view::npos) {
-        return std::nullopt;
-    }
-    const auto line = parse_request_line(buffer.substr(leading_bytes, line_feed + 1 - leading_bytes));
-    if (!line) {
-        return line.error();
-    }
-    request_line_end = line_feed + 1;
-    return std::nullopt;
 }
 
 }  // namespace

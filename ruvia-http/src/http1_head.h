@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -35,10 +34,6 @@ struct http1_field_slice final {
         return {source.view().data() + offset_, length_};
     }
 };
-
-// Two slices and a per-recipient tag keep 64 inline slots within 640 bytes.
-// Unused slots require no initialization.
-inline constexpr std::size_t http1_inline_field_count = 64;
 
 // Scan one physical value through CRLF, starting after ':' or at the
 // whitespace introducing a continuation. Views borrow buffer and only a
@@ -109,46 +104,29 @@ inline constexpr std::size_t http1_inline_field_count = 64;
     return length;
 }
 
-[[nodiscard]] inline std::size_t find_http_header_end(std::string_view buffer, std::size_t search_offset) noexcept {
+struct http1_field_section_scan final {
+    std::size_t head_bytes_{std::string_view::npos};
+    std::size_t lines_{0};
+    bool bare_lf_{false};
+};
+
+// The start line has already ended in CRLF. Count only newly observed
+// nonterminal CRLFs, even when the input splits a CRLF or the empty line.
+// Requests forbid obs-fold, so each such line supplies one descriptor.
+[[nodiscard]] inline http1_field_section_scan scan_http1_field_section(std::string_view buffer, std::size_t offset) noexcept {
     buffer = buffer.substr(0, max_http_header_bytes);
-    if (buffer.size() < 4) {
-        return std::string_view::npos;
-    }
-
-    auto cursor_value = (std::max<std::size_t>)(3, search_offset);
-    while (cursor_value < buffer.size()) {
-        const auto i = buffer[cursor_value] == '\n' ? cursor_value : buffer.find('\n', cursor_value + 1);
-        if (i == std::string_view::npos) {
-            return std::string_view::npos;
-        }
-        if (buffer[i - 1] == '\r') {
-            if (buffer[i - 2] == '\n' && buffer[i - 3] == '\r') {
-                return i + 1;
-            }
-            if (i + 2 < buffer.size() && buffer[i + 1] == '\r' && buffer[i + 2] == '\n') {
-                return i + 3;
-            }
-            cursor_value = i + 3;
-            continue;
-        }
-        cursor_value = i + 1;
-    }
-
-    return std::string_view::npos;
-}
-
-// True if an LF at or after search_offset (and within max_http_header_bytes)
-// is not preceded by CR. Within a field section such a line can never end the
-// CRLF-delimited head; the caller passes the end of the accepted request-line
-// or status-line, or a later offset whose earlier bytes were already scanned.
-[[nodiscard]] inline bool has_http_bare_line_feed(std::string_view buffer, std::size_t search_offset) noexcept {
-    buffer = buffer.substr(0, max_http_header_bytes);
-    for (auto line_feed = buffer.find('\n', (std::max<std::size_t>)(search_offset, 1)); line_feed != std::string_view::npos; line_feed = buffer.find('\n', line_feed + 1)) {
-        if (buffer[line_feed - 1] != '\r') {
-            return true;
+    http1_field_section_scan scan;
+    for (auto lf = buffer.find('\n', offset); lf != std::string_view::npos; lf = buffer.find('\n', lf + 1)) {
+        if (buffer[lf - 1] != '\r') {
+            scan.bare_lf_ = true;
+        } else if (buffer[lf - 2] == '\n' && buffer[lf - 3] == '\r') {
+            scan.head_bytes_ = lf + 1;
+            break;
+        } else {
+            ++scan.lines_;
         }
     }
-    return false;
+    return scan;
 }
 
 enum class http1_version_parse_result : std::uint8_t { invalid,

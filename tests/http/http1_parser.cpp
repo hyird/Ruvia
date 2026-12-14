@@ -1190,6 +1190,32 @@ TEST(Ruvia, http1_parse_many_headers_within_byte_budget_accepted) {
     EXPECT_EQ(next.message_bytes_.value_or(0), next_wire.size());
 }
 
+TEST(Ruvia, http1_parse_rebinds_a_relocated_prefix_and_forgets_repeated_fields_on_reset) {
+    std::string prefix = "\r\nPROPFIND /dav HTTP/1.1\r\nCookie: first=one\r\n";
+    for (std::size_t i = 0; i < 20; ++i) {
+        prefix.append("X-Trace: hop\r\n");
+    }
+    prefix.append("Host: origin.test\r");
+    const auto wire = prefix + "\nCookie: last=two\r\n\r\n";
+    http1_server_request_parser parser;
+    ASSERT_TRUE(parser.parse(prefix).holds<ruvia::decode_need_input>());
+    EXPECT_TRUE(parser.request().headers().empty());
+    std::ranges::fill(prefix, 'x');
+    ASSERT_TRUE(parser.parse(wire).holds<ruvia::decode_complete>());
+    EXPECT_EQ(parser.request().method(), "PROPFIND");
+    EXPECT_EQ(parser.request().path(), "/dav");
+    EXPECT_EQ(parser.request().header("host"), "origin.test");
+    EXPECT_EQ(parser.request().unique_header("cookie").status_, ruvia::unique_lookup_status::repeated);
+    EXPECT_EQ(parser.request().cookie("first"), "one");
+    EXPECT_EQ(parser.request().cookie("last"), "two");
+
+    parser.reset();
+    ASSERT_TRUE(parser.parse("GET /next HTTP/1.0\r\nCookie: only=new\r\n\r\n").holds<ruvia::decode_complete>());
+    EXPECT_FALSE(parser.request().header("host"));
+    EXPECT_EQ(parser.request().unique_header("cookie").status_, ruvia::unique_lookup_status::found);
+    EXPECT_EQ(parser.request().cookie("only"), "new");
+}
+
 TEST(Ruvia, http1_parse_chunk_size_overflow_rejected) {
     const auto result_value = parse_http1_request_message(
         "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -1328,6 +1354,7 @@ TEST(Ruvia, http1_parse_caps_header_field_count) {
         if (excess == 0) {
             EXPECT_TRUE(result_value.complete());
             EXPECT_EQ(result_value.state_.request().headers().size(), field_count);
+            EXPECT_EQ(result_value.state_.request().header("host"), "x");
             ASSERT_TRUE(constructed.has_value());
             EXPECT_EQ(constructed->headers().size(), field_count);
             EXPECT_EQ(constructed->header("host"), "x");
