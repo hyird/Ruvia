@@ -218,6 +218,14 @@ TEST(Ruvia, proxy_protocol_v1_unknown_keeps_real_endpoints) {
     }
 }
 
+TEST(Ruvia, proxy_protocol_v2_without_tlvs_stops_after_destination_port) {
+    expect_every_split_point(v2_header(0x21, 0x11, inet_block()), [](const proxy_protocol_header& header) {
+        EXPECT_EQ(header.source(), endpoint("192.168.0.1", 56324));
+        EXPECT_EQ(header.destination(), endpoint("10.0.0.2", 443));
+        EXPECT_TRUE(header.tlvs().empty());
+    });
+}
+
 TEST(Ruvia, proxy_protocol_v2_proxy_inet6_datagram_yields_endpoints) {
     proxy_protocol_parser parser;
     // A datagram carries the entire header and the application payload.
@@ -531,9 +539,10 @@ TEST(Ruvia, proxy_protocol_reset_reuses_parser) {
 
 TEST(Ruvia, proxy_protocol_moved_parser_keeps_header_views) {
     proxy_protocol_parser parser;
-    const auto input = v2_inet_with_tlvs();
+    auto input = v2_inet_with_tlvs();
     (void)parse_whole(parser, input);
     const auto tlvs = parser.header().tlvs();
+    input.assign(input.size(), 'x');
     const proxy_protocol_parser moved(std::move(parser));
     EXPECT_EQ(moved.state(), codec_state::finished);
     expect_v2_inet_with_tlvs(moved.header());

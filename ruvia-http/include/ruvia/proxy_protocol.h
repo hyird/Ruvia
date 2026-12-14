@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -48,6 +49,10 @@ struct proxy_protocol_parser_options final {
     std::size_t max_v2_header_bytes_{4096};
 };
 
+namespace detail {
+class proxy_protocol_decoder;
+}
+
 // A parsed header. Its TLV views borrow the parser that produced it.
 class proxy_protocol_header final {
 public:
@@ -80,7 +85,7 @@ public:
     std::span<const proxy_protocol_tlv> tlvs() const&& = delete;
 
 private:
-    friend class proxy_protocol_parser;
+    friend class detail::proxy_protocol_decoder;
 
     constexpr proxy_protocol_header() noexcept = default;
 
@@ -130,6 +135,64 @@ using proxy_protocol_parse_failure = decode_failure<proxy_protocol_parse_error>;
 // failure, which leaves no byte the caller may reuse.
 using proxy_protocol_parse_result = decode_step<decode_need_input, decode_complete, proxy_protocol_parse_failure>;
 
+namespace detail {
+
+// Both consumers validate the complete preface. Only the owning parser needs
+// a TLV directory; the listener consumes just the endpoints and transport.
+class proxy_protocol_decoder final {
+public:
+    explicit proxy_protocol_decoder(proxy_protocol_parser_options options = {});
+    proxy_protocol_decoder(const proxy_protocol_decoder&) = delete;
+    proxy_protocol_decoder& operator=(const proxy_protocol_decoder&) = delete;
+    proxy_protocol_decoder(proxy_protocol_decoder&& other) noexcept;
+    proxy_protocol_decoder& operator=(proxy_protocol_decoder&&) = delete;
+    ~proxy_protocol_decoder() = default;
+
+    // Pass the same empty directory (or nullptr) throughout a preface. It owns
+    // the published descriptors and must outlive the header's views.
+    [[nodiscard]] proxy_protocol_parse_result parse(std::span<const std::byte> input, std::vector<proxy_protocol_tlv>* tlvs);
+    [[nodiscard]] const proxy_protocol_header& header() const& RUVIA_LIFETIMEBOUND;
+    const proxy_protocol_header& header() const&& = delete;
+    [[nodiscard]] codec_state state() const noexcept {
+        return state_;
+    }
+    void reset() noexcept;
+
+private:
+    enum class parse_phase : std::uint8_t {
+        signature,
+        v1_line,
+        v2_fixed,
+        v2_address,
+        v2_tail,
+    };
+
+    [[nodiscard]] std::size_t consume_signature(std::span<const std::byte> input) noexcept;
+    [[nodiscard]] std::size_t consume_v1_line(std::span<const std::byte> input);
+    void consume_v2_fixed(std::byte octet) noexcept;
+    [[nodiscard]] std::size_t consume_v2_address(std::span<const std::byte> input);
+    [[nodiscard]] std::size_t consume_v2_tail(std::span<const std::byte> input, std::vector<proxy_protocol_tlv>* tlvs);
+    void finish_v1(std::span<const std::byte> line) noexcept;
+    void reject(proxy_protocol_parse_error error) noexcept;
+
+    // Partial line or IP address, then the wire bytes backing retained TLVs.
+    std::vector<std::byte> buffer_;
+    proxy_protocol_header header_{};
+    std::size_t max_v2_header_bytes_;
+    std::uint16_t tail_bytes_{0};
+    std::uint16_t tlv_value_left_{0};
+    std::array<std::byte, 3> tlv_header_{};
+    // Bytes already consumed in the current signature, fixed part, address
+    // block (at most 216 bytes) or split TLV header.
+    std::uint8_t prefix_bytes_{0};
+    std::uint8_t v2_family_{0};
+    parse_phase phase_{parse_phase::signature};
+    codec_state state_{codec_state::active};
+    proxy_protocol_parse_error failure_{proxy_protocol_parse_error::invalid_signature};
+};
+
+}  // namespace detail
+
 // Sans-I/O PROXY protocol header parser for the start of one connection, fed
 // in chunks split at any byte. The first bytes must begin the v1 "PROXY "
 // signature or the 12-byte v2 signature; there is no passthrough of other
@@ -146,7 +209,7 @@ public:
     proxy_protocol_parser& operator=(const proxy_protocol_parser&) = delete;
     // Transfers parse progress and the buffers backing any TLV views.
     // The source enters failed and must be reset() before reuse.
-    proxy_protocol_parser(proxy_protocol_parser&& other) noexcept;
+    proxy_protocol_parser(proxy_protocol_parser&& other) noexcept = default;
     proxy_protocol_parser& operator=(proxy_protocol_parser&&) = delete;
     ~proxy_protocol_parser() = default;
 
@@ -155,45 +218,19 @@ public:
     proxy_protocol_parse_result parse(std::span<const std::byte> input) && = delete;
 
     [[nodiscard]] codec_state state() const noexcept {
-        return state_;
+        return decoder_.state();
     }
     // Finished parsers only; otherwise throws std::logic_error. Its views stay
     // valid until reset() or destruction.
-    [[nodiscard]] const proxy_protocol_header& header() const& RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] const proxy_protocol_header& header() const& RUVIA_LIFETIMEBOUND {
+        return decoder_.header();
+    }
     const proxy_protocol_header& header() const&& = delete;
 
     void reset() noexcept;
 
 private:
-    enum class parse_phase : std::uint8_t {
-        signature,
-        v1_line,
-        v2_fixed,
-        v2_block,
-    };
-
-    [[nodiscard]] proxy_protocol_parse_result parse_bytes(std::span<const std::byte> input);
-    [[nodiscard]] std::size_t consume_signature(std::span<const std::byte> input, std::size_t position);
-    [[nodiscard]] std::size_t consume_v1_line(std::span<const std::byte> input, std::size_t position);
-    [[nodiscard]] std::size_t consume_v2_fixed(std::span<const std::byte> input, std::size_t position);
-    [[nodiscard]] std::size_t consume_v2_block(std::span<const std::byte> input, std::size_t position);
-    void finish_v1();
-    void finish_v2();
-    [[nodiscard]] bool v2_has_known_proxy_family() const noexcept;
-    void clear_scratch() noexcept;
-    // Marks the parser failed with `error`; the consume loop then stops.
-    void reject(proxy_protocol_parse_error error) noexcept;
-
-    // Wire bytes backing the TLV views. Moving the vector preserves storage.
-    std::vector<std::byte> buffer_;
+    detail::proxy_protocol_decoder decoder_;
     std::vector<proxy_protocol_tlv> tlvs_;
-    proxy_protocol_header header_{};
-    std::size_t max_v2_header_bytes_;
-    std::size_t v2_remaining_{0};
-    std::uint8_t v2_family_{0};
-    parse_phase phase_{parse_phase::signature};
-    codec_state state_{codec_state::active};
-    // Meaningful only while state_ is failed.
-    proxy_protocol_parse_error failure_{proxy_protocol_parse_error::invalid_signature};
 };
 }  // namespace ruvia

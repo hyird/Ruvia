@@ -913,24 +913,24 @@ task<void> worker_connections::prepare_connection(std::size_t index, pending_pre
         operation_interrupt interrupt(source, worker_, {.timeout_ = operation_timeout(limit), .stop_token_ = stop.token()}, &socket, [](void* raw) noexcept {
             ruvia::close_socket(*static_cast<tcp_socket_type*>(raw));
         }, "PROXY protocol header");
-        proxy_protocol_parser parser;
+        proxy_protocol_decoder decoder;
         std::array<std::byte, 1024> buffer;
         std::span<const std::byte> input = prefix.span();
         auto bytes_read = input.size();
         for (;;) {
-            const auto parsed = parser.parse(input);
+            const auto parsed = decoder.parse(input, nullptr);
             // A malformed preface, or a datagram transport on this TCP
             // listener, is untrusted input: drop only this connection.
             if (parsed.holds<proxy_protocol_parse_failure>()) {
                 co_return;
             }
             if (parsed.holds<decode_complete>()) {
-                const auto& header = parser.header();
+                const auto& header = decoder.header();
                 if (header.transport() == proxy_protocol_transport::datagram) {
                     co_return;
                 }
-                if (header.source()) {
-                    remote = header.source();
+                if (const auto source_endpoint = header.source()) {
+                    remote = source_endpoint;
                 }
                 adopted_prefix remaining;
                 if (!prefix.empty()) {

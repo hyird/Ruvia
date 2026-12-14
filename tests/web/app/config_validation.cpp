@@ -1186,6 +1186,44 @@ TEST(Ruvia, proxy_listener_requires_preface_and_uses_source_for_every_peer_fact)
     EXPECT_EQ(logged, (std::vector<std::string>{"203.0.113.9", "198.51.100.23", "127.0.0.1"}));
 }
 
+TEST(Ruvia, adopted_proxy_prefix_validates_split_tlvs_before_http_dispatch) {
+    using namespace proxy_listener_test;
+    runtime runtime;
+    asio::io_context io;
+    asio::ip::tcp::acceptor acceptor(runtime.io_, {asio::ip::address_v4::loopback(), 0});
+    const auto endpoint = acceptor.local_endpoint();
+    ruvia::http_server server(runtime.loop_, {.request_stream_ = &identify});
+    const auto setup = [](ruvia::http_server& target, std::uint16_t port) -> ruvia::task<void> {
+        co_await target.add_connection_service({.address_ = "127.0.0.1", .http_ = port, .proxy_protocol_ = true});
+        co_await target.start();
+    };
+    runtime.loop_.submit(setup(server, endpoint.port())).take_value().take_value();
+
+    auto preface = proxy_v2(false, endpoint.port());
+    preface.append("\x01\x00\x02h2", 5);
+    preface[15] = static_cast<char>(preface.size() - 16);
+    const auto request = head(endpoint.port());
+    // Hand the socket off inside the final TLV's length and inside its value.
+    for (const auto split : {preface.size() - 3, preface.size() - 1}) {
+        auto adopted = runtime.loop_.submit(adopt_read_prefix(server, acceptor, split)).take_value();
+        const auto response = ruvia::test::exchange(io, endpoint, preface + request);
+        std::move(adopted).take_value();
+        EXPECT_NE(response.find("198.51.100.23:4660"), std::string::npos);
+    }
+
+    // A TLV may not borrow the first byte of the following HTTP request.
+    preface[preface.size() - 3] = '\x03';
+    auto adopted = runtime.loop_.submit(adopt_read_prefix(server, acceptor, preface.size() - 3)).take_value();
+    asio::ip::tcp::socket peer(io);
+    peer.connect(endpoint);
+    asio::write(peer, asio::buffer(preface + request));
+    std::move(adopted).take_value();
+    std::error_code error;
+    EXPECT_TRUE(ruvia::test::read_to_end(peer, error).empty());
+    EXPECT_TRUE(error == asio::error::eof || error == asio::error::connection_reset);
+    runtime.loop_.submit(server.shutdown()).take_value().take_value();
+}
+
 TEST(Ruvia, proxy_listener_requires_trusted_socket_peer_for_forwarding) {
     using namespace proxy_listener_test;
     for (const bool trust_socket_peer : {false, true}) {
