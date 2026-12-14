@@ -160,37 +160,28 @@ void db_relation_plan::append_preload_filter(db_query& query, std::string_view a
         if (fields.size() == 1) {
             return bind(fields.front());
         }
-        std::array<std::size_t, 8> inline_fields{};
         auto tuple = query.make_node(db_node_kind::tuple);
-        if (fields.size() <= inline_fields.size()) {
-            for (std::size_t i = 0; i < fields.size(); ++i) {
-                inline_fields[i] = query.require_expression(bind(fields[i]));
-            }
-            tuple.args_ = push_arena_node_list(s, std::span<const std::size_t>(inline_fields.data(), fields.size()));
-        } else {
-            std::vector<std::size_t> heap_fields;
-            heap_fields.reserve(fields.size());
-            for (const auto& field : fields) {
-                heap_fields.push_back(query.require_expression(bind(field)));
-            }
-            tuple.args_ = push_arena_node_list(s, heap_fields);
+        tuple.args_ = claim_db_span(s.node_lists_, fields.size());
+        auto pos = tuple.args_.offset_;
+        for (const auto& field : fields) {
+            const auto child = query.require_expression(bind(field));
+            s.node_lists_[pos++] = to_db_u32(child);
         }
         return query.push_node(std::move(tuple));
     };
     const auto left = operand(columns, [&](std::string_view name) {
         return query.column(name, alias);
     });
-    std::vector<std::size_t> items;
-    items.reserve(count);
+    auto list = query.make_node(db_node_kind::list);
+    list.args_ = claim_db_span(s.node_lists_, count);
+    auto pos = list.args_.offset_;
     while (!values.empty()) {
         const auto item = operand(values.first(width), [&](const db_value& value) {
             return query.value(value);
         });
-        items.push_back(query.require_expression(item));
+        s.node_lists_[pos++] = to_db_u32(query.require_expression(item));
         values = values.subspan(width);
     }
-    auto list = query.make_node(db_node_kind::list);
-    list.args_ = push_arena_node_list(s, items);
     query.and_where(query.binary(left, db_binary_op::in, query.push_node(std::move(list))));
 }
 
@@ -313,17 +304,17 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
         const auto suffix = format_decimal(std::span<char, max_decimal_size>(digits, max_decimal_size), index);
         return {alias_buffer.data(), prefix.size() + suffix.size()};
     };
-    std::vector<std::size_t> partition_keys;
-    partition_keys.reserve(primary_key.size());
+    auto window = ranked.make_node(db_node_kind::window);
+    window.args_ = claim_db_span(rank_storage.node_lists_, primary_key.size());
     for (std::size_t i = 0; i < primary_key.size(); ++i) {
         const auto name = alias_name(key_prefix, i);
         const auto key = ranked.column(primary_key[i], root_alias);
-        partition_keys.push_back(ranked.require_expression(key));
+        rank_storage.node_lists_[window.args_.offset_ + i] = to_db_u32(ranked.require_expression(key));
         ranked.add_select(db_expr(ranked.alias(key, name)));
     }
     if (orders.empty()) {
-        orders.reserve(partition_keys.size());
-        for (const auto key : partition_keys) {
+        orders.reserve(primary_key.size());
+        for (const auto key : arena_node_list(rank_storage, window.args_)) {
             orders.push_back({key, order_direction::asc, db_nulls_order::default_});
         }
     }
@@ -335,10 +326,8 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
         const auto name = alias_name(order_prefix, i);
         ranked.add_select(db_expr(ranked.alias(db_expression(&rank_storage, orders[i].expression_), name)));
     }
-    auto window = ranked.make_node(db_node_kind::window);
     window.set_left_node(ranked.require_expression(ranked.call("row_number")));
-    window.args_ = push_arena_node_list(rank_storage, partition_keys);
-    window.set_orders_span(push_arena_orders(rank_storage, orders));
+    window.set_orders_span(copy_db_span(rank_storage.orders_, orders));
     const auto window_expr = ranked.push_node(std::move(window));
     ranked.add_select(db_expr(ranked.alias(window_expr, "__ruvia_page_rank")));
 

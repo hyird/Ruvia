@@ -107,7 +107,7 @@ void append_cte(db_query_storage& s, std::string_view name, bool recursive, db_c
 
 struct node_index_map final {
     static constexpr std::size_t inline_capacity = 16;
-    std::array<std::size_t, inline_capacity> inline_{};
+    std::array<std::size_t, inline_capacity> inline_;
     std::vector<std::size_t> heap_;
 
     explicit node_index_map(std::size_t count) {
@@ -157,8 +157,8 @@ struct node_visit_set final {
 // Numbers the nodes and nested queries the selected statement clauses reach,
 // in storage order. A builder retains replaced clauses, retired sources and
 // abandoned nodes; a copy/snapshot carries only this graph and its referenced
-// side-table payloads. The walk is iterative, so it accepts any depth the
-// builder accepted.
+// side-table payloads. Parents follow their children, so a reverse scan
+// propagates reachability without a work list, even for shared subtrees.
 class reachable_query_graph final {
 public:
     explicit reachable_query_graph(const db_query_storage& s, const db_query_snapshot_options& options = {}) :
@@ -210,9 +210,14 @@ public:
                 mark_node(assignment.expression_);
             }
         }
-        while (!pending_.empty()) {
-            const auto current = s.nodes_[pending_.back()];
-            pending_.pop_back();
+        for (auto end = s.nodes_.size(); end != 0;) {
+            const auto index = --end;
+            if (nodes_[index] == no_db_node) {
+                continue;
+            }
+            const auto& current = s.nodes_[index];
+            value_count_ += static_cast<std::size_t>(current.kind_ == db_node_kind::value);
+            argument_count_ += current.args_.size_;
             for_each_db_node_edge(
                 s,
                 current,
@@ -235,20 +240,19 @@ public:
     [[nodiscard]] std::size_t query(std::size_t index) const noexcept {
         return index == no_db_node ? no_db_node : queries_[index];
     }
-    [[nodiscard]] std::size_t node_count() const noexcept {
-        return node_count_;
-    }
-    [[nodiscard]] std::size_t query_count() const noexcept {
-        return query_count_;
+    void reserve(db_ast_storage& target) const {
+        target.nodes_.reserve(node_count_);
+        target.values_.reserve(value_count_);
+        target.node_lists_.reserve(argument_count_);
+        target.queries_.reserve(query_count_);
     }
 
 private:
     static constexpr std::size_t reached = 0;
 
-    void mark_node(std::size_t index) {
-        if (index != no_db_node && nodes_[index] == no_db_node) {
+    void mark_node(std::size_t index) noexcept {
+        if (index != no_db_node) {
             nodes_[index] = reached;
-            pending_.push_back(index);
         }
     }
     template <class range_type>
@@ -278,8 +282,9 @@ private:
 
     node_index_map nodes_;
     node_index_map queries_;
-    std::vector<std::size_t> pending_;
     std::size_t node_count_{0};
+    std::size_t value_count_{0};
+    std::size_t argument_count_{0};
     std::size_t query_count_{0};
 };
 
@@ -308,85 +313,24 @@ private:
     return copy;
 }
 
-struct db_ast_const_view final {
-    const std::vector<db_query_node>& nodes_;
-    const std::vector<db_value>& values_;
-    const std::vector<std::string>& texts_;
-    const std::vector<std::size_t>& node_lists_;
-    const std::vector<db_stored_named_argument>& named_args_;
-    const std::vector<db_stored_order>& orders_;
-    const std::vector<db_stored_type>& types_;
-    const std::vector<db_window_frame_spec>& window_frames_;
-    const std::vector<db_query>& queries_;
-
-    template <class arena_type>
-    explicit db_ast_const_view(const arena_type& arena) noexcept :
-        nodes_(arena.nodes_),
-        values_(arena.values_),
-        texts_(arena.texts_),
-        node_lists_(arena.node_lists_),
-        named_args_(arena.named_args_),
-        orders_(arena.orders_),
-        types_(arena.types_),
-        window_frames_(arena.window_frames_),
-        queries_(arena.queries_) {}
-};
-
-struct db_ast_mutable_view final {
-    std::vector<db_query_node>& nodes_;
-    std::vector<db_value>& values_;
-    std::vector<std::string>& texts_;
-    std::vector<std::size_t>& node_lists_;
-    std::vector<db_stored_named_argument>& named_args_;
-    std::vector<db_stored_order>& orders_;
-    std::vector<db_stored_type>& types_;
-    std::vector<db_window_frame_spec>& window_frames_;
-    std::vector<db_query>& queries_;
-
-    template <class arena_type>
-    explicit db_ast_mutable_view(arena_type& arena) noexcept :
-        nodes_(arena.nodes_),
-        values_(arena.values_),
-        texts_(arena.texts_),
-        node_lists_(arena.node_lists_),
-        named_args_(arena.named_args_),
-        orders_(arena.orders_),
-        types_(arena.types_),
-        window_frames_(arena.window_frames_),
-        queries_(arena.queries_) {}
-};
-
 }  // namespace
 
-struct db_expr_tree final {
-    db_expr_tree() = default;
-
-    db_expr_tree(const db_expr_tree& other) :
-        nodes_(other.nodes_),
-        values_(clone_db_values(other.values_)),
-        texts_(other.texts_),
-        node_lists_(other.node_lists_),
-        named_args_(other.named_args_),
-        orders_(other.orders_),
-        types_(other.types_),
-        window_frames_(other.window_frames_),
-        table_(other.table_),
-        root_(other.root_) {
-        queries_.reserve(other.queries_.size());
-        for (const auto& query : other.queries_) {
-            queries_.push_back(query.clone());
-        }
+db_ast_storage::db_ast_storage(const db_ast_storage& source) :
+    nodes_(source.nodes_),
+    values_(source.values_),
+    texts_(source.texts_),
+    node_lists_(source.node_lists_),
+    named_args_(source.named_args_),
+    orders_(source.orders_),
+    types_(source.types_),
+    window_frames_(source.window_frames_) {
+    queries_.reserve(source.queries_.size());
+    for (const auto& query : source.queries_) {
+        queries_.push_back(query.clone());
     }
+}
 
-    std::vector<db_query_node> nodes_;
-    std::vector<db_value> values_;
-    std::vector<std::string> texts_;
-    std::vector<std::size_t> node_lists_;
-    std::vector<db_stored_named_argument> named_args_;
-    std::vector<db_stored_order> orders_;
-    std::vector<db_stored_type> types_;
-    std::vector<db_window_frame_spec> window_frames_;
-    std::vector<db_query> queries_;
+struct db_expr_tree final : db_ast_storage {
     std::string table_;
     std::size_t root_{no_db_node};
 };
@@ -397,24 +341,19 @@ struct qualified_expression_importer final {
         bool target_bound_{false};
     };
 
-    db_ast_const_view source_;
-    db_ast_mutable_view target_;
+    const db_ast_storage& source_;
+    db_ast_storage& target_;
     std::string_view source_qualifier_{};
     std::string_view target_qualifier_{};
     bool mark_aliased_{false};
-    bool same_arena_{false};
-    node_index_map mapped_;
 
-    template <class source_arena_type, class target_arena_type>
-    qualified_expression_importer(const source_arena_type& source_arena, target_arena_type& target_arena, std::string_view source_qualifier, std::string_view target_qualifier, bool mark_aliased = false) :
-        source_(source_arena),
-        target_(target_arena),
-        source_qualifier_(source_qualifier),
-        target_qualifier_(target_qualifier),
-        mark_aliased_(mark_aliased),
-        same_arena_(&source_.nodes_ == &target_.nodes_),
-        mapped_(source_.nodes_.size()) {}
+    [[nodiscard]] std::size_t import(std::size_t root) {
+        // Nodes appended after the selected root cannot be its dependencies.
+        node_index_map mapped(root + 1);
+        return import_node(mapped, root, 0);
+    }
 
+private:
     static void require_depth(std::size_t depth) {
         if (depth > max_db_query_depth) {
             throw std::length_error("database expression nesting exceeds 256 levels");
@@ -517,34 +456,33 @@ struct qualified_expression_importer final {
         }
     }
 
-    [[nodiscard]] std::size_t import_node(std::size_t id, std::size_t depth) {
+    [[nodiscard]] std::size_t import_node(node_index_map& mapped, std::size_t id, std::size_t depth) {
         require_depth(depth);
-        if (mapped_[id] != no_db_node) {
-            return mapped_[id];
+        if (mapped[id] != no_db_node) {
+            return mapped[id];
         }
         if (!continues_logical_chain(source_.nodes_, source_.nodes_[id], source_.nodes_[id].left_node())) {
-            return import_one(id, no_db_node, depth);
+            return import_one(mapped, id, no_db_node, depth);
         }
         std::vector<std::size_t> spine;
-        collect_logical_spine(source_.nodes_, id, mapped_, spine);
-        auto imported = import_node(source_.nodes_[spine.back()].left_node(), depth + 1);
+        collect_logical_spine(source_.nodes_, id, mapped, spine);
+        auto imported = import_node(mapped, source_.nodes_[spine.back()].left_node(), depth + 1);
         for (auto link = spine.rbegin(); link != spine.rend(); ++link) {
-            imported = import_one(*link, imported, depth);
+            imported = import_one(mapped, *link, imported, depth);
         }
         return imported;
     }
 
-private:
     // Copies one node through the shared node-edge and payload relocators;
     // `imported_left` supplies its already imported flat logical-chain operand.
-    [[nodiscard]] std::size_t import_one(std::size_t id, std::size_t imported_left, std::size_t depth) {
+    [[nodiscard]] std::size_t import_one(node_index_map& mapped, std::size_t id, std::size_t imported_left, std::size_t depth) {
         auto node_value = relocate_db_node_edges(
             source_,
             source_.nodes_[id],
             target_,
             imported_left,
             [&](std::size_t child) {
-            return import_node(child, depth + 1);
+            return import_node(mapped, child, depth + 1);
         },
             [&](std::size_t query_idx) {
             auto snapshot = source_.queries_[query_idx].clone();
@@ -563,7 +501,7 @@ private:
             db_query_node::kind_has_qualifier(node_value.kind_) &&
             !node_value.explicit_alias_ &&
             arena_text(source_, node_value.qualifier_index()) == source_qualifier_;
-        node_value = relocate_db_node_payloads(source_, node_value, target_, same_arena_);
+        node_value = relocate_db_node_payloads(source_, node_value, target_);
         if (rewrite_qualifier) {
             node_value.set_qualifier_index(push_arena_text(target_, target_qualifier_));
         }
@@ -571,7 +509,7 @@ private:
         (void)to_db_u32(index);
         reserve_db_append(target_.nodes_, 1);
         target_.nodes_.push_back(node_value);
-        mapped_[id] = index;
+        mapped[id] = index;
         return index;
     }
 };
@@ -596,15 +534,8 @@ namespace {
     return caller_table.empty() ? stored_table : caller_table;
 }
 
-// Borrows either an owned expression's compact tree or a query's node arena.
-// Child expressions are evaluated into local buffers before allocating parent
-// spans so nested arguments never interleave in contiguous side tables.
-template <class arena_type>
 struct expression_nodes final {
-    arena_type& arena_;
-
-    explicit expression_nodes(arena_type& arena) noexcept :
-        arena_(arena) {}
+    db_ast_storage& arena_;
 
     [[nodiscard]] static std::size_t push(std::vector<db_query_node>& nodes, db_query_node node) {
         const auto index = nodes.size();
@@ -614,14 +545,10 @@ struct expression_nodes final {
         return index;
     }
 
-    [[nodiscard]] db_query_node owned_value(db_value&& val) {
+    [[nodiscard]] db_query_node value(db_value&& val) {
         db_query_node node(db_node_kind::value);
         node.set_value_index(push_arena_value(arena_, db_value_access::own(std::move(val))));
         return node;
-    }
-
-    [[nodiscard]] db_query_node value(const db_value& val) {
-        return owned_value(clone_db_value(val));
     }
 
     [[nodiscard]] db_query_node named(db_node_kind kind, std::string_view text = {}, std::string_view qualifier = {}, bool explicit_alias = false) {
@@ -642,26 +569,13 @@ struct expression_nodes final {
 
     template <class range_type, class import_type>
     [[nodiscard]] db_query_node arguments(db_node_kind kind, const range_type& args, import_type import_argument) {
-        const auto count = std::ranges::size(args);
         db_query_node node(kind);
-        if (count == 0) {
-            return node;
-        }
-        std::array<std::size_t, 16> inline_args{};
-        if (count <= inline_args.size()) {
-            std::size_t pos = 0;
-            for (const auto& arg : args) {
-                inline_args[pos++] = import_argument(arg);
-            }
-            node.args_ = push_arena_node_list(arena_, std::span<const std::size_t>(inline_args.data(), count));
-            return node;
-        }
-        std::vector<std::size_t> heap_args;
-        heap_args.reserve(count);
+        node.args_ = claim_db_span(arena_.node_lists_, std::ranges::size(args));
+        auto pos = node.args_.offset_;
         for (const auto& arg : args) {
-            heap_args.push_back(import_argument(arg));
+            const auto child = import_argument(arg);
+            arena_.node_lists_[pos++] = to_db_u32(child);
         }
-        node.args_ = push_arena_node_list(arena_, heap_args);
         return node;
     }
 
@@ -674,13 +588,15 @@ struct expression_nodes final {
     template <class range_type, class import_type>
     [[nodiscard]] db_query_node sql(std::span<const std::string_view> parts, const range_type& args, import_type import_argument) {
         validate_db_sql_parts(parts, args.size());
-        std::vector<db_stored_named_argument> staged;
-        staged.reserve(args.size());
-        for (std::size_t i = 0; i < args.size(); ++i) {
-            staged.emplace_back(parts[i], import_argument(args[i]));
-        }
         db_query_node node(db_node_kind::sql);
-        node.set_named_span(push_arena_named_args(arena_, staged));
+        const auto span = claim_db_span(arena_.named_args_, args.size());
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            const auto child = import_argument(args[i]);
+            auto& slot = arena_.named_args_[span.offset_ + i];
+            slot.name_ = parts[i];
+            slot.expression_ = child;
+        }
+        node.set_named_span(span);
         node.text_ = push_arena_text(arena_, parts.back());
         return node;
     }
@@ -695,23 +611,12 @@ struct expression_nodes final {
 
     template <class import_type>
     void orders(db_query_node& node, std::span<const db_order_term> order, import_type import_argument) {
-        if (order.empty()) {
-            return;
+        const auto span = claim_db_span(arena_.orders_, order.size());
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            const auto child = import_argument(order[i].expression_);
+            arena_.orders_[span.offset_ + i] = {child, order[i].direction_, order[i].nulls_};
         }
-        std::array<db_stored_order, 8> inline_orders{};
-        if (order.size() <= inline_orders.size()) {
-            for (std::size_t i = 0; i < order.size(); ++i) {
-                inline_orders[i] = {import_argument(order[i].expression_), order[i].direction_, order[i].nulls_};
-            }
-            node.set_orders_span(push_arena_orders(arena_, std::span<const db_stored_order>(inline_orders.data(), order.size())));
-            return;
-        }
-        std::vector<db_stored_order> heap_orders;
-        heap_orders.reserve(order.size());
-        for (const auto& term : order) {
-            heap_orders.push_back({import_argument(term.expression_), term.direction_, term.nulls_});
-        }
-        node.set_orders_span(push_arena_orders(arena_, heap_orders));
+        node.set_orders_span(span);
     }
 
     template <class range_type, class import_type>
@@ -791,23 +696,13 @@ struct expression_nodes final {
             }
         }
         db_query_node node(db_node_kind::case_value);
-        const auto pair_count = branches.size() * 2U;
-        std::array<std::size_t, 16> inline_args{};
-        if (pair_count <= inline_args.size()) {
-            std::size_t pos = 0;
-            for (const auto& branch : branches) {
-                inline_args[pos++] = import_argument(branch.when_);
-                inline_args[pos++] = import_argument(branch.then_);
-            }
-            node.args_ = push_arena_node_list(arena_, std::span<const std::size_t>(inline_args.data(), pair_count));
-        } else {
-            std::vector<std::size_t> heap_args;
-            heap_args.reserve(pair_count);
-            for (const auto& branch : branches) {
-                heap_args.push_back(import_argument(branch.when_));
-                heap_args.push_back(import_argument(branch.then_));
-            }
-            node.args_ = push_arena_node_list(arena_, heap_args);
+        node.args_ = claim_db_span(arena_.node_lists_, branches.size() * 2U);
+        auto pos = node.args_.offset_;
+        for (const auto& branch : branches) {
+            const auto condition = import_argument(branch.when_);
+            const auto result = import_argument(branch.then_);
+            arena_.node_lists_[pos++] = to_db_u32(condition);
+            arena_.node_lists_[pos++] = to_db_u32(result);
         }
         node.set_left_node(otherwise());
         return node;
@@ -842,11 +737,11 @@ struct expression_nodes final {
 };
 
 [[nodiscard]] std::size_t push_tree_node(db_expr_tree& tree, db_query_node node) {
-    return expression_nodes<db_expr_tree>::push(tree.nodes_, node);
+    return expression_nodes::push(tree.nodes_, node);
 }
 
-[[nodiscard]] std::size_t push_tree_value(db_expr_tree& tree, const db_value& value) {
-    return push_tree_node(tree, expression_nodes(tree).value(value));
+[[nodiscard]] std::size_t push_tree_value(db_expr_tree& tree, db_value&& value) {
+    return push_tree_node(tree, expression_nodes(tree).value(std::move(value)));
 }
 
 [[nodiscard]] std::size_t push_tree_text_array(db_expr_tree& tree, std::span<const std::string_view> strings) {
@@ -955,8 +850,8 @@ db_expression db_owned_expression::import_into(db_query& target, std::string_vie
             reserve_db_append(target_storage.values_, tree_->values_.size());
             reserve_db_append(target_storage.node_lists_, tree_->node_lists_.size());
             reserve_db_append(target_storage.queries_, tree_->queries_.size());
-            qualified_expression_importer importer(*tree_, target_storage, source_qualifier, target_qualifier);
-            return db_expression(&target_storage, importer.import_node(tree_->root_, 0));
+            qualified_expression_importer importer{*tree_, target_storage, source_qualifier, target_qualifier};
+            return db_expression(&target_storage, importer.import(tree_->root_));
         }
     }
     return {};
@@ -995,8 +890,8 @@ std::size_t db_owned_expression::append_to_tree(db_expr_tree& target) const {
             if (!aliased_ && !table_.empty() && target.table_.empty()) {
                 target.table_ = table_;
             }
-            qualified_expression_importer importer(*borrowed_.owner_, target, {}, {}, aliased_);
-            return importer.import_node(borrowed_.node_, 0);
+            qualified_expression_importer importer{*borrowed_.owner_, target, {}, {}, aliased_};
+            return importer.import(borrowed_.node_);
         }
         case leaf_kind::null_value:
             return push_tree_value(target, db_value(nullptr));
@@ -1025,9 +920,6 @@ std::size_t db_owned_expression::append_to_tree(db_expr_tree& target) const {
                 target.table_ = tree_->table_;
             }
             const auto node_offset = target.nodes_.size();
-            const auto list_offset = to_db_u32(target.node_lists_.size());
-            const auto named_offset = to_db_u32(target.named_args_.size());
-            const auto order_offset = to_db_u32(target.orders_.size());
             const auto query_offset = target.queries_.size();
             (void)to_db_u32(node_offset + tree_->nodes_.size());
 
@@ -1036,12 +928,9 @@ std::size_t db_owned_expression::append_to_tree(db_expr_tree& target) const {
                 target.queries_.push_back(query.clone());
             }
             reserve_db_append(target.values_, tree_->values_.size());
-            reserve_db_append(target.node_lists_, tree_->node_lists_.size());
-            target.node_lists_.insert(target.node_lists_.end(), tree_->node_lists_.begin(), tree_->node_lists_.end());
-            reserve_db_append(target.named_args_, tree_->named_args_.size());
-            target.named_args_.insert(target.named_args_.end(), tree_->named_args_.begin(), tree_->named_args_.end());
-            reserve_db_append(target.orders_, tree_->orders_.size());
-            target.orders_.insert(target.orders_.end(), tree_->orders_.begin(), tree_->orders_.end());
+            const auto list_offset = copy_db_span(target.node_lists_, tree_->node_lists_).offset_;
+            const auto named_offset = copy_db_span(target.named_args_, tree_->named_args_).offset_;
+            const auto order_offset = copy_db_span(target.orders_, tree_->orders_).offset_;
             reserve_db_append(target.types_, tree_->types_.size());
             reserve_db_append(target.window_frames_, tree_->window_frames_.size());
             reserve_db_append(target.nodes_, tree_->nodes_.size());
@@ -1066,7 +955,7 @@ std::size_t db_owned_expression::append_to_tree(db_expr_tree& target) const {
                     [query_offset](std::size_t query_idx) noexcept {
                     return query_idx + query_offset;
                 });
-                copy = relocate_db_node_payloads(*tree_, copy, target, false);
+                copy = relocate_db_node_payloads(*tree_, copy, target);
                 target.nodes_.push_back(copy);
             }
             return tree_->root_ + node_offset;
@@ -1086,8 +975,8 @@ db_owned_expression db_owned_expression::clone_expression(db_expression expressi
     if (!aliased) {
         tree->table_ = table;
     }
-    qualified_expression_importer importer(*expression.owner_, *tree, {}, {}, aliased);
-    tree->root_ = importer.import_node(expression.node_, 0);
+    qualified_expression_importer importer{*expression.owner_, *tree, {}, {}, aliased};
+    tree->root_ = importer.import(expression.node_);
     auto result = from_tree(std::move(tree));
     result.aliased_ = aliased;
     return result;
@@ -1198,7 +1087,7 @@ db_owned_expression db_owned_expression::make_value(db_value&& value) {
         case db_value_type::uuid:
         case db_value_type::decimal: {
             auto tree = allocate_tree();
-            tree->root_ = push_tree_node(*tree, expression_nodes(*tree).owned_value(std::move(value)));
+            tree->root_ = push_tree_node(*tree, expression_nodes(*tree).value(std::move(value)));
             return from_tree(std::move(tree));
         }
     }
@@ -1225,18 +1114,22 @@ db_owned_expression db_owned_expression::make_named_call(std::string_view functi
         return arg.owned().append_to_tree(*tree);
     });
     if (!named.empty()) {
-        std::vector<db_stored_named_argument> staged;
-        staged.reserve(named.size());
-        for (const auto& arg : named) {
+        const auto span = claim_db_span(tree->named_args_, named.size());
+        for (std::size_t i = 0; i < named.size(); ++i) {
+            const auto& arg = named[i];
             require_name(arg.name_);
-            if (std::ranges::any_of(staged, [&](const auto& existing) {
+            const auto previous = arena_named_args(*tree, span).first(i);
+            if (std::ranges::any_of(previous, [&](const auto& existing) {
                 return std::string_view(existing.name_) == arg.name_;
             })) {
                 throw std::invalid_argument("duplicate named database function argument");
             }
-            staged.emplace_back(arg.name_, arg.value_.owned().append_to_tree(*tree));
+            const auto child = arg.value_.owned().append_to_tree(*tree);
+            auto& slot = tree->named_args_[span.offset_ + i];
+            slot.name_ = arg.name_;
+            slot.expression_ = child;
         }
-        node.set_named_span(push_arena_named_args(*tree, staged));
+        node.set_named_span(span);
     }
     tree->root_ = push_tree_node(*tree, node);
     return from_tree(std::move(tree));
@@ -1256,7 +1149,7 @@ db_owned_expression db_owned_expression::make_two_operand_node(db_node_kind kind
     tree->nodes_.reserve(3U);
     const auto left_idx = lhs.append_to_tree(*tree);
     const auto right_idx = rhs.append_to_tree(*tree);
-    tree->root_ = push_tree_node(*tree, expression_nodes<db_expr_tree>::operands(kind, left_idx, right_idx));
+    tree->root_ = push_tree_node(*tree, expression_nodes::operands(kind, left_idx, right_idx));
     return from_tree(std::move(tree));
 }
 
@@ -1378,7 +1271,7 @@ db_owned_expression db_owned_expression::make_extract(db_extract_part part, cons
     auto tree = allocate_tree();
     tree->nodes_.reserve(2U);
     const auto op_idx = operand.append_to_tree(*tree);
-    tree->root_ = push_tree_node(*tree, expression_nodes<db_expr_tree>::extract(part, op_idx));
+    tree->root_ = push_tree_node(*tree, expression_nodes::extract(part, op_idx));
     return from_tree(std::move(tree));
 }
 
@@ -1423,14 +1316,14 @@ db_owned_expression db_owned_expression::make_unary(db_unary_operator op, const 
     auto tree = allocate_tree();
     tree->nodes_.reserve(operand_nodes + 1U);
     const auto op_idx = operand.append_to_tree(*tree);
-    tree->root_ = push_tree_node(*tree, expression_nodes<db_expr_tree>::unary(op, op_idx));
+    tree->root_ = push_tree_node(*tree, expression_nodes::unary(op, op_idx));
     return from_tree(std::move(tree));
 }
 
 db_owned_expression db_owned_expression::make_unary(db_unary_operator op, db_owned_expression&& operand) {
     if (operand.kind_ == leaf_kind::tree && operand.tree_ != nullptr) {
         const auto op_idx = operand.tree_->root_;
-        operand.tree_->root_ = push_tree_node(*operand.tree_, expression_nodes<db_expr_tree>::unary(op, op_idx));
+        operand.tree_->root_ = push_tree_node(*operand.tree_, expression_nodes::unary(op, op_idx));
         operand.aliased_ = false;
         return std::move(operand);
     }
@@ -1460,7 +1353,7 @@ db_owned_expression db_owned_expression::make_operand(db_node_kind kind, const d
     auto tree = allocate_tree();
     tree->nodes_.reserve(2U);
     const auto op_idx = operand.append_to_tree(*tree);
-    tree->root_ = push_tree_node(*tree, expression_nodes<db_expr_tree>::operands(kind, op_idx));
+    tree->root_ = push_tree_node(*tree, expression_nodes::operands(kind, op_idx));
     return from_tree(std::move(tree));
 }
 
@@ -1517,7 +1410,7 @@ db_owned_expression db_owned_expression::make_in_subquery(const db_owned_express
     const auto left_idx = lhs.append_to_tree(*tree);
     const auto query_idx = tree->queries_.size();
     tree->queries_.push_back(subquery.clone());
-    const auto sub_idx = push_tree_node(*tree, expression_nodes<db_expr_tree>::subquery(db_node_kind::subquery, query_idx));
+    const auto sub_idx = push_tree_node(*tree, expression_nodes::subquery(db_node_kind::subquery, query_idx));
     tree->root_ = push_tree_node(*tree, expression_nodes(*tree).binary(left_idx, op, sub_idx));
     return from_tree(std::move(tree));
 }
@@ -1527,7 +1420,7 @@ db_owned_expression db_owned_expression::make_query_node(db_node_kind kind, cons
     auto tree = allocate_tree();
     const auto query_idx = tree->queries_.size();
     tree->queries_.push_back(subquery.clone());
-    tree->root_ = push_tree_node(*tree, expression_nodes<db_expr_tree>::subquery(kind, query_idx));
+    tree->root_ = push_tree_node(*tree, expression_nodes::subquery(kind, query_idx));
     return from_tree(std::move(tree));
 }
 
@@ -1641,14 +1534,13 @@ detail::db_query_storage::db_query_storage(const db_query_storage& source, const
     cache_shape_(options.include_cache_ ? source.cache_shape_ : db_cache_shape::rows) {
     const reachable_query_graph graph(source, options);
 
-    queries_.reserve(graph.query_count());
+    graph.reserve(*this);
     for (std::size_t q = 0; q < source.queries_.size(); ++q) {
         if (graph.query(q) != no_db_node) {
             queries_.push_back(source.queries_[q].clone());
         }
     }
 
-    nodes_.reserve(graph.node_count());
     for (std::size_t index = 0; index < source.nodes_.size(); ++index) {
         if (graph.node(index) == no_db_node) {
             continue;
@@ -1664,7 +1556,7 @@ detail::db_query_storage::db_query_storage(const db_query_storage& source, const
             [&](std::size_t query_idx) noexcept {
             return graph.query(query_idx);
         });
-        copy = relocate_db_node_payloads(source, copy, *this, false);
+        copy = relocate_db_node_payloads(source, copy, *this);
         nodes_.push_back(copy);
     }
 
@@ -1681,8 +1573,8 @@ detail::db_query_storage::db_query_storage(const db_query_storage& source, const
     } else if (options.include_orders_) {
         order_by_ = remap_order_vector(source.order_by_, graph);
     }
-    if (!rows_.nodes().empty()) {
-        rows_.remap_nodes(remap_node_vector(rows_.nodes(), graph));
+    for (auto& index : rows_.nodes()) {
+        index = graph.node(index);
     }
     assignments_.reserve(source.assignments_.size());
     for (const auto& assignment : source.assignments_) {
@@ -1742,6 +1634,9 @@ bool db_query::cacheable() const {
     const auto& s = storage();
     if ((s.kind_ != db_query_kind::select && s.kind_ != db_query_kind::values) || s.lock_) {
         return false;
+    }
+    if (s.queries_.empty()) {
+        return true;
     }
     const detail::reachable_query_graph graph(s);
     for (std::size_t index = 0; index < s.queries_.size(); ++index) {
@@ -1809,7 +1704,7 @@ detail::db_query_node db_query::make_node(db_node_kind kind, std::span<const db_
 }
 db_expression db_query::push_node(detail::db_query_node&& node_value) {
     auto& s = storage();
-    return db_expression(&s, detail::expression_nodes<detail::db_query_storage>::push(s.nodes_, node_value));
+    return db_expression(&s, detail::expression_nodes::push(s.nodes_, node_value));
 }
 
 db_expression db_query::column(std::string_view name, std::string_view table_value) {
@@ -1819,7 +1714,7 @@ db_expression db_query::star(std::string_view table_value) {
     return push_node(detail::expression_nodes(storage()).named(db_node_kind::star, {}, table_value));
 }
 db_expression db_query::value(const db_value& value) {
-    return push_node(detail::expression_nodes(storage()).value(value));
+    return push_node(detail::expression_nodes(storage()).value(db_value(value)));
 }
 db_expression db_query::null_value() {
     return value(db_value(nullptr));
@@ -1841,7 +1736,7 @@ db_expression db_query::binary(db_expression lhs, detail::db_binary_op op, db_ex
     return push_node(detail::expression_nodes(storage()).binary(left, op, right));
 }
 db_expression db_query::unary(db_unary_operator op, db_expression value) {
-    return push_node(detail::expression_nodes<detail::db_query_storage>::unary(op, require_expression(value)));
+    return push_node(detail::expression_nodes::unary(op, require_expression(value)));
 }
 db_expression db_query::alias(db_expression value, std::string_view name) {
     detail::require_name(name);
@@ -1861,7 +1756,7 @@ db_query db_query::adopt(db_query&& query) const {
 db_expression db_query::add_subquery(db_node_kind kind, db_query&& query) {
     query.require_select_query();
     auto& s = storage();
-    auto node_value = detail::expression_nodes<detail::db_query_storage>::subquery(kind, s.queries_.size());
+    auto node_value = detail::expression_nodes::subquery(kind, s.queries_.size());
     (void)detail::to_db_u32(s.nodes_.size());
     detail::reserve_db_append(s.nodes_, 1);
     detail::reserve_db_append(s.queries_, 1);
@@ -1904,8 +1799,8 @@ db_expression db_query::import_expression(db_expression expression, std::string_
     if (expression.owner_ == &target && source_qualifier.empty()) {
         return expression;
     }
-    detail::qualified_expression_importer importer(*expression.owner_, target, source_qualifier, target_qualifier);
-    return db_expression(&target, importer.import_node(expression.node_, 0));
+    detail::qualified_expression_importer importer{*expression.owner_, target, source_qualifier, target_qualifier};
+    return db_expression(&target, importer.import(expression.node_));
 }
 
 std::size_t db_query::bind(const db_expr& expression) {

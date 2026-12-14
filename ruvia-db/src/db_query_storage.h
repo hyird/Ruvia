@@ -136,14 +136,8 @@ struct db_stored_order final {
     db_nulls_order nulls_{db_nulls_order::default_};
 };
 struct db_stored_named_argument final {
-    db_stored_named_argument(std::string_view name, std::size_t expression) :
-        name_(name),
-        expression_(expression) {}
-    db_stored_named_argument(std::string name, std::size_t expression) noexcept :
-        name_(std::move(name)),
-        expression_(expression) {}
     std::string name_;
-    std::size_t expression_;
+    std::size_t expression_{no_db_node};
 };
 
 // Fixed 32-byte POD AST descriptor referencing side tables on its owning arena.
@@ -272,6 +266,30 @@ struct db_query_node final {
 static_assert(sizeof(db_query_node) == 32);
 static_assert(std::is_trivially_copyable_v<db_query_node>);
 
+// Standalone expressions and statements use the same storage. Values own
+// their text and bytes before insertion. A node is published only after all
+// its children, so even edges in side tables point to smaller node indices.
+class db_ast_storage {
+public:
+    std::vector<db_query_node> nodes_;
+    std::vector<db_value> values_;
+    std::vector<std::string> texts_;
+    std::vector<std::uint32_t> node_lists_;
+    std::vector<db_stored_named_argument> named_args_;
+    std::vector<db_stored_order> orders_;
+    std::vector<db_stored_type> types_;
+    std::vector<db_window_frame_spec> window_frames_;
+    std::vector<db_query> queries_;
+
+protected:
+    db_ast_storage() = default;
+    db_ast_storage(const db_ast_storage& source);
+    db_ast_storage& operator=(const db_ast_storage&) = delete;
+    db_ast_storage(db_ast_storage&&) = delete;
+    db_ast_storage& operator=(db_ast_storage&&) = delete;
+    ~db_ast_storage() = default;
+};
+
 // AND and OR are associative, so a left-deep chain of one of them (as built
 // by and_where/or_where or `p = std::move(p) && q`) is a single nesting level
 // for import and compilation. True when `child` continues `parent`'s chain.
@@ -283,13 +301,11 @@ static_assert(std::is_trivially_copyable_v<db_query_node>);
     return node.kind_ == db_node_kind::binary && node.binary_op() == parent.binary_op();
 }
 
-template <class arena_type>
-[[nodiscard]] std::string_view arena_text(const arena_type& arena, std::uint32_t index) noexcept {
+[[nodiscard]] inline std::string_view arena_text(const db_ast_storage& arena, std::uint32_t index) noexcept {
     return index == no_db_u32 ? std::string_view{} : std::string_view(arena.texts_[index]);
 }
 
-template <class arena_type>
-[[nodiscard]] std::uint32_t push_arena_text(arena_type& arena, std::string_view value) {
+[[nodiscard]] inline std::uint32_t push_arena_text(db_ast_storage& arena, std::string_view value) {
     if (value.empty()) {
         return no_db_u32;
     }
@@ -307,8 +323,7 @@ template <class arena_type>
     return index;
 }
 
-template <class arena_type>
-[[nodiscard]] std::size_t push_arena_value(arena_type& arena, db_value&& value) {
+[[nodiscard]] inline std::size_t push_arena_value(db_ast_storage& arena, db_value&& value) {
     const auto index = arena.values_.size();
     (void)to_db_u32(index);
     reserve_db_append(arena.values_, 1);
@@ -316,61 +331,68 @@ template <class arena_type>
     return index;
 }
 
-template <class arena_type>
-[[nodiscard]] db_index_span push_arena_node_list(arena_type& arena, std::span<const std::size_t> items) {
-    if (items.empty()) {
+// Check the whole interval: relocation also adds offsets in the 32-bit domain.
+template <class item_type>
+[[nodiscard]] db_index_span reserve_db_span(std::vector<item_type>& table, std::size_t count) {
+    if (count == 0) {
         return {};
     }
-    const auto offset = to_db_u32(arena.node_lists_.size());
-    const auto size = to_db_u32(items.size());
-    reserve_db_append(arena.node_lists_, items.size());
-    arena.node_lists_.insert(arena.node_lists_.end(), items.begin(), items.end());
+    const auto offset = to_db_u32(table.size());
+    if (count > no_db_u32 - offset) {
+        throw std::length_error("database query AST exceeds 32-bit index capacity");
+    }
+    const auto size = to_db_u32(count);
+    reserve_db_append(table, count);
     return {offset, size};
 }
 
-template <class arena_type>
-[[nodiscard]] std::span<const std::size_t> arena_node_list(const arena_type& arena, db_index_span span) noexcept {
-    return span.empty() ? std::span<const std::size_t>{} : std::span<const std::size_t>(arena.node_lists_.data() + span.offset_, span.size_);
+// Claim the parent's slice before importing children. Only integer offsets
+// survive an import, which can grow this same table.
+template <class item_type>
+[[nodiscard]] db_index_span claim_db_span(std::vector<item_type>& table, std::size_t count) {
+    const auto span = reserve_db_span(table, count);
+    if (!span.empty()) {
+        table.resize(table.size() + count);
+    }
+    return span;
 }
 
-template <class arena_type>
-[[nodiscard]] db_index_span push_arena_named_args(arena_type& arena, std::span<db_stored_named_argument> items) {
-    if (items.empty()) {
+template <class item_type>
+[[nodiscard]] db_index_span copy_db_span(std::vector<item_type>& target, const std::vector<item_type>& source, db_index_span span) {
+    if (span.empty()) {
         return {};
     }
-    const auto offset = to_db_u32(arena.named_args_.size());
-    const auto size = to_db_u32(items.size());
-    reserve_db_append(arena.named_args_, items.size());
-    for (auto& item : items) {
-        arena.named_args_.push_back(std::move(item));
+    const auto result = reserve_db_span(target, span.size_);
+    if (&source == &target) {
+        // Self-insertion by iterator is not permitted, even after reserve().
+        for (std::uint32_t i = 0; i < span.size_; ++i) {
+            target.push_back(source[span.offset_ + i]);
+        }
+    } else {
+        const auto first = source.begin() + span.offset_;
+        target.insert(target.end(), first, first + span.size_);
     }
-    return {offset, size};
+    return result;
 }
 
-template <class arena_type>
-[[nodiscard]] std::span<const db_stored_named_argument> arena_named_args(const arena_type& arena, db_index_span span) noexcept {
-    return span.empty() ? std::span<const db_stored_named_argument>{} : std::span<const db_stored_named_argument>(arena.named_args_.data() + span.offset_, span.size_);
+template <class item_type>
+[[nodiscard]] db_index_span copy_db_span(std::vector<item_type>& target, const std::vector<item_type>& source) {
+    return copy_db_span(target, source, {0, to_db_u32(source.size())});
 }
 
-template <class arena_type>
-[[nodiscard]] db_index_span push_arena_orders(arena_type& arena, std::span<const db_stored_order> items) {
-    if (items.empty()) {
-        return {};
-    }
-    const auto offset = to_db_u32(arena.orders_.size());
-    const auto size = to_db_u32(items.size());
-    reserve_db_append(arena.orders_, items.size());
-    arena.orders_.insert(arena.orders_.end(), items.begin(), items.end());
-    return {offset, size};
+[[nodiscard]] inline std::span<const std::uint32_t> arena_node_list(const db_ast_storage& arena, db_index_span span) noexcept {
+    return std::span(arena.node_lists_).subspan(span.offset_, span.size_);
 }
 
-template <class arena_type>
-[[nodiscard]] std::span<const db_stored_order> arena_orders(const arena_type& arena, db_index_span span) noexcept {
-    return span.empty() ? std::span<const db_stored_order>{} : std::span<const db_stored_order>(arena.orders_.data() + span.offset_, span.size_);
+[[nodiscard]] inline std::span<const db_stored_named_argument> arena_named_args(const db_ast_storage& arena, db_index_span span) noexcept {
+    return std::span(arena.named_args_).subspan(span.offset_, span.size_);
 }
 
-template <class arena_type>
-[[nodiscard]] std::size_t push_arena_type(arena_type& arena, db_stored_type&& type) {
+[[nodiscard]] inline std::span<const db_stored_order> arena_orders(const db_ast_storage& arena, db_index_span span) noexcept {
+    return std::span(arena.orders_).subspan(span.offset_, span.size_);
+}
+
+[[nodiscard]] inline std::size_t push_arena_type(db_ast_storage& arena, db_stored_type&& type) {
     const auto index = arena.types_.size();
     (void)to_db_u32(index);
     reserve_db_append(arena.types_, 1);
@@ -378,8 +400,7 @@ template <class arena_type>
     return index;
 }
 
-template <class arena_type>
-[[nodiscard]] std::size_t push_arena_window_frame(arena_type& arena, const db_window_frame_spec& frame) {
+[[nodiscard]] inline std::size_t push_arena_window_frame(db_ast_storage& arena, const db_window_frame_spec& frame) {
     const auto index = arena.window_frames_.size();
     (void)to_db_u32(index);
     reserve_db_append(arena.window_frames_, 1);
@@ -423,7 +444,7 @@ bool traverse_db_node_edges(
         const auto current = arena.node_lists_[args.offset_ + i];
         if constexpr (relocate) {
             const auto next = on_node(current);
-            arena.node_lists_[args.offset_ + i] = next;
+            arena.node_lists_[args.offset_ + i] = to_db_u32(next);
         } else if (on_node(current)) {
             return true;
         }
@@ -458,9 +479,9 @@ bool traverse_db_node_edges(
     return false;
 }
 
-template <class arena_type, class visit_node_type, class visit_query_type>
+template <class visit_node_type, class visit_query_type>
 [[nodiscard]] bool any_db_node_edge(
-    const arena_type& arena,
+    const db_ast_storage& arena,
     const db_query_node& node,
     db_left_edge_visit left_mode,
     visit_node_type&& visit_node,
@@ -468,9 +489,9 @@ template <class arena_type, class visit_node_type, class visit_query_type>
     return traverse_db_node_edges<false>(arena, node, left_mode, std::forward<visit_node_type>(visit_node), std::forward<visit_query_type>(visit_query));
 }
 
-template <class arena_type, class visit_node_type, class visit_query_type>
+template <class visit_node_type, class visit_query_type>
 void for_each_db_node_edge(
-    const arena_type& arena,
+    const db_ast_storage& arena,
     const db_query_node& node,
     db_left_edge_visit left_mode,
     visit_node_type&& visit_node,
@@ -489,9 +510,9 @@ void for_each_db_node_edge(
     });
 }
 
-template <class arena_type, class map_node_type, class map_query_type>
+template <class map_node_type, class map_query_type>
 void relocate_db_node_edges_in_place(
-    arena_type& arena,
+    db_ast_storage& arena,
     db_query_node& node,
     db_left_edge_visit left_mode,
     map_node_type&& map_node,
@@ -503,44 +524,20 @@ void relocate_db_node_edges_in_place(
 // through `relocate_db_node_edges_in_place`, so nested child imports never
 // interleave with `node`'s own spans and self-imports (`&source == &target`)
 // never read invalidated buffers.
-template <class source_arena_type, class target_arena_type, class map_node_type, class map_query_type>
+template <class map_node_type, class map_query_type>
 [[nodiscard]] db_query_node relocate_db_node_edges(
-    const source_arena_type& source_arena,
+    const db_ast_storage& source_arena,
     db_query_node node,
-    target_arena_type& target_arena,
+    db_ast_storage& target_arena,
     std::size_t pre_mapped_left,
     map_node_type&& map_node,
     map_query_type&& map_query) {
-    if (!node.args_.empty()) {
-        const auto src = node.args_;
-        const auto offset = to_db_u32(target_arena.node_lists_.size());
-        reserve_db_append(target_arena.node_lists_, src.size_);
-        for (std::uint32_t i = 0; i < src.size_; ++i) {
-            const auto item = source_arena.node_lists_[src.offset_ + i];
-            target_arena.node_lists_.push_back(item);
-        }
-        node.args_ = {offset, src.size_};
+    node.args_ = copy_db_span(target_arena.node_lists_, source_arena.node_lists_, node.args_);
+    if (const auto named = node.named_span(); !named.empty()) {
+        node.set_named_span(copy_db_span(target_arena.named_args_, source_arena.named_args_, named));
     }
-    const auto src_named = node.named_span();
-    if (!src_named.empty()) {
-        const auto offset = to_db_u32(target_arena.named_args_.size());
-        reserve_db_append(target_arena.named_args_, src_named.size_);
-        for (std::uint32_t i = 0; i < src_named.size_; ++i) {
-            std::string arg_name = source_arena.named_args_[src_named.offset_ + i].name_;
-            const auto expr_id = source_arena.named_args_[src_named.offset_ + i].expression_;
-            target_arena.named_args_.emplace_back(std::move(arg_name), expr_id);
-        }
-        node.set_named_span({offset, src_named.size_});
-    }
-    const auto src_orders = node.orders_span();
-    if (!src_orders.empty()) {
-        const auto offset = to_db_u32(target_arena.orders_.size());
-        reserve_db_append(target_arena.orders_, src_orders.size_);
-        for (std::uint32_t i = 0; i < src_orders.size_; ++i) {
-            const auto term = source_arena.orders_[src_orders.offset_ + i];
-            target_arena.orders_.push_back(term);
-        }
-        node.set_orders_span({offset, src_orders.size_});
+    if (const auto orders = node.orders_span(); !orders.empty()) {
+        node.set_orders_span(copy_db_span(target_arena.orders_, source_arena.orders_, orders));
     }
     const auto left_mode = pre_mapped_left == no_db_node ? db_left_edge_visit::include_left : db_left_edge_visit::exclude_left;
     if (pre_mapped_left != no_db_node) {
@@ -553,12 +550,11 @@ template <class source_arena_type, class target_arena_type, class map_node_type,
 // Relocates non-edge side-table payloads of `node` from `source_arena` into
 // `target_arena`. Each value node receives its own slot in `values_` so bound
 // parameter numbering stays 1-to-1 with value nodes even on self-import.
-template <class source_arena_type, class target_arena_type>
-[[nodiscard]] db_query_node relocate_db_node_payloads(
-    const source_arena_type& source_arena,
+[[nodiscard]] inline db_query_node relocate_db_node_payloads(
+    const db_ast_storage& source_arena,
     db_query_node node,
-    target_arena_type& target_arena,
-    bool share_immutable_payloads) {
+    db_ast_storage& target_arena) {
+    const bool share_immutable_payloads = &source_arena == &target_arena;
     if (!share_immutable_payloads && node.text_ != no_db_u32) {
         node.text_ = push_arena_text(target_arena, arena_text(source_arena, node.text_));
     }
@@ -566,8 +562,7 @@ template <class source_arena_type, class target_arena_type>
         node.set_qualifier_index(push_arena_text(target_arena, arena_text(source_arena, node.qualifier_index())));
     }
     if (node.value_index() != no_db_node) {
-        auto cloned = clone_db_value(source_arena.values_[node.value_index()]);
-        node.set_value_index(push_arena_value(target_arena, std::move(cloned)));
+        node.set_value_index(push_arena_value(target_arena, db_value(source_arena.values_[node.value_index()])));
     }
     if (!share_immutable_payloads && node.type_index() != no_db_node) {
         db_stored_type copied_type(source_arena.types_[node.type_index()]);
@@ -690,15 +685,15 @@ public:
         return empty() || (width_ == width && first_mismatch_ == no_db_node);
     }
     // Node and row views borrow this storage until its next append.
-    [[nodiscard]] std::span<const std::size_t> nodes() const noexcept {
+    [[nodiscard]] std::span<const std::size_t> nodes() const& noexcept {
+        return nodes_;
+    }
+    [[nodiscard]] std::span<std::size_t> nodes() & noexcept {
         return nodes_;
     }
     [[nodiscard]] std::span<const std::size_t> row(std::size_t index) const;
     void require_append_count(std::size_t count) const;
     void append(std::vector<std::size_t> nodes, std::size_t count);
-    void remap_nodes(std::vector<std::size_t> nodes) noexcept {
-        nodes_ = std::move(nodes);
-    }
     struct extension final {
         std::size_t count_;
         std::size_t width_;
@@ -729,21 +724,11 @@ struct db_query_snapshot_options final {
     std::span<const db_stored_order> replacement_orders_{};
 };
 
-class db_query_storage final {
+class db_query_storage final : public db_ast_storage {
 public:
     db_query_storage() = default;
     db_query_storage(const db_query_storage& source);
     db_query_storage(const db_query_storage& source, const db_query_snapshot_options& options);
-
-    std::vector<db_query_node> nodes_;
-    std::vector<db_value> values_;
-    std::vector<std::string> texts_;
-    std::vector<std::size_t> node_lists_;
-    std::vector<db_stored_named_argument> named_args_;
-    std::vector<db_stored_order> orders_;
-    std::vector<db_stored_type> types_;
-    std::vector<db_window_frame_spec> window_frames_;
-    std::vector<db_query> queries_;
 
     db_query_kind kind_{db_query_kind::select};
     std::string target_;

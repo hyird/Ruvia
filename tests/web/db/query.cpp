@@ -812,6 +812,29 @@ TEST_P(pg_query_live_test, resolves_bound_values_for_pg_typeof) {
     });
 }
 
+TEST_P(pg_query_live_test, self_import_preserves_nested_named_arguments_and_rebinds_columns_in_a_snapshot) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto bucket = db_expr::table_column("src", "bucket").cast(db_data_type::integer);
+        const auto id = db_expr::table_column("src", "id").cast(db_data_type::integer);
+        const auto month = db_expr::raw_sql({"", " + ", ""}, {bucket, db_expr::value(1)});
+        const auto fallback = pg_expr::call("make_date", {db_expr::value(2024)}, {{"month", month}, {"day", id}});
+        db_query query;
+        const auto date = db_expr::coalesce({db_expr::table_column("src", "event_on"), fallback}).expression(query);
+        const auto rebound = db_expr(date).expression(query, "src", "r");
+        const auto row_id = db_expr::table_column("r", "id");
+        query.select(db_expr(rebound).as("day")).from("query_live_rows", "r").where(row_id >= 4).order_by(row_id);
+
+        const auto snapshot = query.clone();
+        const auto rows = co_await db.query(snapshot);
+        EXPECT_EQ(rows.size(), 3u);
+        if (rows.size() == 3) {
+            EXPECT_EQ(rows[0].at("day").as<std::string>(), "2027-01-02");
+            EXPECT_EQ(rows[1].at("day").as<std::string>(), "2024-03-05");
+            EXPECT_EQ(rows[2].at("day").as<std::string>(), "2024-03-06");
+        }
+    });
+}
+
 TEST_P(pg_query_live_test, resolves_postgresql_variadic_arguments_past_the_first_32) {
     exercise([](db_executor& db) -> task<void> {
         std::vector<db_expr> parts;

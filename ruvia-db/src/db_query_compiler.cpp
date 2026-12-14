@@ -378,57 +378,6 @@ static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_f
     return found != pg_function_parameter_cast_table.end() && found->name_ == function ? &*found : nullptr;
 }
 
-[[nodiscard]] pg_parameter_cast pg_function_parameter_cast(const db_query_storage& storage, const db_query_node& node, std::size_t position) noexcept {
-    if (const auto* found = find_pg_function_parameter_casts(arena_text(storage, node.text_))) {
-        const auto args = arena_node_list(storage, node.args_);
-        const auto clamped_position = (std::min)(position, std::size_t{31});
-        if ((found->int4_positions_ >> clamped_position) & 1U) {
-            return pg_parameter_cast::int4;
-        }
-        if ((found->value_category_positions_ >> clamped_position) & 1U) {
-            return pg_parameter_cast::value_category;
-        }
-        if (args.size() == 2 && ((found->binary_numeric_positions_ >> clamped_position) & 1U) &&
-            is_numeric_or_null_value(storage, storage.nodes_[args[position]])) {
-            return pg_parameter_cast::numeric;
-        }
-        // Resolve the integer group only when no operand supplies its own type.
-        // A trailing argument (such as a bucket count) is independent.
-        const std::size_t prefix_size = found->integer_prefix_size_;
-        if (found->integer_prefix_cast_ != pg_parameter_cast::context &&
-            (prefix_size == 0 || (position < prefix_size && args.size() >= prefix_size))) {
-            const auto is_integer_or_null = [&](std::size_t index) noexcept {
-                const auto& operand = storage.nodes_[index];
-                if (operand.kind_ != db_node_kind::value) {
-                    return false;
-                }
-                const auto op_type = storage.values_[operand.value_index()].type();
-                return is_integer_db_value_type(op_type) || op_type == db_value_type::null;
-            };
-            const auto prefix = prefix_size == 0 ? args : args.first(prefix_size);
-            if (std::ranges::all_of(prefix, is_integer_or_null)) {
-                return found->integer_prefix_cast_;
-            }
-        }
-        const auto cast = found->numeric_first_;
-        if (position == 0 && cast != pg_parameter_cast::context) {
-            const auto& argument = storage.nodes_[args[0]];
-            if (is_numeric_or_null_value(storage, argument) &&
-                (cast == pg_parameter_cast::value_category || is_integer_db_value_type(storage.values_[argument.value_index()].type()))) {
-                return cast;
-            }
-        }
-        // The value and default of lag/lead share a type; the offset does not.
-        // Let PostgreSQL use either typed expression to resolve the other.
-        if ((position == 0 || position == 2) && (found->name_ == "lag" || found->name_ == "lead") &&
-            storage.nodes_[args[0]].kind_ == db_node_kind::value &&
-            (args.size() < 3 || storage.nodes_[args[2]].kind_ == db_node_kind::value)) {
-            return pg_parameter_cast::value_category;
-        }
-    }
-    return pg_parameter_cast::context;
-}
-
 // Two unknown arithmetic operands select no overload. Bitwise integer
 // operands need an integral SQL type rather than the wider numeric category.
 // Concatenation resolves unknown || unknown to text || text.
@@ -1056,6 +1005,75 @@ private:
             expr(s, index, depth, aliases, cast, explicit_array_type);
         });
     }
+    void function_arguments(const db_query_storage& s, const db_query_node& node, std::string_view name, std::size_t depth) {
+        const auto args = arena_node_list(s, node.args_);
+        if (args.empty()) {
+            return;
+        }
+        if (!output_.pg()) {
+            return expressions(s, args, depth);
+        }
+        if (node.kind_ != db_node_kind::function && node.kind_ != db_node_kind::aggregate) {
+            // COALESCE, NULLIF, GREATEST and LEAST need help only if no
+            // argument supplies the type for the others.
+            const bool only_values = std::ranges::all_of(args, [&](auto arg) {
+                return s.nodes_[arg].kind_ == db_node_kind::value;
+            });
+            return expressions(s, args, depth, false, only_values ? pg_parameter_cast::value_category : pg_parameter_cast::context);
+        }
+        const auto* rule = find_pg_function_parameter_casts(name);
+        if (!rule) {
+            return expressions(s, args, depth);
+        }
+
+        // The overload and integer group belong to the call, not each operand.
+        const auto is_integer_or_null = [&](std::size_t index) noexcept {
+            const auto& operand = s.nodes_[index];
+            if (operand.kind_ != db_node_kind::value) {
+                return false;
+            }
+            const auto type = s.values_[operand.value_index()].type();
+            return is_integer_db_value_type(type) || type == db_value_type::null;
+        };
+        const auto prefix = rule->integer_prefix_size_ == 0 ? args.size() : rule->integer_prefix_size_;
+        const bool integer_group = rule->integer_prefix_cast_ != pg_parameter_cast::context &&
+            args.size() >= prefix && std::ranges::all_of(args.first(prefix), is_integer_or_null);
+        // The value and default of lag/lead share a type; the offset does not.
+        const bool type_value_and_default = (rule->name_ == "lag" || rule->name_ == "lead") &&
+            s.nodes_[args[0]].kind_ == db_node_kind::value &&
+            (args.size() < 3 || s.nodes_[args[2]].kind_ == db_node_kind::value);
+        const auto cast_at = [&](std::size_t position) noexcept {
+            const auto bit = std::uint32_t{1} << (std::min)(position, std::size_t{31});
+            if (rule->int4_positions_ & bit) {
+                return pg_parameter_cast::int4;
+            }
+            if (rule->value_category_positions_ & bit) {
+                return pg_parameter_cast::value_category;
+            }
+            const auto& argument = s.nodes_[args[position]];
+            if (args.size() == 2 && (rule->binary_numeric_positions_ & bit) && is_numeric_or_null_value(s, argument)) {
+                return pg_parameter_cast::numeric;
+            }
+            if (integer_group && position < prefix) {
+                return rule->integer_prefix_cast_;
+            }
+            const auto cast = rule->numeric_first_;
+            if (position == 0 && cast != pg_parameter_cast::context && is_numeric_or_null_value(s, argument) &&
+                (cast == pg_parameter_cast::value_category || is_integer_db_value_type(s.values_[argument.value_index()].type()))) {
+                return cast;
+            }
+            if (type_value_and_default && (position == 0 || position == 2)) {
+                return pg_parameter_cast::value_category;
+            }
+            return pg_parameter_cast::context;
+        };
+        for (std::size_t position = 0; position < args.size(); ++position) {
+            if (position != 0) {
+                output_.sql_ += ", ";
+            }
+            expr(s, args[position], depth, false, cast_at(position));
+        }
+    }
     [[nodiscard]] static std::uint64_t maria_order_ordinal(const db_query_storage& s, const db_query_node& order) {
         if (order.kind_ == db_node_kind::value) {
             const auto& val = s.values_[order.value_index()];
@@ -1398,30 +1416,11 @@ private:
                 if (n.kind_ == db_node_kind::aggregate && n.flag_) {
                     output_.sql_ += "DISTINCT ";
                 }
-                const auto args = arena_node_list(s, n.args_);
-                // COALESCE, NULLIF, GREATEST and LEAST take their type from
-                // their arguments; with only bound values there is none.
-                const bool only_values = std::ranges::all_of(args, [&](std::size_t arg) {
-                    return s.nodes_.at(arg).kind_ == db_node_kind::value;
-                });
-                for (std::size_t position = 0; position < args.size(); ++position) {
-                    if (position != 0) {
-                        output_.sql_ += ", ";
-                    }
-                    auto argument_cast = pg_parameter_cast::context;
-                    if (output_.pg()) {
-                        if (n.kind_ == db_node_kind::function || n.kind_ == db_node_kind::aggregate) {
-                            argument_cast = pg_function_parameter_cast(s, n, position);
-                        } else if (only_values) {
-                            argument_cast = pg_parameter_cast::value_category;
-                        }
-                    }
-                    expr(s, args[position], depth + 1, false, argument_cast);
-                }
+                function_arguments(s, n, fn_name, depth + 1);
                 const auto named = arena_named_args(s, n.named_span());
                 if (!named.empty()) {
                     output_.require_pg("named function arguments");
-                    if (!args.empty()) {
+                    if (!n.args_.empty()) {
                         output_.sql_ += ", ";
                     }
                     separated(named, [&](const auto& arg) {
