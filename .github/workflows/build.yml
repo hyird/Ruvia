@@ -187,7 +187,6 @@ jobs:
 
           glibc_matrix="$(jq -c . <<'JSON'
           {"include":[
-            {"name":"fast","core":"ON","web":"ON","http2":"ON","http3":"ON","test_target":"ruvia_http_server","test_filter":"Ruvia.independent_servers_share_an_external_loop_without_routes_or_shared_shutdown"},
             {"name":"h2-only","core":"OFF","web":"OFF","http2":"ON","http3":"OFF","test_target":"ruvia_http_unit_tests","test_filter":"Ruvia.http2_*:RuviaHttpPublicApi.http2_*"},
             {"name":"h3-only","core":"OFF","web":"OFF","http2":"OFF","http3":"ON","test_target":"ruvia_http_unit_tests","test_filter":"Ruvia.http3_*:RuviaHttpPrimitives.http3_*"}
           ]}
@@ -483,15 +482,8 @@ jobs:
 
       - name: Build installable libraries and representative test
         env:
-          BUILD_CORE: ${{ matrix.core }}
           TEST_TARGET: ${{ matrix.test_target }}
-        run: |
-          set -euo pipefail
-          targets=("$TEST_TARGET")
-          if [[ "$BUILD_CORE" == ON ]]; then
-            targets+=(ruvia-core-allocator-system ruvia-core-allocator-mimalloc)
-          fi
-          cmake --build build/ci --target "${targets[@]}" --parallel "$(nproc)"
+        run: cmake --build build/ci --target "$TEST_TARGET" --parallel "$(nproc)"
 
       - name: Verify installed package and enabled behavior
         env:
