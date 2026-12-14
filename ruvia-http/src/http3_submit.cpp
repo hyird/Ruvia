@@ -15,6 +15,7 @@
 #include <nghttp3/nghttp3.h>
 
 #include "http3_connection_impl.h"
+#include "http_binary_fields.h"
 #include "http_binary_message.h"
 #include "http_field_validation.h"
 #include "http_message_framing_fields.h"
@@ -38,6 +39,11 @@
 #include "websocket_negotiation.h"
 
 namespace ruvia {
+namespace {
+
+using http3_field_list = detail::http_binary_field_section<nghttp3_nv, NGHTTP3_NV_FLAG_NEVER_INDEX, NGHTTP3_NV_FLAG_NO_COPY_NAME>;
+
+}  // namespace
 
 int http3_connection::impl::acked_stream_data_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t bytes, void* user_data, void* stream_user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
@@ -159,11 +165,11 @@ std::uint64_t http3_connection::impl::outbound_field_limit() const noexcept {
 }
 
 std::optional<http_response_head_error> http3_connection::impl::submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, head_content content, std::optional<std::time_t> generated_date) {
-    detail::http3_field_list::release_guard guard{fields_};
-    if (!detail::append_http_binary_response_fields(fields_, response, plan, outbound_field_limit(), generated_date)) {
+    http3_field_list fields;
+    if (!fields.prepare_response(response, plan, outbound_field_limit(), generated_date)) {
         return http_response_head_error::invalid_message;
     }
-    const auto status = submit_head(stream_id, fields_.nv(), http_connection_role::server, content);
+    const auto status = submit_head(stream_id, fields.nv(), http_connection_role::server, content);
     if (status != http_submit_status::accepted) {
         return head_error_from(status);
     }
@@ -258,11 +264,11 @@ http_finish_status http3_connection::impl::submit_trailers(http_stream_id stream
     if ((role_ == http_connection_role::client && stream.is_connect_request()) || stream.tunnel_active_) {
         return http_finish_status::invalid_message;
     }
-    detail::http3_field_list::release_guard guard{fields_};
-    if (!fields_.prepare_trailers(trailers, outbound_field_limit())) {
+    http3_field_list fields;
+    if (!fields.prepare_trailers(trailers, outbound_field_limit())) {
         return http_finish_status::invalid_message;
     }
-    const auto nv = fields_.nv();
+    const auto nv = fields.nv();
     const int result = nghttp3_conn_submit_trailers(connection_.get(), *native_id, nv.data(), nv.size());
     throw_if_no_memory(result);
     if (result != 0) {
@@ -286,9 +292,9 @@ http_submit_status http3_connection::impl::submit_regular_request(std::int64_t s
     if (!detail::http_binary_is_valid_outbound_regular_request_head(request, method, authority, content.indication(), length, outbound_field_limit(), request_target_policy_)) {
         return http_submit_status::invalid_message;
     }
-    detail::http3_field_list::release_guard guard{fields_};
-    fields_.prepare_regular_request(request, authority, length);
-    const auto status = submit_head(stream_id, fields_.nv(), http_connection_role::client, {.ends_with_head_ = content.ends_with_head(), .content_length_ = content.declared_length()});
+    http3_field_list fields;
+    fields.prepare_regular_request(request, authority, length);
+    const auto status = submit_head(stream_id, fields.nv(), http_connection_role::client, {.ends_with_head_ = content.ends_with_head(), .content_length_ = content.declared_length()});
     if (status == http_submit_status::accepted) {
         auto& stream = *find_stream(stream_id);
         stream.request_method_ = method;
@@ -301,9 +307,9 @@ http_submit_status http3_connection::impl::submit_connect_request(std::int64_t s
     if (!detail::http_binary_is_valid_outbound_connect_request(authority, headers, source, outbound_field_limit())) {
         return http_submit_status::invalid_message;
     }
-    detail::http3_field_list::release_guard guard{fields_};
-    fields_.prepare_connect_request(authority, headers);
-    const auto status = submit_head(stream_id, fields_.nv(), http_connection_role::client, {.ends_with_head_ = false});
+    http3_field_list fields;
+    fields.prepare_connect_request(authority, headers);
+    const auto status = submit_head(stream_id, fields.nv(), http_connection_role::client, {.ends_with_head_ = false});
     if (status == http_submit_status::accepted) {
         auto& stream = *find_stream(stream_id);
         stream.request_method_ = http_known_method::connect;
@@ -324,9 +330,9 @@ http_submit_status http3_connection::impl::submit_extended_connect_request(std::
     if (!protocol) {
         return http_submit_status::invalid_message;
     }
-    detail::http3_field_list::release_guard guard{fields_};
-    fields_.prepare_extended_connect_request(request, authority, *protocol);
-    const auto status = submit_head(stream_id, fields_.nv(), http_connection_role::client, {.ends_with_head_ = false});
+    http3_field_list fields;
+    fields.prepare_extended_connect_request(request, authority, *protocol);
+    const auto status = submit_head(stream_id, fields.nv(), http_connection_role::client, {.ends_with_head_ = false});
     if (status == http_submit_status::accepted) {
         auto& stream = *find_stream(stream_id);
         stream.request_method_ = http_known_method::connect;
@@ -600,11 +606,11 @@ http_submit_status http3_connection::submit_interim_response_head(http_stream_id
     if (!impl_->control_streams_bound_ || !stream->received_head_ || stream->head_submitted()) {
         return http_submit_status::invalid_state;
     }
-    detail::http3_field_list::release_guard guard{impl_->fields_};
-    if (!detail::append_http_binary_interim_response_fields(impl_->fields_, response, impl_->outbound_field_limit())) {
+    http3_field_list fields;
+    if (!fields.prepare_interim_response(response, impl_->outbound_field_limit())) {
         return http_submit_status::invalid_message;
     }
-    const auto nv = impl_->fields_.nv();
+    const auto nv = fields.nv();
     const int result = nghttp3_conn_submit_info(impl_->connection_.get(), *native_id, nv.data(), nv.size());
     impl_->throw_if_no_memory(result);
     return impl_->submit_status_from(result);
@@ -667,12 +673,12 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
         return tl::unexpected(http_response_head_error::invalid_state);
     }
     const detail::binary_websocket_response_preparation preparation(request, options);
-    detail::http3_field_list::release_guard guard{impl_->fields_};
-    if (!detail::append_http_binary_websocket_response_fields(impl_->fields_, preparation, impl_->outbound_field_limit(), generated_date)) {
+    http3_field_list fields;
+    if (!fields.prepare_websocket_response(preparation, impl_->outbound_field_limit(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     std::string owned_subprotocol(preparation.subprotocol());
-    const auto status = impl_->submit_head(*native_id, impl_->fields_.nv(), http_connection_role::server, {.ends_with_head_ = false});
+    const auto status = impl_->submit_head(*native_id, fields.nv(), http_connection_role::server, {.ends_with_head_ = false});
     if (status != http_submit_status::accepted) {
         return tl::unexpected(impl::head_error_from(status));
     }

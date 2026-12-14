@@ -1,26 +1,20 @@
 #pragma once
 
-#include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <ctime>
 #include <limits>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 
-#include "http_date_parts.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_field_validation.h"
 #include "http_message_access.h"
 #include "http_message_framing_fields.h"
-#include "http_response_framing.h"
 #include "http_uri_syntax.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_client_response_head.h"
@@ -41,9 +35,8 @@
 #include "websocket_negotiation.h"
 
 // Message semantics shared by HTTP/2 and HTTP/3: binary field-section sizing,
-// request materialization from decoded fields, outbound request validation,
-// response field generation and local content accounting. HTTP/1 translation
-// units never include this header.
+// request materialization from decoded fields, outbound request validation
+// and content accounting. Only the submitters need native field descriptors.
 namespace ruvia::detail {
 
 [[nodiscard]] inline bool is_http_request_scheme(std::string_view scheme) noexcept {
@@ -133,27 +126,6 @@ struct binary_trailer_decoder final {
         return true;
     }
 };
-
-// Borrow unchanged names; request writable storage only at the first uppercase
-// byte. The provider must keep the input alive and return name.size() bytes.
-template <typename prepare_type>
-[[nodiscard]] inline std::string_view http_lower_header_name(std::string_view name, const prepare_type& prepare) {
-    for (std::size_t i = 0; i < name.size(); ++i) {
-        const auto byte = static_cast<unsigned char>(name[i]);
-        if (byte < 'A' || byte > 'Z') {
-            continue;
-        }
-        auto* target = prepare(name.size());
-        if (i != 0) {
-            std::memcpy(target, name.data(), i);
-        }
-        for (std::size_t index = i; index < name.size(); ++index) {
-            target[index] = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(name[index])));
-        }
-        return std::string_view(target, name.size());
-    }
-    return name;
-}
 
 // RFC 9110 §10.1.1: only 100 (or the caller's timeout) releases pending
 // content. A final response closes the gate only if the content still waits.
@@ -516,183 +488,6 @@ private:
     return content_semantics != http_request_content_semantics::forbidden && (request.field_source_ == http_request_field_source::forwarded || content_semantics != http_request_content_semantics::content_type_required || fields.seen(http_field_kind::content_type));
 }
 
-// Empty sinks expose reserve(count), add(lowercase_name, borrowed_value),
-// add_lowercase(name, borrowed_value), and add_owned_value(lowercase_name, value).
-// add_owned_value copies temporary formatting/date bytes; the other values must
-// outlive submission. Each sink applies http_field_never_indexed to every field.
-// Validation and size preflight complete before any sink mutation.
-template <typename sink_type>
-inline void append_http_binary_response_field(sink_type& fields, std::string_view name, std::string_view value, std::uint32_t known_bit) {
-    const auto known_name = response_known_header_lowercase_name(known_bit);
-    if (known_name.empty()) {
-        fields.add_lowercase(name, value);
-    } else {
-        fields.add(known_name, value, known_bit == response_header_set_cookie);
-    }
-}
-
-[[nodiscard]] inline bool validate_http_binary_interim_response_fields(const http_interim_response_head& response, std::uint64_t limit) noexcept {
-    const auto headers = response.headers();
-    const auto status_token = http_status_code_token(response.status());
-    binary_field_section_size section_size(limit);
-    if (headers.size() > max_http_header_fields || !section_size.add(":status", http_status_code_token_view(status_token))) {
-        return false;
-    }
-    http_interim_response_sender_validator validator;
-    for (std::size_t i = 0; i < headers.size(); ++i) {
-        const auto name = headers[i].name();
-        const auto value = headers[i].value();
-        if (validator.validate(name, value) != http_interim_response_header_validation_status::ok || is_forbidden_http_binary_response_field(name) || !section_size.add(name, value)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-[[nodiscard]] consteval std::array<char, 500 * 3> make_binary_status_code_tokens() noexcept {
-    std::array<char, 500 * 3> table{};
-    for (unsigned code = 100; code <= 599; ++code) {
-        const auto offset = (code - 100) * 3;
-        table[offset] = static_cast<char>('0' + (code / 100));
-        table[offset + 1] = static_cast<char>('0' + ((code / 10) % 10));
-        table[offset + 2] = static_cast<char>('0' + (code % 10));
-    }
-    return table;
-}
-
-inline constexpr auto binary_status_code_tokens = make_binary_status_code_tokens();
-
-[[nodiscard]] constexpr std::string_view http_static_status_code_token(http_status_code status) noexcept {
-    const auto code = static_cast<unsigned>(status.value());
-    return std::string_view(binary_status_code_tokens.data() + (code - 100U) * 3U, 3U);
-}
-
-[[nodiscard]] consteval std::array<char, 128 * 3> make_binary_small_decimal_tokens() noexcept {
-    std::array<char, 128 * 3> table{};
-    for (unsigned n = 0; n < 128; ++n) {
-        const auto offset = n * 3;
-        if (n < 10) {
-            table[offset] = static_cast<char>('0' + n);
-        } else if (n < 100) {
-            table[offset] = static_cast<char>('0' + (n / 10));
-            table[offset + 1] = static_cast<char>('0' + (n % 10));
-        } else {
-            table[offset] = '1';
-            table[offset + 1] = static_cast<char>('0' + ((n / 10) % 10));
-            table[offset + 2] = static_cast<char>('0' + (n % 10));
-        }
-    }
-    return table;
-}
-
-inline constexpr auto binary_small_decimal_tokens = make_binary_small_decimal_tokens();
-
-[[nodiscard]] constexpr std::string_view http_static_content_length_token(std::uint64_t length) noexcept {
-    if (length < 128U) {
-        const auto n = static_cast<std::size_t>(length);
-        const std::size_t digits = n < 10U ? 1U : (n < 100U ? 2U : 3U);
-        return std::string_view(binary_small_decimal_tokens.data() + n * 3U, digits);
-    }
-    if (length == 4096U) {
-        return "4096";
-    }
-    if (length == 65536U) {
-        return "65536";
-    }
-    return {};
-}
-
-template <typename sink_type>
-[[nodiscard]] inline bool append_http_binary_interim_response_fields(sink_type& fields, const http_interim_response_head& response, std::uint64_t limit) {
-    if (!validate_http_binary_interim_response_fields(response, limit)) {
-        return false;
-    }
-    const auto headers = response.headers();
-    fields.reserve(headers.size() + 1);
-    fields.add(":status", http_static_status_code_token(response.status()));
-    for (std::size_t i = 0; i < headers.size(); ++i) {
-        append_http_binary_response_field(fields, headers[i].name(), headers[i].value(), classify_response_header_name(headers[i].name()));
-    }
-    return true;
-}
-
-template <typename sink_type>
-[[nodiscard]] inline bool append_http_binary_response_fields(sink_type& fields, const http_response& response, const http_framed_response_head_plan& plan, std::uint64_t limit, std::optional<std::time_t> generated_date = std::nullopt) {
-    // The owning header block already enforces syntax, sender metadata grammar
-    // and singleton rules. Only binary framing and section limits remain here.
-    const auto known_bits = response_known_header_bits(response);
-    const auto status_value = http_static_status_code_token(plan.body_plan().response_status());
-    binary_field_section_size section_size(limit);
-    if (!section_size.add(":status", status_value)) {
-        return false;
-    }
-    std::size_t field_count = 0;
-    const auto& headers = response.headers();
-    // A replaceable chunked hint has no binary-protocol form; Content-Length
-    // comes exclusively from the prepared plan used for content accounting.
-    constexpr auto writer_framed_bits = response_header_content_length | response_header_transfer_encoding;
-    for (const auto& header : headers) {
-        if ((http_response_header_access::known_bit(header) & writer_framed_bits) != 0) {
-            continue;
-        }
-        if (!section_size.add(header.name(), header.value())) {
-            return false;
-        }
-        ++field_count;
-    }
-    std::optional<std::array<char, http_imf_fixdate_size>> formatted_date;
-    std::string_view generated_date_value;
-    if ((known_bits & response_header_date) == 0 && generated_date) {
-        formatted_date = format_http_date(*generated_date);
-        if (formatted_date) {
-            generated_date_value = std::string_view(formatted_date->data(), formatted_date->size());
-            if (!section_size.add("date", generated_date_value)) {
-                return false;
-            }
-            ++field_count;
-        }
-    }
-    std::array<char, max_decimal_size> content_length_bytes;
-    std::string_view content_length_value;
-    bool static_content_length = false;
-    if (const auto content_length = plan.content_length()) {
-        content_length_value = http_static_content_length_token(*content_length);
-        if (!content_length_value.empty()) {
-            static_content_length = true;
-        } else {
-            content_length_value = format_decimal(content_length_bytes, *content_length);
-        }
-        if (!section_size.add("content-length", content_length_value)) {
-            return false;
-        }
-        ++field_count;
-    }
-    if (field_count > max_http_header_fields) {
-        return false;
-    }
-
-    fields.reserve(field_count + 1);
-    fields.add(":status", status_value, false);
-    for (const auto& header : headers) {
-        const auto known_bit = http_response_header_access::known_bit(header);
-        if ((known_bit & writer_framed_bits) != 0) {
-            continue;
-        }
-        append_http_binary_response_field(fields, header.name(), header.value(), known_bit);
-    }
-    if (!generated_date_value.empty()) {
-        fields.add_owned_value("date", generated_date_value, false);
-    }
-    if (!content_length_value.empty()) {
-        if (static_content_length) {
-            fields.add("content-length", content_length_value, false);
-        } else {
-            fields.add_owned_value("content-length", content_length_value, false);
-        }
-    }
-    return true;
-}
-
 [[nodiscard]] inline std::optional<http_priority_fields> parse_http_binary_response_priority(const http_response_headers& headers) noexcept {
     const auto parsed = parse_http_priority(headers);
     if (!parsed || (!parsed->urgency_ && !parsed->incremental_)) {
@@ -740,59 +535,6 @@ private:
     websocket_compression_extension extensions_;
     std::span<const http_header_view> response_fields_;
 };
-
-// The sink borrows the inline extension text; keep the preparation alive
-// until the transport has consumed the fields.
-template <typename sink_type>
-[[nodiscard]] inline bool append_http_binary_websocket_response_fields(sink_type& fields, const binary_websocket_response_preparation& preparation, std::uint64_t limit, std::optional<std::time_t> generated_date = std::nullopt) {
-    const auto subprotocol = preparation.subprotocol();
-    const auto extensions = preparation.extensions();
-    const auto response_fields = preparation.response_fields();
-    binary_field_section_size section_size(limit);
-    if (response_fields.size() > max_http_header_fields || !section_size.add(":status", "200") || (!subprotocol.empty() && !section_size.add("sec-websocket-protocol", subprotocol)) || (!extensions.empty() && !section_size.add("sec-websocket-extensions", extensions))) {
-        return false;
-    }
-    bool has_date = false;
-    for (const auto& field : response_fields) {
-        validate_websocket_response_header(field);
-        if (!section_size.add(field.name(), field.value())) {
-            return false;
-        }
-        has_date = has_date || (generated_date && http_ascii_equals_ignore_case(field.name(), "date"));
-    }
-
-    std::optional<std::array<char, http_imf_fixdate_size>> formatted_date;
-    std::string_view date;
-    if (generated_date && !has_date) {
-        formatted_date = format_http_date(*generated_date);
-        if (formatted_date) {
-            date = std::string_view(formatted_date->data(), formatted_date->size());
-            if (!section_size.add("date", date)) {
-                return false;
-            }
-        }
-    }
-    const auto field_count = response_fields.size() + static_cast<std::size_t>(!date.empty()) + static_cast<std::size_t>(!subprotocol.empty()) + static_cast<std::size_t>(!extensions.empty());
-    if (field_count > max_http_header_fields) {
-        return false;
-    }
-
-    fields.reserve(field_count + 1);
-    fields.add(":status", "200");
-    if (!date.empty()) {
-        fields.add_owned_value("date", date);
-    }
-    if (!subprotocol.empty()) {
-        fields.add("sec-websocket-protocol", subprotocol);
-    }
-    if (!extensions.empty()) {
-        fields.add("sec-websocket-extensions", extensions);
-    }
-    for (const auto& field : response_fields) {
-        fields.add_lowercase(field.name(), field.value());
-    }
-    return true;
-}
 
 struct http_stream_request_head_access final {
     static void refresh_content(http_stream_request_head_event& event, http_request_content_indication content) noexcept {

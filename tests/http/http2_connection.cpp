@@ -676,15 +676,16 @@ TEST(Ruvia, http2_public_connection_compression_keeps_credentials_never_indexed)
     relay.transfer(client, server);
     relay.transfer(server, client);
     relay.transfer(client, server);
-    const std::array credentials{ruvia::http_header_view{"authorization", "Bearer test-only"}, ruvia::http_header_view{"proxy-authorization", "Basic dGVzdC1vbmx5"}, ruvia::http_header_view{"cookie", "test-only=value"}};
+    const std::array credentials{ruvia::http_header_view{"Authorization", "Bearer test-only"}, ruvia::http_header_view{"Proxy-Authorization", "Basic dGVzdC1vbmx5"}, ruvia::http_header_view{"Cookie", "test-only=value"}};
+    constexpr std::array<std::string_view, 3> wire_names{"authorization", "proxy-authorization", "cookie"};
     for (unsigned round = 0; round != 2; ++round) {
         const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/private", .headers_ = credentials});
         ASSERT_TRUE(submitted.has_value());
         const auto request_wire = ruvia::test::drain_output(client);
         const auto request_block = single_header_block(request_wire);
-        for (const auto& field : credentials) {
+        for (std::size_t i = 0; i < credentials.size(); ++i) {
             std::string never_indexed;
-            ruvia::hpack_encoder::encode_header(never_indexed, field.name(), field.value());
+            ruvia::hpack_encoder::encode_header(never_indexed, wire_names[i], credentials[i].value());
             EXPECT_NE(request_block.find(never_indexed), std::string_view::npos);
         }
         ASSERT_TRUE(server.feed(request_wire) == ruvia::http2_feed_status::accepted);

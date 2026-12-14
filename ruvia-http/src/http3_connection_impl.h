@@ -17,7 +17,6 @@
 
 #include "http3_control_extension.h"
 #include "http3_output_queue.h"
-#include "http_binary_fields.h"
 #include "http_binary_message.h"
 #include "http_c_library_memory.h"
 #include "http_received_data_target.h"
@@ -36,8 +35,6 @@
 #include "ruvia/outbound_bytes.h"
 
 namespace ruvia::detail {
-
-using http3_field_list = http_binary_field_section<nghttp3_nv, NGHTTP3_NV_FLAG_NEVER_INDEX, NGHTTP3_NV_FLAG_NONE>;
 
 inline constexpr std::uint64_t max_http3_stream_id = (std::uint64_t{1} << 62) - 1;
 
@@ -618,7 +615,6 @@ public:
     // nghttp3 copies the vector descriptor but borrows the bytes until deletion.
     std::unique_ptr<std::uint8_t[]> initial_origin_payload_;
     std::unique_ptr<nghttp3_conn, conn_deleter> connection_;
-    detail::http3_field_list fields_;
     std::vector<http3_event> events_;
     std::size_t event_offset_{0};
     stream_table streams_;

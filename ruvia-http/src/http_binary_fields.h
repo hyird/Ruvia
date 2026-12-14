@@ -1,31 +1,38 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <optional>
 #include <span>
-#include <string>
 #include <string_view>
-#include <vector>
 
 #include "http_binary_message.h"
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_field_validation.h"
+#include "http_message_access.h"
 #include "http_message_framing_fields.h"
+#include "http_response_framing.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
+#include "ruvia/http_date.h"
 #include "ruvia/http_field_section_budget.h"
-#include "ruvia/http_io_buffer.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request_head_view.h"
+#include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
+#include "websocket_negotiation.h"
 
 namespace ruvia::detail {
 
-// Shared outbound binary field-section builder for HTTP/2 (nghttp2_nv) and
-// HTTP/3 (nghttp3_nv). Already-lowercase names and caller-owned values are
-// borrowed. Owned lowercase names and formatted values stage explicit byte
-// offsets into owned_ and materialize final nv_type pointers right before
-// submission without null-pointer sentinels.
-template <typename nv_type, std::uint8_t never_index_flag, std::uint8_t default_flag = 0>
+// One synchronous submission. Descriptors borrow the input and this object's
+// formatted values until nghttp2_submit_* or nghttp3_conn_submit_* copies them.
+// Both backends lowercase copied names (nghttp3_nva_copy in nghttp3); only
+// permanently stored lowercase names may bypass that copy.
+template <typename nv_type, std::uint8_t never_index_flag, std::uint8_t no_copy_name_flag>
 class http_binary_field_section final {
 public:
     http_binary_field_section() noexcept = default;
@@ -34,132 +41,166 @@ public:
     http_binary_field_section(http_binary_field_section&&) = delete;
     http_binary_field_section& operator=(http_binary_field_section&&) = delete;
 
-    // Both native libraries copy the section at submission. Start each build
-    // with this guard so even an abandoned preparation retires all borrows.
-    class release_guard final {
-    public:
-        explicit release_guard(http_binary_field_section& fields) noexcept :
-            fields_(fields) {}
-        release_guard(const release_guard&) = delete;
-        release_guard& operator=(const release_guard&) = delete;
-
-        ~release_guard() {
-            fields_.release();
-        }
-
-    private:
-        http_binary_field_section& fields_;
-    };
-
-    // Keep common sections warm; return oversized storage so one large field
-    // section cannot pin descriptor buffers to an idle connection.
-    void release() noexcept {
-        http_clear_string_retaining_small(owned_);
-        if (nv_.capacity() > http_retained_string_bytes / sizeof(nv_type)) {
-            nv_ = std::vector<nv_type>();
-        } else {
-            nv_.clear();
-        }
-        if (patches_.capacity() > http_retained_string_bytes / sizeof(owned_patch)) {
-            patches_ = std::vector<owned_patch>();
-        } else {
-            patches_.clear();
-        }
+    [[nodiscard]] std::span<const nv_type> nv() const& noexcept RUVIA_LIFETIMEBOUND {
+        return fields_.view();
     }
+    std::span<const nv_type> nv() const&& = delete;
 
-    void reserve(std::size_t fields) {
-        nv_.reserve(fields);
-    }
-
-    // `name` must already be lowercase; both views must outlive the submission.
-    void add(std::string_view name, std::string_view value) {
-        add(name, value, http_field_never_indexed(name));
-    }
-
-    void add(std::string_view name, std::string_view value, bool sensitive) {
-        nv_.push_back(nv_type{
-            .name = native_bytes(name),
-            .value = native_bytes(value),
-            .namelen = name.size(),
-            .valuelen = value.size(),
-            .flags = sensitive ? never_index_flag : default_flag,
-        });
-    }
-
-    // Copies `value`, which may be a temporary formatting buffer.
-    void add_owned_value(std::string_view name, std::string_view value) {
-        add_owned_value(name, value, http_field_never_indexed(name));
-    }
-
-    void add_owned_value(std::string_view name, std::string_view value, bool sensitive) {
-        const std::size_t field_index = nv_.size();
-        add(name, {}, sensitive);
-        nv_.back().valuelen = value.size();
-        if (!value.empty()) {
-            const std::size_t offset = owned_.size();
-            reserve_geometric(owned_, offset + value.size());
-            reserve_geometric(patches_, patches_.size() + 1);
-            owned_.append(value);
-            patches_.push_back({.field_index_ = field_index, .offset_ = offset, .is_value_ = true});
-        }
-    }
-
-    // Binary HTTP field names are lowercase on the wire (RFC 9113 §8.2.1, RFC 9114 §4.2).
-    void add_lowercase(std::string_view name, std::string_view value) {
-        const std::size_t field_index = nv_.size();
-        const std::size_t offset = owned_.size();
-        bool owned_name = false;
-        const auto lower = http_lower_header_name(name, [this, offset, &owned_name](std::size_t size) {
-            owned_name = true;
-            reserve_geometric(owned_, offset + size);
-            owned_.resize(offset + size);
-            return owned_.data() + offset;
-        });
-        if (owned_name) {
-            reserve_geometric(patches_, patches_.size() + 1);
-            add({}, value, http_field_never_indexed(lower));
-            nv_.back().namelen = name.size();
-            patches_.push_back({.field_index_ = field_index, .offset_ = offset, .is_value_ = false});
-        } else {
-            add(lower, value);
-        }
-    }
-
-    // Request validation is complete. The request and formatted length remain
-    // borrowed until the native submit call copies the section.
+    // Request validation, including the decoded section budget, is complete.
     void prepare_regular_request(const http_request_head_view& request, std::optional<std::string_view> authority, std::string_view content_length) {
         const bool expect_continue = request.expectation_ == http_client_request_expectation::continue_;
-        reserve(request.headers_.size() + 3U + static_cast<std::size_t>(authority.has_value()) + static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!content_length.empty()));
-        add(":method", request.method_);
-        add(":scheme", request.scheme_);
+        fields_.reserve(request.headers_.size() + 3U + static_cast<std::size_t>(authority.has_value()) + static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!content_length.empty()));
+        add(":method", request.method_, no_copy_name_flag);
+        add(":scheme", request.scheme_, no_copy_name_flag);
         if (authority.has_value()) {
-            add(":authority", *authority);
+            add(":authority", *authority, no_copy_name_flag);
         }
-        add(":path", request.target_);
-        add_lowercase_fields(request.headers_);
+        add(":path", request.target_, no_copy_name_flag);
+        add_fields(request.headers_);
         if (expect_continue) {
-            add("expect", http_continue_expectation_token);
+            add("expect", http_continue_expectation_token, no_copy_name_flag);
         }
         if (!content_length.empty()) {
-            add("content-length", content_length);
+            add("content-length", content_length, no_copy_name_flag);
         }
     }
 
     void prepare_connect_request(std::string_view authority, std::span<const http_header_view> headers) {
-        reserve(headers.size() + 2);
-        add(":method", "CONNECT");
-        add(":authority", authority);
-        add_lowercase_fields(headers);
+        fields_.reserve(headers.size() + 2);
+        add(":method", "CONNECT", no_copy_name_flag);
+        add(":authority", authority, no_copy_name_flag);
+        add_fields(headers);
     }
 
     void prepare_extended_connect_request(const http_request_head_view& request, std::string_view authority, std::string_view protocol) {
-        reserve(request.headers_.size() + 5);
-        add(":method", "CONNECT");
-        add(":protocol", protocol);
-        add(":scheme", request.scheme_);
-        add(":authority", authority);
-        add(":path", request.target_);
-        add_lowercase_fields(request.headers_);
+        fields_.reserve(request.headers_.size() + 5);
+        add(":method", "CONNECT", no_copy_name_flag);
+        add(":protocol", protocol, no_copy_name_flag);
+        add(":scheme", request.scheme_, no_copy_name_flag);
+        add(":authority", authority, no_copy_name_flag);
+        add(":path", request.target_, no_copy_name_flag);
+        add_fields(request.headers_);
+    }
+
+    [[nodiscard]] bool prepare_interim_response(const http_interim_response_head& response, std::uint64_t limit) {
+        const auto headers = response.headers();
+        status_ = http_status_code_token(response.status());
+        const auto status = http_status_code_token_view(status_);
+        binary_field_section_size section_size(limit);
+        if (headers.size() > max_http_header_fields || !section_size.add(":status", status)) {
+            return false;
+        }
+        http_interim_response_sender_validator validator;
+        for (const auto& field : headers) {
+            if (validator.validate(field.name(), field.value()) != http_interim_response_header_validation_status::ok || is_forbidden_http_binary_response_field(field.name()) || !section_size.add(field.name(), field.value())) {
+                return false;
+            }
+        }
+        fields_.reserve(headers.size() + 1);
+        add(":status", status, no_copy_name_flag);
+        add_fields(headers);
+        return true;
+    }
+
+    [[nodiscard]] bool prepare_response(const http_response& response, const http_framed_response_head_plan& plan, std::uint64_t limit, std::optional<std::time_t> generated_date) {
+        status_ = http_status_code_token(plan.body_plan().response_status());
+        const auto status = http_status_code_token_view(status_);
+        binary_field_section_size section_size(limit);
+        if (!section_size.add(":status", status)) {
+            return false;
+        }
+        // A chunked hint has no binary form. Only the framing plan can emit
+        // Content-Length, including when it replaces an application field.
+        constexpr auto writer_framed_bits = response_header_content_length | response_header_transfer_encoding;
+        const auto& headers = response.headers();
+        std::size_t field_count = 0;
+        for (const auto& header : headers) {
+            if ((http_response_header_access::known_bit(header) & writer_framed_bits) != 0) {
+                continue;
+            }
+            if (!section_size.add(header.name(), header.value())) {
+                return false;
+            }
+            ++field_count;
+        }
+        const auto date = prepare_date(response_has_known_header(headers, response_header_date) ? std::nullopt : generated_date);
+        if (!date.empty()) {
+            if (!section_size.add("date", date)) {
+                return false;
+            }
+            ++field_count;
+        }
+        std::string_view length;
+        if (const auto content_length = plan.content_length()) {
+            length = format_decimal(content_length_, *content_length);
+            if (!section_size.add("content-length", length)) {
+                return false;
+            }
+            ++field_count;
+        }
+        if (field_count > max_http_header_fields) {
+            return false;
+        }
+
+        fields_.reserve(field_count + 1);
+        add(":status", status, no_copy_name_flag);
+        for (const auto& header : headers) {
+            const auto bit = http_response_header_access::known_bit(header);
+            if ((bit & writer_framed_bits) != 0) {
+                continue;
+            }
+            if (bit == 0) {
+                add_field(header.name(), header.value());
+            } else {
+                const auto flags = bit == response_header_set_cookie ? static_cast<std::uint8_t>(no_copy_name_flag | never_index_flag) : no_copy_name_flag;
+                add(response_known_header_lowercase_name(bit), header.value(), flags);
+            }
+        }
+        if (!date.empty()) {
+            add("date", date, no_copy_name_flag);
+        }
+        if (!length.empty()) {
+            add("content-length", length, no_copy_name_flag);
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool prepare_websocket_response(const binary_websocket_response_preparation& preparation, std::uint64_t limit, std::optional<std::time_t> generated_date) {
+        const auto subprotocol = preparation.subprotocol();
+        const auto extensions = preparation.extensions();
+        const auto headers = preparation.response_fields();
+        binary_field_section_size section_size(limit);
+        if (headers.size() > max_http_header_fields || !section_size.add(":status", "200") || (!subprotocol.empty() && !section_size.add("sec-websocket-protocol", subprotocol)) || (!extensions.empty() && !section_size.add("sec-websocket-extensions", extensions))) {
+            return false;
+        }
+        for (const auto& field : headers) {
+            validate_websocket_response_header(field);
+            if (!section_size.add(field.name(), field.value())) {
+                return false;
+            }
+            if (generated_date && http_ascii_equals_ignore_case(field.name(), "date")) {
+                generated_date.reset();
+            }
+        }
+        const auto date = prepare_date(generated_date);
+        const auto field_count = headers.size() + static_cast<std::size_t>(!date.empty()) + static_cast<std::size_t>(!subprotocol.empty()) + static_cast<std::size_t>(!extensions.empty());
+        if (field_count > max_http_header_fields || (!date.empty() && !section_size.add("date", date))) {
+            return false;
+        }
+
+        fields_.reserve(field_count + 1);
+        add(":status", "200", no_copy_name_flag);
+        if (!date.empty()) {
+            add("date", date, no_copy_name_flag);
+        }
+        if (!subprotocol.empty()) {
+            add("sec-websocket-protocol", subprotocol, no_copy_name_flag);
+        }
+        if (!extensions.empty()) {
+            add("sec-websocket-extensions", extensions, no_copy_name_flag);
+        }
+        add_fields(headers);
+        return true;
     }
 
     // Raw request trailers still need syntax and permission checks (RFC 9110
@@ -177,38 +218,37 @@ public:
         });
     }
 
-    // Materialize staged offsets into owned_ immediately before submission.
-    // Already-lowercase, entirely borrowed sections need no second pass.
-    [[nodiscard]] std::span<const nv_type> nv() noexcept {
-        if (!patches_.empty()) {
-            auto* const base = reinterpret_cast<std::uint8_t*>(owned_.data());
-            for (const auto& patch : patches_) {
-                auto& field = nv_[patch.field_index_];
-                if (patch.is_value_) {
-                    field.value = base + patch.offset_;
-                } else {
-                    field.name = base + patch.offset_;
-                }
-            }
+private:
+    [[nodiscard]] std::string_view prepare_date(std::optional<std::time_t> generated_date) & noexcept RUVIA_LIFETIMEBOUND {
+        if (!generated_date) {
+            return {};
         }
-        return nv_;
+        date_ = format_http_date(*generated_date);
+        return date_ ? std::string_view(date_->data(), date_->size()) : std::string_view{};
     }
 
-private:
-    struct owned_patch final {
-        std::size_t field_index_{0};
-        std::size_t offset_{0};
-        bool is_value_{false};
-    };
-
-    // The native descriptors use mutable non-null pointers even for empty views.
+    // nghttp2's C interface takes mutable pointers but reads the input only.
     [[nodiscard]] static std::uint8_t* native_bytes(std::string_view text) noexcept {
         return reinterpret_cast<std::uint8_t*>(const_cast<char*>(text.empty() ? "" : text.data()));
     }
 
-    void add_lowercase_fields(std::span<const http_header_view> fields) {
+    void add(std::string_view name, std::string_view value, std::uint8_t flags) {
+        fields_.append(nv_type{
+            .name = native_bytes(name),
+            .value = native_bytes(value),
+            .namelen = name.size(),
+            .valuelen = value.size(),
+            .flags = flags,
+        });
+    }
+
+    void add_field(std::string_view name, std::string_view value) {
+        add(name, value, http_field_never_indexed(name) ? never_index_flag : 0);
+    }
+
+    void add_fields(std::span<const http_header_view> fields) {
         for (const auto& field : fields) {
-            add_lowercase(field.name(), field.value());
+            add_field(field.name(), field.value());
         }
     }
 
@@ -220,14 +260,15 @@ private:
                 return false;
             }
         }
-        reserve(trailers.size());
-        add_lowercase_fields(trailers);
+        fields_.reserve(trailers.size());
+        add_fields(trailers);
         return true;
     }
 
-    std::string owned_;
-    std::vector<nv_type> nv_;
-    std::vector<owned_patch> patches_;
+    http_status_code_token_type status_;
+    std::array<char, max_decimal_size> content_length_;
+    std::optional<std::array<char, http_imf_fixdate_size>> date_;
+    http_header_descriptor_storage<nv_type> fields_;
 };
 
 }  // namespace ruvia::detail

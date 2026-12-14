@@ -22,7 +22,6 @@
 #include <nghttp2/nghttp2.h>
 
 #include "http2_stream_state.h"
-#include "http_binary_fields.h"
 #include "http_binary_message.h"
 #include "http_c_library_memory.h"
 #include "http_field_kind.h"
@@ -46,8 +45,6 @@
 #include "ruvia/websocket_handshake.h"
 
 namespace ruvia::detail {
-
-using http2_field_list = http_binary_field_section<nghttp2_nv, NGHTTP2_NV_FLAG_NO_INDEX, NGHTTP2_NV_FLAG_NONE>;
 
 [[nodiscard]] inline bool http2_is_pending_websocket_connect(const http2_stream_state& stream) noexcept {
     const auto* pending = stream.tunnel().pending();
@@ -762,11 +759,10 @@ private:
     // Return consumed receive credit to nghttp2's WINDOW_UPDATE accounting.
     void consume_received(std::uint32_t stream_id, std::size_t bytes);
 
-    // Submits HEADERS for `stream` from the staged field list.
-    void submit_header_frames(http2_stream_state& stream, http_stream_end end_stream);
+    void submit_header_frames(http2_stream_state& stream, std::span<const nghttp2_nv> fields, http_stream_end end_stream);
     [[nodiscard]] std::optional<http_response_head_error> response_head_admission_error(const http2_stream_state* stream, http_status_code status) const noexcept;
     [[nodiscard]] bool commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_framed_response_head_plan& head_plan, http_stream_end end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date);
-    void commit_connect_response_head(http2_stream_state& stream, const http_response_headers* headers);
+    void commit_connect_response_head(http2_stream_state& stream, std::span<const nghttp2_nv> fields, const http_response_headers* headers);
     void apply_response_priority(http2_stream_state& stream, const http_response_headers& headers);
     // Sends `bytes` (already clamped to both send windows) as DATA within this
     // call; the session drain copies them into output_ before it returns.
@@ -823,7 +819,6 @@ private:
     std::unique_ptr<nghttp2_session, session_deleter> session_;
     http2_output_buffer output_;
     outbound_data_type outbound_data_;
-    http2_field_list fields_;
     http2_stream_table streams_;
     // RFC 9218 priority signals received for streams the peer has not opened yet.
     struct idle_priority_entry final {

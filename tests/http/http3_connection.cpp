@@ -3118,7 +3118,9 @@ TEST(Ruvia, http3_field_sections_keep_interleaved_names_and_values_after_submiss
             for (const auto& field : fields) {
                 response.header(field.name(), field.value());
             }
-            const auto submitted = peers.server_.submit_streaming_response_head(0, std::move(response), ruvia::http_response_trailer_intent::present);
+            response.header("Content-Type", "text/plain");
+            response.header("Content-Length", "7");
+            const auto submitted = peers.server_.submit_streaming_response_head(0, std::move(response), ruvia::http_response_trailer_intent::present, std::time_t{1'700'000'000});
             EXPECT_TRUE(submitted.has_value());
             const auto data = peers.server_.submit_data(0, "payload");
             EXPECT_TRUE(data.status_ == ruvia::http_data_submit_status::complete && data.consumed_bytes_ == 7);
@@ -3143,6 +3145,9 @@ TEST(Ruvia, http3_field_sections_keep_interleaved_names_and_values_after_submiss
         }
         EXPECT_TRUE(client.headers_[0].status_ && client.headers_[0].status_->value() == 103);
         EXPECT_TRUE(client.headers_[1].status_ && client.headers_[1].status_->value() == 200);
+        EXPECT_EQ(client.headers_[1].field("content-type"), "text/plain");
+        EXPECT_EQ(client.headers_[1].field("content-length"), "7");
+        EXPECT_EQ(client.headers_[1].field("date"), "Tue, 14 Nov 2023 22:13:20 GMT");
         for (std::size_t index = 0; index < normalized.size(); ++index) {
             for (const auto& section : client.headers_) {
                 EXPECT_TRUE(section.field(normalized[index]) == expected_values[index]);
@@ -4301,8 +4306,7 @@ TEST(Ruvia, http3_large_uppercase_outbound_field_names_205_data_discard_and_stre
     ASSERT_TRUE(peers.to_client(client_log));
     EXPECT_EQ(peers.server_.received_stream_progress(), std::uint64_t{0});
 
-    // Exceeds the 256B inline lowercase name buffer across many uppercase headers,
-    // forcing heap_names_ reallocations while earlier nv entries stay valid.
+    // The caller can overwrite mixed-case names before QPACK emits the request.
     std::vector<std::string> names;
     std::vector<ruvia::http_header_view> views;
     names.reserve(24);
@@ -4312,6 +4316,9 @@ TEST(Ruvia, http3_large_uppercase_outbound_field_names_205_data_discard_and_stre
         views.push_back({names.back(), "val"});
     }
     ASSERT_EQ(peers.client_.submit_request_head(0, {.method_ = "GET", .authority_ = "example.test", .target_ = "/reset-205", .headers_ = views}), ruvia::http_submit_status::accepted);
+    for (auto& name : names) {
+        std::ranges::fill(name, 'q');
+    }
     ASSERT_TRUE(peers.to_server(server_log));
     EXPECT_GT(peers.server_.received_stream_progress(), std::uint64_t{0});
     ASSERT_EQ(server_log.headers_.size(), std::size_t{1});
