@@ -6,9 +6,7 @@
 #include <cstring>
 #include <optional>
 #include <span>
-#include <string>
 #include <string_view>
-#include <variant>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
@@ -16,13 +14,8 @@
 #include <arm_neon.h>
 #endif
 
-#include "ruvia/borrowed_text.h"
-#include "ruvia/http_io_buffer.h"
-#include "ruvia/http_protocol.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/utf8.h"
-#include "ruvia/websocket_connection.h"
-#include "websocket_deflate.h"
-#include "websocket_inbound_assembler.h"
 
 namespace ruvia {
 
@@ -96,60 +89,6 @@ void mask_websocket_payload_to(std::byte* dst, const std::byte* src, std::size_t
     for (; i < payload_size; ++i) {
         dst[i] = src[i] ^ mask_key[i & 3U];
     }
-}
-
-void websocket_inbound_assembler::release_completed(websocket_receive_storage& storage) noexcept {
-    if (std::holds_alternative<websocket_inbound_idle>(state_)) {
-        http_clear_string_retaining_small(message_, websocket_retained_buffer_bytes);
-        storage.settle(websocket_receive_storage::slot::reassembly, message_);
-    }
-}
-
-void websocket_inbound_assembler::discard(websocket_receive_storage& storage) noexcept {
-    state_.template emplace<websocket_inbound_idle>();
-    http_clear_string_retaining_small(message_, 0);
-    storage.settle(websocket_receive_storage::slot::reassembly, message_);
-}
-
-websocket_inbound_result websocket_inbound_assembler::accept(const websocket_frame_view& frame, protocol_byte_limit message_limit, websocket_receive_storage& storage) {
-    if (is_websocket_control_frame_kind(frame.kind())) {
-        const auto opcode = static_cast<websocket_opcode>(frame.kind());
-        return websocket_inbound_result::make_control_frame(opcode, frame.text());
-    }
-    if (frame.kind() == websocket_frame_kind::continuation) {
-        const auto* fragmented = std::get_if<websocket_inbound_fragmented>(&state_);
-        if (fragmented == nullptr) {
-            return websocket_inbound_result::make_failure(websocket_protocol_failure::protocol_error);
-        }
-        if (message_limit.addition_exceeds(message_.size(), frame.text().size()) || !storage.reserve(websocket_receive_storage::slot::reassembly, message_, message_.size() + frame.text().size())) {
-            return websocket_inbound_result::make_failure(websocket_protocol_failure::message_too_large);
-        }
-        message_.append(frame.text().data(), frame.text().size());
-        if (!frame.final()) {
-            return websocket_inbound_result::make_continue();
-        }
-        const auto opcode = fragmented->opcode();
-        const auto encoding = fragmented->encoding();
-        state_.template emplace<websocket_inbound_idle>();
-        return websocket_inbound_result::make_message(websocket_message::borrow(opcode, std::string_view(message_)), encoding);
-    }
-    if (frame.kind() == websocket_frame_kind::text || frame.kind() == websocket_frame_kind::binary) {
-        if (std::get_if<websocket_inbound_fragmented>(&state_) != nullptr) {
-            return websocket_inbound_result::make_failure(websocket_protocol_failure::protocol_error);
-        }
-        // websocket_try_read_frame already bounded this first frame by the message limit.
-        const auto opcode = static_cast<websocket_opcode>(frame.kind());
-        const auto encoding = frame.compressed() ? websocket_inbound_content_encoding::per_message_deflate : websocket_inbound_content_encoding::identity;
-        if (frame.final()) {
-            return websocket_inbound_result::make_message(websocket_message::borrow(opcode, frame.text()), encoding);
-        }
-        if (!storage.reserve(websocket_receive_storage::slot::reassembly, message_, frame.text().size())) {
-            return websocket_inbound_result::make_failure(websocket_protocol_failure::message_too_large);
-        }
-        message_.assign(frame.text().data(), frame.text().size());
-        state_.template emplace<websocket_inbound_fragmented>(opcode, encoding);
-    }
-    return websocket_inbound_result::make_continue();
 }
 
 }  // namespace detail

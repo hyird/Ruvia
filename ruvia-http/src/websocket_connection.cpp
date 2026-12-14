@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -19,7 +20,6 @@
 #include "ruvia/utf8.h"
 #include "ruvia/websocket_frame.h"
 #include "websocket_deflate.h"
-#include "websocket_inbound_assembler.h"
 
 namespace ruvia {
 
@@ -105,6 +105,12 @@ public:
 private:
     std::array<char, 4> pending_{};
     std::uint8_t pending_size_{0};
+};
+
+// RFC 6455 §5.4 and RFC 7692 §6.1: only the first frame carries these.
+struct websocket_inbound_fragments final {
+    websocket_opcode opcode_;
+    bool compressed_;
 };
 
 // The data message being submitted as fragments.
@@ -322,6 +328,93 @@ public:
         record_termination(websocket_termination::eof);
     }
 
+    void discard_received_message() noexcept {
+        inbound_fragments_.reset();
+        receive_storage_.clear(reassembly_, 0);
+        receive_storage_.clear(inbound_inflated_, 0);
+    }
+
+    void release_completed_message() noexcept {
+        if (!reassembly_.empty()) {
+            receive_storage_.clear(reassembly_, websocket_retained_buffer_bytes);
+        }
+        if (!inbound_inflated_.empty()) {
+            receive_storage_.clear(inbound_inflated_, websocket_retained_buffer_bytes);
+        }
+    }
+
+    [[nodiscard]] bool retain_fragments(std::span<char>& batch, std::string_view tail = {}) {
+        if (!receive_storage_.reserve(reassembly_, reassembly_.size() + batch.size() + tail.size())) {
+            return false;
+        }
+        if (!batch.empty()) {
+            reassembly_.append(batch.data(), batch.size());
+            batch = {};
+        }
+        if (!tail.empty()) {
+            reassembly_.append(tail);
+        }
+        return true;
+    }
+
+    // The prefix lives either in reassembly_ across polls or in this poll's
+    // input window. consume() never moves that window, but the frame reader
+    // releases a drained allocation, so spill before it can do so.
+    [[nodiscard]] bool collect_fragment(const websocket_frame_view& frame, std::span<char>& batch) {
+        const auto bytes = frame.text();
+        if (inbound_fragments_ && receive_message_limit_.addition_exceeds(reassembly_.size() + batch.size(), bytes.size())) {
+            return false;
+        }
+        if (!reassembly_.empty() || (!frame.final() && pending_consume_ == input_.size())) {
+            return retain_fragments(batch, bytes);
+        }
+        if (batch.empty()) {
+            batch = std::span(input_.data(), pending_consume_).last(bytes.size());
+        } else if (!bytes.empty()) {
+            // Close the gaps left by frame headers and masks. The source may
+            // overlap the destination, but unread frames are always beyond it.
+            std::memmove(batch.data() + batch.size(), bytes.data(), bytes.size());
+            batch = {batch.data(), batch.size() + bytes.size()};
+        }
+        return true;
+    }
+
+    [[nodiscard]] websocket_event receive_control(const websocket_frame_view& frame) {
+        const auto payload = frame.text();
+        if (frame.kind() == websocket_frame_kind::ping) {
+            // A locally initiated Close still permits a Pong until peer Close.
+            if (!eof_received_) {
+                append_frame(websocket_opcode::pong, payload);
+            }
+            return websocket_event::ping(payload);
+        }
+        if (frame.kind() == websocket_frame_kind::pong) {
+            return websocket_event::pong(payload);
+        }
+
+        // The frame reader has already validated the Close payload.
+        std::optional<websocket_close_code> code;
+        if (payload.size() >= 2) {
+            code = websocket_close_code(detail::read_websocket_uint16(frame.bytes()));
+        }
+        const auto reason = payload.size() > 2 ? payload.substr(2) : std::string_view{};
+        if (eof_received_) {
+            record_termination(close_phase_ == close_phase_type::open ? websocket_termination::peer_close : websocket_termination::local_close);
+            close_phase_ = close_phase_type::transport_end_ready;
+        } else if (close_phase_ == close_phase_type::open) {
+            // Echo only a status valid for our role; otherwise send an empty Close.
+            const auto reply = code && can_send_websocket_close_code(role_, code->value()) ? payload : std::string_view{};
+            append_frame(websocket_opcode::close, reply);
+            close_phase_ = handshake_complete_phase();
+            record_termination(websocket_termination::peer_close);
+        } else {
+            receive_peer_close();
+            record_termination(websocket_termination::local_close);
+        }
+        discard_received_message();
+        return websocket_event::close(code, reason);
+    }
+
     [[nodiscard]] bool rollback_compressed_frame(bool first, byte_view history) noexcept {
         http_clear_string_retaining_small(outbound_deflated_, websocket_retained_buffer_bytes);
         if (first && deflate_->restore_compression(history)) {
@@ -430,7 +523,7 @@ public:
     // more output first appends it to out_buffer_.
     std::string_view borrowed_output_;
 
-    detail::websocket_inbound_assembler assembler_;
+    std::string reassembly_;
     detail::websocket_receive_storage receive_storage_;
 
     std::optional<websocket_deflate> deflate_;
@@ -441,6 +534,7 @@ public:
     websocket_mask_key_generator mask_key_generator_{nullptr};
     void* mask_key_context_{nullptr};
 
+    std::optional<websocket_inbound_fragments> inbound_fragments_;
     const websocket_connection_role role_;
     close_phase_type close_phase_{close_phase_type::open};
     bool eof_received_{false};
@@ -487,20 +581,11 @@ websocket_feed_status websocket_connection::feed(std::string_view input) & {
 
 std::optional<websocket_event> websocket_connection::next_event() & {
     using close_phase_type = impl_type::close_phase_type;
-    const auto release_receive_buffers = [this]() noexcept {
-        impl_->assembler_.discard(impl_->receive_storage_);
-        http_clear_string_retaining_small(impl_->inbound_inflated_, 0);
-        impl_->receive_storage_.settle(detail::websocket_receive_storage::slot::inflate, impl_->inbound_inflated_);
-    };
     try {
-        // The last delivered message expires now. Its size is peer-controlled up
-        // to the message limit, so only a bounded buffer stays for the next one.
-        http_clear_string_retaining_small(impl_->inbound_inflated_, websocket_retained_buffer_bytes);
-        impl_->receive_storage_.settle(detail::websocket_receive_storage::slot::inflate, impl_->inbound_inflated_);
         impl_->needed_input_bytes_ = 0;
         impl_->stalled_input_size_ = 0;
         if (impl_->close_phase_ == close_phase_type::final_output_queued || impl_->close_phase_ == close_phase_type::transport_end_ready || impl_->close_phase_ == close_phase_type::closed) {
-            release_receive_buffers();
+            impl_->discard_received_message();
             return websocket_event::make_transport_end();
         }
         if (impl_->close_phase_ == close_phase_type::handshake_output_queued) {
@@ -508,16 +593,18 @@ std::optional<websocket_event> websocket_connection::next_event() & {
             return std::nullopt;
         }
         if (impl_->close_phase_ == close_phase_type::awaiting_peer_eof) {
-            release_receive_buffers();
+            impl_->discard_received_message();
             impl_->pending_consume_ = 0;
             impl_->input_.clear_retaining_small(websocket_retained_buffer_bytes);
             return std::nullopt;
         }
 
-        impl_->assembler_.release_completed(impl_->receive_storage_);
+        if (!impl_->inbound_fragments_) {
+            impl_->release_completed_message();
+        }
 
-        const auto protocol_failure_event = [this, &release_receive_buffers](websocket_protocol_failure failure) {
-            release_receive_buffers();
+        const auto protocol_failure_event = [this](websocket_protocol_failure failure) {
+            impl_->discard_received_message();
             const websocket_close_code close_code(websocket_protocol_failure_close_code(failure));
             impl_->fail(close_code);
             impl_->record_termination(websocket_failure_termination(failure));
@@ -527,17 +614,13 @@ std::optional<websocket_event> websocket_connection::next_event() & {
             .permessage_deflate_ = impl_->deflate_.has_value(),
             .masking_ = impl_->role_ == websocket_connection_role::server ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
         };
-        for (;;) {
+        std::span<char> batch;
+        std::size_t missing = 0;
+        do {
             const auto read = websocket_try_read_frame(impl_->input_, impl_->pending_consume_, impl_->receive_message_limit_, frame_options);
             if (const auto* need_input = read.get_if<websocket_frame_need_input>()) {
-                if (impl_->eof_received_) {
-                    impl_->finish_at_eof();
-                    release_receive_buffers();
-                    return websocket_event::make_transport_end();
-                }
-                impl_->stalled_input_size_ = impl_->pending_input_bytes();
-                impl_->needed_input_bytes_ = need_input->missing_bytes();
-                return std::nullopt;
+                missing = need_input->missing_bytes();
+                break;
             }
             if (const auto* failure = read.get_if<websocket_frame_read_failure>()) {
                 return protocol_failure_event(failure->error());
@@ -545,61 +628,34 @@ std::optional<websocket_event> websocket_connection::next_event() & {
 
             impl_->bytes_received_ = saturating_add<std::uint64_t>(impl_->bytes_received_, impl_->pending_consume_);
             const auto& frame = *read.get_if<websocket_frame_view>();
-            const auto inbound = impl_->assembler_.accept(frame, impl_->receive_message_limit_, impl_->receive_storage_);
-            if (const auto* failure = inbound.failure()) {
-                return protocol_failure_event(failure->error());
-            }
-            if (inbound.continue_reading() != nullptr) {
-                continue;
-            }
-            if (const auto* control = inbound.control_frame()) {
-                const auto payload_value = control->payload();
-                if (control->opcode() == websocket_opcode::ping) {
-                    // RFC 6455 requires Pong before a peer Close arrives, even
-                    // while a locally initiated Close waits for its reply.
-                    // After transport EOF there is no output to send.
-                    if (!impl_->eof_received_) {
-                        impl_->append_frame(websocket_opcode::pong, payload_value);
-                    }
-                    return websocket_event::ping(payload_value);
+            if (is_websocket_control_frame_kind(frame.kind())) {
+                if (!batch.empty() && frame.kind() != websocket_frame_kind::close && !impl_->retain_fragments(batch)) {
+                    return protocol_failure_event(websocket_protocol_failure::message_too_large);
                 }
-                if (control->opcode() == websocket_opcode::pong) {
-                    return websocket_event::pong(payload_value);
-                }
-                // Close: the frame reader admits no other control opcode, and
-                // already validated any 2-byte status code against websocket_close_code.
-                std::optional<websocket_close_code> code;
-                if (payload_value.size() >= 2) {
-                    code = websocket_close_code(detail::read_websocket_uint16(as_bytes(payload_value)));
-                }
-                const auto reason = payload_value.size() > 2 ? payload_value.substr(2) : std::string_view{};
-                if (impl_->eof_received_) {
-                    impl_->record_termination(impl_->close_phase_ == close_phase_type::open ? websocket_termination::peer_close : websocket_termination::local_close);
-                    impl_->close_phase_ = close_phase_type::transport_end_ready;
-                } else if (impl_->close_phase_ == close_phase_type::open) {
-                    // Echo when the status is also valid for our role; an empty
-                    // Close payload (no wire status code) echoes an empty Close.
-                    const auto reply = (code.has_value() && can_send_websocket_close_code(impl_->role_, code->value())) ? payload_value : std::string_view{};
-                    impl_->append_frame(websocket_opcode::close, reply);
-                    impl_->close_phase_ = impl_->handshake_complete_phase();
-                    impl_->record_termination(websocket_termination::peer_close);
-                } else {
-                    impl_->receive_peer_close();
-                    impl_->record_termination(websocket_termination::local_close);
-                }
-                // No continuation can complete a message after the peer Close.
-                release_receive_buffers();
-                return websocket_event::close(code, reason);
+                return impl_->receive_control(frame);
             }
 
-            const auto& inbound_message = *inbound.message();
-            const auto& message = inbound_message.message();
-            auto payload = message.text();
-            const bool compressed = inbound_message.content_encoding() == detail::websocket_inbound_content_encoding::per_message_deflate;
-            if (compressed) {
-                // The decoder appends; start each message with an empty output
-                // buffer even when next_event() drains multiple messages.
-                impl_->inbound_inflated_.clear();
+            const bool continuation = frame.kind() == websocket_frame_kind::continuation;
+            if (continuation != impl_->inbound_fragments_.has_value()) {
+                return protocol_failure_event(websocket_protocol_failure::protocol_error);
+            }
+            const auto message = continuation ? *impl_->inbound_fragments_ : websocket_inbound_fragments{static_cast<websocket_opcode>(frame.kind()), frame.compressed()};
+            auto payload = frame.text();
+            if (continuation || !frame.final()) {
+                if (!impl_->collect_fragment(frame, batch)) {
+                    return protocol_failure_event(websocket_protocol_failure::message_too_large);
+                }
+                if (!frame.final()) {
+                    if (!continuation) {
+                        impl_->inbound_fragments_ = message;
+                    }
+                    continue;
+                }
+                payload = batch.empty() ? std::string_view(impl_->reassembly_) : std::string_view(batch.data(), batch.size());
+                batch = {};
+                impl_->inbound_fragments_.reset();
+            }
+            if (message.compressed_) {
                 // The frame reader accepts RSV1 only after deflate negotiation.
                 const auto inflate_result = impl_->deflate_->decompress(payload, impl_->inbound_inflated_, impl_->receive_message_limit_, impl_->receive_storage_);
                 if (inflate_result == websocket_inflate_status::too_large) {
@@ -608,28 +664,41 @@ std::optional<websocket_event> websocket_connection::next_event() & {
                 if (inflate_result != websocket_inflate_status::ok) {
                     return protocol_failure_event(websocket_protocol_failure::protocol_error);
                 }
-                impl_->assembler_.release_completed(impl_->receive_storage_);
+                if (!impl_->reassembly_.empty()) {
+                    impl_->receive_storage_.clear(impl_->reassembly_, websocket_retained_buffer_bytes);
+                }
                 payload = impl_->inbound_inflated_;
             }
-            if (message.opcode() == websocket_opcode::text && !is_valid_utf8(payload)) {
+            if (message.opcode_ == websocket_opcode::text && !is_valid_utf8(payload)) {
                 return protocol_failure_event(websocket_protocol_failure::invalid_payload_data);
             }
             if (impl_->close_phase_ != close_phase_type::open) {
-                impl_->assembler_.release_completed(impl_->receive_storage_);
-                if (compressed) {
-                    http_clear_string_retaining_small(impl_->inbound_inflated_, websocket_retained_buffer_bytes);
-                    impl_->receive_storage_.settle(detail::websocket_receive_storage::slot::inflate, impl_->inbound_inflated_);
-                }
+                impl_->release_completed_message();
                 continue;
             }
-            return websocket_event::message(message.opcode(), payload);
+            return websocket_event::message(message.opcode_, payload);
+        } while (impl_->pending_input_bytes() != 0);
+
+        // A drained fragment needs no further header parse. A partial next
+        // frame, on the other hand, still pins the current input window.
+        consume_websocket_read_frame(impl_->input_, impl_->pending_consume_);
+        if (impl_->eof_received_) {
+            impl_->finish_at_eof();
+            impl_->discard_received_message();
+            return websocket_event::make_transport_end();
         }
+        if (!batch.empty() && !impl_->retain_fragments(batch)) {
+            return protocol_failure_event(websocket_protocol_failure::message_too_large);
+        }
+        impl_->stalled_input_size_ = impl_->input_.size();
+        impl_->needed_input_bytes_ = missing;
+        return std::nullopt;
     } catch (...) {
         // Frame reading unmasks in place and advances the input cursor. If any
         // later assembler/deflate/output operation fails, retrying that frame is
         // no longer well-defined. The transport has not ended yet, so the plan
         // and abort() must still tell the driver to end it, as after EOF.
-        release_receive_buffers();
+        impl_->discard_received_message();
         if (impl_->close_phase_ != close_phase_type::closed) {
             impl_->close_phase_ = close_phase_type::transport_end_ready;
         }
@@ -644,7 +713,7 @@ std::size_t websocket_connection::needed_input_bytes() const noexcept {
 
 bool websocket_connection::message_pending() const noexcept {
     return impl_->can_read_frames() &&
-        (impl_->assembler_.fragmented() || impl_->pending_input_bytes() != 0);
+        (impl_->inbound_fragments_.has_value() || impl_->pending_input_bytes() != 0);
 }
 
 websocket_output_plan websocket_connection::output_plan() const& noexcept {

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -10,28 +9,23 @@
 #include <string_view>
 
 #include "ruvia/byte_view.h"
+#include "ruvia/http_io_buffer.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/websocket_connection.h"
 
 namespace ruvia::detail {
 
-// The receive storage of one connection beyond its input buffer, charged to its
-// owner's websocket_receive_storage_budget before it grows and settled on the
-// capacity it actually holds. Without a budget it grows uncharged.
+// Both receive strings grow and release capacity here. Their capacities are
+// authoritative; only the total already reported to the owner needs tracking.
 class websocket_receive_storage final {
 public:
-    enum class slot : std::uint8_t {
-        reassembly,
-        inflate,
-    };
-
     explicit websocket_receive_storage(websocket_receive_storage_budget budget) noexcept :
         budget_(budget) {}
 
     // Grows `target` geometrically to hold `needed` bytes, keeping its
     // contents. false: the budget refused the growth, or the allocator's
     // rounding exceeded the budget and the grown storage was discarded.
-    [[nodiscard]] bool reserve(slot owner, std::string& target, std::size_t needed) {
+    [[nodiscard]] bool reserve(std::string& target, std::size_t needed) {
         if (needed <= target.capacity()) {
             return true;
         }
@@ -41,34 +35,31 @@ public:
             target.reserve(capacity);
             return true;
         }
-        if (!charge(held_total() - held(owner) + capacity)) {
+        const auto other = charged_ - heap_bytes(target);
+        if (!budget_.resize_(budget_.context_, other + capacity)) {
             return false;
         }
         try {
             target.reserve(capacity);
         } catch (...) {
-            settle(owner, target);
+            settle(charged_);
             throw;
         }
-        held(owner) = heap_bytes(target);
-        if (!charge(held_total())) {
+        const auto actual = other + heap_bytes(target);
+        if (!budget_.resize_(budget_.context_, actual)) {
             std::string{}.swap(target);
-            settle(owner, target);
+            settle(other);
             return false;
         }
+        charged_ = actual;
         return true;
     }
 
-    // Reports what `target` holds after it released storage.
-    void settle(slot owner, const std::string& target) noexcept {
-        if (budget_.resize_ == nullptr) {
-            return;
-        }
-        held(owner) = heap_bytes(target);
-        if (held_total() != charged_) {
-            // Shrinking never exceeds the budget.
-            static_cast<void>(budget_.resize_(budget_.context_, held_total()));
-            charged_ = held_total();
+    void clear(std::string& target, std::size_t retained_bytes) noexcept {
+        const auto previous = target.capacity();
+        http_clear_string_retaining_small(target, retained_bytes);
+        if (budget_.resize_ != nullptr && target.capacity() != previous) {
+            settle(charged_ - previous);
         }
     }
 
@@ -77,22 +68,14 @@ private:
         static const std::size_t sso_capacity = std::string{}.capacity();
         return value.capacity() > sso_capacity ? value.capacity() : 0;
     }
-    [[nodiscard]] std::size_t& held(slot owner) noexcept {
-        return held_[static_cast<std::size_t>(owner)];
-    }
-    [[nodiscard]] std::size_t held_total() const noexcept {
-        return held_[0] + held_[1];
-    }
-    [[nodiscard]] bool charge(std::size_t total) noexcept {
-        if (!budget_.resize_(budget_.context_, total)) {
-            return false;
-        }
+
+    // Rolling back a reservation or releasing storage cannot grow the charge.
+    void settle(std::size_t total) noexcept {
         charged_ = total;
-        return true;
+        static_cast<void>(budget_.resize_(budget_.context_, total));
     }
 
     websocket_receive_storage_budget budget_;
-    std::array<std::size_t, 2> held_{};
     std::size_t charged_{0};
 };
 

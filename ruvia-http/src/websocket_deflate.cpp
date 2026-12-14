@@ -84,7 +84,7 @@ namespace {
         if (message_limit.addition_exceeds(out.size() - start, produced)) {
             return websocket_inflate_status::too_large;
         }
-        if (storage != nullptr && !storage->reserve(websocket_receive_storage::slot::inflate, out, out.size() + produced)) {
+        if (storage != nullptr && !storage->reserve(out, out.size() + produced)) {
             return websocket_inflate_status::too_large;
         }
         out.append(buffer.data(), produced);

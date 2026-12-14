@@ -2797,15 +2797,31 @@ TEST(Ruvia, ws_receive_ceiling_is_early_directional_and_only_tightens) {
         EXPECT_EQ(failure->protocol_error()->close_code(), websocket_close_code(1009));
     }
     // 各分片单独合法，累计消息长度仍受同一个接收上限约束。
-    websocket_connection receiver({.receive_message_limit_ = protocol_byte_limit::limited(4)});
     const std::string first("\x02\x83\0\0\0\0abc", 9);
     const std::string last("\x80\x82\0\0\0\0de", 8);
-    EXPECT_EQ(receiver.feed(first), websocket_feed_status::accepted);
-    EXPECT_FALSE(receiver.next_event());
-    EXPECT_EQ(receiver.feed(last), websocket_feed_status::accepted);
-    const auto failure = receiver.next_event();
-    ASSERT_TRUE(failure && failure->protocol_error());
-    EXPECT_EQ(failure->protocol_error()->close_code(), websocket_close_code(1009));
+    for (const bool split : {false, true}) {
+        websocket_connection receiver({.receive_message_limit_ = protocol_byte_limit::limited(4)});
+        ASSERT_EQ(receiver.feed(first), websocket_feed_status::accepted);
+        if (split) {
+            EXPECT_FALSE(receiver.next_event());
+        }
+        ASSERT_EQ(receiver.feed(last), websocket_feed_status::accepted);
+        const auto failure = receiver.next_event();
+        ASSERT_TRUE(failure && failure->protocol_error());
+        EXPECT_EQ(failure->protocol_error()->close_code(), websocket_close_code(1009));
+    }
+}
+
+TEST(Ruvia, ws_rejects_stray_continuations_and_interleaved_data_after_an_empty_first_frame) {
+    constexpr std::string_view unexpected_continuation("\x80\x80\0\0\0\0", 6);
+    constexpr std::string_view interrupted_message("\x01\x80\0\0\0\0\x82\x80\0\0\0\0", 12);
+    for (const auto wire : {unexpected_continuation, interrupted_message}) {
+        websocket_connection receiver;
+        ASSERT_EQ(receiver.feed(wire), websocket_feed_status::accepted);
+        const auto failure = receiver.next_event();
+        ASSERT_TRUE(failure && failure->protocol_error());
+        EXPECT_EQ(failure->protocol_error()->close_code(), websocket_close_code(1002));
+    }
 }
 
 TEST(Ruvia, ws_fragmented_deflate_enforces_uncompressed_message_limit) {
@@ -2847,6 +2863,76 @@ struct receive_budget final {
     }
 };
 }  // namespace
+
+TEST(Ruvia, ws_buffered_fragments_fit_the_input_budget_and_can_feed_the_next_message) {
+    mask_source masks;
+    websocket_connection sender({.role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+    const auto content = window_probe_prefix(2048);
+    ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, content), websocket_frame_submit_status::accepted);
+    const auto nested = drain(sender);
+    const std::string_view bytes(nested);
+    ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, bytes.substr(0, 64), {.final_ = false}), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, bytes.substr(64, 512), {.final_ = false}), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, bytes.substr(576)), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(sender.submit_frame(websocket_opcode::text, "tail"), websocket_frame_submit_status::accepted);
+    const auto wire = drain(sender);
+
+    // The entire message is already in the input allocation. No extra receive
+    // capacity is available, even transiently, for a second copy.
+    receive_budget budget{.limit_ = 0};
+    websocket_connection receiver({.max_buffered_input_bytes_ = wire.size(), .receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
+    ASSERT_EQ(receiver.feed(wire), websocket_feed_status::accepted);
+    const auto wrapper = receiver.next_event();
+    ASSERT_TRUE(wrapper && wrapper->message());
+    ASSERT_EQ(wrapper->message()->text(), nested);
+    ASSERT_EQ(receiver.feed(wrapper->message()->text()), websocket_feed_status::accepted);
+    const auto tail = receiver.next_event();
+    ASSERT_TRUE(tail && tail->message());
+    EXPECT_EQ(tail->message()->text(), "tail");
+    const auto inner = receiver.next_event();
+    ASSERT_TRUE(inner && inner->message());
+    EXPECT_EQ(inner->message()->text(), content);
+    EXPECT_EQ(receiver.bytes_received(), wire.size() + nested.size());
+}
+
+TEST(Ruvia, ws_fragment_prefix_survives_a_partial_continuation_or_control_event) {
+    const std::string prefix(18000, 'a');
+    const std::string suffix(300, 'b');
+    for (const bool ping : {false, true}) {
+        websocket_connection sender;
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, prefix, {.final_ = false}), websocket_frame_submit_status::accepted);
+        if (ping) {
+            ASSERT_EQ(sender.submit_frame(websocket_opcode::ping, "tick"), websocket_frame_submit_status::accepted);
+        }
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, suffix), websocket_frame_submit_status::accepted);
+        const auto wire = drain(sender);
+        const std::string_view bytes(wire);
+        const auto split = wire.size() - 100;
+        http_io_buffer input;
+        receive_budget budget{.limit_ = 128 * 1024};
+        websocket_connection receiver(input, {.role_ = websocket_connection_role::client, .mask_key_generator_ = &zero_mask, .receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
+        input.append(bytes.substr(0, split));
+        const auto event = receiver.next_event();
+        if (ping) {
+            ASSERT_TRUE(event && event->ping());
+            EXPECT_EQ(event->ping()->text(), "tick");
+        } else {
+            EXPECT_FALSE(event);
+            EXPECT_EQ(receiver.needed_input_bytes(), 100U);
+        }
+        EXPECT_TRUE(receiver.message_pending());
+        EXPECT_GE(budget.held_, prefix.size());
+
+        input.reserve(input.capacity() + 1);
+        input.append(bytes.substr(split));
+        const auto message = receiver.next_event();
+        ASSERT_TRUE(message && message->message());
+        EXPECT_EQ(message->message()->text(), prefix + suffix);
+        EXPECT_FALSE(receiver.message_pending());
+        EXPECT_FALSE(receiver.next_event());
+        EXPECT_EQ(budget.held_, 0U);
+    }
+}
 
 TEST(Ruvia, ws_peer_close_discards_unfinished_message_in_both_roles) {
     for (const auto receive_role : {websocket_connection_role::server, websocket_connection_role::client}) {
