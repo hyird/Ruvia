@@ -116,13 +116,17 @@ struct binary_trailer_decoder final {
     // Charge even discarded fields (RFC 9110 §6.5.1). Only wire syntax and
     // connection-specific violations make the message malformed.
     [[nodiscard]] bool accept_header(http_connection_role receiver, std::string_view name, std::string_view value) {
-        if (!budget_.add_field(name, value) || !is_valid_binary_field_name(name) || !is_valid_http_header_value(value) || is_forbidden_http_binary_connection_field(name)) {
+        if (!budget_.add_field(name, value)) {
             return false;
         }
-        if (name == "te" && (receiver == http_connection_role::client || !is_valid_binary_http_te_field_value(value, http_field_list_role::recipient))) {
+        const auto field = parse_binary_field_name(name);
+        if (!field || field->connection_specific() || !is_valid_http_header_value(value)) {
             return false;
         }
-        const bool discard = receiver == http_connection_role::server ? is_forbidden_http_request_trailer_field_name(name) : is_forbidden_http_response_trailer_field_name(name);
+        if (field->kind_ == http_field_kind::te && (receiver == http_connection_role::client || !is_valid_binary_http_te_field_value(value, http_field_list_role::recipient))) {
+            return false;
+        }
+        const bool discard = receiver == http_connection_role::server ? forbidden_request_trailer(name, *field) : forbidden_response_trailer(name, *field);
         if (!discard) {
             http_field_block_access::reserve_append(fields_, 1, name.size() + value.size());
             http_field_block_access::append_reserved(fields_, name, value);
@@ -211,10 +215,6 @@ private:
     bool exact_;
 };
 
-[[nodiscard]] inline bool http_binary_is_valid_outbound_regular_header(std::string_view name, std::string_view value) noexcept {
-    return is_valid_http_header_name(name) && is_valid_http_header_value(value) && !is_forbidden_http_binary_connection_field(name);
-}
-
 // Cross-field constraints only. Decoded :path syntax is already checked;
 // senders combine this predicate with the origin-form grammar below.
 [[nodiscard]] inline bool http_binary_request_path_matches_method_and_scheme(http_known_method method, std::string_view scheme, std::string_view path) noexcept {
@@ -263,10 +263,11 @@ enum class binary_request_header_mode : std::uint8_t {
     bool has_cookie = false;
     for (std::size_t i = 0; i < headers.size(); ++i) {
         const auto& header = headers[i];
-        if (!http_binary_is_valid_outbound_regular_header(header.name(), header.value()) || !section_size.add(header.name(), header.value())) {
+        const auto field = classify_http_field_name(header.name());
+        if (field.connection_specific() || !is_valid_http_header_name(header.name()) || !is_valid_http_header_value(header.value()) || !section_size.add(header.name(), header.value())) {
             return false;
         }
-        const auto kind = classify_http_field(header.name());
+        const auto kind = field.kind_;
         // CONNECT has no request trailers, but TE describes the response.
         if ((!allow_trailers && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host)) {
             return false;
@@ -447,8 +448,7 @@ private:
 
 struct http_stream_request_head_access final {
     static void mark_content_complete(http_stream_request_head_event& event) noexcept {
-        event.content_ = http_request_content_indication::no_content;
-        event.snapshot_.content_ = event.content_;
+        event.snapshot_.content_ = http_request_content_indication::no_content;
     }
 
     static void set_priority_update(http_stream_request_head_event& event, http_priority_fields fields) noexcept {
@@ -501,6 +501,8 @@ private:
     http_content_length_state content_length_;
     std::string cookie_suffix_;
     bool authority_is_host_{false};
+    // Non-HTTP schemes can carry a present but empty :path.
+    bool has_path_{false};
     bool regular_seen_{false};
     bool saw_priority_field_{false};
 };
@@ -580,10 +582,14 @@ public:
             content_semantics_ = classify_http_response_content_semantics(request_method_, parsed->status());
             return true;
         }
-        if (!status_.has_value() || !is_valid_binary_field_name(name) || !is_valid_http_header_value(value) || is_forbidden_http_binary_response_field(name)) {
+        if (!status_) {
             return false;
         }
-        if (!status_->status().is_informational() && content_semantics_ != http_response_content_semantics::connect_tunnel && classify_http_field(name) == http_field_kind::content_length) {
+        const auto field = parse_binary_field_name(name);
+        if (!field || field->forbidden_in_binary_response() || !is_valid_http_header_value(value)) {
+            return false;
+        }
+        if (!status_->status().is_informational() && content_semantics_ != http_response_content_semantics::connect_tunnel && field->kind_ == http_field_kind::content_length) {
             if (content_length_.parse_field(value) != http_content_length_parse_status::ok) {
                 return false;
             }

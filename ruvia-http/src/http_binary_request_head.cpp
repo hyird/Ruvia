@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 
 #include "http_binary_message.h"
 #include "http_field_kind.h"
+#include "http_field_text.h"
 #include "http_field_validation.h"
 #include "http_message_access.h"
 #include "http_message_framing_fields.h"
@@ -41,21 +43,41 @@ http_stream_request_head_event::http_stream_request_head_event(http_stream_reque
     cookie_(std::exchange(other.cookie_, text_slice{})),
     snapshot_(std::exchange(other.snapshot_, http_stream_request_snapshot{})),
     expectations_(std::exchange(other.expectations_, http_request_expectations{})),
-    content_(std::exchange(other.content_, http_request_content_indication::no_content)),
-    has_method_(std::exchange(other.has_method_, false)),
-    has_scheme_(std::exchange(other.has_scheme_, false)),
     has_authority_(std::exchange(other.has_authority_, false)),
     has_host_(std::exchange(other.has_host_, false)),
-    has_path_(std::exchange(other.has_path_, false)),
-    has_protocol_(std::exchange(other.has_protocol_, false)),
     known_method_(std::exchange(other.known_method_, http_known_method::unknown)),
-    has_cookie_(std::exchange(other.has_cookie_, false)),
     synthesize_host_(std::exchange(other.synthesize_host_, false)),
-    standard_connect_(std::exchange(other.standard_connect_, false)),
     early_data_(std::exchange(other.early_data_, false)) {}
 
+// Both producers bound the entire text arena before narrowing lengths.
+void http_stream_request_head_event::append_header(std::string_view name, std::string_view value, detail::http_field_kind kind) {
+    const auto name_size = static_cast<std::uint32_t>(name.size());
+    const auto value_size = static_cast<std::uint32_t>(value.size());
+    headers_.push_back({name_size, value_size, kind});
+    storage_.append(name);
+    if (kind == detail::http_field_kind::host) {
+        has_host_ = true;
+        host_ = {static_cast<std::uint32_t>(storage_.size()), value_size};
+    }
+    storage_.append(value);
+}
+
+std::size_t http_stream_request_head_event::regular_fields_offset() const noexcept {
+    // Pseudo-fields occupy the prefix in wire order, with no stored names.
+    return method_.size_ + scheme_.size_ + authority_.size_ + path_.size_ + protocol_.size_;
+}
+
+http_header_view http_stream_request_head_event::read_header(const header_slice& header, std::size_t& offset) const noexcept {
+    if (offset == cookie_.offset_) {
+        offset += cookie_.size_;
+    }
+    const auto* name = storage_.data() + offset;
+    offset += header.name_size_ + header.value_size_;
+    return {std::string_view(name, header.name_size_), std::string_view(name + header.name_size_, header.value_size_)};
+}
+
 http_stream_request_view http_stream_request_head_event::request_view() const& noexcept {
-    if (!has_method_) {
+    if (method_.size_ == 0) {
         return {};
     }
     return http_stream_request_view{
@@ -69,14 +91,15 @@ http_stream_request_view http_stream_request_head_event::request_view() const& n
 }
 
 http_request http_stream_request_head_event::build_request(borrowed_text body) const& {
-    if (!has_method_) {
+    if (method_.size_ == 0) {
         throw std::logic_error("multiplexed request head event is not active");
     }
     using detail::http_field_kind;
     using detail::http_request_access;
     auto request = http_request_access::make();
-    const auto target = standard_connect_ ? slice(authority_) : path();
-    const auto query = standard_connect_ ? std::string_view::npos : target.find('?');
+    const bool standard_connect = connect() && protocol_.size_ == 0;
+    const auto target = standard_connect ? slice(authority_) : path();
+    const auto query = standard_connect ? std::string_view::npos : target.find('?');
     http_request_access::set_method(request, method(), known_method_);
     http_request_access::set_protocol_version(request, protocol_version_);
     http_request_access::set_target(request, target);
@@ -90,14 +113,15 @@ http_request http_stream_request_head_event::build_request(borrowed_text body) c
     }
     http_request_access::set_body(request, as_bytes(body.view()));
 
-    http_request_access::header_writer writer(request, headers_.size() + static_cast<std::size_t>(synthesize_host_) + static_cast<std::size_t>(has_cookie_));
+    http_request_access::header_writer writer(request, headers_.size() + static_cast<std::size_t>(synthesize_host_) + static_cast<std::size_t>(cookie_.size_ != 0));
+    auto offset = regular_fields_offset();
     for (const auto& header : headers_) {
-        writer.append(http_header_view{slice({header.name_offset_, header.name_size_}), slice({header.value_offset_, header.value_size_})}, header.kind_);
+        writer.append(read_header(header, offset), header.kind_);
     }
     if (synthesize_host_) {
         writer.append(http_header_view{"host", slice(authority_)}, http_field_kind::host);
     }
-    if (has_cookie_) {
+    if (cookie_.size_ != 0) {
         writer.append(http_header_view{"cookie", slice(cookie_)}, http_field_kind::cookie);
     }
     return request;
@@ -125,8 +149,6 @@ http_stream_request_head_event http_stream_request_head_access::build_outbound_p
         }
     }
     event.storage_.reserve(total_bytes + cookie_bytes);
-    event.storage_.resize(cookie_bytes);
-    event.has_cookie_ = cookie_bytes != 0;
     const auto append_slice = [&event](std::string_view text) noexcept {
         const auto offset = static_cast<std::uint32_t>(event.storage_.size());
         event.storage_.append(text);
@@ -138,44 +160,30 @@ http_stream_request_head_event http_stream_request_head_access::build_outbound_p
     event.authority_ = append_slice(authority);
     event.path_ = append_slice(request.target_);
     event.known_method_ = known_method;
-    event.has_method_ = true;
-    event.has_scheme_ = true;
     event.has_authority_ = true;
-    event.has_path_ = true;
 
+    event.cookie_.offset_ = static_cast<std::uint32_t>(event.storage_.size());
+    event.storage_.resize(event.storage_.size() + cookie_bytes);
     event.headers_.reserve(regular_count);
     for (const auto& header : request.headers_) {
         const auto kind = classify_http_field(header.name());
         if (kind == http_field_kind::cookie) {
             const auto value = header.value();
             if (!value.empty()) {
+                auto* cookie = event.storage_.data() + event.cookie_.offset_;
                 auto& used = event.cookie_.size_;
                 if (used != 0) {
-                    event.storage_[used++] = ';';
-                    event.storage_[used++] = ' ';
+                    cookie[used++] = ';';
+                    cookie[used++] = ' ';
                 }
-                std::memcpy(event.storage_.data() + used, value.data(), value.size());
+                std::memcpy(cookie + used, value.data(), value.size());
                 used += static_cast<std::uint32_t>(value.size());
             }
             continue;
         }
-        const auto name_offset = static_cast<std::uint32_t>(event.storage_.size());
-        event.storage_.resize(name_offset + header.name().size());
-        for (std::size_t i = 0; i < header.name().size(); ++i) {
-            event.storage_[name_offset + i] = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(header.name()[i])));
-        }
-        const auto value_slice = append_slice(header.value());
-        if (kind == http_field_kind::host) {
-            event.has_host_ = true;
-            event.host_ = value_slice;
-        }
-        event.headers_.push_back({
-            .name_offset_ = name_offset,
-            .name_size_ = static_cast<std::uint32_t>(header.name().size()),
-            .value_offset_ = value_slice.offset_,
-            .value_size_ = value_slice.size_,
-            .kind_ = kind,
-        });
+        const auto name_offset = event.storage_.size();
+        event.append_header(header.name(), header.value(), kind);
+        http_ascii_lowercase_in_place(event.storage_.data() + name_offset, header.name().size());
     }
     event.synthesize_host_ = !event.has_host_ && !authority.empty() && binary_authority_can_supply_host(request.scheme_, authority);
     return event;
@@ -207,9 +215,8 @@ bool binary_request_head_decoder::append_cookie(std::string_view value) {
         return true;
     }
     auto& cookie = event_.cookie_;
-    if (!event_.has_cookie_) {
-        event_.has_cookie_ = value.size() <= max_http_header_bytes && append_storage_text(value, cookie);
-        return event_.has_cookie_;
+    if (cookie.size_ == 0) {
+        return value.size() <= max_http_header_bytes && append_storage_text(value, cookie);
     }
     constexpr std::string_view separator = "; ";
     const auto used = cookie.size_ + cookie_suffix_.size();
@@ -247,27 +254,24 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
             return false;
         }
         if (name == ":method") {
-            if (event_.has_method_ || !is_valid_http_method_token(value) || !append_storage_text(value, event_.method_)) {
+            if (event_.method_.size_ != 0 || !is_valid_http_method_token(value) || !append_storage_text(value, event_.method_)) {
                 return false;
             }
-            event_.has_method_ = true;
             event_.known_method_ = classify_http_method(value);
             record_pseudo(http2_request_pseudo_header::method);
             return true;
         }
         if (name == ":protocol") {
-            if (event_.has_protocol_ || !is_valid_http_header_name(value) || !append_storage_text(value, event_.protocol_)) {
+            if (event_.protocol_.size_ != 0 || !is_valid_http_header_name(value) || !append_storage_text(value, event_.protocol_)) {
                 return false;
             }
-            event_.has_protocol_ = true;
             record_pseudo(http2_request_pseudo_header::protocol);
             return true;
         }
         if (name == ":scheme") {
-            if (event_.has_scheme_ || !is_valid_uri_scheme(value) || !append_storage_text(value, event_.scheme_)) {
+            if (event_.scheme_.size_ != 0 || !is_valid_uri_scheme(value) || !append_storage_text(value, event_.scheme_)) {
                 return false;
             }
-            event_.has_scheme_ = true;
             record_pseudo(http2_request_pseudo_header::scheme);
             return true;
         }
@@ -286,21 +290,22 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
             return true;
         }
         if (name == ":path") {
-            if (event_.has_path_ || (!value.empty() && value != "*" && !is_valid_binary_request_path_components(value, target_policy)) || !append_storage_text(value, event_.path_)) {
+            if (has_path_ || (!value.empty() && value != "*" && !is_valid_binary_request_path_components(value, target_policy)) || !append_storage_text(value, event_.path_)) {
                 return false;
             }
-            event_.has_path_ = true;
+            has_path_ = true;
             record_pseudo(http2_request_pseudo_header::path);
             return true;
         }
         return false;
     }
 
-    if (!is_valid_binary_field_name(name) || !is_valid_http_header_value(value) || is_forbidden_http_binary_connection_field(name)) {
+    const auto field = parse_binary_field_name(name);
+    if (!field || field->connection_specific() || !is_valid_http_header_value(value)) {
         return false;
     }
     regular_seen_ = true;
-    const auto kind = classify_http_field(name);
+    const auto kind = field->kind_;
     if (validate_request_field(kind, value, http_field_list_role::recipient, request_fields_) != request_field_status::ok) {
         return false;
     }
@@ -312,7 +317,6 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
                     return false;
                 }
             }
-            event_.has_host_ = true;
             break;
         case http_field_kind::cookie:
             return append_cookie(value);
@@ -343,42 +347,31 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
     if (event_.headers_.empty()) {
         event_.headers_.reserve(16);
     }
-    reserve_geometric(event_.storage_, event_.storage_.size() + name.size() + value.size());
-    const auto name_offset = static_cast<std::uint32_t>(event_.storage_.size());
-    event_.storage_.append(name);
-    const auto value_offset = static_cast<std::uint32_t>(event_.storage_.size());
-    event_.storage_.append(value);
-    if (kind == http_field_kind::host) {
-        event_.host_ = {.offset_ = value_offset, .size_ = static_cast<std::uint32_t>(value.size())};
+    const auto required = event_.storage_.size() + name.size() + value.size();
+    if (required > event_.storage_.capacity()) {
+        constexpr std::size_t initial_field_bytes = 128;
+        reserve_geometric(event_.storage_, (std::max)(initial_field_bytes, required));
     }
-    reserve_geometric(event_.headers_, event_.headers_.size() + 1);
-    event_.headers_.push_back({
-        .name_offset_ = name_offset,
-        .name_size_ = static_cast<std::uint32_t>(name.size()),
-        .value_offset_ = value_offset,
-        .value_size_ = static_cast<std::uint32_t>(value.size()),
-        .kind_ = kind,
-    });
+    event_.append_header(name, value, kind);
     return true;
 }
 
 bool binary_request_head_decoder::finalize(completion_options options) {
-    if (!event_.has_method_) {
+    if (event_.method_.size_ == 0) {
         return false;
     }
-    const bool connect_method = event_.known_method_ == http_known_method::connect;
-    const bool extended = event_.has_protocol_;
+    const bool connect_method = event_.connect();
+    const bool extended = event_.protocol_.size_ != 0;
     const auto scheme_value = event_.slice(event_.scheme_);
     const auto path_value = event_.slice(event_.path_);
     const auto authority_value = event_.slice(event_.authority_);
 
     if (connect_method && !extended) {
-        if (!event_.has_authority_ || event_.has_scheme_ || event_.has_path_ || !is_valid_http_connect_authority(authority_value)) {
+        if (!event_.has_authority_ || !scheme_value.empty() || has_path_ || !is_valid_http_connect_authority(authority_value)) {
             return false;
         }
-        event_.standard_connect_ = true;
     } else {
-        if (!event_.has_scheme_ || !event_.has_path_ ||
+        if (scheme_value.empty() || !has_path_ ||
             (event_.has_authority_ && (authority_value.empty() || !authority_is_host_) && is_http_request_scheme(scheme_value)) ||
             !http_binary_request_path_matches_method_and_scheme(event_.known_method_, scheme_value, path_value)) {
             return false;
@@ -400,7 +393,7 @@ bool binary_request_head_decoder::finalize(completion_options options) {
         return false;
     }
     event_.synthesize_host_ = !event_.has_host_ && authority_is_host_;
-    if (event_.headers_.size() + static_cast<std::size_t>(event_.synthesize_host_) + static_cast<std::size_t>(event_.has_cookie_) > max_http_header_fields) {
+    if (event_.headers_.size() + static_cast<std::size_t>(event_.synthesize_host_) + static_cast<std::size_t>(event_.cookie_.size_ != 0) > max_http_header_fields) {
         return false;
     }
 
@@ -412,13 +405,7 @@ bool binary_request_head_decoder::finalize(completion_options options) {
         const auto shift = static_cast<std::uint32_t>(cookie_suffix_.size());
         event_.storage_.insert(insert_at, cookie_suffix_);
         event_.cookie_.size_ += shift;
-        // Pseudo-fields precede every regular field. Host also has a cached slice.
-        for (auto& header : event_.headers_) {
-            if (header.name_offset_ >= insert_at) {
-                header.name_offset_ += shift;
-                header.value_offset_ += shift;
-            }
-        }
+        // Only Host has an absolute slice in the regular field region.
         if (event_.host_.offset_ >= insert_at) {
             event_.host_.offset_ += shift;
         }
@@ -427,7 +414,6 @@ bool binary_request_head_decoder::finalize(completion_options options) {
     const auto content = (options.stream_ended_ || declared_length == std::uint64_t{0} || connect_method)
         ? http_request_content_indication::no_content
         : http_request_content_indication::will_follow;
-    event_.content_ = content;
     event_.snapshot_ = {
         .content_ = content,
         .declared_content_length_ = declared_length,
@@ -440,16 +426,13 @@ bool binary_request_head_decoder::finalize(completion_options options) {
 
 http_field_block binary_request_head_decoder::extract_push_headers() const {
     const auto cookie_value = event_.slice(event_.cookie_);
-    std::size_t total_bytes = cookie_value.empty() ? 0 : std::string_view("cookie").size() + cookie_value.size();
-    for (const auto& header : event_.headers_) {
-        total_bytes += header.name_size_ + header.value_size_;
-    }
+    auto offset = event_.regular_fields_offset();
+    const auto total_bytes = event_.storage_.size() - offset + (cookie_value.empty() ? 0 : std::string_view("cookie").size());
     http_field_block block;
     block.reserve(event_.headers_.size() + static_cast<std::size_t>(!cookie_value.empty()), total_bytes);
     for (const auto& header : event_.headers_) {
-        http_field_block_access::append_reserved(block,
-            std::string_view(event_.storage_).substr(header.name_offset_, header.name_size_),
-            std::string_view(event_.storage_).substr(header.value_offset_, header.value_size_));
+        const auto field = event_.read_header(header, offset);
+        http_field_block_access::append_reserved(block, field.name(), field.value());
     }
     if (!cookie_value.empty()) {
         http_field_block_access::append_reserved(block, "cookie", cookie_value);

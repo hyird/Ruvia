@@ -86,9 +86,38 @@ constexpr auto http_field_definitions = std::to_array<http_field_definition>({
     {"access-control-allow-credentials", http_field_kind::other, response_header_access_control_allow_credentials},
 });
 
+constexpr auto binary_field_name_char_table = [] {
+    auto table = http_token_char_table;
+    for (unsigned byte = 'A'; byte <= 'Z'; ++byte) {
+        table[byte] = false;
+    }
+    return table;
+}();
+
+[[nodiscard]] constexpr bool valid_binary_token(std::string_view name) noexcept {
+    std::size_t index = 0;
+    while (name.size() - index >= 4) {
+        const bool first = binary_field_name_char_table[static_cast<unsigned char>(name[index])];
+        const bool second = binary_field_name_char_table[static_cast<unsigned char>(name[index + 1])];
+        const bool third = binary_field_name_char_table[static_cast<unsigned char>(name[index + 2])];
+        const bool fourth = binary_field_name_char_table[static_cast<unsigned char>(name[index + 3])];
+        if (!(first & second & third & fourth)) {
+            return false;
+        }
+        index += 4;
+    }
+    while (index < name.size()) {
+        if (!binary_field_name_char_table[static_cast<unsigned char>(name[index++])]) {
+            return false;
+        }
+    }
+    return !name.empty();
+}
+
 static_assert([] {
-    for (std::size_t i = 1; i < std::size(http_field_definitions); ++i) {
-        if (http_field_definitions[i - 1].name_.size() > http_field_definitions[i].name_.size()) {
+    for (std::size_t i = 0; i < std::size(http_field_definitions); ++i) {
+        const auto name = http_field_definitions[i].name_;
+        if (!valid_binary_token(name) || (i != 0 && http_field_definitions[i - 1].name_.size() > name.size())) {
             return false;
         }
     }
@@ -117,22 +146,45 @@ constexpr auto response_field_names = [] {
     return names;
 }();
 
-}  // namespace
+enum class field_spelling : std::uint8_t { case_insensitive,
+    lowercase };
 
-http_field_classification classify_http_field_name(std::string_view name) noexcept {
+[[nodiscard]] inline http_field_classification lookup_field(std::string_view name, field_spelling spelling) noexcept {
     if (name.empty() || name.size() >= http_field_length_offsets.size() - 1) {
         return {};
     }
-    const auto first = http_ascii_to_lower(static_cast<unsigned char>(name.front()));
-    const auto last = http_ascii_to_lower(static_cast<unsigned char>(name.back()));
+    const auto fold = [spelling](unsigned char byte) noexcept {
+        return spelling == field_spelling::lowercase ? byte : http_ascii_to_lower(byte);
+    };
+    const auto first = fold(static_cast<unsigned char>(name.front()));
+    const auto last = fold(static_cast<unsigned char>(name.back()));
     const auto end = http_field_length_offsets[name.size() + 1];
     for (auto index = http_field_length_offsets[name.size()]; index < end; ++index) {
         const auto& field = http_field_definitions[index];
-        if (first == static_cast<unsigned char>(field.name_.front()) && last == static_cast<unsigned char>(field.name_.back()) && http_ascii_equals_ignore_case(name, field.name_)) {
+        if (first != static_cast<unsigned char>(field.name_.front()) || last != static_cast<unsigned char>(field.name_.back())) {
+            continue;
+        }
+        if (spelling == field_spelling::lowercase ? name == field.name_ : http_ascii_equals_ignore_case(name, field.name_)) {
             return {field.kind_, field.response_bit_};
         }
     }
     return {};
+}
+
+}  // namespace
+
+http_field_classification classify_http_field_name(std::string_view name) noexcept {
+    return lookup_field(name, field_spelling::case_insensitive);
+}
+
+std::optional<http_field_classification> parse_binary_field_name(std::string_view name) noexcept {
+    // An exact match proves token syntax and lowercase at once. Only an
+    // extension name still needs a byte scan (RFC 9113 §8.2.1 / RFC 9114 §4.2).
+    const auto field = lookup_field(name, field_spelling::lowercase);
+    if (field.kind_ == http_field_kind::other && field.response_bit_ == 0 && !valid_binary_token(name)) {
+        return std::nullopt;
+    }
+    return field;
 }
 
 http_field_kind classify_http_field(std::string_view name) noexcept {

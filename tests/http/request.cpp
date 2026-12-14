@@ -65,14 +65,17 @@ TEST(Ruvia, request_trailers_append_received_is_atomic_and_discards_fields_not_p
     EXPECT_TRUE(!trailers.field("Content-Length").has_value());
     EXPECT_TRUE(!trailers.field("Cache-Control").has_value());
 
-    // A pseudo-header field makes the whole section malformed.
-    ruvia::http_field_block invalid;
-    invalid.append("x-fourth", "4");
-    invalid.append(":path", "/");
-    EXPECT_EQ(trailers.append_received(std::move(invalid)), ruvia::http_request_trailer_status::invalid_field);
-    ASSERT_EQ(invalid.size(), 2U);
-    EXPECT_EQ(invalid[0].value(), "4");
-    EXPECT_EQ(trailers.fields().size(), std::size_t{3});
+    // Even a known field that would be discarded must have a lowercase
+    // wire name. A malformed section leaves both source and target intact.
+    for (const auto name : {":path", "content-Length"}) {
+        ruvia::http_field_block invalid;
+        invalid.append("x-fourth", "4");
+        invalid.append(name, "3");
+        EXPECT_EQ(trailers.append_received(std::move(invalid)), ruvia::http_request_trailer_status::invalid_field);
+        ASSERT_EQ(invalid.size(), 2U);
+        EXPECT_EQ(invalid[0].value(), "4");
+        EXPECT_EQ(trailers.fields().size(), std::size_t{3});
+    }
     ruvia::http_field_block invalid_value;
     invalid_value.append("x-extra", "bad\r\nvalue");
     EXPECT_EQ(trailers.append_received(std::move(invalid_value)), ruvia::http_request_trailer_status::invalid_field);

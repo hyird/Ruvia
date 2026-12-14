@@ -158,45 +158,26 @@ request_field_status validate_request_field(http_field_kind kind, std::string_vi
     return request_field_status::ok;
 }
 
-bool is_protocol_managed_request_field(http_field_kind kind, std::string_view name) noexcept {
-    switch (kind) {
-        case http_field_kind::host:
-        case http_field_kind::content_length:
-        case http_field_kind::transfer_encoding:
-        case http_field_kind::trailer:
-        case http_field_kind::expect:
-        case http_field_kind::connection:
-        case http_field_kind::te:
-        case http_field_kind::upgrade:
-            return true;
-        case http_field_kind::other:
-            // Keep-Alive and Proxy-Connection have no request identity.
-            return is_forbidden_http_binary_connection_field(name);
-        default:
-            return false;
-    }
-}
-
 }  // namespace ruvia::detail
 
 namespace ruvia {
 
 bool is_http_protocol_managed_request_field(std::string_view name) noexcept {
-    return detail::is_protocol_managed_request_field(detail::classify_http_field(name), name);
+    return detail::classify_http_field_name(name).managed_by_request_writer();
 }
 
 bool is_valid_http_request_application_field(std::string_view name, std::string_view value) noexcept {
     if (!is_valid_http_header_name(name) || !is_valid_http_header_value(value)) {
         return false;
     }
-    const auto kind = detail::classify_http_field(name);
-    if (detail::is_protocol_managed_request_field(kind, name)) {
+    const auto field = detail::classify_http_field_name(name);
+    if (field.managed_by_request_writer()) {
         return false;
     }
     // TE 是唯一按 HTTP 版本区分的请求字段语义，已由托管字段边界排除。
     // 每次只检查一个字段；重复检测由调用方持有的字段集合负责。
     detail::request_field_state state(detail::request_field_framing::http1);
-    return detail::validate_request_field(kind, value, http_field_list_role::sender, state) == detail::request_field_status::ok;
+    return detail::validate_request_field(field.kind_, value, http_field_list_role::sender, state) == detail::request_field_status::ok;
 }
 
 void http_request_expectations::update(std::string_view value) noexcept {
@@ -225,8 +206,8 @@ namespace {
 // Shared request/response restrictions (RFC 9110 section 6.5.1): fields that
 // control framing, routing, authentication or representation interpretation.
 // Direction-specific permissions are composed below and by response policy.
-bool is_forbidden_trailer_name_in_either_direction(std::string_view name, http_field_kind kind) noexcept {
-    switch (kind) {
+bool is_forbidden_trailer_name_in_either_direction(std::string_view name, http_field_classification field) noexcept {
+    switch (field.kind_) {
         case http_field_kind::host:
         case http_field_kind::content_length:
         case http_field_kind::transfer_encoding:
@@ -264,50 +245,25 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, http_f
             break;
     }
 
-    switch (name.size()) {
-        case 10:
-            return http_ascii_equals_ignore_case(name, "Keep-Alive") || http_ascii_equals_ignore_case(name, "Set-Cookie");
-        case 12:
-            return http_ascii_equals_ignore_case(name, "Max-Forwards");
-        case 13:
-            return http_ascii_equals_ignore_case(name, "Cache-Control") || http_ascii_equals_ignore_case(name, "Content-Range");
-        case 16:
-            return http_ascii_equals_ignore_case(name, "Proxy-Connection");
-        case 18:
-            return http_ascii_equals_ignore_case(name, "Proxy-Authenticate");
-        default:
-            return false;
-    }
+    constexpr auto forbidden = response_header_keep_alive | response_header_set_cookie | response_header_cache_control | response_header_content_range | response_header_proxy_connection;
+    return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Max-Forwards") || http_ascii_equals_ignore_case(name, "Proxy-Authenticate");
 }
 
 }  // namespace
-}  // namespace ruvia::detail
 
-namespace ruvia {
-
-// Trailer advertisements and actual request sections use the same policy.
 // Accept-Ranges is permitted in response trailers, not request trailers.
-bool is_forbidden_http_request_trailer_field_name(std::string_view name) noexcept {
-    using detail::http_field_kind;
-    const auto kind = detail::classify_http_field(name);
-    if (detail::is_forbidden_trailer_name_in_either_direction(name, kind)) {
-        return true;
-    }
-    return kind == http_field_kind::access_control_request_headers || kind == http_field_kind::access_control_request_method || kind == http_field_kind::origin || http_ascii_equals_ignore_case(name, "Accept-Ranges");
+bool forbidden_request_trailer(std::string_view name, http_field_classification field) noexcept {
+    return is_forbidden_trailer_name_in_either_direction(name, field) || field.kind_ == http_field_kind::access_control_request_headers || field.kind_ == http_field_kind::access_control_request_method || field.kind_ == http_field_kind::origin || field.response_bit_ == response_header_accept_ranges;
 }
 
-bool is_forbidden_http_response_trailer_field_name(std::string_view name) noexcept {
-    // The response header classifier is the authoritative set of standardized
-    // fields Ruvia manages. RFC 9110 explicitly permits only ETag (section
-    // 8.8.3) and Accept-Ranges (section 14.3) from that set in trailers; every
-    // other known field lacks trailer permission or controls framing,
-    // representation handling, caching, routing, cookies, methods, or CORS.
-    const auto field = detail::classify_http_field_name(name);
-    if (field.response_bit_ != 0 && field.response_bit_ != detail::response_header_etag && field.response_bit_ != detail::response_header_accept_ranges) {
+bool forbidden_response_trailer(std::string_view name, http_field_classification field) noexcept {
+    // Of our managed response fields, only ETag (RFC 9110 §8.8.3) and
+    // Accept-Ranges (§14.3) are permitted in trailers.
+    if (field.response_bit_ != 0 && field.response_bit_ != response_header_etag && field.response_bit_ != response_header_accept_ranges) {
         return true;
     }
 
-    if (detail::is_forbidden_trailer_name_in_either_direction(name, field.kind_)) {
+    if (is_forbidden_trailer_name_in_either_direction(name, field)) {
         return true;
     }
 
@@ -342,6 +298,18 @@ bool is_forbidden_http_response_trailer_field_name(std::string_view name) noexce
     }
 }
 
+}  // namespace ruvia::detail
+
+namespace ruvia {
+
+bool is_forbidden_http_request_trailer_field_name(std::string_view name) noexcept {
+    return detail::forbidden_request_trailer(name, detail::classify_http_field_name(name));
+}
+
+bool is_forbidden_http_response_trailer_field_name(std::string_view name) noexcept {
+    return detail::forbidden_response_trailer(name, detail::classify_http_field_name(name));
+}
+
 }  // namespace ruvia
 
 namespace ruvia::detail {
@@ -357,10 +325,6 @@ namespace {
 }
 
 }  // namespace
-
-bool is_forbidden_http_binary_response_field(std::string_view name) noexcept {
-    return is_forbidden_http_binary_connection_field(name) || http_ascii_equals_ignore_case(name, "te");
-}
 
 response_field_status validate_response_field(http_field_kind kind, std::string_view value, response_field_state& state) noexcept {
     switch (kind) {

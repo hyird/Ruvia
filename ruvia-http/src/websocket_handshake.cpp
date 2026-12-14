@@ -285,9 +285,9 @@ void validate_websocket_response_header(const http_header_view& header) {
     }
     // Every Sec-WebSocket-* name is handshake-owned, even unknown ones.
     static constexpr std::string_view sec_websocket_prefix = "sec-websocket-";
-    const auto kind = classify_http_field(name);
+    const auto field = classify_http_field_name(name);
     const bool is_sec_websocket = name.size() >= sec_websocket_prefix.size() && http_ascii_equals_ignore_case(name.substr(0, sec_websocket_prefix.size()), sec_websocket_prefix);
-    if ((kind != http_field_kind::host && kind != http_field_kind::expect && is_protocol_managed_request_field(kind, name)) || is_sec_websocket) {
+    if ((field.kind_ != http_field_kind::host && field.kind_ != http_field_kind::expect && field.managed_by_request_writer()) || is_sec_websocket) {
         throw std::invalid_argument("WebSocket handshake controls this response header");
     }
 }

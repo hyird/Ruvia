@@ -92,7 +92,8 @@ public:
         }
         http_interim_response_sender_validator validator;
         for (const auto& field : headers) {
-            if (validator.validate(field.name(), field.value()) != http_interim_response_header_validation_status::ok || is_forbidden_http_binary_response_field(field.name()) || !section_size.add(field.name(), field.value())) {
+            const auto classification = validator.validate(field.name(), field.value());
+            if (!classification || classification->forbidden_in_binary_response() || !section_size.add(field.name(), field.value())) {
                 return false;
             }
         }

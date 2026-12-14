@@ -83,7 +83,8 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate(cons
     std::size_t selected = 0;
     bool extensions_present = false;
     for (const auto& field : fields_value) {
-        const auto kind = detail::classify_http_field(field.name());
+        const auto classification = detail::classify_http_field_name(field.name());
+        const auto kind = classification.kind_;
         if (kind == detail::http_field_kind::sec_websocket_protocol) {
             ++selected;
             result.selected_subprotocol_ = http_trim_ows(field.value());
@@ -109,7 +110,7 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate(cons
                 return tl::unexpected(error_type::extensions);
             }
             result.compression_ = *negotiation;
-        } else if (extended && detail::is_forbidden_http_binary_response_field(field.name())) {
+        } else if (extended && classification.forbidden_in_binary_response()) {
             // Connection-specific fields are malformed in HTTP/2 (RFC 9113
             // section 8.2.2). Sec-WebSocket-Accept is superseded by :protocol
             // and therefore not processed (RFC 8441 section 5).
@@ -288,17 +289,17 @@ namespace {
 // writer owns every protocol-managed field (Host, framing, Expect and the
 // Upgrade/Connection pair) and the handshake generates every Sec-WebSocket-*
 // field.
-bool is_reserved_handshake_header(std::string_view name, detail::http_field_kind kind) noexcept {
-    switch (kind) {
+bool is_reserved_handshake_header(std::string_view name, detail::http_field_classification field) noexcept {
+    switch (field.kind_) {
         case detail::http_field_kind::sec_websocket_key:
         case detail::http_field_kind::sec_websocket_version:
         case detail::http_field_kind::sec_websocket_protocol:
         case detail::http_field_kind::sec_websocket_extensions:
             return true;
         case detail::http_field_kind::other:
-            return detail::is_protocol_managed_request_field(kind, name) || http_ascii_equals_ignore_case(name, "sec-websocket-accept");
+            return field.managed_by_request_writer() || http_ascii_equals_ignore_case(name, "sec-websocket-accept");
         default:
-            return detail::is_protocol_managed_request_field(kind, name);
+            return field.managed_by_request_writer();
     }
 }
 }  // namespace
@@ -307,11 +308,11 @@ void validate_websocket_client_handshake_headers(argument_list<http_header_view>
     detail::http1_client_request_field_facts facts;
     http1_client_request_prepare_error error{};
     for (const auto& header : headers.span()) {
-        const auto kind = detail::classify_http_field(header.name());
-        if (is_reserved_handshake_header(header.name(), kind)) {
+        const auto field = detail::classify_http_field_name(header.name());
+        if (is_reserved_handshake_header(header.name(), field)) {
             throw std::invalid_argument("invalid or reserved WebSocket handshake header");
         }
-        if (!detail::analyze_http1_client_request_field(header, kind, facts, error)) {
+        if (!detail::analyze_http1_client_request_field(header, field.kind_, facts, error)) {
             throw std::invalid_argument(std::string(http1_client_request_prepare_error_message(error)));
         }
     }

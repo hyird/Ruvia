@@ -614,11 +614,8 @@ struct http1_interim_header_facts final {
     for (const auto& header : response.headers()) {
         const auto name = header.name();
         const auto value = header.value();
-        auto kind = detail::http_field_kind::other;
-        if (validator.validate(name, value, &kind) != detail::http_interim_response_header_validation_status::ok) {
-            return false;
-        }
-        if (detail::parse_http_response_control_field(kind, value, facts.connection_options_, facts.upgrade_protocols_) != detail::http_response_control_field_status::ok) {
+        const auto field = validator.validate(name, value);
+        if (!field || detail::parse_http_response_control_field(field->kind_, value, facts.connection_options_, facts.upgrade_protocols_) != detail::http_response_control_field_status::ok) {
             return false;
         }
         if (!facts.section_.add_field(name, value)) {

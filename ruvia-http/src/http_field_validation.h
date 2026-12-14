@@ -53,14 +53,8 @@ private:
     return http_request_trailer_status::accepted;
 }
 
-enum class http_interim_response_header_validation_status : std::uint8_t {
-    ok,
-    invalid_header,
-    content_length_forbidden,
-    transfer_encoding_forbidden,
-    trailer_forbidden,
-    repeated_singleton,
-};
+[[nodiscard]] bool forbidden_request_trailer(std::string_view name, http_field_classification field) noexcept;
+[[nodiscard]] bool forbidden_response_trailer(std::string_view name, http_field_classification field) noexcept;
 
 // Incremental sender validation for a version-neutral interim head. Recipients
 // use their version's field syntax and message-boundary rules instead: 1xx
@@ -68,41 +62,24 @@ enum class http_interim_response_header_validation_status : std::uint8_t {
 // RFC 9113 section 8.1.1).
 class http_interim_response_sender_validator final {
 public:
-    // kind_out receives the field identity of an accepted line.
-    [[nodiscard]] http_interim_response_header_validation_status validate(std::string_view name, std::string_view value, http_field_kind* kind_out = nullptr) noexcept {
+    [[nodiscard]] std::optional<http_field_classification> validate(std::string_view name, std::string_view value) noexcept {
         if (!is_valid_http_header_name(name) || !is_valid_http_header_value(value)) {
-            return http_interim_response_header_validation_status::invalid_header;
+            return std::nullopt;
         }
-
         const auto field = classify_http_field_name(name);
-        const auto known_bit = field.response_bit_;
         const auto kind = field.kind_;
-        switch (kind) {
-            case http_field_kind::content_length:
-                return http_interim_response_header_validation_status::content_length_forbidden;
-            case http_field_kind::transfer_encoding:
-                return http_interim_response_header_validation_status::transfer_encoding_forbidden;
-            case http_field_kind::trailer:
-                return http_interim_response_header_validation_status::trailer_forbidden;
-            default:
-                break;
+        if (kind == http_field_kind::content_length || kind == http_field_kind::transfer_encoding || kind == http_field_kind::trailer) {
+            return std::nullopt;
         }
-        switch (validate_response_field(kind, value, fields_)) {
-            case response_field_status::ok:
-                break;
-            case response_field_status::invalid:
-                return http_interim_response_header_validation_status::invalid_header;
-            case response_field_status::repeated_singleton:
-                return http_interim_response_header_validation_status::repeated_singleton;
+        if (validate_response_field(kind, value, fields_) != response_field_status::ok) {
+            return std::nullopt;
         }
-        if (known_bit != 0 && known_bit != response_header_content_type && (known_bits_ & known_bit) != 0 && response_header_append_forbidden(known_bit)) {
-            return http_interim_response_header_validation_status::repeated_singleton;
+        const auto bit = field.response_bit_;
+        if ((known_bits_ & bit) != 0 && response_header_append_forbidden(bit)) {
+            return std::nullopt;
         }
-        known_bits_ |= known_bit;
-        if (kind_out != nullptr) {
-            *kind_out = kind;
-        }
-        return http_interim_response_header_validation_status::ok;
+        known_bits_ |= bit;
+        return field;
     }
 
 private:
@@ -252,7 +229,5 @@ private:
 // Connection, Upgrade), Host/:authority agreement, cookie joining, and parsing
 // accepted Expect members.
 [[nodiscard]] request_field_status validate_request_field(http_field_kind kind, std::string_view value, http_field_list_role role, request_field_state& state, http_request_field_source source = http_request_field_source::generated) noexcept;
-
-[[nodiscard]] bool is_protocol_managed_request_field(http_field_kind kind, std::string_view name) noexcept;
 
 }  // namespace ruvia::detail

@@ -1,12 +1,10 @@
 #pragma once
 
-#include <algorithm>
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <span>
+#include <optional>
 #include <string_view>
 
 #include "ruvia/http_header.h"
@@ -104,14 +102,6 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
     return 0;
 }
 
-struct http_field_classification final {
-    http_field_kind kind_{http_field_kind::other};
-    std::uint32_t response_bit_{0};
-};
-
-[[nodiscard]] http_field_classification classify_http_field_name(std::string_view name) noexcept;
-[[nodiscard]] http_field_kind classify_http_field(std::string_view name) noexcept;
-
 inline constexpr std::uint32_t response_header_content_length = 1U << 0;
 inline constexpr std::uint32_t response_header_content_encoding = 1U << 1;
 inline constexpr std::uint32_t response_header_content_type = 1U << 2;
@@ -152,6 +142,30 @@ inline constexpr std::uint32_t response_header_proxy_connection = 1U << 25;
     return bit == response_header_content_length || bit == response_header_content_type || bit == response_header_date || bit == response_header_server || bit == response_header_transfer_encoding || bit == response_header_access_control_allow_origin || bit == response_header_access_control_allow_credentials || bit == response_header_access_control_max_age || bit == response_header_content_range || bit == response_header_etag || bit == response_header_last_modified || bit == response_header_location;
 }
 
+struct http_field_classification final {
+    http_field_kind kind_{http_field_kind::other};
+    std::uint32_t response_bit_{0};
+
+    // RFC 9113 §8.2.2 / RFC 9114 §4.2. The response bit also identifies
+    // Keep-Alive and Proxy-Connection, which have no request cache slot.
+    [[nodiscard]] constexpr bool connection_specific() const noexcept {
+        constexpr auto mask = response_header_connection | response_header_keep_alive | response_header_proxy_connection | response_header_transfer_encoding | response_header_upgrade;
+        return (response_bit_ & mask) != 0;
+    }
+
+    [[nodiscard]] constexpr bool forbidden_in_binary_response() const noexcept {
+        return connection_specific() || kind_ == http_field_kind::te;
+    }
+
+    [[nodiscard]] constexpr bool managed_by_request_writer() const noexcept {
+        return connection_specific() || kind_ == http_field_kind::te || kind_ == http_field_kind::host || kind_ == http_field_kind::content_length || kind_ == http_field_kind::trailer || kind_ == http_field_kind::expect;
+    }
+};
+
+[[nodiscard]] http_field_classification classify_http_field_name(std::string_view name) noexcept;
+// Unlike application-owned names, a binary wire name must be a lowercase token.
+[[nodiscard]] std::optional<http_field_classification> parse_binary_field_name(std::string_view name) noexcept;
+[[nodiscard]] http_field_kind classify_http_field(std::string_view name) noexcept;
 [[nodiscard]] std::uint32_t classify_response_header_name(std::string_view name) noexcept;
 
 // RFC 7541 §7.1.3 / RFC 9204 §4.2.1: credential-bearing fields use the
@@ -162,73 +176,6 @@ inline constexpr std::uint32_t response_header_proxy_connection = 1U << 25;
 }
 
 [[nodiscard]] std::string_view response_known_header_lowercase_name(std::uint32_t known_bit) noexcept;
-
-// Case-insensitive field-name set membership (RFC 9110 section 5.1).
-[[nodiscard]] inline bool http_field_name_in(std::string_view name, std::span<const std::string_view> fields) noexcept {
-    return std::ranges::any_of(fields, [name](std::string_view field) noexcept {
-        return http_ascii_equals_ignore_case(name, field);
-    });
-}
-
-// A successful CONNECT or extended-CONNECT tunnel carries no representation
-// (RFC 9110 section 9.3.6, RFC 9298 section 3): its head must not declare
-// framing or representation metadata.
-inline constexpr std::array<std::string_view, 5> http_connect_forbidden_fields{"content-length", "transfer-encoding", "content-type", "content-encoding", "trailer"};
-
-// HTTP/2 applies the connection-specific field ban. Decoded-name
-// lowercase validation and the request-only TE value exception belong to the
-// protocol boundary; application-owned names are matched case-insensitively.
-[[nodiscard]] inline bool is_forbidden_http_binary_connection_field(std::string_view name) noexcept {
-    switch (name.size()) {
-        case 7:
-            return http_ascii_equals_ignore_case(name, "upgrade");
-        case 10:
-            return http_ascii_equals_ignore_case(name, "connection") || http_ascii_equals_ignore_case(name, "keep-alive");
-        case 16:
-            return http_ascii_equals_ignore_case(name, "proxy-connection");
-        case 17:
-            return http_ascii_equals_ignore_case(name, "transfer-encoding");
-        default:
-            return false;
-    }
-}
-
-[[nodiscard]] bool is_forbidden_http_binary_response_field(std::string_view name) noexcept;
-
-inline constexpr auto binary_field_name_char_table = [] {
-    auto table_value = http_token_char_table;
-    for (unsigned byte = 'A'; byte <= 'Z'; ++byte) {
-        table_value[byte] = false;
-    }
-    return table_value;
-}();
-
-// HTTP/2 (RFC 9113 §8.2.1) and HTTP/3 (RFC 9114 §4.2) regular field names are
-// nonempty lowercase tokens.
-[[nodiscard]] inline bool is_valid_binary_field_name(std::string_view name) noexcept {
-    if (name.empty()) {
-        return false;
-    }
-    std::size_t index = 0;
-    while (name.size() - index >= 4) {
-        const auto* bytes_value = reinterpret_cast<const unsigned char*>(name.data() + index);
-        const bool first = binary_field_name_char_table[bytes_value[0]];
-        const bool second = binary_field_name_char_table[bytes_value[1]];
-        const bool third = binary_field_name_char_table[bytes_value[2]];
-        const bool fourth = binary_field_name_char_table[bytes_value[3]];
-        if (!(first & second & third & fourth)) {
-            return false;
-        }
-        index += 4;
-    }
-    while (index < name.size()) {
-        if (!binary_field_name_char_table[static_cast<unsigned char>(name[index])]) {
-            return false;
-        }
-        ++index;
-    }
-    return true;
-}
 
 [[nodiscard]] constexpr bool is_valid_http_protocol_version(http_protocol_version version) noexcept {
     switch (version) {

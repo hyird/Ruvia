@@ -234,14 +234,15 @@ http_request_trailer_status http_request_trailers::append_received(http_field_bl
     std::size_t retained_bytes = 0;
     for (std::size_t i = 0; i < fields.size(); ++i) {
         const auto field = fields[i];
-        if (!detail::is_valid_binary_field_name(field.name()) || !is_valid_http_header_value(field.value())) {
+        const auto classification = detail::parse_binary_field_name(field.name());
+        if (!classification || !is_valid_http_header_value(field.value())) {
             return http_request_trailer_status::invalid_field;
         }
         if (!budget.add_field(field.name(), field.value())) {
             return http_request_trailer_status::section_too_large;
         }
         // The successful charge bounds i even when the field is discarded.
-        if (is_forbidden_http_request_trailer_field_name(field.name())) {
+        if (detail::forbidden_request_trailer(field.name(), *classification)) {
             discarded[i] = true;
         } else {
             ++retained_count;

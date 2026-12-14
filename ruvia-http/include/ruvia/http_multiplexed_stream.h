@@ -368,7 +368,7 @@ public:
     std::string_view connect_protocol() const&& = delete;
     // CONNECT, with or without :protocol (RFC 9113 §8.5, RFC 9114 §4.4, RFC 9220).
     [[nodiscard]] bool connect() const noexcept {
-        return standard_connect_ || protocol_.size_ != 0;
+        return known_method_ == http_known_method::connect;
     }
     [[nodiscard]] bool stream_ended() const noexcept {
         return snapshot_.initial_end_stream_;
@@ -377,7 +377,7 @@ public:
         return early_data_;
     }
     [[nodiscard]] http_request_content_indication content() const noexcept {
-        return content_;
+        return snapshot_.content_;
     }
     [[nodiscard]] std::optional<std::uint64_t> declared_content_length() const noexcept {
         return snapshot_.declared_content_length_;
@@ -410,7 +410,7 @@ public:
     http_request build_request(bytes_type&&) const&& = delete;
 
     [[nodiscard]] http_server_expectation_plan expectation_plan(http_unsupported_expectation_policy policy) const noexcept {
-        return expectations_.server_plan(content_, policy);
+        return expectations_.server_plan(content(), policy);
     }
 
 private:
@@ -422,18 +422,22 @@ private:
         std::uint32_t size_{0};
     };
 
+    // Regular fields are read in order. The only gap between them is the
+    // joined Cookie value, whose position and final length live in cookie_.
     struct header_slice final {
-        std::uint32_t name_offset_{0};
-        std::uint32_t name_size_{0};
-        std::uint32_t value_offset_{0};
-        std::uint32_t value_size_{0};
-        detail::http_field_kind kind_{};
+        std::uint32_t name_size_;
+        std::uint32_t value_size_;
+        detail::http_field_kind kind_;
     };
 
     http_stream_request_head_event() noexcept = default;
     [[nodiscard]] std::string_view slice(text_slice value) const noexcept {
         return std::string_view(storage_).substr(value.offset_, value.size_);
     }
+
+    void append_header(std::string_view name, std::string_view value, detail::http_field_kind kind);
+    [[nodiscard]] std::size_t regular_fields_offset() const noexcept;
+    [[nodiscard]] http_header_view read_header(const header_slice& header, std::size_t& offset) const noexcept;
 
     std::string storage_;
     std::vector<header_slice> headers_;
@@ -450,17 +454,10 @@ private:
     text_slice cookie_{};
     http_stream_request_snapshot snapshot_{};
     http_request_expectations expectations_{};
-    http_request_content_indication content_{http_request_content_indication::no_content};
-    bool has_method_{false};
-    bool has_scheme_{false};
     bool has_authority_{false};
     bool has_host_{false};
-    bool has_path_{false};
-    bool has_protocol_{false};
     http_known_method known_method_{http_known_method::unknown};
-    bool has_cookie_{false};
     bool synthesize_host_{false};
-    bool standard_connect_{false};
     bool early_data_{false};
 };
 

@@ -104,9 +104,11 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
         if (!is_valid_http_header_name(field.name()) || !is_valid_http_header_value(field.value())) {
             return tl::unexpected(syntax_error);
         }
-        if (detail::is_forbidden_http_binary_connection_field(field.name())) {
+        const auto classification = detail::classify_http_field_name(field.name());
+        const auto kind = classification.kind_;
+        if (classification.connection_specific()) {
             found.http2_forbidden_ = true;
-        } else if (http_ascii_equals_ignore_case(field.name(), "te")) {
+        } else if (kind == detail::http_field_kind::te) {
             if (role == handshake_message_role::response_recipient || role == handshake_message_role::response_sender || !detail::is_valid_binary_http_te_field_value(field.value(), list_role)) {
                 found.http2_forbidden_ = true;
             }
@@ -119,7 +121,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
                 const auto value = parse_http_capsule_protocol(field.value());
                 found.capsule_protocol_ = (found.capsule_protocol_ == capsule_protocol_state::absent && value == std::optional<bool>(true)) ? capsule_protocol_state::valid_true : capsule_protocol_state::invalid;
             }
-        } else if (http_ascii_equals_ignore_case(field.name(), "upgrade")) {
+        } else if (kind == detail::http_field_kind::upgrade) {
             found.upgrade_field_ = true;
             if (upgrade_protocols.parse_field(field.value(), list_role, [&](const http_upgrade_protocol& protocol) noexcept {
                 const bool is_connect_udp = protocol.version_.empty() && http_ascii_equals_ignore_case(protocol.name_, "connect-udp");
@@ -137,13 +139,13 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             }) != http_field_list_parse_status::ok) {
                 return tl::unexpected(syntax_error);
             }
-        } else if (http_ascii_equals_ignore_case(field.name(), "connection")) {
+        } else if (kind == detail::http_field_kind::connection) {
             found.connection_field_ = true;
             if (connection_options.parse_field(field.value(), connection_role) != http_field_list_parse_status::ok) {
                 return tl::unexpected(syntax_error);
             }
             found.connection_ = connection_options.contains(detail::http_connection_option::upgrade);
-        } else if (http_ascii_equals_ignore_case(field.name(), "host")) {
+        } else if (kind == detail::http_field_kind::host) {
             if (found.host_) {
                 return tl::unexpected(syntax_error);
             }
@@ -151,7 +153,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             if (!found.host_) {
                 return tl::unexpected(syntax_error);
             }
-        } else if (detail::http_field_name_in(field.name(), detail::http_connect_forbidden_fields)) {
+        } else if (kind == detail::http_field_kind::content_length || kind == detail::http_field_kind::transfer_encoding || kind == detail::http_field_kind::content_type || kind == detail::http_field_kind::content_encoding || kind == detail::http_field_kind::trailer) {
             // RFC 9297 Section 3.2: the Capsule Protocol MUST NOT be used with
             // messages carrying Content-Length, Content-Type, or Transfer-Encoding
             // (the list also covers Content-Encoding and Trailer); a receiver that
