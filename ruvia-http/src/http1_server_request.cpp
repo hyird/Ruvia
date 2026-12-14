@@ -380,10 +380,12 @@ namespace {
 
     http_request_target_view target_view;
     if (!explicit_protocol.empty()) {
-        if (!detail::split_origin_form_target(target_text, target_view.path_, target_view.query_, target_policy)) {
+        const auto parts = detail::parse_uri_path_query(target_text, detail::uri_path_kind::origin_form, target_policy);
+        if (!parts) {
             return tl::unexpected(http_parse_error::invalid_request_target);
         }
-        target_view.form_ = protocol_version == http_protocol_version::http3 ? http_request_target_form::http3 : http_request_target_form::http2;
+        target_view.path_ = parts->path_;
+        target_view.query_ = parts->query().value_or(std::string_view{});
     } else if (!parse_request_target(request.known_method(), target_text, target_view, target_policy)) {
         return tl::unexpected(http_parse_error::invalid_request_target);
     }

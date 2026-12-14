@@ -38,9 +38,6 @@ inline constexpr std::uint8_t uri_mask_unreserved = 1U << 0;
 inline constexpr std::uint8_t uri_mask_reg_name = 1U << 1;
 extern const std::array<std::uint8_t, 256> uri_component_mask_table;
 
-[[nodiscard]] bool is_valid_uri_userinfo(std::string_view value) noexcept;
-[[nodiscard]] bool is_valid_uri_port(std::string_view value) noexcept;
-
 [[nodiscard]] constexpr bool is_valid_http_request_target_policy(http_request_target_policy policy) noexcept {
     switch (policy) {
         case http_request_target_policy::strict_rfc3986:
@@ -50,16 +47,26 @@ extern const std::array<std::uint8_t, 256> uri_component_mask_table;
     return false;
 }
 
-enum class uri_component_kind : std::uint8_t { path,
-    query_or_fragment };
-enum class uri_encoded_nul : std::uint8_t { allow,
-    reject };
+enum class uri_path_kind : std::uint8_t { origin_form,
+    component,
+    redirect };
 
-// Validate a percent-encoded component: unreserved / sub-delims / pct-encoded,
-// plus ':' and '@', with '/' and '?' admitted only where the component allows them.
-// Under proxy_preserve_utf8, visible ASCII (excluding '#', '\\', disallowed
-// delimiters) and well-formed UTF-8 sequences are also admitted.
-[[nodiscard]] bool is_valid_uri_component(std::string_view value, uri_component_kind kind, uri_encoded_nul encoded_nul, http_request_target_policy target_policy) noexcept;
+// Both slices borrow the original target. Keep '?' to distinguish an empty
+// query from an absent one when merging a URI-reference (RFC 3986 §5.2).
+struct uri_path_query final {
+    std::string_view path_;
+    std::string_view query_suffix_{};
+
+    [[nodiscard]] std::optional<std::string_view> query() const noexcept {
+        return query_suffix_.empty() ? std::nullopt : std::optional(query_suffix_.substr(1));
+    }
+};
+
+// Only origin-form requires '/'. Only a redirect may discard a segment
+// containing %00 before the resulting origin-form path is checked.
+[[nodiscard]] std::optional<uri_path_query> parse_uri_path_query(borrowed_text target, uri_path_kind kind, http_request_target_policy policy) noexcept;
+// The enclosing target has already established a valid policy.
+[[nodiscard]] bool is_valid_uri_query_or_fragment(std::string_view value, http_request_target_policy policy) noexcept;
 
 // Address octets/groups in wire order; no allocation or platform IP parser.
 // IPv6 and IPvFuture literals are supplied without surrounding brackets.
@@ -88,9 +95,7 @@ struct http_serialized_origin final {
 // The component views borrow the original serialized origin.
 [[nodiscard]] std::optional<http_serialized_origin> parse_http_serialized_origin(std::string_view value) noexcept;
 
-// Strict origin-form starts with '/'. Asterisk-form is a separate target form
-// and is exposed explicitly so callers cannot lose its OPTIONS-only contract.
-[[nodiscard]] bool split_origin_form_target(borrowed_text target, std::string_view& path, std::string_view& query, http_request_target_policy policy) noexcept;
+// Asterisk-form is only valid for OPTIONS.
 [[nodiscard]] bool is_valid_origin_or_asterisk_form_target(http_known_method method, std::string_view target, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
 // Validates non-empty path[?query] component bytes without requiring a leading
 // '/' (used when decoding binary :path before :scheme is known).

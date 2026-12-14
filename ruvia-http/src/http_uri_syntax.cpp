@@ -19,6 +19,7 @@ inline constexpr std::uint8_t uri_mask_strict_path = 1U << 2;
 inline constexpr std::uint8_t uri_mask_strict_query_or_fragment = 1U << 3;
 inline constexpr std::uint8_t uri_mask_proxy_path = 1U << 4;
 inline constexpr std::uint8_t uri_mask_proxy_query_or_fragment = 1U << 5;
+inline constexpr std::uint8_t uri_mask_userinfo = 1U << 6;
 
 }  // namespace
 
@@ -33,7 +34,10 @@ constexpr std::array<std::uint8_t, 256> uri_component_mask_table = [] {
         } else if (sub_delimiters.find(static_cast<char>(byte)) != std::string_view::npos) {
             bits |= uri_mask_reg_name;
         }
-        if ((bits & uri_mask_reg_name) != 0 || byte == ':' || byte == '@' || byte == '/') {
+        if ((bits & uri_mask_reg_name) != 0 || byte == ':') {
+            bits |= uri_mask_userinfo;
+        }
+        if ((bits & uri_mask_userinfo) != 0 || byte == '@' || byte == '/') {
             bits |= uri_mask_strict_path | uri_mask_strict_query_or_fragment;
         } else if (byte == '?') {
             bits |= uri_mask_strict_query_or_fragment;
@@ -50,10 +54,6 @@ constexpr std::array<std::uint8_t, 256> uri_component_mask_table = [] {
 
 namespace {
 
-[[nodiscard]] constexpr bool is_uri_userinfo_literal(unsigned char byte) noexcept {
-    return (uri_component_mask_table[byte] & uri_mask_reg_name) != 0 || byte == ':';
-}
-
 [[nodiscard]] bool parse_ipv6_hex_group(std::string_view literal, std::size_t& offset, std::uint16_t& group) noexcept {
     group = 0;
     std::size_t digits = 0;
@@ -69,32 +69,53 @@ namespace {
     return digits != 0;
 }
 
-template <typename is_allowed_type>
-[[nodiscard]] bool is_valid_percent_encoded(std::string_view value, is_allowed_type is_allowed, bool reject_encoded_nul = false) noexcept {
-    for (std::size_t index = 0; index < value.size(); ++index) {
-        const auto byte = static_cast<unsigned char>(value[index]);
-        if (byte == '%') {
-            const auto decoded = decode_percent_byte(value, index);
-            if (!decoded || (reject_encoded_nul && *decoded == 0)) {
-                return false;
+enum class encoded_nul : std::uint8_t { allow,
+    reject };
+
+// Stop at the first byte outside the component grammar. The caller decides
+// whether that byte is a delimiter; a bad escape stops at '%' itself.
+[[nodiscard]] std::size_t scan_uri_component(std::string_view value, std::uint8_t mask, encoded_nul nul = encoded_nul::allow) noexcept {
+    const auto bits = [value](std::size_t i) noexcept {
+        return uri_component_mask_table[static_cast<unsigned char>(value[i])];
+    };
+    std::size_t i = 0;
+    while (i < value.size()) {
+        const auto byte = static_cast<unsigned char>(value[i]);
+        if ((uri_component_mask_table[byte] & mask) != 0) {
+            ++i;
+            if (value.size() - i < 8 || (bits(i) & mask) == 0) {
+                continue;
             }
-            index += 2;
-        } else if (!is_allowed(byte)) {
-            return false;
+            while (value.size() - i >= 8 && (bits(i) & bits(i + 1) & bits(i + 2) & bits(i + 3) & bits(i + 4) & bits(i + 5) & bits(i + 6) & bits(i + 7) & mask) != 0) {
+                i += 8;
+            }
+            while (i < value.size() && (bits(i) & mask) != 0) {
+                ++i;
+            }
+        } else if (byte == '%') {
+            do {
+                const auto decoded = decode_percent_byte(value, i);
+                if (!decoded || (nul == encoded_nul::reject && *decoded == 0)) {
+                    return i;
+                }
+                i += 3;
+            } while (i < value.size() && value[i] == '%');
+        } else if (byte >= 0x80 && (mask & (uri_mask_proxy_path | uri_mask_proxy_query_or_fragment)) != 0) {
+            do {
+                const auto sequence = scan_utf8_sequence(value, i);
+                if (!sequence.well_formed_) {
+                    return i;
+                }
+                i += sequence.length_;
+            } while (i < value.size() && static_cast<unsigned char>(value[i]) >= 0x80);
+        } else {
+            break;
         }
     }
-    return true;
+    return i;
 }
 
 }  // namespace
-
-[[nodiscard]] bool is_valid_uri_userinfo(std::string_view value) noexcept {
-    return is_valid_percent_encoded(value, is_uri_userinfo_literal);
-}
-
-bool is_valid_uri_port(std::string_view value) noexcept {
-    return std::ranges::all_of(value, is_decimal_digit);
-}
 
 }  // namespace ruvia::detail
 
@@ -102,89 +123,47 @@ namespace ruvia {
 
 bool split_uri_host_port(borrowed_text value_text, std::string_view& host, std::string_view& port, bool& has_port) noexcept {
     const auto value = value_text.view();
-    port = {};
-    has_port = false;
-    if (!value.empty() && value.front() == '[') {
+    std::size_t end = 0;
+    if (value.starts_with('[')) {
         const auto close = value.find_first_of("[]", 1);
         if (close == std::string_view::npos || value[close] != ']') {
             return false;
         }
-        host = value.substr(0, close + 1);
-        const auto remainder = value.substr(close + 1);
-        if (remainder.empty()) {
-            return true;
-        }
-        if (remainder.front() != ':') {
-            return false;
-        }
-        has_port = true;
-        port = remainder.substr(1);
-        return port.find_first_of(":[]") == std::string_view::npos;
+        end = close + 1;
+    } else {
+        end = value.find_first_of(":[]");
     }
-    const auto delimiter = value.find_first_of(":[]");
-    if (delimiter == std::string_view::npos) {
-        host = value;
+    port = {};
+    host = value.substr(0, end);
+    has_port = host.size() != value.size();
+    if (!has_port) {
         return true;
     }
-    if (value[delimiter] != ':') {
-        return false;
-    }
-    host = value.substr(0, delimiter);
-    has_port = true;
-    port = value.substr(delimiter + 1);
-    return port.find_first_of(":[]") == std::string_view::npos;
+    port = value.substr(end + 1);
+    return value[end] == ':' && port.find_first_of(":[]") == std::string_view::npos;
 }
 
 }  // namespace ruvia
 
 namespace ruvia::detail {
 
-[[nodiscard]] bool is_valid_uri_component(std::string_view value, uri_component_kind kind, uri_encoded_nul encoded_nul, http_request_target_policy target_policy) noexcept {
-    const bool is_path = kind == uri_component_kind::path;
-    std::uint8_t mask = 0;
-    if (target_policy == http_request_target_policy::strict_rfc3986) {
-        mask = is_path ? uri_mask_strict_path : uri_mask_strict_query_or_fragment;
-    } else if (target_policy == http_request_target_policy::proxy_preserve_utf8) {
-        mask = is_path ? uri_mask_proxy_path : uri_mask_proxy_query_or_fragment;
-    } else {
-        return false;
-    }
+bool is_valid_uri_query_or_fragment(std::string_view value, http_request_target_policy policy) noexcept {
+    const auto mask = policy == http_request_target_policy::strict_rfc3986 ? uri_mask_strict_query_or_fragment : uri_mask_proxy_query_or_fragment;
+    return scan_uri_component(value, mask) == value.size();
+}
 
-    const auto* const data = reinterpret_cast<const unsigned char*>(value.data());
-    const std::size_t size = value.size();
-    std::size_t index = 0;
-    while (size - index >= 8) {
-        const std::uint8_t ok = uri_component_mask_table[data[index]] & uri_component_mask_table[data[index + 1]] & uri_component_mask_table[data[index + 2]] & uri_component_mask_table[data[index + 3]] & uri_component_mask_table[data[index + 4]] & uri_component_mask_table[data[index + 5]] & uri_component_mask_table[data[index + 6]] & uri_component_mask_table[data[index + 7]];
-        if ((ok & mask) == 0) {
-            break;
-        }
-        index += 8;
+std::optional<uri_path_query> parse_uri_path_query(borrowed_text target, uri_path_kind kind, http_request_target_policy policy) noexcept {
+    const auto value = target.view();
+    if (!is_valid_http_request_target_policy(policy) || (kind == uri_path_kind::origin_form && !value.starts_with('/'))) {
+        return std::nullopt;
     }
-    for (; index < size;) {
-        const auto byte = data[index];
-        if ((uri_component_mask_table[byte] & mask) != 0) {
-            ++index;
-            continue;
-        }
-        if (byte == '%') {
-            const auto decoded = decode_percent_byte(value, index);
-            if (!decoded || (encoded_nul == uri_encoded_nul::reject && *decoded == 0)) {
-                return false;
-            }
-            index += 3;
-            continue;
-        }
-        if (target_policy == http_request_target_policy::proxy_preserve_utf8 && byte >= 0x80) {
-            const auto sequence = scan_utf8_sequence(value, index);
-            if (!sequence.well_formed_) {
-                return false;
-            }
-            index += sequence.length_;
-            continue;
-        }
-        return false;
+    const auto mask = policy == http_request_target_policy::strict_rfc3986 ? uri_mask_strict_path : uri_mask_proxy_path;
+    const auto end = scan_uri_component(value, mask, kind == uri_path_kind::redirect ? encoded_nul::allow : encoded_nul::reject);
+    const auto suffix = value.substr(end);
+    if (!suffix.empty() && (suffix.front() != '?' || !is_valid_uri_query_or_fragment(suffix.substr(1), policy))) {
+        return std::nullopt;
     }
-    return true;
+    return uri_path_query{value.substr(0, end), suffix};
 }
 
 std::optional<std::array<std::uint8_t, 4>> parse_ipv4_address(std::string_view value) noexcept {
@@ -310,7 +289,7 @@ std::optional<std::array<std::uint16_t, 8>> parse_ipv6_address(std::string_view 
 
     literal.remove_prefix(cursor_value);
     for (const unsigned char byte : literal) {
-        if (!is_uri_userinfo_literal(byte)) {
+        if ((uri_component_mask_table[byte] & uri_mask_userinfo) == 0) {
             return false;
         }
     }
@@ -318,9 +297,7 @@ std::optional<std::array<std::uint16_t, 8>> parse_ipv6_address(std::string_view 
 }
 
 [[nodiscard]] bool is_valid_reg_name(std::string_view value) noexcept {
-    return !value.empty() && is_valid_percent_encoded(value, [](unsigned char byte) noexcept {
-        return (uri_component_mask_table[byte] & uri_mask_reg_name) != 0;
-    });
+    return !value.empty() && scan_uri_component(value, uri_mask_reg_name) == value.size();
 }
 
 }  // namespace ruvia::detail
@@ -360,7 +337,7 @@ namespace ruvia::detail {
 bool is_valid_uri_authority(std::string_view value) noexcept {
     auto host_and_port = value;
     if (const auto delimiter = value.find('@'); delimiter != std::string_view::npos) {
-        if (!is_valid_uri_userinfo(value.substr(0, delimiter)) || value.find('@', delimiter + 1) != std::string_view::npos) {
+        if (scan_uri_component(value.substr(0, delimiter), uri_mask_userinfo) != delimiter) {
             return false;
         }
         host_and_port = value.substr(delimiter + 1);
@@ -373,7 +350,7 @@ bool is_valid_uri_authority(std::string_view value) noexcept {
         return false;
     }
 
-    return (host.empty() || is_valid_http_host(host)) && (!has_port || is_valid_uri_port(port));
+    return (host.empty() || is_valid_http_host(host)) && (!has_port || std::ranges::all_of(port, is_decimal_digit));
 }
 
 bool is_valid_http_host(std::string_view value) noexcept {
@@ -387,7 +364,7 @@ bool is_valid_http_host(std::string_view value) noexcept {
         const auto literal = value.substr(1, value.size() - 2);
         return parse_ipv6_address(literal).has_value() || is_valid_ipv_future(literal);
     }
-    return !(value.find(':') != std::string_view::npos) && is_valid_reg_name(value);
+    return is_valid_reg_name(value);
 }
 
 bool is_valid_uri_scheme(std::string_view value) noexcept {
@@ -415,9 +392,6 @@ std::uint16_t http_uri_scheme_default_port(std::string_view scheme) noexcept {
 namespace ruvia {
 
 std::optional<http_url_view> parse_http_url(borrowed_text input, http_url_parse_options options) noexcept {
-    if (!detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
-        return std::nullopt;
-    }
     const auto value = input.view();
     const auto scheme_end = value.find(':');
     if (scheme_end == std::string_view::npos) {
@@ -431,29 +405,27 @@ std::optional<http_url_view> parse_http_url(borrowed_text input, http_url_parse_
     if (!rest.starts_with("//")) {
         return std::nullopt;
     }
-    const auto authority_end = rest.find_first_of("/?#", 2);
-    const auto authority_text = rest.substr(2, authority_end == std::string_view::npos ? std::string_view::npos : authority_end - 2);
+    const auto address = rest.substr(2);
+    const auto authority_text = address.substr(0, address.find_first_of("/?#"));
     const auto authority = parse_http_authority(authority_text, options.authority_policy_);
     if (!authority) {
         return std::nullopt;
     }
-    auto target = authority_end == std::string_view::npos ? rest.substr(rest.size()) : rest.substr(authority_end);
+    const auto tail = address.substr(authority_text.size());
+    const auto hash = tail.find('#');
+    const auto target = tail.substr(0, hash);
+    const auto parts = detail::parse_uri_path_query(target, detail::uri_path_kind::component, options.request_target_policy_);
+    if (!parts) {
+        return std::nullopt;
+    }
     std::optional<std::string_view> fragment;
-    if (const auto hash = target.find('#'); hash != std::string_view::npos) {
-        fragment = target.substr(hash + 1);
-        target = target.substr(0, hash);
-        if (!detail::is_valid_uri_component(*fragment, detail::uri_component_kind::query_or_fragment, detail::uri_encoded_nul::allow, options.request_target_policy_)) {
+    if (hash != std::string_view::npos) {
+        fragment = tail.substr(hash + 1);
+        if (!detail::is_valid_uri_query_or_fragment(*fragment, options.request_target_policy_)) {
             return std::nullopt;
         }
     }
-    const auto question = target.find('?');
-    const auto path = target.substr(0, question);
-    const auto query = question == std::string_view::npos ? std::nullopt : std::optional(target.substr(question + 1));
-    if (!detail::is_valid_uri_component(path, detail::uri_component_kind::path, detail::uri_encoded_nul::reject, options.request_target_policy_) ||
-        (query && !detail::is_valid_uri_component(*query, detail::uri_component_kind::query_or_fragment, detail::uri_encoded_nul::allow, options.request_target_policy_))) {
-        return std::nullopt;
-    }
-    return http_url_view(scheme, authority_text, *authority, path, query, fragment, target);
+    return http_url_view(scheme, authority_text, *authority, parts->path_, parts->query(), fragment, target);
 }
 
 std::optional<http_url_view> parse_http_url(borrowed_text input, http_authority_policy policy) noexcept {

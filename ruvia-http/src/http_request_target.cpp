@@ -1,4 +1,4 @@
-#include <cstddef>
+#include <optional>
 #include <string_view>
 
 #include "http_uri_syntax.h"
@@ -6,34 +6,13 @@
 #include "ruvia/http_request.h"
 
 namespace ruvia::detail {
-namespace {
-
-[[nodiscard]] bool split_request_path(std::string_view target, std::string_view& path, std::string_view& query, http_request_target_policy policy) noexcept {
-    const auto separator = target.find('?');
-    path = separator == std::string_view::npos ? target : target.substr(0, separator);
-    query = separator == std::string_view::npos ? std::string_view{} : target.substr(separator + 1);
-    return is_valid_uri_component(path, uri_component_kind::path, uri_encoded_nul::reject, policy) &&
-        is_valid_uri_component(query, uri_component_kind::query_or_fragment, uri_encoded_nul::allow, policy);
-}
-
-}  // namespace
-
-bool split_origin_form_target(borrowed_text target_text, std::string_view& path, std::string_view& query, http_request_target_policy policy) noexcept {
-    const auto target = target_text.view();
-    return target.starts_with('/') && split_request_path(target, path, query, policy);
-}
 
 bool is_valid_origin_or_asterisk_form_target(http_known_method method, std::string_view target, http_request_target_policy policy) noexcept {
-    if (!is_valid_http_request_target_policy(policy)) {
-        return false;
-    }
-    return target == "*" ? method == http_known_method::options : is_valid_http_origin_form_target(target, policy);
+    return target == "*" ? method == http_known_method::options && is_valid_http_request_target_policy(policy) : is_valid_http_origin_form_target(target, policy);
 }
 
 bool is_valid_binary_request_path_components(std::string_view target, http_request_target_policy policy) noexcept {
-    std::string_view path;
-    std::string_view query;
-    return !target.empty() && is_valid_http_request_target_policy(policy) && split_request_path(target, path, query, policy);
+    return !target.empty() && parse_uri_path_query(target, uri_path_kind::component, policy).has_value();
 }
 
 namespace {
@@ -57,11 +36,8 @@ namespace {
 
 bool parse_request_target(http_known_method method, borrowed_text target_text, http_request_target_view& output, http_request_target_policy policy) noexcept {
     const auto target = target_text.view();
-    if (!is_valid_http_request_target_policy(policy)) {
-        return false;
-    }
     if (target == "*") {
-        if (method != http_known_method::options) {
+        if (method != http_known_method::options || !is_valid_http_request_target_policy(policy)) {
             return false;
         }
         output.path_ = "*";
@@ -72,7 +48,7 @@ bool parse_request_target(http_known_method method, borrowed_text target_text, h
         return true;
     }
     if (method == http_known_method::connect) {
-        if (!is_valid_http_connect_authority(target)) {
+        if (!is_valid_http_request_target_policy(policy) || !is_valid_http_connect_authority(target)) {
             return false;
         }
         output.path_ = target;
@@ -82,23 +58,19 @@ bool parse_request_target(http_known_method method, borrowed_text target_text, h
         output.form_ = http_request_target_form::authority;
         return true;
     }
-    if (target.empty()) {
-        return false;
-    }
-    if (target.front() == '/') {
-        std::string_view path;
-        std::string_view query;
-        if (!split_origin_form_target(target, path, query, policy)) {
+    if (target.starts_with('/')) {
+        const auto parts = parse_uri_path_query(target, uri_path_kind::component, policy);
+        if (!parts) {
             return false;
         }
         output.scheme_ = {};
-        output.path_ = path;
-        output.query_ = query;
+        output.path_ = parts->path_;
+        output.query_ = parts->query().value_or(std::string_view{});
         output.authority_ = {};
         output.form_ = http_request_target_form::origin;
         return true;
     }
-    return parse_absolute_target(method, target, output, policy);
+    return !target.empty() && parse_absolute_target(method, target, output, policy);
 }
 
 }  // namespace ruvia::detail
@@ -120,9 +92,7 @@ bool is_valid_http_connect_authority(std::string_view authority) noexcept {
 }
 
 bool is_valid_http_origin_form_target(std::string_view target, http_request_target_policy policy) noexcept {
-    std::string_view path;
-    std::string_view query;
-    return detail::split_origin_form_target(target, path, query, policy);
+    return detail::parse_uri_path_query(target, detail::uri_path_kind::origin_form, policy).has_value();
 }
 
 }  // namespace ruvia

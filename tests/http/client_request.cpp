@@ -1320,6 +1320,7 @@ TEST(Ruvia, http_client_redirect_empty_reference_path_preserves_base_path) {
     }
     check_resolved_target(origin, "/a/../page?old=1", "//example.com", "/");
     check_resolved_target(origin, "/a/../page?old=1", "next", "/next");
+    check_resolved_target(origin, "/one/./two//page?old=1", "stage/./leaf/../../../../next?raw=%00", "/one/next?raw=%00");
     check_resolved_target(origin, "/page?", "", "/page?");
 }
 
