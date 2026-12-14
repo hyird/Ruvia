@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -1599,19 +1600,34 @@ TEST(Ruvia, http_client_origin_ref_resolve_dns_off_worker_throws_logic_error) {
     decltype(auto) io2 = ruvia::test::new_test_io_context();
     auto attachment1 = ruvia::event_loop_attachment(io1, {.blocking_pool_ = &lookups});
     auto attachment2 = ruvia::event_loop_attachment(io2, {.blocking_pool_ = &lookups});
-    ruvia::http_client client(attachment1.loop(), {.base_url_ = "http://127.0.0.1:8089"});
-    auto origin_ref = client.ref();
 
-    const auto off_worker = [&origin_ref]() -> ruvia::task<void> {
-        bool threw = false;
-        try {
-            (void)co_await origin_ref.resolve_dns("localhost");
-        } catch (const std::logic_error&) {
-            threw = true;
+    const auto run1 = [&]() -> ruvia::task<void> {
+        ruvia::http_client client(attachment1.loop(), {.base_url_ = "http://127.0.0.1:8089"});
+        auto origin_ref = client.ref();
+        const auto off_worker = [&origin_ref]() -> ruvia::task<void> {
+            bool threw = false;
+            try {
+                (void)co_await origin_ref.resolve_dns("localhost");
+            } catch (const std::logic_error&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+        };
+        std::exception_ptr worker2_failure;
+        {
+            std::jthread t2([&] {
+                try {
+                    ruvia::test::run_worker_tasks(attachment2, off_worker());
+                } catch (...) {
+                    worker2_failure = std::current_exception();
+                }
+            });
         }
-        EXPECT_TRUE(threw);
+        if (worker2_failure) {
+            std::rethrow_exception(worker2_failure);
+        }
+        co_await client.shutdown();
     };
-    ruvia::test::run_worker_tasks(attachment2, off_worker());
-    ruvia::test::run_worker_tasks(attachment1, client.shutdown());
+    ruvia::test::run_worker_tasks(attachment1, run1());
     lookups.join();
 }
