@@ -2585,6 +2585,35 @@ TEST(Ruvia, single_pass_model_to_dynamic_json_indexes_wide_objects_maps_and_embe
     EXPECT_THROW((void)ruvia::json_value(deep_holder), std::length_error);
 }
 
+TEST(Ruvia, dynamic_json_preserves_mixed_array_positions_and_duplicate_sorted_keys_across_ownership_changes) {
+    constexpr std::string_view wire = R"({"value":[0,1,2,3,4,5,6,7,8,{"z":[[9],[10],11,12,13],"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8},11],"object":{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"\u0068":9,"i":10}})";
+    const auto source = ruvia::json_value::parse(wire).value();
+    EXPECT_FALSE(ruvia::from_json<codec_dynamic>(source, {.max_array_elements_ = 17}));
+    const auto model = ruvia::from_json<codec_dynamic>(source, {.max_array_elements_ = 18});
+    ASSERT_TRUE(model);
+    const ruvia::json_value rebuilt(*model);
+    EXPECT_EQ(rebuilt.view(), wire);
+    EXPECT_TRUE(rebuilt.visit_pointer("/value", [](const ruvia::json_value& value) {
+        const auto copy = value.clone();
+        EXPECT_TRUE(copy.visit_pointer("/8", [](const auto& hit) {
+            EXPECT_EQ(hit.view(), "8");
+        }));
+        EXPECT_TRUE(copy.visit_pointer("/9/z/1/0", [](const auto& hit) {
+            EXPECT_EQ(hit.view(), "10");
+        }));
+        EXPECT_TRUE(copy.visit_pointer("/9/z/3", [](const auto& hit) {
+            EXPECT_EQ(hit.view(), "12");
+        }));
+        EXPECT_TRUE(copy.visit_pointer("/10", [](const auto& hit) {
+            EXPECT_EQ(hit.view(), "11");
+        }));
+    }));
+    EXPECT_TRUE(rebuilt.visit_pointer("/object", [](const ruvia::json_value& object) {
+        EXPECT_EQ(object.get<int>("h").status(), ruvia::unique_lookup_status::repeated);
+        EXPECT_EQ(object.get<int>("i").take_value(), 10);
+    }));
+}
+
 TEST(Ruvia, indexed_from_json_handles_empty_tokens_tagged_variants_and_owned_subfield_cloning) {
     EXPECT_TRUE(ruvia::from_json<codec_empty>(ruvia::json_object{}).has_value());
     EXPECT_FALSE(ruvia::from_json<codec_empty>(ruvia::json_value{}).has_value());

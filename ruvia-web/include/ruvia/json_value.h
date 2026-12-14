@@ -467,10 +467,12 @@ struct json_index_node final {
     std::uint32_t length_{0};
     std::uint32_t child_begin_{0};
     std::uint32_t child_count_{0};
-    std::uint32_t sorted_begin_{0};
+    std::uint32_t index_begin_{0};
     json_node_kind kind_{json_node_kind::null};
     bool escaped_{false};
     bool nonzero_significand_{false};
+    // A zero stride selects the relative offset table at index_begin_.
+    std::uint8_t child_stride_{1};
 };
 
 struct json_index_member final {
@@ -478,6 +480,10 @@ struct json_index_member final {
     std::uint32_t key_length_{0};
     std::uint32_t value_node_{0};
     bool key_escaped_{false};
+
+    [[nodiscard]] std::string_view key(const char* wire, const char* decoded) const noexcept {
+        return {(key_escaped_ ? decoded : wire) + key_offset_, key_length_};
+    }
 };
 
 struct json_document final {
@@ -491,18 +497,21 @@ struct json_document final {
     std::string decoded_keys_;
     std::vector<json_index_node> nodes_;
     std::vector<json_index_member> members_;
-    std::vector<std::uint32_t> sorted_members_;
-    std::vector<std::uint32_t> array_children_;
+    // Irregular array positions and permutations of wide object keys share
+    // one table. Relative offsets survive relocation of the whole subtree.
+    std::vector<std::uint32_t> child_offsets_;
+
+    [[nodiscard]] std::uint32_t child_index(const json_index_node& node, std::uint32_t position) const noexcept {
+        const auto offset = node.child_stride_ == 0 ? child_offsets_[node.index_begin_ + position] : position * node.child_stride_;
+        return node.child_begin_ + offset;
+    }
 
     [[nodiscard]] std::string_view node_slice(const json_index_node& node) const noexcept {
         return {base_ptr_ + node.offset_, node.length_};
     }
 
     [[nodiscard]] std::string_view member_key(const json_index_member& member) const noexcept {
-        if (member.key_escaped_) {
-            return {decoded_keys_.data() + member.key_offset_, member.key_length_};
-        }
-        return {base_ptr_ + member.key_offset_, member.key_length_};
+        return member.key(base_ptr_, decoded_keys_.data());
     }
 };
 
@@ -535,6 +544,19 @@ struct indexed_json_cursor final {
         const auto& n = node();
         return {doc_->base_ptr_ + n.offset_ + 1, n.length_ - 2};
     }
+};
+
+// Unfinished siblings stay on the stack until their container closes.
+template <typename entry_type>
+class json_index_stack final {
+public:
+    [[nodiscard]] bool push(entry_type entry, json_parse_budget* budget);
+    [[nodiscard]] bool publish(std::uint32_t count, std::vector<entry_type>& entries, std::uint32_t& begin, json_parse_budget* budget);
+
+private:
+    std::array<entry_type, json_document::small_object_limit> inline_;
+    std::size_t inline_size_{0};
+    std::vector<entry_type> overflow_;
 };
 
 class json_indexing_wire_sink final {
@@ -595,21 +617,7 @@ private:
         bool active_{false};
     };
 
-    struct container_frame final {
-        std::uint32_t node_index_{0};
-        std::uint32_t offset_{0};
-        std::size_t stack_first_{0};
-    };
-
     [[nodiscard]] std::size_t prepare_value_slot();
-    [[nodiscard]] std::size_t members_stack_size() const noexcept {
-        return inline_members_size_ + overflow_members_.size();
-    }
-    [[nodiscard]] std::size_t children_stack_size() const noexcept {
-        return inline_children_size_ + overflow_children_.size();
-    }
-    void push_member(json_index_member member);
-    void push_child(std::uint32_t child_node);
     [[nodiscard]] std::uint32_t allocate_node(std::size_t offset, json_node_kind kind);
     void link_child_node(std::uint32_t node_index);
     void record_leaf_node(std::size_t offset, std::size_t length, json_node_kind kind, bool escaped, bool nonzero_significand);
@@ -618,13 +626,9 @@ private:
     std::shared_ptr<json_document> doc_;
     std::size_t depth_{0};
     pending_member pending_member_{};
-    std::array<container_frame, max_json_depth + 1> frames_{};
-    std::array<json_index_member, json_document::small_object_limit> inline_members_{};
-    std::size_t inline_members_size_{0};
-    std::vector<json_index_member> overflow_members_;
-    std::array<std::uint32_t, json_document::small_object_limit> inline_children_{};
-    std::size_t inline_children_size_{0};
-    std::vector<std::uint32_t> overflow_children_;
+    std::array<std::uint32_t, max_json_depth + 1> open_nodes_;
+    json_index_stack<json_index_member> members_;
+    json_index_stack<std::uint32_t> children_;
 };
 
 template <bool stringify_i64 = false, bool decimal_num = false, typename output_type, typename value_type>
@@ -1125,7 +1129,7 @@ template <typename visitor_type>
     }
     auto& visitor_ref = visitor;
     for (std::uint32_t i = 0; i < node.child_count_; ++i) {
-        const std::uint32_t child_idx = doc->array_children_[node.child_begin_ + i];
+        const auto child_idx = doc->child_index(node, i);
         const json_value element(doc, child_idx, doc->node_slice(doc->nodes_[child_idx]));
         if (!static_cast<bool>(visitor_ref(element))) {
             return false;
@@ -1662,7 +1666,7 @@ template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::
         if (!budget.consume_bytes(element_bytes)) {
             return std::nullopt;
         }
-        const std::uint32_t child_idx = doc.array_children_[node.child_begin_ + i];
+        const auto child_idx = doc.child_index(node, i);
         const auto child_cursor = cursor.child(child_idx);
         const model::model_path item_path(budget.path(), static_cast<std::size_t>(i));
         const json_parse_budget::path_scope scope(budget, item_path);
